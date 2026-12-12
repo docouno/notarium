@@ -13,7 +13,7 @@ use super::{
     sql::{Kind, SqlColumn, SqlRecord, SqlTransaction, SqlValue, value},
 };
 
-pub(super) const SCHEMA_VERSION: i64 = 3;
+pub(super) const SCHEMA_VERSION: i64 = 6;
 const MMAP_VERSION: i64 = crate::mmap::FORMAT_VERSION as i64;
 
 pub(super) async fn initialize(
@@ -24,21 +24,10 @@ pub(super) async fn initialize(
         tx.batch("SELECT pg_advisory_xact_lock(hashtextextended(current_schema(), 272014));")
             .await?;
     }
-    let meta_exists_sql = if tx.postgres() {
-        "SELECT CAST(1 AS BIGINT) FROM pg_catalog.pg_class c
-         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-         WHERE n.nspname = current_schema() AND c.relname = 'derived_schema_meta' AND c.relkind IN ('r', 'p')"
-    } else {
-        "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'derived_schema_meta'"
-    };
-    let meta_exists = !tx
-        .select(meta_exists_sql, Vec::new(), &[Kind::Integer])
-        .await?
-        .is_empty();
-    if meta_exists {
+    if metadata_present(tx).await? {
         match metadata_state(tx, "derived_schema_meta", generation).await? {
             MetadataState::Current => return Ok(true),
-            MetadataState::Obsolete => return Ok(false),
+            MetadataState::Obsolete { .. } => return Ok(false),
             MetadataState::Empty => {}
         }
     } else {
@@ -94,7 +83,7 @@ fn schema_ddl(postgres: bool) -> String {
     define::<ProjectedChatRef>(&mut ddl, postgres, "");
     define::<ProjectedCluster>(&mut ddl, postgres, "");
     define::<TrustedCheckpoint>(&mut ddl, postgres, "");
-    ddl.push_str(INDEXES);
+    ddl.push_str(&indexes(postgres));
     let guard = if postgres {
         GUARDS
             .replace(" BLOB", " BYTEA")
@@ -115,7 +104,37 @@ pub(super) fn sqlite_ddl() -> String {
 pub(super) enum MetadataState {
     Empty,
     Current,
-    Obsolete,
+    Obsolete { schema_version: i64 },
+}
+
+impl MetadataState {
+    /// An older index format or Unicode version prevents serving the
+    /// generation, but leaves its SQL rows safe to erase. Schema 5 also
+    /// shares all erasure columns with 6, including target_dense_id.
+    /// The new candidate ordinal is never read by the eraser.
+    pub(super) fn supports_erasure(&self) -> bool {
+        matches!(
+            self,
+            Self::Current
+                | Self::Obsolete {
+                    schema_version: 5 | SCHEMA_VERSION
+                }
+        )
+    }
+}
+
+pub(super) async fn metadata_present(tx: &mut SqlTransaction<'_>) -> Result<bool, PortError> {
+    let meta_exists_sql = if tx.postgres() {
+        "SELECT CAST(1 AS BIGINT) FROM pg_catalog.pg_class c
+         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+         WHERE n.nspname = current_schema() AND c.relname = 'derived_schema_meta' AND c.relkind IN ('r', 'p')"
+    } else {
+        "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'derived_schema_meta'"
+    };
+    Ok(!tx
+        .select(meta_exists_sql, Vec::new(), &[Kind::Integer])
+        .await?
+        .is_empty())
 }
 
 pub(super) async fn metadata_state(
@@ -164,7 +183,9 @@ pub(super) async fn metadata_state(
     {
         return Err(generation_mismatch());
     }
-    Ok(MetadataState::Obsolete)
+    Ok(MetadataState::Obsolete {
+        schema_version: schema,
+    })
 }
 
 fn expected_metadata(generation: ProjectionGeneration) -> Vec<SqlValue> {
@@ -222,8 +243,21 @@ fn define<R: SqlRecord>(ddl: &mut String, postgres: bool, extra: &str) {
     .expect("writing a String");
 }
 
-const INDEXES: &str = "
-    CREATE INDEX IF NOT EXISTS projected_folder_paths ON projected_folders (space_id, norm_path_prefix)
+// A PostgreSQL B-tree item must fit on a single page. Bound only the
+// indexed prefix, never the text returned or compared by the reader.
+// SQLite can keep the full range key and use it directly for ordering.
+pub(super) const KEY_CHARS: usize = 256;
+
+fn indexes(postgres: bool) -> String {
+    let key = |column: &str| {
+        if postgres {
+            format!("substr({column}, 1, {KEY_CHARS})")
+        } else {
+            column.to_owned()
+        }
+    };
+    format!("
+    CREATE INDEX IF NOT EXISTS projected_folder_paths ON projected_folders (space_id, {path})
         WHERE norm_path_prefix IS NOT NULL;
     CREATE INDEX IF NOT EXISTS projected_folder_cover ON projected_folders (space_id, cover_note_id)
         WHERE cover_note_id IS NOT NULL;
@@ -233,20 +267,24 @@ const INDEXES: &str = "
         (space_id, view_note_id, view_key, group_key_hex, sort_rank_lexo, target_note_id);
     CREATE INDEX IF NOT EXISTS projected_view_rank_target ON projected_view_ranks (space_id, target_note_id);
     CREATE INDEX IF NOT EXISTS candidate_scope_leaf_tier ON candidate_lookup_keys
-        (space_id, scope_folder_dense_id, leaf_norm_key, tier, created_at_sec, created_at_nsec, target_note_id);
-    CREATE INDEX IF NOT EXISTS candidate_target_dense ON candidate_lookup_keys (space_id, target_dense_id);
+        (space_id, scope_folder_dense_id, {leaf}, tier, created_at_sec, created_at_nsec, target_note_id);
     CREATE INDEX IF NOT EXISTS candidate_target_note ON candidate_lookup_keys (space_id, target_note_id);
-    CREATE INDEX IF NOT EXISTS projected_link_qualified ON projected_note_links (space_id, dir_norm_prefix, src_dense_id, link_ord);
-    CREATE INDEX IF NOT EXISTS projected_link_leaf ON projected_note_links (space_id, leaf_norm_key, src_dense_id, link_ord);
+    CREATE INDEX IF NOT EXISTS projected_link_qualified ON projected_note_links (space_id, {directory}, src_dense_id, link_ord);
+    CREATE INDEX IF NOT EXISTS projected_link_leaf ON projected_note_links (space_id, {leaf}, src_dense_id, link_ord);
     CREATE INDEX IF NOT EXISTS projected_link_resolved ON projected_note_links (space_id, resolved_dense_id, src_dense_id, link_ord);
     CREATE UNIQUE INDEX IF NOT EXISTS projected_link_src_resolved ON projected_note_links (space_id, src_dense_id, link_ord, resolved_dense_id)
         WHERE resolved_dense_id IS NOT NULL;
     CREATE INDEX IF NOT EXISTS projected_link_relative ON projected_note_links (space_id, uses_relative_prefix, src_folder_id, src_dense_id, link_ord);
     CREATE INDEX IF NOT EXISTS projected_note_alias_slug ON projected_note_aliases (space_id, old_slug_fold, old_parent_folder_id, created_seq, target_note_id);
-    CREATE INDEX IF NOT EXISTS projected_note_alias_title ON projected_note_aliases (space_id, old_title_norm, old_parent_folder_id, old_slug_fold, created_seq, target_note_id);
+    CREATE INDEX IF NOT EXISTS projected_note_alias_title ON projected_note_aliases (space_id, {title}, old_parent_folder_id, old_slug_fold, created_seq, target_note_id);
     CREATE INDEX IF NOT EXISTS projected_note_alias_target ON projected_note_aliases (space_id, target_note_id, old_parent_folder_id, old_slug_fold, created_seq);
     CREATE INDEX IF NOT EXISTS chat_ref_source_entry ON chat_note_refs (thread_space_id, thread_id, entry_seq);
-";
+",
+    path = key("norm_path_prefix"),
+    leaf = key("leaf_norm_key"),
+    directory = key("dir_norm_prefix"),
+    title = key("old_title_norm"))
+}
 
 const GUARDS: &str = "
     CREATE TABLE IF NOT EXISTS projection_space_guard (

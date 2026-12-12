@@ -2,31 +2,31 @@ use std::sync::Arc;
 
 use notarium_core::{
     DomainError,
-    classes::ClassifiedAbilityResource,
     error::{PortError, ValidationReason},
-    ids::{FolderId, NoteId},
-    model::{FolderRef, NoteRef, SnapshotCut},
+    ids::{AgentRunId, FolderId, NoteId, SpaceSeq},
+    model::{FolderRef, SnapshotCut},
     ports::{
-        AbilityPackageRevision, AcceptBatch, AppendMemory, BatchResult, BoardMoveResult,
-        BoardMutationFactsProvider, BoardPlannerAuthority, ChangeRead, ChangeReadResult, Committed,
-        CreateNote, DeleteDisposition, DeleteNote, EditNote, ExternalObservation,
-        ExternalObservationResult, GetNote, Link, LinkBatch, LiveCollabInterceptor, MintAndPurge,
-        MintAndPurgeResult, MoveBoardCard, MoveFolder, MoveNote, Mutation, NoteCard, NoteRevision,
-        NoteSnapshot, NoteWritePort, PortFuture, PublishAbilityPackage, ReadAbilityResource,
-        RenameFolder, RenameNote, RenameProject, RollbackAgentRun, RollbackResult, SpaceContext,
+        AcceptBatch, AppendMemory, BatchResult, BoardMoveResult, BoardMutationFactsProvider,
+        BoardPlannerAuthority, ChangeRead, ChangeReadResult, ChildFolders, Committed, CreateNote,
+        CreateNoteAt, DeleteDisposition, DeleteNote, EditNote, EnsureFolderPath,
+        ExternalObservation, ExternalObservationResult, FolderRevision, FolderSnapshot, GetNote,
+        Link, LinkBatch, LiveCollabInterceptor, MemoryAppendResult, MintAndPurge,
+        MintAndPurgeResult, MoveBoardCard, MoveFolder, MoveNote, MoveNoteTo, Mutation, NoteCard,
+        NotePlacement, NoteRevision, NoteSnapshot, NoteWritePort, PageLimit, PortFuture,
+        RenameFolder, RenameNote, RenameProject, RollbackResult, SpaceContext,
     },
 };
 
-use crate::{
-    CanonicalStore, changes::ChangeCaller, codec::internal_not_committed, sql_exec::BackendConn,
-};
+use crate::{CanonicalStore, changes::ChangeCaller};
 
 pub mod board;
 pub(crate) mod change_visibility;
 pub mod common;
+pub(crate) mod folder_cover;
+mod folder_paths;
 pub mod folders;
+mod memory;
 pub mod notes;
-pub mod packages;
 pub mod purge;
 pub mod rollback;
 
@@ -36,6 +36,14 @@ pub use notes::RoomCommandSettlement;
 pub(crate) type BoardProviderBinding = (BoardPlannerAuthority, Arc<dyn BoardMutationFactsProvider>);
 
 impl NoteWritePort for CanonicalStore {
+    fn ensure_folder_path(
+        &self,
+        ctx: SpaceContext,
+        request: Mutation<EnsureFolderPath>,
+    ) -> PortFuture<'_, notarium_core::ports::EnsuredFolder> {
+        Box::pin(folder_paths::ensure(self, ctx, request))
+    }
+
     fn create_note(
         &self,
         ctx: SpaceContext,
@@ -43,6 +51,15 @@ impl NoteWritePort for CanonicalStore {
     ) -> PortFuture<'_, Committed<NoteRevision>> {
         let store = self.clone();
         Box::pin(async move { notes::create_note_impl(&store, ctx, request).await })
+    }
+
+    fn create_note_at(
+        &self,
+        ctx: SpaceContext,
+        request: Mutation<CreateNoteAt>,
+    ) -> PortFuture<'_, Committed<NotePlacement>> {
+        let store = self.clone();
+        Box::pin(async move { notes::create_note_at_impl(&store, ctx, request).await })
     }
 
     fn edit_note(
@@ -88,6 +105,15 @@ impl NoteWritePort for CanonicalStore {
         Box::pin(async move { notes::move_note_impl(&store, ctx, request).await })
     }
 
+    fn move_note_to(
+        &self,
+        ctx: SpaceContext,
+        request: Mutation<MoveNoteTo>,
+    ) -> PortFuture<'_, Committed<NotePlacement>> {
+        let store = self.clone();
+        Box::pin(async move { notes::move_note_to_impl(&store, ctx, request).await })
+    }
+
     fn rename_note(
         &self,
         ctx: SpaceContext,
@@ -101,7 +127,7 @@ impl NoteWritePort for CanonicalStore {
         &self,
         ctx: SpaceContext,
         request: Mutation<MoveFolder>,
-    ) -> PortFuture<'_, Committed<FolderRef>> {
+    ) -> PortFuture<'_, Committed<FolderRevision>> {
         let store = self.clone();
         Box::pin(async move { folders::move_folder_impl(&store, ctx, request).await })
     }
@@ -110,7 +136,7 @@ impl NoteWritePort for CanonicalStore {
         &self,
         ctx: SpaceContext,
         request: Mutation<RenameFolder>,
-    ) -> PortFuture<'_, Committed<FolderRef>> {
+    ) -> PortFuture<'_, Committed<FolderRevision>> {
         let store = self.clone();
         Box::pin(async move { folders::rename_folder_impl(&store, ctx, request).await })
     }
@@ -119,7 +145,7 @@ impl NoteWritePort for CanonicalStore {
         &self,
         ctx: SpaceContext,
         request: Mutation<RenameProject>,
-    ) -> PortFuture<'_, Committed<FolderRef>> {
+    ) -> PortFuture<'_, Committed<FolderRevision>> {
         let store = self.clone();
         Box::pin(async move { folders::rename_project_impl(&store, ctx, request).await })
     }
@@ -137,9 +163,9 @@ impl NoteWritePort for CanonicalStore {
         &self,
         ctx: SpaceContext,
         request: Mutation<AppendMemory>,
-    ) -> PortFuture<'_, Committed<NoteRevision>> {
+    ) -> PortFuture<'_, Committed<MemoryAppendResult>> {
         let store = self.clone();
-        Box::pin(async move { notes::append_memory_impl(&store, ctx, request).await })
+        Box::pin(async move { memory::append(&store, ctx, request).await })
     }
 
     fn link(&self, ctx: SpaceContext, request: Mutation<Link>) -> PortFuture<'_, Committed<Link>> {
@@ -156,22 +182,13 @@ impl NoteWritePort for CanonicalStore {
         Box::pin(async move { notes::link_many_impl(&store, ctx, request).await })
     }
 
-    fn publish_ability_package(
+    fn rollback_agent_run_by_id(
         &self,
         ctx: SpaceContext,
-        request: Mutation<PublishAbilityPackage>,
-    ) -> PortFuture<'_, Committed<AbilityPackageRevision>> {
-        let store = self.clone();
-        Box::pin(async move { packages::publish_ability_package_impl(&store, ctx, request).await })
-    }
-
-    fn rollback_agent_run(
-        &self,
-        ctx: SpaceContext,
-        request: Mutation<RollbackAgentRun>,
+        request: Mutation<AgentRunId>,
     ) -> PortFuture<'_, Committed<RollbackResult>> {
         let store = self.clone();
-        Box::pin(async move { rollback::rollback_agent_run_impl(&store, ctx, request).await })
+        Box::pin(async move { rollback::rollback_agent_run_by_id(&store, ctx, request).await })
     }
 
     fn accept_external_observation(
@@ -185,6 +202,44 @@ impl NoteWritePort for CanonicalStore {
 }
 
 impl CanonicalStore {
+    pub async fn resolve_folder_path(
+        &self,
+        ctx: SpaceContext,
+        base: Option<FolderId>,
+        path: String,
+    ) -> Result<Option<FolderSnapshot>, PortError> {
+        folder_paths::resolve(self, ctx, base, path).await
+    }
+
+    pub async fn list_child_folders(
+        &self,
+        ctx: SpaceContext,
+        base: Option<FolderId>,
+        after: Option<FolderId>,
+        at_seq: Option<SpaceSeq>,
+        limit: PageLimit,
+    ) -> Result<ChildFolders, PortError> {
+        folder_paths::list_children(self, ctx, base, after, at_seq, limit).await
+    }
+
+    pub async fn note_claims_authored_link(
+        &self,
+        ctx: SpaceContext,
+        note: NoteId,
+        revision: Option<notarium_core::ids::RevisionId>,
+        authored_name: String,
+    ) -> Result<bool, PortError> {
+        notes::note_claims_authored_link_impl(self, ctx, note, revision, authored_name).await
+    }
+
+    pub async fn space_schema_snapshot(
+        &self,
+        ctx: SpaceContext,
+        revision: Option<notarium_core::ids::RevisionId>,
+    ) -> Result<notarium_core::ports::SpaceSchemaSnapshot, PortError> {
+        folder_paths::space_schema_snapshot(self, ctx, revision).await
+    }
+
     pub fn room_fences(&self) -> &Arc<RoomFenceTable> {
         &self.inner.room_fences
     }
@@ -255,35 +310,77 @@ impl CanonicalStore {
         if self.is_sqlite_local() && request.revision.is_none() {
             return crate::sqlite_fast::get_note_sqlite_local_fast(self, ctx, request).await;
         }
+        let auth = ctx.auth().clone();
         let budget = ctx.budget.clone();
         let deadline = common::CommandDeadline::start(&budget, "get_note");
-        if self.is_postgres() {
-            return Self::run_pg_read_request(
-                budget,
-                notes::get_note_impl(self, ctx, request, &deadline),
-            )
-            .await;
-        }
-        let result = deadline
-            .wait(&budget, || {
-                notes::get_note_impl(self, ctx, request, &deadline)
-            })
-            .await?;
-        deadline.remaining(&budget)?;
-        result
+        let (snap, taint) = if self.is_postgres() {
+            Self::run_pg_read_request(budget, notes::get_note_impl(self, ctx, request, &deadline))
+                .await?
+        } else {
+            let result = deadline
+                .wait(&budget, || {
+                    notes::get_note_impl(self, ctx, request, &deadline)
+                })
+                .await?;
+            deadline.remaining(&budget)?;
+            result?
+        };
+        taint.commit(&auth);
+        Ok(snap)
     }
 
-    pub async fn read_ability_resource(
+    pub async fn get_note_metadata(
         &self,
         ctx: SpaceContext,
-        request: ReadAbilityResource,
-    ) -> Result<ClassifiedAbilityResource, PortError> {
+        request: GetNote,
+    ) -> Result<notarium_core::ports::NoteMetadataSnapshot, PortError> {
+        let auth = ctx.auth().clone();
         let budget = ctx.budget.clone();
-        common::CommandDeadline::start(&budget, "read_ability_resource")
-            .prepare(&budget, || {
-                packages::read_ability_resource_impl(self, ctx, request)
-            })
-            .await
+        let deadline = common::CommandDeadline::start(&budget, "get_note_metadata");
+        let (snap, taint) = if self.is_postgres() {
+            Self::run_pg_read_request(
+                budget,
+                notes::get_note_metadata_impl(self, ctx, request, &deadline),
+            )
+            .await?
+        } else {
+            let result = deadline
+                .wait(&budget, || {
+                    notes::get_note_metadata_impl(self, ctx, request, &deadline)
+                })
+                .await?;
+            deadline.remaining(&budget)?;
+            result?
+        };
+        taint.commit(&auth);
+        Ok(snap)
+    }
+
+    pub async fn get_note_metadata_batch(
+        &self,
+        ctx: SpaceContext,
+        requests: Vec<GetNote>,
+    ) -> Result<Vec<Option<notarium_core::classes::ClassifiedMetadata>>, PortError> {
+        let auth = ctx.auth().clone();
+        let budget = ctx.budget.clone();
+        let deadline = common::CommandDeadline::start(&budget, "get_note_metadata_batch");
+        let (snaps, taint) = if self.is_postgres() {
+            Self::run_pg_read_request(
+                budget,
+                notes::get_note_metadata_batch_impl(self, ctx, requests, &deadline),
+            )
+            .await?
+        } else {
+            let result = deadline
+                .wait(&budget, || {
+                    notes::get_note_metadata_batch_impl(self, ctx, requests, &deadline)
+                })
+                .await?;
+            deadline.remaining(&budget)?;
+            result?
+        };
+        taint.commit(&auth);
+        Ok(snaps)
     }
 
     pub async fn read_changes(
@@ -300,7 +397,8 @@ impl CanonicalStore {
         ctx: SpaceContext,
         request: ChangeRead,
     ) -> Result<ChangeReadResult, PortError> {
-        self.read_changes(ctx, request).await
+        self.execute_change_read(ChangeCaller::Activity(&ctx), request)
+            .await
     }
 
     pub async fn is_live_visible(
@@ -317,18 +415,25 @@ impl CanonicalStore {
         cut: SnapshotCut,
         notes: Vec<NoteId>,
     ) -> Result<Vec<Option<NoteCard>>, PortError> {
+        let auth = ctx.auth().clone();
         let budget = ctx.budget.clone();
-        common::CommandDeadline::start(&budget, "hydrate_cards")
-            .prepare(&budget, || notes::hydrate_cards_impl(self, ctx, cut, notes))
-            .await
+        let deadline = common::CommandDeadline::start(&budget, "hydrate_cards");
+        let (cards, taint) = deadline
+            .prepare(&budget, || {
+                notes::hydrate_cards_impl(self, ctx, cut, notes, &deadline)
+            })
+            .await?;
+        taint.commit(&auth);
+        Ok(cards)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn resolve_note_alias(
         &self,
         ctx: SpaceContext,
         parent: Option<FolderId>,
         slug_or_title: &str,
-    ) -> Result<Option<NoteRef>, PortError> {
+    ) -> Result<Option<notarium_core::model::NoteRef>, PortError> {
         folders::resolve_note_alias_impl(self, ctx, parent, slug_or_title).await
     }
 
@@ -365,38 +470,4 @@ impl CanonicalStore {
     ) -> Result<Committed<BoardMoveResult>, PortError> {
         Box::pin(board::move_board_card_impl(self, ctx, request)).await
     }
-}
-
-pub(crate) async fn lookup_thread_visibility_tx(
-    tx: &mut BackendConn<'_>,
-    space_id: &notarium_core::ids::SpaceId,
-    thread_id: &str,
-) -> Result<Option<(Option<FolderId>, bool)>, PortError> {
-    let row: Option<(Option<String>, i64)> = match tx {
-        BackendConn::Sqlite(conn) => sqlx::query_as(
-            "SELECT project_folder_id, ext_space_tainted_mask FROM chat_threads WHERE space_id = ? AND thread_id = ?",
-        )
-        .bind(space_id.as_str())
-        .bind(thread_id)
-        .fetch_optional(&mut **conn)
-        .await
-        .map_err(|err| internal_not_committed("sqlite_lookup_thread_taint", err.to_string()))?,
-        BackendConn::Postgres(conn) => sqlx::query_as(
-            "SELECT project_folder_id, ext_space_tainted_mask::BIGINT FROM chat_threads WHERE space_id = $1 AND thread_id = $2",
-        )
-        .bind(space_id.as_str())
-        .bind(thread_id)
-        .fetch_optional(&mut **conn)
-        .await
-        .map_err(|err| crate::runtime::pg_read_error("pg_lookup_thread_taint", err))?,
-    };
-    row.map(|(project, mask)| {
-        let project = project
-            .as_deref()
-            .map(FolderId::parse)
-            .transpose()
-            .map_err(|_| internal_not_committed("corrupt_thread_proj", "invalid FolderId"))?;
-        Ok((project, mask != 0))
-    })
-    .transpose()
 }

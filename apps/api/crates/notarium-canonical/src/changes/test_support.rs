@@ -77,7 +77,7 @@ impl CanonicalStore {
             };
             let prep = self.prepare_blob(spec.carrier.as_bytes())?;
             let ticket = self
-                .stage_blob_for_batch_prechecked(scope, active_epoch, &prep)
+                .stage_blob_for_batch(scope, active_epoch, &prep)
                 .await?;
             total_staged_bytes = total_staged_bytes.saturating_add(ticket.compressed_size);
             staged_items.push((spec, prep.digest, ticket, raw_fields, diagnostics));
@@ -191,12 +191,12 @@ impl CanonicalStore {
                                 sqlx::query(
                                     "INSERT INTO note_heads (
                                         space_id, note_id, parent_folder_id, slug, slug_fold,
-                                        title, title_fold, doc_class, ability_id, head_rev_id,
+                                        title, title_fold, doc_class, head_rev_id,
                                         content_blake3, byte_size, lifecycle_state, visibility_mask,
                                         settlement_successor_id, created_seq, updated_seq,
                                         created_at_sec, created_at_nsec, updated_at_sec, updated_at_nsec,
                                         last_actor_id
-                                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, 0, NULL, ?, ?, ?, ?, ?, ?, ?)",
+                                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?, ?, ?, ?, ?, ?)",
                                 )
                                 .bind(ctx.scope.space_id.as_str())
                                 .bind(spec.note_id.as_str())
@@ -254,12 +254,12 @@ impl CanonicalStore {
                                 sqlx::query(
                                     "INSERT INTO note_heads (
                                         space_id, note_id, parent_folder_id, slug, slug_fold,
-                                        title, title_fold, doc_class, ability_id, head_rev_id,
+                                        title, title_fold, doc_class, head_rev_id,
                                         content_blake3, byte_size, lifecycle_state, visibility_mask,
                                         settlement_successor_id, created_seq, updated_seq,
                                         created_at_sec, created_at_nsec, updated_at_sec, updated_at_nsec,
                                         last_actor_id
-                                    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULL, $9, $10, $11, $12, 0, NULL, $13, $13, $14, $15, $14, $15, $16)",
+                                    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 0, NULL, $13, $13, $14, $15, $14, $15, $16)",
                                 )
                                 .bind(ctx.scope.space_id.as_str())
                                 .bind(spec.note_id.as_str())
@@ -314,6 +314,7 @@ impl CanonicalStore {
 
                         let meta = RevisionMetadataEnvelope::v1(RevisionMetadataPayload::Note(
                             NoteRevisionMetadata {
+                                folder_page: false,
                                 note_id: spec.note_id.clone(),
                                 parent_folder_id: parent_id,
                                 is_root_child,
@@ -321,7 +322,6 @@ impl CanonicalStore {
                                 slug_fold,
                                 title: spec.title,
                                 doc_class: spec.doc_class,
-                                ability_id: None,
                                 lifecycle: spec.lifecycle,
                                 visibility_mask: 0,
                                 byte_size,
@@ -330,6 +330,7 @@ impl CanonicalStore {
                                 raw_fields,
                                 evaluated_fields: spec.fields.clone(),
                                 diagnostics,
+                                logical_updated_at: None,
                             },
                         ))
                         .encode()?;
@@ -586,6 +587,7 @@ impl CanonicalStore {
                             title: title_cl,
                             head_leaf_seq: leaf_seq,
                             tainted: false,
+                            taint_mask: 0,
                         },
                     ))
                     .encode()?;
@@ -1116,4 +1118,283 @@ impl CanonicalStore {
         })
         .await
     }
+
+    #[doc(hidden)]
+    pub async fn read_note_head_updated_at_for_test(
+        &self,
+        space: &notarium_core::ids::SpaceId,
+        note: &NoteId,
+    ) -> Result<(i64, i32), PortError> {
+        let space = space.clone();
+        let note = note.clone();
+        self.with_read_tx(|tx| {
+            Box::pin(async move {
+                let row: Option<(i64, i32)> = match tx {
+                    BackendConn::Sqlite(conn) => sqlx::query_as(
+                        "SELECT updated_at_sec, updated_at_nsec FROM note_heads
+                         WHERE space_id = ? AND note_id = ?",
+                    )
+                    .bind(space.as_str())
+                    .bind(note.as_str())
+                    .fetch_optional(&mut **conn)
+                    .await
+                    .map_err(|err| internal_not_committed("sqlite_note_ts", err.to_string()))?,
+                    BackendConn::Postgres(conn) => sqlx::query_as(
+                        "SELECT updated_at_sec, updated_at_nsec FROM note_heads
+                         WHERE space_id = $1 AND note_id = $2",
+                    )
+                    .bind(space.as_str())
+                    .bind(note.as_str())
+                    .fetch_optional(&mut **conn)
+                    .await
+                    .map_err(|err| internal_not_committed("pg_note_ts", err.to_string()))?,
+                };
+                row.ok_or_else(|| DomainError::ResourceNotFound.into())
+            })
+        })
+        .await
+    }
+
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn insert_diagnostic_chat_proposal_for_test(
+        &self,
+        space: &notarium_core::ids::SpaceId,
+        thread: &ChatThreadId,
+        entry_seq: ThreadEntrySeq,
+        model_entry_seq: ThreadEntrySeq,
+        call_id: &notarium_core::ids::CommandKey,
+        effect_kind: &str,
+        envelope_json: &str,
+        created_space_seq: SpaceSeq,
+    ) -> Result<(), PortError> {
+        let space = space.clone();
+        let thread = thread.clone();
+        let call_id = call_id.clone();
+        let effect_kind = effect_kind.to_owned();
+        let envelope_json = envelope_json.to_owned();
+        let digest = *blake3::hash(envelope_json.as_bytes()).as_bytes();
+        self.with_write_tx(|tx| {
+            Box::pin(async move {
+                match tx {
+                    BackendConn::Sqlite(conn) => {
+                        sqlx::query(
+                            "UPDATE chat_entries SET ext_space_tainted = 1
+                             WHERE space_id = ? AND thread_id = ? AND entry_seq = ?",
+                        )
+                        .bind(space.as_str())
+                        .bind(thread.as_str())
+                        .bind(entry_seq.get() as i64)
+                        .execute(&mut **conn)
+                        .await
+                        .map_err(|err| {
+                            internal_not_committed("sqlite_taint_tool_diag", err.to_string())
+                        })?;
+                        sqlx::query(
+                            "UPDATE chat_threads SET ext_space_tainted_mask = ext_space_tainted_mask | 1
+                             WHERE space_id = ? AND thread_id = ?",
+                        )
+                        .bind(space.as_str())
+                        .bind(thread.as_str())
+                        .execute(&mut **conn)
+                        .await
+                        .map_err(|err| {
+                            internal_not_committed("sqlite_taint_thread_diag", err.to_string())
+                        })?;
+                        sqlx::query(
+                            "INSERT INTO chat_proposals(
+                                 space_id, thread_id, entry_seq, model_entry_seq, call_id,
+                                 effect_kind, envelope_json, envelope_blake3, created_space_seq
+                             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        )
+                        .bind(space.as_str())
+                        .bind(thread.as_str())
+                        .bind(entry_seq.get() as i64)
+                        .bind(model_entry_seq.get() as i64)
+                        .bind(call_id.as_str())
+                        .bind(&effect_kind)
+                        .bind(&envelope_json)
+                        .bind(digest.as_slice())
+                        .bind(created_space_seq.get() as i64)
+                        .execute(&mut **conn)
+                        .await
+                        .map_err(|err| {
+                            internal_not_committed("sqlite_ins_prop_diag", err.to_string())
+                        })?;
+                    }
+                    BackendConn::Postgres(conn) => {
+                        sqlx::query(
+                            "UPDATE chat_entries SET ext_space_tainted = 1
+                             WHERE space_id = $1 AND thread_id = $2 AND entry_seq = $3",
+                        )
+                        .bind(space.as_str())
+                        .bind(thread.as_str())
+                        .bind(entry_seq.get() as i64)
+                        .execute(&mut **conn)
+                        .await
+                        .map_err(|err| {
+                            internal_not_committed("pg_taint_tool_diag", err.to_string())
+                        })?;
+                        sqlx::query(
+                            "UPDATE chat_threads SET ext_space_tainted_mask = ext_space_tainted_mask | 1
+                             WHERE space_id = $1 AND thread_id = $2",
+                        )
+                        .bind(space.as_str())
+                        .bind(thread.as_str())
+                        .execute(&mut **conn)
+                        .await
+                        .map_err(|err| {
+                            internal_not_committed("pg_taint_thread_diag", err.to_string())
+                        })?;
+                        sqlx::query(
+                            "INSERT INTO chat_proposals(
+                                 space_id, thread_id, entry_seq, model_entry_seq, call_id,
+                                 effect_kind, envelope_json, envelope_blake3, created_space_seq
+                             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+                        )
+                        .bind(space.as_str())
+                        .bind(thread.as_str())
+                        .bind(entry_seq.get() as i64)
+                        .bind(model_entry_seq.get() as i64)
+                        .bind(call_id.as_str())
+                        .bind(&effect_kind)
+                        .bind(&envelope_json)
+                        .bind(digest.as_slice())
+                        .bind(created_space_seq.get() as i64)
+                        .execute(&mut **conn)
+                        .await
+                        .map_err(|err| {
+                            internal_not_committed("pg_ins_prop_diag", err.to_string())
+                        })?;
+                    }
+                }
+                Ok(())
+            })
+        })
+        .await
+    }
+}
+
+#[tokio::test]
+async fn seed_metadata_budget_counts_only_visible_page_items_across_phases() {
+    use super::ChangeCaller;
+    use crate::{
+        CanonicalConfig, CanonicalRuntime, CreateSpaceSpec, domain::common::CommandDeadline,
+    };
+    use notarium_core::{
+        auth::{EngineAuthContext, SpaceGrant, SpaceKind, SpaceRole, VerifiedHuman},
+        epoch::DataRoot,
+        ids::{GrantId, InstallationId, SpaceId},
+        ports::{PageLimit, SpaceContext},
+    };
+
+    let id = crate::codec::csprng_16().unwrap();
+    let path = std::env::temp_dir().join(format!("notarium-seed-budget-{}", hex::encode(id)));
+    let (store, runtime) = CanonicalRuntime::open(CanonicalConfig::local_default(
+        InstallationId::from_bytes(id),
+        DataRoot::new(&path),
+    ))
+    .await
+    .unwrap();
+    let owner = PrincipalId::from_bytes([2; 16]);
+    let epoch = LeaseEpoch::new(1).unwrap();
+    let space = store
+        .create_space(CreateSpaceSpec {
+            space_id: SpaceId::from_bytes(id),
+            incarnation: HistoryIncarnation::from_bytes(id),
+            root_folder_id: FolderId::from_bytes(id),
+            slug: "seed-budget".into(),
+            kind: SpaceKind::Shared,
+            owner: owner.clone(),
+            active_epoch: epoch,
+            initial_last_seq: SpaceSeq::ZERO,
+            created_at: None,
+        })
+        .await
+        .unwrap();
+    let scope = space.scope;
+    let title = "n".repeat(4096);
+    store
+        .commit_synthetic_note_batch_for_test(
+            &scope,
+            epoch,
+            &owner,
+            vec![SyntheticNoteSpec {
+                note_id: NoteId::from_bytes(id),
+                parent_folder: None,
+                slug: "seed".into(),
+                title: title.clone(),
+                doc_class: DocClass::UserDoc,
+                lifecycle: Lifecycle::Active,
+                carrier: format!("# {title}\n"),
+                fields: BTreeMap::new(),
+            }],
+        )
+        .await
+        .unwrap();
+    let other = PrincipalId::from_bytes([1; 16]);
+    for (index, actor) in [(1, &other), (2, &owner)] {
+        store
+            .commit_synthetic_thread_for_test(
+                &scope,
+                epoch,
+                &ChatThreadId::from_bytes([index; 16]),
+                actor,
+                &"t".repeat(4096),
+                0,
+            )
+            .await
+            .unwrap();
+    }
+    let grant = SpaceGrant {
+        role: SpaceRole::Owner,
+        read_classes: DocClass::all(),
+        write_classes: DocClass::all(),
+        project_root: None,
+    };
+    let auth = EngineAuthContext::for_human(VerifiedHuman::attest(
+        owner,
+        GrantId::from_bytes(id),
+        BTreeMap::from([(scope.space_id.clone(), grant)]),
+        true,
+    ));
+    let ctx = SpaceContext::new(
+        auth,
+        scope.clone(),
+        CallBudget {
+            request: RequestId::from_bytes(id),
+            remaining: Duration::from_secs(10),
+            cancellation: Cancellation::default(),
+        },
+    )
+    .unwrap();
+    let caller = ChangeCaller::Space(&ctx);
+    let deadline = CommandDeadline::start(&ctx.budget, "seed");
+    // Use a small metadata allowance so the same page scan runs well inside the
+    // snapshot deadline. The note body is read separately from the page budget.
+    let read = |limit, after| {
+        store.read_seed_page::<6144>(
+            &caller,
+            scope.clone(),
+            None,
+            after,
+            PageLimit::new(limit).unwrap(),
+            &deadline,
+        )
+    };
+    let (first, taint) = read(1, None).await.unwrap();
+    taint.discard();
+    assert_eq!(first.notes[0].provenance.as_ref().unwrap().title, title);
+    let (last, taint) = read(1, Some(first.next.unwrap().after)).await.unwrap();
+    taint.discard();
+    assert_eq!(last.threads[0].id, ChatThreadId::from_bytes([2; 16]));
+    assert_eq!(last.threads[0].title, "t".repeat(4096));
+    assert!(last.next.is_none());
+    let mixed = read(2, None).await;
+    runtime.shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(&path);
+    assert!(
+        matches!(mixed, Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+        if diagnostic.reason == ValidationReason::BudgetExceeded)
+    );
 }

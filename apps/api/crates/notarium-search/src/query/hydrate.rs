@@ -1,17 +1,24 @@
-use super::{Eligible, Recall, align::Overlay, lexical_work_with_retry, ranking::Candidate};
+use super::{
+    Eligible, QueryDelivery, Recall, align::Overlay, blocking_search, lexical_work_with_retry,
+    ranking::Candidate,
+};
 use crate::{
     embed::RemoteConservativeTokenizerBudget,
     engine::{Clock, Published, SearchEngine, internal},
-    lexical::{ChatCursor, ChunkRelevance, HitKey, LexicalFilter},
-    model::chunks_for,
+    lexical::{ChatCursor, ChunkRelevance, HitKey, LexicalFilter, RankedLexical},
+    model::{Embedder, chunks_for},
     ports::SearchDocumentTarget,
+    vector::SearchBudget,
 };
 use notarium_core::{
     classes::{ClassEgressFence, ClassifiedDocument, ContentPart, SearchContent, SearchPart},
     error::PortError,
-    ids::{NoteId, SpaceSeq},
+    ids::{ChatThreadId, NoteId, SpaceSeq, ThreadEntrySeq},
     model::SnapshotCut,
-    ports::{ChatSearchHit, NoteCard, SearchHit, SearchQuery, SpaceContext, StructuralSnapshot},
+    ports::{
+        ChatSearchHit, NoteCard, SearchHit, SearchQuery, SearchRecipient, SpaceContext,
+        StructuralSnapshot,
+    },
 };
 use notarium_syntax::chunk::TokenizerBudget;
 use std::{
@@ -22,16 +29,274 @@ use std::{
 
 const MAX_CHAT_PAGES: usize = 8;
 
-pub(super) struct Hydration<'a> {
+pub(super) struct NoteAdmission<'a> {
     pub context: &'a SpaceContext,
-    pub text: &'a str,
     pub clock: &'a Clock,
     pub cut: &'a SnapshotCut,
     pub overlay: &'a Overlay,
-    pub candidates: Vec<Candidate>,
-    pub tokenizer: &'a (dyn TokenizerBudget + Send + Sync),
+    pub recipient: Option<&'a dyn SearchRecipient>,
+    /// Recipient decisions made for lexical fallback and graph expansion in this query.
+    pub checked: HashMap<NoteId, bool>,
+}
+
+impl NoteAdmission<'_> {
+    /// Only the admitted weak matches needed to complete the floor contribute
+    /// lexical votes and graph seeds. Strict and independent vector votes keep
+    /// their original rank.
+    pub(super) async fn fill_fallback(
+        &mut self,
+        engine: &SearchEngine,
+        ranked: &mut RankedLexical,
+        floor: usize,
+    ) -> Result<bool, PortError> {
+        let notes = ranked.hits.iter().filter_map(|hit| match &hit.key {
+            HitKey::Note(note) => Some(note),
+            HitKey::Chat { .. } => None,
+        });
+        let admitted: std::collections::HashSet<NoteId> = self
+            .select(engine, notes, |note| *note, floor, true)
+            .await?
+            .into_iter()
+            .cloned()
+            .collect();
+        let filled = admitted.len() == floor;
+        let mut pos = 0;
+        let mut kept_strict = 0;
+        ranked.hits.retain(|hit| {
+            pos += 1;
+            let keep = if pos <= ranked.strict_len {
+                // Keep all strict hits in place so rejected strict candidates
+                // never perturb strict RRF ranks when weak fallback runs.
+                true
+            } else {
+                matches!(&hit.key, HitKey::Note(note) if admitted.contains(note))
+            };
+            if keep && pos <= ranked.strict_len {
+                kept_strict += 1;
+            }
+            keep
+        });
+        ranked.strict_len = kept_strict;
+        Ok(filled)
+    }
+
+    pub(super) async fn select<T>(
+        &mut self,
+        engine: &SearchEngine,
+        ranked: impl Iterator<Item = T>,
+        note: impl Fn(&T) -> &NoteId,
+        limit: usize,
+        remember: bool,
+    ) -> Result<Vec<T>, PortError> {
+        let structural = &engine.services.deps.structural;
+        let mut unmasked =
+            ranked.filter(|item| !self.overlay.get(note(item)).is_some_and(Option::is_none));
+        let mut selected = Vec::with_capacity(limit);
+        let batch_size = if self.recipient.is_some() {
+            limit.clamp(32, 200)
+        } else {
+            limit.clamp(32, 256)
+        };
+        loop {
+            // A cached rejection cannot contribute to this query. Positive
+            // decisions still pass the live visibility check below.
+            let batch: Vec<_> = unmasked
+                .by_ref()
+                .filter(|item| self.checked.get(note(item)) != Some(&false))
+                .take(batch_size)
+                .collect();
+            if batch.is_empty() {
+                return Ok(selected);
+            }
+            let ids: Vec<_> = batch.iter().map(&note).cloned().collect();
+            let mut check_ctx = self.context.clone();
+            check_ctx.budget = self.clock.remaining()?;
+            let flags = structural.filter_live_visible(&check_ctx, &ids).await?;
+            if flags.len() != ids.len() {
+                return Err(internal("projection_live_batch"));
+            }
+            let visible: Vec<_> = batch
+                .into_iter()
+                .zip(flags)
+                .filter_map(|(candidate, visible)| visible.then_some(candidate))
+                .collect();
+            let mut metadata = BTreeMap::new();
+            if self.recipient.is_some() {
+                let projected: Vec<_> = visible
+                    .iter()
+                    .map(&note)
+                    .filter(|id| !self.overlay.contains_key(*id) && !self.checked.contains_key(*id))
+                    .cloned()
+                    .collect();
+                if !projected.is_empty() {
+                    check_ctx.budget = self.clock.remaining()?;
+                    metadata = engine
+                        .services
+                        .deps
+                        .canonical
+                        .read_search_candidate_metadata(
+                            &check_ctx,
+                            self.cut.projected_seq,
+                            projected,
+                        )
+                        .await?;
+                }
+            }
+            for candidate in visible {
+                if let Some(recipient) = self.recipient {
+                    let id = note(&candidate);
+                    let allowed = if let Some(allowed) = self.checked.get(id) {
+                        *allowed
+                    } else {
+                        let card = match self.overlay.get(id) {
+                            Some(Some(row)) => ClassEgressFence::search_preflight(
+                                row.document.metadata(),
+                                self.context.auth(),
+                            )
+                            .ok(),
+                            _ => metadata.remove(id),
+                        };
+                        let allowed = match card {
+                            Some(card) => recipient.admit(card.provenance()).await?,
+                            None => false,
+                        };
+                        if remember {
+                            self.checked.insert(id.clone(), allowed);
+                        }
+                        allowed
+                    };
+                    if !allowed {
+                        continue;
+                    }
+                }
+                selected.push(candidate);
+                if selected.len() == limit {
+                    return Ok(selected);
+                }
+            }
+        }
+    }
+
+    /// Prefetches live projection visibility and canonical candidate metadata for a
+    /// batch of graph notes without invoking `recipient.admit`, allowing recipient-
+    /// filtered graph walks to amortize SQL/projection round-trips in O(log fanout)
+    /// while still calling `recipient.admit` strictly on the minimal notes needed.
+    ///
+    /// Every requested `id` is guaranteed to receive an entry in `prefetched`:
+    /// - previously denied notes (`self.checked[id] == false`) become `Denied`
+    ///   with zero I/O;
+    /// - previously admitted notes (`self.checked[id] == true`) still re-verify
+    ///   live projection visibility without re-fetching metadata or calling
+    ///   `recipient.admit` again;
+    /// - unchecked notes fetch live visibility + candidate metadata (`Metadata`).
+    pub(super) async fn prefetch_graph_candidates(
+        &mut self,
+        engine: &SearchEngine,
+        ids: &[NoteId],
+        prefetched: &mut HashMap<NoteId, PrefetchedCandidate>,
+    ) -> Result<(), PortError> {
+        let structural = &engine.services.deps.structural;
+        let mut to_check = Vec::new();
+        for id in ids {
+            if prefetched.contains_key(id) {
+                continue;
+            }
+            if self.checked.get(id) == Some(&false)
+                || self.overlay.get(id).is_some_and(Option::is_none)
+            {
+                prefetched.insert(id.clone(), PrefetchedCandidate::Denied);
+                continue;
+            }
+            to_check.push(id.clone());
+        }
+        for chunk in to_check.chunks(200) {
+            let mut check_ctx = self.context.clone();
+            check_ctx.budget = self.clock.remaining()?;
+            let flags = structural.filter_live_visible(&check_ctx, chunk).await?;
+            if flags.len() != chunk.len() {
+                return Err(internal("projection_live_batch"));
+            }
+            let mut projected = Vec::new();
+            let mut visible = Vec::new();
+            for (id, is_live) in chunk.iter().zip(flags) {
+                if !is_live {
+                    self.checked.insert(id.clone(), false);
+                    prefetched.insert(id.clone(), PrefetchedCandidate::Denied);
+                    continue;
+                }
+                if self.checked.get(id) == Some(&true) {
+                    prefetched.insert(id.clone(), PrefetchedCandidate::CachedAdmitted);
+                    continue;
+                }
+                if !self.overlay.contains_key(id) {
+                    projected.push(id.clone());
+                }
+                visible.push(id.clone());
+            }
+            let mut metadata = if !projected.is_empty() {
+                check_ctx.budget = self.clock.remaining()?;
+                engine
+                    .services
+                    .deps
+                    .canonical
+                    .read_search_candidate_metadata(&check_ctx, self.cut.projected_seq, projected)
+                    .await?
+            } else {
+                BTreeMap::new()
+            };
+            for id in visible {
+                let card = match self.overlay.get(&id) {
+                    Some(Some(row)) => ClassEgressFence::search_preflight(
+                        row.document.metadata(),
+                        self.context.auth(),
+                    )
+                    .ok(),
+                    _ => metadata.remove(&id),
+                };
+                prefetched.insert(
+                    id,
+                    match card {
+                        Some(card) => PrefetchedCandidate::Metadata(Box::new(card)),
+                        None => PrefetchedCandidate::Denied,
+                    },
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) async fn admit_prefetched_note(
+        &mut self,
+        id: &NoteId,
+        prefetched: &mut HashMap<NoteId, PrefetchedCandidate>,
+    ) -> Result<bool, PortError> {
+        let allowed = match prefetched.remove(id) {
+            Some(PrefetchedCandidate::CachedAdmitted) => true,
+            Some(PrefetchedCandidate::Metadata(card)) => match self.recipient {
+                Some(recipient) => recipient.admit(card.provenance()).await?,
+                None => true,
+            },
+            Some(PrefetchedCandidate::Denied) | None => false,
+        };
+        self.checked.insert(id.clone(), allowed);
+        Ok(allowed)
+    }
+}
+
+pub(super) enum PrefetchedCandidate {
+    Denied,
+    CachedAdmitted,
+    Metadata(Box<notarium_core::classes::SearchMetadata>),
+}
+
+pub(super) struct Hydration<'a> {
+    pub admission: NoteAdmission<'a>,
+    pub text: &'a str,
+    pub selected: Vec<Candidate>,
+    pub embedder: Option<Arc<Embedder>>,
     pub top_k: usize,
-    pub recall: Option<Recall>,
+    pub recall_max_notes: usize,
+    pub delivery: QueryDelivery<'a>,
 }
 
 impl SearchEngine {
@@ -40,54 +305,24 @@ impl SearchEngine {
         task: Hydration<'_>,
     ) -> Result<(Vec<SearchHit>, bool), PortError> {
         let Hydration {
-            context,
+            admission,
             text,
+            mut selected,
+            embedder,
+            top_k,
+            recall_max_notes,
+            delivery,
+        } = task;
+        let mut truncated = selected.len() > top_k;
+        selected.truncate(top_k);
+        let NoteAdmission {
+            context,
             clock,
             cut,
             overlay,
-            candidates,
-            tokenizer,
-            top_k,
-            recall,
-        } = task;
+            ..
+        } = admission;
         let structural = &self.services.deps.structural;
-        let mut unmasked: Vec<Option<Candidate>> = candidates
-            .into_iter()
-            .filter(|candidate| !overlay.get(&candidate.note).is_some_and(Option::is_none))
-            .map(Some)
-            .collect();
-        let mut selected_indices = Vec::with_capacity(top_k);
-        let mut truncated = false;
-        let batch_size = (top_k.saturating_add(1)).clamp(32, 256);
-        let mut cursor = 0;
-        while cursor < unmasked.len() && !truncated {
-            let end = (cursor + batch_size).min(unmasked.len());
-            let ids: Vec<NoteId> = unmasked[cursor..end]
-                .iter()
-                .filter_map(|slot| slot.as_ref().map(|candidate| candidate.note.clone()))
-                .collect();
-            let mut check_ctx = context.clone();
-            check_ctx.budget = clock.remaining()?;
-            let flags = structural.filter_live_visible(&check_ctx, &ids).await?;
-            if flags.len() != ids.len() {
-                return Err(internal("projection_live_batch"));
-            }
-            for (offset, visible) in flags.into_iter().enumerate() {
-                if !visible {
-                    continue;
-                }
-                if selected_indices.len() == top_k {
-                    truncated = true;
-                    break;
-                }
-                selected_indices.push(cursor + offset);
-            }
-            cursor = end;
-        }
-        let selected: Vec<Candidate> = selected_indices
-            .into_iter()
-            .filter_map(|index| unmasked[index].take())
-            .collect();
         if selected.is_empty() {
             return Ok((Vec::new(), truncated));
         }
@@ -98,6 +333,7 @@ impl SearchEngine {
             .map(|candidate| candidate.note.clone())
             .collect();
         let mut ctx = context.clone();
+        let hydrate_auth = ctx.auth().clone();
         let mut cards: BTreeMap<NoteId, NoteCard> = BTreeMap::new();
         if !projected.is_empty() {
             ctx.budget = clock.remaining()?;
@@ -122,7 +358,7 @@ impl SearchEngine {
                 continue;
             };
             let Ok(document) =
-                ClassEgressFence::search_metadata(row.document.metadata(), context.auth())
+                ClassEgressFence::search_metadata(row.document.metadata(), &hydrate_auth)
             else {
                 continue;
             };
@@ -136,109 +372,213 @@ impl SearchEngine {
                 },
             );
         }
-        let ordered: Vec<_> = selected
-            .into_iter()
-            .filter_map(|candidate| cards.remove(&candidate.note).map(|card| (candidate, card)))
-            .collect();
+        let mut ordered = Vec::with_capacity(selected.len());
+        for candidate in selected {
+            let Some(card) = cards.remove(&candidate.note) else {
+                continue;
+            };
+            ordered.push((candidate, card));
+        }
         if ordered.is_empty() {
             return Ok((Vec::new(), truncated));
         }
 
-        // Only read CAS carriers for projected notes; overlay rows already carry
-        // their authorized receipt-bound document and passed live visibility.
-        let mut projected_ids = Vec::new();
-        let mut projected_targets = Vec::new();
-        for (candidate, card) in &ordered {
-            if !overlay.contains_key(&candidate.note) {
-                projected_ids.push(candidate.note.clone());
-                projected_targets.push(SearchDocumentTarget {
-                    note_id: candidate.note.clone(),
-                    revision: card.document.provenance().revision().clone(),
-                    projected_at: Some(cut.projected_seq),
-                });
-            }
-        }
-        let mut docs: HashMap<NoteId, Arc<ClassifiedDocument>> = HashMap::new();
-        if !projected_targets.is_empty() {
-            ctx.budget = clock.remaining()?;
-            let documents = self
-                .services
-                .deps
-                .carriers
-                .read_authorized_documents_for_search(ctx, projected_targets)
-                .await?;
-            if documents.len() != projected_ids.len() {
-                return Err(internal("canonical_search_batch"));
-            }
-            for (note_id, document) in projected_ids.into_iter().zip(documents) {
-                if let Some(document) = document {
-                    docs.insert(note_id, document);
+        // Hydrate projected notes in bounded batches (backed by bounded
+        // concurrent blob reads in canonical storage) and immediately extract
+        // compact excerpts before dropping each full document body. When recall
+        // pass-1 packing is already saturated, stop before hydrating further
+        // batches.
+        const HYDRATE_BATCH: usize = 16;
+        const MAX_HYDRATED_BATCH_BYTES: u64 = 16 * 1024 * 1024;
+        const MAX_HYDRATED_EXCERPT_BYTES: usize = 16 * 1024 * 1024;
+        let mut hits = Vec::new();
+        let mut relevance = Some(ChunkRelevance::new(text));
+        let mut hydrated_bytes = 0usize;
+        let maximum = if delivery.recall.is_some() {
+            usize::MAX
+        } else {
+            3
+        };
+        let mut recall_budget = delivery.recall.map(|recall| {
+            let cap = recall.max_per_source.map_or(recall.tokens, u32::from);
+            (recall.tokens, cap, 0usize)
+        });
+        let mut ordered = std::collections::VecDeque::from(ordered);
+        'batches: while !ordered.is_empty() {
+            let window_len = HYDRATE_BATCH.min(ordered.len());
+            let mut projected_positions = Vec::new();
+            let mut projected_ids = Vec::new();
+            let mut projected_targets = Vec::new();
+            for (pos, (candidate, card)) in ordered.iter().take(window_len).enumerate() {
+                if !overlay.contains_key(&candidate.note) {
+                    projected_positions.push(pos);
+                    projected_ids.push(candidate.note.clone());
+                    projected_targets.push(SearchDocumentTarget {
+                        note_id: candidate.note.clone(),
+                        revision: card.document.provenance().revision().clone(),
+                        projected_at: Some(cut.projected_seq),
+                    });
                 }
             }
-        }
-        for (candidate, _) in &ordered {
-            if let Some(Some(row)) = overlay.get(&candidate.note) {
-                docs.insert(candidate.note.clone(), Arc::new(row.document.clone()));
-            }
-        }
-
-        let mut hits = Vec::new();
-        let mut relevance = ChunkRelevance::new(text);
-        for (candidate, card) in ordered {
-            clock.remaining()?;
-            let Some(document) = docs.remove(&candidate.note) else {
-                continue;
+            let mut docs: HashMap<NoteId, Arc<ClassifiedDocument>> = HashMap::new();
+            let batch_len = if !projected_targets.is_empty() {
+                ctx.budget = clock.remaining()?;
+                let documents = self
+                    .services
+                    .deps
+                    .carriers
+                    .read_authorized_documents_for_search_bounded(
+                        ctx.clone(),
+                        projected_targets,
+                        MAX_HYDRATED_BATCH_BYTES,
+                    )
+                    .await?;
+                if documents.is_empty() || documents.len() > projected_ids.len() {
+                    return Err(internal("canonical_search_batch"));
+                }
+                let processed = documents.len();
+                for (note_id, document) in projected_ids.into_iter().zip(documents) {
+                    if let Some(document) = document {
+                        docs.insert(note_id, document);
+                    }
+                }
+                if processed == projected_positions.len() {
+                    window_len
+                } else {
+                    projected_positions[processed]
+                }
+            } else {
+                window_len
             };
-            if document.reference().note_id != candidate.note
-                || document.reference().space_id != cut.scope.space_id
-                || document.revision() != card.document.provenance().revision()
-                || document.digest() != card.document.provenance().digest()
+            for (candidate, _) in ordered.iter().take(batch_len) {
+                if let Some(Some(row)) = overlay.get(&candidate.note) {
+                    docs.insert(candidate.note.clone(), Arc::new(row.document.clone()));
+                }
+            }
+            let batch_items: Vec<_> = ordered.drain(..batch_len).collect();
+            let batch_relevance = relevance
+                .take()
+                .ok_or_else(|| internal("search_hydrate_worker"))?;
+            let batch_embedder = embedder.clone();
+            let batch_auth = hydrate_auth.clone();
+            let batch_space = cut.scope.space_id.clone();
+            let prior_hits_empty = hits.is_empty();
+            let start_bytes = hydrated_bytes;
+            let extracted = blocking_search(clock, "search_hydrate_worker", move |budget| {
+                extract_hydrated_batch(
+                    batch_items,
+                    docs,
+                    batch_embedder.as_deref(),
+                    batch_relevance,
+                    &batch_auth,
+                    &batch_space,
+                    maximum,
+                    start_bytes,
+                    MAX_HYDRATED_EXCERPT_BYTES,
+                    prior_hits_empty,
+                    budget,
+                )
+            })
+            .await?;
+            let Some(extracted) = extracted else {
+                clock.remaining()?;
+                return Err(internal("search_hydrate_worker"));
+            };
+            let (batch_hits, returned_relevance, next_hydrated_bytes, batch_truncated) = extracted?;
+            relevance = Some(returned_relevance);
+            hydrated_bytes = next_hydrated_bytes;
+            let max_note = delivery
+                .recipient
+                .and_then(notarium_core::ports::SearchRecipient::max_note_tokens);
+            for (card, score, chunks) in batch_hits {
+                if let Some((remaining, cap, admitted)) = recall_budget.as_mut()
+                    && *admitted < recall_max_notes
+                {
+                    let note_id = &card.document.provenance().reference().note_id;
+                    if chunks.is_empty() {
+                        let frame = delivery
+                            .recipient
+                            .map_or(0, |r| r.title_only_framing_tokens(note_id));
+                        if frame <= *remaining && max_note.is_none_or(|limit| frame <= limit) {
+                            *remaining -= frame;
+                            *admitted += 1;
+                        }
+                    } else {
+                        let frame = delivery
+                            .recipient
+                            .map_or(0, |r| r.framing_tokens(note_id, true));
+                        for part in &chunks {
+                            let cost = part.part().tokens();
+                            if let Some(charge) = cost.checked_add(frame)
+                                && cost <= *cap
+                                && charge <= *remaining
+                                && max_note.is_none_or(|limit| charge <= limit)
+                            {
+                                *remaining -= charge;
+                                *admitted += 1;
+                                break;
+                            }
+                        }
+                    }
+                }
+                hits.push(SearchHit {
+                    card,
+                    score,
+                    chunks,
+                });
+            }
+            if batch_truncated {
+                truncated = true;
+                break 'batches;
+            }
+            if !ordered.is_empty()
+                && let Some((remaining, _, admitted)) = recall_budget
             {
-                return Err(internal("canonical_search_identity"));
+                let effective_remaining = max_note.map_or(remaining, |limit| remaining.min(limit));
+                if admitted >= recall_max_notes
+                    || delivery.recipient.is_some_and(|recipient| {
+                        ordered.iter().all(|(c, _)| {
+                            recipient.title_only_framing_tokens(&c.note) > effective_remaining
+                                && recipient.framing_tokens(&c.note, true) > effective_remaining
+                        })
+                    })
+                {
+                    truncated = true;
+                    break 'batches;
+                }
             }
-            let Ok(content) = ClassEgressFence::search(document.as_ref().clone(), context.auth())
-            else {
-                continue;
-            };
-            let descriptors = hit_chunks(&candidate, &content, tokenizer, &mut relevance, clock)?;
-            let maximum = if recall.is_some() { usize::MAX } else { 3 };
-            let chunks = descriptors
-                .into_iter()
-                .take(maximum)
-                .filter_map(|descriptor| {
-                    let part = ContentPart::from_chunk(document.clone(), descriptor).ok()?;
-                    ClassEgressFence::search_part(part, context.auth()).ok()
-                })
-                .collect();
-            hits.push(SearchHit {
-                card,
-                score: candidate.score,
-                chunks,
-            });
         }
         Ok((hits, truncated))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn finish_hits(
         &self,
         ctx: &SpaceContext,
         clock: &Clock,
         hits: Vec<SearchHit>,
-        recall: Option<Recall>,
+        top_k: usize,
+        delivery: QueryDelivery<'_>,
         chats: &mut Vec<ChatSearchHit>,
+        chat_overflow_witness: Option<(ChatThreadId, ThreadEntrySeq)>,
         mut visibility_head: SpaceSeq,
     ) -> Result<(Vec<SearchHit>, bool), PortError> {
-        if hits.is_empty() && chats.is_empty() {
+        if hits.is_empty() && chats.is_empty() && chat_overflow_witness.is_none() {
             return Ok((Vec::new(), false));
         }
         let ids: Vec<_> = hits
             .iter()
             .map(|hit| hit.card.document.provenance().reference().note_id.clone())
             .collect();
-        let keys: Vec<_> = chats
+        let mut keys: Vec<_> = chats
             .iter()
             .map(|chat| (chat.thread.clone(), chat.entry))
             .collect();
+        if let Some(witness) = &chat_overflow_witness
+            && !keys.contains(witness)
+        {
+            keys.push(witness.clone());
+        }
         let mut check_ctx = ctx.clone();
         let canonical = &self.services.deps.canonical;
         let (flags, chat_admission) = loop {
@@ -271,26 +611,42 @@ impl SearchEngine {
             .zip(flags)
             .filter_map(|(hit, ok)| ok.then_some(hit))
             .collect();
-        let truncated = recall.is_some_and(|recall| pack(&mut visible, recall.tokens));
-        let mut any_tainted = false;
+        let truncated = delivery
+            .recall
+            .is_some_and(|recall| pack(&mut visible, recall, delivery.recipient, top_k));
+        // Commit cross-space taint onto the caller's live auth ONLY for
+        // hits that survived live visibility and recall packing.
+        visible.retain(|hit| {
+            ClassEgressFence::search_metadata(hit.card.document.provenance().clone(), ctx.auth())
+                .is_ok()
+        });
+        let mut taint_mask = 0u32;
         chats.retain(|chat| {
-            if let Some(&tainted) = chat_admission
+            if let Some(&entry_mask) = chat_admission
                 .entries
                 .get(&(chat.thread.clone(), chat.entry))
             {
-                any_tainted |= tainted;
+                taint_mask |= entry_mask;
                 true
             } else {
                 false
             }
         });
-        if !chats.is_empty() {
-            ctx.auth()
-                .mark_chat_read_taint(&chat_admission.space, any_tainted);
+        let mut witness_truncated = false;
+        if let Some(witness) = &chat_overflow_witness
+            && let Some(&witness_mask) = chat_admission.entries.get(witness)
+        {
+            taint_mask |= witness_mask;
+            witness_truncated = true;
         }
-        Ok((visible, truncated))
+        if !chats.is_empty() || witness_truncated {
+            ctx.auth()
+                .mark_chat_read_taint_mask(&chat_admission.space, taint_mask);
+        }
+        Ok((visible, truncated || witness_truncated))
     }
 
+    #[allow(clippy::type_complexity)]
     pub(super) async fn search_chats(
         &self,
         ctx: &SpaceContext,
@@ -299,7 +655,14 @@ impl SearchEngine {
         snapshot: Arc<dyn StructuralSnapshot>,
         state: Arc<Published>,
         eligible: Arc<Eligible>,
-    ) -> Result<(Vec<ChatSearchHit>, bool), PortError> {
+    ) -> Result<
+        (
+            Vec<ChatSearchHit>,
+            bool,
+            Option<(ChatThreadId, ThreadEntrySeq)>,
+        ),
+        PortError,
+    > {
         let limit = usize::from(request.top_k.get());
         let mut page_size = (limit * 2).clamp(16, 200);
         let mut selected = Vec::with_capacity(limit + 1);
@@ -322,8 +685,15 @@ impl SearchEngine {
                     true,
                 )
                 .within(budget);
-                if let Some(viewer) = eligible_page.chat_viewer.as_ref() {
-                    filter = filter.visible_chats_for(viewer);
+                match &eligible_page.chat_access {
+                    super::EligibleChatAccess::None => return Ok((Vec::new(), None)),
+                    super::EligibleChatAccess::SpaceGroupOnly => {}
+                    super::EligibleChatAccess::SpaceGroupAndOwner(viewer) => {
+                        filter = filter.visible_chats_for(viewer);
+                    }
+                    super::EligibleChatAccess::KeeperLog { owner, thread } => {
+                        filter = filter.visible_keeper_log(owner, thread);
+                    }
                 }
                 state_page.lexical.chat_page(
                     &state_page.searcher,
@@ -383,10 +753,10 @@ impl SearchEngine {
             page_size = 200;
         }
         if selected.is_empty() {
-            return Ok((Vec::new(), page_capped));
+            return Ok((Vec::new(), page_capped, None));
         }
         context.budget = clock.remaining()?;
-        let (rows, truncated) = self
+        let (rows, _truncated, overflow_witness) = self
             .services
             .deps
             .carriers
@@ -407,8 +777,105 @@ impl SearchEngine {
                 })
             })
             .collect();
-        Ok((hits, truncated || page_capped))
+        Ok((hits, page_capped, overflow_witness))
     }
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn extract_hydrated_batch(
+    batch_items: Vec<(Candidate, NoteCard)>,
+    mut docs: HashMap<NoteId, Arc<ClassifiedDocument>>,
+    embedder: Option<&Embedder>,
+    mut relevance: ChunkRelevance,
+    hydrate_auth: &notarium_core::auth::EngineAuthContext,
+    space_id: &notarium_core::ids::SpaceId,
+    maximum: usize,
+    mut hydrated_bytes: usize,
+    max_hydrated_excerpt_bytes: usize,
+    prior_hits_empty: bool,
+    budget: SearchBudget<'_>,
+) -> Option<
+    Result<
+        (
+            Vec<(NoteCard, f64, Vec<SearchPart>)>,
+            ChunkRelevance,
+            usize,
+            bool,
+        ),
+        PortError,
+    >,
+> {
+    let fallback = RemoteConservativeTokenizerBudget::lexical_fallback();
+    let tokenizer: &dyn TokenizerBudget = embedder.map(Embedder::tokenizer).unwrap_or(&fallback);
+    let mut batch_hits = Vec::with_capacity(batch_items.len());
+    let mut truncated = false;
+    for (candidate, card) in batch_items {
+        if budget.cancellation.is_cancelled() || std::time::Instant::now() >= budget.deadline {
+            return None;
+        }
+        let Some(document) = docs.remove(&candidate.note) else {
+            continue;
+        };
+        if document.reference().note_id != candidate.note
+            || document.reference().space_id != *space_id
+            || document.revision() != card.document.provenance().revision()
+            || document.digest() != card.document.provenance().digest()
+        {
+            return Some(Err(internal("canonical_search_identity")));
+        }
+        let shared_metadata = Arc::new(document.metadata());
+        let owned_doc = Arc::try_unwrap(document).unwrap_or_else(|arc| (*arc).clone());
+        let Ok(content) = ClassEgressFence::search(owned_doc, hydrate_auth) else {
+            continue;
+        };
+        let descriptors = match hit_chunks(&candidate, &content, tokenizer, &mut relevance, budget)
+        {
+            Some(Ok(descriptors)) => descriptors,
+            Some(Err(err)) => return Some(Err(err)),
+            None => return None,
+        };
+        let mut chunks = Vec::new();
+        let mut hit_bytes = card.title.len().saturating_add(card.path.len());
+        let mut budget_hit = false;
+        let has_any_hit = !prior_hits_empty || !batch_hits.is_empty();
+        for descriptor in descriptors.into_iter().take(maximum) {
+            let Some(part) = ContentPart::from_chunk_shared(
+                content.provenance(),
+                Arc::clone(&shared_metadata),
+                descriptor,
+            )
+            .ok() else {
+                continue;
+            };
+            let Ok(search_part) = ClassEgressFence::search_part(part, hydrate_auth) else {
+                continue;
+            };
+            let next_bytes = hydrated_bytes
+                .saturating_add(hit_bytes)
+                .saturating_add(search_part.text().len());
+            if next_bytes > max_hydrated_excerpt_bytes && (has_any_hit || !chunks.is_empty()) {
+                truncated = true;
+                budget_hit = true;
+                break;
+            }
+            hit_bytes = hit_bytes.saturating_add(search_part.text().len());
+            chunks.push(search_part);
+        }
+        drop(content);
+        if (budget_hit && chunks.is_empty())
+            || (hydrated_bytes.saturating_add(hit_bytes) > max_hydrated_excerpt_bytes
+                && has_any_hit)
+        {
+            truncated = true;
+            break;
+        }
+        hydrated_bytes = hydrated_bytes.saturating_add(hit_bytes);
+        batch_hits.push((card, candidate.score, chunks));
+        if budget_hit {
+            break;
+        }
+    }
+    Some(Ok((batch_hits, relevance, hydrated_bytes, truncated)))
 }
 
 fn hit_chunks(
@@ -416,8 +883,8 @@ fn hit_chunks(
     content: &SearchContent,
     tokenizer: &dyn TokenizerBudget,
     relevance: &mut ChunkRelevance,
-    clock: &Clock,
-) -> Result<Vec<notarium_core::document::ChunkDescriptor>, PortError> {
+    budget: SearchBudget<'_>,
+) -> Option<Result<Vec<notarium_core::document::ChunkDescriptor>, PortError>> {
     let profile = tokenizer.profile();
     let mut seen = HashSet::new();
     let descriptors: Vec<_> = candidate
@@ -427,42 +894,117 @@ fn hit_chunks(
         .filter_map(|chunk| chunk.descriptor(content.text(), profile.clone()).ok())
         .collect();
     if !descriptors.is_empty() {
-        return Ok(descriptors);
+        return Some(Ok(descriptors));
     }
-    let chunks = chunks_for(content, tokenizer).or_else(|_| {
+    let chunks = match chunks_for(content, tokenizer).or_else(|_| {
         chunks_for(
             content,
             &RemoteConservativeTokenizerBudget::lexical_fallback(),
         )
-    })?;
+    }) {
+        Ok(chunks) => chunks,
+        Err(err) => return Some(Err(err.into())),
+    };
     if chunks.len() <= 1 || relevance.is_empty() {
-        return Ok(chunks);
+        return Some(Ok(chunks));
     }
     let mut ranked = Vec::with_capacity(chunks.len());
     for chunk in chunks {
-        clock.remaining()?;
+        if budget.cancellation.is_cancelled() || std::time::Instant::now() >= budget.deadline {
+            return None;
+        }
         ranked.push((Reverse(relevance.score(&chunk.text)), chunk));
     }
     ranked.sort_by_key(|(score, _)| *score);
-    Ok(ranked.into_iter().map(|(_, chunk)| chunk).collect())
+    Some(Ok(ranked.into_iter().map(|(_, chunk)| chunk).collect()))
 }
 
-fn pack(hits: &mut Vec<SearchHit>, tokens: u32) -> bool {
-    let had_chunks: Vec<bool> = hits.iter().map(|hit| !hit.chunks.is_empty()).collect();
-    let mut remaining = tokens;
+fn pack(
+    hits: &mut Vec<SearchHit>,
+    recall: Recall,
+    recipient: Option<&dyn notarium_core::ports::SearchRecipient>,
+    max_notes: usize,
+) -> bool {
+    let mut keep_title_only = vec![false; hits.len()];
+    let mut admitted_note = vec![false; hits.len()];
+    let mut remaining = recall.tokens;
+    let cap = recall.max_per_source.map_or(remaining, u32::from);
+    let max_note = recipient.and_then(notarium_core::ports::SearchRecipient::max_note_tokens);
+    let mut source_remaining = vec![cap; hits.len()];
+    let mut note_spent = vec![0u32; hits.len()];
     let mut selected: Vec<Vec<bool>> = hits
         .iter()
         .map(|hit| vec![false; hit.chunks.len()])
         .collect();
+    let framing = |hit: &SearchHit, first| {
+        recipient.map_or(0, |recipient| {
+            recipient.framing_tokens(&hit.card.document.provenance().reference().note_id, first)
+        })
+    };
+    let title_only_framing = |hit: &SearchHit| {
+        recipient.map_or(0, |recipient| {
+            recipient.title_only_framing_tokens(&hit.card.document.provenance().reference().note_id)
+        })
+    };
     let mut truncated = false;
-    for (hit, mask) in hits.iter().zip(&mut selected) {
-        if let Some(part) = hit.chunks.first() {
-            truncated |= !choose(part, &mut mask[0], &mut remaining);
+    let mut admitted_notes = 0usize;
+    for (((((hit, mask), source), spent), keep_title), is_admitted) in hits
+        .iter()
+        .zip(&mut selected)
+        .zip(&mut source_remaining)
+        .zip(&mut note_spent)
+        .zip(&mut keep_title_only)
+        .zip(&mut admitted_note)
+    {
+        if admitted_notes >= max_notes {
+            truncated = true;
+            continue;
+        }
+        if hit.chunks.is_empty() {
+            let frame = title_only_framing(hit);
+            if frame <= remaining && max_note.is_none_or(|limit| frame <= limit) {
+                remaining -= frame;
+                *spent = frame;
+                *keep_title = true;
+                *is_admitted = true;
+                admitted_notes += 1;
+            } else {
+                truncated = true;
+            }
+            continue;
+        }
+        let mut admitted = false;
+        for (idx, part) in hit.chunks.iter().enumerate() {
+            if choose(
+                part,
+                framing(hit, true),
+                &mut mask[idx],
+                &mut remaining,
+                source,
+                spent,
+                max_note,
+            ) {
+                admitted = true;
+                break;
+            }
+            truncated = true;
+        }
+        if admitted {
+            *is_admitted = true;
+            admitted_notes += 1;
+        } else {
+            truncated = true;
         }
     }
     let mut tail = Vec::new();
     for (note_rank, hit) in hits.iter().enumerate() {
-        for rank in 1..hit.chunks.len() {
+        if !admitted_note[note_rank] {
+            continue;
+        }
+        for (rank, &chosen) in selected[note_rank].iter().enumerate() {
+            if chosen {
+                continue;
+            }
             tail.push((hit.score / (rank + 1) as f64, note_rank, rank));
         }
     }
@@ -475,26 +1017,314 @@ fn pack(hits: &mut Vec<SearchHit>, tokens: u32) -> bool {
     for (_, note, rank) in tail {
         truncated |= !choose(
             &hits[note].chunks[rank],
+            framing(&hits[note], source_remaining[note] == cap),
             &mut selected[note][rank],
             &mut remaining,
+            &mut source_remaining[note],
+            &mut note_spent[note],
+            max_note,
         );
     }
     for (hit, mask) in hits.iter_mut().zip(selected) {
         let mut keep = mask.into_iter();
         hit.chunks.retain(|_| keep.next().unwrap_or(false));
     }
-    // Preserve title-only notes that started without chunks while dropping
-    // notes whose chunks were all excluded by the token budget.
-    let mut had = had_chunks.into_iter();
-    hits.retain(|hit| !had.next().unwrap_or(false) || !hit.chunks.is_empty());
+    // Preserve title-only notes admitted within the framing budget while
+    // dropping notes whose chunks or framing were excluded by the token budget.
+    let mut keep_title = keep_title_only.into_iter();
+    hits.retain(|hit| keep_title.next().unwrap_or(false) || !hit.chunks.is_empty());
     truncated
 }
 
-fn choose(chunk: &SearchPart, selected: &mut bool, remaining: &mut u32) -> bool {
-    let Some(remainder) = remaining.checked_sub(chunk.part().tokens()) else {
+fn choose(
+    chunk: &SearchPart,
+    framing: u32,
+    selected: &mut bool,
+    remaining: &mut u32,
+    source: &mut u32,
+    note_spent: &mut u32,
+    max_note: Option<u32>,
+) -> bool {
+    let cost = chunk.part().tokens();
+    let Some(charge) = cost.checked_add(framing) else {
         return false;
     };
-    *remaining = remainder;
+    let Some(next_note_spent) = note_spent.checked_add(charge) else {
+        return false;
+    };
+    if cost > *source
+        || charge > *remaining
+        || max_note.is_some_and(|limit| next_note_spent > limit)
+    {
+        return false;
+    }
+    *remaining -= charge;
+    *source -= cost;
+    *note_spent = next_note_spent;
     *selected = true;
     true
+}
+
+#[cfg(test)]
+mod pack_tests {
+    use super::*;
+    use notarium_core::{
+        auth::{
+            EngineAuthContext, ResourceFacts, Space, SpaceGrant, SpaceKind, SpaceLifecycle,
+            SpaceRole, VerifiedHuman,
+        },
+        classes::{ClassifiedMetadata, DocClass},
+        document::ChunkDescriptor,
+        ids::{ContentDigest, GrantId, ModelProfileId, PrincipalId, RevisionId, SpaceId},
+        model::{Lifecycle, NoteRef},
+        span::ByteSpan,
+    };
+    use std::collections::BTreeSet;
+
+    fn make_hit(tag: u8, score: f64, token_sizes: &[u32]) -> SearchHit {
+        let space_id = SpaceId::from_bytes([1; 16]);
+        let note_id = NoteId::from_bytes([tag; 16]);
+        let revision = RevisionId::from_bytes([tag; 16]);
+        let reference = NoteRef {
+            space_id: space_id.clone(),
+            note_id: note_id.clone(),
+        };
+        let facts = ResourceFacts {
+            space: Space {
+                id: space_id.clone(),
+                kind: SpaceKind::Personal,
+                lifecycle: SpaceLifecycle::Active,
+            },
+            class: DocClass::UserDoc,
+            project: None,
+            ancestor_folders: vec![],
+            folder_write_locked: false,
+            note: Some(note_id.clone()),
+        };
+        let content = "alpha beta gamma delta".to_owned();
+        let digest = ContentDigest::from_bytes(*blake3::hash(content.as_bytes()).as_bytes());
+        let doc = Arc::new(
+            ClassifiedDocument::from_canonical(
+                reference.clone(),
+                revision.clone(),
+                facts.clone(),
+                Lifecycle::Active,
+                content,
+                digest,
+            )
+            .unwrap(),
+        );
+        let meta = ClassifiedMetadata::from_canonical(
+            reference,
+            revision,
+            facts,
+            Lifecycle::Active,
+            digest,
+        )
+        .unwrap();
+        let auth = EngineAuthContext::for_human(VerifiedHuman::attest(
+            PrincipalId::from_bytes([9; 16]),
+            GrantId::from_bytes([9; 16]),
+            BTreeMap::from([(
+                space_id,
+                SpaceGrant {
+                    role: SpaceRole::Owner,
+                    read_classes: BTreeSet::from([DocClass::UserDoc]),
+                    write_classes: BTreeSet::from([DocClass::UserDoc]),
+                    project_root: None,
+                },
+            )]),
+            false,
+        ));
+        let card = NoteCard {
+            document: ClassEgressFence::search_metadata(meta, &auth).unwrap(),
+            title: format!("Note {tag}"),
+            path: format!("note-{tag}"),
+            preview: String::new(),
+        };
+        let model = ModelProfileId::from_bytes([1; 16]);
+        let chunks = token_sizes
+            .iter()
+            .enumerate()
+            .map(|(idx, &tokens)| {
+                let part = ContentPart::from_chunk(
+                    doc.clone(),
+                    ChunkDescriptor {
+                        source: digest,
+                        model: model.clone(),
+                        key: ContentDigest::from_bytes([tag.wrapping_add(idx as u8); 32]),
+                        tokens,
+                        text: "alpha".into(),
+                        context: vec![],
+                        spans: vec![ByteSpan::new(0, 5).unwrap()],
+                    },
+                )
+                .unwrap();
+                ClassEgressFence::search_part(part, &auth).unwrap()
+            })
+            .collect();
+        SearchHit {
+            card,
+            score,
+            chunks,
+        }
+    }
+
+    #[test]
+    fn pack_pass_one_scans_past_oversized_lead_chunk_and_preserves_title_only_hit() {
+        let mut hits = vec![
+            make_hit(1, 10.0, &[160]),
+            make_hit(2, 9.0, &[180, 40]),
+            make_hit(3, 8.0, &[]),
+        ];
+        let truncated = pack(
+            &mut hits,
+            Recall {
+                graph_depth: 1,
+                tokens: 210,
+                max_per_source: Some(200),
+            },
+            None,
+            usize::MAX,
+        );
+        assert!(truncated);
+        assert_eq!(
+            hits.len(),
+            3,
+            "title-only hit and fallback chunk hit must survive"
+        );
+        assert_eq!(hits[0].chunks.len(), 1);
+        assert_eq!(hits[0].chunks[0].part().tokens(), 160);
+        assert_eq!(hits[1].chunks.len(), 1);
+        assert_eq!(
+            hits[1].chunks[0].part().tokens(),
+            40,
+            "Pass 1 must admit second chunk when lead chunk exceeds remaining budget"
+        );
+        assert!(hits[2].chunks.is_empty());
+    }
+
+    #[test]
+    fn pack_pass_one_enforces_framing_budget_on_title_only_hits() {
+        struct FixedFraming(u32);
+        impl notarium_core::ports::SearchRecipient for FixedFraming {
+            fn admit<'a>(
+                &'a self,
+                _card: &'a notarium_core::classes::ClassifiedMetadata,
+            ) -> notarium_core::ports::PortFuture<'a, bool> {
+                Box::pin(async { Ok(true) })
+            }
+            fn framing_tokens(&self, _note: &NoteId, _first_chunk: bool) -> u32 {
+                self.0
+            }
+        }
+
+        let mut hits = vec![
+            make_hit(11, 10.0, &[]),
+            make_hit(12, 9.0, &[]),
+            make_hit(13, 8.0, &[]),
+        ];
+        let recipient = FixedFraming(10);
+        let truncated = pack(
+            &mut hits,
+            Recall {
+                graph_depth: 1,
+                tokens: 25,
+                max_per_source: None,
+            },
+            Some(&recipient),
+            usize::MAX,
+        );
+        assert!(truncated, "3rd title-only hit exceeds framing token budget");
+        assert_eq!(
+            hits.len(),
+            2,
+            "only title-only hits fitting framing token budget must survive"
+        );
+
+        // Skipping an oversized lead hit must still admit the next eligible hit up to max_notes.
+        let mut recall_hits = vec![make_hit(21, 10.0, &[300]), make_hit(22, 9.0, &[80, 70])];
+        let recall_trunc = pack(
+            &mut recall_hits,
+            Recall {
+                graph_depth: 1,
+                tokens: 200,
+                max_per_source: Some(200),
+            },
+            None,
+            1,
+        );
+        assert!(recall_trunc);
+        assert_eq!(recall_hits.len(), 1);
+        assert_eq!(
+            recall_hits[0]
+                .card
+                .document
+                .provenance()
+                .reference()
+                .note_id,
+            NoteId::from_bytes([22; 16])
+        );
+        assert_eq!(recall_hits[0].chunks.len(), 2);
+    }
+
+    #[test]
+    fn pack_respects_max_note_tokens_with_framing_across_multi_space_budget() {
+        struct MultiSpaceFraming {
+            first: u32,
+            tail: u32,
+            budget: u32,
+        }
+        impl notarium_core::ports::SearchRecipient for MultiSpaceFraming {
+            fn admit<'a>(
+                &'a self,
+                _card: &'a notarium_core::classes::ClassifiedMetadata,
+            ) -> notarium_core::ports::PortFuture<'a, bool> {
+                Box::pin(async { Ok(true) })
+            }
+            fn framing_tokens(&self, _note: &NoteId, first_chunk: bool) -> u32 {
+                if first_chunk { self.first } else { self.tail }
+            }
+            fn max_note_tokens(&self) -> Option<u32> {
+                Some(self.budget)
+            }
+        }
+
+        // Caller budget is 40 tokens, framing(first) = 32, framing(tail) = 2.
+        // Local multi-Space recall opens `tokens = 131_072`, `max_per_source = 40`,
+        // `max_notes = 1`.
+        // Hit 31 (`[30]`) fits `max_per_source=40` alone but `30 + 32 = 62 > 40` and
+        // MUST NOT consume the single `max_notes` slot.
+        // Hit 32 (`[35, 6, 5]`) skips `35` (`35 + 32 > 40`), admits `6` (`6 + 32 = 38 <= 40`),
+        // and skips secondary `5` (`38 + (5 + 2) = 45 > 40`).
+        let mut hits = vec![
+            make_hit(31, 10.0, &[30]),
+            make_hit(32, 9.0, &[35, 6, 5]),
+            make_hit(33, 8.0, &[5]),
+        ];
+        let recipient = MultiSpaceFraming {
+            first: 32,
+            tail: 2,
+            budget: 40,
+        };
+        let truncated = pack(
+            &mut hits,
+            Recall {
+                graph_depth: 1,
+                tokens: 131_072,
+                max_per_source: Some(40),
+            },
+            Some(&recipient),
+            1,
+        );
+        assert!(truncated);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(
+            hits[0].card.document.provenance().reference().note_id,
+            NoteId::from_bytes([32; 16]),
+            "oversized hit 31 must not crowd out hit 32 that fits after framing"
+        );
+        assert_eq!(hits[0].chunks.len(), 1);
+        assert_eq!(hits[0].chunks[0].part().tokens(), 6);
+    }
 }

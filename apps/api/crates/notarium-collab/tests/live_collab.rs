@@ -873,6 +873,7 @@ async fn revocation_overrides_queued_policy_output(
     hub.revoke(
         &maintenance_ctx(ServicePurpose::Revocation),
         &RevocationSelector::Principal(principal),
+        1,
         RevocationReason::Logout,
     )
     .await
@@ -912,6 +913,7 @@ async fn policy_edges(store: &CanonicalStore) {
                 mutation(
                     &owner,
                     CreateNote {
+                        folder_page: false,
                         note: note.clone(),
                         parent: None,
                         slug: format!("non-collaborative-{seed}"),

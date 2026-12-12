@@ -5,6 +5,7 @@ use notarium_core::{
     error::ValidationReason,
     patch::{CarrierEditOrigin, CarrierPatchPlan},
     span::ByteSpan,
+    value::YamlValue,
 };
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use std::collections::BTreeMap;
@@ -27,6 +28,38 @@ pub struct MarkdownAnalysis {
     pub fences: Vec<FencedBlock>,
     pub text_ranges: Vec<ByteSpan>,
     pub blocks: Vec<ByteSpan>,
+}
+
+impl MarkdownAnalysis {
+    pub fn leading_h1(&self, source: &str, body: ByteSpan) -> Option<&Heading> {
+        let heading = self.headings.first()?;
+        let prefix = source.get(body.start()..heading.heading_span.start())?;
+        (heading.level == 1 && heading.containers.is_empty() && prefix.trim().is_empty())
+            .then_some(heading)
+    }
+}
+
+/// Select the title stored in note metadata. Missing or blank titles fall
+/// back to the portable slug. Other headings remain ordinary document text.
+pub fn note_title<'a>(
+    fields: Option<&'a BTreeMap<String, YamlValue>>,
+    headings: &'a [Heading],
+) -> DomainResult<Option<&'a str>> {
+    let explicit = match fields.and_then(|fields| fields.get("title")) {
+        Some(YamlValue::String(value)) => Some(value.trim()).filter(|s| !s.is_empty()),
+        _ => None,
+    };
+    let title = explicit.or_else(|| {
+        headings
+            .iter()
+            .find(|heading| heading.level == 1)
+            .map(|heading| heading.title.trim())
+            .filter(|s| !s.is_empty())
+    });
+    if title.is_some_and(|s| s.len() > MAX_NOTE_TITLE_BYTES) {
+        return Err(DomainError::validation(ValidationReason::TitleTooLong));
+    }
+    Ok(title)
 }
 
 pub fn analyze(source: &str, body: ByteSpan) -> DomainResult<MarkdownAnalysis> {
@@ -115,7 +148,16 @@ pub fn analyze(source: &str, body: ByteSpan) -> DomainResult<MarkdownAnalysis> {
                     fence.content_end = span.end();
                     // CommonMark can synthesize spaces for a partially consumed
                     // tab. Keep them readable but never invent a writable offset.
-                    if value.as_ref() == span.slice(source)? {
+                    // CommonMark also normalizes single-byte bare CR line endings
+                    // to LF inside fenced code blocks, preserving exact byte offsets.
+                    let raw_slice = span.slice(source)?;
+                    let writable = value.len() == raw_slice.len()
+                        && value
+                            .as_bytes()
+                            .iter()
+                            .zip(raw_slice.as_bytes())
+                            .all(|(&v, &r)| v == r || (v == b'\n' && r == b'\r'));
+                    if writable {
                         fence
                             .lines
                             .push((ByteSpan::new(start, fence.text.len())?, span));
@@ -227,13 +269,14 @@ fn finish_fence(source: &str, fence: &mut FencedBlock) -> DomainResult<()> {
     let raw = fence.span.slice(source)?;
     let marker = raw.as_bytes()[0];
     let count = raw.bytes().take_while(|b| *b == marker).count();
-    let last_start = line_start(source, fence.span.end());
+    let trimmed_end = fence.span.start() + crate::lines::strip_ending(raw).len();
+    let last_start = line_start(source, trimmed_end);
     if last_start <= fence.span.start() {
         return Ok(());
     }
     // A real closing marker has no Text event. For an unclosed fence the parser
     // includes the candidate marker in its logical content, including EOF lines.
-    let candidate = source[last_start..fence.span.end()].trim_start_matches([' ', '\t', '>']);
+    let candidate = source[last_start..trimmed_end].trim_start_matches([' ', '\t', '>']);
     let candidate = candidate.trim_end_matches([' ', '\t']);
     if fence.content_end <= last_start
         && candidate.len() >= count
@@ -273,11 +316,7 @@ pub fn replace_section(
     } else {
         continuation_prefix(source, selected.heading_span.start())?
     };
-    let mut text = String::new();
-    for line in crate::lines::with_endings(replacement) {
-        text.push_str(&prefix);
-        text.push_str(line);
-    }
+    let mut text = crate::lines::prefixed(replacement, &prefix, true, MAX_BLOB_BYTES)?;
     if !text.is_empty() && !source[..selected.section_span.start()].ends_with(['\r', '\n']) {
         // An EOF heading may have no terminal line break. Inserting its body
         // still needs a separator, even though the original section was empty.
@@ -327,4 +366,28 @@ fn is_setext(source: &str, heading: &Heading) -> bool {
     let hashes = line.bytes().take_while(|b| *b == b'#').count();
     !(1..=6).contains(&hashes)
         || !line[hashes..].starts_with([' ', '\t', '\r', '\n']) && hashes != line.len()
+}
+
+#[cfg(test)]
+#[test]
+fn note_title_limits_only_the_selected_text() {
+    let at_limit = "界".repeat(MAX_NOTE_TITLE_BYTES / 3) + "a";
+    let over = format!("{at_limit}b");
+    let check = |source: &str| {
+        let header =
+            crate::frontmatter::analyze(source, notarium_core::classes::DocClass::UserDoc)?;
+        let md = analyze(source, header.carrier.body)?;
+        note_title(header.fields.as_ref(), &md.headings).map(|_| ())
+    };
+    let error = Err(DomainError::validation(ValidationReason::TitleTooLong));
+    assert_eq!(check(&format!("# **{at_limit}**\n")), Ok(()));
+    assert_eq!(
+        check(&format!("---\ntitle: '  {at_limit}  '\n---\n# {over}")),
+        Ok(())
+    );
+    assert_eq!(check(&format!("---\ntitle: {over}\n---\n# first")), error);
+    assert_eq!(check(&format!("---\ntitle: ' '\n---\n{over}\n===")), error);
+    assert_eq!(check(&format!("## short\n# {over}")), error);
+    assert_eq!(check(&format!("# first\n# {over}")), Ok(()));
+    assert_eq!(check(&over), Ok(()));
 }

@@ -13,10 +13,17 @@ use std::{
 use notarium_canonical::{CanonicalStore, CollabRoomState, CollabSessionRecord, RoomWalEntry};
 use notarium_core::{
     DomainError,
+    auth::AuthenticatedCredential,
     error::{CommitEffect, PortError, ValidationReason},
-    ids::{LeaseEpoch, LineageEpoch, NoteId},
+    ids::{
+        AuthSessionId, CredentialTokenId, GrantId, LeaseEpoch, LineageEpoch, NoteId, OAuthFamilyId,
+        OAuthGrantId, PrincipalId, SpaceId,
+    },
     model::HistoryScope,
-    ports::{CallBudget, Cancellation, InterceptedMutation, InterceptionResult, SpaceContext},
+    ports::{
+        AuthorityVersion, CallBudget, Cancellation, InterceptedMutation, InterceptionResult,
+        RevocationSelector, SpaceContext,
+    },
 };
 use tokio::{
     sync::{Notify, mpsc, oneshot, watch},
@@ -38,6 +45,8 @@ use crate::{
 use persistence::{PendingUpdate, PreparedRoom, invalid_state};
 
 pub(crate) use persistence::recover_fenced;
+#[cfg(test)]
+pub(crate) use persistence::{BeforeRecoverCloseHook, recover_fenced_with_hook};
 
 const MAILBOX_CAPACITY: usize = 32;
 const WAL_GROUP_SIZE: usize = 64;
@@ -60,6 +69,13 @@ pub(crate) enum InterceptReply {
     RoomClosingNotStarted(Box<InterceptedMutation>),
 }
 
+pub(crate) use mutations::is_fatal_room_metadata_error;
+
+pub(crate) enum ControlReply {
+    Settled(Result<(), PortError>),
+    RoomClosingNotStarted,
+}
+
 pub(crate) enum RoomCommand {
     Join {
         id: u64,
@@ -80,12 +96,164 @@ pub(crate) enum RoomCommand {
     },
     Revoked {
         close: bool,
-        reply: oneshot::Sender<Result<(), PortError>>,
+        reply: oneshot::Sender<ControlReply>,
     },
     Shutdown {
         budget: CallBudget,
-        reply: oneshot::Sender<Result<(), PortError>>,
+        reply: oneshot::Sender<ControlReply>,
     },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub(crate) enum EvictedCredential {
+    None,
+    Session(AuthSessionId),
+    Pat(String),
+    OAuth {
+        token: CredentialTokenId,
+        grant: OAuthGrantId,
+        family: Option<OAuthFamilyId>,
+    },
+}
+
+/// Compact deduplicated snapshot of the revocation-matching fields for an
+/// evicted peer, avoiding `SpaceContext` cloning and `O(N^2)` eviction scans.
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub(crate) struct EvictedPeerScope {
+    pub space_id: SpaceId,
+    pub principal: PrincipalId,
+    pub grant: GrantId,
+    pub credential: EvictedCredential,
+    pub principal_version: AuthorityVersion,
+    pub space_admission_epoch: AuthorityVersion,
+}
+
+impl EvictedPeerScope {
+    pub(crate) fn from_context(ctx: &SpaceContext) -> Self {
+        let auth = ctx.auth();
+        let space_id = ctx.scope().space_id.clone();
+        let credential = match auth.credential() {
+            Some(AuthenticatedCredential::Session(id)) => EvictedCredential::Session(id.clone()),
+            Some(AuthenticatedCredential::Pat(token)) => {
+                EvictedCredential::Pat(token.as_str().to_owned())
+            }
+            Some(AuthenticatedCredential::OAuth {
+                token,
+                grant,
+                family,
+            }) => EvictedCredential::OAuth {
+                token: token.clone(),
+                grant: grant.clone(),
+                family: family.clone(),
+            },
+            _ => EvictedCredential::None,
+        };
+        Self {
+            space_admission_epoch: auth.space_admission_epoch(&space_id),
+            space_id,
+            principal: auth.principal().clone(),
+            grant: auth.grant().clone(),
+            credential,
+            principal_version: auth.principal_version(),
+        }
+    }
+
+    pub(crate) fn matches_selector_versioned(
+        &self,
+        selector: &RevocationSelector,
+        authority_version: AuthorityVersion,
+    ) -> bool {
+        let observed = match selector {
+            RevocationSelector::Space(space) if space == &self.space_id => {
+                Some(self.space_admission_epoch)
+            }
+            RevocationSelector::Principal(principal) if principal == &self.principal => {
+                Some(self.principal_version)
+            }
+            RevocationSelector::Grant(grant) if grant == &self.grant => Some(0),
+            RevocationSelector::Membership { space, principal }
+                if space == &self.space_id && principal == &self.principal =>
+            {
+                Some(self.space_admission_epoch)
+            }
+            RevocationSelector::Session(session) if matches!(&self.credential, EvictedCredential::Session(id) if id == session) => {
+                Some(0)
+            }
+            RevocationSelector::Credential(id) if matches!(&self.credential, EvictedCredential::Pat(token) if token == id.as_str()) => {
+                Some(0)
+            }
+            RevocationSelector::OAuthAccess(id) if matches!(&self.credential, EvictedCredential::OAuth { token, .. } if token == id) => {
+                Some(0)
+            }
+            RevocationSelector::OAuthGrant(id) if matches!(&self.credential, EvictedCredential::OAuth { grant, .. } if grant == id) => {
+                Some(0)
+            }
+            RevocationSelector::OAuthFamily(id) if matches!(&self.credential, EvictedCredential::OAuth { family: Some(family), .. } if family == id) => {
+                Some(0)
+            }
+            _ => None,
+        };
+        observed.is_some_and(|version| version < authority_version)
+    }
+}
+
+pub(crate) const MAX_TRACKED_POLICY_EVICTIONS: usize = 128;
+
+#[derive(Default)]
+pub(crate) struct BoundedPolicyEvictions {
+    scopes: HashMap<EvictedPeerScope, u64>,
+    overflow_gen: u64,
+}
+
+impl BoundedPolicyEvictions {
+    pub(crate) fn record(&mut self, evicted: EvictedPeerScope, eviction_gen: u64) {
+        if let Some(existing) = self.scopes.get_mut(&evicted) {
+            *existing = (*existing).max(eviction_gen);
+        } else if self.scopes.len() < MAX_TRACKED_POLICY_EVICTIONS {
+            self.scopes.insert(evicted, eviction_gen);
+        } else {
+            self.overflow_gen = self.overflow_gen.max(eviction_gen);
+        }
+    }
+
+    pub(crate) fn matching_gen<F>(&self, settled: u64, mut predicate: F) -> Option<u64>
+    where
+        F: FnMut(&EvictedPeerScope) -> bool,
+    {
+        let matched = self
+            .scopes
+            .iter()
+            .filter(|(scope, entry_gen)| **entry_gen > settled && predicate(scope))
+            .map(|(_, entry_gen)| *entry_gen)
+            .max();
+        let overflow = (self.overflow_gen > settled).then_some(self.overflow_gen);
+        matched.into_iter().chain(overflow).max()
+    }
+
+    pub(crate) fn unsettled_snapshot(
+        &self,
+        settled: u64,
+    ) -> (std::collections::HashSet<EvictedPeerScope>, bool) {
+        let scopes = self
+            .scopes
+            .iter()
+            .filter(|(_, entry_gen)| **entry_gen > settled)
+            .map(|(scope, _)| scope.clone())
+            .collect();
+        (scopes, self.overflow_gen > settled)
+    }
+
+    pub(crate) fn prune_settled(&mut self, cur_settled: u64) {
+        self.scopes.retain(|_, entry_gen| *entry_gen > cur_settled);
+        if self.overflow_gen <= cur_settled {
+            self.overflow_gen = 0;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tracked_len(&self) -> usize {
+        self.scopes.len()
+    }
 }
 
 #[derive(Clone)]
@@ -100,9 +268,86 @@ pub(crate) struct RoomHandle {
     last_self_seq: Arc<AtomicU64>,
     pending_note_seq: Arc<AtomicU64>,
     pending_broad_change: Arc<AtomicBool>,
+    policy_eviction_requested: Arc<AtomicU64>,
+    policy_eviction_settled: Arc<AtomicU64>,
+    policy_evicted_scopes: Arc<std::sync::Mutex<BoundedPolicyEvictions>>,
+    opening_space_epoch: AuthorityVersion,
 }
 
 impl RoomHandle {
+    pub fn opening_space_epoch(&self) -> AuthorityVersion {
+        self.opening_space_epoch
+    }
+
+    pub fn record_policy_eviction(&self, evicted: EvictedPeerScope) -> u64 {
+        let eviction_gen = self
+            .policy_eviction_requested
+            .fetch_add(1, Ordering::AcqRel)
+            .saturating_add(1);
+        let mut scopes = self
+            .policy_evicted_scopes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let settled = self.policy_eviction_settled.load(Ordering::Acquire);
+        if eviction_gen > settled {
+            scopes.record(evicted, eviction_gen);
+        }
+        eviction_gen
+    }
+
+    pub fn policy_eviction_matching<F>(&self, predicate: F) -> Option<u64>
+    where
+        F: FnMut(&EvictedPeerScope) -> bool,
+    {
+        let settled = self.policy_eviction_settled.load(Ordering::Acquire);
+        let req = self.policy_eviction_requested.load(Ordering::Acquire);
+        if req <= settled {
+            return None;
+        }
+        let scopes = self
+            .policy_evicted_scopes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        scopes.matching_gen(settled, predicate)
+    }
+
+    pub fn unsettled_policy_evictions(
+        &self,
+    ) -> (std::collections::HashSet<EvictedPeerScope>, bool) {
+        let settled = self.policy_eviction_settled.load(Ordering::Acquire);
+        let req = self.policy_eviction_requested.load(Ordering::Acquire);
+        if req <= settled {
+            return (std::collections::HashSet::new(), false);
+        }
+        let scopes = self
+            .policy_evicted_scopes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        scopes.unsettled_snapshot(settled)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tracked_policy_eviction_len(&self) -> usize {
+        self.policy_evicted_scopes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .tracked_len()
+    }
+
+    pub fn mark_policy_eviction_settled(&self, seen_gen: u64) {
+        if seen_gen != 0 {
+            let prev = self
+                .policy_eviction_settled
+                .fetch_max(seen_gen, Ordering::AcqRel);
+            let cur_settled = prev.max(seen_gen);
+            let mut scopes = self
+                .policy_evicted_scopes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            scopes.prune_settled(cur_settled);
+        }
+    }
+
     pub fn scope(&self) -> &HistoryScope {
         &self.lease.scope
     }
@@ -200,8 +445,9 @@ impl RoomHandle {
             return Ok(false);
         }
         match received.await {
-            Ok(Ok(())) => Ok(true),
-            Ok(Err(error)) => Err(error),
+            Ok(ControlReply::Settled(Ok(()))) => Ok(true),
+            Ok(ControlReply::RoomClosingNotStarted) => Ok(false),
+            Ok(ControlReply::Settled(Err(error))) => Err(error),
             Err(_) => Err(operation_error(
                 b"collab_revocation_room_stopped",
                 CommitEffect::Unknown,
@@ -220,13 +466,29 @@ impl RoomHandle {
             return Ok(false);
         }
         match received.await {
-            Ok(Ok(())) => Ok(true),
-            Ok(Err(error)) => Err(error),
+            Ok(ControlReply::Settled(Ok(()))) => Ok(true),
+            Ok(ControlReply::RoomClosingNotStarted) => Ok(false),
+            Ok(ControlReply::Settled(Err(error))) => Err(error),
             Err(_) => Err(operation_error(
                 b"collab_shutdown_room_stopped",
                 CommitEffect::Unknown,
             )),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn try_send(
+        &self,
+        command: RoomCommand,
+    ) -> Result<(), mpsc::error::TrySendError<RoomCommand>> {
+        self.commands.try_send(command)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn reserve_for_test(
+        &self,
+    ) -> Result<mpsc::Permit<'_, RoomCommand>, mpsc::error::SendError<()>> {
+        self.commands.reserve().await
     }
 
     #[cfg(test)]
@@ -252,6 +514,12 @@ impl RoomHandle {
             last_self_seq: Arc::new(AtomicU64::new(0)),
             pending_note_seq: Arc::new(AtomicU64::new(0)),
             pending_broad_change: Arc::new(AtomicBool::new(false)),
+            policy_eviction_requested: Arc::new(AtomicU64::new(0)),
+            policy_eviction_settled: Arc::new(AtomicU64::new(0)),
+            policy_evicted_scopes: Arc::new(std::sync::Mutex::new(
+                BoundedPolicyEvictions::default(),
+            )),
+            opening_space_epoch: 0,
         }
     }
 }
@@ -290,6 +558,9 @@ pub(crate) struct Room {
     lease: Arc<RoomLease>,
     slug: watch::Sender<String>,
     last_self_seq: Arc<AtomicU64>,
+    policy_eviction_requested: Arc<AtomicU64>,
+    policy_eviction_settled: Arc<AtomicU64>,
+    policy_evicted_scopes: Arc<std::sync::Mutex<BoundedPolicyEvictions>>,
     twin: TwinDoc,
     carrier: RoomCarrierState,
     last_seq: u64,
@@ -310,6 +581,7 @@ impl Room {
         slug: String,
         record: CollabSessionRecord,
         prepared: PreparedRoom,
+        opening_space_epoch: AuthorityVersion,
         capacity: tokio::sync::OwnedSemaphorePermit,
         space_capacity: crate::hub::SpaceRoomPermit,
     ) -> RoomHandle {
@@ -323,6 +595,10 @@ impl Room {
         let (commands, receiver) = mpsc::channel(MAILBOX_CAPACITY);
         let (slug, file) = watch::channel(slug);
         let last_self_seq = Arc::new(AtomicU64::new(record.updated_seq.get()));
+        let policy_eviction_requested = Arc::new(AtomicU64::new(0));
+        let policy_eviction_settled = Arc::new(AtomicU64::new(0));
+        let policy_evicted_scopes =
+            Arc::new(std::sync::Mutex::new(BoundedPolicyEvictions::default()));
         let handle = RoomHandle {
             lease: lease.clone(),
             commands,
@@ -334,6 +610,10 @@ impl Room {
             last_self_seq: Arc::clone(&last_self_seq),
             pending_note_seq: Arc::new(AtomicU64::new(0)),
             pending_broad_change: Arc::new(AtomicBool::new(false)),
+            policy_eviction_requested: Arc::clone(&policy_eviction_requested),
+            policy_eviction_settled: Arc::clone(&policy_eviction_settled),
+            policy_evicted_scopes: Arc::clone(&policy_evicted_scopes),
+            opening_space_epoch,
         };
         let dirty = record.carrier_dirty.then(Instant::now);
         let room = Self {
@@ -343,6 +623,9 @@ impl Room {
             lease,
             slug,
             last_self_seq,
+            policy_eviction_requested,
+            policy_eviction_settled,
+            policy_evicted_scopes,
             twin: prepared.twin,
             carrier: prepared.carrier,
             last_seq: 0,
@@ -372,10 +655,17 @@ impl Room {
             {
                 let mut room = room;
                 let result = room.run(receiver, &lifecycle, shutdown).await;
-                stop.settled = result.is_ok();
+                // A `HistoryIncarnationMismatch` exit proves canonical storage already
+                // rotated this Space to a newer incarnation, so the retired room has no
+                // recoverable unsettled state on the old incarnation.
+                stop.settled = result.is_ok() || result.as_ref().is_err_and(scope_has_changed);
+                let close = match &result {
+                    Ok(()) => SessionClose::POLICY,
+                    Err(error) => crate::session::close_for_auth_error(error),
+                };
                 for peer in room.peers.values() {
                     if !peer.outbound.guard.stopped().is_cancelled() {
-                        peer.outbound.guard.close(SessionClose::POLICY);
+                        peer.outbound.guard.close(close);
                     }
                 }
                 if let Err(error) = result {
@@ -418,14 +708,15 @@ impl Room {
         )
     }
 
-    /// Close the mailbox before shutting down and reply cleanly to buffered
-    /// commands so intercepted callers fall back to the closed-room path
-    /// instead of receiving `CommitEffect::Unknown`.
-    fn drain_on_close(
+    /// Close the mailbox before shutting down and drain every buffered command
+    /// (including senders that already reserved a Tokio `mpsc` permit before
+    /// `close()`), replying cleanly so unstarted callers fall back to the
+    /// closed-room path instead of receiving `CommitEffect::Unknown`.
+    async fn drain_on_close(
         &mut self,
         commands: &mut mpsc::Receiver<RoomCommand>,
         pending_cmd: Option<RoomCommand>,
-    ) -> Vec<oneshot::Sender<Result<(), PortError>>> {
+    ) -> Vec<oneshot::Sender<ControlReply>> {
         commands.close();
         let mut waiters = Vec::new();
         let mut handle = |cmd: RoomCommand| match cmd {
@@ -443,7 +734,7 @@ impl Room {
         if let Some(cmd) = pending_cmd {
             handle(cmd);
         }
-        while let Ok(cmd) = commands.try_recv() {
+        while let Some(cmd) = commands.recv().await {
             handle(cmd);
         }
         waiters
@@ -460,9 +751,15 @@ impl Room {
             .run_loop(&mut commands, &mut next_command, handle, shutdown)
             .await;
         // Drain any remaining buffered commands on every exit path (including
-        // error exits) so queued unstarted `Intercept` mutations receive
-        // `RoomClosingNotStarted` instead of spurious `CommitEffect::Unknown`.
-        let _ = self.drain_on_close(&mut commands, next_command.take());
+        // error exits) so queued unstarted `Intercept`/`Revoked`/`Shutdown`
+        // callers fall back to the closed-room path instead of observing
+        // spurious `CommitEffect::Unknown`.
+        for waiter in self
+            .drain_on_close(&mut commands, next_command.take())
+            .await
+        {
+            let _ = waiter.send(ControlReply::RoomClosingNotStarted);
+        }
         result
     }
 
@@ -495,29 +792,21 @@ impl Room {
                         continue;
                     }
                     () = handle.peers_changed.notified() => {
-                        let revoke_watermark =
-                            self.hub.upgrade().map(|hub| hub.current_revoke_seq());
+                        let eviction_gen = self.policy_eviction_requested.load(Ordering::Acquire);
                         if self.reap_peers() {
                             self.carrier.last_writer_auth = None;
                             self.carrier.last_writer_peer = None;
                             self.checkpoint(&self.budget()).await?;
-                        } else if self.first_dirty.is_none()
-                            && let Some(watermark) = revoke_watermark
-                        {
-                            self.prune_settled_revocations(watermark);
+                        } else if self.first_dirty.is_none() && eviction_gen != 0 {
+                            self.advance_policy_eviction_settled(eviction_gen);
                         }
                         continue;
                     }
                     () = wait_for(unload_at) => {
-                        let waiters = self.drain_on_close(commands, None);
+                        let waiters = self.drain_on_close(commands, None).await;
                         let res = self.close(&self.budget()).await;
                         for waiter in waiters {
-                            let _ = waiter.send(res.as_ref().copied().map_err(|_| {
-                                operation_error(
-                                    b"collab_idle_close_failed",
-                                    CommitEffect::Unknown,
-                                )
-                            }));
+                            let _ = waiter.send(ControlReply::Settled(res.clone()));
                         }
                         res?;
                         return Ok(());
@@ -541,8 +830,11 @@ impl Room {
                     reply,
                     deadline,
                 } => {
-                    let outcome = self.join(id, *ctx, role, outbound, deadline).await;
+                    let (outcome, fatal) = self.join(id, *ctx, role, outbound, deadline).await;
                     let _ = reply.send(outcome);
+                    if let Some(error) = fatal {
+                        return Err(error);
+                    }
                 }
                 RoomCommand::Frame { id, frame } => {
                     let mut batch = Vec::new();
@@ -596,12 +888,9 @@ impl Room {
                     request.context.budget.remaining =
                         deadline.saturating_duration_since(Instant::now());
                     let outcome = self.intercept_command(*request).await;
-                    let _ = reply.send(InterceptReply::Result(outcome.reply));
-                    if outcome.poison_room {
-                        return Err(operation_error(
-                            b"collab_command_unresolved",
-                            CommitEffect::Unknown,
-                        ));
+                    let _ = reply.send(outcome.reply);
+                    if let Some(error) = outcome.fatal {
+                        return Err(error);
                     }
                 }
                 RoomCommand::Revoked { close, reply } => {
@@ -612,7 +901,7 @@ impl Room {
                         for peer in self.peers.values() {
                             peer.outbound.guard.close(SessionClose::POLICY);
                         }
-                        self.drain_on_close(commands, next_command.take())
+                        self.drain_on_close(commands, next_command.take()).await
                     } else {
                         Vec::new()
                     };
@@ -621,23 +910,16 @@ impl Room {
                     } else {
                         self.checkpoint(&self.budget()).await
                     };
-                    let failed = result.is_err();
-                    let _ = reply.send(result);
+                    let fatal = result.as_ref().err().cloned();
+                    let _ = reply.send(ControlReply::Settled(result));
                     for waiter in waiters {
-                        let _ = waiter.send(if failed {
-                            Err(operation_error(
-                                b"collab_revocation_checkpoint",
-                                CommitEffect::Unknown,
-                            ))
-                        } else {
-                            Ok(())
-                        });
+                        let _ = waiter.send(ControlReply::Settled(match &fatal {
+                            Some(error) => Err(error.clone()),
+                            None => Ok(()),
+                        }));
                     }
-                    if failed {
-                        return Err(operation_error(
-                            b"collab_revocation_checkpoint",
-                            CommitEffect::Unknown,
-                        ));
+                    if let Some(error) = fatal {
+                        return Err(error);
                     }
                     if close {
                         return Ok(());
@@ -647,25 +929,18 @@ impl Room {
                     for peer in self.peers.values() {
                         peer.outbound.guard.close(SessionClose::GOING_AWAY);
                     }
-                    let waiters = self.drain_on_close(commands, next_command.take());
+                    let waiters = self.drain_on_close(commands, next_command.take()).await;
                     let result = self.close(&budget).await;
-                    let failed = result.is_err();
-                    let _ = reply.send(result);
+                    let fatal = result.as_ref().err().cloned();
+                    let _ = reply.send(ControlReply::Settled(result));
                     for waiter in waiters {
-                        let _ = waiter.send(if failed {
-                            Err(operation_error(
-                                b"collab_shutdown_close",
-                                CommitEffect::Unknown,
-                            ))
-                        } else {
-                            Ok(())
-                        });
+                        let _ = waiter.send(ControlReply::Settled(match &fatal {
+                            Some(error) => Err(error.clone()),
+                            None => Ok(()),
+                        }));
                     }
-                    if failed {
-                        return Err(operation_error(
-                            b"collab_shutdown_close",
-                            CommitEffect::Unknown,
-                        ));
+                    if let Some(error) = fatal {
+                        return Err(error);
                     }
                     return Ok(());
                 }
@@ -686,35 +961,39 @@ impl Room {
         role: PeerRole,
         outbound: PeerOutbound,
         deadline: Instant,
-    ) -> JoinOutcome {
+    ) -> (JoinOutcome, Option<PortError>) {
         if self.peers.len() >= MAX_PEERS {
-            return JoinOutcome::CapacityExceeded;
+            return (JoinOutcome::CapacityExceeded, None);
         }
         if outbound.guard.check().is_err() {
-            return JoinOutcome::Denied;
+            return (JoinOutcome::Denied, None);
         }
         ctx.budget.remaining = deadline.saturating_duration_since(Instant::now());
         let facts = match self.refresh_metadata(&ctx.budget).await {
             Ok(facts) => facts,
-            Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
-                if matches!(
-                    diagnostic.reason,
-                    ValidationReason::InvalidState
-                        | ValidationReason::InvalidAuthority
-                        | ValidationReason::SourceMismatch
-                        | ValidationReason::HistoryIncarnationMismatch
-                ) =>
-            {
-                return JoinOutcome::RoomClosing;
+            Err(error) if mutations::is_fatal_room_metadata_error(&error) => {
+                let outcome = if matches!(error, PortError::Domain(DomainError::ResourceNotFound)) {
+                    JoinOutcome::Denied
+                } else {
+                    JoinOutcome::RoomClosing
+                };
+                return (outcome, Some(error));
             }
-            Err(PortError::Domain(_)) => return JoinOutcome::Denied,
-            Err(_) => return JoinOutcome::Unavailable,
+            Err(error) => {
+                let outcome =
+                    if crate::session::close_for_auth_error(&error) == SessionClose::UNAVAILABLE {
+                        JoinOutcome::Unavailable
+                    } else {
+                        JoinOutcome::Denied
+                    };
+                return (outcome, None);
+            }
         };
-        if Instant::now() >= deadline
-            || !is_authorized(&ctx, role, &facts)
-            || outbound.guard.check().is_err()
-        {
-            return JoinOutcome::Denied;
+        if outbound.guard.check().is_err() || !is_authorized(&ctx, role, &facts) {
+            return (JoinOutcome::Denied, None);
+        }
+        if Instant::now() >= deadline {
+            return (JoinOutcome::Unavailable, None);
         }
         let ready = LineageReady {
             history_incarnation: self.lease.scope.incarnation,
@@ -734,14 +1013,14 @@ impl Room {
                 )
                 .is_err()
         {
-            return JoinOutcome::Denied;
+            return (JoinOutcome::Denied, None);
         }
         if let Some(presence) = self.presence.snapshot()
             && outbound
                 .send(encode_awareness(&presence), self.lease.authority(role))
                 .is_err()
         {
-            return JoinOutcome::Denied;
+            return (JoinOutcome::Denied, None);
         }
         self.peers.insert(
             id,
@@ -753,7 +1032,7 @@ impl Room {
             },
         );
         self.empty_since = None;
-        JoinOutcome::Accepted
+        (JoinOutcome::Accepted, None)
     }
 
     fn recheck_peer_access(&self, facts: &notarium_core::auth::ResourceFacts) {
@@ -773,15 +1052,6 @@ impl Room {
             self.checkpoint(&self.budget()).await?;
         }
         Ok(())
-    }
-
-    fn prune_settled_revocations(&self, watermark: u64) {
-        if let Some(hub) = self.hub.upgrade() {
-            let key = (self.lease.scope.space_id.clone(), self.lease.note.clone());
-            hub.prune_settled_revocations(&key, watermark, |peer_id| {
-                !self.peers.contains_key(&peer_id)
-            });
-        }
     }
 
     fn has_writers(&self) -> bool {
@@ -1287,7 +1557,7 @@ impl Drop for StopRoom {
     }
 }
 
-fn scope_has_changed(error: &PortError) -> bool {
+pub(crate) fn scope_has_changed(error: &PortError) -> bool {
     matches!(error, PortError::Domain(DomainError::ValidationFailed { diagnostic })
         if diagnostic.reason == ValidationReason::HistoryIncarnationMismatch)
 }
@@ -1329,6 +1599,12 @@ mod tests {
             last_self_seq: Arc::new(AtomicU64::new(0)),
             pending_note_seq: Arc::new(AtomicU64::new(0)),
             pending_broad_change: Arc::new(AtomicBool::new(false)),
+            policy_eviction_requested: Arc::new(AtomicU64::new(0)),
+            policy_eviction_settled: Arc::new(AtomicU64::new(0)),
+            policy_evicted_scopes: Arc::new(std::sync::Mutex::new(
+                BoundedPolicyEvictions::default(),
+            )),
+            opening_space_epoch: 0,
         }
     }
 
@@ -1366,5 +1642,36 @@ mod tests {
         handle.note_solo_committed(12);
         handle.last_self_seq.store(12, Ordering::Release);
         assert!(!handle.take_needs_revalidate());
+    }
+
+    #[test]
+    fn fatal_room_metadata_error_classifier_distinguishes_policy_from_retryable() {
+        assert!(mutations::is_fatal_room_metadata_error(&PortError::Domain(
+            DomainError::ResourceNotFound
+        )));
+        for reason in [
+            ValidationReason::InvalidAuthority,
+            ValidationReason::SourceMismatch,
+            ValidationReason::InvalidState,
+            ValidationReason::HistoryIncarnationMismatch,
+        ] {
+            assert!(
+                mutations::is_fatal_room_metadata_error(&PortError::Domain(
+                    DomainError::validation(reason)
+                )),
+                "expected {reason:?} to be fatal"
+            );
+        }
+        for non_fatal in [
+            PortError::Domain(DomainError::validation(ValidationReason::NotReady)),
+            PortError::Domain(DomainError::validation(ValidationReason::CursorStale)),
+            PortError::Domain(DomainError::AccessDenied),
+            operation_error(b"transient_test", CommitEffect::NotCommitted),
+        ] {
+            assert!(
+                !mutations::is_fatal_room_metadata_error(&non_fatal),
+                "expected {non_fatal:?} to be non-fatal"
+            );
+        }
     }
 }

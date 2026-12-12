@@ -63,6 +63,7 @@ pub struct ProjectionWatermark {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ProjectionSchema {
+    pub note_id: NoteId,
     pub revision: RevisionId,
     pub fingerprint: ContentDigest,
     pub fields_msgpack: Vec<u8>,
@@ -79,6 +80,7 @@ record! {
         projected_seq: SpaceSeq,
         snapshot_seq: SpaceSeq,
         graph_settled_seq: SpaceSeq,
+        schema_note_id: Option<NoteId>,
         schema_rev_id: Option<RevisionId>,
         schema_fingerprint: Option<ContentDigest>,
         schema_msgpack: Option<Vec<u8>>,
@@ -90,16 +92,20 @@ record! {
 impl WatermarkRecord {
     pub(super) fn watermark(self) -> Result<ProjectionWatermark, PortError> {
         let schema = match (
+            self.schema_note_id,
             self.schema_rev_id,
             self.schema_fingerprint,
             self.schema_msgpack,
         ) {
-            (None, None, None) => None,
-            (Some(revision), Some(fingerprint), Some(fields_msgpack)) => Some(ProjectionSchema {
-                revision,
-                fingerprint,
-                fields_msgpack,
-            }),
+            (None, None, None, None) => None,
+            (Some(note_id), Some(revision), Some(fingerprint), Some(fields_msgpack)) => {
+                Some(ProjectionSchema {
+                    note_id,
+                    revision,
+                    fingerprint,
+                    fields_msgpack,
+                })
+            }
             _ => return Err(super::invalid_row()),
         };
         Ok(ProjectionWatermark {
@@ -129,6 +135,7 @@ impl WatermarkRecord {
             projected_seq: row.projected_seq,
             snapshot_seq: row.snapshot_seq,
             graph_settled_seq: row.graph_settled_seq,
+            schema_note_id: row.schema.as_ref().map(|schema| schema.note_id.clone()),
             schema_rev_id: row.schema.as_ref().map(|schema| schema.revision.clone()),
             schema_fingerprint: row.schema.as_ref().map(|schema| schema.fingerprint),
             schema_msgpack: row
@@ -150,7 +157,6 @@ record! {
         rev_id: RevisionId,
         parent_folder_id: FolderId,
         dense_folder_id: u32,
-        ability_id: Option<AbilityId>,
         slug: String,
         slug_fold: String,
         title: String,
@@ -250,6 +256,20 @@ record! {
     }
 }
 
+// Only placement and authorization facts needed by directory and preview cards.
+record! {
+    pub(crate) struct CardFolder = "projected_folders";
+    key(folder_id) {
+        folder_id: FolderId,
+        parent_folder_id: Option<FolderId>,
+        slug: String,
+        is_project: bool,
+        project_folder_id: Option<FolderId>,
+        write_locked: bool,
+        lifecycle: Lifecycle,
+    }
+}
+
 record! {
     pub(super) struct FolderIdentity = "projected_folders";
     key(folder_id) { folder_id: FolderId }
@@ -330,8 +350,9 @@ impl ProjectedViewRank {
 
 record! {
     pub struct CandidateLookupKey = "candidate_lookup_keys";
-    key(space_id, tier, scope_folder_dense_id, leaf_norm_key, target_dense_id) {
+    key(space_id, target_dense_id, key_ord) {
         space_id: SpaceId,
+        key_ord: u64,
         tier: u32,
         scope_folder_dense_id: i64,
         leaf_norm_key: String,
@@ -424,8 +445,7 @@ pub(super) fn encode<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>, PortEr
 }
 
 // Derived blobs are produced by this engine and already resident after a
-// scoped SQL lookup. Their logical values can exceed the canonical metadata
-// envelope's unrelated 4 MiB decode cap.
+// scoped SQL lookup. Their size is independent of the canonical codecs.
 pub(crate) fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, PortError> {
     rmp_serde::from_slice(bytes).map_err(|_| super::invalid_row())
 }

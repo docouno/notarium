@@ -6,6 +6,7 @@ use super::{
     control::{AccountMutation, ControlCommit, ControlPage, ControlPageRequest},
 };
 use crate::{
+    error::PortError,
     ids::*,
     model::{FolderRef, NoteRef},
 };
@@ -158,6 +159,15 @@ pub struct TelemetryCleanup {
     pub commands: u16,
     pub has_more: bool,
 }
+#[derive(Clone, Debug)]
+pub struct FinishExternalAgentCall {
+    pub finish: FinishAgentCall,
+    pub retrieval: Option<AgentRetrieval>,
+    pub check_writes: bool,
+    pub check_ability_writes: bool,
+    pub require_write_bearer: bool,
+    pub rejected_outcome: (AgentOutcome, Option<AgentFailure>),
+}
 pub trait AgentTelemetryPort: Send + Sync {
     fn telemetry_settings(&self, ctx: AccountContext) -> PortFuture<'_, TelemetrySettings>;
     fn update_telemetry_settings(
@@ -173,6 +183,19 @@ pub trait AgentTelemetryPort: Send + Sync {
         ctx: MaintenanceContext,
         request: FinishAgentCall,
     ) -> PortFuture<'_, ()>;
+    /// Atomically revalidate an external principal, optionally persist its
+    /// `AgentRetrieval`, and finalize `agent_calls` inside one Control write
+    /// transaction so delivery authorization and audit records share a single
+    /// linearization point. Returns `Ok(Ok(()))` when revalidation passed and
+    /// audit rows committed, or `Ok(Err(revocation_err))` when revalidation
+    /// rejected the caller (skipping `agent_retrievals` and recording
+    /// `rejected_outcome` with `output_bytes = 0`).
+    fn finish_external_agent_call(
+        &self,
+        account: AccountContext,
+        maintenance: MaintenanceContext,
+        request: FinishExternalAgentCall,
+    ) -> PortFuture<'_, Result<(), PortError>>;
     fn record_agent_retrieval(
         &self,
         ctx: AccountContext,

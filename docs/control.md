@@ -27,27 +27,43 @@ SQLite separates a 1-connection write pool from a 20-connection
 read-only pool; PostgreSQL separates a 6-connection write/export pool from a
 20-connection read pool, with 16 active reader slots, a bounded 512-waiter read
 queue, and per-operation `SET LOCAL statement_timeout` and
-`idle_in_transaction_session_timeout`. SQL migrations
-reject unknown migration versions; both dialects have explicit baseline DDL.
+`idle_in_transaction_session_timeout`. SQL migrations reject unknown migration
+versions. Both dialects initialize a single clean `v1` baseline schema
+(`0001_control.sql`) covering account/session/bearer authority (`ability_write`
+opt-in, nullable terminal schedule slots, Keeper approval/log bindings), flat
+`agent_sessions`, `ability_mutes`, and aligned partial/composite indexes.
+Bearers default to no ability-authoring opt-in. Schedules with unverified skill
+approvals require explicit review before a provider call.
 
 Read-only queries and fast-path credential resolution (`ControlStore::read()`)
-use read-only transactions (`BEGIN DEFERRED` on SQLite read pool, `BEGIN READ ONLY`
-on PostgreSQL) without acquiring the backup writer fence or row locks, and
-`ControlCatalogPort` calls run outside all `controlDb` read and write transactions. All admitted
-mutations (`ControlStore::write()`) wait in a bounded 64-entry queue for an active
-writer slot (one serialized local writer on SQLite, up to four concurrent writers on
-PostgreSQL) within the caller's `OperationBudget` and retain the backup writer fence
-through actual commit or rollback completion. SQLite uses separate shared handles on the stable
-`control.sqlite.write.lock`; PostgreSQL uses a shared transaction advisory lock.
-SQLite bootstrap initializes WAL under an exclusive file fence before opening its
-request pool. PostgreSQL bootstrap holds a separate shared session fence through
-migration connection close. Caller cancellation does not release an owned writer
-or bootstrap task early. Arbitrary external SQL does not participate in these fences.
+use inline read-only transactions (`BEGIN DEFERRED` on SQLite read pool,
+`BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY` on PostgreSQL)
+without acquiring the backup writer
+fence or row locks, and `ControlCatalogPort` calls run outside all `ControlStore`
+read and write transactions. Admitted mutations (`ControlStore::write()`) wait in
+a bounded 64-entry queue for an active writer slot (one serialized local writer on
+SQLite, up to four concurrent writers on PostgreSQL) within the caller's
+`OperationBudget`. SQLite acquires a shared handle on the stable
+`control.sqlite.write.lock`; PostgreSQL acquires a shared transaction advisory lock
+(`pg_advisory_xact_lock_shared`). Ordinary `BEGIN`, `COMMIT`, `ROLLBACK` and
+uncommitted transaction drops run inline without per-operation spawned worker
+tasks; PostgreSQL transactions wrap pooled connections in a close-on-abort guard
+so cancelling mid-`BEGIN`, mid-query, or mid-`COMMIT`/`ROLLBACK` closes the socket
+instead of returning an open transaction to the pool. Startup bootstrap tasks, commits carrying canonical schedule pins, and
+revocation outbox commits/flushes (bounded by a 32-slot active delivery
+semaphore, 64-slot commit waiter queue, pre-spawn flush backpressure, separate
+commit and post-commit delivery budgets, and service shutdown cancellation)
+remain owned through completion so SQLite revocations and single-connection
+canonical pins settle cleanly even if the caller future cancels. SQLite bootstrap initializes WAL under an exclusive file fence before
+opening its request pool; PostgreSQL bootstrap holds a separate shared session
+fence through migration connection close. Arbitrary external SQL does not
+participate in these fences.
 
 All text is NUL-free. Each declared primary, unique or secondary index key has a
-shared 2 KiB data budget: UTF-8 bytes for text, bytes for blobs, and eight bytes
-per numeric column. The importer and both SQL schemas enforce the same bound,
-so values accepted by SQLite remain representable in PostgreSQL B-tree indexes.
+shared 2 KiB data budget well within PostgreSQL's B-tree tuple ceiling: UTF-8
+bytes for text, bytes for blobs, and eight bytes per numeric column. The importer
+and both SQL schemas enforce the same bound, so values accepted by SQLite remain
+representable in PostgreSQL B-tree indexes.
 Optional retrieval scores accept only finite floating-point values or null;
 NaN and infinities are rejected before binding, preserving JSON export semantics.
 
@@ -57,17 +73,36 @@ refuses a ready epoch or an existing epoch with an unsupported version. A target
 without an epoch requires an epoch-one migrating witness on the first page;
 resuming an existing target requires the same version and migrating state.
 `begin_target_import` / `append` / `finish` keep one transaction across bounded
-pages. Episode-parent and refresh-rotation references are checked at commit, so
-primary-key export order can be restored without loading the corpus into memory.
+pages. Import decodes account creation, Space creation and lifecycle command
+receipts and operations using the replay types. It verifies payload hashes and
+versions, and requires a canonical receipt for each committed operation. The
+receipt must match the target Space and, for lifecycle changes, its history
+incarnation. Older receipts may omit the slug. At finish, a streaming join
+checks the operation ID, kind, Space and command identity, including the
+derived personal Space identity for account creation. Either side may arrive
+first on separate pages. Import also checks the immutable Space kind of every
+retained operation, even after its command expires. A lifecycle receipt may
+describe an earlier revision of the same Space. The Instance Space has no
+owner and cannot have a lifecycle receipt.
+Each pending or closing Space admission needs
+exactly one matching unfinished operation and vice versa. A new Space also
+needs its pending owner or the Instance record so startup can finish creation.
+The Instance record must match any retained bootstrap operation. Its admission
+has no memberships and cannot be a personal Space. Each other active or
+closing Space must have a member. Recovery can reactivate a closing Space
+without changing membership.
+Calls referencing episodes and retrievals referencing calls must have the same
+owner as their parent. Refresh-rotation references are checked at commit so primary-key export order can be restored
+without loading the corpus into memory. Settled provider calls and terminal
+schedule runs require completion timestamps. Unfinished rows omit them.
 `import_target_batch` is a convenience for a complete cut fitting in one page.
 Constraint failures, cancellation and expiry roll back the whole cut. Dropping
 an active append future also invalidates the cut; a retained handle cannot commit
 a partially appended page. Import does not publish a ready
 epoch or parse an earlier product's database schema. Account-state payloads must
-decode to their runtime types, including telemetry request IDs, episode roles and
-ability trails. Trail payloads use `AbilityTrailPayload` and must agree with their
-source and destination columns. JSON strings used as SQL keys must exactly match
-`serde_json::to_string` of the corresponding core type: ability placements,
+decode to their runtime types, including telemetry request IDs, session roles
+and project hints. JSON strings used as SQL keys must exactly match
+`serde_json::to_string` of the corresponding core type:
 project `FolderRef` scope keys and `NoteRef` ordering keys. Import rejects alternate
 formatting before commit; it does not silently merge or normalize conflicting
 keys. Current canonical existence, ownership and lifecycle are still checked by
@@ -78,13 +113,23 @@ different whitespace or object ordering; unknown members are rejected rather tha
 retained or silently removed. Schedule and run slots use the same decoder at
 import and receipt projection: whole UTC seconds within the core Timestamp range
 (years 0000 through 9999). Out-of-range or fractional slots abort the import.
+For a live or paused schedule with retained runs, the revision must reflect
+issuance and the last update must cover all issued slots. A saved next slot
+must be strictly later than every retained run, even when it is overdue.
+Keeper log IDs are checked against the owner, Space and project of the
+original run. Inspection hides inconsistent log IDs in older snapshots.
 
 Target export pins a real read transaction and returns keyset pages of at most
 200 records, bounded to 8 MiB including record envelopes. The source snapshot
-survives intervening commits. Deadline, backend retention and cancellation checks
-close an aborted snapshot. A watchdog releases idle imports and exports without
-requiring another consumer call; one active export is admitted per store owner.
-Dropping an active page future aborts its export even when the handle is retained.
+survives intervening commits, and one active export is admitted per store owner.
+`TargetExport` and `TargetImport` coordinate their leased database transaction
+and export/write slot through a bounded background watchdog: idle cancelled,
+expired, or retention-exceeded handles are proactively reaped via a bounded
+rollback without waiting for another caller invocation, while active `page` /
+`append` operations hold the transaction in-flight so dropping an active future
+or handle poisons it and rolls back cleanly (`close` awaits any in-progress
+reaping rollback before returning, and `Drop` allows an active reaping rollback
+to finish releasing its slot rather than aborting mid-rollback).
 The PostgreSQL idle timeout provides an additional finite process-failure fallback.
 Export counts encoded record bytes toward its budget;
 an archive writer must also account for its own framing and metadata. This is a
@@ -140,15 +185,17 @@ Sessions slide for 30 days and touch at most once per hour. Invites expire after
 seven days and resets after one day. Reissuing invalidates the previous token of
 that purpose. Consuming a token, replacing the password and revoking old authority
 are atomic. Expired or revoked credentials cannot be extended or revived.
-PAT expiry is optional; `Some(empty)` selected Spaces grants no Spaces, while
-`None` intersects all current memberships. PAT/OAuth contexts always remain
-delegated and cannot manage account credentials or acquire `AbilityWrite`.
+PAT expiry is optional. An empty Space selection grants zero Spaces. An absent
+selection intersects all current memberships. A write PAT may carry an explicit
+`ability_write` opt-in. OAuth authoring requires the opt-in on both the consented
+grant and the access token. Existing credentials default to authoring disabled.
 
 An interactive transport must explicitly attest `human_management` on session
 evidence or a checked trusted-none perimeter attestation to authorize account,
 credential, Space, provider, OAuth, OIDC, context, schedule and telemetry-settings
-mutations. `Cap::AbilityWrite` is attested separately on interactive evidence and
-additionally requires `human_management`. Trusted-none uses the configured durable owner; invalid supplied
+mutations. Interactive ability authoring requires both explicit authoring
+attestation and `human_management`. Bearer authoring uses its own durable opt-in
+and requires a current write grant. Trusted-none uses the configured durable owner; invalid supplied
 credentials never fall back to that owner. OIDC ID tokens are not bearer evidence;
 the verified RP flow issues a native session for an explicitly bound identity.
 
@@ -164,18 +211,26 @@ Minted secrets are returned once. Lost mint responses require inspection and new
 explicit issuance; replay receipts never contain raw secrets or password digests.
 Password changes use account revision CAS and reconciliation through fresh login.
 Other metadata commands bind the actual normalized payload, caller-supplied digest,
-expected revision, owner, actor and command key. Changed payloads cannot reuse a
-key. Account creation advances the administrator's command revision; the created
+expected revision, owner, actor and command key. While Control retains the
+receipt, changing the payload under the same key is rejected. Once cleanup
+removes the receipt, the key can identify a new command. Account creation advances the administrator's command revision; the created
 account starts at revision zero. PAT pages bind owner, revision and last token ID,
 with at most 200 rows and 8 MiB of encoded target rows.
 
 ## Space coordination and revocation
 
+A new shared Space requires a minted v1 Space ID. The catalog uses the ID as
+its slug and compares slugs without case distinctions. Control validates the
+ID before staging a new operation. Import and replay preserve legacy IDs.
+
 Account/personal-Space and shared-Space creation first commit a pending operation
 and membership, then call the idempotent canonical catalog outside SQL, and finally
 activate admission. Pending Spaces cannot appear in authentication grants. A
 failure after canonical creation leaves the same durable operation for replay or
-startup recovery, with the same Space ID and catalog identity.
+startup recovery, with the same Space ID and catalog identity. Creation and
+lifecycle changes derive the catalog key from the durable operation ID. This
+keeps retries stable when a catalog reply is lost and prevents a new command
+from replaying a catalog receipt after Control has cleared the client key.
 Creation returns the saved canonical receipt, including on exact replay, without
 a second catalog read that could misreport an already committed effect.
 
@@ -190,44 +245,62 @@ command and its pending revocation acknowledgement, without requiring current
 membership or authorizing a new mutation. Changed payload, revision or history
 cannot reuse that command key; another actor cannot retrieve its receipt.
 
-Archive and reactivation apply only to shared Spaces (`Personal` Spaces cannot
-be archived); they commit a closing fence and revoke event first, wait for
-revocation ACK, perform the idempotent canonical lifecycle change, then publish the
-final admission state. Failures retain the fence. Explicit owner management
-admission can inspect the history of an archived Space and request reactivation;
-its context has no content read/write classes while the Space is inactive.
+Shared Spaces can be archived and reactivated. Personal Spaces accept only
+the Active state. Control commits a closing fence and revocation event, waits
+for acknowledgement, performs the idempotent canonical lifecycle change and
+publishes the final admission state. Failures retain the fence. The transition
+reserves its admission revision until recovery. Changes to an account's
+embedding preference or an attached context set invalidate only active Spaces.
+An owner can inspect an archived Space's history and request reactivation.
+That management context has no content read or write access while inactive.
 
-Authority mutations acquire SQL locks, then an exclusive provider registration
-fence before committing their revocation events. The fence cancels matching calls
-and waits for their network shutdown. Its SQL owner retains it until COMMIT or
-ROLLBACK acknowledgement, including after caller cancellation. Dispatch takes
-the same SQL-then-registry order and releases registrations before settling its
-audit in SQL. The registry must coordinate every serving instance and fail closed
-when a lease is lost; a process-local map cannot implement this Cloud contract.
-The public
-mutation returns success only after the injected `SessionRevocationPort` confirms
-that admitted registrations and run callbacks have been invalidated. Delivery
-uses a stable event request ID across retries. Failed delivery returns an unknown
-commit outcome while fresh admissions already see the durable denial. Logout
-evidence may resume only its own exact committed logout. Network-wide registration
-ownership and websocket/SSE disconnect delivery belong to the transport adapter.
+Authority mutations commit their durable SQL state and `revocation_events`
+outbox row atomically (issuing `pg_notify('notarium_revocations', ...)` inside
+the same PostgreSQL transaction), then deliver post-commit
+`(selector, authority_version, reason)` notifications through the injected
+`SessionRevocationPort` (`CancellationRegistry`). `CancellationRegistry` tracks separate 65,536-entry LRU high-water tiers for
+long-lived versus transient selectors with a 5-minute fail-closed retention
+floor, cancels matching live registrations (`observed_version < authority_version`)
+immediately without blocking cross-service locks, and fans out notices to all
+registered subscribers (such as `CollabHub` for versioned room settlement and
+`RevocationHub` for pending sender cleanup), returning the first error only
+after all subscribers run. Multi-instance PostgreSQL deployments also run
+`spawn_pg_revocation_listener` (`LISTEN notarium_revocations` with a 30 s
+overlap-window 2 s fallback poll indexed on `revocation_events(committed_at, event_id)`
+that fails closed via `mark_authority_lost` on disconnect or poll failure until
+catch-up recovers). Guarded canonical
+operations revalidate live SQL authority to capture per-selector versions,
+register with `CancellationRegistry`, and carry a synchronous `AuthorityGuard`
+checked at mailbox admission, receipt replay, savepoints and immediately before
+outer SQL commit. A
+public mutation returns success after `SessionRevocationPort::revoke` confirms
+delivery; delivery uses a stable event request ID across retries, and failed
+delivery returns an unknown commit outcome while fresh admissions already see
+the durable denial. Logout evidence may resume only its own exact committed
+logout. Local composition can share the agent `RevocationHub` (backed by
+`CancellationRegistry`) with Control. Clustered composition supplies the shared
+writer and revocation authority. WebSocket/SSE disconnect delivery belongs to
+the transport adapter.
 
 Writers have one active slot on SQLite (four on PostgreSQL) and a bounded
 64-waiter queue per store owner; read transactions use an isolated read pool with
-16 active reader slots and a bounded 512-waiter queue. Owned workers retain
-the writer fence through BEGIN, COMMIT and ROLLBACK acknowledgement, releasing the
-file fence before dropping in-process admission guards even when the
-request future is dropped. This bounds cancelled-but-still-running database work
-and keeps it visible to the backup owner's write pause.
+16 active reader slots and a bounded 512-waiter queue. Ordinary write transactions
+run inline under SQLite's `FileFence` and PostgreSQL's shared transaction advisory
+lock, while backup pauses drain in-flight writers through the exclusive file lock
+and native SQLite barrier or PostgreSQL's exclusive advisory lock. Transactions
+carrying canonical schedule pins retain ownership through database commit
+completion so pinned canonical connections settle cleanly even if the caller
+stops waiting.
 
 ## OAuth authorization server
 
 `OAuthService::new` takes operator-configured issuer and endpoint URLs. The resource
 URI comes from `ControlConfig`, never an incoming Host header. Only public clients
 with token authentication method `none`, authorization code and optional refresh
-grants are supported. Requested scopes are `read`, `write` and `offline_access`;
-`write` includes read permission. Unknown scopes fail validation. Refresh accepts
-the existing normalized scope only; a different scope requires new authorization.
+grants are supported. `write` includes read permission. `offline_access` allows
+refresh, and `mcp:ability-write` requires `write` plus explicit consent. Unknown
+scopes fail validation. Refresh accepts the existing normalized scope. A different
+scope requires new authorization.
 
 DCR accepts at most ten redirect URIs and 8 KiB of registration metadata. HTTPS
 redirects compare byte for byte. Native HTTP redirects allow only literal
@@ -418,8 +491,9 @@ origin and operator policy epoch. They retain at most two idle connections per
 client, with an LRU limit of 128 clients and eviction restricted to idle clients.
 A newer resource epoch or credential epoch replaces older pools. Credential
 rotation can advance independently while resource identity remains unchanged;
-older credential versions cannot reuse the new pool. The provider registration
-fence drains active calls before the mutation commits. Resource update/delete
+older credential versions cannot reuse the new pool. Post-commit revocations
+keyed by the monotonic `ProviderResource` or `Credential` revision
+cancel active calls through `CancellationRegistry`. Resource update/delete
 calls `invalidate_provider` to discard an owner's pools, and operator policy replacement
 cancels all old pools. Fresh DB checks remain mandatory after idle
 pool eviction, because the bounded cache is not an authority ledger.
@@ -485,7 +559,7 @@ admission locks. Confirmation still validates the displayed configuration epochs
 in its own transaction.
 
 Provider transactions acquire user authority, then Space admission, then resource
-and credential locks before registering calls or revocations. Current membership
+and credential locks before committing revocations or registering calls. Current membership
 checks do not upgrade a shared Space lock after acquiring a resource. Attachment
 inspection and pending offers take a shared Space lock. Embedding preference
 changes and attachment grants that can activate a search candidate take an
@@ -494,23 +568,38 @@ Re-enabling a provider owner applies the same comparison in the active Spaces
 where their resources have attachments, locking those Spaces in order. All locks remain subject to the existing transaction budgets.
 
 Every source Space needs the sender's personal attachment consent. Shared content
-also requires a currently approved Space or project attachment. Project-only
-approval checks each source's current canonical ancestry; a selected project is
-not evidence that unrelated content belongs to it. Shared disclosure excludes
-profiles, and encrypted notes never leave through a provider. Consent expiry
-limits the active request deadline. Without explicit resource/model selection,
-preference order is personal, project, then Space, keyed separately by
-`PreferenceModelKind` (`Completion` versus `Embedding`). An invalid configured preference
-fails instead of silently switching providers.
+also requires a currently approved Space or project attachment. For any
+`(resource, space)` pair, non-revoked Space-wide (`space`) and project
+(`project`) attachments are mutually exclusive — switching between Space-wide
+and project-scoped consent requires revoking the active attachment first, while
+personal attachments coexist with either mode. Project-only approval checks each
+source's current canonical ancestry; a selected project is not evidence that
+unrelated content belongs to it, and project-confined providers do not read
+Space-root `.abilities/` outside the consented project. In-app provider
+narrowing represents each accessible Space with one flat `SpaceGrant`: the
+primary Space is either Space-wide or pinned to one project, and secondary
+Shared Spaces are admitted only under Space-wide provider consent. Shared
+disclosure excludes profiles, and encrypted notes never leave through a
+provider. Consent expiry limits the active request deadline. Without explicit
+resource/model selection, preference order is personal, project, then Space,
+keyed separately by `PreferenceModelKind` (`Completion` versus `Embedding`). An
+invalid configured preference fails instead of silently switching providers.
 
 Search embeddings use either a typed query or source-bound parts. Query
 admission checks the caller's taint, requested classes, and project scope.
+For `AgentRun` and `Keeper` callers with recorded provider calls, query
+admission also checks `provider_call_log` (`policy_epochs` v2, indexed by
+`call_run`) so the remote embedding provider covers every non-encrypted class
+and respects the project confinement previously disclosed to that run; missing,
+unparseable, non-v2, or overflow (>64 rows) call-log entries fail closed.
 For a folder-scoped query with project consent, the canonical egress lease
-pins the requested folder's current membership in that project through dispatch.
-An implicit call registers for changes to the Space's effective search recipient.
-If another project preference becomes eligible and the choice becomes
-ambiguous, Control cancels and drains the old implicit calls before the
-catalog change commits. Explicit calls keep their own recipient and consent
+verifies the requested folder's current membership in that project (and pins
+it against local canonical mutations on SQLite until dispatch).
+An implicit call registers `SearchEmbeddingDefault(space)` at the observed
+Space revision. If another project preference becomes eligible and the choice
+changes or becomes ambiguous, Control advances the Space revision and delivers
+a post-commit `SearchEmbeddingDefault(space)` revocation that cancels matching
+in-flight implicit calls without blocking the catalog commit. Explicit calls keep their own recipient and consent
 checks. Expiry of the selected attachment bounds the active network deadline.
 Background search indexing supports a narrowly scoped `SearchIndexing`
 credential for the revision actor under current disclosure consent. An
@@ -548,6 +637,17 @@ A repeated accepted intent reports its existing call state, even after configura
 changes; different input rejects the reused key. No stream is replayed or resent.
 After reservation, the service rechecks current authority/configuration/consent,
 changes intent to sending and acquires its live registration in one SQL transaction.
+Canonical egress revalidates participating sources inside a short read-only
+repeatable-read snapshot bounded by the caller and SQLite WAL reader deadlines.
+On PostgreSQL the provider-egress snapshot connection returns immediately to the
+pool after verification (no `FOR SHARE` or advisory locks are held across
+Control transactions or upstream network I/O); on SQLite an in-memory disclosure
+pin guards local mutations until `mark_dispatched`, while `RevocationHub` cancels
+in-flight HTTP calls on concurrent revocation. Short schedule/ability approval
+pins hold a Space `FOR SHARE` lock on PostgreSQL (or the in-memory disclosure
+pin on SQLite) strictly across the Control database transaction and never across
+external network I/O. Restore waits for outstanding
+local disclosures before switching generations.
 The transport handle exists before awaiting response headers. Shutdown acknowledgement
 precedes release of canonical/registry leases and the independent five-second audit
 finalizer. `ProviderConfig.max_active_calls` (default 64 per `ProviderService`
@@ -572,23 +672,39 @@ selects candidates: the registry must atomically exclude live calls before recov
 settles unknown spending. Failed finalization remains recoverable; recovery never
 resends or refunds an abandoned call on an assumption that it was unsent.
 
-## Episodes, context references and abilities
+## Sessions, context references and abilities
 
-Episodes belong to an account, independent of its browser sessions. New episodes
-have explicit IDs and replayable commands. An active ID forks a fresh episode;
-a sleeping episode or one idle for at least 30 minutes resumes. Forks copy separate
-acknowledgement rows. Name lookup returns bounded ID/name choices when ambiguous.
-Updates use both account and episode revision CAS. Closed episodes cannot resume.
-Activity touches are throttled to once per minute; the stored touch counter is not
-an exact transport-call total.
-
-Acknowledgements are monotonic MAX values keyed by owner or episode, Space and
-history incarnation. The catalog checks the current history and delivered sequence
-ceiling. They never combine unrelated Spaces. Concurrent acknowledgements may use
-the same observed account revision: this commutative operation fingerprints it but
-does not impose an account CAS precondition. Reads project saved references through
-current authority. Unavailable project/role selections produce diagnostics instead
-of disclosing their metadata or silently choosing a replacement.
+Agent sessions (`agent_sessions`) belong to an account independently of browser
+sessions, storing `(session_id, owner_id, name, project_id, active_role_id,
+updated_at)` with a partial unique index `session_owner_name` on
+`(owner_id, name) WHERE name IS NOT NULL`. Starting by explicit `id`
+(`EpisodeSelector::Id`) resumes an existing row (failing with
+`ResourceNotFound` if absent); starting by unique `name` finds or creates the
+row in place without forking, idle timeouts, or closed lifecycle states; unnamed
+starts (`name = NULL`) open a fresh session per command key. Named sessions
+share a unique account-wide `(owner_id, name)` namespace, so `get_episode_by_name`,
+named `StartEpisode` (`EpisodeSelector::Name` / `EpisodeSelector::New { name: Some(_) }`),
+and `update_episode(EpisodeMutation::Full(EpisodeUpdate { name: Some(_), .. }))`
+require an unnarrowed account-wide credential with at least one readable non-Instance
+Space: `get_episode_by_name` rejects Space-narrowed, project-pinned, `Keeper`,
+`InAppProvider`, and `Shared` `AgentRun` callers with `ResourceNotFound` before
+querying `agent_sessions`, whereas fresh named `StartEpisode` and
+`update_episode(EpisodeMutation::Full(EpisodeUpdate { name: Some(_), .. }))` commands
+reject non-external principals (`Keeper`, `InAppProvider`, and `AgentRun`, including
+`Shared` `AgentRun`) with `AccessDenied` (with read-scoped bearers rejected
+earlier on `EpisodeMutation::Full` with `SpaceReadOnly`) and Space-narrowed,
+project-pinned, or zero-readable-Space external callers with `ResourceNotFound`
+before querying `agent_sessions`. Idempotent replays of already-committed named
+`StartEpisode` or `EpisodeMutation::Full` commands first look up the saved command's
+episode ID and enforce `episode_visible_to_narrowed` under the caller's live authority
+before returning the replayed episode.
+For admitted account-wide callers, `get_episode_by_name` performs an indexed O(1)
+lookup by `(owner_id, name)` returning `Ok(None)` when absent, and `StartEpisode`
+binds an explicit `active_role` atomically inside the same episode write transaction
+(read-scoped bearer tokens are denied persisted role bindings). Management updates and MCP starts serialize under the
+owner lock, and reads project saved references through current authority:
+unavailable project or role selections surface diagnostics instead of disclosing
+metadata or silently choosing a replacement.
 
 `ContextAdminPort` stores reference bundles, attachments, pins, order and typed
 Note/Folder favorites. Bundles contain at most 200 references and have at most 64
@@ -600,32 +716,45 @@ comparison and revision invalidation keep concurrent edits coherent. Consumers'
 content permissions remain independent. Deletion removes dangling order entries.
 
 Bootstrap selection accepts an optional current Space. It must match an available
-saved project; otherwise the caller must explicitly update the episode. Selection
-orders project, Space, personal context and favorites, retaining each NoteRef's
-first occurrence via bounded in-memory deduplication over indexed SQL reads before
-keyset paging. Each page checks
-at most 200 candidate notes; an empty filtered page can still have a continuation.
-Folder favorites are never expanded into a corpus. Cursors bind authority, episode
+saved project; otherwise the caller must explicitly update the session. Selection orders project, Space, personal context and favorites, retaining each
+NoteRef's first occurrence via bounded in-memory deduplication over indexed SQL
+reads before keyset paging. Scope pin and attachment queries fail closed (`BudgetExceeded`) above 4,096 rows per scope (and above 8,192 expanded scope items); favorite scans are bounded at
+4,096 candidate rows per page; unauthorized or out-of-project favorites are
+skipped without emitting empty pages or disclosing their count via
+`unavailable` or continuations. Folder favorites are never expanded into a
+corpus. Cursors bind authority, session
 selection and metadata revisions. `users.metadata_revision` changes with reference
-preferences; the separate account CAS revision also changes for acknowledgements,
-which do not invalidate an unchanged preference page.
+preferences.
 
-The catalog owns current note/folder facts, current ability tips and immutable
-package revisions. Control stores availability, selected-project bindings, personal
-preferences and typed placement trails. Effective precedence is project, Space,
-personal, then System. A disabled, unhealthy or wrong-kind candidate shadows lower
-precedence; equal-precedence ambiguity fails rather than choosing arbitrarily.
-Exact selections and `get_ability` accept an optional contextual `project` so
-selected-project Space abilities resolve consistently, and reject stale revisions.
-Both paths enforce canonical visibility at publication and at the current location
-before returning the descriptor or its auxiliary file names.
-Trails bind exact typed references, stop
-at 16 hops and reject cycles. Discovery preserves continuation across filtered
-pages and never emits a lower candidate as a duplicate of the selected winner.
-`ControlPort` / `ControlPlane` also exposes episode touches, ability preferences
-and trails, and `mcp_dedup` idempotency lookup/recording.
-Authoring requires interactive human authority and `AbilityWrite`; package content
-remains canonical-owned.
+Canonical storage owns current note/folder facts and `.abilities/*.md`
+(`DocClass::Skill`) ability notes across project folders, Space roots, and the
+singleton `SpaceKind::Instance` Space. Control exposes `instance_space` lookup
+and stores per-user suppression in `ability_mutes`. Effective
+precedence is project, Space, Instance, then System. A muted or wrong-kind
+candidate yields to visible candidates per scope rules. For bare-name resolution
+(`use_role`, `use_skill`), equal-precedence ambiguity fails rather than choosing
+arbitrary tie-breaking; under stateless external MCP, unscoped runtime discovery
+(`list_abilities` with stable `cursor`/`nextCursor` pagination, and `start_session`)
+defaults to the caller's Personal Space (or pinned write Space when set), `Instance`,
+and `System` (while explicit `space`/`project` selectors inspect that target plus
+`Instance`/`System`), and owners may clear (`muted: false`) an existing mute entry for a deleted or purged ability by exact `ref` without requiring the note to remain active. Under in-app provider execution, unscoped `list_abilities` and
+bare-name or bare-ID lookups stay within the primary Space (and primary project
+when pinned), `Instance`, and `System`; explicit foreign `space`, `project`, or
+`note:<space>:<id>` targets require Space-wide `Skill` consent and stage branch
+taint plus `skill_spaces` witness before probing the foreign catalog, settling
+on `Ok` or `commits_on_error` / foreign cursor incarnation drift and rolling
+back cleanly on transient failures. `list_ability_mutes`
+filters muted notes to those visible within a project-pinned caller's project.
+`ControlPort` / `ControlPlane` also exposes `get_episode_by_name`,
+`ability_mutes` mutations/reads, and `mcp_dedup` idempotency lookup, recording,
+and `abort_tentative_mcp_dedup` cleanup with explicit `replayed` status and
+`state` (`tentative` / `shared` / `committed`) plus `owner_call` tracking so
+unshared tentative plans can be aborted on deterministic pre-commit rejections
+without affecting concurrently observed or committed entries. Authoring `.abilities/*.md` notes requires
+`Cap::AbilityWrite` and write access to the target Space (with admin authority
+required for `SpaceKind::Instance`). Both PAT and OAuth token issuance require
+the caller to hold `Cap::AbilityWrite` when minting ability-write tokens and to
+hold `Instance` `Skill` read when minting tokens with instance-ability visibility.
 
 Memory targets are fixed account/project/category references. Categories are
 bounded lowercase slugs, not filesystem paths. Control verifies current authority,
@@ -636,51 +765,97 @@ owner to resolve or create the target. It never writes a second copy of note bod
 
 Schedule creation and updates require an interactive owner with current Editor or
 Owner membership and AgentMemory write permission. Account and schedule revisions
-provide separate CAS checks. A schedule's Space is immutable; a project is an exact
-FolderRef. Approved roles must be readable, healthy, enabled and at their exact
-current revision. Pausing the exact existing definition remains possible after
-its role or project disappears. Definitions contain a private title and initial prompt, redacted
-in Debug; receipts persist the schedule ID, not that private payload. Titles allow
-128 scalars/512 UTF-8 bytes and prompts 32 KiB. Cron expressions include seconds,
-require a minimum interval of 60 seconds, and
-are validated with `cron`; timezones use the IANA `chrono-tz` catalog. A supplied
-slot must match the expression in that timezone, including second precision, while
-`list_due_schedules(now)` floors sub-millisecond wall-clock timestamps to whole
-milliseconds. Soft-deleting a schedule clears `init_prompt` on the tombstone row.
+provide separate CAS checks. A schedule has an immutable Space and an optional exact
+FolderRef. The approval candidate reports the current role revision and current
+revisions of the role's declared skills within that scope. The owner submits the
+reviewed references on creation or explicit re-approval. Control pins the canonical
+Space, project and ability note revisions through the approval transaction and verifies
+live ability visibility. An ordinary edit retains the previous approval. Pausing
+the exact existing definition remains possible after its role or project disappears.
+Definitions contain a private title and initial prompt, redacted in Debug. Receipts
+persist the schedule ID and omit private configuration. Restore validates the
+owner and receipt type. Replay also checks the ID and supplied settings against
+the original request before returning the saved revisions and skills. Titles allow
+128 scalars/512 UTF-8 bytes and prompts 32 KiB. Control validates expressions
+with `cron` and accepts a single second per minute. Automatic advancement
+leaves at least 60 seconds between the claimed slot and the next slot.
+Timezones use the IANA `chrono-tz` catalog. Slot
+calculation and validation share the same civil-time rules. A nonexistent local
+time is skipped and a repeated local time maps to its earlier UTC instant.
+Trusted scheduling reads floor sub-millisecond timestamps to whole milliseconds.
+Soft-deleting a schedule clears both `title` and `init_prompt` on the tombstone row.
+Retention records the highest revision of all removed schedules in one
+`schedule_revision_floor` row in the same transaction. New schedules start
+both revisions above that value. This lets a client reuse an ID after cleanup
+without inheriting a stale revocation, even if the registry is still running.
+Clients use the returned revisions for later updates.
 
 Run limits default to 25 steps, 100,000 tokens and 300 seconds. The composition sets
 `ControlConfig.schedule_limits` within hard ceilings of 1,000 steps, 10,000,000 tokens
-and one hour. These limits bound a whole run; per-call provider budgets remain
-separate. Only AgentMemory writes are admitted. The ticker, slot computation, prompt
-loading and tool loop are consumer responsibilities.
+and one hour. These limits bound a whole run. Provider budgets apply separately to
+each call. A Keeper can write AgentMemory documents and its bound log.
+The Keeper scheduler owns the ticker, prompt loading and tool loop, while
+Control authoritatively computes each next slot under the claim transaction.
+See [scheduled Keepers](agents.md#scheduled-keepers).
 
 Trusted `Scheduler` authority lists due schedules, claims slots and records terminal
 results. A claim checks the expected revision, saved slot, current owner/membership,
-Space/project and exact role. Role drift pauses the schedule. The unique
-`(schedule, slot)` run row and next-slot advancement commit together. Only the new
+Space/project and all approved ability note revisions. Role or skill drift pauses the
+schedule. Control computes the next occurrence from the schedule calendar and
+`max(slot, now)` inside the claim transaction, so the unique `(schedule, slot)`
+run and next-slot advancement commit together without scheduler clock-probing
+retries, and a series of missed windows produces one catch-up run.
+Finite calendars issue their last due slot and store a null next slot. Only the new
 winner receives a non-deserializable ScheduledRun credential and Keeper context.
-Exact retries return `AlreadyClaimed` inspection receipts, including after restart;
-changed claim payloads conflict. A lost response never authorizes a second execution.
+Exact retries return `AlreadyClaimed` inspection receipts, including after restart
+or a backward clock step. Only a new issuance needs a due slot and a live
+credential source.
+Changed claim payloads conflict. Interactive updates check both schedule
+`revision` and `config_revision` under the write lock (`ControlRevisionConflict`).
+An edit can preserve the existing overdue slot for catch-up. A replacement due
+must be unissued and at or after the current Control clock. Once a schedule has
+issued a run, a replacement must also be strictly later than its monotonic
+`updated_at`. This keeps a backward clock step from revisiting issued slots
+even after run history expires. An explicit replacement starts a new interval.
+For example, the owner can change a schedule from second 0 to second 30 of
+the current minute. Automatic advancement then measures the 60 seconds from
+the replacement slot. Retention protects receipts for a live schedule
+within the 48 hours up to and including its saved due. Replayed receipts confer
+inspection only.
 The next distinct due slot can still be claimed through its fresh revision.
 
-Each scheduled effect checks the owner auth version, current membership, Space
-admission/history, run lease/status/expiry and schedule configuration revision,
-then intersects the original delegation. The context has one Space, an optional
-project pin, no `AbilityWrite`, AgentMemory writes and a read-only approved role.
-Provider deadlines also respect run expiry. Advancing the next slot changes the
-ordinary schedule revision; interactive edits change `config_revision` as well.
+Each scheduled effect runs a single-transaction Control-before-Canonical precheck
+(`precheck_keeper_catalog`) verifying grant identity, schedule pause/delete state,
+run lease/status/expiry, owner auth version, Space `admission_epoch`, active
+Instance Space alignment, and direct `ability_mutes` in a closed Control read
+transaction before probing Canonical, then validates the pinned `history_scope`
+incarnation before checking project/approval summaries so revoked, muted, or
+stale Keepers fail closed without disclosing Canonical state or
+`RoleModifiedReconsent`, and intersects the original delegation (preserving
+monotonic `restrict_to_project` narrowing on Space-wide Keepers). The context
+has one Space, an optional project pin, no `AbilityWrite`, AgentMemory writes
+and read-only approved abilities.
+Each run snapshots a Keeper log ID for that schedule, Space and project. Changing
+the project starts a separate log. A project-scoped reader cannot discover the
+old log through a run receipt. Provider deadlines also respect run expiry. Advancing
+the next slot changes the ordinary schedule revision. Interactive edits also change
+`config_revision`.
 Thus a later slot does not revoke an earlier active run. Configuration edits,
-pause/delete and terminal results use the durable SQL-to-registry revocation fence
-and wait for shutdown acknowledgement. Deletion retains audit rows and the ID.
-Canonical role mutation is checked on a new claim; an already active run still
-requires the canonical content lease at provider dispatch.
+pause/delete and terminal results record durable `revocation_events` keyed by
+`config_revision` (or `lease_epoch` for run outcomes) and deliver post-commit
+cancellation through `CancellationRegistry`. Deletion retains audit rows and the ID.
+Current approved ability note revisions are checked on claims and credential
+revalidation. Provider dispatch also verifies the exact role and skill content
+under its canonical egress lease.
 
-Terminal Succeeded/Failed/Unknown results require the exact run and lease. They can
-finish audit after expiry or schedule deletion, but cannot mint authority or change
-any next slot. An identical terminal result is idempotent; a different result
-conflicts. Owner or trusted scheduler readers inspect bounded run pages without
-recovering dispatch permission. Due and audit pages are keyset views, not retained
-SQL snapshots; the ticker must revisit due work as the database changes.
+Terminal Succeeded/Failed/Unknown results require the exact run and lease. They
+record the outcome even after expiry or schedule deletion. Repeating the same
+terminal result returns the original receipt. A different result conflicts. An owner
+or trusted scheduler can inspect bounded run pages. The
+scheduler also lists expired unfinished runs for reconciliation with
+`Unknown`. Due, expiry and audit pages use keyset pagination over live SQL; due
+and expiry cursors pin the page-1 cutoff timestamp so advancing Control time
+between pages does not invalidate continuation.
 
 ## Content-free telemetry and retention
 
@@ -704,15 +879,20 @@ Compact retention defaults to 90 days and detail retention to 30 days. A batched
 cleanup transaction deletes at most 200 rows across expired details, retrievals,
 terminal calls (plus orphaned unfinished calls older than 24 hours), committed
 command receipts (retained only while their own canonical operation or a
-contemporaneous revocation event is still pending), and the 12 growing operational
+contemporaneous revocation event is still pending), and the 14 growing operational
 tables: 24 hours after expiry for one-time tokens, OAuth auth codes/access tokens,
 OIDC transactions, `mcp_dedup` entries and closed provider budget buckets; 7 days
-after expiry/revocation/completion for sessions, OAuth refresh tokens and childless
-expired or revoked refresh families, delivered revocation events and committed control
-operations; and `compact_retention_days` for settled provider call logs, terminal
-schedule runs and childless deleted schedule tombstones. Active calls, their
-retrievals and pending commands survive. Cleanup never settles or
-re-executes live schedule/provider runs.
+after expiry/revocation/delivery for sessions, OAuth refresh tokens, childless
+expired or revoked refresh families and delivered revocation events; 30 days
+after completion (once no referencing command receipt remains) for committed
+control operations; and `compact_retention_days` for settled provider call logs,
+terminal schedule runs and childless deleted schedule tombstones. Tombstones
+have a 30-day minimum retention period. Cleanup also preserves tombstones
+deleted at or after the oldest remaining schedule create, update or delete
+receipt was issued, including receipts held for revocation delivery or skipped
+due to PostgreSQL row locks. Unrelated commands cannot extend that period.
+Active calls, their retrievals and pending commands survive. Cleanup never
+settles or re-executes live schedule/provider runs.
 
 ## Verification
 
@@ -729,6 +909,6 @@ They do not certify the unimplemented services or a production transport's live
 registry.
 
 Backup tests exercise both databases, cross-process SQLite writers, idle retention,
-phase cancellation, native writer drain, caller runtime shutdown, artifact recovery,
-framed stream corruption and cursor restoration. They also record control-only
+phase cancellation, native writer drain, caller runtime shutdown, artifact recovery
+and framed stream corruption. They also record control-only
 pause distributions under concurrent writes. See [backup verification](control-backup.md#verification).

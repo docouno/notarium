@@ -609,6 +609,24 @@ async fn run_changes_and_seed_suite(store: &CanonicalStore, seed: u8) {
         other => panic!("expected PurgeResync notice, got {other:?}"),
     }
 
+    // Subscribing from after the purged note's creation but before `purge_seq`
+    // delivers `Advanced` on both SQLite and PostgreSQL so the consumer can
+    // read the `ChangeKind::Purge` row cleanly via `catch_up`.
+    let mut sub_post_create = store
+        .subscribe(
+            maintenance_ctx(ServicePurpose::Search),
+            ChangeCursor {
+                scope: scope1.clone(),
+                after: range_huge.last_seq,
+            },
+        )
+        .await
+        .expect("subscribe over purge op_kind");
+    match sub_post_create.next().await.unwrap().unwrap() {
+        ChangeNotice::Advanced(cutoff) => assert_eq!(cutoff.after, purge_seq),
+        other => panic!("expected Advanced notice for post-create subscriber, got {other:?}"),
+    }
+
     // Verify 1..=purge_seq has ZERO holes in `change_log`!
     let all_seqs = store
         .read_all_change_log_seqs_for_test(&scope1)
@@ -957,7 +975,7 @@ async fn run_changes_and_seed_suite(store: &CanonicalStore, seed: u8) {
         )
         .await
         .expect("sub A");
-    let sub_indep_b = store
+    let mut sub_indep_b = store
         .subscribe(
             maintenance_ctx(ServicePurpose::Search),
             ChangeCursor {
@@ -1050,7 +1068,7 @@ async fn run_changes_and_seed_suite(store: &CanonicalStore, seed: u8) {
 
     // Post-cutoff purge of note 1 (which existed at cutoff 9) -> `Seed` at cutoff 9 returns `CursorStale`!
     let n1_id = note_id_seq(seed.wrapping_add(2), 1);
-    store
+    let n1_purge_seq = store
         .commit_synthetic_note_purge_for_test(&scope3, epoch, &n1_id)
         .await
         .expect("purge n1 after cutoff 9");
@@ -1065,6 +1083,16 @@ async fn run_changes_and_seed_suite(store: &CanonicalStore, seed: u8) {
         )
         .await;
     assert_validation_err(&stale_purge_res, ValidationReason::CursorStale);
+
+    // Lagged subscriber B (which opened AFTER n1 was created, then missed >4 broadcasts
+    // plus n1's purge) must receive `ChangeNotice::PurgeResync` from `durable_notice` on
+    // BOTH SQLite and PostgreSQL.
+    match sub_indep_b.next().await.unwrap().unwrap() {
+        ChangeNotice::PurgeResync { cutoff } => assert_eq!(cutoff.after, n1_purge_seq),
+        other => panic!(
+            "expected PurgeResync on lagged subscriber after post-watermark purge, got {other:?}"
+        ),
+    }
 
     // Restore default broadcast capacity.
     store.reconfigure_broadcast_capacity_for_test(1024);
@@ -1274,34 +1302,7 @@ async fn run_changes_and_seed_suite(store: &CanonicalStore, seed: u8) {
 }
 
 // Exercise real command entrypoints in both directions, including a retry after the base head moved.
-async fn install_v1_note_hash(
-    store: &CanonicalStore,
-    postgres: bool,
-    identity: &notarium_core::receipt::CommandIdentity,
-    kind: &str,
-    payload: blake3::Hasher,
-) {
-    let mut outer = blake3::Hasher::new();
-    outer.update(b"notarium-cmd-v1:");
-    outer.update(kind.as_bytes());
-    outer.update(&[0]);
-    outer.update(identity.hash.as_bytes());
-    outer.update(&[0]);
-    outer.update(payload.finalize().as_bytes());
-    let hash = outer.finalize().to_hex();
-    let literal = if postgres {
-        format!("decode('{hash}','hex')")
-    } else {
-        format!("X'{hash}'")
-    };
-    let changed = store.execute_diagnostic_write_sql_for_test(&format!(
-        "UPDATE command_receipts SET command_hash={literal} WHERE space_id='{}' AND actor_id='{}' AND idempotency_key='{}'",
-        identity.scope.space_id.as_str(), identity.actor.as_str(), identity.key.as_str()
-    )).await.unwrap();
-    assert_eq!(changed, 1);
-}
-
-async fn check_note_effects_and_replay(store: &CanonicalStore, postgres: bool) -> [SpaceSeq; 2] {
+async fn check_note_effects_and_replay(store: &CanonicalStore, _postgres: bool) -> [SpaceSeq; 2] {
     use notarium_core::{
         auth::{EngineAuthContext, SpaceGrant, SpaceRole, VerifiedHuman},
         ids::{CommandKey, ContentDigest, GrantId},
@@ -1351,6 +1352,7 @@ async fn check_note_effects_and_replay(store: &CanonicalStore, postgres: bool) -
         hash: ContentDigest::from_bytes([n; 32]),
     };
     let original = CreateNote {
+        folder_page: false,
         note: note_id_seq(0x62, 1),
         parent: None,
         slug: "first".into(),
@@ -1488,94 +1490,19 @@ async fn check_note_effects_and_replay(store: &CanonicalStore, postgres: bool) -
         })
         .await
         .unwrap();
-    let head_before_legacy_retries = store
+    let head_before_forged_retries = store
         .get_space(&space.scope.space_id)
         .await
         .unwrap()
         .last_seq;
-    // Persist the exact v1 encodings. Historical edits must replay after a newer edit.
-    let mut old_create = blake3::Hasher::new();
-    old_create.update(original.note.as_str().as_bytes());
-    old_create.update(&[0]);
-    old_create.update(original.slug.as_bytes());
-    old_create.update(&[0]);
-    old_create.update(notarium_syntax::content_digest(&original.carrier).as_bytes());
-    install_v1_note_hash(store, postgres, &identity(1), "create_note", old_create).await;
-    let old_creation = store
-        .create_note(
-            ctx.clone(),
-            Mutation {
-                identity: identity(1),
-                preconditions: Preconditions::default(),
-                input: original.clone(),
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(old_creation.value, created.value);
-    assert_eq!(old_creation.receipt, created.receipt);
-    let mut prefix = blake3::Hasher::new();
-    prefix.update(original.note.as_str().as_bytes());
-    prefix.update(&[0]);
-    prefix.update(edit_command.input.plan.base_content_hash.as_bytes());
-    let mut old_batch = prefix.clone();
-    old_batch.update(&[0]);
-    old_batch.update(notarium_syntax::content_digest(&after_first_edit).as_bytes());
-    let mut old_single = prefix;
-    for splice in &edit_command.input.plan.edits {
-        old_single.update(&[0]);
-        old_single.update(&splice.bytes.0.start().to_be_bytes());
-        old_single.update(&splice.bytes.0.end().to_be_bytes());
-        old_single.update(splice.replacement.as_bytes());
-    }
-    for legacy in [old_single, old_batch] {
-        install_v1_note_hash(store, postgres, &identity(2), "edit_note", legacy).await;
-        let replay = store
-            .edit_note(ctx.clone(), edit_command.clone())
-            .await
-            .unwrap();
-        assert_eq!(replay.receipt, edited.receipt);
-        assert_eq!(replay.value, edited.value);
-        let replay = store
-            .accept_batch(ctx.clone(), batch.clone())
-            .await
-            .unwrap();
-        assert_eq!(replay.items[0].as_ref().unwrap().value, created.value);
-        assert_eq!(replay.items[0].as_ref().unwrap().receipt, created.receipt);
-        assert_eq!(replay.items[1].as_ref().unwrap().receipt, edited.receipt);
-        assert_eq!(replay.items[1].as_ref().unwrap().value, edited.value);
-        let mut conditioned = edit_command.clone();
-        conditioned.preconditions.revision = Some(created.value.revision.clone());
-        assert_eq!(
-            store
-                .edit_note(ctx.clone(), conditioned.clone())
-                .await
-                .unwrap()
-                .value,
-            edited.value
-        );
-        conditioned.preconditions.lease = Some(space.active_epoch);
-        assert!(matches!(
-            store.edit_note(ctx.clone(), conditioned).await,
-            Err(notarium_core::error::PortError::Domain(
-                notarium_core::DomainError::IdempotencyKeyReused
-            ))
-        ));
-        let mut altered = edit_command.clone();
-        altered.input.plan.edits[0].replacement_utf16_len += 1;
-        assert!(matches!(
-            store.edit_note(ctx.clone(), altered).await,
-            Err(notarium_core::error::PortError::Domain(
-                notarium_core::DomainError::IdempotencyKeyReused
-            ))
-        ));
-    }
     for forged in [
         CreateNote {
+            folder_page: false,
             class: DocClass::AgentMemory,
             ..equivalent.clone()
         },
         CreateNote {
+            folder_page: false,
             parent: Some(sample_folder_id(0x63)),
             ..equivalent
         },
@@ -1604,7 +1531,7 @@ async fn check_note_effects_and_replay(store: &CanonicalStore, postgres: bool) -
             .await
             .unwrap()
             .last_seq,
-        head_before_legacy_retries
+        head_before_forged_retries
     );
     [edited.receipt.seq(), next.receipt.seq()]
 }

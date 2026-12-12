@@ -32,6 +32,264 @@ fn edit(replica: &Replica, run: impl FnOnce(&mut TransactionMut<'_>)) -> Vec<u8>
 }
 
 #[test]
+fn peer_title_limit_checks_the_result_of_a_fields_only_update() {
+    // An existing carrier can predate the write limit. A status update
+    // must not be acknowledged if its checkpoint would preserve an invalid title.
+    let large = "x".repeat(64 * 1024 + 1);
+    let source = format!("---\ntitle: {large}\n---\n# Short");
+    let (state, body) = carrier(&source);
+    let mut twin = TwinDoc::seed(&body).unwrap();
+    let peer = author(&twin);
+    let update = edit(&peer, |txn| {
+        peer.fields.insert(txn, "status", "done");
+    });
+    assert_eq!(
+        twin.stage_peer(&update, &state, &note()).unwrap_err(),
+        Reject::InvalidFrontmatterValue
+    );
+    assert!(twin.live_overrides().unwrap().is_empty());
+}
+
+#[test]
+fn peer_title_limit_preserves_the_accepted_utf8_prefix_before_ack() {
+    let source = format!("# {}", "a".repeat(64 * 1024 - 4));
+    let (state, body) = carrier(&source);
+    let mut twin = TwinDoc::seed(&body).unwrap();
+    let peer = author(&twin);
+    let exact = edit(&peer, |txn| peer.body.push(txn, "🚀   "));
+    let accepted = twin.stage_peer(&exact, &state, &note()).unwrap();
+    let excess = edit(&peer, |txn| peer.body.push(txn, "x"));
+    assert_eq!(
+        twin.stage_peer(&excess, &state, &note()).unwrap_err(),
+        Reject::InvalidBodyContent
+    );
+    assert_eq!(twin.live_body(), source);
+    twin.reset_staging(&[&accepted.bytes]).unwrap();
+    twin.publish(&accepted.bytes).unwrap();
+    assert_eq!(twin.live_body(), format!("{source}🚀   "));
+    assert_eq!(twin.staging_body(), twin.live_body());
+}
+
+#[test]
+fn peer_title_limit_applies_when_prose_becomes_a_heading() {
+    let prose = "a".repeat(64 * 1024 + 1);
+    for marker in ["# ", "\n==="] {
+        let (state, body) = carrier(&prose);
+        let mut twin = TwinDoc::seed(&body).unwrap();
+        let peer = author(&twin);
+        let position = if marker == "# " {
+            0
+        } else {
+            prose.len() as u32
+        };
+        let update = edit(&peer, |txn| peer.body.insert(txn, position, marker));
+        assert_eq!(
+            twin.stage_peer(&update, &state, &note()).unwrap_err(),
+            Reject::InvalidBodyContent
+        );
+        assert_eq!(twin.live_body(), body);
+    }
+}
+
+#[test]
+fn peer_title_limit_checks_setext_with_pending_fields_and_yaml_priority() {
+    let heading = "é".repeat(32 * 1024);
+    for (title, accepted) in [("'  '", false), ("Short", true)] {
+        let source = format!("---\ntitle: {title}\n---\n{heading}\n====\n");
+        let (state, body) = carrier(&source);
+        let mut twin = TwinDoc::seed(&body).unwrap();
+        let peer = author(&twin);
+        let update = edit(&peer, |txn| {
+            peer.body.insert(txn, 1, "x");
+            peer.fields.insert(txn, "status", "done");
+        });
+        let result = twin.stage_peer(&update, &state, &note());
+        if accepted {
+            twin.publish(&result.unwrap().bytes).unwrap();
+            assert!(twin.live_body().starts_with("éx"));
+            assert!(twin.live_overrides().unwrap().contains_key("status"));
+        } else {
+            assert_eq!(result.unwrap_err(), Reject::InvalidBodyContent);
+            twin.reset_staging::<&[u8]>(&[]).unwrap();
+            assert_eq!(twin.staging_body(), body);
+            assert!(twin.staging_overrides().unwrap().is_empty());
+        }
+    }
+}
+
+#[test]
+fn peer_title_limit_checks_changes_outside_the_heading() {
+    // Removing the link definition makes both brackets visible in the H1.
+    let source = format!("# {}[a]\n\n[a]: link\n", "x".repeat(64 * 1024 - 1));
+    let (state, body) = carrier(&source);
+    let mut twin = TwinDoc::seed(&body).unwrap();
+    let peer = author(&twin);
+    let colon = body.find(':').unwrap() as u32;
+    let update = edit(&peer, |txn| peer.body.remove_range(txn, colon, 1));
+    assert_eq!(
+        twin.stage_peer(&update, &state, &note()).unwrap_err(),
+        Reject::InvalidBodyContent
+    );
+    assert_eq!(twin.live_body(), body);
+}
+
+#[test]
+fn peer_title_limit_keeps_prose_local_below_a_short_reference() {
+    let (state, body) = carrier("# [Project][a]\n\nDraft\n\n[a]: index\n");
+    let mut twin = TwinDoc::seed(&body).unwrap();
+    let peer = author(&twin);
+    let at = body.find("Draft").unwrap() as u32 + 2;
+    let update = edit(&peer, |txn| peer.body.remove_range(txn, at, 1));
+    let (_, path) = twin
+        .stage_peer_with_path(&update, &state, &note(), false)
+        .unwrap();
+    assert_eq!(path, GuardPath::Ordinary);
+}
+
+#[test]
+fn peer_title_limit_rechecks_references_after_a_prose_deletion() {
+    // The first two links leave just enough expansion budget for the H1
+    // reference. Removing one byte elsewhere makes its brackets visible.
+    let source = format!(
+        "[a] [a]\n\n# {}[a]\n\nzz\n\n[a]: {}\n",
+        "x".repeat(65_535),
+        "y".repeat(65_560),
+    );
+    let (state, body) = carrier(&source);
+    let mut twin = TwinDoc::seed(&body).unwrap();
+    assert!(!twin.body.oversized_h1);
+    let peer = author(&twin);
+    let position = body.find("zz").unwrap() as u32 + 1;
+    let update = edit(&peer, |txn| peer.body.remove_range(txn, position, 1));
+    assert_eq!(
+        twin.stage_peer(&update, &state, &note()).unwrap_err(),
+        Reject::InvalidBodyContent
+    );
+    assert_eq!(twin.live_body(), body);
+}
+
+#[test]
+fn peer_title_limit_keeps_other_headings_and_ordinary_typing() {
+    let source = format!("# Short\nParagraph\n\n# {}\n", "x".repeat(64 * 1024));
+    let (state, body) = carrier(&source);
+    let mut twin = TwinDoc::seed(&body).unwrap();
+    let peer = author(&twin);
+    let typing = edit(&peer, |txn| peer.body.insert(txn, 10, "x"));
+    let (staged, path) = twin
+        .stage_peer_with_path(&typing, &state, &note(), false)
+        .unwrap();
+    assert_eq!(path, GuardPath::Ordinary);
+    twin.publish(&staged.bytes).unwrap();
+    let second = edit(&peer, |txn| peer.body.insert(txn, 25, "x"));
+    let staged = twin.stage_peer(&second, &state, &note()).unwrap();
+    twin.publish(&staged.bytes).unwrap();
+    let remove_first = edit(&peer, |txn| peer.body.remove_range(txn, 0, 1));
+    assert_eq!(
+        twin.stage_peer(&remove_first, &state, &note()).unwrap_err(),
+        Reject::InvalidBodyContent
+    );
+}
+
+#[test]
+fn peer_field_budget_counts_pending_changes_before_ack() {
+    // Root, key, list and 8187 entries leave room for one key/value pair.
+    let source = format!("---\nitems: [{}]\n---\nBody", "a,".repeat(8187));
+    let (state, body) = carrier(&source);
+    let mut twin = TwinDoc::seed(&body).unwrap();
+    let peer = author(&twin);
+    let exact = edit(&peer, |txn| {
+        peer.fields.insert(txn, "status", "done");
+    });
+    let accepted = twin.stage_peer(&exact, &state, &note()).unwrap();
+    let over = edit(&peer, |txn| {
+        peer.fields.insert(txn, "extra", "one");
+    });
+    assert_eq!(
+        twin.stage_peer(&over, &state, &note()).unwrap_err(),
+        Reject::FrontmatterNotWritable
+    );
+    twin.reset_staging(&[&accepted.bytes]).unwrap();
+    twin.publish(&accepted.bytes).unwrap();
+    let fields = twin.live_overrides().unwrap();
+    assert!(fields.contains_key("status"));
+    assert!(!fields.contains_key("extra"));
+}
+
+#[test]
+fn peer_field_budget_preserves_the_original_carrier_for_correction() {
+    let source = format!("---\nitems: [{}]\n---\nBody", "a,".repeat(8190));
+    let (state, body) = carrier(&source);
+    let mut twin = TwinDoc::seed(&body).unwrap();
+    let peer = author(&twin);
+    let update = edit(&peer, |txn| peer.body.push(txn, "x"));
+    assert_eq!(
+        twin.stage_peer(&update, &state, &note()).unwrap_err(),
+        Reject::FrontmatterNotWritable
+    );
+    assert_eq!(twin.live_body(), body);
+    assert_eq!(
+        state.materialize(&body, &Default::default()).unwrap(),
+        source
+    );
+    twin.reset_staging::<&[u8]>(&[]).unwrap();
+    let peer = author(&twin);
+    let repair = edit(&peer, |txn| {
+        peer.fields.insert(txn, "items", "short");
+    });
+    twin.stage_peer(&repair, &state, &note()).unwrap();
+}
+
+#[test]
+fn peer_admission_bounds_the_complete_staged_document_before_ack() {
+    let (state, body) = carrier("a");
+    let mut twin = TwinDoc::seed(&body).unwrap();
+    let peer = author(&twin);
+    let insert = edit(&peer, |txn| peer.body.push(txn, "🚀"));
+    let (prefix, path) = twin
+        .stage_peer_bounded(&insert, &state, &note(), false, 5)
+        .unwrap();
+    assert_eq!(path, GuardPath::Ordinary);
+    let too_much = edit(&peer, |txn| peer.body.push(txn, "x"));
+    assert_eq!(
+        twin.stage_peer_bounded(&too_much, &state, &note(), false, 5)
+            .unwrap_err(),
+        Reject::InvalidBodyContent
+    );
+    twin.reset_staging(&[&prefix.bytes]).unwrap();
+    assert_eq!(twin.staging_body(), "a🚀");
+    twin.publish(&prefix.bytes).unwrap();
+    assert_eq!(twin.live_body(), "a🚀");
+
+    let peer = author(&twin);
+    let field = edit(&peer, |txn| {
+        peer.fields.insert(txn, "status", "done");
+    });
+    assert_eq!(
+        twin.stage_peer_bounded(&field, &state, &note(), false, 5)
+            .unwrap_err(),
+        Reject::InvalidBodyContent
+    );
+    twin.reset_staging::<&[u8]>(&[]).unwrap();
+    assert!(twin.staging_overrides().unwrap().is_empty());
+
+    // The authored bytes fit exactly, but the generated view ID must fit too.
+    let peer = author(&twin);
+    let block = "\n\n```nota\ntype: table\n```\n";
+    let view = edit(&peer, |txn| peer.body.push(txn, block));
+    assert_eq!(
+        twin.stage_peer_bounded(&view, &state, &note(), false, 5 + block.len())
+            .unwrap_err(),
+        Reject::InvalidBodyContent
+    );
+    twin.reset_staging::<&[u8]>(&[]).unwrap();
+    let (_, path) = twin
+        .stage_peer_bounded(&view, &state, &note(), false, 128)
+        .unwrap();
+    assert_eq!(path, GuardPath::Structural);
+    assert!(twin.staging_body().contains("id"));
+}
+
+#[test]
 fn ordinary_unicode_uses_local_proof_and_matches_structural_oracle() {
     let source = "Обычная проза 🚀 здесь";
     let (carrier, _) = carrier(source);
@@ -464,9 +722,7 @@ fn frontmatter_only_edit_and_command_skip_body_index_rebuild() {
         "count".into(),
         AppliedFmEntry::Set(notarium_core::value::YamlValue::Number(42_i64.into())),
     )]);
-    let (cmd_bytes, _, _) = twin
-        .stage_command(None, &int_delta, &carrier, &note())
-        .unwrap();
+    let (cmd_bytes, _, _) = twin.stage_command(None, &int_delta, &carrier).unwrap();
     assert_eq!(cmd_bytes, EMPTY_UPDATE);
 }
 

@@ -6,11 +6,16 @@ use notarium_core::{
     classes::DocClass,
     error::{PortError, ValidationReason},
     ids::{FolderId, NoteId, SpaceSeq},
-    model::{FolderRef, Lifecycle, NoteRef, PathTarget},
+    model::{FolderRef, Lifecycle, PathTarget},
     ports::{Committed, MoveFolder, Mutation, RenameFolder, RenameProject, SpaceContext},
     receipt::MutationReceiptToken,
 };
 use sqlx::Row;
+
+#[cfg(any(test, feature = "test-support"))]
+use crate::codec::normalize_title_key;
+#[cfg(any(test, feature = "test-support"))]
+use notarium_core::model::NoteRef;
 
 use crate::{
     CanonicalStore,
@@ -18,12 +23,13 @@ use crate::{
     codec::{
         FolderRevisionMetadata, RevisionMetadataEnvelope, RevisionMetadataPayload,
         encode_timestamp_parts, internal_not_committed, new_prefixed_hex_id, new_revision_id,
-        normalize_slug_key, normalize_title_key, now_utc_timestamp,
+        normalize_slug_key, now_utc_timestamp,
     },
     domain::common::{
-        MAX_FOLDER_DEPTH, StoredCommittedFolderRefV1, active_note_sibling_exists_tx,
-        build_resource_facts_tx, derive_command_identity_spec, extract_agent_run_from_auth,
-        insert_folder_alias_tx, load_folder_ancestry_tx, load_note_head_row_opt_tx,
+        FolderAncestryCache, MAX_FOLDER_DEPTH, StoredCommittedFolderRevV1,
+        active_note_sibling_exists_tx, build_resource_facts_tx, count_active_skill_notes_capped_tx,
+        derive_command_identity_spec, extract_agent_run_from_auth, insert_folder_alias_tx,
+        is_abilities_container_tx, load_folder_ancestry_tx, load_note_head_row_opt_tx,
         upsert_agent_run_head_tx, validate_mutation_identity,
     },
     runtime::{
@@ -38,11 +44,10 @@ pub(crate) async fn move_folder_impl(
     store: &CanonicalStore,
     ctx: SpaceContext,
     request: Mutation<MoveFolder>,
-) -> Result<Committed<FolderRef>, PortError> {
+) -> Result<Committed<notarium_core::ports::FolderRevision>, PortError> {
     let deadline = crate::domain::common::CommandDeadline::start(&ctx.budget, "move_folder");
     validate_mutation_identity(&ctx, &request.identity)?;
     crate::domain::common::require_revision_only(&request.preconditions)?;
-    let target_write_class = folder_mutation_class(ctx.auth(), &ctx.scope().space_id)?;
     let space_rec = deadline
         .prepare(&ctx.budget, || {
             store.read_space_fast_or_pool(&ctx.scope().space_id, Some(&ctx.budget))
@@ -60,18 +65,14 @@ pub(crate) async fn move_folder_impl(
             .map(FolderId::as_str)
             .unwrap_or("<root>")
     );
-    let idemp = derive_command_identity_spec(&request.identity, "move_folder", fp.as_bytes())
-        .with_preconditions(
-            &request.preconditions,
-            "folder",
-            request.input.folder.as_str(),
-        )
+    let idemp = derive_command_identity_spec(&ctx, &request.identity, "move_folder", fp.as_bytes())
+        .with_preconditions(&request.preconditions)
         .with_policy(
             ctx.auth(),
             crate::writer::replay::ReplayPolicy::Documents(vec![
-                crate::writer::replay::ReplayResource::WriteFolder(Some(
+                crate::writer::replay::ReplayResource::WriteFolderSubtree(
                     request.input.folder.clone(),
-                )),
+                ),
                 crate::writer::replay::ReplayResource::WriteFolder(
                     request.input.new_parent.clone(),
                 ),
@@ -93,6 +94,8 @@ pub(crate) async fn move_folder_impl(
         execute: Box::new(move |tx, item_ctx| {
             Box::pin(async move {
                 let live_space = load_space_record(tx, &scope.space_id).await?;
+                auth.authorize_space_write(&live_space.space)?;
+                let target_write_class = folder_mutation_class(&auth, &scope.space_id)?;
                 let folder_row = load_folder_head_row(tx, &scope.space_id, &input.folder).await?;
                 if folder_row.lifecycle != Lifecycle::Active {
                     return Err(DomainError::ResourceNotFound.into());
@@ -105,6 +108,9 @@ pub(crate) async fn move_folder_impl(
                     load_folder_ancestry_tx(tx, &scope.space_id, &input.folder, true).await?;
                 let dest_anc =
                     load_folder_ancestry_tx(tx, &scope.space_id, &dest_parent, true).await?;
+                auth.can_view_folder(&live_space.space, &input.folder, &before_anc.ancestors)?;
+                auth.can_view_folder(&live_space.space, &dest_parent, &dest_anc.ancestors)?;
+                let destination_project = dest_anc.project.clone();
 
                 let would_cycle = dest_anc.ancestors.contains(&input.folder);
                 let old_depth = before_anc.ancestors.len() - 1;
@@ -112,21 +118,26 @@ pub(crate) async fn move_folder_impl(
                 let before_facts = notarium_core::auth::ResourceFacts {
                     space: live_space.space.clone(),
                     class: target_write_class,
+                    project: before_anc.project,
                     ancestor_folders: before_anc.ancestors,
                     folder_write_locked: before_anc.write_locked,
-                    ability_package: None,
+                    note: None,
                 };
-                let mut after_ancestors = Vec::with_capacity(dest_anc.ancestors.len() + 1);
-                after_ancestors.push(input.folder.clone());
-                after_ancestors.extend(dest_anc.ancestors);
                 let after_facts = notarium_core::auth::ResourceFacts {
                     space: live_space.space.clone(),
                     class: target_write_class,
-                    ancestor_folders: after_ancestors,
+                    project: if folder_row.is_project {
+                        Some(input.folder.clone())
+                    } else {
+                        destination_project.clone()
+                    },
+                    ancestor_folders: dest_anc.ancestors,
                     folder_write_locked: folder_row.write_locked || dest_anc.write_locked,
-                    ability_package: None,
+                    note: None,
                 };
                 auth.authorize_direct_write(&before_facts, &after_facts)?;
+                authorize_folder_subtree_tx(tx, &scope.space_id, &input.folder, &auth, true)
+                    .await?;
 
                 if folder_row.is_root {
                     return Err(DomainError::validation(ValidationReason::InvalidState).into());
@@ -189,6 +200,26 @@ pub(crate) async fn move_folder_impl(
                         },
                     }
                     .into());
+                }
+                if !folder_row.is_project
+                    && folder_row.slug_fold == notarium_syntax::ability::ABILITIES_FOLDER_SLUG
+                    && dest_parent != old_parent
+                    && is_abilities_container_tx(tx, &live_space, &dest_parent).await?
+                {
+                    let cap = notarium_core::ports::MAX_ABILITIES_PER_FOLDER;
+                    let count = count_active_skill_notes_capped_tx(
+                        tx,
+                        &scope.space_id,
+                        &input.folder,
+                        None,
+                        cap + 1,
+                    )
+                    .await?;
+                    if count > cap {
+                        return Err(
+                            DomainError::validation(ValidationReason::BudgetExceeded).into()
+                        );
+                    }
                 }
 
                 let seq = item_ctx.alloc_next_seq()?;
@@ -254,6 +285,7 @@ pub(crate) async fn move_folder_impl(
                 let run_opt = extract_agent_run_from_auth(&auth);
                 let meta = RevisionMetadataEnvelope::v1(RevisionMetadataPayload::Folder(
                     FolderRevisionMetadata {
+                        confirmation: None,
                         folder_id: input.folder.clone(),
                         parent_folder_id: Some(dest_parent),
                         is_root: false,
@@ -316,10 +348,13 @@ pub(crate) async fn move_folder_impl(
                 )?;
 
                 let receipt = MutationReceiptToken::new(scope.clone(), seq)?;
-                let stored_resp = StoredCommittedFolderRefV1 {
-                    value: FolderRef {
-                        space_id: scope.space_id.clone(),
-                        folder_id: input.folder.clone(),
+                let stored_resp = StoredCommittedFolderRevV1 {
+                    value: notarium_core::ports::FolderRevision {
+                        folder: FolderRef {
+                            space_id: scope.space_id.clone(),
+                            folder_id: input.folder.clone(),
+                        },
+                        revision: new_rev.clone(),
                     },
                     receipt,
                 };
@@ -347,20 +382,21 @@ pub(crate) async fn move_folder_impl(
         }),
     };
 
-    let stored: StoredCommittedFolderRefV1 = deadline.submit(store, &ctx.budget, intent).await?;
-    Ok(stored.into_committed())
+    let (stored, replayed) = deadline
+        .submit_with_replay::<StoredCommittedFolderRevV1>(store, &ctx.budget, intent)
+        .await?;
+    Ok(stored.into_committed(replayed))
 }
 
 pub(crate) async fn rename_folder_impl(
     store: &CanonicalStore,
     ctx: SpaceContext,
     request: Mutation<RenameFolder>,
-) -> Result<Committed<FolderRef>, PortError> {
+) -> Result<Committed<notarium_core::ports::FolderRevision>, PortError> {
     let deadline = crate::domain::common::CommandDeadline::start(&ctx.budget, "rename_folder");
     validate_mutation_identity(&ctx, &request.identity)?;
     crate::domain::common::require_revision_only(&request.preconditions)?;
     let new_slug_fold = normalize_slug_key(&request.input.name)?;
-    let target_write_class = folder_mutation_class(ctx.auth(), &ctx.scope().space_id)?;
     let space_rec = deadline
         .prepare(&ctx.budget, || {
             store.read_space_fast_or_pool(&ctx.scope().space_id, Some(&ctx.budget))
@@ -373,20 +409,17 @@ pub(crate) async fn rename_folder_impl(
         request.input.folder.as_str(),
         request.input.name
     );
-    let idemp = derive_command_identity_spec(&request.identity, "rename_folder", fp.as_bytes())
-        .with_preconditions(
-            &request.preconditions,
-            "folder",
-            request.input.folder.as_str(),
-        )
-        .with_policy(
-            ctx.auth(),
-            crate::writer::replay::ReplayPolicy::Documents(vec![
-                crate::writer::replay::ReplayResource::WriteFolder(Some(
-                    request.input.folder.clone(),
-                )),
-            ]),
-        );
+    let idemp =
+        derive_command_identity_spec(&ctx, &request.identity, "rename_folder", fp.as_bytes())
+            .with_preconditions(&request.preconditions)
+            .with_policy(
+                ctx.auth(),
+                crate::writer::replay::ReplayPolicy::Documents(vec![
+                    crate::writer::replay::ReplayResource::WriteFolderSubtree(
+                        request.input.folder.clone(),
+                    ),
+                ]),
+            );
 
     let auth = ctx.auth().clone();
     let preconditions = request.preconditions.clone();
@@ -403,21 +436,27 @@ pub(crate) async fn rename_folder_impl(
         execute: Box::new(move |tx, item_ctx| {
             Box::pin(async move {
                 let live_space = load_space_record(tx, &scope.space_id).await?;
+                auth.authorize_space_write(&live_space.space)?;
+                let target_write_class = folder_mutation_class(&auth, &scope.space_id)?;
                 let folder_row = load_folder_head_row(tx, &scope.space_id, &input.folder).await?;
                 if folder_row.lifecycle != Lifecycle::Active {
                     return Err(DomainError::ResourceNotFound.into());
                 }
                 let anc = load_folder_ancestry_tx(tx, &scope.space_id, &input.folder, true).await?;
+                auth.can_view_folder(&live_space.space, &input.folder, &anc.ancestors)?;
                 let facts = notarium_core::auth::ResourceFacts {
                     space: live_space.space.clone(),
                     class: target_write_class,
+                    project: anc.project,
                     ancestor_folders: anc.ancestors,
                     folder_write_locked: anc.write_locked,
-                    ability_package: None,
+                    note: None,
                 };
                 auth.authorize_direct_write(&facts, &facts)?;
+                authorize_folder_subtree_tx(tx, &scope.space_id, &input.folder, &auth, true)
+                    .await?;
 
-                if folder_row.is_root {
+                if folder_row.is_root || folder_row.is_project {
                     return Err(DomainError::validation(ValidationReason::InvalidState).into());
                 }
                 if let Some(expected_rev) = &preconditions.revision
@@ -448,6 +487,25 @@ pub(crate) async fn rename_folder_impl(
                         },
                     }
                     .into());
+                }
+                if new_slug_fold != folder_row.slug_fold
+                    && new_slug_fold == notarium_syntax::ability::ABILITIES_FOLDER_SLUG
+                    && is_abilities_container_tx(tx, &live_space, &parent_id).await?
+                {
+                    let cap = notarium_core::ports::MAX_ABILITIES_PER_FOLDER;
+                    let count = count_active_skill_notes_capped_tx(
+                        tx,
+                        &scope.space_id,
+                        &input.folder,
+                        None,
+                        cap + 1,
+                    )
+                    .await?;
+                    if count > cap {
+                        return Err(
+                            DomainError::validation(ValidationReason::BudgetExceeded).into()
+                        );
+                    }
                 }
 
                 let seq = item_ctx.alloc_next_seq()?;
@@ -505,7 +563,23 @@ pub(crate) async fn rename_folder_impl(
                     }
                 }
 
-                if new_slug_fold != folder_row.slug_fold {
+                if let Some(old_project_slug_fold) = folder_row.project_slug_fold.as_deref()
+                    && new_slug_fold != old_project_slug_fold
+                {
+                    insert_folder_alias_tx(
+                        tx,
+                        &scope.space_id,
+                        &parent_id,
+                        old_project_slug_fold,
+                        &input.folder,
+                        seq,
+                    )
+                    .await?;
+                }
+                if new_slug_fold != folder_row.slug_fold
+                    && folder_row.project_slug_fold.as_deref()
+                        != Some(folder_row.slug_fold.as_str())
+                {
                     insert_folder_alias_tx(
                         tx,
                         &scope.space_id,
@@ -520,6 +594,7 @@ pub(crate) async fn rename_folder_impl(
                 let run_opt = extract_agent_run_from_auth(&auth);
                 let meta = RevisionMetadataEnvelope::v1(RevisionMetadataPayload::Folder(
                     FolderRevisionMetadata {
+                        confirmation: None,
                         folder_id: input.folder.clone(),
                         parent_folder_id: Some(parent_id),
                         is_root: false,
@@ -582,10 +657,13 @@ pub(crate) async fn rename_folder_impl(
                 )?;
 
                 let receipt = MutationReceiptToken::new(scope.clone(), seq)?;
-                let stored_resp = StoredCommittedFolderRefV1 {
-                    value: FolderRef {
-                        space_id: scope.space_id.clone(),
-                        folder_id: input.folder.clone(),
+                let stored_resp = StoredCommittedFolderRevV1 {
+                    value: notarium_core::ports::FolderRevision {
+                        folder: FolderRef {
+                            space_id: scope.space_id.clone(),
+                            folder_id: input.folder.clone(),
+                        },
+                        revision: new_rev.clone(),
                     },
                     receipt,
                 };
@@ -613,23 +691,26 @@ pub(crate) async fn rename_folder_impl(
         }),
     };
 
-    let stored: StoredCommittedFolderRefV1 = deadline.submit(store, &ctx.budget, intent).await?;
-    Ok(stored.into_committed())
+    let (stored, replayed) = deadline
+        .submit_with_replay::<StoredCommittedFolderRevV1>(store, &ctx.budget, intent)
+        .await?;
+    Ok(stored.into_committed(replayed))
 }
 
 pub(crate) async fn rename_project_impl(
     store: &CanonicalStore,
     ctx: SpaceContext,
     request: Mutation<RenameProject>,
-) -> Result<Committed<FolderRef>, PortError> {
+) -> Result<Committed<notarium_core::ports::FolderRevision>, PortError> {
     let deadline = crate::domain::common::CommandDeadline::start(&ctx.budget, "rename_project");
     validate_mutation_identity(&ctx, &request.identity)?;
     crate::domain::common::require_revision_only(&request.preconditions)?;
     let new_slug_fold = normalize_slug_key(&request.input.name)?;
-    if request.input.display_name.trim().is_empty() {
+    if let Some(display_name) = &request.input.display_name
+        && (display_name.trim().is_empty() || display_name.chars().any(char::is_control))
+    {
         return Err(DomainError::validation(ValidationReason::InvalidPathComponent).into());
     }
-    let target_write_class = folder_mutation_class(ctx.auth(), &ctx.scope().space_id)?;
     let space_rec = deadline
         .prepare(&ctx.budget, || {
             store.read_space_fast_or_pool(&ctx.scope().space_id, Some(&ctx.budget))
@@ -637,26 +718,30 @@ pub(crate) async fn rename_project_impl(
         .await?;
     space_rec.scope.check(ctx.scope())?;
 
-    let fp = format!(
-        "folder={}\0name={}\0display={}",
-        request.input.folder.as_str(),
-        request.input.name,
-        request.input.display_name
-    );
-    let idemp = derive_command_identity_spec(&request.identity, "rename_project", fp.as_bytes())
-        .with_preconditions(
-            &request.preconditions,
-            "folder",
+    let fp = match &request.input.display_name {
+        Some(display_name) => format!(
+            "folder={}\0name={}\0display={display_name}",
             request.input.folder.as_str(),
-        )
-        .with_policy(
-            ctx.auth(),
-            crate::writer::replay::ReplayPolicy::Documents(vec![
-                crate::writer::replay::ReplayResource::WriteFolder(Some(
-                    request.input.folder.clone(),
-                )),
-            ]),
-        );
+            request.input.name,
+        ),
+        None => format!(
+            "folder={}\0name={}\0display_keep=1",
+            request.input.folder.as_str(),
+            request.input.name,
+        ),
+    };
+    let idemp =
+        derive_command_identity_spec(&ctx, &request.identity, "rename_project", fp.as_bytes())
+            .with_preconditions(&request.preconditions)
+            .with_policy(
+                ctx.auth(),
+                crate::writer::replay::ReplayPolicy::Documents(vec![
+                    crate::writer::replay::ReplayResource::WriteFolder(None),
+                    crate::writer::replay::ReplayResource::WriteFolderSubtree(
+                        request.input.folder.clone(),
+                    ),
+                ]),
+            );
 
     let auth = ctx.auth().clone();
     let preconditions = request.preconditions.clone();
@@ -673,22 +758,38 @@ pub(crate) async fn rename_project_impl(
         execute: Box::new(move |tx, item_ctx| {
             Box::pin(async move {
                 let live_space = load_space_record(tx, &scope.space_id).await?;
+                auth.authorize_space_write(&live_space.space)?;
+                let target_write_class = folder_mutation_class(&auth, &scope.space_id)?;
+                auth.can_view_folder(
+                    &live_space.space,
+                    &live_space.root_folder_id,
+                    std::slice::from_ref(&live_space.root_folder_id),
+                )?;
                 let folder_row = load_folder_head_row(tx, &scope.space_id, &input.folder).await?;
                 if folder_row.lifecycle != Lifecycle::Active {
                     return Err(DomainError::ResourceNotFound.into());
                 }
                 let anc = load_folder_ancestry_tx(tx, &scope.space_id, &input.folder, true).await?;
+                auth.can_view_folder(&live_space.space, &input.folder, &anc.ancestors)?;
                 let facts = notarium_core::auth::ResourceFacts {
                     space: live_space.space.clone(),
                     class: target_write_class,
+                    project: anc.project,
                     ancestor_folders: anc.ancestors,
                     folder_write_locked: anc.write_locked,
-                    ability_package: None,
+                    note: None,
                 };
                 auth.authorize_direct_write(&facts, &facts)?;
+                authorize_folder_subtree_tx(tx, &scope.space_id, &input.folder, &auth, true)
+                    .await?;
 
                 if folder_row.is_root || !folder_row.is_project {
                     return Err(DomainError::validation(ValidationReason::InvalidState).into());
+                }
+                if new_slug_fold == notarium_syntax::ability::ABILITIES_FOLDER_SLUG {
+                    return Err(
+                        DomainError::validation(ValidationReason::InvalidPathComponent).into(),
+                    );
                 }
                 if let Some(expected_rev) = &preconditions.revision
                     && *expected_rev != folder_row.head_rev_id
@@ -737,6 +838,20 @@ pub(crate) async fn rename_project_impl(
                     .into());
                 }
 
+                let effective_display_name = match &input.display_name {
+                    Some(name) => name.clone(),
+                    None => {
+                        if folder_row.display_name.trim().is_empty()
+                            || folder_row.display_name.chars().any(char::is_control)
+                        {
+                            return Err(DomainError::validation(
+                                ValidationReason::InvalidPathComponent,
+                            )
+                            .into());
+                        }
+                        folder_row.display_name.clone()
+                    }
+                };
                 let seq = item_ctx.alloc_next_seq()?;
                 let new_rev = new_revision_id()?;
                 let now_ts = now_utc_timestamp()?;
@@ -755,7 +870,7 @@ pub(crate) async fn rename_project_impl(
                         )
                         .bind(&input.name)
                         .bind(&new_slug_fold)
-                        .bind(&input.display_name)
+                        .bind(&effective_display_name)
                         .bind(&input.name)
                         .bind(&new_slug_fold)
                         .bind(new_rev.as_str())
@@ -781,7 +896,7 @@ pub(crate) async fn rename_project_impl(
                         )
                         .bind(&input.name)
                         .bind(&new_slug_fold)
-                        .bind(&input.display_name)
+                        .bind(&effective_display_name)
                         .bind(&input.name)
                         .bind(&new_slug_fold)
                         .bind(new_rev.as_str())
@@ -798,7 +913,23 @@ pub(crate) async fn rename_project_impl(
                     }
                 }
 
-                if new_slug_fold != folder_row.slug_fold {
+                if let Some(old_project_slug_fold) = folder_row.project_slug_fold.as_deref()
+                    && new_slug_fold != old_project_slug_fold
+                {
+                    insert_folder_alias_tx(
+                        tx,
+                        &scope.space_id,
+                        &parent_id,
+                        old_project_slug_fold,
+                        &input.folder,
+                        seq,
+                    )
+                    .await?;
+                }
+                if new_slug_fold != folder_row.slug_fold
+                    && folder_row.project_slug_fold.as_deref()
+                        != Some(folder_row.slug_fold.as_str())
+                {
                     insert_folder_alias_tx(
                         tx,
                         &scope.space_id,
@@ -813,12 +944,13 @@ pub(crate) async fn rename_project_impl(
                 let run_opt = extract_agent_run_from_auth(&auth);
                 let meta = RevisionMetadataEnvelope::v1(RevisionMetadataPayload::Folder(
                     FolderRevisionMetadata {
+                        confirmation: None,
                         folder_id: input.folder.clone(),
                         parent_folder_id: Some(parent_id),
                         is_root: false,
                         slug: input.name.clone(),
                         slug_fold: new_slug_fold,
-                        display_name: input.display_name,
+                        display_name: effective_display_name,
                         is_project: true,
                         project_slug: Some(input.name),
                         description: folder_row.description,
@@ -875,10 +1007,13 @@ pub(crate) async fn rename_project_impl(
                 )?;
 
                 let receipt = MutationReceiptToken::new(scope.clone(), seq)?;
-                let stored_resp = StoredCommittedFolderRefV1 {
-                    value: FolderRef {
-                        space_id: scope.space_id.clone(),
-                        folder_id: input.folder.clone(),
+                let stored_resp = StoredCommittedFolderRevV1 {
+                    value: notarium_core::ports::FolderRevision {
+                        folder: FolderRef {
+                            space_id: scope.space_id.clone(),
+                            folder_id: input.folder.clone(),
+                        },
+                        revision: new_rev.clone(),
                     },
                     receipt,
                 };
@@ -906,8 +1041,10 @@ pub(crate) async fn rename_project_impl(
         }),
     };
 
-    let stored: StoredCommittedFolderRefV1 = deadline.submit(store, &ctx.budget, intent).await?;
-    Ok(stored.into_committed())
+    let (stored, replayed) = deadline
+        .submit_with_replay::<StoredCommittedFolderRevV1>(store, &ctx.budget, intent)
+        .await?;
+    Ok(stored.into_committed(replayed))
 }
 
 pub(crate) async fn resolve_folder_alias_impl(
@@ -920,7 +1057,7 @@ pub(crate) async fn resolve_folder_alias_impl(
     let auth = ctx.auth().clone();
     let scope = ctx.scope().clone();
 
-    store
+    let (tx_result, mut boundary) = store
         .with_read_tx_budget(Some(&ctx.budget), |tx| {
             Box::pin(async move {
                 let space_rec = load_space_record(tx, &scope.space_id).await?;
@@ -928,134 +1065,164 @@ pub(crate) async fn resolve_folder_alias_impl(
                 if space_rec.space.lifecycle != SpaceLifecycle::Active {
                     return Err(DomainError::ResourceNotFound.into());
                 }
+                let boundary = auth.check_space_boundary(&space_rec.space)?;
 
                 let parent_id = parent.unwrap_or_else(|| space_rec.root_folder_id.clone());
+                let mut cache = FolderAncestryCache::default();
 
-                // 1. Exact active sibling takes priority over any historical alias!
-                let active_sibling: Option<String> = match tx {
-                    BackendConn::Sqlite(conn) => sqlx::query_scalar(
-                        "SELECT folder_id FROM folder_heads
-                         WHERE space_id = ? AND parent_folder_id = ? AND slug_fold = ?
-                           AND lifecycle_state = 'active' AND is_root = 0
-                         LIMIT 1",
-                    )
-                    .bind(scope.space_id.as_str())
-                    .bind(parent_id.as_str())
-                    .bind(&slug_fold)
-                    .fetch_optional(&mut **conn)
-                    .await
-                    .map_err(|err| {
-                        internal_not_committed("sqlite_resolve_folder_exact", err.to_string())
-                    })?,
-                    BackendConn::Postgres(conn) => sqlx::query_scalar(
-                        "SELECT folder_id FROM folder_heads
-                         WHERE space_id = $1 AND parent_folder_id = $2 AND slug_fold = $3
-                           AND lifecycle_state = 'active' AND is_root = 0
-                         LIMIT 1",
-                    )
-                    .bind(scope.space_id.as_str())
-                    .bind(parent_id.as_str())
-                    .bind(&slug_fold)
-                    .fetch_optional(&mut **conn)
-                    .await
-                    .map_err(|err| {
-                        crate::runtime::pg_read_error("pg_resolve_folder_exact", err)
-                    })?,
-                };
-
-                if let Some(fid_raw) = active_sibling {
-                    let fid = FolderId::parse(&fid_raw).map_err(|_| {
-                        internal_not_committed("corrupt_folder_id", "invalid folder_id")
-                    })?;
-                    if is_folder_readable_tx(tx, &space_rec.space, &auth, &fid).await? {
-                        return Ok(Some(FolderRef {
-                            space_id: scope.space_id,
-                            folder_id: fid,
-                        }));
-                    }
-                    return Ok(None);
-                }
-
-                // 2. Newest valid active alias target (with cycle/depth guard via ancestry check).
-                let candidates: Vec<String> = match tx {
-                    BackendConn::Sqlite(conn) => {
-                        let rows = sqlx::query(
-                            "SELECT target_folder_id FROM folder_aliases
-                             WHERE space_id = ? AND old_parent_folder_id = ? AND old_slug_fold = ?
-                             ORDER BY created_seq DESC
-                             LIMIT ?",
-                        )
-                        .bind(scope.space_id.as_str())
-                        .bind(parent_id.as_str())
-                        .bind(&slug_fold)
-                        .bind(MAX_FOLDER_DEPTH as i64)
-                        .fetch_all(&mut **conn)
-                        .await
-                        .map_err(|err| {
-                            internal_not_committed("sqlite_resolve_folder_alias", err.to_string())
-                        })?;
-                        rows.into_iter()
-                            .map(|r| r.get("target_folder_id"))
-                            .collect()
-                    }
-                    BackendConn::Postgres(conn) => {
-                        let rows = sqlx::query(
-                            "SELECT target_folder_id FROM folder_aliases
-                             WHERE space_id = $1 AND old_parent_folder_id = $2 AND old_slug_fold = $3
-                             ORDER BY created_seq DESC
-                             LIMIT $4",
-                        )
-                        .bind(scope.space_id.as_str())
-                        .bind(parent_id.as_str())
-                        .bind(&slug_fold)
-                        .bind(MAX_FOLDER_DEPTH as i64)
-                        .fetch_all(&mut **conn)
-                        .await
-                        .map_err(|err| {
-                            crate::runtime::pg_read_error("pg_resolve_folder_alias", err)
-                        })?;
-                        rows.into_iter()
-                            .map(|r| r.get("target_folder_id"))
-                            .collect()
-                    }
-                };
-
-                let mut seen = BTreeSet::new();
-                for cand_raw in candidates {
-                    if !seen.insert(cand_raw.clone()) {
-                        continue;
-                    }
-                    let fid = FolderId::parse(&cand_raw).map_err(|_| {
-                        internal_not_committed("corrupt_alias_folder_id", "invalid target_folder_id")
-                    })?;
-                    if is_folder_readable_tx(tx, &space_rec.space, &auth, &fid).await? {
-                        return Ok(Some(FolderRef {
-                            space_id: scope.space_id,
-                            folder_id: fid,
-                        }));
-                    }
-                }
-                Ok(None)
+                let inner = resolve_folder_component_tx(
+                    tx, &space_rec, &auth, &parent_id, &slug_fold, true, &mut cache,
+                )
+                .await;
+                Ok((inner, boundary))
             })
         })
-        .await
+        .await?;
+    match tx_result {
+        Ok(Some((folder, item_taint))) => {
+            boundary.merge(item_taint);
+            boundary.commit(ctx.auth());
+            Ok(Some(folder))
+        }
+        Ok(None) => {
+            boundary.commit(ctx.auth());
+            Ok(None)
+        }
+        Err(err) => boundary.finish_boundary(ctx.auth(), Err(err)),
+    }
 }
 
+pub(super) async fn resolve_folder_component_tx(
+    tx: &mut BackendConn<'_>,
+    space_rec: &crate::SpaceRecord,
+    auth: &notarium_core::auth::EngineAuthContext,
+    parent_id: &FolderId,
+    slug_fold: &str,
+    aliases: bool,
+    cache: &mut FolderAncestryCache,
+) -> Result<Option<(FolderRef, notarium_core::auth::PendingTaint)>, PortError> {
+    let scope = &space_rec.scope;
+    // 1. Exact active sibling takes priority over any historical alias!
+    let active_sibling: Option<String> = match tx {
+        BackendConn::Sqlite(conn) => sqlx::query_scalar(
+            "SELECT folder_id FROM folder_heads
+             WHERE space_id = ? AND parent_folder_id = ? AND slug_fold = ?
+               AND lifecycle_state = 'active' AND is_root = 0
+             LIMIT 1",
+        )
+        .bind(scope.space_id.as_str())
+        .bind(parent_id.as_str())
+        .bind(slug_fold)
+        .fetch_optional(&mut **conn)
+        .await
+        .map_err(|err| internal_not_committed("sqlite_resolve_folder_exact", err.to_string()))?,
+        BackendConn::Postgres(conn) => sqlx::query_scalar(
+            "SELECT folder_id FROM folder_heads
+             WHERE space_id = $1 AND parent_folder_id = $2 AND slug_fold = $3
+               AND lifecycle_state = 'active' AND is_root = 0
+             LIMIT 1",
+        )
+        .bind(scope.space_id.as_str())
+        .bind(parent_id.as_str())
+        .bind(slug_fold)
+        .fetch_optional(&mut **conn)
+        .await
+        .map_err(|err| crate::runtime::pg_read_error("pg_resolve_folder_exact", err))?,
+    };
+
+    if let Some(fid_raw) = active_sibling {
+        let fid = FolderId::parse(&fid_raw)
+            .map_err(|_| internal_not_committed("corrupt_folder_id", "invalid folder_id"))?;
+        if let Some(taint) = is_folder_readable_tx(tx, &space_rec.space, auth, &fid, cache).await? {
+            return Ok(Some((
+                FolderRef {
+                    space_id: scope.space_id.clone(),
+                    folder_id: fid,
+                },
+                taint,
+            )));
+        }
+        return Ok(None);
+    }
+
+    if !aliases {
+        return Ok(None);
+    }
+
+    // 2. Newest valid active alias target (with cycle/depth guard via ancestry check).
+    let candidates: Vec<String> = match tx {
+        BackendConn::Sqlite(conn) => {
+            let rows = sqlx::query(
+                "SELECT target_folder_id FROM folder_aliases
+                 WHERE space_id = ? AND old_parent_folder_id = ? AND old_slug_fold = ?
+                 ORDER BY created_seq DESC
+                 LIMIT ?",
+            )
+            .bind(scope.space_id.as_str())
+            .bind(parent_id.as_str())
+            .bind(slug_fold)
+            .bind(MAX_FOLDER_DEPTH as i64)
+            .fetch_all(&mut **conn)
+            .await
+            .map_err(|err| {
+                internal_not_committed("sqlite_resolve_folder_alias", err.to_string())
+            })?;
+            rows.into_iter()
+                .map(|r| r.get("target_folder_id"))
+                .collect()
+        }
+        BackendConn::Postgres(conn) => {
+            let rows = sqlx::query(
+                "SELECT target_folder_id FROM folder_aliases
+                 WHERE space_id = $1 AND old_parent_folder_id = $2 AND old_slug_fold = $3
+                 ORDER BY created_seq DESC
+                 LIMIT $4",
+            )
+            .bind(scope.space_id.as_str())
+            .bind(parent_id.as_str())
+            .bind(slug_fold)
+            .bind(MAX_FOLDER_DEPTH as i64)
+            .fetch_all(&mut **conn)
+            .await
+            .map_err(|err| crate::runtime::pg_read_error("pg_resolve_folder_alias", err))?;
+            rows.into_iter()
+                .map(|r| r.get("target_folder_id"))
+                .collect()
+        }
+    };
+
+    let mut seen = BTreeSet::new();
+    for cand_raw in candidates {
+        if !seen.insert(cand_raw.clone()) {
+            continue;
+        }
+        let fid = FolderId::parse(&cand_raw).map_err(|_| {
+            internal_not_committed("corrupt_alias_folder_id", "invalid target_folder_id")
+        })?;
+        if let Some(taint) = is_folder_readable_tx(tx, &space_rec.space, auth, &fid, cache).await? {
+            return Ok(Some((
+                FolderRef {
+                    space_id: scope.space_id.clone(),
+                    folder_id: fid,
+                },
+                taint,
+            )));
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) async fn resolve_note_alias_impl(
     store: &CanonicalStore,
     ctx: SpaceContext,
     parent: Option<FolderId>,
     slug_or_title: &str,
 ) -> Result<Option<NoteRef>, PortError> {
-    let slug_fold_opt = normalize_slug_key(slug_or_title).ok();
-    let title_norm = normalize_title_key(slug_or_title);
-    if slug_fold_opt.is_none() && title_norm.is_empty() {
-        return Ok(None);
-    }
+    let slug_or_title = slug_or_title.to_owned();
     let auth = ctx.auth().clone();
     let scope = ctx.scope().clone();
-
-    store
+    let (inner_res, boundary) = store
         .with_read_tx_budget(Some(&ctx.budget), |tx| {
             Box::pin(async move {
                 let space_rec = load_space_record(tx, &scope.space_id).await?;
@@ -1063,214 +1230,271 @@ pub(crate) async fn resolve_note_alias_impl(
                 if space_rec.space.lifecycle != SpaceLifecycle::Active {
                     return Err(DomainError::ResourceNotFound.into());
                 }
-
-                let parent_id = parent.unwrap_or_else(|| space_rec.root_folder_id.clone());
-
-                // 1. Exact active sibling by slug_fold in `parent_id`.
-                if let Some(sf) = &slug_fold_opt {
-                    let exact_slug: Option<String> = match tx {
-                        BackendConn::Sqlite(conn) => sqlx::query_scalar(
-                            "SELECT note_id FROM note_heads
-                             WHERE space_id = ? AND parent_folder_id = ? AND slug_fold = ?
-                               AND lifecycle_state = 'active'
-                             LIMIT 1",
-                        )
-                        .bind(scope.space_id.as_str())
-                        .bind(parent_id.as_str())
-                        .bind(sf)
-                        .fetch_optional(&mut **conn)
-                        .await
-                        .map_err(|err| {
-                            internal_not_committed("sqlite_resolve_note_slug", err.to_string())
-                        })?,
-                        BackendConn::Postgres(conn) => sqlx::query_scalar(
-                            "SELECT note_id FROM note_heads
-                             WHERE space_id = $1 AND parent_folder_id = $2 AND slug_fold = $3
-                               AND lifecycle_state = 'active'
-                             LIMIT 1",
-                        )
-                        .bind(scope.space_id.as_str())
-                        .bind(parent_id.as_str())
-                        .bind(sf)
-                        .fetch_optional(&mut **conn)
-                        .await
-                        .map_err(|err| {
-                            crate::runtime::pg_read_error("pg_resolve_note_slug", err)
-                        })?,
-                    };
-                    if let Some(nid_raw) = exact_slug {
-                        let nid = NoteId::parse(&nid_raw).map_err(|_| {
-                            internal_not_committed("corrupt_note_id", "invalid note_id")
-                        })?;
-                        if is_note_live_readable_tx(tx, &space_rec.space, &auth, &nid).await? {
-                            return Ok(Some(NoteRef {
-                                space_id: scope.space_id,
-                                note_id: nid,
-                            }));
-                        }
-                        return Ok(None);
+                let mut boundary = auth.check_space_boundary(&space_rec.space)?;
+                let inner = match resolve_note_alias_tx(
+                    tx,
+                    &space_rec,
+                    &auth,
+                    parent,
+                    &slug_or_title,
+                    false,
+                )
+                .await
+                {
+                    Ok(Some((note_ref, read_taint))) => {
+                        boundary.merge(read_taint);
+                        Ok(Some(note_ref))
                     }
-                }
-
-                // 2. Exact active sibling by title_fold in `parent_id`.
-                if !title_norm.is_empty() {
-                    let exact_title: Vec<String> = match tx {
-                        BackendConn::Sqlite(conn) => {
-                            let rows = sqlx::query(
-                                "SELECT note_id FROM note_heads
-                                 WHERE space_id = ? AND parent_folder_id = ? AND title_fold = ?
-                                   AND lifecycle_state = 'active'
-                                 ORDER BY updated_seq DESC, note_id ASC
-                                 LIMIT 16",
-                            )
-                            .bind(scope.space_id.as_str())
-                            .bind(parent_id.as_str())
-                            .bind(&title_norm)
-                            .fetch_all(&mut **conn)
-                            .await
-                            .map_err(|err| {
-                                internal_not_committed("sqlite_resolve_note_title", err.to_string())
-                            })?;
-                            rows.into_iter().map(|r| r.get("note_id")).collect()
-                        }
-                        BackendConn::Postgres(conn) => {
-                            let rows = sqlx::query(
-                                "SELECT note_id FROM note_heads
-                                 WHERE space_id = $1 AND parent_folder_id = $2 AND title_fold = $3
-                                   AND lifecycle_state = 'active'
-                                 ORDER BY updated_seq DESC, note_id ASC
-                                 LIMIT 16",
-                            )
-                            .bind(scope.space_id.as_str())
-                            .bind(parent_id.as_str())
-                            .bind(&title_norm)
-                            .fetch_all(&mut **conn)
-                            .await
-                            .map_err(|err| {
-                                crate::runtime::pg_read_error("pg_resolve_note_title", err)
-                            })?;
-                            rows.into_iter().map(|r| r.get("note_id")).collect()
-                        }
-                    };
-                    for nid_raw in exact_title {
-                        let nid = NoteId::parse(&nid_raw).map_err(|_| {
-                            internal_not_committed("corrupt_note_id", "invalid note_id")
-                        })?;
-                        if is_note_live_readable_tx(tx, &space_rec.space, &auth, &nid).await? {
-                            return Ok(Some(NoteRef {
-                                space_id: scope.space_id,
-                                note_id: nid,
-                            }));
-                        }
-                    }
-                }
-
-                // 3. Historical slug alias in `parent_id` (newest first).
-                let mut candidates: Vec<String> = Vec::new();
-                if let Some(sf) = &slug_fold_opt {
-                    let slug_cands: Vec<String> = match tx {
-                        BackendConn::Sqlite(conn) => {
-                            let rows = sqlx::query(
-                                "SELECT target_note_id FROM note_aliases
-                                 WHERE space_id = ? AND old_parent_folder_id = ? AND old_slug_fold = ?
-                                 ORDER BY created_seq DESC
-                                 LIMIT 32",
-                            )
-                            .bind(scope.space_id.as_str())
-                            .bind(parent_id.as_str())
-                            .bind(sf)
-                            .fetch_all(&mut **conn)
-                            .await
-                            .map_err(|err| {
-                                internal_not_committed(
-                                    "sqlite_resolve_note_slug_alias",
-                                    err.to_string(),
-                                )
-                            })?;
-                            rows.into_iter().map(|r| r.get("target_note_id")).collect()
-                        }
-                        BackendConn::Postgres(conn) => {
-                            let rows = sqlx::query(
-                                "SELECT target_note_id FROM note_aliases
-                                 WHERE space_id = $1 AND old_parent_folder_id = $2 AND old_slug_fold = $3
-                                 ORDER BY created_seq DESC
-                                 LIMIT 32",
-                            )
-                            .bind(scope.space_id.as_str())
-                            .bind(parent_id.as_str())
-                            .bind(sf)
-                            .fetch_all(&mut **conn)
-                            .await
-                            .map_err(|err| {
-                                crate::runtime::pg_read_error("pg_resolve_note_slug_alias", err)
-                            })?;
-                            rows.into_iter().map(|r| r.get("target_note_id")).collect()
-                        }
-                    };
-                    candidates.extend(slug_cands);
-                }
-
-                // 4. Historical title alias across Space (newest first).
-                if !title_norm.is_empty() {
-                    let title_cands: Vec<String> = match tx {
-                        BackendConn::Sqlite(conn) => {
-                            let rows = sqlx::query(
-                                "SELECT target_note_id FROM note_aliases
-                                 WHERE space_id = ? AND old_title_norm = ?
-                                 ORDER BY created_seq DESC
-                                 LIMIT 32",
-                            )
-                            .bind(scope.space_id.as_str())
-                            .bind(&title_norm)
-                            .fetch_all(&mut **conn)
-                            .await
-                            .map_err(|err| {
-                                internal_not_committed(
-                                    "sqlite_resolve_note_title_alias",
-                                    err.to_string(),
-                                )
-                            })?;
-                            rows.into_iter().map(|r| r.get("target_note_id")).collect()
-                        }
-                        BackendConn::Postgres(conn) => {
-                            let rows = sqlx::query(
-                                "SELECT target_note_id FROM note_aliases
-                                 WHERE space_id = $1 AND old_title_norm = $2
-                                 ORDER BY created_seq DESC
-                                 LIMIT 32",
-                            )
-                            .bind(scope.space_id.as_str())
-                            .bind(&title_norm)
-                            .fetch_all(&mut **conn)
-                            .await
-                            .map_err(|err| {
-                                crate::runtime::pg_read_error("pg_resolve_note_title_alias", err)
-                            })?;
-                            rows.into_iter().map(|r| r.get("target_note_id")).collect()
-                        }
-                    };
-                    candidates.extend(title_cands);
-                }
-
-                let mut visited = BTreeSet::new();
-                for cand_raw in candidates {
-                    if !visited.insert(cand_raw.clone()) {
-                        continue;
-                    }
-                    let nid = NoteId::parse(&cand_raw).map_err(|_| {
-                        internal_not_committed("corrupt_alias_note_id", "invalid target_note_id")
-                    })?;
-                    if is_note_live_readable_tx(tx, &space_rec.space, &auth, &nid).await? {
-                        return Ok(Some(NoteRef {
-                            space_id: scope.space_id,
-                            note_id: nid,
-                        }));
-                    }
-                }
-                Ok(None)
+                    Ok(None) => Ok(None),
+                    Err(err) => Err(err),
+                };
+                Ok((inner, boundary))
             })
         })
-        .await
+        .await?;
+    boundary.finish_boundary(ctx.auth(), inner_res)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub(super) async fn resolve_note_alias_tx(
+    tx: &mut BackendConn<'_>,
+    space_rec: &crate::SpaceRecord,
+    auth: &notarium_core::auth::EngineAuthContext,
+    parent: Option<FolderId>,
+    slug_or_title: &str,
+    exclude_encrypted: bool,
+) -> Result<Option<(NoteRef, notarium_core::auth::PendingTaint)>, PortError> {
+    let slug_fold_opt = normalize_slug_key(slug_or_title).ok();
+    let title_norm = normalize_title_key(slug_or_title);
+    if slug_fold_opt.is_none() && title_norm.is_empty() {
+        return Ok(None);
+    }
+    let scope = &space_rec.scope;
+    let parent_id = parent.unwrap_or_else(|| space_rec.root_folder_id.clone());
+
+    // 1. Exact active sibling by slug_fold in `parent_id`.
+    if let Some(sf) = &slug_fold_opt {
+        let exact_slug: Option<String> = match tx {
+            BackendConn::Sqlite(conn) => sqlx::query_scalar(
+                "SELECT note_id FROM note_heads
+                 WHERE space_id = ? AND parent_folder_id = ? AND slug_fold = ?
+                   AND lifecycle_state = 'active'
+                 LIMIT 1",
+            )
+            .bind(scope.space_id.as_str())
+            .bind(parent_id.as_str())
+            .bind(sf)
+            .fetch_optional(&mut **conn)
+            .await
+            .map_err(|err| internal_not_committed("sqlite_resolve_note_slug", err.to_string()))?,
+            BackendConn::Postgres(conn) => sqlx::query_scalar(
+                "SELECT note_id FROM note_heads
+                 WHERE space_id = $1 AND parent_folder_id = $2 AND slug_fold = $3
+                   AND lifecycle_state = 'active'
+                 LIMIT 1",
+            )
+            .bind(scope.space_id.as_str())
+            .bind(parent_id.as_str())
+            .bind(sf)
+            .fetch_optional(&mut **conn)
+            .await
+            .map_err(|err| crate::runtime::pg_read_error("pg_resolve_note_slug", err))?,
+        };
+        if let Some(nid_raw) = exact_slug {
+            let nid = NoteId::parse(&nid_raw)
+                .map_err(|_| internal_not_committed("corrupt_note_id", "invalid note_id"))?;
+            if let Some(taint) = is_note_live_readable_filtered_tx(
+                tx,
+                &space_rec.space,
+                auth,
+                &nid,
+                exclude_encrypted,
+            )
+            .await?
+            {
+                return Ok(Some((
+                    NoteRef {
+                        space_id: scope.space_id.clone(),
+                        note_id: nid,
+                    },
+                    taint,
+                )));
+            }
+        }
+    }
+
+    // 2. Exact active sibling by title_fold in `parent_id`.
+    if !title_norm.is_empty() {
+        let exact_title: Vec<String> = match tx {
+            BackendConn::Sqlite(conn) => {
+                let rows = sqlx::query(
+                    "SELECT note_id FROM note_heads
+                     WHERE space_id = ? AND parent_folder_id = ?
+                       AND substr(title_fold, 1, 256) = substr(?, 1, 256)
+                       AND title_fold = ?
+                       AND lifecycle_state = 'active'
+                     ORDER BY created_at_sec ASC, created_at_nsec ASC, note_id ASC
+                     LIMIT 16",
+                )
+                .bind(scope.space_id.as_str())
+                .bind(parent_id.as_str())
+                .bind(&title_norm)
+                .bind(&title_norm)
+                .fetch_all(&mut **conn)
+                .await
+                .map_err(|err| {
+                    internal_not_committed("sqlite_resolve_note_title", err.to_string())
+                })?;
+                rows.into_iter().map(|r| r.get("note_id")).collect()
+            }
+            BackendConn::Postgres(conn) => {
+                let rows = sqlx::query(
+                    "SELECT note_id FROM note_heads
+                     WHERE space_id = $1 AND parent_folder_id = $2
+                       AND (substr(title_fold, 1, 256) COLLATE \"C\") = (substr($3, 1, 256) COLLATE \"C\")
+                       AND title_fold = $3
+                       AND lifecycle_state = 'active'
+                     ORDER BY created_at_sec ASC, created_at_nsec ASC, note_id COLLATE \"C\" ASC
+                     LIMIT 16",
+                )
+                .bind(scope.space_id.as_str())
+                .bind(parent_id.as_str())
+                .bind(&title_norm)
+                .fetch_all(&mut **conn)
+                .await
+                .map_err(|err| crate::runtime::pg_read_error("pg_resolve_note_title", err))?;
+                rows.into_iter().map(|r| r.get("note_id")).collect()
+            }
+        };
+        for nid_raw in exact_title {
+            let nid = NoteId::parse(&nid_raw)
+                .map_err(|_| internal_not_committed("corrupt_note_id", "invalid note_id"))?;
+            if let Some(taint) = is_note_live_readable_filtered_tx(
+                tx,
+                &space_rec.space,
+                auth,
+                &nid,
+                exclude_encrypted,
+            )
+            .await?
+            {
+                return Ok(Some((
+                    NoteRef {
+                        space_id: scope.space_id.clone(),
+                        note_id: nid,
+                    },
+                    taint,
+                )));
+            }
+        }
+    }
+
+    // 3. Historical slug alias in `parent_id` (newest first).
+    let mut candidates: Vec<String> = Vec::new();
+    if let Some(sf) = &slug_fold_opt {
+        let slug_cands: Vec<String> = match tx {
+            BackendConn::Sqlite(conn) => {
+                let rows = sqlx::query(
+                    "SELECT target_note_id FROM note_aliases
+                     WHERE space_id = ? AND old_parent_folder_id = ? AND old_slug_fold = ?
+                     ORDER BY created_seq DESC
+                     LIMIT 32",
+                )
+                .bind(scope.space_id.as_str())
+                .bind(parent_id.as_str())
+                .bind(sf)
+                .fetch_all(&mut **conn)
+                .await
+                .map_err(|err| {
+                    internal_not_committed("sqlite_resolve_note_slug_alias", err.to_string())
+                })?;
+                rows.into_iter().map(|r| r.get("target_note_id")).collect()
+            }
+            BackendConn::Postgres(conn) => {
+                let rows = sqlx::query(
+                    "SELECT target_note_id FROM note_aliases
+                     WHERE space_id = $1 AND old_parent_folder_id = $2 AND old_slug_fold = $3
+                     ORDER BY created_seq DESC
+                     LIMIT 32",
+                )
+                .bind(scope.space_id.as_str())
+                .bind(parent_id.as_str())
+                .bind(sf)
+                .fetch_all(&mut **conn)
+                .await
+                .map_err(|err| crate::runtime::pg_read_error("pg_resolve_note_slug_alias", err))?;
+                rows.into_iter().map(|r| r.get("target_note_id")).collect()
+            }
+        };
+        candidates.extend(slug_cands);
+    }
+
+    // 4. Historical title alias across Space (newest first).
+    if !title_norm.is_empty() {
+        let title_cands: Vec<String> = match tx {
+            BackendConn::Sqlite(conn) => {
+                let rows = sqlx::query(
+                    "SELECT target_note_id FROM note_aliases
+                     WHERE space_id = ?
+                       AND substr(old_title_norm, 1, 256) = substr(?, 1, 256)
+                       AND old_title_norm = ?
+                     ORDER BY created_seq DESC
+                     LIMIT 32",
+                )
+                .bind(scope.space_id.as_str())
+                .bind(&title_norm)
+                .bind(&title_norm)
+                .fetch_all(&mut **conn)
+                .await
+                .map_err(|err| {
+                    internal_not_committed("sqlite_resolve_note_title_alias", err.to_string())
+                })?;
+                rows.into_iter().map(|r| r.get("target_note_id")).collect()
+            }
+            BackendConn::Postgres(conn) => {
+                let rows = sqlx::query(
+                    "SELECT target_note_id FROM note_aliases
+                     WHERE space_id = $1
+                       AND (substr(old_title_norm, 1, 256) COLLATE \"C\") = (substr($2, 1, 256) COLLATE \"C\")
+                       AND old_title_norm = $2
+                     ORDER BY created_seq DESC
+                     LIMIT 32",
+                )
+                .bind(scope.space_id.as_str())
+                .bind(&title_norm)
+                .fetch_all(&mut **conn)
+                .await
+                .map_err(|err| {
+                    crate::runtime::pg_read_error("pg_resolve_note_title_alias", err)
+                })?;
+                rows.into_iter().map(|r| r.get("target_note_id")).collect()
+            }
+        };
+        candidates.extend(title_cands);
+    }
+
+    let mut visited = BTreeSet::new();
+    for cand_raw in candidates {
+        if !visited.insert(cand_raw.clone()) {
+            continue;
+        }
+        let nid = NoteId::parse(&cand_raw).map_err(|_| {
+            internal_not_committed("corrupt_alias_note_id", "invalid target_note_id")
+        })?;
+        if let Some(taint) =
+            is_note_live_readable_filtered_tx(tx, &space_rec.space, auth, &nid, exclude_encrypted)
+                .await?
+        {
+            return Ok(Some((
+                NoteRef {
+                    space_id: scope.space_id.clone(),
+                    note_id: nid,
+                },
+                taint,
+            )));
+        }
+    }
+    Ok(None)
 }
 
 pub(crate) async fn set_folder_write_lock_impl(
@@ -1279,9 +1503,11 @@ pub(crate) async fn set_folder_write_lock_impl(
     folder: FolderId,
     locked: bool,
 ) -> Result<FolderRef, PortError> {
+    if ctx.confirmed_chat_step().is_some() {
+        return Err(DomainError::validation(ValidationReason::InvalidAuthority).into());
+    }
     let deadline =
         crate::domain::common::CommandDeadline::start(&ctx.budget, "set_folder_write_lock");
-    let target_write_class = folder_mutation_class(ctx.auth(), &ctx.scope().space_id)?;
     let space_rec = deadline
         .prepare(&ctx.budget, || {
             store.read_space_fast_or_pool(&ctx.scope().space_id, Some(&ctx.budget))
@@ -1303,20 +1529,36 @@ pub(crate) async fn set_folder_write_lock_impl(
         execute: Box::new(move |tx, item_ctx| {
             Box::pin(async move {
                 let live_space = load_space_record(tx, &scope.space_id).await?;
+                auth.authorize_space_write(&live_space.space)?;
+                let target_write_class = folder_mutation_class(&auth, &scope.space_id)?;
                 let folder_row = load_folder_head_row(tx, &scope.space_id, &folder_cl).await?;
                 if folder_row.lifecycle != Lifecycle::Active {
                     return Err(DomainError::ResourceNotFound.into());
                 }
                 let anc = load_folder_ancestry_tx(tx, &scope.space_id, &folder_cl, true).await?;
-                // Unlocking checks write permission without failing on the folder's own existing lock!
+                auth.can_view_folder(&live_space.space, &folder_cl, &anc.ancestors)?;
+                let strict_ancestor_locked = if let Some(parent_id) = &folder_row.parent_folder_id {
+                    load_folder_ancestry_tx(tx, &scope.space_id, parent_id, true)
+                        .await?
+                        .write_locked
+                } else {
+                    false
+                };
+                // Unlocking checks write permission against strict ancestors and strict descendants
+                // without failing on the folder's own existing lock.
                 let check_facts = notarium_core::auth::ResourceFacts {
                     space: live_space.space.clone(),
                     class: target_write_class,
+                    project: anc.project,
                     ancestor_folders: anc.ancestors,
-                    folder_write_locked: false,
-                    ability_package: None,
+                    folder_write_locked: strict_ancestor_locked,
+                    note: None,
                 };
                 auth.authorize_direct_write(&check_facts, &check_facts)?;
+                if !auth.is_external_principal() {
+                    return Err(DomainError::SpaceReadOnly.into());
+                }
+                authorize_folder_subtree_tx(tx, &scope.space_id, &folder_cl, &auth, false).await?;
 
                 let lock_json: Option<&str> = if locked {
                     Some("{\"locked\":true}")
@@ -1372,6 +1614,7 @@ pub(crate) async fn set_folder_write_lock_impl(
 
                 let meta = RevisionMetadataEnvelope::v1(RevisionMetadataPayload::Folder(
                     FolderRevisionMetadata {
+                        confirmation: None,
                         folder_id: folder_cl.clone(),
                         parent_folder_id: folder_row.parent_folder_id,
                         is_root: folder_row.is_root,
@@ -1435,7 +1678,9 @@ pub(crate) async fn set_folder_write_lock_impl(
     };
 
     let _ = active_note_sibling_exists_tx;
-    deadline.submit(store, &ctx.budget, intent).await
+    deadline
+        .submit_with_effect(store, &ctx.budget, intent, ctx.canonical_effect().cloned())
+        .await
 }
 
 /// Memory and ability grants apply to those documents only. Neither grants authority
@@ -1444,19 +1689,7 @@ pub(crate) fn folder_mutation_class(
     auth: &notarium_core::auth::EngineAuthContext,
     space: &notarium_core::ids::SpaceId,
 ) -> Result<DocClass, DomainError> {
-    let grant = auth
-        .spaces()
-        .get(space)
-        .ok_or(DomainError::ResourceNotFound)?;
-    if grant.write_classes.contains(&DocClass::UserDoc) {
-        return Ok(DocClass::UserDoc);
-    }
-    grant
-        .write_classes
-        .iter()
-        .copied()
-        .find(|class| !matches!(class, DocClass::AgentMemory | DocClass::Skill))
-        .ok_or(DomainError::SpaceReadOnly)
+    auth.folder_mutation_class(space)
 }
 
 async fn is_folder_readable_tx(
@@ -1464,27 +1697,16 @@ async fn is_folder_readable_tx(
     space: &notarium_core::auth::Space,
     auth: &notarium_core::auth::EngineAuthContext,
     folder_id: &FolderId,
-) -> Result<bool, PortError> {
-    let Some(anc) = super::common::optional_read(
-        load_folder_ancestry_tx(tx, &space.id, folder_id, true).await,
-    )?
+    cache: &mut FolderAncestryCache,
+) -> Result<Option<notarium_core::auth::PendingTaint>, PortError> {
+    let Some(anc) =
+        super::common::optional_read(cache.load_ancestry_tx(tx, &space.id, folder_id, true).await)?
     else {
-        return Ok(false);
+        return Ok(None);
     };
-    let Some(grant) = auth.spaces().get(&space.id) else {
-        return Ok(false);
-    };
-    let Some(readable_class) = grant.read_classes.iter().copied().next() else {
-        return Ok(false);
-    };
-    let facts = notarium_core::auth::ResourceFacts {
-        space: space.clone(),
-        class: readable_class,
-        ancestor_folders: anc.ancestors,
-        folder_write_locked: anc.write_locked,
-        ability_package: None,
-    };
-    Ok(auth.authorize_read(&facts).is_ok())
+    Ok(auth
+        .check_folder_read(space, folder_id, &anc.ancestors)
+        .ok())
 }
 
 pub(crate) async fn is_note_live_readable_tx(
@@ -1492,15 +1714,28 @@ pub(crate) async fn is_note_live_readable_tx(
     space: &notarium_core::auth::Space,
     auth: &notarium_core::auth::EngineAuthContext,
     note_id: &NoteId,
-) -> Result<bool, PortError> {
+) -> Result<Option<notarium_core::auth::PendingTaint>, PortError> {
+    is_note_live_readable_filtered_tx(tx, space, auth, note_id, false).await
+}
+
+pub(super) async fn is_note_live_readable_filtered_tx(
+    tx: &mut BackendConn<'_>,
+    space: &notarium_core::auth::Space,
+    auth: &notarium_core::auth::EngineAuthContext,
+    note_id: &NoteId,
+    exclude_encrypted: bool,
+) -> Result<Option<notarium_core::auth::PendingTaint>, PortError> {
     if is_note_purge_fenced_tx(tx, &space.id, note_id.as_str()).await? {
-        return Ok(false);
+        return Ok(None);
     }
     let Some(head) = load_note_head_row_opt_tx(tx, &space.id, note_id).await? else {
-        return Ok(false);
+        return Ok(None);
     };
     if head.lifecycle != Lifecycle::Active {
-        return Ok(false);
+        return Ok(None);
+    }
+    if exclude_encrypted && head.doc_class == DocClass::EncryptedNote {
+        return Ok(None);
     }
     let Some((facts, _)) = super::common::optional_read(
         build_resource_facts_tx(
@@ -1508,18 +1743,217 @@ pub(crate) async fn is_note_live_readable_tx(
             space,
             &head.parent_folder_id,
             head.doc_class,
-            head.ability_id,
+            Some(head.note_id.clone()),
             true,
         )
         .await,
     )?
     else {
-        return Ok(false);
+        return Ok(None);
     };
-    Ok(auth.authorize_read(&facts).is_ok())
+    Ok(auth.check_read(&facts).ok())
 }
 
-async fn subtree_reaches_depth_tx(
+const FOLDER_SUBTREE_AUTH_SQLITE_WITH_ROOT: &str = "WITH RECURSIVE subtree(folder_id, locked) AS (
+        SELECT folder_id,
+               CASE WHEN lifecycle_state != 'purged' AND write_lock_json IS NOT NULL THEN 1 ELSE 0 END
+        FROM folder_heads
+        WHERE space_id = $1 AND folder_id = $2
+        UNION
+        SELECT child.folder_id,
+               CASE WHEN child.lifecycle_state != 'purged' AND child.write_lock_json IS NOT NULL THEN 1 ELSE 0 END
+        FROM subtree AS parent
+        CROSS JOIN folder_heads AS child
+        WHERE child.space_id = $1
+          AND child.parent_folder_id = parent.folder_id
+          AND child.lifecycle_state != 'purged'
+    )
+    SELECT CAST(
+        COALESCE((SELECT MAX(locked) FROM subtree), 0)
+        + COALESCE((
+            SELECT
+                MAX(CASE WHEN nh.doc_class = 'skill' THEN 2 ELSE 0 END)
+                + MAX(CASE WHEN nh.doc_class = 'user-doc' THEN 4 ELSE 0 END)
+                + MAX(CASE WHEN nh.doc_class = 'agent-memory' THEN 8 ELSE 0 END)
+                + MAX(CASE WHEN nh.doc_class = 'skill' THEN 16 ELSE 0 END)
+                + MAX(CASE WHEN nh.doc_class = 'encrypted-note' THEN 32 ELSE 0 END)
+                + MAX(CASE WHEN nh.doc_class = 'profile' THEN 64 ELSE 0 END)
+                + MAX(CASE WHEN nh.doc_class NOT IN ('user-doc', 'agent-memory', 'skill', 'encrypted-note', 'profile') THEN 128 ELSE 0 END)
+            FROM subtree AS s
+            CROSS JOIN note_heads AS nh INDEXED BY idx_note_heads_parent_lifecycle
+            WHERE nh.space_id = $1
+              AND nh.parent_folder_id = s.folder_id
+              AND nh.lifecycle_state != 'purged'
+        ), 0)
+    AS BIGINT)";
+
+const FOLDER_SUBTREE_AUTH_SQLITE_WITHOUT_ROOT: &str = "WITH RECURSIVE subtree(folder_id, locked) AS (
+        SELECT folder_id, 0
+        FROM folder_heads
+        WHERE space_id = $1 AND folder_id = $2
+        UNION
+        SELECT child.folder_id,
+               CASE WHEN child.lifecycle_state != 'purged' AND child.write_lock_json IS NOT NULL THEN 1 ELSE 0 END
+        FROM subtree AS parent
+        CROSS JOIN folder_heads AS child
+        WHERE child.space_id = $1
+          AND child.parent_folder_id = parent.folder_id
+          AND child.lifecycle_state != 'purged'
+    )
+    SELECT CAST(
+        COALESCE((SELECT MAX(locked) FROM subtree), 0)
+        + COALESCE((
+            SELECT
+                MAX(CASE WHEN nh.doc_class = 'skill' THEN 2 ELSE 0 END)
+                + MAX(CASE WHEN nh.doc_class = 'user-doc' THEN 4 ELSE 0 END)
+                + MAX(CASE WHEN nh.doc_class = 'agent-memory' THEN 8 ELSE 0 END)
+                + MAX(CASE WHEN nh.doc_class = 'skill' THEN 16 ELSE 0 END)
+                + MAX(CASE WHEN nh.doc_class = 'encrypted-note' THEN 32 ELSE 0 END)
+                + MAX(CASE WHEN nh.doc_class = 'profile' THEN 64 ELSE 0 END)
+                + MAX(CASE WHEN nh.doc_class NOT IN ('user-doc', 'agent-memory', 'skill', 'encrypted-note', 'profile') THEN 128 ELSE 0 END)
+            FROM subtree AS s
+            CROSS JOIN note_heads AS nh INDEXED BY idx_note_heads_parent_lifecycle
+            WHERE nh.space_id = $1
+              AND nh.parent_folder_id = s.folder_id
+              AND nh.lifecycle_state != 'purged'
+        ), 0)
+    AS BIGINT)";
+
+const FOLDER_SUBTREE_AUTH_PG_WITH_ROOT: &str = "WITH RECURSIVE subtree(folder_id, locked) AS (
+        SELECT folder_id,
+               CASE WHEN lifecycle_state != 'purged' AND write_lock_json IS NOT NULL THEN 1 ELSE 0 END
+        FROM folder_heads
+        WHERE space_id = $1 AND folder_id = $2
+        UNION
+        SELECT child.folder_id,
+               CASE WHEN child.lifecycle_state != 'purged' AND child.write_lock_json IS NOT NULL THEN 1 ELSE 0 END
+        FROM subtree AS parent
+        CROSS JOIN folder_heads AS child
+        WHERE child.space_id = $1
+          AND child.parent_folder_id = parent.folder_id
+          AND child.lifecycle_state != 'purged'
+    )
+    SELECT CAST(
+        COALESCE((SELECT MAX(locked) FROM subtree), 0)
+        + COALESCE((
+            SELECT
+                MAX(CASE WHEN nh.doc_class = 'skill' THEN 2 ELSE 0 END)
+                + MAX(CASE WHEN nh.doc_class = 'user-doc' THEN 4 ELSE 0 END)
+                + MAX(CASE WHEN nh.doc_class = 'agent-memory' THEN 8 ELSE 0 END)
+                + MAX(CASE WHEN nh.doc_class = 'skill' THEN 16 ELSE 0 END)
+                + MAX(CASE WHEN nh.doc_class = 'encrypted-note' THEN 32 ELSE 0 END)
+                + MAX(CASE WHEN nh.doc_class = 'profile' THEN 64 ELSE 0 END)
+                + MAX(CASE WHEN nh.doc_class NOT IN ('user-doc', 'agent-memory', 'skill', 'encrypted-note', 'profile') THEN 128 ELSE 0 END)
+            FROM subtree AS s
+            CROSS JOIN note_heads AS nh
+            WHERE nh.space_id = $1
+              AND nh.parent_folder_id = s.folder_id
+              AND nh.lifecycle_state != 'purged'
+        ), 0)
+    AS BIGINT)";
+
+const FOLDER_SUBTREE_AUTH_PG_WITHOUT_ROOT: &str = "WITH RECURSIVE subtree(folder_id, locked) AS (
+        SELECT folder_id, 0
+        FROM folder_heads
+        WHERE space_id = $1 AND folder_id = $2
+        UNION
+        SELECT child.folder_id,
+               CASE WHEN child.lifecycle_state != 'purged' AND child.write_lock_json IS NOT NULL THEN 1 ELSE 0 END
+        FROM subtree AS parent
+        CROSS JOIN folder_heads AS child
+        WHERE child.space_id = $1
+          AND child.parent_folder_id = parent.folder_id
+          AND child.lifecycle_state != 'purged'
+    )
+    SELECT CAST(
+        COALESCE((SELECT MAX(locked) FROM subtree), 0)
+        + COALESCE((
+            SELECT
+                MAX(CASE WHEN nh.doc_class = 'skill' THEN 2 ELSE 0 END)
+                + MAX(CASE WHEN nh.doc_class = 'user-doc' THEN 4 ELSE 0 END)
+                + MAX(CASE WHEN nh.doc_class = 'agent-memory' THEN 8 ELSE 0 END)
+                + MAX(CASE WHEN nh.doc_class = 'skill' THEN 16 ELSE 0 END)
+                + MAX(CASE WHEN nh.doc_class = 'encrypted-note' THEN 32 ELSE 0 END)
+                + MAX(CASE WHEN nh.doc_class = 'profile' THEN 64 ELSE 0 END)
+                + MAX(CASE WHEN nh.doc_class NOT IN ('user-doc', 'agent-memory', 'skill', 'encrypted-note', 'profile') THEN 128 ELSE 0 END)
+            FROM subtree AS s
+            CROSS JOIN note_heads AS nh
+            WHERE nh.space_id = $1
+              AND nh.parent_folder_id = s.folder_id
+              AND nh.lifecycle_state != 'purged'
+        ), 0)
+    AS BIGINT)";
+
+pub(crate) fn authorize_folder_subtree_mask(
+    space_id: &notarium_core::ids::SpaceId,
+    auth: &notarium_core::auth::EngineAuthContext,
+    mask: i64,
+) -> Result<(), PortError> {
+    if (mask & 1) != 0 || (mask & 128) != 0 {
+        return Err(DomainError::SpaceReadOnly.into());
+    }
+    let grant = auth
+        .spaces()
+        .get(space_id)
+        .ok_or(DomainError::ResourceNotFound)?;
+    for (bit, class) in [
+        (4_i64, DocClass::UserDoc),
+        (8_i64, DocClass::AgentMemory),
+        (16_i64, DocClass::Skill),
+        (32_i64, DocClass::EncryptedNote),
+        (64_i64, DocClass::Profile),
+    ] {
+        if (mask & bit) != 0 && !grant.write_classes.contains(&class) {
+            return Err(DomainError::SpaceReadOnly.into());
+        }
+    }
+    if (mask & 2) != 0 {
+        auth.authorize_ability_mutation()?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn authorize_folder_subtree_tx(
+    tx: &mut BackendConn<'_>,
+    space_id: &notarium_core::ids::SpaceId,
+    root_folder: &FolderId,
+    auth: &notarium_core::auth::EngineAuthContext,
+    include_root_lock: bool,
+) -> Result<(), PortError> {
+    let mask: i64 = match tx {
+        BackendConn::Sqlite(conn) => {
+            let sql = if include_root_lock {
+                FOLDER_SUBTREE_AUTH_SQLITE_WITH_ROOT
+            } else {
+                FOLDER_SUBTREE_AUTH_SQLITE_WITHOUT_ROOT
+            };
+            sqlx::query_scalar(sql)
+                .bind(space_id.as_str())
+                .bind(root_folder.as_str())
+                .fetch_one(&mut **conn)
+                .await
+                .map_err(|err| {
+                    internal_not_committed("sqlite_folder_subtree_auth", err.to_string())
+                })?
+        }
+        BackendConn::Postgres(conn) => {
+            let sql = if include_root_lock {
+                FOLDER_SUBTREE_AUTH_PG_WITH_ROOT
+            } else {
+                FOLDER_SUBTREE_AUTH_PG_WITHOUT_ROOT
+            };
+            sqlx::query_scalar(sql)
+                .bind(space_id.as_str())
+                .bind(root_folder.as_str())
+                .fetch_one(&mut **conn)
+                .await
+                .map_err(|err| crate::runtime::pg_read_error("pg_folder_subtree_auth", err))?
+        }
+    };
+    authorize_folder_subtree_mask(space_id, auth, mask)
+}
+
+pub(crate) async fn subtree_reaches_depth_tx(
     tx: &mut BackendConn<'_>,
     space_id: &notarium_core::ids::SpaceId,
     root_of_move: &FolderId,
@@ -1541,7 +1975,7 @@ async fn subtree_reaches_depth_tx(
                 .bind(depth)
                 .fetch_one(&mut **conn)
                 .await
-                .map_err(|err| internal_not_committed("pg_subtree_depth", err.to_string()))
+                .map_err(|err| crate::runtime::pg_read_error("pg_subtree_depth", err))
         }
     }
 }

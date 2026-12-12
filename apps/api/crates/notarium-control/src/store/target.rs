@@ -1,6 +1,6 @@
 //! Versioned target rows used by offline migration and backup. No source-version parsing.
 use crate::{
-    error::{database, invalid},
+    error::{database_not_committed, invalid},
     store::Transaction,
 };
 use notarium_core::{
@@ -11,10 +11,6 @@ use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
 
 pub const TARGET_SCHEMA_VERSION: u32 = 1;
-
-fn default_model_kind() -> String {
-    "completion".into()
-}
 
 fn text_bytes(value: &str) -> Result<usize, PortError> {
     if value.len() > 1048576 {
@@ -92,8 +88,8 @@ impl_parse_brand!(
     ModelProfileId,
     FolderId,
     AgentRunId,
-    AbilityId,
     NoteId,
+    ChatThreadId,
     ScheduleId,
     EpisodeId,
 );
@@ -142,14 +138,6 @@ macro_rules! check_col {
             Ok(0)
         }
     }};
-}
-
-/// The typed payload of `AbilityPlacementTrailRow::manifest_ref`.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct AbilityTrailPayload {
-    pub(crate) source: notarium_core::ports::control::AbilityRef,
-    pub(crate) destination: notarium_core::ports::control::AbilityRef,
 }
 
 pub struct TargetPage {
@@ -324,7 +312,7 @@ macro_rules! target_tables {
             }
 
             pub(crate) async fn insert(&self, tx: &mut Transaction) -> Result<(), PortError> {
-                self.insert_raw(tx).await.map_err(database)
+                self.insert_raw(tx).await.map_err(database_not_committed)
             }
 
             pub(crate) async fn insert_or_conflict(
@@ -517,6 +505,19 @@ target_tables! {
         ]
         indexes(|r| { validate_index(r.space_id.len())?; })
     },
+    InstanceSpace (InstanceSpaceRow, "instance_space") {
+        cols("singleton,space_id", "$1,$2"): [
+            singleton: i64 => num,
+            space_id: String => id(SpaceId),
+        ]
+        pk(sqlite_order: "singleton", pg_order: "singleton", sqlite_gt: "singleton > $1", pg_gt: "singleton > $1", limit_param: "$2"): [
+            singleton: i64,
+        ]
+        indexes(|r| {
+            validate_index(8)?;
+            validate_index(r.space_id.len())?;
+        })
+    },
     SpaceMembers (SpaceMembersRow, "space_members") {
         cols("space_id,user_id,role,admission,revision,created_at", "$1,$2,$3,$4,$5,$6"): [
             space_id: String => id(SpaceId),
@@ -570,7 +571,7 @@ target_tables! {
         })
     },
     Pats (PatsRow, "pats") {
-        cols("token_id,secret_hash,user_id,name,scope,selected_spaces,expires_at,last_used_at,revoked_at,created_at", "$1,$2,$3,$4,$5,$6,$7,$8,$9,$10"): [
+        cols("token_id,secret_hash,user_id,name,scope,selected_spaces,expires_at,last_used_at,revoked_at,created_at,ability_write", "$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11"): [
             token_id: String => hex12,
             secret_hash: Vec<u8> => blob,
             user_id: String => id(PrincipalId),
@@ -581,6 +582,7 @@ target_tables! {
             last_used_at: Option<i64> => num,
             revoked_at: Option<i64> => num,
             created_at: i64 => num,
+            ability_write: i64 => num,
         ]
         pk(sqlite_order: "token_id", pg_order: "token_id COLLATE \"C\"", sqlite_gt: "token_id > $1", pg_gt: "token_id COLLATE \"C\" > $1", limit_param: "$2"): [
             token_id: String,
@@ -612,7 +614,7 @@ target_tables! {
         })
     },
     OauthGrants (OauthGrantsRow, "oauth_grants") {
-        cols("grant_id,user_id,client_id,resource_uri,scope,selected_spaces,revoked_at,revision,created_at", "$1,$2,$3,$4,$5,$6,$7,$8,$9"): [
+        cols("grant_id,user_id,client_id,resource_uri,scope,selected_spaces,revoked_at,revision,created_at,ability_write", "$1,$2,$3,$4,$5,$6,$7,$8,$9,$10"): [
             grant_id: String => id(OAuthGrantId),
             user_id: String => id(PrincipalId),
             client_id: String => text,
@@ -622,6 +624,7 @@ target_tables! {
             revoked_at: Option<i64> => num,
             revision: i64 => num,
             created_at: i64 => num,
+            ability_write: i64 => num,
         ]
         pk(sqlite_order: "grant_id", pg_order: "grant_id COLLATE \"C\"", sqlite_gt: "grant_id > $1", pg_gt: "grant_id COLLATE \"C\" > $1", limit_param: "$2"): [
             grant_id: String,
@@ -693,7 +696,7 @@ target_tables! {
         })
     },
     OauthAccessTokens (OauthAccessTokensRow, "oauth_access_tokens") {
-        cols("token_id,token_hash,grant_id,family_id,refresh_id,resource_uri,scope,selected_spaces,issued_at,expires_at,revoked_at,last_used_at", "$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12"): [
+        cols("token_id,token_hash,grant_id,family_id,refresh_id,resource_uri,scope,selected_spaces,issued_at,expires_at,revoked_at,last_used_at,ability_write", "$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13"): [
             token_id: String => hex12,
             token_hash: Vec<u8> => blob,
             grant_id: String => id(OAuthGrantId),
@@ -706,6 +709,7 @@ target_tables! {
             expires_at: i64 => num,
             revoked_at: Option<i64> => num,
             last_used_at: Option<i64> => num,
+            ability_write: i64 => num,
         ]
         pk(sqlite_order: "token_id", pg_order: "token_id COLLATE \"C\"", sqlite_gt: "token_id > $1", pg_gt: "token_id COLLATE \"C\" > $1", limit_param: "$2"): [
             token_id: String,
@@ -783,6 +787,7 @@ target_tables! {
         indexes(|r| {
             validate_index(r.id.len())?;
             validate_index(r.owner_id.len() + r.name.len())?;
+            validate_index(r.owner_id.len() + r.kind.len() + r.id.len())?;
         })
     },
     ProviderResources (ProviderResourcesRow, "provider_resources") {
@@ -809,6 +814,7 @@ target_tables! {
         indexes(|r| {
             validate_index(r.id.len())?;
             validate_index(r.owner_id.len() + r.name.len())?;
+            validate_index(r.owner_id.len() + r.id.len())?;
             validate_index(r.credential_id.as_ref().map_or(0, String::len))?;
         })
     },
@@ -856,6 +862,12 @@ target_tables! {
             validate_index(r.resource_id.len() + r.target_space.len())?;
             validate_index(r.resource_id.len() + r.target_space.len() + r.target_project.as_ref().map_or(0, String::len))?;
             validate_index(r.target_space.len() + r.state.len() + r.resource_id.len())?;
+            if r.state == "approved" {
+                validate_index(r.target_space.len() + r.id.len())?;
+                if r.target_kind == "project" {
+                    validate_index(r.target_space.len() + r.target_project.as_ref().map_or(0, String::len) + r.id.len())?;
+                }
+            }
         })
     },
     ProviderPreferences (ProviderPreferencesRow, "provider_preferences") {
@@ -863,7 +875,6 @@ target_tables! {
             owner_id: String => id(PrincipalId),
             scope_kind: String => text,
             scope_id: String => text,
-            #[serde(default = "default_model_kind")]
             model_kind: String => text,
             resource_id: String => id(ProviderResourceId),
             model_id: String => id(ModelProfileId),
@@ -879,7 +890,6 @@ target_tables! {
             owner_id: String,
             scope_kind: String,
             scope_id: String,
-            #[serde(default = "default_model_kind")]
             model_kind: String,
         ]
         indexes(|r| {
@@ -938,75 +948,20 @@ target_tables! {
             validate_index(r.principal.len() + r.scope_id.len() + r.intent_key.len())?;
             validate_index(r.owner_id.len() + 8 + r.call_id.len())?;
             validate_index(r.delivery_state.len() + 8 + r.call_id.len())?;
+            validate_index(r.run_id.as_ref().map_or(0, String::len) + r.call_id.len())?;
         })
     },
-    AbilityAvailability (AbilityAvailabilityRow, "ability_availability") {
-        cols("placement,ability_id,mode,enabled,revision", "$1,$2,$3,$4,$5"): [
-            placement: String => text,
-            ability_id: String => id(AbilityId),
-            mode: String => text,
-            enabled: i64 => num,
-            revision: i64 => num,
-        ]
-        pk(sqlite_order: "placement,ability_id", pg_order: "placement COLLATE \"C\",ability_id COLLATE \"C\"", sqlite_gt: "(placement,ability_id) > ($1,$2)", pg_gt: "(placement COLLATE \"C\",ability_id COLLATE \"C\") > ($1,$2)", limit_param: "$3"): [
-            placement: String,
-            ability_id: String,
-        ]
-        indexes(|r| { validate_index(r.placement.len() + r.ability_id.len())?; })
-    },
-    AbilityProjectBindings (AbilityProjectBindingsRow, "ability_project_bindings") {
-        cols("placement,ability_id,target_space,project_id", "$1,$2,$3,$4"): [
-            placement: String => text,
-            ability_id: String => id(AbilityId),
-            target_space: String => id(SpaceId),
-            project_id: String => id(FolderId),
-        ]
-        pk(
-            sqlite_order: "placement,ability_id,target_space,project_id",
-            pg_order: "placement COLLATE \"C\",ability_id COLLATE \"C\",target_space COLLATE \"C\",project_id COLLATE \"C\"",
-            sqlite_gt: "(placement,ability_id,target_space,project_id) > ($1,$2,$3,$4)",
-            pg_gt: "(placement COLLATE \"C\",ability_id COLLATE \"C\",target_space COLLATE \"C\",project_id COLLATE \"C\") > ($1,$2,$3,$4)",
-            limit_param: "$5"
-        ): [
-            placement: String,
-            ability_id: String,
-            target_space: String,
-            project_id: String,
-        ]
-        indexes(|r| {
-            validate_index(r.placement.len() + r.ability_id.len() + r.target_space.len() + r.project_id.len())?;
-            validate_index(r.target_space.len() + r.project_id.len())?;
-        })
-    },
-    AbilityPreferences (AbilityPreferencesRow, "ability_preferences") {
-        cols("owner_id,ability_id,placement,enabled,revision", "$1,$2,$3,$4,$5"): [
+    AbilityMutes (AbilityMutesRow, "ability_mutes") {
+        cols("owner_id,ability_id,muted_at", "$1,$2,$3"): [
             owner_id: String => id(PrincipalId),
-            ability_id: String => id(AbilityId),
-            placement: String => text,
-            enabled: i64 => num,
-            revision: i64 => num,
+            ability_id: String => text,
+            muted_at: i64 => num,
         ]
-        pk(sqlite_order: "owner_id,ability_id,placement", pg_order: "owner_id COLLATE \"C\",ability_id COLLATE \"C\",placement COLLATE \"C\"", sqlite_gt: "(owner_id,ability_id,placement) > ($1,$2,$3)", pg_gt: "(owner_id COLLATE \"C\",ability_id COLLATE \"C\",placement COLLATE \"C\") > ($1,$2,$3)", limit_param: "$4"): [
+        pk(sqlite_order: "owner_id,ability_id", pg_order: "owner_id COLLATE \"C\",ability_id COLLATE \"C\"", sqlite_gt: "(owner_id,ability_id) > ($1,$2)", pg_gt: "(owner_id COLLATE \"C\",ability_id COLLATE \"C\") > ($1,$2)", limit_param: "$3"): [
             owner_id: String,
             ability_id: String,
-            placement: String,
         ]
-        indexes(|r| { validate_index(r.owner_id.len() + r.ability_id.len() + r.placement.len())?; })
-    },
-    AbilityPlacementTrail (AbilityPlacementTrailRow, "ability_placement_trail") {
-        cols("source_placement,ability_id,destination_placement,destination_id,manifest_ref,created_at", "$1,$2,$3,$4,$5,$6"): [
-            source_placement: String => text,
-            ability_id: String => id(AbilityId),
-            destination_placement: String => text,
-            destination_id: String => text,
-            manifest_ref: String => text,
-            created_at: i64 => num,
-        ]
-        pk(sqlite_order: "source_placement,ability_id", pg_order: "source_placement COLLATE \"C\",ability_id COLLATE \"C\"", sqlite_gt: "(source_placement,ability_id) > ($1,$2)", pg_gt: "(source_placement COLLATE \"C\",ability_id COLLATE \"C\") > ($1,$2)", limit_param: "$3"): [
-            source_placement: String,
-            ability_id: String,
-        ]
-        indexes(|r| { validate_index(r.source_placement.len() + r.ability_id.len())?; })
+        indexes(|r| { validate_index(r.owner_id.len() + r.ability_id.len())?; })
     },
     Favorites (FavoritesRow, "favorites") {
         cols("owner_id,space_id,entity_kind,entity_id,rank,created_at", "$1,$2,$3,$4,$5,$6"): [
@@ -1129,62 +1084,21 @@ target_tables! {
             validate_index(r.owner_id.len() + r.target_kind.len() + r.target_id.len() + 8 + r.entry_ref.len())?;
         })
     },
-    AgentEpisodes (AgentEpisodesRow, "agent_episodes") {
-        cols("episode_id,owner_id,name,parent_id,active_role,project_space,project_folder,lifecycle,revision,created_at,last_seen_at,closed_at,calls", "$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13"): [
-            episode_id: String => id(EpisodeId),
+    AgentSessions (AgentSessionsRow, "agent_sessions") {
+        cols("session_id,owner_id,name,project_id,active_role_id,updated_at", "$1,$2,$3,$4,$5,$6"): [
+            session_id: String => id(EpisodeId),
             owner_id: String => id(PrincipalId),
             name: Option<String> => opt_text,
-            parent_id: Option<String> => opt_text,
-            active_role: Option<String> => opt_text,
-            project_space: Option<String> => opt_id(SpaceId),
-            project_folder: Option<String> => opt_id(FolderId),
-            lifecycle: String => text,
-            revision: i64 => num,
-            created_at: i64 => num,
-            last_seen_at: i64 => num,
-            closed_at: Option<i64> => num,
-            calls: i64 => num,
-        ]
-        pk(sqlite_order: "episode_id", pg_order: "episode_id COLLATE \"C\"", sqlite_gt: "episode_id > $1", pg_gt: "episode_id COLLATE \"C\" > $1", limit_param: "$2"): [
-            episode_id: String,
-        ]
-        indexes(|r| {
-            validate_index(r.episode_id.len())?;
-            validate_index(r.owner_id.len() + r.name.as_ref().map_or(0, String::len) + r.lifecycle.len() + 8 + r.episode_id.len())?;
-        })
-    },
-    McpDeltaOwnerCursors (McpDeltaOwnerCursorsRow, "mcp_delta_owner_cursors") {
-        cols("owner_id,space_id,history_incarnation,acked_space_seq,updated_at", "$1,$2,$3,$4,$5"): [
-            owner_id: String => id(PrincipalId),
-            space_id: String => id(SpaceId),
-            history_incarnation: Vec<u8> => blob,
-            acked_space_seq: i64 => num,
+            project_id: Option<String> => opt_text,
+            active_role_id: Option<String> => opt_text,
             updated_at: i64 => num,
         ]
-        pk(sqlite_order: "owner_id,space_id", pg_order: "owner_id COLLATE \"C\",space_id COLLATE \"C\"", sqlite_gt: "(owner_id,space_id) > ($1,$2)", pg_gt: "(owner_id COLLATE \"C\",space_id COLLATE \"C\") > ($1,$2)", limit_param: "$3"): [
-            owner_id: String,
-            space_id: String,
+        pk(sqlite_order: "session_id", pg_order: "session_id COLLATE \"C\"", sqlite_gt: "session_id > $1", pg_gt: "session_id COLLATE \"C\" > $1", limit_param: "$2"): [
+            session_id: String,
         ]
         indexes(|r| {
-            validate_index(r.owner_id.len() + r.space_id.len())?;
-            validate_index(r.space_id.len())?;
-        })
-    },
-    McpDeltaSessionCursors (McpDeltaSessionCursorsRow, "mcp_delta_session_cursors") {
-        cols("episode_id,space_id,history_incarnation,acked_space_seq,updated_at", "$1,$2,$3,$4,$5"): [
-            episode_id: String => id(EpisodeId),
-            space_id: String => id(SpaceId),
-            history_incarnation: Vec<u8> => blob,
-            acked_space_seq: i64 => num,
-            updated_at: i64 => num,
-        ]
-        pk(sqlite_order: "episode_id,space_id", pg_order: "episode_id COLLATE \"C\",space_id COLLATE \"C\"", sqlite_gt: "(episode_id,space_id) > ($1,$2)", pg_gt: "(episode_id COLLATE \"C\",space_id COLLATE \"C\") > ($1,$2)", limit_param: "$3"): [
-            episode_id: String,
-            space_id: String,
-        ]
-        indexes(|r| {
-            validate_index(r.episode_id.len() + r.space_id.len())?;
-            validate_index(r.space_id.len())?;
+            validate_index(r.session_id.len())?;
+            validate_index(r.owner_id.len() + r.name.as_ref().map_or(0, String::len))?;
         })
     },
     AgentTelemetryConfig (AgentTelemetryConfigRow, "agent_telemetry_config") {
@@ -1273,7 +1187,7 @@ target_tables! {
         })
     },
     McpDedup (McpDedupRow, "mcp_dedup") {
-        cols("owner,actor,request_key,request_hash,operation,safe_result,effect,expires_at", "$1,$2,$3,$4,$5,$6,$7,$8"): [
+        cols("owner,actor,request_key,request_hash,operation,safe_result,effect,expires_at,state,owner_call", "$1,$2,$3,$4,$5,$6,$7,$8,$9,$10"): [
             owner: String => id(PrincipalId),
             actor: String => text,
             request_key: String => text,
@@ -1282,6 +1196,8 @@ target_tables! {
             safe_result: String => text,
             effect: String => text,
             expires_at: i64 => num,
+            state: String => text,
+            owner_call: Option<String> => opt_text,
         ]
         pk(sqlite_order: "owner,actor,request_key", pg_order: "owner COLLATE \"C\",actor COLLATE \"C\",request_key COLLATE \"C\"", sqlite_gt: "(owner,actor,request_key) > ($1,$2,$3)", pg_gt: "(owner COLLATE \"C\",actor COLLATE \"C\",request_key COLLATE \"C\") > ($1,$2,$3)", limit_param: "$4"): [
             owner: String,
@@ -1290,8 +1206,18 @@ target_tables! {
         ]
         indexes(|r| { validate_index(r.owner.len() + r.actor.len() + r.request_key.len())?; })
     },
+    ScheduleRevisionFloor (ScheduleRevisionFloorRow, "schedule_revision_floor") {
+        cols("singleton,retired_revision", "$1,$2"): [
+            singleton: i64 => num,
+            retired_revision: i64 => num,
+        ]
+        pk(sqlite_order: "singleton", pg_order: "singleton", sqlite_gt: "singleton > $1", pg_gt: "singleton > $1", limit_param: "$2"): [
+            singleton: i64,
+        ]
+        indexes(|_r| { validate_index(8)?; })
+    },
     AgentSchedules (AgentSchedulesRow, "agent_schedules") {
-        cols("schedule_id,owner_id,space_id,project_folder_id,title,init_prompt,config_revision,cron_expr,timezone,approved_role,paused_reason,write_class_mask,budgets,misfire_policy,next_slot_utc_ms,deleted_at,revision,created_at,updated_at", "$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19"): [
+        cols("schedule_id,owner_id,space_id,project_folder_id,title,init_prompt,config_revision,cron_expr,timezone,approved_role,approved_skills,paused_reason,write_class_mask,budgets,misfire_policy,next_slot_utc_ms,deleted_at,revision,created_at,updated_at", "$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20"): [
             schedule_id: String => id(ScheduleId),
             owner_id: String => id(PrincipalId),
             space_id: String => id(SpaceId),
@@ -1302,11 +1228,12 @@ target_tables! {
             cron_expr: String => text,
             timezone: String => text,
             approved_role: String => text,
+            approved_skills: String => text,
             paused_reason: Option<String> => opt_text,
             write_class_mask: i64 => num,
             budgets: String => text,
             misfire_policy: String => text,
-            next_slot_utc_ms: i64 => num,
+            next_slot_utc_ms: Option<i64> => num,
             deleted_at: Option<i64> => num,
             revision: i64 => num,
             created_at: i64 => num,
@@ -1319,10 +1246,13 @@ target_tables! {
             validate_index(r.schedule_id.len())?;
             validate_index(8 + r.paused_reason.as_ref().map_or(0, String::len) + 8 + r.schedule_id.len())?;
             validate_index(r.owner_id.len() + r.space_id.len() + r.schedule_id.len())?;
+            if r.deleted_at.is_none() {
+                validate_index(r.owner_id.len() + r.space_id.len() + r.project_folder_id.as_ref().map_or(0, String::len) + r.schedule_id.len())?;
+            }
         })
     },
     AgentScheduleRuns (AgentScheduleRunsRow, "agent_schedule_runs") {
-        cols("run_id,schedule_id,slot_utc_ms,lease_epoch,claim_request_hash,owner_auth_version,config_revision,admission_epoch,history_scope,expires_at,claimed_schedule_revision,reserved_next_slot,status,started_at,finished_at,safe_result", "$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16"): [
+        cols("run_id,schedule_id,slot_utc_ms,lease_epoch,claim_request_hash,owner_auth_version,config_revision,admission_epoch,history_scope,expires_at,claimed_schedule_revision,reserved_next_slot,approved_skills,keeper_log_id,keeper_project_folder_id,status,started_at,finished_at,safe_result", "$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19"): [
             run_id: String => id(AgentRunId),
             schedule_id: String => id(ScheduleId),
             slot_utc_ms: i64 => num,
@@ -1334,7 +1264,10 @@ target_tables! {
             history_scope: String => text,
             expires_at: i64 => num,
             claimed_schedule_revision: i64 => num,
-            reserved_next_slot: i64 => num,
+            reserved_next_slot: Option<i64> => num,
+            approved_skills: String => text,
+            keeper_log_id: Option<String> => opt_id(ChatThreadId),
+            keeper_project_folder_id: Option<String> => opt_id(FolderId),
             status: String => text,
             started_at: i64 => num,
             finished_at: Option<i64> => num,
@@ -1350,7 +1283,7 @@ target_tables! {
         })
     },
     ControlCommands (ControlCommandsRow, "control_commands") {
-        cols("owner,actor,command_key,request_hash,target,expected,result_revision,state,safe_result,expires_at", "$1,$2,$3,$4,$5,$6,$7,$8,$9,$10"): [
+        cols("owner,actor,command_key,request_hash,target,expected,result_revision,state,safe_result,operation_id,expires_at", "$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11"): [
             owner: String => id(PrincipalId),
             actor: String => text,
             command_key: String => text,
@@ -1360,6 +1293,7 @@ target_tables! {
             result_revision: Option<i64> => num,
             state: String => text,
             safe_result: Option<String> => opt_text,
+            operation_id: Option<String> => opt_text,
             expires_at: i64 => num,
         ]
         pk(sqlite_order: "owner,actor,command_key", pg_order: "owner COLLATE \"C\",actor COLLATE \"C\",command_key COLLATE \"C\"", sqlite_gt: "(owner,actor,command_key) > ($1,$2,$3)", pg_gt: "(owner COLLATE \"C\",actor COLLATE \"C\",command_key COLLATE \"C\") > ($1,$2,$3)", limit_param: "$4"): [
@@ -1368,8 +1302,12 @@ target_tables! {
             command_key: String,
         ]
         indexes(|r| {
+            crate::service::validate_command_operation_ref(&r, None)?;
             validate_index(r.owner.len() + r.actor.len() + r.command_key.len())?;
-            validate_index(r.state.len() + 8)?;
+            validate_index(r.state.len() + 8 + r.owner.len() + r.actor.len() + r.command_key.len())?;
+            if let Some(op) = r.operation_id.as_deref() {
+                validate_index(op.len())?;
+            }
         })
     },
     ControlOperations (ControlOperationsRow, "control_operations") {
@@ -1389,9 +1327,10 @@ target_tables! {
             operation_id: String,
         ]
         indexes(|r| {
+            r.validate_operation()?;
             validate_index(r.operation_id.len())?;
             validate_index(r.command_key.len())?;
-            validate_index(r.state.len() + 8)?;
+            validate_index(r.state.len() + 8 + r.operation_id.len())?;
         })
     },
     RevocationEvents (RevocationEventsRow, "revocation_events") {
@@ -1410,6 +1349,9 @@ target_tables! {
         indexes(|r| {
             validate_index(r.event_id.len())?;
             validate_index(8 + 8 + r.event_id.len())?;
+            if r.delivered_at.is_none() {
+                validate_index(r.selector.len() + r.event_id.len())?;
+            }
         })
     },
 }

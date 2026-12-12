@@ -10,8 +10,9 @@ use croaring::Bitmap;
 use notarium_canonical::codec::{encode_msgpack, group_key_hex, internal_not_committed};
 use notarium_core::{
     DomainError, DomainResult,
-    auth::{EngineAuthContext, Space, SpaceGrant, SpaceLifecycle},
+    auth::{EngineAuthContext, Space, SpaceGrant, SpaceKind, SpaceLifecycle},
     classes::DocClass,
+    document::MAX_BATCH_METADATA_BYTES,
     error::{PortError, ValidationReason},
     ids::{ContentDigest, FolderId, NoteId, RevisionId, SpaceSeq},
     model::{HistoryScope, LifecycleMask},
@@ -20,7 +21,7 @@ use notarium_core::{
         Direction, FieldObservation, FieldSchema, FieldValue, Predicate, SortCell, SortColumn,
         SortSpec, SortTuple,
     },
-    value::{ExactNumber, ScalarValue, Timestamp},
+    value::{ScalarValue, Timestamp},
 };
 
 use notarium_syntax::unicode::lookup_key;
@@ -114,6 +115,7 @@ pub fn plan_notes(
         LifecycleMask::Trashed => 1_u8,
         LifecycleMask::ActiveAndTrashed => 2_u8,
     };
+    let normalized_tag = query.tag.as_deref().map(lookup_key);
     fingerprint(
         b"notarium-note-query-v1",
         &(
@@ -122,6 +124,7 @@ pub fn plan_notes(
             &query.classes,
             lifecycle,
             &query.filter,
+            &normalized_tag,
             &query.sort,
             schema_revision,
         ),
@@ -199,14 +202,41 @@ pub fn note_universe(
         .spaces()
         .get(&space.id)
         .ok_or(DomainError::ResourceNotFound)?;
-    let classes = class_union(index, &grant.read_classes)?;
+    let mut classes = class_union(index, &grant.read_classes)?;
+    if space.kind == SpaceKind::Instance {
+        classes.and_inplace(&posting(index, &PostingKey::DocClass(DocClass::Skill))?);
+    }
+    let keeper = matches!(auth.kind(), notarium_core::auth::PrincipalKind::Keeper(_));
+    if keeper {
+        let mut unpinned = posting(index, &PostingKey::DocClass(DocClass::Skill))?;
+        for note_ref in auth.readonly_abilities() {
+            if note_ref.space_id == space.id
+                && let Some(dense) = index.dense_id(&note_ref.note_id)
+            {
+                unpinned.remove(dense);
+            }
+        }
+        classes.andnot_inplace(&unpinned);
+    }
     let mut visible = match &grant.project_root {
         None => classes,
         Some(folder) => {
             let mut visible = folder_notes(index, folder, true)?;
-            if grant.read_classes.contains(&DocClass::Skill) {
-                for ability in auth.readonly_abilities() {
-                    visible.or_inplace(&posting(index, &PostingKey::Ability(ability.clone()))?);
+            if keeper
+                && grant.read_classes.contains(&DocClass::Skill)
+                && !auth.readonly_abilities_in_project_only()
+            {
+                // These are candidates only. The runtime verifies the project
+                // of each exception before trusting even an up-to-date cut.
+                for note_ref in auth.readonly_abilities() {
+                    if note_ref.space_id == space.id
+                        && let Some(dense) = index.dense_id(&note_ref.note_id)
+                        && index
+                            .note_header(dense)
+                            .is_some_and(|header| header.doc_class == DocClass::Skill)
+                    {
+                        visible.add(dense);
+                    }
                 }
             }
             visible.and_inplace(&classes);
@@ -277,6 +307,13 @@ pub fn note_source_candidates(
     mut universe: Bitmap,
 ) -> Result<Bitmap, PortError> {
     universe.and_inplace(&class_union(index, &query.classes)?);
+    if let Some(tag) = &query.tag {
+        let normalized = lookup_key(tag);
+        universe = index
+            .tag_candidates(&normalized, &universe)
+            .map_err(index_failure)?
+            .into_possible();
+    }
     if let Some(folder) = &query.folder {
         universe.and_inplace(&folder_notes(index, folder, query.recursive)?);
     } else if !query.recursive {
@@ -362,7 +399,7 @@ fn class_union(index: &IndexView, classes: &BTreeSet<DocClass>) -> Result<Bitmap
     Ok(result)
 }
 
-fn folder_notes(
+pub(crate) fn folder_notes(
     index: &IndexView,
     folder: &FolderId,
     recursive: bool,
@@ -385,6 +422,9 @@ fn posting(index: &IndexView, key: &PostingKey) -> Result<Bitmap, PortError> {
 pub fn group_key(field: Option<&FieldObservation<FieldValue>>) -> GroupKey {
     match field {
         None | Some(FieldObservation::Absent) => GroupKey::Absent,
+        Some(FieldObservation::Ok(FieldValue::Scalar(ScalarValue::Number(value)))) => {
+            GroupKey::Value(ScalarValue::Number(value.canonicalize()))
+        }
         Some(FieldObservation::Ok(FieldValue::Scalar(value))) => GroupKey::Value(value.clone()),
         Some(FieldObservation::Ok(FieldValue::List(values))) if values.is_empty() => {
             GroupKey::EmptyList
@@ -609,9 +649,11 @@ pub struct SelectedRow {
 pub struct Selection {
     pub rows: Vec<SelectedRow>,
     pub groups: Vec<GroupCount>,
+    pub total: u64,
     pub has_more: bool,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub async fn select_window(input: WindowInput<'_>) -> Result<Selection, PortError> {
     select_view_window(input, None, None).await
 }
@@ -648,21 +690,21 @@ pub(crate) async fn select_view_window(
     .await?;
     if let Some(required_tags) = verify_tags.filter(|tags| !tags.is_empty()) {
         let mut verified = Bitmap::new();
+        // The output limit does not bound the number of bucket collisions.
+        // Check the whole scan against one budget before reading each page.
+        let mut remaining = MAX_BATCH_METADATA_BYTES;
         for page in dense_pages(&matching) {
-            let rows = input.store.hydrate(input.scope, input.cut, &page).await?;
-            for (note, expected) in rows.into_iter().zip(&page) {
-                let note = note
-                    .filter(|row| row.dense_id == *expected)
-                    .ok_or_else(stale_cut)?;
-                let inline: Vec<String> = crate::derived::decode_payload(&note.tags_msgpack)?;
-                let raw: Option<BTreeMap<String, notarium_core::value::YamlValue>> =
-                    crate::derived::decode_payload(&note.raw_fields_msgpack)?;
-                let effective: BTreeSet<String> =
-                    crate::runtime::records::effective_tags(&inline, raw.as_ref())
-                        .into_iter()
-                        .collect();
-                if required_tags.is_subset(&effective) {
-                    verified.add(note.dense_id);
+            let rows = input
+                .store
+                .hydrate_tag_candidates(input.scope, input.cut, &page, &mut remaining)
+                .await?;
+            for (note, dense) in rows.into_iter().zip(page) {
+                let note = note.ok_or_else(stale_cut)?;
+                if required_tags
+                    .iter()
+                    .all(|tag| note.tags.binary_search(tag).is_ok())
+                {
+                    verified.add(dense);
                 }
             }
         }
@@ -708,14 +750,14 @@ pub(crate) async fn select_view_window(
             )?;
         }
     }
-    overlay_window(&input, &mut window, &mut counts)?;
+    let total = matching.cardinality() + overlay_window(&input, &mut window, &mut counts)?;
     let groups = if grouped {
         counts.finish(input.columns)
     } else {
         Vec::new()
     };
     let rows = window.finish()?;
-    Ok(finish_window(rows, groups, input.limit))
+    Ok(finish_window(rows, groups, total, input.limit))
 }
 
 async fn select_header_window(
@@ -725,9 +767,11 @@ async fn select_header_window(
     rank_view: Option<&ViewRef>,
 ) -> Result<Selection, PortError> {
     let mut counts = GroupCounts::new(input.columns);
+    let mut total = 0;
     let capacity = usize::from(input.limit.get()) + 1;
     let mut rows = Vec::with_capacity(capacity);
     for (group, ids) in partitions {
+        total += ids.cardinality();
         if grouped {
             counts.increment(group, ids.cardinality());
         }
@@ -745,7 +789,7 @@ async fn select_header_window(
         for row in rows {
             merged.push(row)?;
         }
-        overlay_window(input, &mut merged, &mut counts)?;
+        total += overlay_window(input, &mut merged, &mut counts)?;
         rows = merged.finish()?;
     }
     let groups = if grouped {
@@ -753,7 +797,7 @@ async fn select_header_window(
     } else {
         Vec::new()
     };
-    Ok(finish_window(rows, groups, input.limit))
+    Ok(finish_window(rows, groups, total, input.limit))
 }
 
 async fn candidate_ranks(
@@ -995,21 +1039,177 @@ async fn continued_unranked_window(
             return Ok(window);
         }
     }
-    let mut unranked = Bitmap::new();
-    let mut iter = candidates.iter();
-    let mut batch = [0; 2048];
-    loop {
-        let n = iter.next_many(&mut batch);
-        if n == 0 {
-            break;
+    // Stream post-cursor candidates in exact `header_window` order via a single
+    // O(M) pass + O(M) min-heap heapify, popping `UNRANKED_BATCH` IDs per SQL
+    // call (`O(M + k log M)`) so pre-cursor rows are never queried in SQL and
+    // scanning stops as soon as `capacity` unranked rows are collected.
+    let direction = input.sort.keys()[0].direction;
+    let grouped = input.group_by.is_some() || input.board;
+    let ordinary_after = if cursor_rank(&cursor.cells)?.is_none() {
+        let offset = if grouped { 4 } else { 0 };
+        let Some(SortCell::Value(ScalarValue::Timestamp(time))) = cursor.cells.get(offset) else {
+            return Err(invalid_query().into());
+        };
+        let nanos = time.nanosecond();
+        let updated = (
+            time.unix_seconds() * 1_000 + i64::from(nanos / 1_000_000),
+            ((nanos % 1_000_000) / 1_000) as u16,
+        );
+        Some((updated, (nanos % 1_000) as u16, cursor.entity_id.as_str()))
+    } else {
+        None
+    };
+
+    if direction == Direction::Desc {
+        continued_unranked_window_dir::<true>(
+            input,
+            view,
+            group,
+            group_hex,
+            &candidates,
+            capacity,
+            grouped,
+            ordinary_after,
+        )
+        .await
+    } else {
+        continued_unranked_window_dir::<false>(
+            input,
+            view,
+            group,
+            group_hex,
+            &candidates,
+            capacity,
+            grouped,
+            ordinary_after,
+        )
+        .await
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn continued_unranked_window_dir<const DESC: bool>(
+    input: &WindowInput<'_>,
+    view: &ViewRef,
+    group: &GroupKey,
+    group_hex: &str,
+    candidates: &Bitmap,
+    capacity: usize,
+    grouped: bool,
+    ordinary_after: Option<((i64, u16), u16, &str)>,
+) -> Result<Vec<SelectedRow>, PortError> {
+    const UNRANKED_BATCH: usize = 200;
+
+    #[derive(Eq, PartialEq)]
+    struct MinHeaderCandidate<'a, const DESC: bool> {
+        updated_ms: i64,
+        note: &'a str,
+        dense_id: u32,
+        updated_us: u16,
+        nanos: u16,
+    }
+    impl<const DESC: bool> Ord for MinHeaderCandidate<'_, DESC> {
+        fn cmp(&self, other: &Self) -> Ordering {
+            let mut order = (self.updated_ms, self.updated_us, self.nanos).cmp(&(
+                other.updated_ms,
+                other.updated_us,
+                other.nanos,
+            ));
+            if DESC {
+                order = order.reverse();
+            }
+            let forward = order.then_with(|| self.note.cmp(other.note));
+            // Reverse for std::collections::BinaryHeap (max-heap -> min-heap).
+            forward.reverse()
+        }
+    }
+    impl<const DESC: bool> PartialOrd for MinHeaderCandidate<'_, DESC> {
+        fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+
+    let index = input.index;
+    let mut heap_items = if ordinary_after.is_some() {
+        Vec::new()
+    } else {
+        Vec::with_capacity(candidates.cardinality() as usize)
+    };
+    for dense_id in candidates.iter() {
+        let header = index.note_header(dense_id).ok_or_else(stale_cut)?;
+        let updated = header.updated_prefix();
+        let nanos = header.ns_remainder();
+        let note = if let Some((after_updated, after_nanos, after_note)) = ordinary_after {
+            let mut order = updated
+                .cmp(&after_updated)
+                .then_with(|| nanos.cmp(&after_nanos));
+            if DESC {
+                order = order.reverse();
+            }
+            match order {
+                Ordering::Less => continue,
+                Ordering::Equal => {
+                    let note = index.note_id_str(dense_id).ok_or_else(stale_cut)?;
+                    if note <= after_note {
+                        continue;
+                    }
+                    note
+                }
+                Ordering::Greater => index.note_id_str(dense_id).ok_or_else(stale_cut)?,
+            }
+        } else {
+            index.note_id_str(dense_id).ok_or_else(stale_cut)?
+        };
+        heap_items.push(MinHeaderCandidate::<DESC> {
+            updated_ms: updated.0,
+            note,
+            dense_id,
+            updated_us: updated.1,
+            nanos,
+        });
+    }
+    let mut heap = std::collections::BinaryHeap::from(heap_items);
+    let mut collected = Vec::with_capacity(capacity);
+    let mut batch = Vec::with_capacity(UNRANKED_BATCH);
+    let mut ids = Vec::with_capacity(UNRANKED_BATCH);
+    while !heap.is_empty() {
+        batch.clear();
+        ids.clear();
+        while batch.len() < UNRANKED_BATCH
+            && let Some(item) = heap.pop()
+        {
+            ids.push(item.dense_id);
+            batch.push(item);
         }
         let found = input
             .store
-            .unranked_candidates(input.scope, input.cut, view, group_hex, &batch[..n])
+            .unranked_candidates(input.scope, input.cut, view, group_hex, &ids)
             .await?;
-        unranked.add_many(&found);
+        let mut ordinary = Bitmap::new();
+        ordinary.add_many(&found);
+        for item in &batch {
+            if ordinary.contains(item.dense_id) {
+                let note = NoteId::parse(item.note)?;
+                let updated = index.updated_at(item.dense_id).ok_or_else(stale_cut)?;
+                let mut tuple = sort_tuple(input.sort, &note, updated, &BTreeMap::new());
+                if grouped {
+                    tuple
+                        .cells
+                        .splice(..0, cursor_prefix(input.columns, group, None));
+                }
+                collected.push(SelectedRow {
+                    dense_id: item.dense_id,
+                    tuple,
+                    group: group.clone(),
+                    rank: None,
+                });
+                if collected.len() == capacity {
+                    return Ok(collected);
+                }
+            }
+        }
     }
-    header_window(input, &unranked, group, capacity)
+    Ok(collected)
 }
 
 async fn verified_ordinary_window(
@@ -1020,18 +1220,22 @@ async fn verified_ordinary_window(
     candidates: &Bitmap,
     capacity: usize,
 ) -> Result<Option<Vec<SelectedRow>>, PortError> {
-    let preview_limit = (2 * capacity).min(201);
+    const UNRANKED_BATCH: usize = 200;
+    let preview_limit = (2 * capacity).min(402);
     let preview = header_window(input, candidates, group, preview_limit)?;
     if preview.is_empty() {
         return Ok(Some(preview));
     }
     let exhausted = preview.len() < preview_limit;
     let ids = preview.iter().map(|r| r.dense_id).collect::<Vec<_>>();
-    let ordinary = input
-        .store
-        .unranked_candidates(input.scope, input.cut, view, group_hex, &ids)
-        .await?;
-    let ordinary = Bitmap::from(ordinary.as_slice());
+    let mut ordinary = Bitmap::new();
+    for chunk in ids.chunks(UNRANKED_BATCH) {
+        let found = input
+            .store
+            .unranked_candidates(input.scope, input.cut, view, group_hex, chunk)
+            .await?;
+        ordinary.add_many(&found);
+    }
     let window: Vec<_> = preview
         .into_iter()
         .filter(|r| ordinary.contains(r.dense_id))
@@ -1044,7 +1248,8 @@ fn overlay_window(
     input: &WindowInput<'_>,
     window: &mut RowWindow<'_>,
     counts: &mut GroupCounts,
-) -> Result<(), PortError> {
+) -> Result<u64, PortError> {
+    let mut total = 0;
     for (&dense, note) in input.overlay {
         if !input.candidates.contains(dense) {
             continue;
@@ -1054,6 +1259,7 @@ fn overlay_window(
         }
         let fields = note.evaluated_fields()?;
         if input.filter.matches(&fields) {
+            total += 1;
             collect_row(
                 input,
                 window,
@@ -1065,12 +1271,13 @@ fn overlay_window(
             )?;
         }
     }
-    Ok(())
+    Ok(total)
 }
 
 fn finish_window(
     mut rows: Vec<SelectedRow>,
     groups: Vec<GroupCount>,
+    total: u64,
     limit: PageLimit,
 ) -> Selection {
     let has_more = rows.len() > usize::from(limit.get());
@@ -1078,6 +1285,7 @@ fn finish_window(
     Selection {
         rows,
         groups,
+        total,
         has_more,
     }
 }
@@ -1141,7 +1349,7 @@ async fn query_rows(
         .collect()
 }
 
-fn dense_pages(bitmap: &Bitmap) -> impl Iterator<Item = Vec<u32>> + '_ {
+pub(crate) fn dense_pages(bitmap: &Bitmap) -> impl Iterator<Item = Vec<u32>> + '_ {
     let mut ids = bitmap.iter();
     std::iter::from_fn(move || {
         let ids: Vec<_> = ids.by_ref().take(200).collect();
@@ -1424,21 +1632,6 @@ impl<'a> HeaderRow<'a> {
     }
 }
 
-fn exact_number_same_encoding(left: &ExactNumber, right: &ExactNumber) -> bool {
-    let l = left.as_json();
-    let r = right.as_json();
-    if let (Some(a), Some(b)) = (l.as_u64(), r.as_u64()) {
-        return a == b;
-    }
-    if let (Some(a), Some(b)) = (l.as_i64(), r.as_i64()) {
-        return a == b;
-    }
-    if l.is_f64() && r.is_f64() {
-        return l.as_f64().map(f64::to_bits) == r.as_f64().map(f64::to_bits);
-    }
-    false
-}
-
 fn admitted_rank<'a>(
     input: &'a WindowInput<'_>,
     dense_id: u32,
@@ -1454,16 +1647,6 @@ fn admitted_rank<'a>(
     else {
         return Ok(None);
     };
-    // The canonical writer binds a ranked placement to the group's encoded
-    // identity. Equal numeric values can still carry different authored kinds.
-    if let (
-        GroupKey::Value(ScalarValue::Number(rank_num)),
-        GroupKey::Value(ScalarValue::Number(group_num)),
-    ) = (&rank.group, group)
-        && !exact_number_same_encoding(rank_num, group_num)
-    {
-        return Ok(None);
-    }
     Ok(Some(&rank.rank))
 }
 

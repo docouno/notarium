@@ -156,10 +156,26 @@ fn tokens(source: &str) -> DomainResult<Vec<Token>> {
                 Kind::Indicator
             }
             b'!' if !continuing => {
-                // Tags are node properties, not part of a plain scalar. The YAML
-                // parser validates their spelling; retain their concrete bytes.
-                while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
-                    i += 1;
+                // Tags are node properties, not part of a plain scalar. Per
+                // YAML 1.2, verbatim tags (`!<...>`) end at `>`, while
+                // shorthand tags stop at whitespace or flow indicators
+                // (`, [ ] { }`) so compact flow values like `{ a: !!str}` keep
+                // their closing delimiters balanced.
+                if bytes.get(i + 1) == Some(&b'<') {
+                    i += 2;
+                    while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+                        i += 1;
+                    }
+                    if bytes.get(i) == Some(&b'>') {
+                        i += 1;
+                    }
+                } else {
+                    while i < bytes.len()
+                        && !bytes[i].is_ascii_whitespace()
+                        && !matches!(bytes[i], b',' | b'[' | b']' | b'{' | b'}')
+                    {
+                        i += 1;
+                    }
                 }
                 Kind::Property
             }
@@ -325,6 +341,30 @@ fn cst(source: &str) -> DomainResult<MappingCst> {
             starts.push((index, key));
         }
     }
+    // Reject explicit `?` keys, tagged keys, or non-standard prefix tokens
+    // preceding a key so surgical splices never corrupt YAML or surface
+    // `InvalidYaml` on valid inputs that are not safely writable.
+    if !flow {
+        if !starts.is_empty() && starts[0].0 != 0 {
+            return Err(failure(ValidationReason::FmNotWritable));
+        }
+        for t in &ts {
+            if t.depth == 0
+                && leading(source, t.span.start()).is_some_and(|col| col <= indent)
+                && (t.kind == Kind::Property
+                    || (t.kind == Kind::Indicator && t.span.slice(source)? == "?"))
+            {
+                return Err(failure(ValidationReason::FmNotWritable));
+            }
+        }
+    } else if !starts.is_empty()
+        && (starts[0].0 != 1
+            || starts[1..]
+                .iter()
+                .any(|&(idx, _)| !(ts[idx - 1].kind == Kind::Comma && ts[idx - 1].depth == level)))
+    {
+        return Err(failure(ValidationReason::FmNotWritable));
+    }
     let commas: Vec<_> = ts
         .iter()
         .filter(|t| flow && t.kind == Kind::Comma && t.depth == level)
@@ -403,9 +443,72 @@ fn cst(source: &str) -> DomainResult<MappingCst> {
     })
 }
 
+/// Bound the decoded shape of newly authored metadata separately from
+/// the YAML byte limit. Historical reads still return the complete mapping.
+pub fn validate_field_budget(fields: Option<&BTreeMap<String, YamlValue>>) -> DomainResult<()> {
+    const MAX_FIELD_NODES: usize = 8192;
+
+    // The parser already bounds depth and source bytes. Include each key,
+    // scalar and collection, including the root mapping itself.
+    fn mapping_nodes(fields: &BTreeMap<String, YamlValue>) -> usize {
+        1 + fields.len() + fields.values().map(nodes).sum::<usize>()
+    }
+    fn nodes(value: &YamlValue) -> usize {
+        match value {
+            YamlValue::Mapping(fields) => mapping_nodes(fields),
+            YamlValue::Sequence(items) => 1 + items.iter().map(nodes).sum::<usize>(),
+            _ => 1,
+        }
+    }
+
+    if fields.is_some_and(|fields| mapping_nodes(fields) > MAX_FIELD_NODES) {
+        return Err(failure(ValidationReason::BudgetExceeded));
+    }
+    Ok(())
+}
+
 pub fn analyze(source: &str, expected: DocClass) -> DomainResult<HeaderAnalysis> {
     crate::unicode::validate_content(source)?;
-    let carrier = Carrier::scan(source)?;
+    analyze_scanned(source, expected, Carrier::scan(source)?)
+}
+
+/// Authorize changes to protected fields and return the resulting header.
+/// Only a room may extend an opaque header with its generated body separator.
+pub fn analyze_edit(
+    before: &str,
+    after: &str,
+    expected: DocClass,
+    allow_room_separator: bool,
+) -> DomainResult<HeaderAnalysis> {
+    let old = analyze(before, expected)?;
+    crate::unicode::validate_content(after)?;
+    let carrier = Carrier::scan(after)?;
+    if old.carrier.bom_end == carrier.bom_end
+        && old.carrier.header.is_some() == carrier.header.is_some()
+        && before[..old.carrier.body.start()] == after[..carrier.body.start()]
+    {
+        return Ok(HeaderAnalysis { carrier, ..old });
+    }
+    let new = analyze_scanned(after, expected, carrier)?;
+    if let (Some(old_map), Some(new_map)) = (&old.fields, &new.fields) {
+        for key in old_map.keys().chain(new_map.keys()) {
+            if old_map.get(key) != new_map.get(key) {
+                authorize_field_key(key)?;
+            }
+        }
+    } else if !allow_room_separator
+        || !crate::live::is_room_separator_extension(before, after, &old.carrier, &new.carrier)
+    {
+        return Err(failure(ValidationReason::FmNotWritable));
+    }
+    Ok(new)
+}
+
+fn analyze_scanned(
+    source: &str,
+    expected: DocClass,
+    carrier: Carrier,
+) -> DomainResult<HeaderAnalysis> {
     let Some(range) = carrier.yaml else {
         if expected == DocClass::EncryptedNote {
             return Err(failure(ValidationReason::ClassMismatch));
@@ -484,28 +587,32 @@ pub(crate) fn edit_mapping(
     edits: &[FieldEdit],
     eol: &str,
 ) -> DomainResult<Vec<(ByteSpan, String)>> {
-    let parsed = yaml::parse(source)?;
-    let is_null_root = matches!(parsed, YamlValue::Null);
-    let mut desired = match parsed {
-        YamlValue::Mapping(fields) => fields,
-        YamlValue::Null => BTreeMap::new(),
-        _ => return Err(failure(ValidationReason::FmNotWritable)),
-    };
-    let concrete = cst(source)?;
-    if is_null_root && concrete.has_tokens {
-        return Err(failure(ValidationReason::FmNotWritable));
-    }
-    let keys: BTreeSet<_> = concrete.entries.iter().map(|e| e.key.clone()).collect();
-    if keys.len() != concrete.entries.len() || keys != desired.keys().cloned().collect() {
-        return Err(failure(ValidationReason::FmNotWritable));
-    }
+    edit_nested_mapping(source, edits, &[], eol)
+}
+
+fn mapping_size(source: &str, splices: &[(ByteSpan, String)]) -> usize {
+    let removed = splices.iter().map(|(span, _)| span.len()).sum::<usize>();
+    let added = splices.iter().map(|(_, text)| text.len()).sum::<usize>();
+    source.len().saturating_sub(removed).saturating_add(added)
+}
+
+// Keep all edits in original coordinates. Account for shorter nested values
+// when checking the size of root edits, before expanding any indentation.
+fn finish_mapping(
+    source: &str,
+    concrete: &MappingCst,
+    mut desired: BTreeMap<String, YamlValue>,
+    edits: &[FieldEdit],
+    eol: &str,
+    mut result: Vec<(ByteSpan, String)>,
+    block_insertions: Vec<String>,
+) -> DomainResult<Vec<(ByteSpan, String)>> {
     let mut seen = BTreeSet::new();
     let entries: BTreeMap<_, _> = concrete
         .entries
         .iter()
         .map(|entry| (entry.key.as_str(), entry))
         .collect();
-    let mut result = Vec::new();
     let mut removed = BTreeSet::new();
     let mut insertions = Vec::new();
     for edit in edits {
@@ -570,6 +677,7 @@ pub(crate) fn edit_mapping(
             }
         }
     }
+    insertions.extend(block_insertions);
     if let Some(close) = concrete.flow_close {
         let remaining: Vec<_> = concrete
             .entries
@@ -597,34 +705,50 @@ pub(crate) fn edit_mapping(
             }
         }
         if !insertions.is_empty() {
+            let sep = if remaining.is_empty() {
+                ""
+            } else if removed.is_empty()
+                && concrete.commas.last().is_some_and(|c| {
+                    c.start() >= remaining.last().unwrap().values.last().unwrap().end()
+                })
+            {
+                " "
+            } else {
+                ", "
+            };
+            let inserted_bytes: usize = sep
+                .len()
+                .saturating_add(insertions.iter().map(String::len).sum::<usize>())
+                .saturating_add(insertions.len().saturating_sub(1).saturating_mul(2));
+            let base_size = mapping_size(source, &result);
+            if base_size.saturating_add(inserted_bytes) > yaml::MAX_YAML_BYTES {
+                return Err(DomainError::validation(ValidationReason::InvalidYaml));
+            }
             result.push((
                 span(close, close)?,
-                format!(
-                    "{}{}",
-                    if remaining.is_empty() {
-                        ""
-                    } else if removed.is_empty()
-                        && concrete
-                            .commas
-                            .last()
-                            .is_some_and(|c| c.start()
-                                >= remaining.last().unwrap().values.last().unwrap().end())
-                    {
-                        " "
-                    } else {
-                        ", "
-                    },
-                    insertions.join(", ")
-                ),
+                format!("{sep}{}", insertions.join(", ")),
             ));
         }
     } else if !insertions.is_empty() {
-        let mut text = String::new();
-        if !source.is_empty() && !source.ends_with(['\r', '\n']) {
+        let needs_leading_eol = !source.is_empty() && !source.ends_with(['\r', '\n']);
+        let base_size = mapping_size(source, &result);
+        let mut insert_bytes = if needs_leading_eol { eol.len() } else { 0 };
+        for insertion in &insertions {
+            insert_bytes = insert_bytes
+                .saturating_add(concrete.indent)
+                .saturating_add(insertion.len())
+                .saturating_add(eol.len());
+            if base_size.saturating_add(insert_bytes) > yaml::MAX_YAML_BYTES {
+                return Err(DomainError::validation(ValidationReason::InvalidYaml));
+            }
+        }
+        let indent = " ".repeat(concrete.indent);
+        let mut text = String::with_capacity(insert_bytes);
+        if needs_leading_eol {
             text.push_str(eol);
         }
         for insertion in insertions {
-            text.push_str(&" ".repeat(concrete.indent));
+            text.push_str(&indent);
             text.push_str(&insertion);
             text.push_str(eol);
         }
@@ -641,22 +765,38 @@ pub(crate) fn edit_mapping(
             && previous.end() == bytes.start()
         {
             *previous = span(previous.start(), bytes.end())?;
-            replacement.push_str(&text);
+            let appended = if replacement.ends_with(['\r', '\n']) {
+                text.strip_prefix(eol).unwrap_or(&text)
+            } else {
+                &text
+            };
+            replacement.push_str(appended);
         } else {
             composed.push((bytes, text));
         }
     }
-    let result = composed;
+    verify_mapping_splices(source, &composed, desired)?;
+    Ok(composed)
+}
+
+fn verify_mapping_splices(
+    source: &str,
+    splices: &[(ByteSpan, String)],
+    desired: BTreeMap<String, YamlValue>,
+) -> DomainResult<()> {
+    if mapping_size(source, splices) > yaml::MAX_YAML_BYTES {
+        return Err(failure(ValidationReason::InvalidYaml));
+    }
     let test_plan = patch::plan(
         source,
         span(0, source.len())?,
-        result
+        splices
             .iter()
             .map(|(s, v)| (CarrierEditOrigin::Body, *s, v.clone()))
             .collect(),
     )?;
     let changed = patch::apply(source, &test_plan)?;
-    let actual = yaml::parse(&changed)?;
+    let actual = yaml::parse(&changed).map_err(|_| failure(ValidationReason::FmNotWritable))?;
     let actual = if actual == YamlValue::Null {
         YamlValue::Mapping(BTreeMap::new())
     } else {
@@ -665,7 +805,188 @@ pub(crate) fn edit_mapping(
     if actual != YamlValue::Mapping(desired) {
         return Err(failure(ValidationReason::FmNotWritable));
     }
-    Ok(result)
+    Ok(())
+}
+
+/// Edit top-level keys alongside nested sub-mappings (e.g. `source:` / `options:`
+/// inside `nota` blocks) in place, preserving block YAML style and comments on
+/// untouched sibling keys inside those sub-mappings.
+pub(crate) fn edit_nested_mapping(
+    source: &str,
+    top_edits: &[FieldEdit],
+    nested: &[(&str, &[FieldEdit])],
+    eol: &str,
+) -> DomainResult<Vec<(ByteSpan, String)>> {
+    let parsed = yaml::parse(source)?;
+    let is_null_root = matches!(parsed, YamlValue::Null);
+    let mut desired = match parsed {
+        YamlValue::Mapping(fields) => fields,
+        YamlValue::Null => BTreeMap::new(),
+        _ => return Err(failure(ValidationReason::FmNotWritable)),
+    };
+    let concrete = cst(source)?;
+    if is_null_root && concrete.has_tokens {
+        return Err(failure(ValidationReason::FmNotWritable));
+    }
+    let keys: BTreeSet<_> = concrete.entries.iter().map(|e| e.key.clone()).collect();
+    if keys.len() != concrete.entries.len() || keys != desired.keys().cloned().collect() {
+        return Err(failure(ValidationReason::FmNotWritable));
+    }
+    let mut effective_top = std::borrow::Cow::Borrowed(top_edits);
+    let mut nested_splices: Vec<(ByteSpan, String)> = Vec::new();
+    let mut block_insertions: Vec<String> = Vec::new();
+
+    for (parent_key, child_edits) in nested {
+        if child_edits.is_empty() {
+            continue;
+        }
+        let mut child_desired = match desired.get(*parent_key) {
+            Some(YamlValue::Mapping(fields)) => fields.clone(),
+            None | Some(YamlValue::Null) => BTreeMap::new(),
+            Some(_) => return Err(failure(ValidationReason::FmNotWritable)),
+        };
+        let mut child_seen = BTreeSet::new();
+        for edit in *child_edits {
+            if !child_seen.insert(edit.key()) {
+                return Err(failure(ValidationReason::InvalidQuery));
+            }
+            match edit {
+                FieldEdit::Set { key, value } => {
+                    value.validate_keys()?;
+                    child_desired.insert(key.clone(), value.clone());
+                }
+                FieldEdit::Unset { key } => {
+                    child_desired.remove(key);
+                }
+            }
+        }
+        let had_parent = desired.contains_key(*parent_key);
+        if !had_parent && child_desired.is_empty() {
+            continue;
+        }
+        if desired.get(*parent_key) == Some(&YamlValue::Mapping(child_desired.clone())) {
+            continue;
+        }
+
+        // Try in-place surgery on any existing sub-mapping (empty or non-empty,
+        // including removing its last key while preserving nested YAML comments/trivia).
+        // If an existing sub-mapping cannot be patched surgically (e.g., explicit
+        // `? key` syntax, tagged `!!map {}`, or anchored nodes), fail atomically
+        // with `FmNotWritable` rather than overwriting its span and wiping comments.
+        let had_existing_mapping = matches!(desired.get(*parent_key), Some(YamlValue::Mapping(_)));
+        let mut patched_in_place = false;
+        let entry = concrete
+            .entries
+            .iter()
+            .find(|entry| entry.key == *parent_key);
+        if let Some(entry) = entry
+            && entry.values.len() == 1
+            && !entry.values[0].is_empty()
+        {
+            let val_span = entry.values[0];
+            let (is_flow_sub, range) = if source[val_span.start()..].starts_with('{') {
+                (true, Some((val_span.start(), val_span.end())))
+            } else if concrete.flow_close.is_none() && leading(source, val_span.start()).is_some() {
+                let sub_start = line_start(source, val_span.start());
+                let mut sub_end = val_span.end();
+                let rest = &source[sub_end..];
+                if let Some(line_len) = crate::lines::with_endings(rest).next().map(str::len) {
+                    let trimmed = rest[..line_len]
+                        .trim_end_matches(['\r', '\n'])
+                        .trim_start_matches([' ', '\t']);
+                    if trimmed.is_empty() || trimmed.starts_with('#') {
+                        sub_end += line_len;
+                    }
+                }
+                (false, Some((sub_start, sub_end)))
+            } else {
+                (false, None)
+            };
+            if let Some((sub_start, sub_end)) = range {
+                match edit_mapping(&source[sub_start..sub_end], child_edits, eol) {
+                    Ok(sub_splices) => {
+                        if child_desired.is_empty() && !is_flow_sub {
+                            nested_splices.push((
+                                span(entry.prefix.end(), entry.prefix.end())?,
+                                " {}".to_owned(),
+                            ));
+                        }
+                        for (s, text) in sub_splices {
+                            nested_splices
+                                .push((span(sub_start + s.start(), sub_start + s.end())?, text));
+                        }
+                        desired.insert(
+                            (*parent_key).to_owned(),
+                            YamlValue::Mapping(child_desired.clone()),
+                        );
+                        patched_in_place = true;
+                    }
+                    Err(err) if had_existing_mapping => return Err(err),
+                    Err(_) => {}
+                }
+            } else if had_existing_mapping {
+                return Err(failure(ValidationReason::FmNotWritable));
+            }
+        } else if had_existing_mapping {
+            return Err(failure(ValidationReason::FmNotWritable));
+        }
+        if patched_in_place {
+            continue;
+        }
+
+        // When inserting a brand-new non-empty sub-mapping into a block-style root,
+        // emit readable block YAML instead of inline JSON.
+        if !had_parent && concrete.flow_close.is_none() && !child_desired.is_empty() {
+            let child_indent_len = concrete.indent.saturating_add(2);
+            let encoded_parent =
+                yaml::encode(&YamlValue::String((*parent_key).to_owned()), None, false)?;
+            let mut encoded_children = Vec::with_capacity(child_desired.len());
+            let mut block_bytes = encoded_parent.len().saturating_add(1);
+            for (k, v) in &child_desired {
+                let ek = yaml::encode(&YamlValue::String(k.clone()), None, false)?;
+                let ev = yaml::encode(v, None, false)?;
+                block_bytes = block_bytes
+                    .saturating_add(eol.len())
+                    .saturating_add(child_indent_len)
+                    .saturating_add(ek.len())
+                    .saturating_add(2)
+                    .saturating_add(ev.len());
+                if concrete.indent.saturating_add(block_bytes) > yaml::MAX_YAML_BYTES {
+                    return Err(DomainError::validation(ValidationReason::InvalidYaml));
+                }
+                encoded_children.push((ek, ev));
+            }
+            let child_indent = " ".repeat(child_indent_len);
+            let mut block = String::with_capacity(block_bytes);
+            block.push_str(&encoded_parent);
+            block.push(':');
+            for (ek, ev) in encoded_children {
+                block.push_str(eol);
+                block.push_str(&child_indent);
+                block.push_str(&ek);
+                block.push_str(": ");
+                block.push_str(&ev);
+            }
+            block_insertions.push(block);
+            desired.insert((*parent_key).to_owned(), YamlValue::Mapping(child_desired));
+            continue;
+        }
+
+        effective_top.to_mut().push(FieldEdit::Set {
+            key: (*parent_key).to_owned(),
+            value: YamlValue::Mapping(child_desired),
+        });
+    }
+
+    finish_mapping(
+        source,
+        &concrete,
+        desired,
+        &effective_top,
+        eol,
+        nested_splices,
+        block_insertions,
+    )
 }
 
 pub fn patch_frontmatter(
@@ -708,16 +1029,26 @@ pub fn patch_frontmatter(
             )]
         }
     };
-    let plan = patch::plan(source, carrier.body, splices)?;
-    let changed = patch::apply(source, &plan)?;
+    // A caller may also shorten the body. Validate only the edited prefix
+    // here so the blob limit applies to the combined document at apply time.
+    let header = &source[..carrier.body.start()];
+    let plan = patch::plan(header, span(header.len(), header.len())?, splices)?;
+    let changed = patch::apply(header, &plan)?;
     let after = analyze(&changed, expected)?;
-    if !after.writable || after.carrier.body.slice(&changed)? != carrier.body.slice(source)? {
+    if !after.writable || !after.carrier.body.is_empty() {
         return Err(failure(ValidationReason::FmNotWritable));
     }
-    if expected == DocClass::EncryptedNote {
-        crate::encrypted::validate(&changed)?;
+    // Empty plans also probe the writability of a header before a repair.
+    if !edits.is_empty() {
+        validate_field_budget(after.fields.as_ref())?;
     }
-    Ok(plan)
+    // Header edits keep their absolute byte and UTF-16 offsets. The already
+    // validated body (including any encrypted payload) is untouched.
+    Ok(CarrierPatchPlan {
+        base_content_hash: crate::content_digest(source),
+        body_range: carrier.body,
+        edits: plan.edits,
+    })
 }
 pub fn set_field(
     source: &str,
@@ -786,6 +1117,264 @@ mod root_writeability_tests {
                 )
                 .is_ok(),
                 "expected writable header for {writable:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn deeply_indented_yaml_edits_reject_before_amplifying_memory() {
+        // Massive block-mapping amplification: 250 KiB leading indent x 4,000 keys
+        // projects ~1 GiB (> MAX_YAML_BYTES = 1 MiB) and must abort before allocation.
+        let indent = " ".repeat(250_000);
+        let raw_yaml = format!("{indent}a: 1\n");
+        let edits: Vec<FieldEdit> = (0..4_000)
+            .map(|i| FieldEdit::Set {
+                key: format!("k{i}"),
+                value: YamlValue::String("v".into()),
+            })
+            .collect();
+        let err = edit_mapping(&raw_yaml, &edits, "\n").unwrap_err();
+        assert_eq!(err, DomainError::validation(ValidationReason::InvalidYaml));
+
+        let nested_err =
+            edit_nested_mapping(&raw_yaml, &[], &[("options", &edits)], "\n").unwrap_err();
+        assert_eq!(
+            nested_err,
+            DomainError::validation(ValidationReason::InvalidYaml)
+        );
+
+        // Flow-mapping insertion overflow just past MAX_YAML_BYTES (1 MiB) must also fail
+        // before joining insertions into an oversized string.
+        let big_val = "x".repeat(600_000);
+        let flow_edits = vec![
+            FieldEdit::Set {
+                key: "p1".into(),
+                value: YamlValue::String(big_val.clone()),
+            },
+            FieldEdit::Set {
+                key: "p2".into(),
+                value: YamlValue::String(big_val),
+            },
+        ];
+        let flow_err = edit_mapping("{a: 1}", &flow_edits, "\n").unwrap_err();
+        assert_eq!(
+            flow_err,
+            DomainError::validation(ValidationReason::InvalidYaml)
+        );
+
+        // Paired positive controls: block and flow edits staying strictly under MAX_YAML_BYTES succeed.
+        let small_edits = vec![FieldEdit::Set {
+            key: "k0".into(),
+            value: YamlValue::String("ok".into()),
+        }];
+        let block_ok = edit_mapping(&raw_yaml, &small_edits, "\n")
+            .expect("indented block edit under MAX_YAML_BYTES must succeed");
+        assert!(
+            block_ok
+                .iter()
+                .any(|(_, text)| text.contains("\"k0\": \"ok\"")),
+            "expected inserted key k0 in block edits"
+        );
+        assert!(
+            raw_yaml.len() + block_ok.iter().map(|(_, text)| text.len()).sum::<usize>()
+                <= yaml::MAX_YAML_BYTES
+        );
+
+        let flow_ok = edit_mapping("{a: 1}", &small_edits, "\n")
+            .expect("flow edit under MAX_YAML_BYTES must succeed");
+        assert!(
+            flow_ok
+                .iter()
+                .any(|(_, text)| text.contains("\"k0\": \"ok\"")),
+            "expected inserted key k0 in flow edits"
+        );
+    }
+
+    #[test]
+    fn removing_last_nested_mapping_key_preserves_inner_yaml_comments() {
+        let block_yaml = "id: v1\noptions:\n  columns:\n    # preserve this comment\n    - title\n";
+        let splices = edit_nested_mapping(
+            block_yaml,
+            &[],
+            &[(
+                "options",
+                &[FieldEdit::Unset {
+                    key: "columns".into(),
+                }],
+            )],
+            "\n",
+        )
+        .expect("removing last nested block key must succeed");
+        let plan = patch::plan(
+            block_yaml,
+            span(0, block_yaml.len()).unwrap(),
+            splices
+                .into_iter()
+                .map(|(s, v)| (CarrierEditOrigin::Body, s, v))
+                .collect(),
+        )
+        .unwrap();
+        let updated = patch::apply(block_yaml, &plan).unwrap();
+        assert!(
+            updated.contains("# preserve this comment"),
+            "inner YAML comment must survive removing last nested key, got:\n{updated}"
+        );
+        let parsed = yaml::parse(&updated).unwrap();
+        let YamlValue::Mapping(root) = parsed else {
+            panic!("expected mapping, got {parsed:?}");
+        };
+        assert_eq!(
+            root.get("options"),
+            Some(&YamlValue::Mapping(BTreeMap::new()))
+        );
+
+        let flow_yaml = "id: v1\noptions: {\n  # preserve flow comment\n  columns: [title]\n  }\n";
+        let flow_splices = edit_nested_mapping(
+            flow_yaml,
+            &[],
+            &[(
+                "options",
+                &[FieldEdit::Unset {
+                    key: "columns".into(),
+                }],
+            )],
+            "\n",
+        )
+        .expect("removing last nested flow key must succeed");
+        let flow_plan = patch::plan(
+            flow_yaml,
+            span(0, flow_yaml.len()).unwrap(),
+            flow_splices
+                .into_iter()
+                .map(|(s, v)| (CarrierEditOrigin::Body, s, v))
+                .collect(),
+        )
+        .unwrap();
+        let flow_updated = patch::apply(flow_yaml, &flow_plan).unwrap();
+        assert!(
+            flow_updated.contains("# preserve flow comment"),
+            "inner flow YAML comment must survive removing last nested key, got:\n{flow_updated}"
+        );
+        let flow_parsed = yaml::parse(&flow_updated).unwrap();
+        let YamlValue::Mapping(flow_root) = flow_parsed else {
+            panic!("expected mapping, got {flow_parsed:?}");
+        };
+        assert_eq!(
+            flow_root.get("options"),
+            Some(&YamlValue::Mapping(BTreeMap::new()))
+        );
+
+        // An existing sub-mapping (empty or non-empty) with explicit `? key`,
+        // multiline `?`, flow tagged keys, or `!!map {}` that cannot be
+        // surgically edited must fail atomically with `FmNotWritable` rather
+        // than overwriting comments or surfacing `InvalidYaml`.
+        for (label, doc, edit) in [
+            (
+                "single-line explicit ?",
+                "id: v1\noptions:\n  ? columns\n  : [title]\n  # preserve explicit comment\n",
+                FieldEdit::Unset {
+                    key: "columns".into(),
+                },
+            ),
+            (
+                "multiline explicit ?",
+                "id: v1\noptions:\n  ?\n    columns\n  : [title]\n  # preserve comment\n",
+                FieldEdit::Unset {
+                    key: "columns".into(),
+                },
+            ),
+            (
+                "flow explicit ?",
+                "id: v1\noptions: { ?\n columns : [title] }\n",
+                FieldEdit::Unset {
+                    key: "columns".into(),
+                },
+            ),
+            (
+                "flow tagged key",
+                "id: v1\noptions: { a: 1, !!str b: 2 }\n",
+                FieldEdit::Unset { key: "b".into() },
+            ),
+            (
+                "empty tagged !!map with comment",
+                "id: v1\noptions: !!map {\n  # preserve comment\n  }\n",
+                FieldEdit::Set {
+                    key: "columns".into(),
+                    value: YamlValue::String("title".into()),
+                },
+            ),
+        ] {
+            let err = edit_nested_mapping(doc, &[], &[("options", &[edit])], "\n").expect_err(
+                &format!("{label}: non-surgical existing nested mapping must reject"),
+            );
+            assert!(
+                matches!(
+                    err,
+                    DomainError::ValidationFailed { ref diagnostic }
+                        if diagnostic.reason == ValidationReason::FmNotWritable
+                ),
+                "{label}: expected FmNotWritable, got {err:?}"
+            );
+        }
+
+        // Compact flow tags/anchors adjacent to `,` or `}` must not swallow
+        // flow delimiters during `cst()` tokenization or `Carrier::scan`.
+        for (label, doc) in [
+            ("flow !!str}", "title: old\noptions: { a: !!str}\n"),
+            ("flow !!str]", "title: old\noptions: [!!str]\n"),
+            (
+                "flow verbatim tag",
+                "title: old\noptions: { a: !<tag:yaml.org,2002:str>}\n",
+            ),
+        ] {
+            let splices = edit_nested_mapping(
+                doc,
+                &[FieldEdit::Set {
+                    key: "title".into(),
+                    value: YamlValue::String("new".into()),
+                }],
+                &[],
+                "\n",
+            )
+            .unwrap_or_else(|err| panic!("{label}: unrelated key edit must succeed, got {err:?}"));
+            assert!(!splices.is_empty(), "{label}: expected surgical splice");
+        }
+        // Directly edit a sibling key inside `{ a: !!str, b: 2 }` so `cst()` validates
+        // the nested flow mapping and fails with `FmNotWritable` if `,` is swallowed.
+        let flow_comma_doc = "title: old\noptions: { a: !!str, b: 2 }\n";
+        let flow_comma_splices = edit_nested_mapping(
+            flow_comma_doc,
+            &[],
+            &[(
+                "options",
+                &[FieldEdit::Set {
+                    key: "b".into(),
+                    value: YamlValue::String("updated".into()),
+                }],
+            )],
+            "\n",
+        )
+        .unwrap_or_else(|err| {
+            panic!("flow !!str,: nested flow mapping edit must succeed, got {err:?}")
+        });
+        assert!(
+            !flow_comma_splices.is_empty(),
+            "flow !!str,: expected surgical splice on sibling flow key"
+        );
+        for (label, note) in [
+            ("carrier flow !!str}", "---\nmeta: { a: !!str}\n---\nBody\n"),
+            ("carrier flow &anc}", "---\nmeta: { a: &anc}\n---\nBody\n"),
+            (
+                "carrier verbatim tag}",
+                "---\nmeta: { a: !<tag:yaml.org,2002:str>}\n---\nBody\n",
+            ),
+        ] {
+            let scanned = crate::carrier::Carrier::scan(note)
+                .unwrap_or_else(|err| panic!("{label}: Carrier::scan must succeed, got {err:?}"));
+            assert_eq!(
+                &note[scanned.body.start()..scanned.body.end()],
+                "Body\n",
+                "{label}: body boundary must stay intact"
             );
         }
     }

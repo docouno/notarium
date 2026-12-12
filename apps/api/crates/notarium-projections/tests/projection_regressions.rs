@@ -30,7 +30,7 @@ use notarium_core::{
         DeleteNote, EditNote, EventBusPort, GroupCount, GroupKey, JobState, LinkReadPort,
         MaintenanceContext, MoveBoardCard, MoveFolder, Mutation, NoteQuery, NoteReadPort,
         NoteRevision, NoteWritePort, PageLimit, Preconditions, RankExpectation, RankNeighbor,
-        RenameFolder, ServiceAuthority, ServicePurpose, SpaceContext, SpaceEvent, SpaceEventKind,
+        RenameProject, ServiceAuthority, ServicePurpose, SpaceContext, SpaceEvent, SpaceEventKind,
         StructuralReadPort, ViewGraphPort, ViewQuery, ViewRef,
     },
     query::{
@@ -190,6 +190,7 @@ async fn create_note(
             mutation(
                 ctx,
                 CreateNote {
+                    folder_page: false,
                     note: NoteId::from_bytes(rand16()),
                     parent,
                     slug: slug.to_owned(),
@@ -287,9 +288,12 @@ async fn offline_sqlite_purge_cleans_derived_db_and_mmap_checkpoint() {
         .unwrap();
     assert!(checkpoint.is_file());
 
-    // Stop the projector while leaving canonical running with its registered eraser.
+    // Stop the projector while canonical commits an offline Purge. Canonical
+    // advances required_erasure_seq immediately without synchronous derived
+    // cleanup hooks; restarting the projector must gate stale visibility and
+    // scrub both the derived SQLite table and the stale mmap checkpoint.
     runtime.shutdown().await.unwrap();
-    store
+    let purged = store
         .delete_note(
             owner.clone(),
             mutation(
@@ -302,6 +306,21 @@ async fn offline_sqlite_purge_cleans_derived_db_and_mmap_checkpoint() {
         )
         .await
         .unwrap();
+    assert!(
+        store.live_visibility_fence().required_erasure_seq(&scope) >= purged.receipt.seq(),
+        "offline SQLite purge must advance required_erasure_seq immediately"
+    );
+
+    let reopened = ProjectorRuntime::start_sqlite(
+        store.clone(),
+        projection_ctx(),
+        root.clone(),
+        gen1,
+        ProjectionConfig::default(),
+    )
+    .await
+    .unwrap();
+    sync(&store, &reopened, &scope).await;
 
     // Both the SQLite derived table and the local mmap checkpoint must be erased.
     let db = rusqlite::Connection::open(root.derived(gen1)).unwrap();
@@ -315,8 +334,9 @@ async fn offline_sqlite_purge_cleans_derived_db_and_mmap_checkpoint() {
     assert_eq!(remaining, 0);
     assert!(
         !checkpoint.exists(),
-        "offline SQLite purge must remove stale mmap checkpoints"
+        "offline SQLite purge must remove stale mmap checkpoints on restart"
     );
+    reopened.shutdown().await.unwrap();
     canonical.shutdown().await.unwrap();
 }
 
@@ -396,8 +416,9 @@ async fn is_live_visible_hydrate_and_note_links_enforce_cross_space_taint_and_au
         SpaceContext::new(auth, scope_b.clone(), budget()).unwrap()
     };
 
-    // 1. StructuralReadPort::is_live_visible must not taint on Ok(false),
-    // and must taint cross-space reads on Ok(true).
+    // 1. StructuralReadPort::is_live_visible and filter_live_visible enforce
+    // Space-boundary taint on any admitted foreign Active Space (even on false
+    // results, eliminating 1-bit note existence oracles).
     let ctx_miss = cross_ctx();
     let absent_note = NoteId::from_bytes(rand16());
     assert!(!ctx_miss.auth().taint().is_tainted());
@@ -408,19 +429,21 @@ async fn is_live_visible_hydrate_and_note_links_enforce_cross_space_taint_and_au
             .unwrap()
     );
     assert!(
-        !ctx_miss.auth().taint().is_tainted(),
-        "is_live_visible returning false must not taint cross-space branches"
+        ctx_miss.auth().taint().is_tainted(),
+        "is_live_visible on foreign Space must commit boundary taint even on Ok(false)"
     );
+    let ctx_filter_miss = cross_ctx();
+    assert!(!ctx_filter_miss.auth().taint().is_tainted());
     assert_eq!(
         engine
-            .filter_live_visible(&ctx_miss, std::slice::from_ref(&absent_note))
+            .filter_live_visible(&ctx_filter_miss, std::slice::from_ref(&absent_note))
             .await
             .unwrap(),
         vec![false]
     );
     assert!(
-        !ctx_miss.auth().taint().is_tainted(),
-        "filter_live_visible with all-false results must not taint cross-space branches"
+        ctx_filter_miss.auth().taint().is_tainted(),
+        "filter_live_visible on foreign Space must commit boundary taint even on all-false results"
     );
 
     let ctx1 = cross_ctx();
@@ -504,16 +527,38 @@ async fn is_live_visible_hydrate_and_note_links_enforce_cross_space_taint_and_au
         )
         .await
         .unwrap();
+    let (allowed_proj, _) = create_folder(&store, &owner_b, None, "allowed-proj", true).await;
+    let (forbidden_proj, _) = create_folder(&store, &owner_b, None, "forbidden-proj", true).await;
     sync(&store, &runtime, &scope_b).await;
-    for notes in [false, true] {
+    #[derive(Clone, Copy, Debug)]
+    enum PlannerMode {
+        Notes,
+        GraphSuperclusters,
+        GraphLensProject,
+    }
+    for mode in [
+        PlannerMode::Notes,
+        PlannerMode::GraphSuperclusters,
+        PlannerMode::GraphLensProject,
+    ] {
         for (key, allowed) in [("weight", false), ("undeclared", false), ("weight", true)] {
             let mut requested = grants.clone();
             if !allowed {
-                requested
-                    .get_mut(&scope_b.space_id)
-                    .unwrap()
-                    .read_classes
-                    .clear();
+                let grant = requested.get_mut(&scope_b.space_id).unwrap();
+                match mode {
+                    PlannerMode::Notes | PlannerMode::GraphLensProject => {
+                        // Valid SpaceContext pinned to `allowed_proj` while querying
+                        // `forbidden_proj` so the planner actually executes and must
+                        // authorize before field schema lookup or cross-space taint.
+                        grant.project_root = Some(allowed_proj.clone());
+                    }
+                    PlannerMode::GraphSuperclusters => {
+                        // Valid SpaceContext with incomplete read_classes so
+                        // `query_graph(Superclusters)` actually executes and must fail
+                        // authorization before interpreting filter fields or tainting.
+                        grant.read_classes = BTreeSet::from([DocClass::UserDoc]);
+                    }
+                }
             }
             let auth = human
                 .for_agent_run(
@@ -531,13 +576,19 @@ async fn is_live_visible_hydrate_and_note_links_enforce_cross_space_taint_and_au
                     value: ScalarValue::String("high".into()),
                 },
             };
-            let error = if notes {
-                engine
+            let target_folder = if allowed {
+                allowed_proj.clone()
+            } else {
+                forbidden_proj.clone()
+            };
+            let error = match mode {
+                PlannerMode::Notes => engine
                     .list_notes(
                         ctx.clone(),
                         ReadRequest::Open {
                             query: NoteQuery {
-                                folder: None,
+                                tag: None,
+                                folder: Some(target_folder),
                                 recursive: true,
                                 classes: DocClass::all(),
                                 lifecycle: LifecycleMask::Active,
@@ -553,26 +604,48 @@ async fn is_live_visible_hydrate_and_note_links_enforce_cross_space_taint_and_au
                         },
                     )
                     .await
-                    .unwrap_err()
-            } else {
-                engine
+                    .unwrap_err(),
+                PlannerMode::GraphSuperclusters => engine
                     .query_graph(
                         ctx.clone(),
                         GraphQuery {
                             tier: GraphTier::Superclusters,
                             filter,
+                            causal: None,
                         },
                     )
                     .await
-                    .unwrap_err()
+                    .unwrap_err(),
+                PlannerMode::GraphLensProject => engine
+                    .query_graph(
+                        ctx.clone(),
+                        GraphQuery {
+                            tier: GraphTier::Lens {
+                                cluster: None,
+                                project: Some(target_folder),
+                                tags: vec![],
+                            },
+                            filter,
+                            causal: None,
+                        },
+                    )
+                    .await
+                    .unwrap_err(),
             };
             let expected = if allowed {
                 DomainError::validation(ValidationReason::InvalidQuery)
+            } else if matches!(mode, PlannerMode::GraphSuperclusters) {
+                DomainError::AccessDenied
             } else {
                 DomainError::ResourceNotFound
             };
-            assert_eq!(error, PortError::Domain(expected));
-            assert_eq!(ctx.auth().taint().is_tainted(), allowed);
+            assert_eq!(
+                error,
+                PortError::Domain(expected),
+                "mode={mode:?}, key={key}, allowed={allowed}: planner must authorize before schema validation"
+            );
+            let expected_taint = allowed || !matches!(mode, PlannerMode::GraphSuperclusters);
+            assert_eq!(ctx.auth().taint().is_tainted(), expected_taint);
         }
     }
 
@@ -605,7 +678,7 @@ async fn folder_by_path_ignores_trashed_collision_and_list_notes_hydrates_cover_
         )
         .await
         .unwrap();
-    let (live_dir, live_rev) = create_folder(&store, &owner, None, "docs", false).await;
+    let (live_dir, live_rev) = create_folder(&store, &owner, None, "docs", true).await;
     let cover = create_note(
         &store,
         &owner,
@@ -621,7 +694,7 @@ async fn folder_by_path_ignores_trashed_collision_and_list_notes_hydrates_cover_
         Some(live_dir.clone()),
         "item",
         DocClass::UserDoc,
-        "---\ntitle: Item\nstatus: ok\n---\nBody\n".into(),
+        "---\ntitle: Item\ntags: [Visible]\nstatus: ok\n---\nBody\n".into(),
     )
     .await;
     // Attach cover_note_id to the folder and issue a canonical folder mutation so the
@@ -640,13 +713,14 @@ async fn folder_by_path_ignores_trashed_collision_and_list_notes_hydrates_cover_
     }
     let mut rename = mutation(
         &owner,
-        RenameFolder {
+        RenameProject {
             folder: live_dir.clone(),
             name: "docs".into(),
+            display_name: None,
         },
     );
     rename.preconditions.revision = Some(live_rev);
-    store.rename_folder(owner.clone(), rename).await.unwrap();
+    store.rename_project(owner.clone(), rename).await.unwrap();
 
     // Board/table view addressing the folder by path "/docs" must resolve cleanly
     // despite the trashed folder that previously held the same path.
@@ -706,6 +780,7 @@ async fn folder_by_path_ignores_trashed_collision_and_list_notes_hydrates_cover_
     // ProjectedNoteReadPort::list_notes populates FolderPage.page for a visible cover note.
     let read_port = ProjectedNoteReadPort::new(engine.clone());
     let query = NoteQuery {
+        tag: None,
         folder: Some(live_dir.clone()),
         recursive: false,
         classes: DocClass::all(),
@@ -728,6 +803,38 @@ async fn folder_by_path_ignores_trashed_collision_and_list_notes_hydrates_cover_
         )
         .await
         .unwrap();
+    assert_eq!(folder_page.total, 1);
+    assert_eq!(folder_page.children.items.len(), 1);
+    assert_eq!(folder_page.children.items[0].tags, ["visible"]);
+    let project = notarium_core::model::FolderRef {
+        space_id: scope.space_id.clone(),
+        folder_id: live_dir.clone(),
+    };
+    let counts = read_port
+        .project_note_counts(
+            owner.clone(),
+            project.clone(),
+            CausalBasis::Await(Default::default()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(counts.counts.get(&DocClass::UserDoc), Some(&2));
+    assert_eq!(counts.known_tags, ["visible"]);
+    let mut filtered = query.clone();
+    filtered.tag = Some("missing".to_owned());
+    let empty = read_port
+        .list_notes(
+            owner.clone(),
+            ReadRequest::Open {
+                query: filtered,
+                causal: CausalBasis::Await(Default::default()),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(empty.total, 0);
+    assert!(empty.children.items.is_empty());
+
     let cover_snapshot = folder_page
         .page
         .expect("visible folder cover note must be hydrated in FolderPage.page");
@@ -781,13 +888,14 @@ async fn folder_by_path_ignores_trashed_collision_and_list_notes_hydrates_cover_
         .unwrap();
     }
     store
-        .rename_folder(
+        .rename_project(
             owner.clone(),
             mutation(
                 &owner,
-                RenameFolder {
+                RenameProject {
                     folder: live_dir.clone(),
                     name: "docs".into(),
+                    display_name: None,
                 },
             ),
         )
@@ -928,6 +1036,7 @@ async fn lagged_folder_visibility_yields_to_writers_and_rejects_a_mixed_head() {
             GraphQuery {
                 tier: GraphTier::Superclusters,
                 filter: empty_filter(),
+                causal: None,
             },
         )
         .await
@@ -944,6 +1053,7 @@ async fn lagged_folder_visibility_yields_to_writers_and_rejects_a_mixed_head() {
             tags: Vec::new(),
         },
         filter: empty_filter(),
+        causal: None,
     };
     let cancelled = SpaceContext::new(reader.auth().clone(), scope.clone(), budget()).unwrap();
     let mut pending = engine.query_graph(cancelled.clone(), graph.clone());
@@ -1603,6 +1713,12 @@ async fn shared_space_personal_chat_does_not_leak_and_exact_number_board_parity(
             mutation(
                 &owner_a,
                 AppendChat {
+                    tool_calls: Vec::new(),
+                    interruption: None,
+                    compacts_through: None,
+                    egress_delta: None,
+                    proposed_diff: None,
+                    proposed_effect: None,
                     thread: thread.clone(),
                     parent: ThreadEntrySeq::ZERO,
                     kind: ChatEntryKind::Human,
@@ -1948,6 +2064,12 @@ async fn personal_chat_audience_isolation_and_deferred_backlink_taint() {
             mutation(
                 &owner_a,
                 AppendChat {
+                    tool_calls: Vec::new(),
+                    interruption: None,
+                    compacts_through: None,
+                    egress_delta: None,
+                    proposed_diff: None,
+                    proposed_effect: None,
                     thread: thread.clone(),
                     parent: ThreadEntrySeq::ZERO,
                     kind: ChatEntryKind::Human,
@@ -2020,6 +2142,12 @@ async fn personal_chat_audience_isolation_and_deferred_backlink_taint() {
             mutation(
                 &owner_a_cross,
                 AppendChat {
+                    tool_calls: Vec::new(),
+                    interruption: None,
+                    compacts_through: None,
+                    egress_delta: None,
+                    proposed_diff: None,
+                    proposed_effect: None,
                     thread: cross_thread,
                     parent: ThreadEntrySeq::ZERO,
                     kind: ChatEntryKind::Human,
@@ -2082,6 +2210,7 @@ async fn personal_chat_audience_isolation_and_deferred_backlink_taint() {
         thread: thread.clone(),
         leaf: appended.value.seq,
         before: None,
+        after: None,
         max_entries: PageLimit::new(10).unwrap(),
     };
     assert!(
@@ -2240,7 +2369,16 @@ async fn personal_chat_audience_isolation_and_deferred_backlink_taint() {
 
 #[tokio::test]
 async fn event_scrub_on_redact_chat_and_restricted_subscriber_floor() {
-    use notarium_core::ports::{ChatRead, RedactChatEntry};
+    use notarium_core::ports::{ChatRead, EntityId, PortStream, RedactChatEntry};
+
+    async fn next_data(stream: &mut dyn PortStream<SpaceEvent>) -> SpaceEvent {
+        loop {
+            let event = stream.next().await.unwrap().unwrap();
+            if !matches!(event.kind, SpaceEventKind::GraphSettled { .. }) {
+                return event;
+            }
+        }
+    }
 
     let scratch = Scratch::new();
     let root = scratch.root();
@@ -2342,6 +2480,12 @@ async fn event_scrub_on_redact_chat_and_restricted_subscriber_floor() {
             mutation(
                 &owner,
                 AppendChat {
+                    tool_calls: Vec::new(),
+                    interruption: None,
+                    compacts_through: None,
+                    egress_delta: None,
+                    proposed_diff: None,
+                    proposed_effect: None,
                     thread: thread.clone(),
                     parent: ThreadEntrySeq::ZERO,
                     kind: ChatEntryKind::Human,
@@ -2365,13 +2509,15 @@ async fn event_scrub_on_redact_chat_and_restricted_subscriber_floor() {
                 thread: thread.clone(),
                 leaf: appended.value.seq,
                 before: None,
+                after: None,
                 max_entries: PageLimit::new(10).unwrap(),
             },
         )
         .await
         .unwrap();
 
-    store
+    let mut pause = engine.pause_before_projection_for_test(&scope, 1).unwrap();
+    let redacted = store
         .redact_chat_entry(
             owner.clone(),
             mutation(
@@ -2385,16 +2531,52 @@ async fn event_scrub_on_redact_chat_and_restricted_subscriber_floor() {
         )
         .await
         .unwrap();
-    sync(&store, &runtime, &scope).await;
-
-    let first_event = tokio::time::timeout(Duration::from_secs(3), owner_stream.next())
+    let held = tokio::time::timeout(Duration::from_secs(3), pause.reached())
         .await
         .unwrap()
-        .unwrap()
         .unwrap();
+    assert_eq!(held.last_seq, redacted.receipt.seq());
+
+    // The append is queued, but the live erasure floor now exceeds the admitted cut.
+    let mut next = Box::pin(next_data(owner_stream.as_mut()));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut next)
+            .await
+            .is_err(),
+        "a refresh must wait for the redaction to become readable"
+    );
+    let tail = tokio::time::timeout(
+        Duration::from_secs(3),
+        create_note(
+            &store,
+            &owner,
+            None,
+            "after-redaction",
+            DocClass::UserDoc,
+            "After".into(),
+        ),
+    )
+    .await
+    .expect("waiting for projection must release the live read permit");
+    pause.resume_for_test().await.unwrap();
+    sync(&store, &runtime, &scope).await;
+
+    let first_event = tokio::time::timeout(Duration::from_secs(3), next)
+        .await
+        .unwrap();
+    assert_eq!(first_event.seq, redacted.receipt.seq());
     assert!(
         matches!(first_event.kind, SpaceEventKind::ResyncRequired),
         "pure RedactChatEntry must scrub queued Changed events into ResyncRequired, got: {first_event:?}"
+    );
+
+    let following = tokio::time::timeout(Duration::from_secs(3), next_data(owner_stream.as_mut()))
+        .await
+        .unwrap();
+    assert!(
+        matches!(following.kind, SpaceEventKind::Changed(change)
+            if change.entity == EntityId::Note(tail.note)),
+        "a refresh must not skip the following change"
     );
 
     let restricted_event = tokio::time::timeout(Duration::from_secs(3), restricted_stream.next())
@@ -2518,7 +2700,12 @@ async fn live_single_purge_recovers_incrementally_without_reading_surviving_blob
         if row.metadata.note_id != victim.note
             && let Some(digest) = row.metadata.content_digest
         {
-            let path = root.blob(&scope.space_id, digest);
+            let pub_id = store
+                .active_blob_publication_id_for_test(&scope.space_id, digest)
+                .await
+                .unwrap()
+                .expect("active local publication id");
+            let path = root.blob(&scope.space_id, &pub_id);
             let backup = path.with_extension("hidden-during-incremental-purge");
             std::fs::rename(&path, &backup).unwrap();
             hidden_blobs.push((path, backup));
@@ -2575,12 +2762,8 @@ async fn live_single_purge_recovers_incrementally_without_reading_surviving_blob
 }
 
 #[tokio::test]
-async fn root_non_recursive_listing_supercluster_csprng_and_decommission_gate() {
-    use notarium_canonical::StoppedProjectionDeployment;
-    use notarium_core::{
-        error::ValidationReason,
-        ports::{GraphNodeId, GraphQuery, GraphTier},
-    };
+async fn root_non_recursive_listing_supercluster_csprng_and_standalone_purge() {
+    use notarium_core::ports::{GraphNodeId, GraphQuery, GraphTier};
 
     let scratch = Scratch::new();
     let root = scratch.root();
@@ -2630,6 +2813,7 @@ async fn root_non_recursive_listing_supercluster_csprng_and_decommission_gate() 
             mutation(
                 &owner2,
                 CreateNote {
+                    folder_page: false,
                     note: proj_note.note.clone(),
                     parent: None,
                     slug: "n1".into(),
@@ -2646,6 +2830,7 @@ async fn root_non_recursive_listing_supercluster_csprng_and_decommission_gate() 
             mutation(
                 &owner2,
                 CreateNote {
+                    folder_page: false,
                     note: sub_note.note.clone(),
                     parent: None,
                     slug: "n2".into(),
@@ -2676,6 +2861,7 @@ async fn root_non_recursive_listing_supercluster_csprng_and_decommission_gate() 
             owner.clone(),
             ReadRequest::Open {
                 query: NoteQuery {
+                    tag: None,
                     folder: None,
                     recursive: false,
                     classes: DocClass::all(),
@@ -2722,6 +2908,7 @@ async fn root_non_recursive_listing_supercluster_csprng_and_decommission_gate() 
             proj_ctx.clone(),
             ReadRequest::Open {
                 query: NoteQuery {
+                    tag: None,
                     folder: None,
                     recursive: false,
                     classes: DocClass::all(),
@@ -2749,6 +2936,7 @@ async fn root_non_recursive_listing_supercluster_csprng_and_decommission_gate() 
             GraphQuery {
                 tier: GraphTier::Superclusters,
                 filter: empty_filter(),
+                causal: None,
             },
         )
         .await
@@ -2764,6 +2952,7 @@ async fn root_non_recursive_listing_supercluster_csprng_and_decommission_gate() 
             GraphQuery {
                 tier: GraphTier::Superclusters,
                 filter: empty_filter(),
+                causal: None,
             },
         )
         .await
@@ -2783,6 +2972,7 @@ async fn root_non_recursive_listing_supercluster_csprng_and_decommission_gate() 
             GraphQuery {
                 tier: GraphTier::Superclusters,
                 filter: empty_filter(),
+                causal: None,
             },
         )
         .await
@@ -2796,38 +2986,16 @@ async fn root_non_recursive_listing_supercluster_csprng_and_decommission_gate() 
         "fresh ClusterId must be 128-bit CSPRNG, not derived from anchor NoteId"
     );
 
-    let cache_id = std::fs::read_to_string(root.root().join("v1/projection_cache_id"))
-        .unwrap()
-        .trim()
-        .to_owned();
-    let revocation = MaintenanceContext {
-        authority: ServiceAuthority::admit(ServicePurpose::Revocation),
-        budget: budget(),
-    };
-    let witness = StoppedProjectionDeployment::attest(cache_id.clone()).unwrap();
-    let attached_err = store
-        .confirm_projection_cleanup_decommissioned(&revocation, witness)
-        .await
-        .unwrap_err();
-    assert!(matches!(
-        attached_err,
-        PortError::Domain(DomainError::ValidationFailed { diagnostic })
-            if diagnostic.reason == ValidationReason::NotReady
-    ));
-
     runtime.shutdown().await.unwrap();
     canonical.shutdown().await.unwrap();
     drop(store);
 
+    // Reopening canonical standalone without a projector must allow immediate purge
+    // without requiring any external deployment decommission attestation.
     let (reopened_store, reopened_canonical) =
         CanonicalRuntime::open(CanonicalConfig::local_default(installation, root.clone()))
             .await
             .unwrap();
-    let witness = StoppedProjectionDeployment::attest(cache_id).unwrap();
-    reopened_store
-        .confirm_projection_cleanup_decommissioned(&revocation, witness)
-        .await
-        .unwrap();
     reopened_store
         .delete_note(
             owner.clone(),
@@ -2919,6 +3087,7 @@ async fn hydrate_older_snapshot_checks_recorded_facts_and_schema_move_updates_fe
             public_ctx.clone(),
             ReadRequest::Open {
                 query: NoteQuery {
+                    tag: None,
                     folder: None,
                     recursive: true,
                     classes: DocClass::all(),
@@ -3119,6 +3288,12 @@ async fn backlink_lookahead_taints_and_tainted_mutation_hides_foreign_personal_c
             mutation(
                 &owner_local,
                 AppendChat {
+                    tool_calls: Vec::new(),
+                    interruption: None,
+                    compacts_through: None,
+                    egress_delta: None,
+                    proposed_diff: None,
+                    proposed_effect: None,
                     thread: local_thread,
                     parent: ThreadEntrySeq::ZERO,
                     kind: ChatEntryKind::Human,
@@ -3185,6 +3360,12 @@ async fn backlink_lookahead_taints_and_tainted_mutation_hides_foreign_personal_c
             mutation(
                 &owner_foreign_cross,
                 AppendChat {
+                    tool_calls: Vec::new(),
+                    interruption: None,
+                    compacts_through: None,
+                    egress_delta: None,
+                    proposed_diff: None,
+                    proposed_effect: None,
                     thread: foreign_thread,
                     parent: ThreadEntrySeq::ZERO,
                     kind: ChatEntryKind::Human,
@@ -3336,6 +3517,12 @@ async fn backlink_lookahead_taints_and_tainted_mutation_hides_foreign_personal_c
             mutation(
                 &b_ctx,
                 AppendChat {
+                    tool_calls: Vec::new(),
+                    interruption: None,
+                    compacts_through: None,
+                    egress_delta: None,
+                    proposed_diff: None,
+                    proposed_effect: None,
                     thread: private_in_shared,
                     parent: ThreadEntrySeq::ZERO,
                     kind: ChatEntryKind::Human,
@@ -3560,6 +3747,2566 @@ async fn snapshot_outgoing_and_incoming_enforce_live_fence_and_propagate_not_rea
         Err(DomainError::ValidationFailed { ref diagnostic })
             if diagnostic.reason == ValidationReason::NotReady
     ));
+}
+
+#[tokio::test]
+async fn trashed_folder_cover_note_stays_visible_in_trash_listing_and_blank_memory_suffix_ignored()
+{
+    let scratch = Scratch::new();
+    let (store, canonical) = CanonicalRuntime::open(CanonicalConfig::local_default(
+        InstallationId::from_bytes(rand16()),
+        scratch.root(),
+    ))
+    .await
+    .unwrap();
+    let runtime = ProjectorRuntime::start_sqlite(
+        store.clone(),
+        projection_ctx(),
+        scratch.root(),
+        ProjectionGeneration::new(1).unwrap(),
+        ProjectionConfig::default(),
+    )
+    .await
+    .unwrap();
+    let engine = runtime.engine();
+
+    let scope = HistoryScope {
+        space_id: SpaceId::from_bytes(rand16()),
+        incarnation: HistoryIncarnation::from_bytes(rand16()),
+    };
+    let root_folder = FolderId::from_bytes(rand16());
+    let actor = PrincipalId::from_bytes(rand16());
+    store
+        .create_space(CreateSpaceSpec {
+            space_id: scope.space_id.clone(),
+            incarnation: scope.incarnation,
+            root_folder_id: root_folder.clone(),
+            slug: "cover-trash".into(),
+            kind: SpaceKind::Personal,
+            owner: actor.clone(),
+            active_epoch: LeaseEpoch::new(1).unwrap(),
+            initial_last_seq: SpaceSeq::ZERO,
+            created_at: None,
+        })
+        .await
+        .unwrap();
+    let owner = SpaceContext::new(
+        EngineAuthContext::for_human(VerifiedHuman::attest(
+            actor.clone(),
+            GrantId::from_bytes(rand16()),
+            BTreeMap::from([(
+                scope.space_id.clone(),
+                SpaceGrant {
+                    role: SpaceRole::Owner,
+                    read_classes: DocClass::all(),
+                    write_classes: DocClass::all(),
+                    project_root: None,
+                },
+            )]),
+            false,
+        )),
+        scope.clone(),
+        budget(),
+    )
+    .unwrap();
+
+    let project_id = FolderId::from_bytes(rand16());
+    let (_, proj_rev, _) = store
+        .create_folder(CreateFolderSpec {
+            scope: scope.clone(),
+            active_epoch: LeaseEpoch::new(1).unwrap(),
+            folder_id: project_id.clone(),
+            parent: None,
+            slug: "proj".into(),
+            display_name: "Project".into(),
+            is_project: true,
+            project_slug: Some("proj".into()),
+            actor: actor.clone(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+    let folder_id = FolderId::from_bytes(rand16());
+    let (_, folder_rev, _) = store
+        .create_folder(CreateFolderSpec {
+            scope: scope.clone(),
+            active_epoch: LeaseEpoch::new(1).unwrap(),
+            folder_id: folder_id.clone(),
+            parent: Some(project_id.clone()),
+            slug: "docs".into(),
+            display_name: "Docs".into(),
+            is_project: false,
+            project_slug: None,
+            actor: actor.clone(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+
+    let cover_id = NoteId::from_bytes(rand16());
+    let child_id = NoteId::from_bytes(rand16());
+    let blank_mem_id = NoteId::from_bytes(rand16());
+    let mut receipts = Vec::new();
+    for (note_id, parent, slug, class, folder_page, body) in [
+        (
+            cover_id.clone(),
+            folder_id.clone(),
+            "index",
+            DocClass::UserDoc,
+            true,
+            "# Docs Cover\nCover body.\n",
+        ),
+        (
+            child_id.clone(),
+            folder_id.clone(),
+            "child",
+            DocClass::UserDoc,
+            false,
+            "# Child\nChild body.\n",
+        ),
+        (
+            blank_mem_id.clone(),
+            project_id.clone(),
+            "memory-",
+            DocClass::AgentMemory,
+            false,
+            "# Blank Memory\nBody.\n",
+        ),
+    ] {
+        let committed = store
+            .create_note(
+                owner.clone(),
+                mutation(
+                    &owner,
+                    CreateNote {
+                        note: note_id,
+                        parent: Some(parent),
+                        slug: slug.into(),
+                        class,
+                        carrier: body.into(),
+                        folder_page,
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+        receipts.push(committed.receipt);
+    }
+    sync(&store, &runtime, &scope).await;
+
+    // Active listing separates cover note into `FolderPage.page` and leaves only `child_id` in `children`.
+    let active_query = NoteQuery {
+        folder: Some(folder_id.clone()),
+        recursive: false,
+        classes: BTreeSet::from([DocClass::UserDoc]),
+        lifecycle: LifecycleMask::Active,
+        filter: empty_filter(),
+        tag: None,
+        sort: SortSpec::default(),
+        limit: PageLimit::new(20).unwrap(),
+    };
+    let active_page = engine
+        .list_notes(
+            owner.clone(),
+            ReadRequest::Open {
+                query: active_query,
+                causal: CausalBasis::Await(AwaitWatermarks::from_receipts(receipts)),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        active_page
+            .page
+            .as_ref()
+            .map(|doc| doc.document.reference().note_id.clone()),
+        Some(cover_id.clone())
+    );
+    assert_eq!(active_page.total, 1);
+    assert_eq!(active_page.children.items.len(), 1);
+    assert_eq!(
+        active_page.children.items[0].document.reference().note_id,
+        child_id
+    );
+
+    // Literal `memory-` slug must not insert an empty category string into `known_categories`.
+    let counts = engine
+        .note_reads()
+        .project_note_counts(
+            owner.clone(),
+            notarium_core::model::FolderRef {
+                space_id: scope.space_id.clone(),
+                folder_id: project_id.clone(),
+            },
+            CausalBasis::Await(Default::default()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        counts.counts.get(&DocClass::AgentMemory),
+        Some(&1),
+        "literal memory- note must still be counted under AgentMemory"
+    );
+    assert!(
+        !counts.known_categories.iter().any(|c| c.is_empty()),
+        "known_categories must omit empty suffix from literal memory- slug: {:?}",
+        counts.known_categories
+    );
+
+    // Trash `folder_id` (canonical preserves `cover_note_id = Some(cover_id)`).
+    let _ = (proj_rev, folder_rev);
+    let current_folder_rev = store
+        .resolve_folder_path(owner.clone(), Some(folder_id.clone()), String::new())
+        .await
+        .unwrap()
+        .unwrap()
+        .revision;
+    let (_, trash_seq) = store
+        .set_folder_lifecycle(
+            &scope,
+            LeaseEpoch::new(1).unwrap(),
+            &folder_id,
+            &current_folder_rev,
+            Lifecycle::Trashed,
+            &actor,
+            None,
+        )
+        .await
+        .unwrap();
+    let _ = trash_seq;
+    // Wait until projection catches up past the folder trash.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let page = engine
+                .list_notes(
+                    owner.clone(),
+                    ReadRequest::Open {
+                        query: NoteQuery {
+                            folder: Some(folder_id.clone()),
+                            recursive: false,
+                            classes: BTreeSet::from([DocClass::UserDoc]),
+                            lifecycle: LifecycleMask::Trashed,
+                            filter: empty_filter(),
+                            tag: None,
+                            sort: SortSpec::default(),
+                            limit: PageLimit::new(20).unwrap(),
+                        },
+                        causal: CausalBasis::Await(Default::default()),
+                    },
+                )
+                .await
+                .unwrap();
+            if page.total == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("trashed folder listing should include both cover note and child note");
+
+    for mask in [LifecycleMask::Trashed, LifecycleMask::ActiveAndTrashed] {
+        let trashed_page = engine
+            .list_notes(
+                owner.clone(),
+                ReadRequest::Open {
+                    query: NoteQuery {
+                        folder: Some(folder_id.clone()),
+                        recursive: false,
+                        classes: BTreeSet::from([DocClass::UserDoc]),
+                        lifecycle: mask,
+                        filter: empty_filter(),
+                        tag: None,
+                        sort: SortSpec::default(),
+                        limit: PageLimit::new(20).unwrap(),
+                    },
+                    causal: CausalBasis::Await(Default::default()),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            trashed_page.page.is_none(),
+            "trashed folder must not return an active FolderPage.page ({mask:?})"
+        );
+        assert_eq!(
+            trashed_page.total, 2,
+            "trashed folder total must include cover note ({mask:?})"
+        );
+        let ids: BTreeSet<_> = trashed_page
+            .children
+            .items
+            .iter()
+            .map(|row| row.document.reference().note_id.clone())
+            .collect();
+        assert!(ids.contains(&cover_id), "cover note missing ({mask:?})");
+        assert!(ids.contains(&child_id), "child note missing ({mask:?})");
+    }
+
+    // `folder_subtree_nodes` and `filter_note_nodes` must verify visibility through the
+    // live bitmap delta path when canonical commits advance past `snapshot.cut.canonical_seq`,
+    // retaining surviving notes while filtering newly trashed ones.
+    let schema_note_id = NoteId::from_bytes(rand16());
+    let schema_committed = store
+        .update_space_schema(
+            owner.clone(),
+            mutation(
+                &owner,
+                UpdateSpaceSchema {
+                    schema_note: schema_note_id,
+                    parent: None,
+                    slug: "snapshot-delta-schema".into(),
+                    carrier: "---\ntitle: Schema\n---\n# Schema\n".into(),
+                    schema: BTreeMap::from([(
+                        "status".into(),
+                        FieldSchema {
+                            kind: FieldType::Scalar(ScalarType::String),
+                            nullable: false,
+                        },
+                    )]),
+                    expected_schema_revision: None,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let keep_note_id = NoteId::from_bytes(rand16());
+    let drop_note_id = NoteId::from_bytes(rand16());
+    let keep_committed = store
+        .create_note(
+            owner.clone(),
+            mutation(
+                &owner,
+                CreateNote {
+                    note: keep_note_id.clone(),
+                    parent: Some(project_id.clone()),
+                    slug: "delta-keep".into(),
+                    class: DocClass::UserDoc,
+                    carrier: "---\nstatus: open\n---\n# Keep\n".into(),
+                    folder_page: false,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let drop_committed = store
+        .create_note(
+            owner.clone(),
+            mutation(
+                &owner,
+                CreateNote {
+                    note: drop_note_id.clone(),
+                    parent: Some(project_id.clone()),
+                    slug: "delta-drop".into(),
+                    class: DocClass::UserDoc,
+                    carrier: "---\nstatus: open\n---\n# Drop\n".into(),
+                    folder_page: false,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    sync(&store, &runtime, &scope).await;
+    let snapshot = engine
+        .acquire_snapshot(
+            owner.clone(),
+            CausalBasis::Await(AwaitWatermarks::from_receipts([
+                schema_committed.receipt,
+                keep_committed.receipt,
+                drop_committed.receipt,
+            ])),
+        )
+        .await
+        .unwrap();
+    let keep_dense = snapshot
+        .lookup(&keep_note_id)
+        .unwrap()
+        .expect("keep_note in snapshot");
+    let drop_dense = snapshot
+        .lookup(&drop_note_id)
+        .unwrap()
+        .expect("drop_note in snapshot");
+    let mut del_drop = mutation(
+        &owner,
+        DeleteNote {
+            note: drop_note_id.clone(),
+            disposition: DeleteDisposition::Trash,
+        },
+    );
+    del_drop.preconditions.revision = Some(drop_committed.value.revision);
+    store.delete_note(owner.clone(), del_drop).await.unwrap();
+
+    let set_contains = |set: &notarium_core::model::DenseNodeSet,
+                        dense: notarium_core::model::DenseNodeId| {
+        match set {
+            notarium_core::model::DenseNodeSet::Ids(ids) => ids.contains(&dense),
+            notarium_core::model::DenseNodeSet::PortableRoaring { generation, bytes } => {
+                dense.index(*generation).is_ok_and(|idx| {
+                    croaring::Bitmap::try_deserialize::<croaring::Portable>(bytes)
+                        .expect("valid Portable roaring bitmap")
+                        .contains(idx)
+                })
+            }
+        }
+    };
+    let subtree_set = snapshot.folder_subtree_set(&project_id).await.unwrap();
+    assert!(
+        set_contains(&subtree_set, keep_dense),
+        "surviving note must remain in folder_subtree_set after concurrent write"
+    );
+    assert!(
+        !set_contains(&subtree_set, drop_dense),
+        "trashed note must be filtered out of folder_subtree_set via live delta check"
+    );
+    let open_filter = FieldFilterAstV1 {
+        version: 1,
+        predicate: Predicate::Eq {
+            key: "status".into(),
+            value: ScalarValue::String("open".into()),
+        },
+    };
+    let filtered_set = snapshot
+        .filter_note_set(&open_filter)
+        .await
+        .unwrap()
+        .expect("indexed status predicate must return bitmap result");
+    assert!(
+        set_contains(&filtered_set, keep_dense),
+        "surviving matching note must remain in filter_note_set after concurrent write"
+    );
+    assert!(
+        !set_contains(&filtered_set, drop_dense),
+        "trashed matching note must be filtered out of filter_note_set via live delta check"
+    );
+
+    runtime.shutdown().await.unwrap();
+    canonical.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn shutdown_closes_event_stream_fast_and_purge_fences_hydrate() {
+    let scratch = Scratch::new();
+    let root = scratch.root();
+    let (store, canonical) = CanonicalRuntime::open(CanonicalConfig::local_default(
+        InstallationId::from_bytes(rand16()),
+        root.clone(),
+    ))
+    .await
+    .unwrap();
+    let (scope, owner) = open_space(&store, SpaceKind::Personal).await;
+    let keep = create_note(
+        &store,
+        &owner,
+        None,
+        "keep-note",
+        DocClass::UserDoc,
+        "# Keep\n".into(),
+    )
+    .await;
+    let purge_me = create_note(
+        &store,
+        &owner,
+        None,
+        "purge-me",
+        DocClass::UserDoc,
+        "# Purge Me\n".into(),
+    )
+    .await;
+
+    let runtime = ProjectorRuntime::start_sqlite(
+        store.clone(),
+        projection_ctx(),
+        root,
+        ProjectionGeneration::new(1).unwrap(),
+        ProjectionConfig::default(),
+    )
+    .await
+    .unwrap();
+    sync(&store, &runtime, &scope).await;
+    let engine = runtime.engine();
+
+    // 1. Snapshot taken before a hard purge must fail `hydrate` with `CursorStale`
+    //    instead of falling back to canonical and returning cards across the erasure fence.
+    let pre_purge_snapshot = engine
+        .acquire_snapshot(
+            owner.clone(),
+            CausalBasis::Await(AwaitWatermarks::default()),
+        )
+        .await
+        .unwrap();
+    let descriptor = pre_purge_snapshot.cut().clone();
+    store
+        .delete_note(
+            owner.clone(),
+            mutation(
+                &owner,
+                DeleteNote {
+                    note: purge_me.note.clone(),
+                    disposition: DeleteDisposition::Purge,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    sync(&store, &runtime, &scope).await;
+    let hydrate_err = engine
+        .hydrate(owner.clone(), descriptor, vec![keep.note.clone()])
+        .await;
+    assert!(
+        matches!(
+            hydrate_err,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == notarium_core::error::ValidationReason::CursorStale
+        ),
+        "hydrate across a hard-purge erasure fence must fail CursorStale, got {:?}",
+        hydrate_err.err()
+    );
+
+    // 2. Permanent publication close while `stopped` remains live (uncertain rotation
+    //    commit path) must wake an actively parked EventStream and fail fast with
+    //    exact `ValidationReason::NotReady` (not via `shutdown()` cancelling `stopped`).
+    //    Use a separate quiescent Space with zero prior purge/graph-settle traffic so no
+    //    concurrent `GraphSettled` event can race with the parked read or falsely wake it.
+    let (quiet_scope, quiet_owner) = open_space(&store, SpaceKind::Personal).await;
+    sync(&store, &runtime, &quiet_scope).await;
+    let quiet_head = store
+        .read_space(&quiet_scope.space_id)
+        .await
+        .unwrap()
+        .last_seq;
+    let bus = engine.event_bus();
+    let mut stream = bus
+        .subscribe(
+            quiet_owner.clone(),
+            notarium_core::receipt::ChangeCursor {
+                scope: quiet_scope.clone(),
+                after: quiet_head,
+            },
+        )
+        .await
+        .unwrap();
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let mut parked_next = tokio::spawn(async move {
+        let outcome = {
+            let mut next_fut = std::pin::pin!(stream.next());
+            let first_poll = std::future::poll_fn(|cx| {
+                let poll = next_fut.as_mut().poll(cx);
+                std::task::Poll::Ready(poll)
+            })
+            .await;
+            if let std::task::Poll::Ready(early) = first_poll {
+                let _ = entered_tx.send(false);
+                return early;
+            }
+            let _ = entered_tx.send(true);
+            next_fut.await
+        };
+        drop(stream);
+        outcome
+    });
+    assert!(
+        entered_rx.await.unwrap(),
+        "EventStream::next on a quiescent Space must genuinely observe Poll::Pending before publication close"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut parked_next)
+            .await
+            .is_err(),
+        "EventStream::next must remain parked while runtime is Serving and idle"
+    );
+    engine.close_publication_permanently_for_test();
+    let closed_outcome = tokio::time::timeout(Duration::from_secs(3), parked_next)
+        .await
+        .expect("EventStream::next must wake promptly on close_publication_permanently()")
+        .unwrap();
+    assert!(
+        matches!(
+            closed_outcome,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == notarium_core::error::ValidationReason::NotReady
+        ),
+        "permanently closed EventStream (with live stopped token) must fail exact ValidationReason::NotReady, got {closed_outcome:?}"
+    );
+    runtime.shutdown().await.unwrap();
+    canonical.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn event_bus_subscribe_rejects_inactive_space_management_context() {
+    let scratch = Scratch::new();
+    let root = scratch.root();
+    let installation = InstallationId::from_bytes(rand16());
+    let (store, canonical) =
+        CanonicalRuntime::open(CanonicalConfig::local_default(installation, root.clone()))
+            .await
+            .unwrap();
+    let (scope, owner) = open_space(&store, SpaceKind::Personal).await;
+    let gen1 = ProjectionGeneration::new(1).unwrap();
+    let runtime = ProjectorRuntime::start_sqlite(
+        store.clone(),
+        projection_ctx(),
+        root.clone(),
+        gen1,
+        ProjectionConfig::default(),
+    )
+    .await
+    .unwrap();
+
+    let inactive_auth = EngineAuthContext::for_inactive_space_management(
+        owner.auth().principal().clone(),
+        GrantId::from_bytes(rand16()),
+        scope.space_id.clone(),
+        notarium_core::auth::AuthenticatedCredential::Session(
+            notarium_core::ids::AuthSessionId::from_bytes(rand16()),
+        ),
+        1,
+        (1, 1),
+    );
+    let inactive_ctx = SpaceContext::new(inactive_auth, scope.clone(), budget()).unwrap();
+    // Before sync (no published slot yet): must still fail closed with ResourceNotFound.
+    let pre_sync_res = runtime
+        .engine()
+        .event_bus()
+        .subscribe(
+            inactive_ctx.clone(),
+            notarium_core::receipt::ChangeCursor {
+                scope: scope.clone(),
+                after: SpaceSeq::ZERO,
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            pre_sync_res,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "for_inactive_space_management must be rejected before sync with ResourceNotFound, got {:?}",
+        pre_sync_res.err()
+    );
+
+    sync(&store, &runtime, &scope).await;
+    let res = runtime
+        .engine()
+        .event_bus()
+        .subscribe(
+            inactive_ctx,
+            notarium_core::receipt::ChangeCursor {
+                scope: scope.clone(),
+                after: SpaceSeq::ZERO,
+            },
+        )
+        .await;
+    assert!(
+        matches!(res, Err(PortError::Domain(DomainError::ResourceNotFound))),
+        "for_inactive_space_management must be rejected after sync by event_bus().subscribe with ResourceNotFound, got {:?}",
+        res.err()
+    );
+
+    runtime.shutdown().await.unwrap();
+    canonical.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn cross_space_subscribe_invalid_cutoff_view_probes_and_note_links_cursor_taint() {
+    let scratch = Scratch::new();
+    let root = scratch.root();
+    let installation = InstallationId::from_bytes(rand16());
+    let (store, canonical) =
+        CanonicalRuntime::open(CanonicalConfig::local_default(installation, root.clone()))
+            .await
+            .unwrap();
+    let (scope_a, owner_a) = open_space(&store, SpaceKind::Personal).await;
+    let (scope_b, owner_b) = open_space(&store, SpaceKind::Shared).await;
+
+    // Define a numeric field (`weight`) so type-mismatched filter triggers `InvalidQuery`
+    // and a non-sortable list field (`tags_list`) so `UnsupportedSortType` is reachable.
+    let weight_schema = FieldSchema {
+        kind: FieldType::Scalar(ScalarType::Number),
+        nullable: false,
+    };
+    let list_schema = FieldSchema {
+        kind: FieldType::List(ScalarType::String),
+        nullable: true,
+    };
+    store
+        .update_space_schema(
+            owner_b.clone(),
+            mutation(
+                &owner_b,
+                UpdateSpaceSchema {
+                    schema_note: NoteId::from_bytes(rand16()),
+                    parent: None,
+                    slug: "schema".to_owned(),
+                    carrier: "---\ntitle: Schema\n---\n".to_owned(),
+                    schema: BTreeMap::from([
+                        ("weight".to_owned(), weight_schema),
+                        ("tags_list".to_owned(), list_schema.clone()),
+                    ]),
+                    expected_schema_revision: None,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+
+    let valid_view_key = ViewKey::from_bytes(rand16());
+    let broken_view_key = ViewKey::from_bytes(rand16());
+    let view_note_id = NoteId::from_bytes(rand16());
+    let view_carrier = format!(
+        "---\ntitle: Board Views\n---\n\n\
+         ```nota\nid: {valid_view_key}\ntype: table\nsource: {{scope: space}}\n```\n\n\
+         ```nota\nid: {broken_view_key}\ntype: matrix\n```\n"
+    );
+    store
+        .create_note(
+            owner_b.clone(),
+            mutation(
+                &owner_b,
+                CreateNote {
+                    folder_page: false,
+                    note: view_note_id.clone(),
+                    parent: None,
+                    slug: "board-views".to_owned(),
+                    class: DocClass::UserDoc,
+                    carrier: view_carrier,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+
+    let gen1 = ProjectionGeneration::new(1).unwrap();
+    let runtime = ProjectorRuntime::start_sqlite(
+        store.clone(),
+        projection_ctx(),
+        root.clone(),
+        gen1,
+        ProjectionConfig::default(),
+    )
+    .await
+    .unwrap();
+    sync(&store, &runtime, &scope_a).await;
+    sync(&store, &runtime, &scope_b).await;
+
+    let make_cross_agent = || {
+        let principal = owner_a.auth().principal().clone();
+        let grant = SpaceGrant {
+            role: SpaceRole::Owner,
+            read_classes: DocClass::all(),
+            write_classes: DocClass::all(),
+            project_root: None,
+        };
+        let grants = BTreeMap::from([
+            (scope_a.space_id.clone(), grant.clone()),
+            (scope_b.space_id.clone(), grant),
+        ]);
+        let human = EngineAuthContext::for_human(VerifiedHuman::attest(
+            principal,
+            GrantId::from_bytes(rand16()),
+            grants.clone(),
+            true,
+        ));
+        let auth = human
+            .for_agent_run(
+                AgentRunId::from_bytes(rand16()),
+                scope_a.space_id.clone(),
+                ChatAudience::Personal,
+                grants,
+            )
+            .unwrap();
+        let ctx_b = SpaceContext::new(auth.clone(), scope_b.clone(), budget()).unwrap();
+        (auth, ctx_b)
+    };
+
+    // 1. Admitted cross-Space `event_bus().subscribe` ahead of head must fail
+    //    `InvalidCutoff` and commit `BranchTaint` (no zero-taint head oracle).
+    let (auth_sub, ctx_b_sub) = make_cross_agent();
+    let sub_err = runtime
+        .engine()
+        .event_bus()
+        .subscribe(
+            ctx_b_sub,
+            ChangeCursor {
+                scope: scope_b.clone(),
+                after: SpaceSeq::new(999).unwrap(),
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            sub_err,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == notarium_core::error::ValidationReason::InvalidCutoff
+        ),
+        "ahead-of-head subscribe must fail InvalidCutoff, got {:?}",
+        sub_err.err()
+    );
+    assert!(
+        auth_sub.taint().is_tainted(),
+        "ahead-of-head subscribe InvalidCutoff on foreign Space must commit BranchTaint"
+    );
+
+    // 2. Cross-Space `query_view(Open)` with `InvalidQuery` and `InvalidView` must
+    //    commit `BranchTaint` (no zero-taint schema/view diagnostic oracle).
+    let (auth_iq, ctx_b_iq) = make_cross_agent();
+    let iq_err = runtime
+        .engine()
+        .query_view(
+            ctx_b_iq,
+            ReadRequest::Open {
+                query: ViewQuery {
+                    view: ViewRef {
+                        note: view_note_id.clone(),
+                        key: valid_view_key.clone(),
+                    },
+                    filter: FieldFilterAstV1 {
+                        version: 1,
+                        predicate: Predicate::Eq {
+                            key: "weight".to_owned(),
+                            value: ScalarValue::String("wrong-type".to_owned()),
+                        },
+                    },
+                    sort: None,
+                    group_by: None,
+                    limit: PageLimit::new(10).unwrap(),
+                },
+                causal: CausalBasis::Await(AwaitWatermarks::default()),
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            iq_err,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == notarium_core::error::ValidationReason::InvalidQuery
+        ),
+        "query_view unknown filter field must fail InvalidQuery, got {:?}",
+        iq_err.err()
+    );
+    assert!(
+        auth_iq.taint().is_tainted(),
+        "query_view(Open) InvalidQuery on foreign Space must commit BranchTaint"
+    );
+
+    let (auth_iv, ctx_b_iv) = make_cross_agent();
+    let iv_err = runtime
+        .engine()
+        .query_view(
+            ctx_b_iv,
+            ReadRequest::Open {
+                query: ViewQuery {
+                    view: ViewRef {
+                        note: view_note_id.clone(),
+                        key: broken_view_key,
+                    },
+                    filter: empty_filter(),
+                    sort: None,
+                    group_by: None,
+                    limit: PageLimit::new(10).unwrap(),
+                },
+                causal: CausalBasis::Await(AwaitWatermarks::default()),
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            iv_err,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == notarium_core::error::ValidationReason::InvalidView
+        ),
+        "query_view broken view block must fail InvalidView, got {:?}",
+        iv_err.err()
+    );
+    assert!(
+        auth_iv.taint().is_tainted(),
+        "query_view(Open) InvalidView on foreign Space must commit BranchTaint"
+    );
+
+    // 3. Cross-Space `list_notes(Open)` and `query_view(Open)` with `UnsupportedSortType`
+    //    must commit `BranchTaint` (caller passes a scalar sort schema for `tags_list`,
+    //    which Space B's live schema declares as `List(String)`).
+    let unsupported_sort = SortSpec::new(vec![SortKey {
+        column: SortColumn::Field {
+            key: "tags_list".to_owned(),
+            schema: FieldSchema {
+                kind: FieldType::Scalar(ScalarType::String),
+                nullable: true,
+            },
+        },
+        direction: Direction::Asc,
+    }])
+    .unwrap();
+    let (auth_ln_sort, ctx_b_ln_sort) = make_cross_agent();
+    let ln_sort_err = runtime
+        .engine()
+        .list_notes(
+            ctx_b_ln_sort,
+            ReadRequest::Open {
+                query: NoteQuery {
+                    tag: None,
+                    folder: None,
+                    recursive: true,
+                    classes: DocClass::all(),
+                    lifecycle: LifecycleMask::Active,
+                    filter: empty_filter(),
+                    sort: unsupported_sort.clone(),
+                    limit: PageLimit::new(10).unwrap(),
+                },
+                causal: CausalBasis::Await(AwaitWatermarks::default()),
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            ln_sort_err,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == notarium_core::error::ValidationReason::UnsupportedSortType
+        ),
+        "list_notes sorting by list field must fail UnsupportedSortType, got {:?}",
+        ln_sort_err.err()
+    );
+    assert!(
+        auth_ln_sort.taint().is_tainted(),
+        "list_notes(Open) UnsupportedSortType on foreign Space must commit BranchTaint"
+    );
+
+    let (auth_qv_sort, ctx_b_qv_sort) = make_cross_agent();
+    let qv_sort_err = runtime
+        .engine()
+        .query_view(
+            ctx_b_qv_sort,
+            ReadRequest::Open {
+                query: ViewQuery {
+                    view: ViewRef {
+                        note: view_note_id.clone(),
+                        key: valid_view_key,
+                    },
+                    filter: empty_filter(),
+                    sort: Some(unsupported_sort),
+                    group_by: None,
+                    limit: PageLimit::new(10).unwrap(),
+                },
+                causal: CausalBasis::Await(AwaitWatermarks::default()),
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            qv_sort_err,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == notarium_core::error::ValidationReason::UnsupportedSortType
+        ),
+        "query_view sorting by list field must fail UnsupportedSortType, got {:?}",
+        qv_sort_err.err()
+    );
+    assert!(
+        auth_qv_sort.taint().is_tainted(),
+        "query_view(Open) UnsupportedSortType on foreign Space must commit BranchTaint"
+    );
+
+    // 4a. Cross-Space `note_links` with mismatched cursor (`cursor.note != note`) must fail
+    //     `CursorStale` BEFORE checking note visibility and leave `BranchTaint` clean.
+    let (auth_nl, ctx_b_nl) = make_cross_agent();
+    let mismatched_cursor = notarium_projections::NoteLinkCursor {
+        cut: notarium_core::model::SnapshotCut {
+            scope: scope_b.clone(),
+            generation: gen1,
+            canonical_seq: SpaceSeq::new(1).unwrap(),
+            projected_seq: SpaceSeq::new(1).unwrap(),
+        },
+        note: NoteId::from_bytes(rand16()),
+        direction: NoteLinkDirection::Outgoing,
+        src_dense_id: 0,
+        link_ord: 0,
+    };
+    let nl_err = runtime
+        .engine()
+        .note_links(
+            ctx_b_nl,
+            &NoteId::from_bytes(rand16()),
+            NoteLinkDirection::Outgoing,
+            Some(&mismatched_cursor),
+            PageLimit::new(10).unwrap(),
+        )
+        .await;
+    assert!(
+        matches!(
+            nl_err,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == notarium_core::error::ValidationReason::CursorStale
+        ),
+        "note_links with mismatched cursor target must fail CursorStale, got {:?}",
+        nl_err.err()
+    );
+    assert!(
+        !auth_nl.taint().is_tainted(),
+        "note_links mismatched cursor rejection must not taint BranchTaint"
+    );
+
+    // 4b. Cross-Space `note_links` with MATCHING `(scope, note, direction)` but stale `cut`
+    //     compares against live foreign-Space sequence state (`permit.head()` / erasure fence),
+    //     so it MUST fail `CursorStale` (not `ResourceNotFound`) AND commit cross-Space taint.
+    let absent_note = NoteId::from_bytes(rand16());
+    let (auth_nl_stale, ctx_b_nl_stale) = make_cross_agent();
+    let stale_cut_cursor = notarium_projections::NoteLinkCursor {
+        cut: notarium_core::model::SnapshotCut {
+            scope: scope_b.clone(),
+            generation: gen1,
+            canonical_seq: SpaceSeq::new(1).unwrap(),
+            projected_seq: SpaceSeq::new(1).unwrap(),
+        },
+        note: absent_note.clone(),
+        direction: NoteLinkDirection::Outgoing,
+        src_dense_id: 0,
+        link_ord: 0,
+    };
+    let nl_stale_err = runtime
+        .engine()
+        .note_links(
+            ctx_b_nl_stale,
+            &absent_note,
+            NoteLinkDirection::Outgoing,
+            Some(&stale_cut_cursor),
+            PageLimit::new(10).unwrap(),
+        )
+        .await;
+    assert!(
+        matches!(
+            nl_stale_err,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == notarium_core::error::ValidationReason::CursorStale
+        ),
+        "note_links with stale cut on absent note must fail CursorStale (not ResourceNotFound), got {:?}",
+        nl_stale_err.err()
+    );
+    assert!(
+        auth_nl_stale.taint().is_tainted(),
+        "note_links stale cut rejection compares against live foreign-Space head and must taint BranchTaint"
+    );
+
+    // 4c. Cross-Space `chat_backlinks_page`: stale `after.generation` and wrong-incarnation
+    //     `causal` fail BEFORE `can_view_active` (zero taint, even on absent note IDs),
+    //     while a future target-Space cutoff fails `InvalidCutoff` WITH taint.
+    let (auth_cb_gen, ctx_b_cb_gen) = make_cross_agent();
+    let stale_gen_cursor = notarium_projections::ChatBacklinkCursor {
+        scope: scope_b.clone(),
+        note: absent_note.clone(),
+        generation: notarium_core::ids::ProjectionGeneration::new(99).unwrap(),
+        after: (
+            scope_b.space_id.clone(),
+            notarium_core::ids::ChatThreadId::from_bytes(rand16()),
+            notarium_core::ids::ThreadEntrySeq::new(1).unwrap(),
+        ),
+    };
+    let cb_gen_err = runtime
+        .engine()
+        .chat_backlinks_page(
+            ctx_b_cb_gen,
+            &absent_note,
+            CausalBasis::Await(AwaitWatermarks::default()),
+            Some(&stale_gen_cursor),
+            PageLimit::new(10).unwrap(),
+        )
+        .await;
+    assert!(
+        matches!(
+            cb_gen_err,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == notarium_core::error::ValidationReason::CursorStale
+        ),
+        "chat_backlinks_page with stale generation cursor on absent note must fail CursorStale before note check, got {:?}",
+        cb_gen_err.err()
+    );
+    assert!(!auth_cb_gen.taint().is_tainted());
+
+    let wrong_inc_scope_b = HistoryScope {
+        space_id: scope_b.space_id.clone(),
+        incarnation: HistoryIncarnation::from_bytes(rand16()),
+    };
+    let (auth_cb_inc, ctx_b_cb_inc) = make_cross_agent();
+    let cb_inc_err = runtime
+        .engine()
+        .chat_backlinks_page(
+            ctx_b_cb_inc,
+            &absent_note,
+            CausalBasis::Await(AwaitWatermarks::at(
+                wrong_inc_scope_b.clone(),
+                SpaceSeq::new(1).unwrap(),
+            )),
+            None,
+            PageLimit::new(10).unwrap(),
+        )
+        .await;
+    assert!(
+        matches!(
+            cb_inc_err,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == notarium_core::error::ValidationReason::HistoryIncarnationMismatch
+        ),
+        "chat_backlinks_page with wrong causal incarnation on absent note must fail HistoryIncarnationMismatch before note check, got {:?}",
+        cb_inc_err.err()
+    );
+    assert!(!auth_cb_inc.taint().is_tainted());
+
+    let (auth_cb_cut, ctx_b_cb_cut) = make_cross_agent();
+    let cb_cut_err = runtime
+        .engine()
+        .chat_backlinks_page(
+            ctx_b_cb_cut,
+            &absent_note,
+            CausalBasis::Await(AwaitWatermarks::at(scope_b.clone(), SpaceSeq::MAX)),
+            None,
+            PageLimit::new(10).unwrap(),
+        )
+        .await;
+    assert!(
+        matches!(
+            cb_cut_err,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == notarium_core::error::ValidationReason::InvalidCutoff
+        ),
+        "chat_backlinks_page with future cutoff must fail InvalidCutoff before note check, got {:?}",
+        cb_cut_err.err()
+    );
+    assert!(
+        auth_cb_cut.taint().is_tainted(),
+        "chat_backlinks_page target-Space InvalidCutoff must commit taint"
+    );
+
+    // 4c2. `ReadRequest::Continue` with invalid `cursor.version` fails in Phase 0 (zero taint),
+    //      while post-boundary `CursorScopeMismatch` (wrong authority on a live cursor) and
+    //      unknown `effective_read` (`CursorStale`) on a foreign Space commit cross-Space taint;
+    //      and `StructuralReadPort::hydrate` with a future `projected_seq` fails `InvalidCutoff`
+    //      WITH cross-Space taint.
+    {
+        let mut cursor_open_page = runtime
+            .engine()
+            .list_notes(
+                SpaceContext::new(make_cross_agent().0, scope_b.clone(), budget()).unwrap(),
+                ReadRequest::Open {
+                    query: NoteQuery {
+                        tag: None,
+                        folder: None,
+                        recursive: true,
+                        classes: DocClass::all(),
+                        lifecycle: LifecycleMask::Active,
+                        filter: empty_filter(),
+                        sort: SortSpec::default(),
+                        limit: PageLimit::new(1).unwrap(),
+                    },
+                    causal: CausalBasis::Await(AwaitWatermarks::default()),
+                },
+            )
+            .await
+            .unwrap();
+        let valid_cursor = cursor_open_page
+            .children
+            .next
+            .take()
+            .expect("Space B must contain >1 note so limit=1 emits a continuation cursor");
+        {
+            let mut bad_ver = valid_cursor.clone();
+            bad_ver.version = 2;
+            let (auth_ver, ctx_ver) = make_cross_agent();
+            let ver_err = runtime
+                .engine()
+                .list_notes(ctx_ver, ReadRequest::Continue { cursor: bad_ver })
+                .await;
+            assert!(
+                matches!(
+                    ver_err,
+                    Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                        if diagnostic.reason == notarium_core::error::ValidationReason::CursorScopeMismatch
+                ),
+                "bad cursor.version must fail CursorScopeMismatch in Phase 0, got {:?}",
+                ver_err.err()
+            );
+            assert!(
+                !auth_ver.taint().is_tainted(),
+                "Phase-0 bad cursor.version must not taint"
+            );
+
+            // Different authority (different GrantId/AgentRunId) presenting the valid retained
+            // cursor observes retained-read existence and MUST commit cross-Space taint on
+            // CursorScopeMismatch.
+            let (diff_grant_auth, diff_ctx) = make_cross_agent();
+            let diff_err = runtime
+                .engine()
+                .list_notes(
+                    diff_ctx,
+                    ReadRequest::Continue {
+                        cursor: valid_cursor.clone(),
+                    },
+                )
+                .await;
+            assert!(
+                matches!(
+                    diff_err,
+                    Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                        if diagnostic.reason == notarium_core::error::ValidationReason::CursorScopeMismatch
+                ),
+                "mismatched authority on retained cursor must fail CursorScopeMismatch, got {:?}",
+                diff_err.err()
+            );
+            assert!(
+                diff_grant_auth.taint().is_tainted(),
+                "post-boundary CursorScopeMismatch on live foreign cursor must commit taint"
+            );
+
+            // Unknown effective_read on an active foreign Space probes retained-read state
+            // and MUST fail CursorStale WITH cross-Space taint committed.
+            let mut missing_cursor = valid_cursor.clone();
+            missing_cursor.effective_read = EffectiveReadId::from_bytes(rand16());
+            let (auth_miss, ctx_miss) = make_cross_agent();
+            let miss_err = runtime
+                .engine()
+                .list_notes(
+                    ctx_miss,
+                    ReadRequest::Continue {
+                        cursor: missing_cursor.clone(),
+                    },
+                )
+                .await;
+            assert!(
+                matches!(
+                    miss_err,
+                    Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                        if diagnostic.reason == notarium_core::error::ValidationReason::CursorStale
+                ),
+                "unknown effective_read on active foreign Space must fail CursorStale, got {:?}",
+                miss_err.err()
+            );
+            assert!(
+                auth_miss.taint().is_tainted(),
+                "post-boundary CursorStale on active foreign Space must commit taint"
+            );
+
+            let (auth_vmiss, ctx_vmiss) = make_cross_agent();
+            let vmiss_err = runtime
+                .engine()
+                .query_view(
+                    ctx_vmiss,
+                    ReadRequest::Continue {
+                        cursor: missing_cursor,
+                    },
+                )
+                .await;
+            assert!(
+                matches!(
+                    vmiss_err,
+                    Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                        if diagnostic.reason == notarium_core::error::ValidationReason::CursorStale
+                ),
+                "query_view(Continue) unknown effective_read on active foreign Space must fail CursorStale, got {:?}",
+                vmiss_err.err()
+            );
+            assert!(
+                auth_vmiss.taint().is_tainted(),
+                "query_view(Continue) post-boundary CursorStale on active foreign Space must commit taint"
+            );
+
+            // Registration gap (`pre_permit == None` on an unregistered granted Space) must
+            // fail closed with `NotReady` and ZERO taint on both `list_notes(Continue)` and
+            // `query_view(Continue)` instead of probing retained reads without a live permit.
+            let unregistered_scope = HistoryScope {
+                space_id: SpaceId::from_bytes(rand16()),
+                incarnation: HistoryIncarnation::from_bytes(rand16()),
+            };
+            let make_unregistered_agent = || {
+                let principal = owner_a.auth().principal().clone();
+                let grant = SpaceGrant {
+                    role: SpaceRole::Owner,
+                    read_classes: DocClass::all(),
+                    write_classes: DocClass::all(),
+                    project_root: None,
+                };
+                let grants = BTreeMap::from([
+                    (scope_a.space_id.clone(), grant.clone()),
+                    (unregistered_scope.space_id.clone(), grant),
+                ]);
+                let human = EngineAuthContext::for_human(VerifiedHuman::attest(
+                    principal,
+                    GrantId::from_bytes(rand16()),
+                    grants.clone(),
+                    true,
+                ));
+                let auth = human
+                    .for_agent_run(
+                        AgentRunId::from_bytes(rand16()),
+                        scope_a.space_id.clone(),
+                        ChatAudience::Personal,
+                        grants,
+                    )
+                    .unwrap();
+                let ctx =
+                    SpaceContext::new(auth.clone(), unregistered_scope.clone(), budget()).unwrap();
+                (auth, ctx)
+            };
+            let mut gap_cursor = valid_cursor;
+            gap_cursor.scope = unregistered_scope.clone();
+            let (auth_ln_gap, ctx_ln_gap) = make_unregistered_agent();
+            let ln_gap_err = runtime
+                .engine()
+                .list_notes(
+                    ctx_ln_gap,
+                    ReadRequest::Continue {
+                        cursor: gap_cursor.clone(),
+                    },
+                )
+                .await;
+            assert!(
+                matches!(
+                    ln_gap_err,
+                    Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                        if diagnostic.reason == notarium_core::error::ValidationReason::NotReady
+                ),
+                "list_notes(Continue) during registration gap must fail closed NotReady, got {:?}",
+                ln_gap_err.err()
+            );
+            assert!(
+                !auth_ln_gap.taint().is_tainted(),
+                "list_notes(Continue) registration-gap NotReady must leave BranchTaint untainted"
+            );
+
+            let (auth_qv_gap, ctx_qv_gap) = make_unregistered_agent();
+            let qv_gap_err = runtime
+                .engine()
+                .query_view(ctx_qv_gap, ReadRequest::Continue { cursor: gap_cursor })
+                .await;
+            assert!(
+                matches!(
+                    qv_gap_err,
+                    Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                        if diagnostic.reason == notarium_core::error::ValidationReason::NotReady
+                ),
+                "query_view(Continue) during registration gap must fail closed NotReady, got {:?}",
+                qv_gap_err.err()
+            );
+            assert!(
+                !auth_qv_gap.taint().is_tainted(),
+                "query_view(Continue) registration-gap NotReady must leave BranchTaint untainted"
+            );
+        }
+
+        // Cross-Space `StructuralReadPort::hydrate` with a future projected_seq hits
+        // canonical fallback `InvalidCutoff` and MUST commit cross-Space taint.
+        let (auth_hyd, ctx_hyd) = make_cross_agent();
+        let future_cut = notarium_core::model::SnapshotCut {
+            scope: scope_b.clone(),
+            generation: gen1,
+            canonical_seq: SpaceSeq::MAX,
+            projected_seq: SpaceSeq::MAX,
+        };
+        let hyd_err = runtime
+            .engine()
+            .hydrate(ctx_hyd, future_cut, vec![absent_note.clone()])
+            .await;
+        assert!(
+            matches!(
+                hyd_err,
+                Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                    if diagnostic.reason == notarium_core::error::ValidationReason::InvalidCutoff
+            ),
+            "hydrate with future cut must fail InvalidCutoff, got {:?}",
+            hyd_err.err()
+        );
+        assert!(
+            auth_hyd.taint().is_tainted(),
+            "cross-Space StructuralReadPort::hydrate InvalidCutoff must commit taint"
+        );
+    }
+
+    // 4d. Cross-Space `list_notes(Open)` and `query_view(Open)` check causal incarnation
+    //     and pure filter syntax (`InvalidRange` / `UnsupportedQueryVersion`) BEFORE target
+    //     folder/note existence checks (zero taint), and `query_view(Open)` commits taint on
+    //     `DuplicateViewId` from an authorized foreign view note.
+    let (auth_ln_inc, ctx_b_ln_inc) = make_cross_agent();
+    let ln_inc_err = runtime
+        .engine()
+        .list_notes(
+            ctx_b_ln_inc,
+            ReadRequest::Open {
+                query: NoteQuery {
+                    tag: None,
+                    folder: Some(FolderId::from_bytes(rand16())),
+                    recursive: true,
+                    classes: DocClass::all(),
+                    lifecycle: LifecycleMask::Active,
+                    filter: empty_filter(),
+                    sort: SortSpec::default(),
+                    limit: PageLimit::new(10).unwrap(),
+                },
+                causal: CausalBasis::Await(AwaitWatermarks::at(
+                    wrong_inc_scope_b,
+                    SpaceSeq::new(1).unwrap(),
+                )),
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            ln_inc_err,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == notarium_core::error::ValidationReason::HistoryIncarnationMismatch
+        ),
+        "list_notes(Open) with wrong causal incarnation and absent folder must fail HistoryIncarnationMismatch, got {:?}",
+        ln_inc_err.err()
+    );
+    assert!(!auth_ln_inc.taint().is_tainted());
+
+    let (auth_ln_ver, ctx_b_ln_ver) = make_cross_agent();
+    let bad_ver_filter = FieldFilterAstV1 {
+        version: 2,
+        predicate: Predicate::All(Vec::new()),
+    };
+    let ln_ver_err = runtime
+        .engine()
+        .list_notes(
+            ctx_b_ln_ver,
+            ReadRequest::Open {
+                query: NoteQuery {
+                    tag: None,
+                    folder: Some(FolderId::from_bytes(rand16())),
+                    recursive: true,
+                    classes: DocClass::all(),
+                    lifecycle: LifecycleMask::Active,
+                    filter: bad_ver_filter,
+                    sort: SortSpec::default(),
+                    limit: PageLimit::new(10).unwrap(),
+                },
+                causal: CausalBasis::Await(AwaitWatermarks::default()),
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            ln_ver_err,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == notarium_core::error::ValidationReason::UnsupportedQueryVersion
+        ),
+        "list_notes(Open) with UnsupportedQueryVersion on absent folder must fail UnsupportedQueryVersion before folder check, got {:?}",
+        ln_ver_err.err()
+    );
+    assert!(!auth_ln_ver.taint().is_tainted());
+
+    // DuplicateViewId on an authorized foreign view note must commit BranchTaint.
+    let dup_view_key = ViewKey::from_bytes(rand16());
+    let dup_view_note_id = NoteId::from_bytes(rand16());
+    let dup_view_carrier = format!(
+        "---\ntitle: Dup View Note\n---\n\n\
+         ```nota\nid: {dup_view_key}\ntype: table\nsource: {{scope: space}}\n```\n\n\
+         ```nota\nid: {dup_view_key}\ntype: table\nsource: {{scope: space}}\n```\n"
+    );
+    store
+        .create_note(
+            owner_b.clone(),
+            mutation(
+                &owner_b,
+                CreateNote {
+                    folder_page: false,
+                    note: dup_view_note_id.clone(),
+                    parent: None,
+                    slug: "dup-view-note".to_owned(),
+                    class: DocClass::UserDoc,
+                    carrier: dup_view_carrier,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    sync(&store, &runtime, &scope_b).await;
+    let (auth_dup_v, ctx_b_dup_v) = make_cross_agent();
+    let dup_v_err = runtime
+        .engine()
+        .query_view(
+            ctx_b_dup_v,
+            ReadRequest::Open {
+                query: ViewQuery {
+                    view: ViewRef {
+                        note: dup_view_note_id,
+                        key: dup_view_key,
+                    },
+                    filter: empty_filter(),
+                    sort: None,
+                    group_by: None,
+                    limit: PageLimit::new(10).unwrap(),
+                },
+                causal: CausalBasis::Await(AwaitWatermarks::default()),
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            dup_v_err,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == notarium_core::error::ValidationReason::DuplicateViewId
+        ),
+        "query_view on duplicate view id note must fail DuplicateViewId, got {:?}",
+        dup_v_err.err()
+    );
+    assert!(
+        auth_dup_v.taint().is_tainted(),
+        "query_view(Open) DuplicateViewId on foreign Space must commit BranchTaint"
+    );
+
+    // 6. `query_graph` `Neighborhood` (non-matching filter -> ResourceNotFound) and
+    //    `Lens { cluster }` (missing cluster -> ResourceNotFound) on a foreign Space
+    //    must commit BranchTaint (no zero-taint frontmatter/cluster existence oracle).
+    let (auth_gn, ctx_b_gn) = make_cross_agent();
+    let gn_err = runtime
+        .engine()
+        .query_graph(
+            ctx_b_gn,
+            notarium_core::ports::GraphQuery {
+                tier: notarium_core::ports::GraphTier::Neighborhood {
+                    note: view_note_id.clone(),
+                    hops: 1,
+                },
+                filter: FieldFilterAstV1 {
+                    version: 1,
+                    predicate: Predicate::Eq {
+                        key: "nonexistent_flag".to_owned(),
+                        value: ScalarValue::String("impossible".to_owned()),
+                    },
+                },
+                causal: Some(CausalBasis::Await(AwaitWatermarks::default())),
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            gn_err,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "query_graph Neighborhood non-matching filter must return ResourceNotFound, got {:?}",
+        gn_err.err()
+    );
+    assert!(
+        auth_gn.taint().is_tainted(),
+        "query_graph Neighborhood ResourceNotFound on foreign Space must commit BranchTaint"
+    );
+
+    let (auth_gl, ctx_b_gl) = make_cross_agent();
+    let gl_err = runtime
+        .engine()
+        .query_graph(
+            ctx_b_gl,
+            notarium_core::ports::GraphQuery {
+                tier: notarium_core::ports::GraphTier::Lens {
+                    cluster: Some(notarium_core::ids::ClusterId::from_bytes(rand16())),
+                    project: None,
+                    tags: vec![],
+                },
+                filter: empty_filter(),
+                causal: Some(CausalBasis::Await(AwaitWatermarks::default())),
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            gl_err,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "query_graph Lens missing cluster must return ResourceNotFound, got {:?}",
+        gl_err.err()
+    );
+    assert!(
+        auth_gl.taint().is_tainted(),
+        "query_graph Lens ResourceNotFound on foreign Space must commit BranchTaint"
+    );
+
+    // 7. Pure caller-side filter syntax (`__proto__`) fails in Phase 0 with ZERO
+    //    taint on `list_notes(Open)`, while `acquire_snapshot` + `filter_notes`
+    //    on a foreign Space commits boundary taint.
+    let (auth_fb_bad, ctx_b_fb_bad) = make_cross_agent();
+    let bad_filter = FieldFilterAstV1 {
+        version: 1,
+        predicate: Predicate::Eq {
+            key: "__proto__".to_owned(),
+            value: ScalarValue::String("x".to_owned()),
+        },
+    };
+    let ln_bad_err = runtime
+        .engine()
+        .list_notes(
+            ctx_b_fb_bad,
+            ReadRequest::Open {
+                query: NoteQuery {
+                    folder: None,
+                    recursive: true,
+                    classes: DocClass::all(),
+                    lifecycle: LifecycleMask::Active,
+                    tag: None,
+                    filter: bad_filter,
+                    sort: SortSpec::default(),
+                    limit: PageLimit::new(10).unwrap(),
+                },
+                causal: CausalBasis::Await(AwaitWatermarks::default()),
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            ln_bad_err,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == notarium_core::error::ValidationReason::InvalidQuery
+        ),
+        "list_notes with __proto__ must fail InvalidQuery in Phase 0, got {:?}",
+        ln_bad_err.err()
+    );
+    assert!(
+        !auth_fb_bad.taint().is_tainted(),
+        "Phase 0 pure syntax failure must not taint BranchTaint"
+    );
+    let (auth_fb_schema, ctx_b_fb_schema) = make_cross_agent();
+    let snap_schema = notarium_core::ports::StructuralReadPort::acquire_snapshot(
+        runtime.engine().as_ref(),
+        ctx_b_fb_schema,
+        CausalBasis::Await(AwaitWatermarks::default()),
+    )
+    .await
+    .unwrap();
+    assert!(
+        auth_fb_schema.taint().is_tainted(),
+        "acquire_snapshot on foreign Space must commit boundary taint"
+    );
+    let schema_filter = FieldFilterAstV1 {
+        version: 1,
+        predicate: Predicate::Eq {
+            key: "weight".to_owned(),
+            value: ScalarValue::String("wrong-type".to_owned()),
+        },
+    };
+    let fb_schema_err = snap_schema.filter_notes(&schema_filter).await;
+    assert!(
+        matches!(
+            fb_schema_err,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == notarium_core::error::ValidationReason::InvalidQuery
+        ),
+        "filter_notes schema type mismatch must fail InvalidQuery, got {:?}",
+        fb_schema_err.err()
+    );
+    assert!(
+        auth_fb_schema.taint().is_tainted(),
+        "schema-disclosing filter_notes InvalidQuery on foreign Space must commit BranchTaint"
+    );
+
+    // 8. `chat_backlinks_page` with non-target causal incarnation mismatch must fail
+    //    `HistoryIncarnationMismatch` BEFORE checking target note existence (zero taint).
+    let (auth_cb_non_target, ctx_b_cb_non_target) = make_cross_agent();
+    let non_target_wm =
+        AwaitWatermarks::from_receipts([notarium_core::receipt::MutationReceiptToken::new(
+            HistoryScope {
+                space_id: scope_a.space_id.clone(),
+                incarnation: HistoryIncarnation::from_bytes(rand16()),
+            },
+            SpaceSeq::new(1).unwrap(),
+        )
+        .unwrap()]);
+    let cb_nt_err = runtime
+        .engine()
+        .chat_backlinks_page(
+            ctx_b_cb_non_target,
+            &absent_note,
+            CausalBasis::Await(non_target_wm),
+            None,
+            PageLimit::new(10).unwrap(),
+        )
+        .await;
+    assert!(
+        matches!(
+            cb_nt_err,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == notarium_core::error::ValidationReason::HistoryIncarnationMismatch
+        ),
+        "chat_backlinks_page non-target incarnation mismatch must fail before target check, got {:?}",
+        cb_nt_err.err()
+    );
+    assert!(
+        !auth_cb_non_target.taint().is_tainted(),
+        "chat_backlinks_page non-target incarnation mismatch must leave BranchTaint untainted"
+    );
+
+    // 9. `chat_backlinks_page` with non-zero target cutoff (`required <= head`) + absent note
+    //    commits staged taint on `ResourceNotFound`; and interleaved valid + bad foreign
+    //    watermarks reject `HistoryIncarnationMismatch` in Phase 1 with ZERO taint.
+    let (auth_cb_neg, ctx_b_cb_neg) = make_cross_agent();
+    let neg_wm = AwaitWatermarks::at(scope_b.clone(), SpaceSeq::new(1).unwrap());
+    let cb_neg_err = runtime
+        .engine()
+        .chat_backlinks_page(
+            ctx_b_cb_neg,
+            &absent_note,
+            CausalBasis::Await(neg_wm),
+            None,
+            PageLimit::new(10).unwrap(),
+        )
+        .await;
+    assert!(
+        matches!(
+            cb_neg_err,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "chat_backlinks_page with non-zero cutoff and absent note must fail ResourceNotFound, got {:?}",
+        cb_neg_err.err()
+    );
+    assert!(
+        auth_cb_neg.taint().is_tainted(),
+        "chat_backlinks_page non-zero cutoff + ResourceNotFound on foreign Space must commit BranchTaint"
+    );
+
+    // Two distinct foreign Spaces (`scope_b` and `scope_c`), ordered so the
+    // valid foreign watermark is visited FIRST in BTreeMap order and the bad
+    // foreign incarnation SECOND. Target is `scope_a` (caller's primary Space)
+    // so only foreign watermarks can introduce taint:
+    // - Interleaved [valid foreign 1, bad incarnation foreign 2] fails
+    //   `HistoryIncarnationMismatch` in Phase 0 with ZERO taint.
+    // - Paired positive control [valid foreign 1 ahead-of-head, valid foreign 2]
+    //   passes Phase 0 and fails `InvalidCutoff` in Phase 1 WITH taint committed.
+    let (scope_c, _owner_c) = open_space(&store, SpaceKind::Shared).await;
+    sync(&store, &runtime, &scope_c).await;
+    let make_three_space_agent_on_a = || {
+        let principal = owner_a.auth().principal().clone();
+        let grant = SpaceGrant {
+            role: SpaceRole::Owner,
+            read_classes: DocClass::all(),
+            write_classes: DocClass::all(),
+            project_root: None,
+        };
+        let grants = BTreeMap::from([
+            (scope_a.space_id.clone(), grant.clone()),
+            (scope_b.space_id.clone(), grant.clone()),
+            (scope_c.space_id.clone(), grant),
+        ]);
+        let human = EngineAuthContext::for_human(VerifiedHuman::attest(
+            principal,
+            GrantId::from_bytes(rand16()),
+            grants.clone(),
+            true,
+        ));
+        let auth = human
+            .for_agent_run(
+                AgentRunId::from_bytes(rand16()),
+                scope_a.space_id.clone(),
+                ChatAudience::Personal,
+                grants,
+            )
+            .unwrap();
+        let ctx_a = SpaceContext::new(auth.clone(), scope_a.clone(), budget()).unwrap();
+        (auth, ctx_a)
+    };
+    let (first_foreign, second_foreign) = if scope_b.space_id < scope_c.space_id {
+        (scope_b.clone(), scope_c.clone())
+    } else {
+        (scope_c.clone(), scope_b.clone())
+    };
+    let (auth_cb_interleaved, ctx_a_cb_interleaved) = make_three_space_agent_on_a();
+    let interleaved_wm = AwaitWatermarks::from_receipts([
+        notarium_core::receipt::MutationReceiptToken::new(
+            first_foreign.clone(),
+            SpaceSeq::new(1).unwrap(),
+        )
+        .unwrap(),
+        notarium_core::receipt::MutationReceiptToken::new(
+            HistoryScope {
+                space_id: second_foreign.space_id.clone(),
+                incarnation: HistoryIncarnation::from_bytes(rand16()),
+            },
+            SpaceSeq::new(1).unwrap(),
+        )
+        .unwrap(),
+    ]);
+    let cb_il_err = runtime
+        .engine()
+        .chat_backlinks_page(
+            ctx_a_cb_interleaved,
+            &absent_note,
+            CausalBasis::Await(interleaved_wm),
+            None,
+            PageLimit::new(10).unwrap(),
+        )
+        .await;
+    assert!(
+        matches!(
+            cb_il_err,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == notarium_core::error::ValidationReason::HistoryIncarnationMismatch
+        ),
+        "interleaved distinct foreign space incarnations must fail HistoryIncarnationMismatch, got {:?}",
+        cb_il_err.err()
+    );
+    assert!(
+        !auth_cb_interleaved.taint().is_tainted(),
+        "interleaved bad incarnation across distinct foreign Spaces must leave BranchTaint untainted"
+    );
+
+    let (auth_cb_positive, ctx_a_cb_positive) = make_three_space_agent_on_a();
+    let positive_wm = AwaitWatermarks::from_receipts([
+        notarium_core::receipt::MutationReceiptToken::new(
+            first_foreign,
+            SpaceSeq::new(999).unwrap(),
+        )
+        .unwrap(),
+        notarium_core::receipt::MutationReceiptToken::new(
+            second_foreign,
+            SpaceSeq::new(1).unwrap(),
+        )
+        .unwrap(),
+    ]);
+    let cb_pos_err = runtime
+        .engine()
+        .chat_backlinks_page(
+            ctx_a_cb_positive,
+            &absent_note,
+            CausalBasis::Await(positive_wm),
+            None,
+            PageLimit::new(10).unwrap(),
+        )
+        .await;
+    assert!(
+        matches!(
+            cb_pos_err,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == notarium_core::error::ValidationReason::InvalidCutoff
+        ),
+        "paired positive control with valid foreign incarnations and ahead-of-head cutoff must fail InvalidCutoff, got {:?}",
+        cb_pos_err.err()
+    );
+    assert!(
+        auth_cb_positive.taint().is_tainted(),
+        "paired positive control InvalidCutoff on foreign Space watermark must commit BranchTaint"
+    );
+
+    // 10. `project_note_counts` positive-side causal cutoff (`required > 0 && required <= head`)
+    //     + absent project folder must commit staged taint on `ResourceNotFound`.
+    let (auth_pc_neg, ctx_b_pc_neg) = make_cross_agent();
+    let pc_neg_err = runtime
+        .engine()
+        .note_reads()
+        .project_note_counts(
+            ctx_b_pc_neg,
+            notarium_core::model::FolderRef {
+                space_id: scope_b.space_id.clone(),
+                folder_id: FolderId::from_bytes(rand16()),
+            },
+            CausalBasis::Await(AwaitWatermarks::at(
+                scope_b.clone(),
+                SpaceSeq::new(1).unwrap(),
+            )),
+        )
+        .await;
+    assert!(
+        matches!(
+            pc_neg_err,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "project_note_counts on absent folder must fail ResourceNotFound, got {:?}",
+        pc_neg_err.err()
+    );
+    assert!(
+        auth_pc_neg.taint().is_tainted(),
+        "project_note_counts non-zero cutoff + ResourceNotFound on foreign Space must commit BranchTaint"
+    );
+
+    // 11. Cross-Space `StructuralReadPort::hydrate` with a cut predating a hard-purge
+    //     erasure fence MUST fail `CursorStale` WITH cross-Space taint committed, while
+    //     the paired primary-Space control fails `CursorStale` WITHOUT taint.
+    {
+        let purge_note_b = NoteId::from_bytes(rand16());
+        store
+            .create_note(
+                owner_b.clone(),
+                mutation(
+                    &owner_b,
+                    CreateNote {
+                        folder_page: false,
+                        note: purge_note_b.clone(),
+                        parent: None,
+                        slug: "erasure-fence-target-b".to_owned(),
+                        class: DocClass::UserDoc,
+                        carrier: "---\ntitle: Erasure Target B\n---\n\nbody\n".to_owned(),
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+        sync(&store, &runtime, &scope_b).await;
+        let pre_purge_snap_b = runtime
+            .engine()
+            .acquire_snapshot(
+                owner_b.clone(),
+                CausalBasis::Await(AwaitWatermarks::default()),
+            )
+            .await
+            .unwrap();
+        let pre_purge_cut_b = pre_purge_snap_b.cut().clone();
+        drop(pre_purge_snap_b);
+        store
+            .delete_note(
+                owner_b.clone(),
+                mutation(
+                    &owner_b,
+                    DeleteNote {
+                        note: purge_note_b,
+                        disposition: DeleteDisposition::Purge,
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+        sync(&store, &runtime, &scope_b).await;
+
+        let (auth_purge_b, ctx_purge_b) = make_cross_agent();
+        let purge_b_err = runtime
+            .engine()
+            .hydrate(ctx_purge_b, pre_purge_cut_b, vec![absent_note.clone()])
+            .await;
+        assert!(
+            matches!(
+                purge_b_err,
+                Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                    if diagnostic.reason == notarium_core::error::ValidationReason::CursorStale
+            ),
+            "hydrate on foreign Space with pre-purge cut must fail CursorStale, got {:?}",
+            purge_b_err.err()
+        );
+        assert!(
+            auth_purge_b.taint().is_tainted(),
+            "foreign-Space hydrate pre-purge CursorStale must commit cross-Space taint"
+        );
+
+        // Paired primary-Space control: same pre-purge CursorStale on caller's own primary
+        // Space must leave BranchTaint untainted.
+        let purge_note_a = NoteId::from_bytes(rand16());
+        store
+            .create_note(
+                owner_a.clone(),
+                mutation(
+                    &owner_a,
+                    CreateNote {
+                        folder_page: false,
+                        note: purge_note_a.clone(),
+                        parent: None,
+                        slug: "erasure-fence-target-a".to_owned(),
+                        class: DocClass::UserDoc,
+                        carrier: "---\ntitle: Erasure Target A\n---\n\nbody\n".to_owned(),
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+        sync(&store, &runtime, &scope_a).await;
+        let pre_purge_snap_a = runtime
+            .engine()
+            .acquire_snapshot(
+                owner_a.clone(),
+                CausalBasis::Await(AwaitWatermarks::default()),
+            )
+            .await
+            .unwrap();
+        let pre_purge_cut_a = pre_purge_snap_a.cut().clone();
+        drop(pre_purge_snap_a);
+        store
+            .delete_note(
+                owner_a.clone(),
+                mutation(
+                    &owner_a,
+                    DeleteNote {
+                        note: purge_note_a,
+                        disposition: DeleteDisposition::Purge,
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+        sync(&store, &runtime, &scope_a).await;
+
+        let (auth_purge_a, ctx_purge_a) = make_three_space_agent_on_a();
+        let purge_a_err = runtime
+            .engine()
+            .hydrate(ctx_purge_a, pre_purge_cut_a, vec![absent_note])
+            .await;
+        assert!(
+            matches!(
+                purge_a_err,
+                Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                    if diagnostic.reason == notarium_core::error::ValidationReason::CursorStale
+            ),
+            "hydrate on primary Space with pre-purge cut must fail CursorStale, got {:?}",
+            purge_a_err.err()
+        );
+        assert!(
+            !auth_purge_a.taint().is_tainted(),
+            "primary-Space hydrate pre-purge CursorStale must leave BranchTaint untainted"
+        );
+
+        // Empty-notes `hydrate` with a future cutoff (`> permit.head()`) MUST still fail
+        // `InvalidCutoff` (and commit cross-Space taint on a foreign Space).
+        let snap_now_b = runtime
+            .engine()
+            .acquire_snapshot(
+                owner_b.clone(),
+                CausalBasis::Await(AwaitWatermarks::default()),
+            )
+            .await
+            .unwrap();
+        let mut future_cut_b = snap_now_b.cut().clone();
+        drop(snap_now_b);
+        future_cut_b.projected_seq =
+            SpaceSeq::new(future_cut_b.projected_seq.get().saturating_add(50)).unwrap();
+        let (auth_future_b, ctx_future_b) = make_cross_agent();
+        let future_empty_err = runtime
+            .engine()
+            .hydrate(ctx_future_b, future_cut_b, Vec::new())
+            .await;
+        assert!(
+            matches!(
+                future_empty_err,
+                Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                    if diagnostic.reason == notarium_core::error::ValidationReason::InvalidCutoff
+            ),
+            "empty-notes hydrate with future cutoff must fail InvalidCutoff, got {future_empty_err:?}"
+        );
+        assert!(
+            auth_future_b.taint().has_external_read(),
+            "foreign-Space empty-notes future-cutoff InvalidCutoff must commit external taint"
+        );
+
+        // Deterministic pause-hook deadlock proofs for `list_notes(Continue)` and
+        // `query_view(Continue)`: pause each continuation mid-read (`AfterReadPayload`),
+        // then commit a canonical write BEFORE resuming the pause. If `pre_permit` were
+        // held across `notes_page`/`view_page` (or `publication` across `live.read()`),
+        // the canonical writer (`LiveVisibilityFence::for_write`) would deterministically
+        // deadlock until the timeout fires.
+        let (cont_dir, _) = create_folder(&store, &owner_a, None, "cont-pause-dir", false).await;
+        store
+            .create_note(
+                owner_a.clone(),
+                mutation(
+                    &owner_a,
+                    CreateNote {
+                        folder_page: true,
+                        note: NoteId::from_bytes([0xC8; 16]),
+                        parent: Some(cont_dir.clone()),
+                        slug: "index".into(),
+                        class: DocClass::UserDoc,
+                        carrier: "---\ntitle: Cont Cover\n---\n\ncover body\n".into(),
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+        for idx in 0..4u8 {
+            store
+                .create_note(
+                    owner_a.clone(),
+                    mutation(
+                        &owner_a,
+                        CreateNote {
+                            folder_page: false,
+                            note: NoteId::from_bytes([
+                                0xC9, idx, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                            ]),
+                            parent: Some(cont_dir.clone()),
+                            slug: format!("cont-race-note-{idx}"),
+                            class: DocClass::UserDoc,
+                            carrier: format!(
+                                "---\ntitle: Cont Race {idx}\nkind: race\n---\n\nbody {idx}\n"
+                            ),
+                        },
+                    ),
+                )
+                .await
+                .unwrap();
+        }
+        let race_view_key = ViewKey::from_bytes(rand16());
+        let race_view_note = create_note(
+            &store,
+            &owner_a,
+            None,
+            "cont-race-view",
+            DocClass::UserDoc,
+            format!("```nota\nid: {race_view_key}\ntype: table\nsource: {{scope: space}}\n```\n"),
+        )
+        .await;
+        sync(&store, &runtime, &scope_a).await;
+
+        // 1. `list_notes(Continue)` with `folder_page: true` cover note -> hits `AfterReadPayload`.
+        let list_page1 = runtime
+            .engine()
+            .list_notes(
+                owner_a.clone(),
+                ReadRequest::Open {
+                    query: NoteQuery {
+                        tag: None,
+                        folder: Some(cont_dir.clone()),
+                        recursive: false,
+                        classes: BTreeSet::from([DocClass::UserDoc]),
+                        lifecycle: LifecycleMask::Active,
+                        filter: empty_filter(),
+                        sort: SortSpec::new(vec![SortKey {
+                            column: SortColumn::UpdatedAt,
+                            direction: Direction::Desc,
+                        }])
+                        .unwrap(),
+                        limit: PageLimit::new(2).unwrap(),
+                    },
+                    causal: CausalBasis::Await(AwaitWatermarks::default()),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            list_page1.page.is_some(),
+            "folder cover note must be hydrated so AfterReadPayload fires deterministically"
+        );
+        let list_cursor = list_page1
+            .children
+            .next
+            .expect("list_notes Open must return continuation cursor");
+        let mut list_pause = runtime
+            .engine()
+            .pause_after_read_payload_for_test(&scope_a)
+            .unwrap();
+        let engine_for_list = runtime.engine();
+        let list_req = engine_for_list.list_notes(
+            owner_a.clone(),
+            ReadRequest::Continue {
+                cursor: list_cursor,
+            },
+        );
+        let (list_cont_res, ()) = tokio::join!(list_req, async {
+            tokio::time::timeout(
+                Duration::from_secs(3),
+                list_pause.reached_feed_boundary_for_test(),
+            )
+            .await
+            .expect("list_notes(Continue) must reach AfterReadPayload pause hook")
+            .unwrap();
+            tokio::time::timeout(
+                Duration::from_secs(3),
+                store.create_note(
+                    owner_a.clone(),
+                    mutation(
+                        &owner_a,
+                        CreateNote {
+                            folder_page: false,
+                            note: NoteId::from_bytes([0xCB; 16]),
+                            parent: Some(cont_dir.clone()),
+                            slug: "deterministic-list-writer".into(),
+                            class: DocClass::UserDoc,
+                            carrier: "---\ntitle: Writer\n---\n\nbody\n".into(),
+                        },
+                    ),
+                ),
+            )
+            .await
+            .expect("canonical writer must NOT deadlock behind paused list_notes(Continue)")
+            .unwrap();
+            list_pause.resume_for_test().await.unwrap();
+        });
+        assert!(
+            matches!(
+                list_cont_res,
+                Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                    if diagnostic.reason == notarium_core::error::ValidationReason::CursorStale
+            ),
+            "resumed list_notes(Continue) after concurrent write must fail CursorStale, got {list_cont_res:?}"
+        );
+
+        // 2. `query_view(Continue)` -> hits `AfterReadPayload` in `view_page`.
+        sync(&store, &runtime, &scope_a).await;
+        let view_page1 = runtime
+            .engine()
+            .query_view(
+                owner_a.clone(),
+                ReadRequest::Open {
+                    query: ViewQuery {
+                        view: ViewRef {
+                            note: race_view_note.note.clone(),
+                            key: race_view_key.clone(),
+                        },
+                        filter: empty_filter(),
+                        sort: None,
+                        group_by: None,
+                        limit: PageLimit::new(2).unwrap(),
+                    },
+                    causal: CausalBasis::Await(AwaitWatermarks::default()),
+                },
+            )
+            .await
+            .unwrap();
+        let view_cursor = view_page1
+            .rows
+            .next
+            .expect("query_view Open must return continuation cursor");
+        let mut view_pause = runtime
+            .engine()
+            .pause_after_read_payload_for_test(&scope_a)
+            .unwrap();
+        let engine_for_view = runtime.engine();
+        let view_req = engine_for_view.query_view(
+            owner_a.clone(),
+            ReadRequest::Continue {
+                cursor: view_cursor,
+            },
+        );
+        let (view_cont_res, ()) = tokio::join!(view_req, async {
+            tokio::time::timeout(
+                Duration::from_secs(3),
+                view_pause.reached_feed_boundary_for_test(),
+            )
+            .await
+            .expect("query_view(Continue) must reach AfterReadPayload pause hook")
+            .unwrap();
+            tokio::time::timeout(
+                Duration::from_secs(3),
+                store.create_note(
+                    owner_a.clone(),
+                    mutation(
+                        &owner_a,
+                        CreateNote {
+                            folder_page: false,
+                            note: NoteId::from_bytes([0xCC; 16]),
+                            parent: None,
+                            slug: "deterministic-view-writer".into(),
+                            class: DocClass::UserDoc,
+                            carrier: "---\ntitle: View Writer\n---\n\nbody\n".into(),
+                        },
+                    ),
+                ),
+            )
+            .await
+            .expect("canonical writer must NOT deadlock behind paused query_view(Continue)")
+            .unwrap();
+            view_pause.resume_for_test().await.unwrap();
+        });
+        assert!(
+            matches!(
+                view_cont_res,
+                Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                    if diagnostic.reason == notarium_core::error::ValidationReason::CursorStale
+            ),
+            "resumed query_view(Continue) after concurrent write must fail CursorStale, got {view_cont_res:?}"
+        );
+    }
+
+    runtime.shutdown().await.unwrap();
+    canonical.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn continue_reads_fail_closed_when_admissions_permanently_closed() {
+    let scratch = Scratch::new();
+    let root = scratch.root();
+    let (store, canonical) = CanonicalRuntime::open(CanonicalConfig::local_default(
+        InstallationId::from_bytes(rand16()),
+        root.clone(),
+    ))
+    .await
+    .unwrap();
+
+    let principal = PrincipalId::from_bytes(rand16());
+    let make_space = |slug: &str| {
+        let store = store.clone();
+        let principal = principal.clone();
+        let slug = slug.to_owned();
+        async move {
+            let scope = HistoryScope {
+                space_id: SpaceId::from_bytes(rand16()),
+                incarnation: HistoryIncarnation::from_bytes(rand16()),
+            };
+            store
+                .create_space(CreateSpaceSpec {
+                    space_id: scope.space_id.clone(),
+                    incarnation: scope.incarnation,
+                    root_folder_id: FolderId::from_bytes(rand16()),
+                    slug,
+                    kind: SpaceKind::Personal,
+                    owner: principal.clone(),
+                    active_epoch: LeaseEpoch::new(1).unwrap(),
+                    initial_last_seq: SpaceSeq::ZERO,
+                    created_at: None,
+                })
+                .await
+                .unwrap();
+            let ctx = owner_ctx(&scope, &principal);
+            (scope, ctx)
+        }
+    };
+
+    // 1. Space for `list_notes(Continue)` (with `folder_page: true` cover note)
+    let (scope_list, ctx_list) = make_space("close-list").await;
+    let (list_dir, _) = create_folder(&store, &ctx_list, None, "docs", false).await;
+    store
+        .create_note(
+            ctx_list.clone(),
+            mutation(
+                &ctx_list,
+                CreateNote {
+                    folder_page: true,
+                    note: NoteId::from_bytes(rand16()),
+                    parent: Some(list_dir.clone()),
+                    slug: "index".into(),
+                    class: DocClass::UserDoc,
+                    carrier: "---\ntitle: Cover\n---\n\ncover\n".into(),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    for i in 0..3u8 {
+        create_note(
+            &store,
+            &ctx_list,
+            Some(list_dir.clone()),
+            &format!("list-item-{i}"),
+            DocClass::UserDoc,
+            format!("---\ntitle: List {i}\n---\n\nbody\n"),
+        )
+        .await;
+    }
+
+    // 2. Space for `query_view(Continue)`
+    let (scope_view, ctx_view) = make_space("close-view").await;
+    for i in 0..3u8 {
+        create_note(
+            &store,
+            &ctx_view,
+            None,
+            &format!("view-item-{i}"),
+            DocClass::UserDoc,
+            format!("---\ntitle: View {i}\n---\n\nbody\n"),
+        )
+        .await;
+    }
+    let view_key = ViewKey::from_bytes(rand16());
+    let view_note = create_note(
+        &store,
+        &ctx_view,
+        None,
+        "close-view-def",
+        DocClass::UserDoc,
+        format!("```nota\nid: {view_key}\ntype: table\nsource: {{scope: space}}\n```\n"),
+    )
+    .await;
+
+    // 3. Space for `chat_backlinks_page(after = Some)`
+    let (scope_bl, ctx_bl) = make_space("close-backlinks").await;
+    let target_note = create_note(
+        &store,
+        &ctx_bl,
+        None,
+        "bl-target",
+        DocClass::UserDoc,
+        "---\ntitle: Target\n---\n\nbody\n".into(),
+    )
+    .await;
+    let thread_id = ChatThreadId::from_bytes(rand16());
+    store
+        .create_chat(
+            ctx_bl.clone(),
+            mutation(
+                &ctx_bl,
+                CreateChat {
+                    thread: thread_id.clone(),
+                    kind: ChatThreadKind::Personal,
+                    owner: principal.clone(),
+                    project_folder: None,
+                    title: "Backlink Thread".into(),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let target_ref = NoteRef {
+        space_id: scope_bl.space_id.clone(),
+        note_id: target_note.note.clone(),
+    };
+    let mut parent = ThreadEntrySeq::ZERO;
+    for i in 0..3u8 {
+        parent = store
+            .append_chat(
+                ctx_bl.clone(),
+                mutation(
+                    &ctx_bl,
+                    AppendChat {
+                        tool_calls: Vec::new(),
+                        interruption: None,
+                        compacts_through: None,
+                        egress_delta: None,
+                        proposed_diff: None,
+                        proposed_effect: None,
+                        thread: thread_id.clone(),
+                        parent,
+                        kind: ChatEntryKind::Human,
+                        body: ChatInputBody::Text(format!("ref {i}")),
+                        referenced_notes: vec![target_ref.clone()],
+                        tainted: false,
+                    },
+                ),
+            )
+            .await
+            .unwrap()
+            .value
+            .seq;
+    }
+
+    let runtime = ProjectorRuntime::start_sqlite(
+        store.clone(),
+        projection_ctx(),
+        root,
+        ProjectionGeneration::new(1).unwrap(),
+        ProjectionConfig::default(),
+    )
+    .await
+    .unwrap();
+    let engine = runtime.engine();
+    sync(&store, &runtime, &scope_list).await;
+    sync(&store, &runtime, &scope_view).await;
+    sync(&store, &runtime, &scope_bl).await;
+
+    // Open all 3 page-1 cursors before permanent close.
+    let list_cursor = engine
+        .list_notes(
+            ctx_list.clone(),
+            ReadRequest::Open {
+                query: NoteQuery {
+                    tag: None,
+                    folder: Some(list_dir),
+                    recursive: false,
+                    classes: BTreeSet::from([DocClass::UserDoc]),
+                    lifecycle: LifecycleMask::Active,
+                    filter: empty_filter(),
+                    sort: SortSpec::new(vec![SortKey {
+                        column: SortColumn::UpdatedAt,
+                        direction: Direction::Desc,
+                    }])
+                    .unwrap(),
+                    limit: PageLimit::new(1).unwrap(),
+                },
+                causal: CausalBasis::Await(AwaitWatermarks::default()),
+            },
+        )
+        .await
+        .unwrap()
+        .children
+        .next
+        .expect("list_notes Open must yield continuation cursor");
+    let view_cursor = engine
+        .query_view(
+            ctx_view.clone(),
+            ReadRequest::Open {
+                query: ViewQuery {
+                    view: ViewRef {
+                        note: view_note.note,
+                        key: view_key,
+                    },
+                    filter: empty_filter(),
+                    sort: None,
+                    group_by: None,
+                    limit: PageLimit::new(1).unwrap(),
+                },
+                causal: CausalBasis::Await(AwaitWatermarks::default()),
+            },
+        )
+        .await
+        .unwrap()
+        .rows
+        .next
+        .expect("query_view Open must yield continuation cursor");
+    let bl_cursor = LinkReadPort::chat_backlinks_page(
+        engine.as_ref(),
+        ctx_bl.clone(),
+        target_note.note.clone(),
+        CausalBasis::Await(AwaitWatermarks::default()),
+        None,
+        PageLimit::new(1).unwrap(),
+    )
+    .await
+    .unwrap()
+    .next
+    .expect("chat_backlinks_page Open must yield continuation cursor");
+
+    // Arm `AfterReadPayload` on all 3 Spaces so all 3 continuations pass pre-admission
+    // and pause right before final delivery admission.
+    let mut p_list = engine
+        .pause_after_read_payload_for_test(&scope_list)
+        .unwrap();
+    let mut p_view = engine
+        .pause_after_read_payload_for_test(&scope_view)
+        .unwrap();
+    let mut p_bl = engine.pause_after_read_payload_for_test(&scope_bl).unwrap();
+
+    let f_list = engine.list_notes(
+        ctx_list,
+        ReadRequest::Continue {
+            cursor: list_cursor,
+        },
+    );
+    let f_view = engine.query_view(
+        ctx_view,
+        ReadRequest::Continue {
+            cursor: view_cursor,
+        },
+    );
+    let f_bl = LinkReadPort::chat_backlinks_page(
+        engine.as_ref(),
+        ctx_bl,
+        target_note.note,
+        CausalBasis::Await(AwaitWatermarks::default()),
+        Some(bl_cursor),
+        PageLimit::new(1).unwrap(),
+    );
+
+    let (r_list, r_view, r_bl, ()) = tokio::join!(f_list, f_view, f_bl, async {
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            p_list.reached_feed_boundary_for_test(),
+        )
+        .await
+        .expect("list_notes(Continue) must hit AfterReadPayload")
+        .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            p_view.reached_feed_boundary_for_test(),
+        )
+        .await
+        .expect("query_view(Continue) must hit AfterReadPayload")
+        .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            p_bl.reached_feed_boundary_for_test(),
+        )
+        .await
+        .expect("chat_backlinks_page(after=Some) must hit AfterReadPayload")
+        .unwrap();
+
+        engine.close_publication_permanently_for_test();
+
+        p_list.resume_for_test().await.unwrap();
+        p_view.resume_for_test().await.unwrap();
+        p_bl.resume_for_test().await.unwrap();
+    });
+
+    for (label, res) in [
+        ("list_notes(Continue)", r_list.map(|_| ())),
+        ("query_view(Continue)", r_view.map(|_| ())),
+        ("chat_backlinks_page(after=Some)", r_bl.map(|_| ())),
+    ] {
+        assert!(
+            matches!(
+                res,
+                Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                    if diagnostic.reason == notarium_core::error::ValidationReason::NotReady
+            ),
+            "{label} must fail closed with NotReady after permanent publication close, got {res:?}"
+        );
+    }
+
+    runtime.shutdown().await.unwrap();
+    canonical.shutdown().await.unwrap();
 }
 
 #[path = "projection_regressions/read_windows.rs"]

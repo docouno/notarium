@@ -24,6 +24,9 @@ use notarium_core::{
 };
 use serde::{Deserialize, Serialize};
 
+pub(crate) const WHOAMI_PROVIDER_SQLITE_SQL: &str = "SELECT CAST(1 AS BIGINT) FROM provider_attachments a INDEXED BY attachment_target CROSS JOIN provider_resources r CROSS JOIN users u CROSS JOIN provider_models m LEFT JOIN credentials c ON c.id=r.credential_id WHERE r.id=a.resource_id AND u.user_id=r.owner_id AND m.resource_id=r.id AND a.target_kind='personal' AND a.target_owner=$1 AND a.target_space=$2 AND a.state='approved' AND a.resource_epoch=r.consent_epoch AND (a.expires_at IS NULL OR a.expires_at>$3) AND r.disabled_at IS NULL AND u.disabled_at IS NULL AND ((r.credential_id IS NULL AND a.credential_epoch IS NULL) OR (c.kind='provider-header-v1' AND c.owner_id=r.owner_id AND c.disabled_at IS NULL AND a.credential_epoch=c.consent_epoch)) AND m.kind='completion' LIMIT 1";
+pub(crate) const WHOAMI_PROVIDER_POSTGRES_SQL: &str = "SELECT CAST(1 AS BIGINT) FROM v1_control.provider_attachments a JOIN v1_control.provider_resources r ON r.id=a.resource_id JOIN v1_control.users u ON u.user_id=r.owner_id JOIN v1_control.provider_models m ON m.resource_id=r.id LEFT JOIN v1_control.credentials c ON c.id=r.credential_id WHERE a.target_kind='personal' AND a.target_owner=$1 AND a.target_space=$2 AND a.state='approved' AND a.resource_epoch=r.consent_epoch AND (a.expires_at IS NULL OR a.expires_at>$3) AND r.disabled_at IS NULL AND u.disabled_at IS NULL AND ((r.credential_id IS NULL AND a.credential_epoch IS NULL) OR (c.kind='provider-header-v1' AND c.owner_id=r.owner_id AND c.disabled_at IS NULL AND a.credential_epoch=c.consent_epoch)) AND m.kind='completion' LIMIT 1";
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SpaceCursor {
@@ -33,9 +36,9 @@ struct SpaceCursor {
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct CreatedSpace {
-    space: SpaceId,
-    operation: RequestId,
+pub(super) struct CreatedSpace {
+    pub(super) space: SpaceId,
+    pub(super) operation: RequestId,
 }
 fn membership_command(
     auth: &EngineAuthContext,
@@ -61,6 +64,10 @@ fn membership_command(
         payload,
     )
 }
+pub(super) fn valid_space_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 256 && !name.contains('\0')
+}
+
 pub(super) fn expect_space(
     row: &SpaceAdmissionRow,
     expected: ControlRevision,
@@ -85,16 +92,39 @@ pub(super) async fn admission(
     };
     row.ok_or(DomainError::ResourceNotFound.into())
 }
+
+/// A lifecycle transition already invalidates every space-scoped observation.
+/// Its pending receipt must still match the reserved revision on recovery.
+pub(super) async fn invalidate_active_space(
+    tx: &mut Transaction,
+    space: &SpaceId,
+) -> Result<Option<i64>, PortError> {
+    let current = admission(tx, space, true).await?;
+    if current.state != "active" {
+        return Ok(None);
+    }
+    let revision = next(current.revision)?;
+    execute!(
+        tx,
+        "UPDATE space_admission SET revision=$1 WHERE space_id=$2",
+        "UPDATE v1_control.space_admission SET revision=$1 WHERE space_id=$2";
+        revision,
+        space.as_str()
+    )?;
+    Ok(Some(revision))
+}
+
 pub(super) async fn require_owner_read(
     tx: &mut Transaction,
     auth: &EngineAuthContext,
     space: &SpaceId,
 ) -> Result<(), PortError> {
-    if auth.kind() != &PrincipalKind::DirectHuman
+    if !auth.is_interactive_direct_human()
+        || auth.taint().is_tainted()
         || auth
             .spaces()
             .get(space)
-            .is_none_or(|grant| grant.role != SpaceRole::Owner)
+            .is_none_or(|grant| grant.role != SpaceRole::Owner || grant.project_root.is_some())
     {
         return Err(access_denied());
     }
@@ -112,13 +142,40 @@ pub(super) async fn require_owner(
     auth.authorize_human_management()?;
     require_owner_read(tx, auth, space).await
 }
+pub(super) async fn require_owner_for_lifecycle(
+    tx: &mut Transaction,
+    auth: &EngineAuthContext,
+    space: &SpaceId,
+    state: &str,
+) -> Result<(), PortError> {
+    if state != "active" && auth.inactive_management_space() == Some(space) {
+        auth.authorize_inactive_space_lifecycle(space)?;
+        if auth.is_proposal_read() {
+            return Err(access_denied());
+        }
+        let member = rows!(tx,SpaceMembersRow,fetch_optional,"SELECT * FROM space_members WHERE space_id=$1 AND user_id=$2","SELECT * FROM v1_control.space_members WHERE space_id=$1 AND user_id=$2";space.as_str(),auth.principal().as_str())?;
+        if member.is_none_or(|member| member.role != "owner" || member.admission != "active") {
+            return Err(access_denied());
+        }
+        return Ok(());
+    }
+    auth.authorize_human_management()?;
+    require_owner_read(tx, auth, space).await
+}
 impl ControlService {
     pub async fn admit_space_management(
         &self,
         ctx: AccountContext,
         scope: notarium_core::model::HistoryScope,
     ) -> Result<SpaceContext, PortError> {
+        if ctx.auth().in_app_provider().is_some() || ctx.auth().is_instance_space(&scope.space_id) {
+            return Err(access_denied());
+        }
         ctx.auth().authorize_human_management()?;
+        if ctx.auth().taint().is_tainted() {
+            return Err(DomainError::CrossSpaceTainted.into());
+        }
+        require_unpinned_project(ctx.auth())?;
         let budget = OperationBudget::new(ctx.budget.clone());
         let mut rtx = self.store.read(budget.clone()).await?;
         let auth = budget
@@ -128,9 +185,23 @@ impl ControlService {
                         user_read(rtx.inner_mut(), ctx.auth().principal().as_str()).await?;
                     self.live_human(rtx.inner_mut(), ctx.auth(), &current)
                         .await?;
-                    let space = admission(rtx.inner_mut(), &scope.space_id, false).await?;
-                    if !matches!(space.state.as_str(), "active" | "closing" | "archived") {
-                        return Err(access_denied());
+                    if ctx.auth().is_space_narrowed()
+                        || ctx
+                            .auth()
+                            .spaces()
+                            .values()
+                            .any(|grant| grant.project_root.is_some())
+                    {
+                        let allowed =
+                            ctx.auth()
+                                .spaces()
+                                .get(&scope.space_id)
+                                .is_some_and(|grant| {
+                                    grant.role == SpaceRole::Owner && grant.project_root.is_none()
+                                });
+                        if !allowed {
+                            return Err(access_denied());
+                        }
                     }
                     let member = rows!(
                         rtx.inner_mut(),
@@ -141,36 +212,71 @@ impl ControlService {
                         scope.space_id.as_str(),
                         &current.user_id
                     )?
-                    .ok_or_else(access_denied)?;
+                    .ok_or(DomainError::ResourceNotFound)?;
                     if member.role != "owner" || member.admission != "active" {
+                        return Err(DomainError::ResourceNotFound.into());
+                    }
+                    let space = admission(rtx.inner_mut(), &scope.space_id, false).await?;
+                    if !matches!(space.state.as_str(), "active" | "closing" | "archived") {
                         return Err(access_denied());
                     }
                     let credential = ctx.auth().credential().cloned().ok_or_else(denied)?;
-                    let mut spaces = std::collections::BTreeMap::new();
-                    let classes = if space.state == "active" {
-                        notarium_core::classes::DocClass::all()
+                    if space.state == "active" {
+                        let existing = ctx
+                            .auth()
+                            .spaces()
+                            .get(&scope.space_id)
+                            .ok_or_else(access_denied)?;
+                        if existing.role != SpaceRole::Owner || existing.project_root.is_some() {
+                            return Err(access_denied());
+                        }
+                        let mut spaces = std::collections::BTreeMap::new();
+                        spaces.insert(
+                            scope.space_id.clone(),
+                            SpaceGrant {
+                                role: SpaceRole::Owner,
+                                read_classes: existing.read_classes.clone(),
+                                write_classes: existing.write_classes.clone(),
+                                project_root: None,
+                            },
+                        );
+                        Ok(EngineAuthContext::for_human(
+                            VerifiedHuman::attest(
+                                ctx.auth().principal().clone(),
+                                ctx.auth().grant().clone(),
+                                spaces,
+                                ctx.auth().has_cap(Cap::AbilityWrite),
+                            )
+                            .with_human_management(ctx.auth().human_management())
+                            .with_credential(credential)
+                            .with_principal_version(current.auth_version as u64)
+                            .with_space_versions(
+                                std::collections::BTreeMap::from([(
+                                    scope.space_id.clone(),
+                                    (space.admission_epoch as u64, space.revision as u64),
+                                )]),
+                            ),
+                        )
+                        .mark_spaces_narrowed())
                     } else {
-                        Default::default()
-                    };
-                    spaces.insert(
-                        scope.space_id.clone(),
-                        SpaceGrant {
-                            role: SpaceRole::Owner,
-                            read_classes: classes.clone(),
-                            write_classes: classes,
-                            project_root: None,
-                        },
-                    );
-                    Ok(EngineAuthContext::for_human(
-                        VerifiedHuman::attest(
+                        if ctx.auth().is_space_narrowed()
+                            || ctx
+                                .auth()
+                                .spaces()
+                                .values()
+                                .any(|grant| grant.project_root.is_some())
+                        {
+                            return Err(access_denied());
+                        }
+                        Ok(EngineAuthContext::for_inactive_space_management(
                             ctx.auth().principal().clone(),
                             ctx.auth().grant().clone(),
-                            spaces,
-                            ctx.auth().has_cap(Cap::AbilityWrite),
-                        )
-                        .with_human_management(ctx.auth().human_management())
-                        .with_credential(credential),
-                    ))
+                            scope.space_id.clone(),
+                            credential,
+                            current.auth_version as u64,
+                            (space.admission_epoch as u64, space.revision as u64),
+                        ))
+                    }
                 },
                 CommitEffect::NotCommitted,
             )
@@ -190,14 +296,46 @@ impl ControlService {
     }
     pub async fn whoami(&self, ctx: AccountContext) -> Result<PrincipalInfo, PortError> {
         let budget = OperationBudget::new(ctx.budget.clone());
-        let (rtx, auth) = self
+        let (mut rtx, auth) = self
             .open_revalidated_read(&budget, &ctx.budget.request, ctx.auth())
             .await?;
+        let metadata = budget
+            .run(
+                async {
+                    let account = account_info(
+                        &user_read(rtx.inner_mut(), auth.principal().as_str()).await?,
+                    )?;
+                    let personal_space = account.personal_space.filter(|space| {
+                        auth.spaces()
+                            .get(space)
+                            .is_some_and(|grant| grant.project_root.is_none())
+                    });
+                    // A configuration hint for the caller's visible Personal Space.
+                    // Model selection still performs disclosure and live admission checks.
+                    let has_completion_provider = if let Some(space) = &personal_space {
+                        let now = self.clock.now_ms()?;
+                        rows!(rtx.inner_mut(),(i64,),fetch_optional,
+                    WHOAMI_PROVIDER_SQLITE_SQL,
+                    WHOAMI_PROVIDER_POSTGRES_SQL;
+                    auth.principal().as_str(),space.as_str(),now)?
+                        .is_some()
+                    } else {
+                        false
+                    };
+                    Ok((account.revision, personal_space, has_completion_provider))
+                },
+                CommitEffect::NotCommitted,
+            )
+            .await;
         budget.run(rtx.finish(), CommitEffect::NotCommitted).await?;
+        let (account_revision, personal_space, has_completion_provider) = metadata?;
         Ok(PrincipalInfo {
             principal: auth.principal().clone(),
             kind: auth.kind().clone(),
             grant: auth.grant().clone(),
+            account_revision,
+            personal_space,
+            has_completion_provider,
         })
     }
     pub async fn list_spaces(
@@ -210,22 +348,7 @@ impl ControlService {
             .open_revalidated_read(&budget, &ctx.budget.request, ctx.auth())
             .await?;
         budget.run(rtx.finish(), CommitEffect::NotCommitted).await?;
-        let facts: Vec<_> = auth
-            .spaces()
-            .iter()
-            .map(|(id, grant)| {
-                (
-                    id,
-                    grant.role,
-                    &grant.read_classes,
-                    &grant.write_classes,
-                    &grant.project_root,
-                )
-            })
-            .collect();
-        let bytes = serde_json::to_vec(&(1, "spaces", auth.principal(), auth.grant(), facts))
-            .map_err(|_| invalid(ValidationReason::InvalidState))?;
-        let scope = ContentDigest::from_bytes(*blake3::hash(&bytes).as_bytes());
+        let scope = super::metadata::digest(&auth, "spaces")?;
         let cursor: Option<SpaceCursor> = page
             .continuation()
             .map(|value| {
@@ -270,8 +393,10 @@ impl ControlService {
             if current.space.lifecycle == SpaceLifecycle::Active {
                 items.push(AccessibleSpace {
                     space: current.space,
+                    slug: current.slug,
                     role: grant.role,
                     history: current.history,
+                    last_seq: current.last_seq,
                 });
             }
         }
@@ -285,11 +410,7 @@ impl ControlService {
         ctx: AccountContext,
         request: AccountMutation<CreateSpace>,
     ) -> Result<ControlCommit<AccessibleSpace>, PortError> {
-        if request.input.kind != SpaceKind::Shared
-            || request.input.name.is_empty()
-            || request.input.name.len() > 256
-            || request.input.name.contains('\0')
-        {
+        if request.input.kind != SpaceKind::Shared || !valid_space_name(&request.input.name) {
             return Err(invalid(ValidationReason::InvalidQuery));
         }
         let command = Command::new(
@@ -305,16 +426,18 @@ impl ControlService {
             if let Some(replay)=command.replay::<CreatedSpace>(tx.inner_mut()).await? {return Ok(replay);}
             expect_revision(&actor,command.identity.expected)?;
             let now=self.clock.now_ms()?;
-            let space=request.input.id.clone();
+            // Legacy IDs retain their spelling on replay. A new Space uses
+            // its ID as a case-folded catalog slug, so require a minted v1 ID.
+            let space=SpaceId::parse_v1(request.input.id.as_str())?;
             let operation=stage_space(tx.inner_mut(),command.identity.clone(),request.input,now).await?;
             let revision=next(actor.revision)?;
             execute!(tx.inner_mut(),"UPDATE users SET revision=$1 WHERE user_id=$2","UPDATE v1_control.users SET revision=$1 WHERE user_id=$2";revision,&actor.user_id)?;
             let revision=ControlRevision::new(revision as u64)?;
-            let saved=SavedResult{value:CreatedSpace{space,operation},events:vec![]};
-            command.save(tx.inner_mut(),revision,&saved,now).await?;
+            let saved=SavedResult{value:CreatedSpace{space,operation:operation.clone()},events:vec![]};
+            command.save_with_operation(tx.inner_mut(),revision,&saved,Some(&operation),now).await?;
             Ok((revision,saved))
         },CommitEffect::NotCommitted).await?;
-        budget.run(tx.commit(), CommitEffect::Unknown).await?;
+        budget.commit_tx(tx).await?;
         let current = self
             .finish_space_operation(&budget, &saved.value.operation)
             .await?;
@@ -328,8 +451,10 @@ impl ControlService {
             revision,
             value: AccessibleSpace {
                 space: current.space,
+                slug: current.slug,
                 role: SpaceRole::Owner,
                 history: current.history,
+                last_seq: current.last_seq,
             },
         })
     }
@@ -339,9 +464,8 @@ impl ControlService {
         scope: HistoryScope,
         request: MembershipChange,
     ) -> Result<ControlCommit<MembershipResult>, PortError> {
-        if ctx.auth().kind() != &PrincipalKind::DirectHuman {
-            return Err(access_denied());
-        }
+        ctx.auth().authorize_human_management()?;
+        require_unpinned_human(ctx.auth())?;
         let command = membership_command(ctx.auth(), &scope, &request)?;
         let budget = OperationBudget::new(ctx.budget.clone());
         let mut rtx = self.store.read(budget.clone()).await?;
@@ -369,7 +493,7 @@ impl ControlService {
                 return Err(invalid(ValidationReason::InvalidState));
             }
             for event in &saved.events {
-                self.flush_event(&budget, event).await?;
+                let _ = self.flush_event(&budget, event).await?;
             }
             Ok(ControlCommit {
                 revision,
@@ -387,6 +511,7 @@ impl ControlService {
         request: MembershipChange,
     ) -> Result<ControlCommit<MembershipResult>, PortError> {
         ctx.auth().authorize_human_management()?;
+        require_unpinned_project(ctx.auth())?;
         let command = membership_command(ctx.auth(), ctx.scope(), &request)?;
         let budget = OperationBudget::new(ctx.budget.clone());
         let space = &ctx.scope().space_id;
@@ -421,19 +546,20 @@ impl ControlService {
             return Err(invalid(ValidationReason::InvalidState));
         }
         let mut tx = self.store.write(budget.clone()).await?;
-        let (revision,saved)=budget.run(async {
+        let (revision,saved,enqueued)=budget.run(async {
             let accounts=rows!(tx.inner_mut(),UsersRow,fetch_all,
                 "SELECT * FROM users WHERE user_id IN ($1,$2) ORDER BY user_id",
                 "SELECT * FROM v1_control.users WHERE user_id IN ($1,$2) ORDER BY user_id FOR UPDATE";ctx.auth().principal().as_str(),request.member.as_str())?;
             let actor=accounts.iter().find(|user|user.user_id==ctx.auth().principal().as_str()).ok_or_else(denied)?;
             self.live_human(tx.inner_mut(),ctx.auth(),actor).await?;
-            if let Some(replay)=command.replay::<MembershipResult>(tx.inner_mut()).await? {return Ok(replay);}
+            if let Some((revision,saved))=command.replay::<MembershipResult>(tx.inner_mut()).await? {return Ok((revision,saved,Vec::new()));}
             let target=accounts.iter().find(|user|user.user_id==request.member.as_str()).ok_or(DomainError::ResourceNotFound)?;
             if request.role.is_some() && target.disabled_at.is_some() {return Err(access_denied());}
             let current=admission(tx.inner_mut(),space,true).await?;
             expect_space(&current,request.expected)?;
             if current.admission_epoch!=observed.admission_epoch || current.state!="active" || catalog.space.lifecycle!=SpaceLifecycle::Active {return Err(invalid(ValidationReason::InvalidState));}
             require_owner(tx.inner_mut(),ctx.auth(),space).await?;
+            if catalog.space.kind==SpaceKind::Instance {return Err(access_denied());}
             if catalog.space.kind==SpaceKind::Personal && (target.personal_space_id.as_deref()!=Some(space.as_str()) || request.role!=Some(SpaceRole::Owner)) {return Err(access_denied());}
             let old=rows!(tx.inner_mut(),SpaceMembersRow,fetch_optional,"SELECT * FROM space_members WHERE space_id=$1 AND user_id=$2","SELECT * FROM v1_control.space_members WHERE space_id=$1 AND user_id=$2";space.as_str(),request.member.as_str())?;
             if old.as_ref().is_some_and(|old|old.role=="owner") && request.role!=Some(SpaceRole::Owner) {
@@ -455,14 +581,14 @@ impl ControlService {
             execute!(tx.inner_mut(),"UPDATE space_admission SET revision=$1,admission_epoch=$2 WHERE space_id=$3","UPDATE v1_control.space_admission SET revision=$1,admission_epoch=$2 WHERE space_id=$3";revision,epoch,space.as_str())?;
             let event=super::outbox::enqueue(tx.inner_mut(),RevocationSelector::Membership{space:space.clone(),principal:request.member.clone()},RevocationReason::PermissionChanged,epoch,now).await?;
             let revision=ControlRevision::new(revision as u64)?;
+            let enqueued = vec![event.clone()];
             let saved=SavedResult{value:MembershipResult{space:space.clone(),member:request.member,role:request.role},events:vec![event]};
             command.save(tx.inner_mut(),revision,&saved,now).await?;
-            Ok((revision,saved))
+            Ok((revision,saved,enqueued))
         },CommitEffect::NotCommitted).await?;
-        self.commit_revocations(tx, &budget, &saved.events).await?;
-        for event in &saved.events {
-            self.flush_event(&budget, event).await?;
-        }
+        self.commit_revocations(tx, &budget, &enqueued).await?;
+        self.flush_pending_events(&budget, &saved.events, &enqueued)
+            .await?;
         Ok(ControlCommit {
             revision,
             value: saved.value,

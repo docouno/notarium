@@ -26,7 +26,6 @@ const TARGET_NAME: u32 = 0;
 const TARGET_STABLE_ID: u32 = 1;
 const TARGET_LEGACY_OR_NAME: u32 = 2;
 const ALIAS_PAGE: u16 = 64;
-const MAX_AUTHORED_ALIASES_PER_NOTE: usize = 64;
 
 pub(crate) struct LinkNote {
     pub id: NoteId,
@@ -355,17 +354,12 @@ fn target<'a>(raw: &'a str, source: &FolderId, folders: &FolderTopology) -> Targ
     } else {
         TARGET_NAME
     };
-    let leaf = lookup_key(raw.rsplit('/').next().unwrap_or_default());
-    let leaf = leaf.strip_suffix(".md").unwrap_or(&leaf);
-    let valid = !matches!(leaf, "" | "." | "..");
+    let leaf_opt = notarium_syntax::extract::normalize_wikilink_leaf(raw);
+    let valid = leaf_opt.is_some();
     Target {
         raw,
         kind,
-        leaf: if valid {
-            leaf.to_owned()
-        } else {
-            String::new()
-        },
+        leaf: leaf_opt.unwrap_or_default(),
         directory: valid.then(|| folders.directory(source, raw)).flatten(),
         uses_relative_prefix: valid && raw.contains('/') && !raw.starts_with('/'),
     }
@@ -390,26 +384,23 @@ pub(crate) fn candidate_keys(
     insert(FILENAME, GLOBAL_FOLDER, &note.slug_fold);
     insert(11, folder, &note.title);
     insert(30, GLOBAL_FOLDER, &note.title);
-    if let Some(YamlValue::String(slug)) = note.raw_fields.get("slug") {
-        insert(PATH_SLUG, folder, slug);
-        insert(40, GLOBAL_FOLDER, slug);
+    let (frontmatter_slug, frontmatter_aliases) =
+        notarium_syntax::extract::authored_frontmatter_link_keys(&note.raw_fields);
+    if let Some(slug_key) = frontmatter_slug {
+        keys.insert((PATH_SLUG, folder, slug_key.clone()));
+        keys.insert((40, GLOBAL_FOLDER, slug_key));
     }
-    if let Some(YamlValue::Sequence(aliases)) = note.raw_fields.get("aliases") {
-        let mut added = 0usize;
-        for alias in aliases {
-            if let YamlValue::String(alias) = alias {
-                if added >= MAX_AUTHORED_ALIASES_PER_NOTE {
-                    break;
-                }
-                insert(AUTHORED_ALIAS, GLOBAL_FOLDER, alias);
-                added += 1;
-            }
-        }
+    for alias_key in frontmatter_aliases {
+        keys.insert((AUTHORED_ALIAS, GLOBAL_FOLDER, alias_key));
     }
+    // A changed target replaces its entire sorted candidate set. Key rows
+    // by position so even several aliases with a shared long prefix coexist.
     keys.into_iter()
+        .enumerate()
         .map(
-            |(tier, scope_folder_dense_id, leaf_norm_key)| CandidateLookupKey {
+            |(ordinal, (tier, scope_folder_dense_id, leaf_norm_key))| CandidateLookupKey {
                 space_id: space.clone(),
+                key_ord: ordinal as u64,
                 tier,
                 scope_folder_dense_id,
                 leaf_norm_key,

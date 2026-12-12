@@ -10,8 +10,9 @@ use rusqlite::{
     backup::{Backup, StepResult},
 };
 use std::{path::Path, time::Duration};
-const EPOCH: &str =
-    "SELECT epoch_version,state,installation_id FROM v1_storage_epoch WHERE singleton=1";
+const EPOCH: &str = "SELECT epoch_version,state,installation_id,
+    EXISTS (SELECT 1 FROM control_operations WHERE state IN ('pending','canonical'))
+    FROM v1_storage_epoch WHERE singleton=1";
 const KEYS: &str = "SELECT key_id,key_hash,generation,state,canary,created_at,retired_at FROM secret_keyring WHERE retired_at IS NULL ORDER BY generation LIMIT 4097";
 pub(crate) struct SqliteCut {
     source: Connection,
@@ -129,11 +130,13 @@ impl SqliteCut {
             .map_err(|_| failure())?;
         self.pinned = true;
         session.mark_pinned()?;
-        let (schema, state, installation): (u32, String, String) = self
+        let (schema, state, installation, pending): (u32, String, String, bool) = self
             .source
             .prepare_cached(EPOCH)
             .map_err(|_| failure())?
-            .query_row([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .query_row([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
             .map_err(|_| failure())?;
         if schema != TARGET_SCHEMA_VERSION
             || state != "ready"
@@ -166,6 +169,9 @@ impl SqliteCut {
         }
         if count != keys.len() {
             return Err(failure());
+        }
+        if pending {
+            return Err(super::pending_space_operation());
         }
         Ok(expected.clone())
     }

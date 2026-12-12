@@ -3,6 +3,28 @@ use notarium_syntax::{carrier::Carrier, frontmatter, live::*, markdown::*, patch
 use std::collections::BTreeMap;
 
 #[test]
+fn section_replacement_bounds_expanded_quote_prefixes() {
+    let prefix = "> ".repeat(128);
+    let source = format!("{prefix}# H\n");
+    let selector = SectionSelector {
+        title: "H".into(),
+        occurrence: None,
+    };
+    // A small logical input would expand beyond the canonical 64 MiB limit.
+    let oversized = "\n".repeat(262_144);
+    assert!(matches!(
+        replace_section(&source, &selector, &oversized),
+        Err(notarium_core::DomainError::ValidationFailed { diagnostic })
+            if diagnostic.reason == notarium_core::error::ValidationReason::InvalidRange
+    ));
+    let plan = replace_section(&source, &selector, "a\rb\r\nc\n").unwrap();
+    assert_eq!(
+        patch::apply(&source, &plan).unwrap(),
+        format!("{source}{prefix}a\r{prefix}b\r\n{prefix}c\n")
+    );
+}
+
+#[test]
 fn sections_end_at_the_owning_container_and_preserve_neighbors() {
     let source = "# H\nold\n## Child\nmore\n# Next\nkept\n";
     let expected_body = "old\n## Child\nmore\n";

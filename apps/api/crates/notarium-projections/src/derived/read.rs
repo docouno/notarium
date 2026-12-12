@@ -23,6 +23,25 @@ pub(crate) struct GroupRankRange<'a> {
 }
 
 impl DerivedStore {
+    /// Keep the full comparison for exact matches, bytewise ranges and
+    /// pagination. The additional condition can only narrow the index scan.
+    pub(super) fn add_prefix_bound(
+        &self,
+        filter: &mut String,
+        params: &mut Vec<SqlValue>,
+        column: &'static str,
+        op: &'static str,
+        text: &str,
+    ) {
+        use super::schema::KEY_CHARS;
+        use std::fmt::Write;
+        if self.database.is_postgres() {
+            write!(filter, " AND substr({column}, 1, {KEY_CHARS}) {op} ?")
+                .expect("writing a String");
+            params.push(value(&text.chars().take(KEY_CHARS).collect::<String>()));
+        }
+    }
+
     pub async fn watermarks(
         &self,
         space: &SpaceId,
@@ -63,18 +82,41 @@ impl DerivedStore {
         cut: SpaceSeq,
         folder_ids: &[FolderId],
     ) -> Result<BTreeMap<FolderId, ProjectedFolder>, PortError> {
-        if folder_ids.is_empty() {
-            self.check_cut(scope, cut).await?;
-            return Ok(BTreeMap::new());
-        }
-        check_batch(folder_ids.len())?;
-        let keys: Vec<String> = folder_ids.iter().map(|id| id.as_str().to_owned()).collect();
         Ok(self
-            .at_cut_in_text::<ProjectedFolder>(scope, cut, "folder_id", keys)
+            .folder_rows::<ProjectedFolder>(scope, cut, folder_ids)
             .await?
             .into_iter()
             .map(|row| (row.folder_id.clone(), row))
             .collect())
+    }
+
+    pub(crate) async fn card_folders(
+        &self,
+        scope: &HistoryScope,
+        cut: SpaceSeq,
+        folder_ids: &[FolderId],
+    ) -> Result<BTreeMap<FolderId, CardFolder>, PortError> {
+        Ok(self
+            .folder_rows::<CardFolder>(scope, cut, folder_ids)
+            .await?
+            .into_iter()
+            .map(|row| (row.folder_id.clone(), row))
+            .collect())
+    }
+
+    async fn folder_rows<R: SqlRecord + Send + 'static>(
+        &self,
+        scope: &HistoryScope,
+        cut: SpaceSeq,
+        folder_ids: &[FolderId],
+    ) -> Result<Vec<R>, PortError> {
+        if folder_ids.is_empty() {
+            self.check_cut(scope, cut).await?;
+            return Ok(Vec::new());
+        }
+        check_batch(folder_ids.len())?;
+        let keys = folder_ids.iter().map(|id| id.as_str().to_owned()).collect();
+        self.at_cut_in_text(scope, cut, "folder_id", keys).await
     }
 
     pub async fn notes_page(
@@ -84,7 +126,44 @@ impl DerivedStore {
         after: Option<u32>,
         limit: PageLimit,
     ) -> Result<Vec<ProjectedNote>, PortError> {
-        self.dense_page(scope, cut, "dense_id", after, limit).await
+        // Measure only the next keyset before fetching full rows. The
+        // scalar upper bound keeps both scans on (space_id, dense_id).
+        // Allow 512 bytes per row for IDs, digests and scalars. Always
+        // admit the first row even if it exceeds the staging budget.
+        let after = after.map_or(-1, i64::from);
+        self.at_cut(
+            scope,
+            cut,
+            "dense_id > ? AND dense_id <= (
+                WITH sizes AS (
+                    SELECT dense_id,
+                        512 + octet_length(slug) + octet_length(slug_fold)
+                        + octet_length(title) + octet_length(title_fold) + octet_length(preview)
+                        + octet_length(tags_msgpack) + octet_length(view_blocks_msgpack)
+                        + octet_length(raw_fields_msgpack) + octet_length(header_diagnostic_msgpack)
+                        + octet_length(evaluated_fields_msgpack) + octet_length(diagnostics_msgpack)
+                        AS row_bytes
+                    FROM projected_notes
+                    WHERE space_id = ? AND dense_id > ?
+                    ORDER BY dense_id LIMIT ?
+                ), totals AS (
+                    SELECT dense_id, SUM(row_bytes) OVER (ORDER BY dense_id) AS page_bytes
+                    FROM sizes
+                )
+                SELECT COALESCE(MAX(dense_id) FILTER (WHERE page_bytes <= ?), MIN(dense_id))
+                FROM totals
+            )",
+            vec![
+                value(&after),
+                value(&scope.space_id),
+                value(&after),
+                value(&limit.get()),
+                value(&(super::MAX_STAGE_BYTES as i64)),
+                value(&limit.get()),
+            ],
+            "ORDER BY dense_id LIMIT ?",
+        )
+        .await
     }
 
     pub async fn folders_page(
@@ -116,6 +195,8 @@ impl DerivedStore {
             let upper = format!("{path}0");
             filter.push_str(" AND norm_path_prefix >= ? AND norm_path_prefix < ?");
             args.extend([value(&lower), value(&upper)]);
+            self.add_prefix_bound(&mut filter, &mut args, "norm_path_prefix", ">=", &lower);
+            self.add_prefix_bound(&mut filter, &mut args, "norm_path_prefix", "<=", &upper);
         }
         let rows = self
             .at_cut::<FolderIdentity>(scope, cut, filter, args, "ORDER BY folder_id")
@@ -690,14 +771,17 @@ impl DerivedStore {
         cut: SpaceSeq,
         normalized_path: &str,
     ) -> Result<Option<ProjectedFolder>, PortError> {
+        let mut filter = String::from("norm_path_prefix = ?");
+        let mut args = vec![value(&normalized_path.to_owned())];
+        self.add_prefix_bound(
+            &mut filter,
+            &mut args,
+            "norm_path_prefix",
+            "=",
+            normalized_path,
+        );
         let mut rows = self
-            .at_cut::<ProjectedFolder>(
-                scope,
-                cut,
-                "norm_path_prefix = ?",
-                vec![value(&normalized_path.to_owned())],
-                "LIMIT 2",
-            )
+            .at_cut::<ProjectedFolder>(scope, cut, filter, args, "LIMIT 2")
             .await?;
         if rows.len() > 1 {
             return Err(invalid_row());

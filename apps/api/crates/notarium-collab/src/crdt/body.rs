@@ -12,7 +12,7 @@ use std::{
     ops::Range,
 };
 
-use notarium_core::span::ByteSpan;
+use notarium_core::{document::MAX_NOTE_TITLE_BYTES, span::ByteSpan};
 use notarium_syntax::markdown;
 use yrs::{ID, block::ClientID};
 
@@ -258,7 +258,11 @@ pub(super) struct BodyIndex {
     head: Option<ID>,
     tail: Option<ID>,
     pub(super) len: u32,
-    fences: usize,
+    // Exact after rebuild. Each locally deleted UTF-16 unit frees at least
+    // one byte, so deletions can only make this bound more conservative.
+    pub(super) max_utf8_bytes: usize,
+    guarded: bool,
+    pub(super) oversized_h1: bool,
     deleted_anchors: HashMap<ID, Gap>,
     deleted_order: VecDeque<ID>,
 }
@@ -270,6 +274,7 @@ pub(super) struct LocalEdit {
 }
 
 pub(super) struct Insertion {
+    bytes: usize,
     pub(super) id: ID,
     pub(super) units: NibbleBuf,
     left: Option<ID>,
@@ -287,19 +292,21 @@ pub(super) struct Removal {
 impl BodyIndex {
     pub(super) fn rebuild(body: &str, ordered: &[(ID, &str)]) -> Result<Self, Reject> {
         guard_work!(whole_body_passes += 1, body_input_bytes += body.len());
-        let fences = body
-            .as_bytes()
-            .iter()
-            .filter(|b| matches!(b, b'`' | b'~'))
-            .count();
-        let plain = if fences == 0 {
-            vec![]
-        } else {
-            plain_lines(body)?
-        };
+        // ATX and Setext H1s require a literal '#' or '=' respectively.
+        // Reuse the fence proof and its parse when either can be present.
         let mut result = Self {
-            fences,
+            max_utf8_bytes: body.len(),
+            guarded: body.contains(structural_marker),
             ..Self::default()
+        };
+        let plain = if result.guarded {
+            guard_work!(whole_body_passes += 2, body_input_bytes += body.len() * 2);
+            let span = ByteSpan::new(0, body.len()).map_err(|_| Reject::InvalidBodyContent)?;
+            let analysis = markdown::analyze(body, span).map_err(|_| Reject::InvalidBodyContent)?;
+            result.oversized_h1 = markdown::note_title(None, &analysis.headings).is_err();
+            plain_lines(body, &analysis)
+        } else {
+            vec![]
         };
         let mut offset = 0;
         let mut line = 0;
@@ -401,19 +408,20 @@ impl BodyIndex {
             }
             (left, right)
         };
-        let plain = self.fences != 0;
+        let plain = self.guarded;
         if plain {
             if !text.chars().all(prose_inner) || !self.prose_gap(left, right, text.chars().next()?)
             {
                 return None;
             }
-        } else if text.contains(['`', '~']) {
+        } else if text.contains(structural_marker) {
             return None;
         }
         let units = NibbleBuf::from_str(text);
         guard_work!(utf16_writes += units.len() as usize);
         Some(LocalEdit {
             insert: Some(Insertion {
+                bytes: text.len(),
                 id: block.id,
                 left,
                 right,
@@ -441,7 +449,7 @@ impl BodyIndex {
         while clock < end {
             let current = ID::new(id.client, clock);
             let run = self.run(current)?;
-            if self.fences != 0 && !run.plain {
+            if self.guarded && !run.plain {
                 return None;
             }
             let step_end = run.end().min(end);
@@ -450,7 +458,7 @@ impl BodyIndex {
             }
             clock = step_end;
         }
-        if self.fences != 0
+        if self.guarded
             && !left.is_some_and(|id| self.is_plain(id))
             && !right.is_some_and(|id| {
                 self.is_plain(id) && self.unit_class(id).is_some_and(UnitClass::can_start_line)
@@ -485,12 +493,14 @@ impl BodyIndex {
             }
             self.join(left, right);
             self.len -= len;
+            self.max_utf8_bytes -= len as usize;
             self.remember_deleted_anchor(
                 ID::new(first.client, first.clock + len - 1),
                 (left, right),
             );
         }
         if let Some(Insertion {
+            bytes,
             id,
             left,
             right,
@@ -501,6 +511,7 @@ impl BodyIndex {
             let inserted = units.len();
             self.insert_gap(id, left, right, &units, plain);
             self.len += inserted;
+            self.max_utf8_bytes = self.max_utf8_bytes.saturating_add(bytes);
         }
     }
 
@@ -697,8 +708,12 @@ fn page(id: ID) -> Page {
     (id.client, id.clock / PAGE_UNITS)
 }
 
+fn structural_marker(ch: char) -> bool {
+    matches!(ch, '`' | '~' | '#' | '=')
+}
+
 fn prose_inner(ch: char) -> bool {
-    !matches!(ch, '\r' | '\n' | '`' | '~' | '|' | '<')
+    !structural_marker(ch) && !matches!(ch, '\r' | '\n' | '|' | '<')
 }
 
 fn prose_start(ch: char) -> bool {
@@ -768,10 +783,22 @@ fn iter_lines(body: &str) -> impl Iterator<Item = (usize, usize)> + '_ {
     })
 }
 
-fn plain_lines(body: &str) -> Result<Vec<Range<usize>>, Reject> {
-    guard_work!(whole_body_passes += 2, body_input_bytes += body.len() * 2);
-    let span = ByteSpan::new(0, body.len()).map_err(|_| Reject::InvalidBodyContent)?;
-    let analysis = markdown::analyze(body, span).map_err(|_| Reject::InvalidBodyContent)?;
+fn plain_lines(body: &str, analysis: &markdown::MarkdownAnalysis) -> Vec<Range<usize>> {
+    let title = analysis
+        .headings
+        .iter()
+        .find(|heading| heading.level == 1)
+        .map(|heading| heading.heading_span);
+    // Reference expansion is budgeted over the entire input. Even deleting
+    // ordinary prose can turn a link in the title back into literal text.
+    // Short headings always fit. Only label text contributes, never a link
+    // destination. Even an entity yielding two UTF-8 scalars uses at most
+    // eight output bytes per source byte.
+    if title.is_some_and(|span| {
+        span.len() > MAX_NOTE_TITLE_BYTES / 8 && body[span.start()..span.end()].contains('[')
+    }) {
+        return Vec::new();
+    }
     let mut visible = analysis.text_ranges.iter().peekable();
     let mut fences = analysis.fences.iter().peekable();
     let mut result = Vec::new();
@@ -817,7 +844,9 @@ fn plain_lines(body: &str) -> Result<Vec<Range<usize>>, Reject> {
             chunk_candidates.clear();
             continue;
         }
-        if !chunk_safe {
+        // Keep every physical line of the first H1 out of the local
+        // proof, including multi-line Setext headings inside containers.
+        if !chunk_safe || title.is_some_and(|span| span.start() < end && span.end() > start) {
             continue;
         }
         if let Some(first_text) = visible
@@ -834,5 +863,5 @@ fn plain_lines(body: &str) -> Result<Vec<Range<usize>>, Reject> {
         }
     }
     flush_chunk(&mut chunk_candidates, &mut chunk_safe, &mut result);
-    Ok(result)
+    result
 }

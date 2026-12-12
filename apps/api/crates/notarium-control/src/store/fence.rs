@@ -71,8 +71,8 @@ impl FileFence {
     }
 
     pub(crate) async fn writer(path: PathBuf, budget: OperationBudget) -> Result<Self, PortError> {
-        // The calling owned transaction/bootstrap task retains its admission
-        // until this blocking owner returns, even if its external waiter drops.
+        // Blocking flock acquisition polls `budget.check` every millisecond so a
+        // cancelled or expired caller releases the blocking worker promptly.
         tokio::task::spawn_blocking(move || {
             Self::acquire(&path, false, || budget.check(CommitEffect::NotCommitted))
         })

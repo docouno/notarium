@@ -18,6 +18,7 @@ pub(super) async fn check(
             scope,
             owner,
             BatchItem::Create(CreateNote {
+                folder_page: false,
                 note: note.clone(),
                 slug: slug.into(),
                 parent: None,
@@ -214,6 +215,7 @@ pub(super) async fn check(
             scope,
             owner,
             Link {
+                target_title: None,
                 source: source.clone(),
                 target,
                 relation: "related".into(),
@@ -286,44 +288,30 @@ pub(super) async fn check(
     assert_eq!(closed.carrier_rev_id, current.value.revision);
 
     let accepted = store.accept_batch(ctx.clone(), mixed).await.unwrap();
-    assert!(accepted.items[0].is_ok());
+    // Only the independent create committed while the source was in a live room.
+    assert!(!accepted.items[0].as_ref().unwrap().replayed);
+    assert!(accepted.items[1].as_ref().unwrap().replayed);
     assert_eq!(
         &accepted.items[1].as_ref().unwrap().value.revision,
         other_before.metadata().revision()
     );
-    // Existing link-batch receipts included the old base digest. The retry must
-    // recover it from the original revision after this source already advanced.
-    let identity = &link_batch.items[0].identity;
-    let legacy = format!(
-        "src={}\0base={}\0line=- related: [[{}]]\n",
-        other.as_str(),
-        other_before.digest().to_hex(),
-        note.as_str()
-    );
-    let mut hash = blake3::Hasher::new();
-    hash.update(b"notarium-cmd-v1:link\0");
-    hash.update(identity.hash.as_bytes());
-    hash.update(&[0]);
-    hash.update(legacy.as_bytes());
-    let hash = hash.finalize().to_hex();
-    let literal = if postgres {
-        format!("decode('{hash}', 'hex')")
-    } else {
-        format!("X'{hash}'")
-    };
-    let count = store.execute_diagnostic_write_sql_for_test(&format!(
-        "UPDATE command_receipts SET command_hash={literal} WHERE space_id='{}' AND idempotency_key='{}'",
-        scope.space_id.as_str(), identity.key.as_str())).await.unwrap();
-    assert_eq!(count, 1);
     let linked = store
         .link_many(ctx.clone(), link_batch.clone())
         .await
         .unwrap();
-    assert!(linked.items.iter().all(Result::is_ok));
+    // The first link committed earlier. The second can now enter the closed room.
+    assert!(linked.items[0].as_ref().unwrap().replayed);
+    assert!(!linked.items[1].as_ref().unwrap().replayed);
     let repeated = store
         .link_many(ctx.clone(), link_batch.clone())
         .await
         .unwrap();
+    assert!(
+        repeated
+            .items
+            .iter()
+            .all(|row| row.as_ref().unwrap().replayed)
+    );
     assert_eq!(
         linked.committed_high_watermark,
         repeated.committed_high_watermark
@@ -343,12 +331,13 @@ pub(super) async fn check(
     );
 
     // Batch-era receipts replay through the single endpoint after the head advances.
-    let legacy_single = store
+    let single_replay = store
         .link(ctx.clone(), link_batch.items[0].clone())
         .await
         .unwrap();
+    assert!(single_replay.replayed);
     assert_eq!(
-        legacy_single.receipt,
+        single_replay.receipt,
         linked.items[0].as_ref().unwrap().receipt
     );
 
@@ -359,6 +348,8 @@ pub(super) async fn check(
         .link_many(ctx.clone(), once(req.clone()))
         .await
         .unwrap();
+    assert!(!single.replayed);
+    assert!(batch_replay.items[0].as_ref().unwrap().replayed);
     assert_eq!(
         batch_replay.items[0].as_ref().unwrap().receipt,
         single.receipt
@@ -373,55 +364,29 @@ pub(super) async fn check(
     );
 
     let mut collision = req.clone();
-    collision.input.target = LinkTarget::AuthoredName(note.as_str().into());
-    for old_single in [false, true] {
-        if old_single {
-            // Same textual target but an untyped single-link fingerprint from the old writer.
-            let mut hash = blake3::Hasher::new();
-            hash.update(b"notarium-cmd-v1:link\0");
-            hash.update(req.identity.hash.as_bytes());
-            hash.update(&[0]);
-            hash.update(
-                format!(
-                    "src={}\0line=- related: [[{}]]\n",
-                    other.as_str(),
-                    note.as_str()
-                )
-                .as_bytes(),
-            );
-            let hex = hash.finalize().to_hex();
-            let literal = if postgres {
-                format!("decode('{hex}', 'hex')")
-            } else {
-                format!("X'{hex}'")
-            };
-            assert_eq!(store.execute_diagnostic_write_sql_for_test(&format!(
-                "UPDATE command_receipts SET command_hash={literal} WHERE space_id='{}' AND idempotency_key='{}'",
-                scope.space_id.as_str(),req.identity.key.as_str())).await.unwrap(),1);
-        }
-        assert!(matches!(
-            store.link(ctx.clone(), collision.clone()).await,
-            Err(PortError::Domain(DomainError::IdempotencyKeyReused))
-        ));
-        let refused = store
-            .link_many(ctx.clone(), once(collision.clone()))
-            .await
-            .unwrap();
-        assert!(matches!(
-            refused.items[0],
-            Err(DomainError::IdempotencyKeyReused)
-        ));
-        let accepted = store
-            .link_many(ctx.clone(), once(req.clone()))
-            .await
-            .unwrap();
-        assert_eq!(accepted.items[0].as_ref().unwrap().receipt, single.receipt);
-        assert_eq!(
-            store.link(ctx.clone(), req.clone()).await.unwrap().receipt,
-            single.receipt
-        );
-        assert_eq!(accepted.committed_high_watermark, boundary);
-    }
+    collision.input.target = LinkTarget::AuthoredName("Different Target Title".into());
+    assert!(matches!(
+        store.link(ctx.clone(), collision.clone()).await,
+        Err(PortError::Domain(DomainError::IdempotencyKeyReused))
+    ));
+    let refused = store
+        .link_many(ctx.clone(), once(collision.clone()))
+        .await
+        .unwrap();
+    assert!(matches!(
+        refused.items[0],
+        Err(DomainError::IdempotencyKeyReused)
+    ));
+    let accepted = store
+        .link_many(ctx.clone(), once(req.clone()))
+        .await
+        .unwrap();
+    assert_eq!(accepted.items[0].as_ref().unwrap().receipt, single.receipt);
+    assert_eq!(
+        store.link(ctx.clone(), req.clone()).await.unwrap().receipt,
+        single.receipt
+    );
+    assert_eq!(accepted.committed_high_watermark, boundary);
 
     let chained = LinkBatch {
         items: vec![
@@ -446,7 +411,8 @@ pub(super) async fn check(
             .contains("[[last-target]]")
     );
 
-    check_metadata_retries(store, ctx, scope, owner, &other, postgres).await;
+    let _ = postgres;
+    check_metadata_retries(store, ctx, scope, owner, &other).await;
 }
 
 async fn check_metadata_retries(
@@ -455,7 +421,6 @@ async fn check_metadata_retries(
     scope: &HistoryScope,
     owner: &PrincipalId,
     note: &NoteId,
-    postgres: bool,
 ) {
     let metadata = |slug: &str| MoveNote {
         note: note.clone(),
@@ -491,6 +456,7 @@ async fn check_metadata_retries(
             note: note.clone(),
             slug: "literal-title".into(),
             title: None,
+            plan: None,
         },
     );
     no_title.preconditions.revision = Some(moved.value.revision.clone());
@@ -504,28 +470,10 @@ async fn check_metadata_retries(
         store.rename_note(ctx.clone(), literal.clone()).await,
         Err(PortError::Domain(DomainError::IdempotencyKeyReused))
     ));
-    let old_rename = format!("note={}\0slug=literal-title\0title=<none>", note.as_str());
-    install_legacy_hash(
-        store,
-        scope,
-        "rename_note",
-        &no_title.identity,
-        &old_rename,
-        postgres,
-    )
-    .await;
-    assert_eq!(
-        store
-            .rename_note(ctx.clone(), no_title.clone())
-            .await
-            .unwrap()
-            .receipt,
-        first_rename.receipt
-    );
-    assert!(matches!(
-        store.rename_note(ctx.clone(), literal.clone()).await,
-        Err(PortError::Domain(DomainError::IdempotencyKeyReused))
-    ));
+    let repeated_rename = store.rename_note(ctx.clone(), no_title).await.unwrap();
+    assert!(!first_rename.replayed);
+    assert!(repeated_rename.replayed);
+    assert_eq!(repeated_rename.receipt, first_rename.receipt);
 
     literal.identity = next_mutation(scope, owner, ()).identity;
     literal.preconditions.revision = Some(first_rename.value.revision);
@@ -535,97 +483,47 @@ async fn check_metadata_retries(
         .unwrap();
     let mut opposite = literal.clone();
     opposite.input.title = None;
-    for old in [false, true] {
-        if old {
-            install_legacy_hash(
-                store,
-                scope,
-                "rename_note",
-                &literal.identity,
-                &old_rename,
-                postgres,
-            )
-            .await;
-        }
-        assert_eq!(
-            store
-                .rename_note(ctx.clone(), literal.clone())
-                .await
-                .unwrap()
-                .receipt,
-            titled.receipt
-        );
-        assert!(matches!(
-            store.rename_note(ctx.clone(), opposite.clone()).await,
-            Err(PortError::Domain(DomainError::IdempotencyKeyReused))
-        ));
-    }
+    assert_eq!(
+        store
+            .rename_note(ctx.clone(), literal.clone())
+            .await
+            .unwrap()
+            .receipt,
+        titled.receipt
+    );
+    assert!(matches!(
+        store.rename_note(ctx.clone(), opposite.clone()).await,
+        Err(PortError::Domain(DomainError::IdempotencyKeyReused))
+    ));
 
     let mut different = request.clone();
     different.preconditions.revision = Some(titled.value.revision);
-    for old in [false, true] {
-        if old {
-            let fp = format!("note={}\0parent=<root>\0slug=qualified-move", note.as_str());
-            install_legacy_hash(store, scope, "move_note", &request.identity, &fp, postgres).await;
-        }
-        assert!(matches!(
-            store.move_note(ctx.clone(), different.clone()).await,
-            Err(PortError::Domain(DomainError::IdempotencyKeyReused))
-        ));
-        let rejected = store
-            .accept_batch(ctx.clone(), batch(&different))
-            .await
-            .unwrap();
-        assert!(matches!(
-            rejected.items[0],
-            Err(DomainError::IdempotencyKeyReused)
-        ));
-        let mut epoch = request.clone();
-        epoch.preconditions.lineage = Some(notarium_core::ids::LineageEpoch::MAX);
-        assert!(matches!(
-            store.move_note(ctx.clone(), epoch).await,
-            Err(PortError::Domain(DomainError::IdempotencyKeyReused))
-        ));
-        let confirmed = store
-            .accept_batch(ctx.clone(), batch(&request))
-            .await
-            .unwrap();
-        assert_eq!(confirmed.items[0].as_ref().unwrap().receipt, moved.receipt);
-        assert_eq!(
-            store
-                .move_note(ctx.clone(), request.clone())
-                .await
-                .unwrap()
-                .receipt,
-            moved.receipt
-        );
-        assert_eq!(confirmed.committed_high_watermark, titled.receipt.seq());
-    }
-}
-
-async fn install_legacy_hash(
-    store: &CanonicalStore,
-    scope: &HistoryScope,
-    kind: &str,
-    identity: &CommandIdentity,
-    payload: &str,
-    postgres: bool,
-) {
-    let mut hash = blake3::Hasher::new();
-    hash.update(b"notarium-cmd-v1:");
-    hash.update(kind.as_bytes());
-    hash.update(&[0]);
-    hash.update(identity.hash.as_bytes());
-    hash.update(&[0]);
-    hash.update(payload.as_bytes());
-    let hex = hash.finalize().to_hex();
-    let literal = if postgres {
-        format!("decode('{hex}','hex')")
-    } else {
-        format!("X'{hex}'")
-    };
-    assert_eq!(store.execute_diagnostic_write_sql_for_test(&format!(
-        "UPDATE command_receipts SET command_hash={literal} WHERE space_id='{}' AND actor_id='{}' AND idempotency_key='{}'",
-        scope.space_id.as_str(), identity.actor.as_str(), identity.key.as_str()
-    )).await.unwrap(),1);
+    assert!(matches!(
+        store.move_note(ctx.clone(), different.clone()).await,
+        Err(PortError::Domain(DomainError::IdempotencyKeyReused))
+    ));
+    let rejected = store
+        .accept_batch(ctx.clone(), batch(&different))
+        .await
+        .unwrap();
+    assert!(matches!(
+        rejected.items[0],
+        Err(DomainError::IdempotencyKeyReused)
+    ));
+    let mut epoch = request.clone();
+    epoch.preconditions.lineage = Some(notarium_core::ids::LineageEpoch::MAX);
+    assert!(matches!(
+        store.move_note(ctx.clone(), epoch).await,
+        Err(PortError::Domain(DomainError::IdempotencyKeyReused))
+    ));
+    let confirmed = store
+        .accept_batch(ctx.clone(), batch(&request))
+        .await
+        .unwrap();
+    assert_eq!(confirmed.items[0].as_ref().unwrap().receipt, moved.receipt);
+    let repeated_move = store.move_note(ctx.clone(), request).await.unwrap();
+    assert!(!moved.replayed);
+    assert!(repeated_move.replayed);
+    assert_eq!(repeated_move.receipt, moved.receipt);
+    assert_eq!(confirmed.committed_high_watermark, titled.receipt.seq());
 }

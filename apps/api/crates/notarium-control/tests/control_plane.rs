@@ -96,6 +96,7 @@ async fn run_concurrent_load_pool_isolation_and_untainted_metadata(pg: bool) {
     fixture.catalog.project_entries.lock().unwrap().insert(
         (project.space_id.clone(), project.folder_id.clone()),
         ProjectInfo {
+            project_slug: "project".into(),
             folder: project.clone(),
             name: "Shared project".into(),
         },
@@ -113,9 +114,10 @@ async fn run_concurrent_load_pool_isolation_and_untainted_metadata(pg: bool) {
             facts: ResourceFacts {
                 space: shared.space.clone(),
                 class: DocClass::UserDoc,
+                project: Some(project.folder_id.clone()),
                 ancestor_folders: vec![project.folder_id.clone()],
                 folder_write_locked: false,
-                ability_package: None,
+                note: None,
             },
         },
     );
@@ -142,9 +144,10 @@ async fn run_concurrent_load_pool_isolation_and_untainted_metadata(pg: bool) {
             facts: ResourceFacts {
                 space: personal_space.clone(),
                 class: DocClass::UserDoc,
+                project: None,
                 ancestor_folders: vec![],
                 folder_write_locked: false,
-                ability_package: None,
+                note: None,
             },
         },
     );
@@ -171,41 +174,63 @@ async fn run_concurrent_load_pool_isolation_and_untainted_metadata(pg: bool) {
         .await
         .unwrap();
 
-    let ability_ref = AbilityRef {
-        id: AbilityId::from_bytes([15; 16]),
-        placement: AbilityPlacement::OwnedSpace(shared.space.id.clone()),
-        revision: RevisionId::from_bytes([1; 16]),
-    };
     let ability_note = NoteRef {
         space_id: shared.space.id.clone(),
         note_id: NoteId::from_bytes([16; 16]),
     };
-    fixture
-        .catalog
-        .ability_entries
-        .lock()
-        .unwrap()
-        .push(AbilityDescriptor {
+    let ability_ref = AbilityRef {
+        identity: AbilityIdentity::Note {
+            note: ability_note.clone(),
+        },
+        scope: AbilityScope::Space(shared.space.id.clone()),
+        revision: RevisionId::from_bytes([1; 16]),
+    };
+    let skill_note = NoteRef {
+        space_id: shared.space.id.clone(),
+        note_id: NoteId::from_bytes([19; 16]),
+    };
+    let skill_ref = AbilityRef {
+        identity: AbilityIdentity::Note {
+            note: skill_note.clone(),
+        },
+        scope: AbilityScope::Space(shared.space.id.clone()),
+        revision: RevisionId::from_bytes([2; 16]),
+    };
+    {
+        let mut abilities = fixture.catalog.ability_entries.lock().unwrap();
+        abilities.push(AbilitySummary {
             reference: ability_ref.clone(),
             kind: AbilityKind::Role,
             name: "shared-role".into(),
-            enabled: true,
+            description: None,
             healthy: true,
             lifecycle: Lifecycle::Active,
-            entrypoint: ability_note.clone(),
-            auxiliary_files: vec![],
+            skill_links: vec![AbilitySkillLink::Slug("shared-skill".into())],
+            metadata: None,
         });
+        abilities.push(AbilitySummary {
+            reference: skill_ref,
+            kind: AbilityKind::Skill,
+            name: "shared-skill".into(),
+            description: None,
+            healthy: true,
+            lifecycle: Lifecycle::Active,
+            skill_links: vec![],
+            metadata: None,
+        });
+    }
     fixture.catalog.note_entries.lock().unwrap().insert(
         (shared.space.id.clone(), ability_note.note_id.clone()),
         CatalogNote {
-            reference: ability_note,
+            reference: ability_note.clone(),
             lifecycle: Lifecycle::Active,
             facts: ResourceFacts {
                 space: shared.space.clone(),
                 class: DocClass::Skill,
+                project: None,
                 ancestor_folders: vec![],
                 folder_write_locked: false,
-                ability_package: Some(ability_ref.id),
+                note: Some(ability_note.note_id),
             },
         },
     );
@@ -222,6 +247,8 @@ async fn run_concurrent_load_pool_isolation_and_untainted_metadata(pg: bool) {
                         name: Some("concurrency-ep".into()),
                     },
                     project_hint: None,
+                    active_role: None,
+                    expected_project_hint: Default::default(),
                 },
             },
         )
@@ -256,7 +283,7 @@ async fn run_concurrent_load_pool_isolation_and_untainted_metadata(pg: bool) {
         )
         .await
         .unwrap();
-    assert_eq!(spaces_page.items.len(), 2);
+    assert_eq!(spaces_page.items.len(), 3);
     // Each Space contributes one catalog page in this fixture. Either Space can sort first.
     let mut projects = Vec::new();
     let mut continuation = None;
@@ -276,20 +303,176 @@ async fn run_concurrent_load_pool_isolation_and_untainted_metadata(pg: bool) {
     }
     assert!(continuation.is_none());
     assert_eq!(projects.as_slice(), std::slice::from_ref(&project));
-    let abilities_page = plane
-        .discover_abilities(
-            agent_ctx.clone(),
-            AbilityQuery {
-                page: ControlPageRequest::new(20, None).unwrap(),
-                project: None,
-                kind: None,
-                name: None,
-                authoring: false,
-            },
+    assert!(
+        plane
+            .list_ability_mutes(agent_ctx.clone())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // InAppProvider and ProposalHumanAccess::ReadOnly contexts must be rejected from
+    // `revalidate_chat_viewer` and from non-agent `fence_canonical_effect` calls.
+    use notarium_core::DomainError;
+    use std::collections::{BTreeMap, BTreeSet};
+    let mut consented = BTreeMap::new();
+    for (sid, grant) in ctx.auth().spaces() {
+        if ctx.auth().instance_space() != Some(sid) {
+            consented.insert(
+                sid.clone(),
+                ProviderSpaceGrant {
+                    read_classes: grant.read_classes.clone(),
+                    project_root: None,
+                },
+            );
+        }
+    }
+    let iap_scope = InAppProviderScope {
+        provider: ProviderResourceId::from_bytes([0xC1; 16]),
+        model: ModelProfileId::from_bytes([0xC2; 16]),
+        primary_space: personal_space.id.clone(),
+        primary_project: None,
+        primary_classes: BTreeSet::from([DocClass::UserDoc, DocClass::Skill]),
+    };
+    assert!(matches!(
+        ctx.auth()
+            .for_in_app_provider(iap_scope.clone(), consented.clone()),
+        Err(DomainError::ValidationFailed { diagnostic })
+            if diagnostic.reason == notarium_core::error::ValidationReason::InvalidAuthority
+    ));
+    let iap_auth = ctx
+        .auth()
+        .for_agent_run(
+            AgentRunId::from_bytes([0xC0; 16]),
+            personal_space.id.clone(),
+            ChatAudience::Personal,
+            ctx.auth().spaces().clone(),
+        )
+        .unwrap()
+        .for_in_app_provider(iap_scope, consented)
+        .unwrap();
+    let iap_ctx = AccountContext::new(iap_auth.clone(), budget());
+    let proposal_ro_auth = EngineAuthContext::for_proposal_human(
+        ctx.auth(),
+        VerifiedHuman::attest(
+            ctx.auth().principal().clone(),
+            ctx.auth().grant().clone(),
+            ctx.auth().spaces().clone(),
+            false,
+        )
+        .with_human_management(true)
+        .with_credential(ctx.auth().credential().cloned().expect("credential")),
+        ProposalHumanAccess::ReadOnly,
+    )
+    .unwrap();
+    let proposal_ro_ctx = AccountContext::new(proposal_ro_auth.clone(), budget());
+
+    assert!(matches!(
+        plane.revalidate_chat_viewer(iap_ctx).await,
+        Err(PortError::Domain(DomainError::AuthenticationFailed))
+    ));
+    assert!(matches!(
+        plane.revalidate_chat_viewer(proposal_ro_ctx).await,
+        Err(PortError::Domain(DomainError::AccessDenied))
+    ));
+
+    let effect_scope = HistoryScope {
+        space_id: personal_space.id.clone(),
+        incarnation: HistoryIncarnation::from_bytes([0xC9; 16]),
+    };
+    let claim_run_auth = ctx
+        .auth()
+        .for_agent_run(
+            AgentRunId::from_bytes([0xC3; 16]),
+            personal_space.id.clone(),
+            ChatAudience::Personal,
+            ctx.auth().spaces().clone(),
+        )
+        .unwrap();
+    for effect in [
+        CanonicalEffect::ExternalCorpusWrite,
+        CanonicalEffect::ChatStop,
+        CanonicalEffect::ChatInput,
+        CanonicalEffect::ChatRedaction,
+    ] {
+        let iap_space =
+            SpaceContext::new(iap_auth.clone(), effect_scope.clone(), budget()).unwrap();
+        assert!(
+            matches!(
+                plane
+                    .fence_canonical_effect(iap_auth.clone(), iap_space, effect)
+                    .await,
+                Err(PortError::Domain(DomainError::AccessDenied))
+            ),
+            "fence_canonical_effect({effect:?}) must reject InAppProvider"
+        );
+        let ro_space =
+            SpaceContext::new(proposal_ro_auth.clone(), effect_scope.clone(), budget()).unwrap();
+        assert!(
+            matches!(
+                plane
+                    .fence_canonical_effect(proposal_ro_auth.clone(), ro_space, effect)
+                    .await,
+                Err(PortError::Domain(DomainError::AccessDenied))
+            ),
+            "fence_canonical_effect({effect:?}) must reject ProposalRead"
+        );
+    }
+    let claim_space =
+        SpaceContext::new(claim_run_auth.clone(), effect_scope.clone(), budget()).unwrap();
+    // Positive control: interactive human initiating ChatClaim for an unbound AgentRun succeeds.
+    plane
+        .fence_canonical_effect(
+            ctx.auth().clone(),
+            claim_space.clone(),
+            CanonicalEffect::ChatClaim,
         )
         .await
+        .expect("interactive human must be allowed to fence ChatClaim for unbound AgentRun");
+    // Binding the SAME AgentRun to an InAppProvider must be rejected for ChatClaim even with a
+    // valid interactive human initiator.
+    let provider_bound_claim_auth = claim_run_auth
+        .for_in_app_provider(
+            InAppProviderScope {
+                provider: ProviderResourceId::from_bytes([0xC5; 16]),
+                model: ModelProfileId::from_bytes([0xC6; 16]),
+                primary_space: personal_space.id.clone(),
+                primary_project: None,
+                primary_classes: BTreeSet::from([DocClass::UserDoc]),
+            },
+            BTreeMap::from([(
+                personal_space.id.clone(),
+                ProviderSpaceGrant {
+                    read_classes: BTreeSet::from([DocClass::UserDoc]),
+                    project_root: None,
+                },
+            )]),
+        )
         .unwrap();
-    assert_eq!(abilities_page.items.len(), 1);
+    let provider_bound_claim_space =
+        SpaceContext::new(provider_bound_claim_auth, effect_scope, budget()).unwrap();
+    assert!(matches!(
+        plane
+            .fence_canonical_effect(
+                ctx.auth().clone(),
+                provider_bound_claim_space,
+                CanonicalEffect::ChatClaim,
+            )
+            .await,
+        Err(PortError::Domain(DomainError::AccessDenied))
+    ));
+    assert!(matches!(
+        plane
+            .fence_canonical_effect(iap_auth, claim_space.clone(), CanonicalEffect::ChatClaim)
+            .await,
+        Err(PortError::Domain(DomainError::AccessDenied))
+    ));
+    assert!(matches!(
+        plane
+            .fence_canonical_effect(proposal_ro_auth, claim_space, CanonicalEffect::ChatClaim)
+            .await,
+        Err(PortError::Domain(DomainError::AccessDenied))
+    ));
     let boot_ctx = plane
         .bootstrap_context(
             agent_ctx,
@@ -305,11 +488,12 @@ async fn run_concurrent_load_pool_isolation_and_untainted_metadata(pg: bool) {
         "metadata visibility checks must never taint an AgentRun branch"
     );
     let personal_facts = ResourceFacts {
-        space: personal_space,
+        space: personal_space.clone(),
         class: DocClass::UserDoc,
+        project: None,
         ancestor_folders: vec![],
         folder_write_locked: false,
-        ability_package: None,
+        note: None,
     };
     agent_auth
         .authorize_direct_write(&personal_facts, &personal_facts)
@@ -339,18 +523,7 @@ async fn run_concurrent_load_pool_isolation_and_untainted_metadata(pg: bool) {
                         .await?;
                 }
                 3 => {
-                    plane
-                        .discover_abilities(
-                            ctx,
-                            AbilityQuery {
-                                page: ControlPageRequest::new(20, None).unwrap(),
-                                project: None,
-                                kind: None,
-                                name: None,
-                                authoring: false,
-                            },
-                        )
-                        .await?;
+                    plane.list_ability_mutes(ctx).await?;
                 }
                 _ => {
                     plane
@@ -373,21 +546,37 @@ async fn run_concurrent_load_pool_isolation_and_untainted_metadata(pg: bool) {
         let episode_id = episode_id.clone();
         set.spawn(async move {
             if i < 2 {
-                plane.touch_episode(ctx, episode_id).await?;
+                let owner = ctx.auth().principal().clone();
+                plane
+                    .start_or_resume_episode(
+                        ctx,
+                        AccountMutation {
+                            identity: command(&owner, &owner, 90 + i, ControlRevision::ZERO),
+                            input: StartEpisode {
+                                selector: EpisodeSelector::Id(episode_id),
+                                project_hint: None,
+                                active_role: None,
+                                expected_project_hint: Default::default(),
+                            },
+                        },
+                    )
+                    .await?;
             } else if i < 7 {
                 plane
                     .record_mcp_dedup(
-                        ctx,
+                        ctx.clone(),
                         McpDedupRecord {
                             key: McpDedupKey {
-                                actor: "agent-actor".into(),
+                                actor: ctx.auth().grant().to_string(),
                                 request_key: CommandKey::from_bytes([100 + i; 16]),
                                 request_hash: ContentDigest::from_bytes([100 + i; 32]),
                                 operation: "create_note".into(),
+                                caller: None,
                             },
                             safe_result: "{\"ok\":true}".into(),
                             effect: AgentEffect::Write,
                             ttl_ms: 60_000,
+                            tentative: false,
                         },
                     )
                     .await?;
@@ -434,10 +623,11 @@ async fn run_concurrent_load_pool_isolation_and_untainted_metadata(pg: bool) {
         .lookup_mcp_dedup(
             ctx.clone(),
             McpDedupKey {
-                actor: "agent-actor".into(),
+                actor: ctx.auth().grant().to_string(),
                 request_key: CommandKey::from_bytes([102; 16]),
                 request_hash: ContentDigest::from_bytes([102; 32]),
                 operation: "create_note".into(),
+                caller: None,
             },
         )
         .await
@@ -448,6 +638,7 @@ async fn run_concurrent_load_pool_isolation_and_untainted_metadata(pg: bool) {
             operation: "create_note".into(),
             safe_result: "{\"ok\":true}".into(),
             effect: AgentEffect::Write,
+            replayed: true,
         })
     );
 
@@ -489,15 +680,14 @@ async fn run_concurrent_load_pool_isolation_and_untainted_metadata(pg: bool) {
         let svc = control.clone();
         let rctx = ctx.clone();
         let proj = project.clone();
+        let role_id = ability_ref.identity.clone();
         reader_handles.push(tokio::spawn(async move {
-            svc.discover_abilities(
+            svc.schedule_ability_candidate(
                 rctx,
-                AbilityQuery {
-                    page: ControlPageRequest::new(50, None).unwrap(),
+                ScheduleAbilitySelection {
+                    space: proj.space_id.clone(),
                     project: Some(proj),
-                    kind: None,
-                    name: None,
-                    authoring: false,
+                    role: role_id,
                 },
             )
             .await
@@ -535,8 +725,8 @@ async fn run_concurrent_load_pool_isolation_and_untainted_metadata(pg: bool) {
         .store(false, Ordering::SeqCst);
     fixture.catalog.abilities_gate.release.add_permits(20);
     for handle in reader_handles {
-        let page = handle.await.unwrap().unwrap();
-        assert_eq!(page.items.len(), 1);
+        let candidate = handle.await.unwrap().unwrap();
+        assert_eq!(candidate.approved_skills.len(), 1);
     }
 
     // 10-way concurrent identical client-ID inserts succeed idempotently on both backends.
@@ -582,27 +772,245 @@ async fn run_concurrent_load_pool_isolation_and_untainted_metadata(pg: bool) {
         let svc = control.clone();
         let c = ctx.clone();
         race_tasks.push(tokio::spawn(async move {
+            let actor = c.auth().grant().to_string();
             svc.record_mcp_dedup(
                 c,
                 McpDedupRecord {
                     key: McpDedupKey {
-                        actor: "mcp-client".into(),
+                        actor,
                         request_key: CommandKey::from_bytes([88; 16]),
                         request_hash: ContentDigest::from_bytes([89; 32]),
                         operation: "create_note".into(),
+                        caller: None,
                     },
                     safe_result: "{\"ok\":true}".into(),
                     effect: AgentEffect::Write,
                     ttl_ms: 60_000,
+                    tentative: false,
                 },
             )
             .await
+            .map(|_| ())
         }));
     }
     for task in race_tasks {
         task.await.unwrap().expect(
             "concurrent identical client-ID inserts must be idempotent without transaction abort",
         );
+    }
+
+    let proposal_reader = plane
+        .revalidate_proposal_human(ctx.clone(), ProposalHumanAccess::ReadOnly)
+        .await
+        .unwrap();
+    proposal_reader.authorize_proposal_read().unwrap();
+    assert!(
+        plane
+            .revalidate_auth(AccountContext::new(proposal_reader, budget()))
+            .await
+            .is_err()
+    );
+
+    // Tainted caller on `lookup_mcp_dedup` MUST fail with `CrossSpaceTainted` BEFORE
+    // promoting a sibling call's `tentative` row to `shared`, so the original owner call
+    // can still abort its tentative plan cleanly.
+    let taint_dedup_key = CommandKey::from_bytes([0xC8; 16]);
+    let owner_call_id = RequestId::from_bytes([0xC9; 16]);
+    let taint_run_id = AgentRunId::from_bytes([0xCA; 16]);
+    let dedup_actor = taint_run_id.to_string();
+    let clean_run_auth = ctx
+        .auth()
+        .for_agent_run(
+            taint_run_id.clone(),
+            personal_space.id.clone(),
+            ChatAudience::Personal,
+            ctx.auth().spaces().clone(),
+        )
+        .unwrap();
+    plane
+        .record_mcp_dedup(
+            AccountContext::new(clean_run_auth.clone(), budget()),
+            McpDedupRecord {
+                key: McpDedupKey {
+                    actor: dedup_actor.clone(),
+                    request_key: taint_dedup_key.clone(),
+                    request_hash: ContentDigest::from_bytes([0xC8; 32]),
+                    operation: "edit_note".into(),
+                    caller: Some(owner_call_id.clone()),
+                },
+                safe_result: r#"{"plan":"v1"}"#.into(),
+                effect: AgentEffect::Write,
+                ttl_ms: 60_000,
+                tentative: true,
+            },
+        )
+        .await
+        .unwrap();
+    let tainted_lookup_auth = ctx
+        .auth()
+        .for_agent_run(
+            taint_run_id,
+            personal_space.id.clone(),
+            ChatAudience::Personal,
+            ctx.auth().spaces().clone(),
+        )
+        .unwrap();
+    tainted_lookup_auth.taint().mark_external_read();
+    let tainted_lookup = plane
+        .lookup_mcp_dedup(
+            AccountContext::new(tainted_lookup_auth, budget()),
+            McpDedupKey {
+                actor: dedup_actor.clone(),
+                request_key: taint_dedup_key.clone(),
+                request_hash: ContentDigest::from_bytes([0xC8; 32]),
+                operation: "edit_note".into(),
+                caller: Some(RequestId::from_bytes([0xCB; 16])),
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            tainted_lookup,
+            Err(PortError::Domain(DomainError::CrossSpaceTainted))
+        ),
+        "tainted lookup_mcp_dedup must fail CrossSpaceTainted without promoting tentative row, got {tainted_lookup:?}"
+    );
+    // Because the tainted lookup did NOT promote `tentative -> shared`, aborting by
+    // `owner_call_id` MUST delete the tentative row completely.
+    plane
+        .abort_tentative_mcp_dedup(
+            MaintenanceContext {
+                authority: ServiceAuthority::admit(ServicePurpose::Telemetry),
+                budget: budget(),
+            },
+            owner.clone(),
+            dedup_actor.clone(),
+            vec![taint_dedup_key.clone()],
+            owner_call_id,
+        )
+        .await
+        .unwrap();
+    assert!(
+        plane
+            .lookup_mcp_dedup(
+                AccountContext::new(clean_run_auth, budget()),
+                McpDedupKey {
+                    actor: dedup_actor,
+                    request_key: taint_dedup_key,
+                    request_hash: ContentDigest::from_bytes([0xC8; 32]),
+                    operation: "edit_note".into(),
+                    caller: None,
+                },
+            )
+            .await
+            .unwrap()
+            .is_none(),
+        "tentative row must remain abortable (not promoted to shared) after rejected tainted lookup"
+    );
+    // `ControlService::memory_authority` ordering parity with `authorize_space_write`:
+    // Narrow `shared.space.id`'s `project_root` to `project` while probing `other_project`
+    // so the `project_root` mismatch check is genuinely active behind `authorize_space_write`.
+    // 1. Tainted foreign-pinned run targeting `other_project` -> `CrossSpaceTainted`
+    //    (before `SpaceReadOnly` and before `project_root` mismatch).
+    // 2. Untainted foreign-pinned run targeting `other_project` -> `SpaceReadOnly`
+    //    (before `project_root` mismatch).
+    // 3. Untainted project-pinned member targeting `other_project` on an `Archived` Space
+    //    -> `SpaceReadOnly` (not `ResourceNotFound`).
+    let other_project = FolderRef {
+        space_id: shared.space.id.clone(),
+        folder_id: FolderId::from_bytes([19; 16]),
+    };
+    let mut shared_pinned_spaces = ctx.auth().spaces().clone();
+    shared_pinned_spaces
+        .get_mut(&shared.space.id)
+        .expect("shared Space grant")
+        .project_root = Some(project.folder_id.clone());
+    let tainted_foreign_mem_auth = ctx
+        .auth()
+        .for_agent_run(
+            AgentRunId::from_bytes([0xCC; 16]),
+            personal_space.id.clone(),
+            ChatAudience::Personal,
+            shared_pinned_spaces.clone(),
+        )
+        .unwrap();
+    tainted_foreign_mem_auth.taint().mark_external_read();
+    let tainted_mem_err = plane
+        .inspect_memory_target(
+            AccountContext::new(tainted_foreign_mem_auth, budget()),
+            MemoryTarget::Project {
+                folder: other_project.clone(),
+            },
+            "notes".into(),
+        )
+        .await;
+    assert!(
+        matches!(
+            tainted_mem_err,
+            Err(PortError::Domain(DomainError::CrossSpaceTainted))
+        ),
+        "tainted foreign-pinned inspect_memory_target must fail CrossSpaceTainted before SpaceReadOnly/project_root, got {tainted_mem_err:?}"
+    );
+    let untainted_foreign_mem_auth = ctx
+        .auth()
+        .for_agent_run(
+            AgentRunId::from_bytes([0xCD; 16]),
+            personal_space.id.clone(),
+            ChatAudience::Personal,
+            shared_pinned_spaces,
+        )
+        .unwrap();
+    let untainted_foreign_mem_err = plane
+        .inspect_memory_target(
+            AccountContext::new(untainted_foreign_mem_auth, budget()),
+            MemoryTarget::Project {
+                folder: other_project.clone(),
+            },
+            "notes".into(),
+        )
+        .await;
+    assert!(
+        matches!(
+            untainted_foreign_mem_err,
+            Err(PortError::Domain(DomainError::SpaceReadOnly))
+        ),
+        "untainted foreign-pinned inspect_memory_target must fail SpaceReadOnly before project_root, got {untainted_foreign_mem_err:?}"
+    );
+    {
+        let mut entries = fixture.catalog.entries.lock().unwrap();
+        if let Some(entry) = entries.get_mut(&shared.space.id) {
+            entry.2.space.lifecycle = SpaceLifecycle::Archived;
+        }
+    }
+    let archived_pinned_ctx =
+        AccountContext::new(ctx.auth().restrict_to_project(&project).unwrap(), budget());
+    let archived_mem_err = plane
+        .inspect_memory_target(
+            archived_pinned_ctx,
+            MemoryTarget::Project {
+                folder: other_project,
+            },
+            "notes".into(),
+        )
+        .await;
+    assert!(
+        matches!(
+            archived_mem_err,
+            Err(PortError::Domain(DomainError::SpaceReadOnly))
+        ),
+        "inspect_memory_target on Archived Space must fail SpaceReadOnly before project_root, got {archived_mem_err:?}"
+    );
+
+    control
+        .logout(evidence(AuthEvidenceKind::Session, token.expose()))
+        .await
+        .unwrap();
+    for access in [ProposalHumanAccess::ReadOnly, ProposalHumanAccess::Write] {
+        let error = plane
+            .revalidate_proposal_human(ctx.clone(), access)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "authentication_failed");
     }
 
     drop(trusted);

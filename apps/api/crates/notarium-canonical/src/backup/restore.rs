@@ -142,12 +142,19 @@ async fn rotate(
     if let Some(error) = attempt.interruption() {
         return Err(error);
     }
-    let _safe_point = store.inner.writer()?.acquire_safe_point().await;
-    let Rotation {
-        fences,
-        epochs,
-        retirements,
-    } = match &store.inner.sql {
+    let _disclosures = match &store.inner.sql {
+        SqlDriverState::Sqlite { disclosures, .. } => Some(disclosures.unscoped_mutation().await),
+        SqlDriverState::Postgres { .. } => None,
+    };
+    let _safe_point = store.inner.writer_safe_point().await?;
+    let (
+        Rotation {
+            fences,
+            epochs: _,
+            retirements,
+        },
+        pending_grants,
+    ) = match &store.inner.sql {
         SqlDriverState::Sqlite { .. } => {
             let cursors = restored.clone();
             let spaces = cursors
@@ -156,7 +163,7 @@ async fn rotate(
                 .collect();
             let attempt = Arc::clone(attempt);
             let owner = store.clone();
-            store
+            let plan = store
                 .with_write_tx_unfenced(
                     Some(spaces),
                     move |tx| {
@@ -164,7 +171,8 @@ async fn rotate(
                     },
                     Ok,
                 )
-                .await?
+                .await?;
+            (plan, Vec::new())
         }
         SqlDriverState::Postgres { pool, .. } => {
             let mut visibility = store
@@ -199,9 +207,18 @@ async fn rotate(
             let mut conn = BackendConn::Postgres(&mut connection);
             let mut tx = WriteTransaction::begin(&mut conn).await?;
             let plan = rotate_rows(store, &mut tx.conn(), &restored, attempt).await?;
+            let pending_grants: Vec<_> = restored
+                .iter()
+                .zip(plan.epochs.iter().copied())
+                .map(|(cur, epoch)| {
+                    store
+                        .inner
+                        .begin_pending_writer_epoch(&cur.scope.space_id, epoch)
+                })
+                .collect();
             visibility.committing();
             tx.commit().await?;
-            plan
+            (plan, pending_grants)
         }
     };
     // Clear per-Space in-memory caches, clamp watermarks, re-seed collab fences, and notify subscribers.
@@ -210,8 +227,10 @@ async fn rotate(
         .inner
         .room_fences
         .replace_restored_spaces(&spaces, fences);
-    for (cur, epoch) in restored.iter().zip(epochs) {
-        store.inner.grant_writer_epoch(&cur.scope.space_id, epoch);
+    for guard in pending_grants {
+        guard.grant_and_finish();
+    }
+    for cur in &restored {
         store.inner.job_reads.remove_space(&cur.scope.space_id);
         store
             .inner

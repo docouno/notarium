@@ -65,27 +65,9 @@ struct ReaderGateState {
     last_backup_abort_reason: Option<String>,
 }
 
-thread_local! {
-    static LAST_WAL_COMMIT_FRAMES: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
-}
-
-pub(crate) fn sqlite_writer_wal_hook(
-    _wal: &rusqlite::hooks::Wal,
-    pages: std::os::raw::c_int,
-) -> rusqlite::Result<()> {
-    LAST_WAL_COMMIT_FRAMES.set(Some(u64::try_from(pages.max(0)).unwrap_or(0)));
-    Ok(())
-}
-
-pub(crate) fn take_last_wal_commit_frames() -> Option<u64> {
-    LAST_WAL_COMMIT_FRAMES.take()
-}
-
 #[derive(Default)]
 struct WalAtomicCounters {
     wal_bytes: AtomicU64,
-    logical_wal_bytes: AtomicU64,
-    has_wal_hook_frames: AtomicBool,
     last_passive_wal_bytes: AtomicU64,
     commits_since_passive: AtomicU64,
     commits_since_reset: AtomicU64,
@@ -261,27 +243,27 @@ impl Drop for ReaderGateGuard {
     }
 }
 
-struct ActiveSqliteSnapshotGuard {
+pub(crate) struct ActiveSqliteSnapshotGuard {
     slot: Option<ReaderGateGuard>,
     interrupt_flag: Arc<AtomicBool>,
     pooled: Option<PoolConnection<Sqlite>>,
 }
 
 impl ActiveSqliteSnapshotGuard {
-    fn conn_mut(&mut self) -> &mut SqliteConnection {
+    pub(crate) fn conn_mut(&mut self) -> &mut SqliteConnection {
         self.pooled
             .as_mut()
             .expect("pooled connection present while active")
     }
 
-    fn mark_timeout(&mut self) {
+    pub(crate) fn mark_timeout(&mut self) {
         self.slot
             .as_mut()
             .expect("active reader slot")
             .mark_timeout();
     }
 
-    async fn finish_cleanly(mut self) {
+    pub(crate) async fn finish_cleanly(mut self) {
         if let Some(pooled) = self.pooled.as_mut()
             && let Ok(mut locked) = pooled.lock_handle().await
         {
@@ -294,6 +276,21 @@ impl ActiveSqliteSnapshotGuard {
             drop(self.pooled.take());
         }
         slot.finish_cleanly();
+    }
+
+    /// Rolls back an active read snapshot transaction within `timeout` and
+    /// returns the pooled connection cleanly. On timeout, error, or future
+    /// cancellation, dropping `self` interrupts SQLite and hands `ROLLBACK +
+    /// close + slot release` to `storage_executor`.
+    pub(crate) async fn rollback_and_finish_cleanly(mut self, timeout: Duration) {
+        let rolled_back = matches!(
+            tokio::time::timeout(timeout, sqlx::raw_sql("ROLLBACK").execute(self.conn_mut()),)
+                .await,
+            Ok(Ok(_))
+        );
+        if rolled_back {
+            self.finish_cleanly().await;
+        }
     }
 }
 
@@ -342,15 +339,16 @@ impl crate::CanonicalStore {
                 "SQLite writer required",
             ));
         };
-        let guard = writer.lock().await;
+        let mut guard = writer.lock().await;
         let conn = guard
-            .as_ref()
-            .and_then(|p| p.rusqlite_conn.as_ref())
+            .as_mut()
             .ok_or_else(|| internal_not_committed("wal_pragmas", "SQLite writer closed"))?;
-        conn.query_row(
+        sqlx::query_as::<_, (i64, i64)>(
             "SELECT synchronous, journal_size_limit FROM pragma_synchronous, pragma_journal_size_limit",
-            [], |row| Ok((row.get(0)?, row.get(1)?))
-        ).map_err(|err| internal_not_committed("wal_pragmas", err.to_string()))
+        )
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(|err| internal_not_committed("wal_pragmas", err.to_string()))
     }
 }
 
@@ -443,41 +441,6 @@ impl SqliteWalCoordinator {
         self.counters
             .last_commit_elapsed_ns
             .store(self.now_elapsed_ns(), Ordering::Relaxed);
-        self.counters
-            .has_wal_hook_frames
-            .store(false, Ordering::Relaxed);
-        self.counters
-            .commits_since_passive
-            .fetch_add(1, Ordering::Release);
-        self.counters
-            .commits_since_reset
-            .fetch_add(1, Ordering::Release);
-    }
-
-    pub fn note_writer_commit_with_frames(&self, frames_opt: Option<u64>) {
-        self.counters
-            .last_commit_elapsed_ns
-            .store(self.now_elapsed_ns(), Ordering::Relaxed);
-        if let Some(frames) = frames_opt {
-            let new_bytes = frames.saturating_mul(self.wal_frame_bytes);
-            let prev_bytes = self
-                .counters
-                .logical_wal_bytes
-                .swap(new_bytes, Ordering::Relaxed);
-            if new_bytes < prev_bytes {
-                // SQLite natively auto-wrapped the WAL back to frame 1 after `PASSIVE` caught up!
-                self.counters
-                    .checkpointed_frames
-                    .store(0, Ordering::Relaxed);
-                self.counters
-                    .last_passive_wal_bytes
-                    .store(0, Ordering::Relaxed);
-            }
-            self.counters.log_frames.store(frames, Ordering::Relaxed);
-            self.counters
-                .has_wal_hook_frames
-                .store(true, Ordering::Relaxed);
-        }
         self.counters
             .commits_since_passive
             .fetch_add(1, Ordering::Release);
@@ -772,6 +735,136 @@ impl SqliteWalCoordinator {
         ))
     }
 
+    /// Opens a WAL-gate-admitted SQLite `BEGIN DEFERRED` snapshot protected by
+    /// `sqlite3_progress_handler` (bound to `interrupt_flag`, `budget.cancellation`,
+    /// `extra_cancel`, and `min(caller_deadline, gate_deadline, now + read_deadline)`)
+    /// and detached cleanup on `storage_executor` if dropped without clean rollback.
+    pub(crate) async fn open_snapshot_guard(
+        self: &Arc<Self>,
+        read_pool: &sqlx::SqlitePool,
+        budget: &CallBudget,
+        extra_cancel: &notarium_core::ports::Cancellation,
+        caller_deadline: tokio::time::Instant,
+    ) -> Result<(ActiveSqliteSnapshotGuard, tokio::time::Instant), PortError> {
+        let (slot, gate_deadline) = self.acquire_reader_gate_slot(Some(budget)).await?;
+        let effective_caller = caller_deadline.min(gate_deadline);
+        let interrupt_flag = Arc::new(AtomicBool::new(false));
+        let mut snap_guard = ActiveSqliteSnapshotGuard {
+            slot: Some(slot),
+            interrupt_flag: Arc::clone(&interrupt_flag),
+            pooled: None,
+        };
+
+        let pooled = tokio::select! {
+            biased;
+            _ = extra_cancel.cancelled() => {
+                return Err(cancelled_not_committed(
+                    "sqlite_snapshot_cancelled",
+                    "SQLite snapshot cancelled while acquiring connection",
+                ));
+            }
+            error = read_cancelled(Some(budget)) => return Err(error),
+            res = read_pool.acquire() => match res {
+                Ok(conn) => conn,
+                Err(err) => {
+                    self.record_busy_if_any(&err.to_string());
+                    return Err(unavailable_retryable(
+                        "sqlite_acquire_snapshot",
+                        err.to_string(),
+                        Duration::from_millis(25),
+                    ));
+                }
+            },
+            _ = tokio::time::sleep_until(effective_caller) => {
+                snap_guard.mark_timeout();
+                return Err(deadline_not_committed(
+                    "sqlite_acquire_snapshot_deadline",
+                    "deadline exceeded acquiring SQLite snapshot connection",
+                ));
+            }
+        };
+
+        let now_tokio = tokio::time::Instant::now();
+        if effective_caller <= now_tokio {
+            snap_guard.pooled = Some(pooled);
+            snap_guard.mark_timeout();
+            return Err(deadline_not_committed(
+                "sqlite_snapshot_budget_exhausted",
+                "snapshot budget exhausted after pool acquire",
+            ));
+        }
+
+        let snapshot_deadline_tokio = now_tokio
+            .checked_add(self.read_deadline())
+            .map_or(effective_caller, |read| read.min(effective_caller));
+        let snapshot_deadline_std = snapshot_deadline_tokio.into_std();
+
+        snap_guard.pooled = Some(pooled);
+        {
+            let mut locked = snap_guard
+                .conn_mut()
+                .lock_handle()
+                .await
+                .map_err(|err| internal_not_committed("sqlite_lock_handle", err.to_string()))?;
+            let flag_cl = Arc::clone(&interrupt_flag);
+            let budget_cancel = budget.cancellation.clone();
+            let extra_cancel_cl = extra_cancel.clone();
+            locked.set_progress_handler(128, move || {
+                if flag_cl.load(Ordering::Relaxed)
+                    || budget_cancel.is_cancelled()
+                    || extra_cancel_cl.is_cancelled()
+                {
+                    return false;
+                }
+                Instant::now() < snapshot_deadline_std
+            });
+        }
+
+        let begin_res = {
+            let conn = snap_guard.conn_mut();
+            tokio::select! {
+                biased;
+                _ = extra_cancel.cancelled() => Err(cancelled_not_committed(
+                    "sqlite_snapshot_cancelled",
+                    "SQLite snapshot cancelled during BEGIN DEFERRED",
+                )),
+                error = read_cancelled(Some(budget)) => Err(error),
+                res = sqlx::raw_sql("BEGIN DEFERRED").execute(conn) => res
+                    .map(|_| ())
+                    .map_err(|err| internal_not_committed("egress_begin", err.to_string())),
+                _ = tokio::time::sleep_until(snapshot_deadline_tokio) => {
+                    interrupt_flag.store(true, Ordering::SeqCst);
+                    snap_guard.mark_timeout();
+                    Err(deadline_not_committed(
+                        "sqlite_snapshot_begin_deadline",
+                        "SQLite snapshot BEGIN DEFERRED exceeded deadline",
+                    ))
+                }
+            }
+        };
+        if let Err(err) = begin_res {
+            if extra_cancel.is_cancelled() || budget.cancellation.is_cancelled() {
+                return Err(cancelled_not_committed(
+                    "sqlite_snapshot_cancelled",
+                    "SQLite snapshot cancelled during BEGIN DEFERRED",
+                ));
+            }
+            if Instant::now() >= snapshot_deadline_std
+                || matches!(err, PortError::DeadlineExceeded(_))
+            {
+                snap_guard.mark_timeout();
+                return Err(deadline_not_committed(
+                    "sqlite_snapshot_begin_deadline",
+                    "SQLite snapshot BEGIN DEFERRED exceeded deadline",
+                ));
+            }
+            self.record_busy_if_any(&format!("{err:?}"));
+            return Err(err);
+        }
+
+        Ok((snap_guard, snapshot_deadline_tokio))
+    }
+
     /// Executes an ordinary short-lived read transaction with reader-gate admission,
     /// `<250 ms` monotonic SQLite progress-handler deadline, and connection discard on cancel or drop.
     pub(crate) async fn with_ordinary_read_tx<F, T>(
@@ -943,12 +1036,6 @@ impl SqliteWalCoordinator {
         }
 
         let disk_wal_bytes = self.observe_wal_file_bytes();
-        let has_hook_frames = self.counters.has_wal_hook_frames.load(Ordering::Relaxed);
-        let pre_wal_bytes = if has_hook_frames {
-            self.counters.logical_wal_bytes.load(Ordering::Relaxed)
-        } else {
-            disk_wal_bytes
-        };
 
         // 1. Check active backup WAL budgets first: if any backup exceeded `max_pinned_wal_bytes`,
         // signal abort and wait for it to close before resetting WAL!
@@ -1027,25 +1114,22 @@ impl SqliteWalCoordinator {
             .is_empty();
 
         let commits_since_reset = self.counters.commits_since_reset.load(Ordering::Acquire);
-        // A RESTART keeps the physical WAL allocation for reuse. SQLx commits do not
-        // report frames through the writer hook. Check the live WAL index before
-        // using a large file as grounds for closing admission.
-        let active_wal_bytes = if !has_hook_frames
-            && disk_wal_bytes >= self.wal_soft_watermark_bytes
-            && commits_since_reset > 0
-        {
-            match self
-                .checkpoint_status("PRAGMA main.wal_checkpoint(NOOP)")
-                .await
-            {
-                Some((0, frames, _)) => u64::try_from(frames)
-                    .ok()
-                    .map(|frames| frames.saturating_mul(self.wal_frame_bytes)),
-                _ => None,
-            }
-        } else {
-            Some(pre_wal_bytes)
-        };
+        // A RESTART keeps the physical WAL allocation for reuse. Check the live
+        // WAL index before using a large file as grounds for closing admission.
+        let active_wal_bytes =
+            if disk_wal_bytes >= self.wal_soft_watermark_bytes && commits_since_reset > 0 {
+                match self
+                    .checkpoint_status("PRAGMA main.wal_checkpoint(NOOP)")
+                    .await
+                {
+                    Some((0, frames, _)) => u64::try_from(frames)
+                        .ok()
+                        .map(|frames| frames.saturating_mul(self.wal_frame_bytes)),
+                    _ => None,
+                }
+            } else {
+                Some(disk_wal_bytes)
+            };
         let threshold_hit = commits_since_reset > 0
             && active_wal_bytes.is_some_and(|bytes| bytes >= self.wal_high_watermark_bytes);
 
@@ -1071,11 +1155,11 @@ impl SqliteWalCoordinator {
             .load(Ordering::Relaxed)
             .saturating_sub(self.counters.checkpointed_frames.load(Ordering::Relaxed));
         let should_run_passive = (self.wal_soft_watermark_bytes <= 1024 * 1024
-            && pre_wal_bytes >= 4096
+            && disk_wal_bytes >= 4096
             && commits_pending > 0)
-            || (writer_idle && (commits_pending > 0 || unckpt_frames > 0) && pre_wal_bytes > 0);
+            || (writer_idle && (commits_pending > 0 || unckpt_frames > 0) && disk_wal_bytes > 0);
         let passive_res = if should_run_passive {
-            self.run_passive_checkpoint(pre_wal_bytes, false).await
+            self.run_passive_checkpoint(disk_wal_bytes, false).await
         } else {
             None
         };
@@ -1171,66 +1255,51 @@ impl SqliteWalCoordinator {
 
     async fn checkpoint_writer(
         &self,
-        pair: &mut crate::sqlite_fast::SqliteWriterPair,
+        conn: &mut sqlx::SqliteConnection,
         ckpt_sql: &'static str,
         rem_ms: u64,
         target_journal_limit: i64,
     ) -> Option<(i64, i64, i64)> {
-        if let Some(rconn) = pair.rusqlite_conn.take() {
-            #[cfg(test)]
-            let pause = self
-                .checkpoint_pause
-                .lock()
-                .expect("checkpoint test pause")
-                .take();
-            let join_res = tokio::task::spawn_blocking(move || {
-                let _ = rconn.busy_timeout(Duration::from_millis(rem_ms));
-                let _ = rconn.execute_batch(&format!(
-                    "PRAGMA journal_size_limit = {target_journal_limit};"
-                ));
-                // SQLite's busy timeout limits lock waits. The OS can take longer
-                // to flush dirty pages, and the connection remains owned until it returns.
-                #[cfg(test)]
-                if let Some(pause) = pause {
-                    let _ = pause.started.send(());
-                    let _ = pause.release.recv_timeout(Duration::from_secs(5));
-                }
-                let res = rconn.query_row(ckpt_sql, [], |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, i64>(2)?,
-                    ))
-                });
-                let _ = rconn.busy_timeout(Duration::from_secs(5));
-                (rconn, res.ok())
+        #[cfg(test)]
+        let pause = self
+            .checkpoint_pause
+            .lock()
+            .expect("checkpoint test pause")
+            .take();
+        let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "PRAGMA busy_timeout = {rem_ms}"
+        )))
+        .execute(&mut *conn)
+        .await;
+        let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "PRAGMA journal_size_limit = {target_journal_limit}"
+        )))
+        .execute(&mut *conn)
+        .await;
+        // SQLite's busy timeout limits lock waits. The OS can take longer
+        // to flush dirty pages, and the connection remains owned until it returns.
+        #[cfg(test)]
+        if let Some(pause) = pause {
+            let _ = pause.started.send(());
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = pause.release.recv_timeout(Duration::from_secs(5));
             })
             .await;
-            match join_res {
-                Ok((rc, out)) => {
-                    pair.rusqlite_conn = Some(rc);
-                    out
-                }
-                Err(_) => None,
-            }
-        } else {
-            let conn = &mut pair.sqlx_conn;
-            let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
-                "PRAGMA busy_timeout = {rem_ms}"
-            )))
+        }
+        let trunc_res = sqlx::query(ckpt_sql).fetch_one(&mut *conn).await;
+        let _ = sqlx::query("PRAGMA busy_timeout = 5000")
             .execute(&mut *conn)
             .await;
-            let trunc_res = sqlx::query(ckpt_sql).fetch_one(&mut *conn).await;
-            let _ = sqlx::query("PRAGMA busy_timeout = 5000")
-                .execute(&mut *conn)
-                .await;
-            trunc_res.ok().map(|row| {
-                (
-                    row.get::<i64, _>(0),
-                    row.get::<i64, _>(1),
-                    row.get::<i64, _>(2),
-                )
-            })
+        match trunc_res {
+            Ok(row) => Some((
+                row.get::<i64, _>(0),
+                row.get::<i64, _>(1),
+                row.get::<i64, _>(2),
+            )),
+            Err(err) => {
+                self.record_busy_if_any(&err.to_string());
+                None
+            }
         }
     }
 
@@ -1251,12 +1320,7 @@ impl SqliteWalCoordinator {
             else {
                 break;
             };
-            let live_frames = if self.counters.has_wal_hook_frames.load(Ordering::Relaxed) {
-                self.counters.logical_wal_bytes.load(Ordering::Relaxed)
-                    / self.wal_frame_bytes.max(1)
-            } else {
-                u64::try_from(log_f.max(0)).unwrap_or(0)
-            };
+            let live_frames = u64::try_from(log_f.max(0)).unwrap_or(0);
             let ckpt_u64 = u64::try_from(ckpt_f.max(0)).unwrap_or(0);
             if busy == 0 && live_frames.saturating_sub(ckpt_u64) <= 768 {
                 break;
@@ -1330,7 +1394,7 @@ impl SqliteWalCoordinator {
             !use_truncate && (quiet_ns < 250_000_000 || writer_coord.has_active_sqlite_ops());
         let high_limit_i64 = i64::try_from(self.wal_high_watermark_bytes).unwrap_or(134_217_728);
 
-        if let Some(pair) = writer_guard.as_mut() {
+        if let Some(conn) = writer_guard.as_mut() {
             let remaining = cycle_deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
                 return;
@@ -1342,7 +1406,7 @@ impl SqliteWalCoordinator {
             } else {
                 crate::dialect::sqlite::SQLITE_JOURNAL_SIZE_LIMIT_BYTES
             };
-            let checkpoint = self.checkpoint_writer(pair, ckpt_sql, rem_ms, target_journal_limit);
+            let checkpoint = self.checkpoint_writer(conn, ckpt_sql, rem_ms, target_journal_limit);
             tokio::pin!(checkpoint);
             // SQLite serializes a late reader with the checkpoint itself. Keep the
             // writer and its safe point until I/O finishes, but bound reader admission.
@@ -1368,16 +1432,9 @@ impl SqliteWalCoordinator {
                     self.counters
                         .checkpointed_frames
                         .store(0, Ordering::Relaxed);
-                    self.counters.logical_wal_bytes.store(0, Ordering::Relaxed);
-                    let next_passive_base =
-                        if self.counters.has_wal_hook_frames.load(Ordering::Relaxed) {
-                            0
-                        } else {
-                            post_bytes
-                        };
                     self.counters
                         .last_passive_wal_bytes
-                        .store(next_passive_base, Ordering::Relaxed);
+                        .store(post_bytes, Ordering::Relaxed);
                     self.counters
                         .commits_since_reset
                         .store(0, Ordering::Release);
@@ -1431,10 +1488,16 @@ async fn run_background_wal_loop(
     coord: Arc<SqliteWalCoordinator>,
 ) {
     let interval = coord.passive_checkpoint_interval;
-    while !coord.bg_stop.load(Ordering::SeqCst) {
+    loop {
+        let wake = coord.bg_wake.notified();
+        tokio::pin!(wake);
+        wake.as_mut().enable();
+        if coord.bg_stop.load(Ordering::SeqCst) {
+            break;
+        }
         tokio::select! {
             _ = tokio::time::sleep(interval) => {}
-            _ = coord.bg_wake.notified() => {}
+            _ = wake => {}
         }
         if coord.bg_stop.load(Ordering::SeqCst) {
             break;
@@ -1888,7 +1951,7 @@ mod tests {
         let guard = tokio::time::timeout(Duration::from_secs(2), writer.lock())
             .await
             .unwrap();
-        assert!(guard.as_ref().unwrap().rusqlite_conn.is_some());
+        assert!(guard.is_some());
         drop(guard);
         assert!(wal.telemetry().reset_successes > 0);
         runtime.shutdown().await.unwrap();

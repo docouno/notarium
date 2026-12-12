@@ -27,15 +27,20 @@ use std::{
 #[derive(Default)]
 struct Egress {
     current: Mutex<Vec<ProviderCurrentContent>>,
+    verified_spaces: Mutex<Vec<notarium_core::auth::Space>>,
     deny: AtomicBool,
     active: Arc<AtomicUsize>,
+    admitted: Arc<AtomicUsize>,
     cancellations: Mutex<Vec<Cancellation>>,
 }
 struct EgressLease {
     project_folders: BTreeSet<FolderId>,
     current: Vec<ProviderCurrentContent>,
+    verified_spaces: Vec<notarium_core::auth::Space>,
     project: Option<FolderRef>,
     active: Arc<AtomicUsize>,
+    admitted: Arc<AtomicUsize>,
+    dispatched: bool,
     cancellation: Cancellation,
 }
 impl Drop for EgressLease {
@@ -52,6 +57,17 @@ impl ProviderEgressLease for EgressLease {
     }
     fn project_folders(&self) -> &BTreeSet<FolderId> {
         &self.project_folders
+    }
+    fn verified_spaces(&self) -> &[notarium_core::auth::Space] {
+        &self.verified_spaces
+    }
+    fn mark_dispatched(&mut self) -> PortFuture<'_, ()> {
+        assert!(!std::mem::replace(&mut self.dispatched, true));
+        self.admitted.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Ok(()) })
+    }
+    fn close(&mut self) -> PortFuture<'_, ()> {
+        Box::pin(async { Ok(()) })
     }
     fn check(&self) -> notarium_core::DomainResult<()> {
         if self.cancellation.is_cancelled() {
@@ -72,14 +88,21 @@ impl ProviderEgressCatalogPort for Egress {
             if self.deny.load(Ordering::SeqCst) {
                 return Err(DomainError::AccessDenied.into());
             }
-            let current = self
-                .current
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|item| request.origins.contains(&item.origin()))
-                .cloned()
-                .collect();
+            let current = {
+                let catalog = self.current.lock().unwrap();
+                request
+                    .origins
+                    .iter()
+                    .map(|origin| {
+                        catalog
+                            .iter()
+                            .find(|item| item.origin() == *origin)
+                            .cloned()
+                            .ok_or_else(|| invalid(ValidationReason::SourceMismatch))
+                    })
+                    .collect::<Result<_, _>>()?
+            };
+            let verified_spaces = self.verified_spaces.lock().unwrap().clone();
             self.active.fetch_add(1, Ordering::SeqCst);
             self.cancellations
                 .lock()
@@ -88,8 +111,11 @@ impl ProviderEgressCatalogPort for Egress {
             Ok(Box::new(EgressLease {
                 project_folders: request.project_folders,
                 current,
+                verified_spaces,
                 project: request.project,
                 active: self.active.clone(),
+                admitted: self.admitted.clone(),
+                dispatched: false,
                 cancellation,
             }) as Box<dyn ProviderEgressLease>)
         })
@@ -117,17 +143,14 @@ struct TaintOnRegistration {
 }
 
 impl SessionRevocationPort for TaintOnRegistration {
-    fn register_provider(
+    fn register(
         &self,
         ctx: MaintenanceContext,
-        selectors: Vec<RevocationSelector>,
+        selectors: Vec<VersionedSelector>,
         cancellation: Cancellation,
     ) -> PortFuture<'_, Box<dyn RevocationLease>> {
         Box::pin(async move {
-            let lease = self
-                .inner
-                .register_provider(ctx, selectors, cancellation)
-                .await?;
+            let lease = self.inner.register(ctx, selectors, cancellation).await?;
             if let Some(taint) = self.next.lock().unwrap().take() {
                 taint.mark_external_read();
             }
@@ -135,29 +158,22 @@ impl SessionRevocationPort for TaintOnRegistration {
         })
     }
 
-    fn fence_provider(
-        &self,
-        ctx: MaintenanceContext,
-        selectors: Vec<RevocationSelector>,
-    ) -> PortFuture<'_, Box<dyn RevocationLease>> {
-        self.inner.fence_provider(ctx, selectors)
-    }
-
-    fn fence_inactive_provider(
-        &self,
-        ctx: MaintenanceContext,
-        call: RequestId,
-    ) -> PortFuture<'_, Option<Box<dyn RevocationLease>>> {
-        self.inner.fence_inactive_provider(ctx, call)
+    fn is_active(&self, selector: &RevocationSelector) -> bool {
+        self.inner.is_active(selector)
     }
 
     fn revoke(
         &self,
         ctx: MaintenanceContext,
         selector: RevocationSelector,
+        authority_version: AuthorityVersion,
         reason: RevocationReason,
     ) -> PortFuture<'_, ()> {
-        self.inner.revoke(ctx, selector, reason)
+        self.inner.revoke(ctx, selector, authority_version, reason)
+    }
+
+    fn subscribe(&self, subscriber: Arc<dyn RevocationSubscriber>) {
+        self.inner.subscribe(subscriber);
     }
 }
 
@@ -387,9 +403,10 @@ impl Setup {
             ResourceFacts {
                 space: catalog.space,
                 class: DocClass::UserDoc,
+                project: None,
                 ancestor_folders: vec![],
                 folder_write_locked: false,
-                ability_package: None,
+                note: None,
             },
             Lifecycle::Active,
             "private source".into(),
@@ -531,6 +548,149 @@ async fn complete(
     }
     Ok(events)
 }
+
+async fn compacted_history_dispatches_only_with_its_transitive_proof(setup: &Setup) {
+    let note_meta = setup.document.metadata();
+    let space = note_meta.reference().space_id.clone();
+    let space_obj = ProviderCurrentContent::Note(note_meta.clone())
+        .space()
+        .unwrap()
+        .clone();
+    let thread = ChatThreadId::from_bytes([11; 16]);
+    let seq = ThreadEntrySeq::new(2).unwrap();
+    let text = "Current summary";
+    let digest = ContentDigest::from_bytes(*blake3::hash(text.as_bytes()).as_bytes());
+    let mut allowed_scope = BranchEgressScope::default();
+    allowed_scope.record_note_metadata(&note_meta);
+    let mut forbidden_scope = BranchEgressScope::default();
+    forbidden_scope.notes.insert(NoteEgressWitness {
+        reference: note_meta.reference().clone(),
+        class: DocClass::Skill,
+        project: None,
+    });
+    let make_pair = |scope: BranchEgressScope| {
+        let scope = std::sync::Arc::new(scope);
+        let current = ProviderCurrentContent::Chat {
+            space: space_obj.clone(),
+            thread: thread.clone(),
+            entry: seq,
+            digest,
+            project: None,
+            lifecycle: Lifecycle::Active,
+            taint_mask: 0,
+            group_author: None,
+            egress_scope: Some(scope.clone()),
+        };
+        let content = CanonicalChatContent::from_canonical(
+            space_obj.clone(),
+            thread.clone(),
+            seq,
+            false,
+            text.into(),
+            digest,
+            None,
+        )
+        .with_egress_scope(Some(scope));
+        (current, content)
+    };
+    let (forbidden_current, forbidden_summary) = make_pair(forbidden_scope);
+    let (allowed_current, allowed_summary) = make_pair(allowed_scope);
+    setup
+        .egress
+        .verified_spaces
+        .lock()
+        .unwrap()
+        .push(space_obj.clone());
+    assert_eq!(space, space_obj.id);
+    let request = |key, summary: &CanonicalChatContent| {
+        let mut request = setup.completion(key);
+        request.messages[0].parts = vec![ProviderMessage::Chat(
+            ClassEgressFence::chat(summary.clone(), setup.ctx.auth(), &setup.selection.policy)
+                .unwrap(),
+        )];
+        request
+    };
+    // Unconsented class in branch scope must be rejected before upstream dispatch.
+    setup.egress.current.lock().unwrap().push(forbidden_current);
+    assert!(
+        complete(
+            &setup.provider,
+            setup.space.clone(),
+            request(31, &forbidden_summary),
+        )
+        .await
+        .is_err()
+    );
+    // Consented class in branch scope dispatches without any extra chat_dependencies RPC.
+    {
+        let mut catalog = setup.egress.current.lock().unwrap();
+        catalog.pop();
+        catalog.push(allowed_current);
+    }
+    assert!(
+        complete(
+            &setup.provider,
+            setup.space.clone(),
+            request(32, &allowed_summary),
+        )
+        .await
+        .is_ok()
+    );
+    // Collapsed NoteBucketEgressWitness enforces the exact same class fence as individual witnesses.
+    let mut forbidden_bucket_scope = BranchEgressScope::default();
+    forbidden_bucket_scope
+        .note_buckets
+        .insert(notarium_core::ports::NoteBucketEgressWitness {
+            space_id: space_obj.id.clone(),
+            class: DocClass::Skill,
+            project: None,
+            verified_incarnation: HistoryIncarnation::from_bytes([0x55; 16]),
+            verified_at_seq: SpaceSeq::new(1).unwrap(),
+        });
+    let mut allowed_bucket_scope = BranchEgressScope::default();
+    allowed_bucket_scope
+        .note_buckets
+        .insert(notarium_core::ports::NoteBucketEgressWitness {
+            space_id: space_obj.id.clone(),
+            class: DocClass::UserDoc,
+            project: None,
+            verified_incarnation: HistoryIncarnation::from_bytes([0x55; 16]),
+            verified_at_seq: SpaceSeq::new(1).unwrap(),
+        });
+    let (forbidden_b_cur, forbidden_b_sum) = make_pair(forbidden_bucket_scope);
+    let (allowed_b_cur, allowed_b_sum) = make_pair(allowed_bucket_scope);
+    {
+        let mut catalog = setup.egress.current.lock().unwrap();
+        catalog.pop();
+        catalog.push(forbidden_b_cur);
+    }
+    assert!(
+        complete(
+            &setup.provider,
+            setup.space.clone(),
+            request(33, &forbidden_b_sum),
+        )
+        .await
+        .is_err(),
+        "unconsented collapsed NoteBucketEgressWitness must be rejected"
+    );
+    {
+        let mut catalog = setup.egress.current.lock().unwrap();
+        catalog.pop();
+        catalog.push(allowed_b_cur);
+    }
+    assert!(
+        complete(
+            &setup.provider,
+            setup.space.clone(),
+            request(34, &allowed_b_sum),
+        )
+        .await
+        .is_ok(),
+        "consented collapsed NoteBucketEgressWitness must be admitted"
+    );
+}
+
 fn completion_reply(kind: ProviderWireKind, mode: u8) -> Reply {
     let input = if mode == 2 { 8193 } else { 7 };
     let output = if mode == 2 { 0 } else { 2 };
@@ -764,6 +924,9 @@ async fn gateway(pg: bool, kind: ProviderWireKind, label: &str) {
             .is_ok(),
         "budget_mismatch records audit spend without cross-user 60s DoS lockout"
     );
+    let before_history = requests.lock().unwrap().len();
+    compacted_history_dispatches_only_with_its_transitive_proof(&setup).await;
+    assert_eq!(requests.lock().unwrap().len(), before_history + 2);
     let query = |intent, class| {
         EmbeddingRequest::query(
             CommandKey::from_bytes([intent; 16]),
@@ -896,6 +1059,8 @@ async fn gateway(pg: bool, kind: ProviderWireKind, label: &str) {
                             name: None,
                         },
                         project_hint: None,
+                        active_role: None,
+                        expected_project_hint: Default::default(),
                     },
                 },
             )
@@ -1162,6 +1327,7 @@ async fn gateway(pg: bool, kind: ProviderWireKind, label: &str) {
             ProjectInfo {
                 folder: project.clone(),
                 name: "Selected project".into(),
+                project_slug: "selected-project".into(),
             },
         );
     let space = setup
@@ -1170,16 +1336,19 @@ async fn gateway(pg: bool, kind: ProviderWireKind, label: &str) {
         .space(budget(), project.space_id.clone())
         .await
         .unwrap();
+    let nested = FolderId::from_bytes([18; 16]);
+    let inside_facts = ResourceFacts {
+        space: space.space,
+        class: DocClass::UserDoc,
+        project: Some(nested.clone()),
+        ancestor_folders: vec![nested.clone(), project.folder_id.clone()],
+        folder_write_locked: false,
+        note: None,
+    };
     let inside = ClassifiedDocument::from_canonical(
         setup.document.reference().clone(),
         setup.document.revision().clone(),
-        ResourceFacts {
-            space: space.space,
-            class: DocClass::UserDoc,
-            ancestor_folders: vec![project.folder_id.clone()],
-            folder_write_locked: false,
-            ability_package: None,
-        },
+        inside_facts.clone(),
         Lifecycle::Active,
         setup
             .document
@@ -1189,18 +1358,48 @@ async fn gateway(pg: bool, kind: ProviderWireKind, label: &str) {
         setup.document.digest(),
     )
     .unwrap();
-    let mut scoped = setup.embedding(109, &inside);
-    scoped.project = Some(project.clone());
+    let scoped = |id| {
+        let mut request = setup.embedding(id, &inside);
+        request.project = Some(project.clone());
+        request
+    };
     let before = requests.lock().unwrap().len();
-    assert!(matches!(
-        setup.provider.embed(indexing.clone(), scoped).await,
-        Err(PortError::Domain(DomainError::AccessDenied))
-    ));
+    // A change to the nearest project invalidates the original disclosure witness.
+    let stale = setup.provider.embed(indexing.clone(), scoped(109)).await;
+    assert!(
+        matches!(&stale,
+            Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+                if diagnostic.reason == ValidationReason::SourceMismatch
+        ),
+        "{stale:?}"
+    );
+
+    // Moving the whole nested project preserves its identity while its notes
+    // cease to belong to the selected outer project.
+    let mut moved = inside.metadata();
+    moved
+        .bind_current(
+            ResourceFacts {
+                ancestor_folders: vec![nested],
+                ..inside_facts
+            },
+            Lifecycle::Active,
+        )
+        .unwrap();
+    assert_eq!(inside.origin(), moved.origin());
+    assert!(inside.in_project(&project));
+    assert!(!moved.in_project(&project));
+    *setup.egress.current.lock().unwrap() = vec![ProviderCurrentContent::Note(moved)];
+    let outside = setup.provider.embed(indexing.clone(), scoped(130)).await;
+    assert!(
+        matches!(outside, Err(PortError::Domain(DomainError::AccessDenied))),
+        "{outside:?}"
+    );
     assert_eq!(requests.lock().unwrap().len(), before);
     *setup.egress.current.lock().unwrap() = vec![ProviderCurrentContent::Note(inside.metadata())];
-    let mut scoped = setup.embedding(110, &inside);
-    scoped.project = Some(project);
-    assert!(setup.provider.embed(indexing.clone(), scoped).await.is_ok());
+    let admitted = setup.provider.embed(indexing.clone(), scoped(110)).await;
+    assert!(admitted.is_ok(), "{admitted:?}");
+    assert_eq!(requests.lock().unwrap().len(), before + 1);
     *setup.egress.current.lock().unwrap() =
         vec![ProviderCurrentContent::Note(setup.document.metadata())];
     let count = requests.lock().unwrap().len();
@@ -1367,6 +1566,592 @@ async fn sqlite_ollama_gateway() {
 #[tokio::test]
 async fn postgres_ollama_gateway() {
     gateway(true, ProviderWireKind::Ollama, "dispatch_ollama").await;
+}
+
+#[tokio::test]
+async fn leases_run_preserves_unknown_commit_effect_on_revocation() {
+    let runtime = Runtime::new(budget());
+    let revoked = Cancellation::default();
+    revoked.cancel();
+    let mut leases = Leases {
+        canonical: Some(Box::new(EgressLease {
+            project_folders: BTreeSet::new(),
+            current: Vec::new(),
+            project: None,
+            verified_spaces: Vec::new(),
+            active: Arc::new(AtomicUsize::new(1)),
+            admitted: Arc::new(AtomicUsize::new(0)),
+            dispatched: false,
+            cancellation: revoked,
+        })),
+        registration: None,
+    };
+    let err = leases
+        .run(&runtime, async { Ok::<(), PortError>(()) })
+        .await
+        .expect_err("revoked canonical lease must reject");
+    assert!(
+        is_unknown_effect(&err),
+        "post-submit revocation must report CommitEffect::Unknown, got {err:?}"
+    );
+}
+
+async fn perform_stale_auth_and_cross_tenant_oracle(pg: bool) {
+    let server = HttpsFixture::start(|_| {
+        Reply::json(json!({
+            "model": "fixture-embedding",
+            "data": [{"index": 0, "embedding": [0.25, -0.5]}],
+            "usage": {"prompt_tokens": 2, "total_tokens": 2}
+        }))
+    });
+    let mut setup = Setup::new(
+        pg,
+        "dispatch_oracle",
+        ProviderWireKind::OpenaiCompatible,
+        &server,
+    )
+    .await;
+
+    // 1. Unauthorized-Space oracle check: create a second Space with NO provider
+    //    attachment/consent for `setup`'s provider. Probing (a) nonexistent
+    //    (resource, model), (b) real (resource, model) with wrong `runtime_epochs`,
+    //    and (c) real (resource, model) with an invalid completion payload that would
+    //    fail `job.encode(&snapshot)` if evaluated before `validate_dispatch` MUST
+    //    all return uniform `Provider(Unavailable)`.
+    let owner = setup.ctx.auth().principal().clone();
+    let unconsented_commit = setup
+        .provider
+        .control
+        .create_space(
+            setup.ctx.clone(),
+            AccountMutation {
+                identity: command(&owner, &owner, 90, setup.revision),
+                input: CreateSpace {
+                    id: SpaceId::from_bytes([0xE0; 16]),
+                    kind: notarium_core::auth::SpaceKind::Shared,
+                    name: "Unconsented Oracle Space".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    setup.revision = unconsented_commit.revision;
+    let unconsented = unconsented_commit.value;
+    let refreshed_auth = setup
+        .provider
+        .control
+        .resolve(evidence(AuthEvidenceKind::Session, setup.session.expose()))
+        .await
+        .unwrap();
+    let unconsented_space = SpaceContext::new(
+        refreshed_auth.clone(),
+        unconsented.history.clone(),
+        budget(),
+    )
+    .unwrap();
+    let unconsented_catalog = setup
+        .fixture
+        .catalog
+        .space(budget(), unconsented.history.space_id.clone())
+        .await
+        .unwrap();
+    let mut verified = setup.egress.verified_spaces.lock().unwrap().clone();
+    verified.push(unconsented_catalog.space.clone());
+    *setup.egress.verified_spaces.lock().unwrap() = verified;
+
+    let missing_resource = ProviderResourceId::from_bytes([0xE1; 16]);
+    let missing_model = ModelProfileId::from_bytes([0xE2; 16]);
+    let make_embed = |tag: u8,
+                      resource: ProviderResourceId,
+                      model: ModelProfileId,
+                      runtime_epochs: Option<ProviderRuntimeEpochs>| {
+        let mut req = EmbeddingRequest::query(
+            CommandKey::from_bytes([tag; 16]),
+            model,
+            resource,
+            EmbeddingQueryInput {
+                text: "probe".into(),
+                tokens: 2,
+                classes: BTreeSet::from([DocClass::UserDoc]),
+                project_scope: None,
+                folder: None,
+            },
+        );
+        if let Some(epochs) = runtime_epochs {
+            req = req.with_runtime_epochs(epochs);
+        }
+        req
+    };
+
+    let err_missing = setup
+        .provider
+        .embed(
+            unconsented_space.clone(),
+            make_embed(0xD1, missing_resource.clone(), missing_model.clone(), None),
+        )
+        .await
+        .expect_err("nonexistent resource must fail Unavailable");
+    let err_wrong_epochs = setup
+        .provider
+        .embed(
+            unconsented_space.clone(),
+            make_embed(
+                0xD2,
+                setup.selection.provider.clone(),
+                ModelProfileId::from_bytes([4; 16]),
+                Some(ProviderRuntimeEpochs {
+                    resource: std::num::NonZeroU64::new(999).unwrap(),
+                    credential: None,
+                }),
+            ),
+        )
+        .await
+        .expect_err("unauthorized resource with wrong runtime_epochs must fail Unavailable");
+    // Model-spec-dependent failures inside `job.encode(&snapshot)` (wrong model kind
+    // or exceeding `model.max_output_tokens`) AND `embed` targeting a real Completion
+    // model on an unauthorized Space (both DirectHuman AND InAppProvider) must NOT leak
+    // before `validate_dispatch`.
+    let err_embed_completion_model = setup
+        .provider
+        .embed(
+            unconsented_space.clone(),
+            make_embed(
+                0xD6,
+                setup.selection.provider.clone(),
+                setup.selection.model.clone(),
+                None,
+            ),
+        )
+        .await
+        .expect_err("unauthorized embed targeting Completion model must fail Unavailable");
+    let in_app_unattached_auth = refreshed_auth
+        .for_agent_run(
+            AgentRunId::from_bytes([0xD8; 16]),
+            unconsented.history.space_id.clone(),
+            notarium_core::auth::ChatAudience::Personal,
+            refreshed_auth.spaces().clone(),
+        )
+        .unwrap()
+        .for_in_app_provider(
+            notarium_core::auth::InAppProviderScope {
+                provider: setup.selection.provider.clone(),
+                model: setup.selection.model.clone(),
+                primary_space: unconsented.history.space_id.clone(),
+                primary_project: None,
+                primary_classes: BTreeSet::from([DocClass::UserDoc]),
+            },
+            std::collections::BTreeMap::from([(
+                unconsented.history.space_id.clone(),
+                notarium_core::auth::ProviderSpaceGrant {
+                    read_classes: BTreeSet::from([DocClass::UserDoc]),
+                    project_root: None,
+                },
+            )]),
+        )
+        .unwrap();
+    let in_app_unattached_space = SpaceContext::new(
+        in_app_unattached_auth,
+        unconsented.history.clone(),
+        budget(),
+    )
+    .unwrap();
+    let err_in_app_embed_completion_unattached = setup
+        .provider
+        .embed(
+            in_app_unattached_space.clone(),
+            make_embed(
+                0xD8,
+                setup.selection.provider.clone(),
+                setup.selection.model.clone(),
+                None,
+            ),
+        )
+        .await
+        .expect_err("InAppProvider embed targeting Completion model on unattached Space must fail Unavailable");
+    let mut wrong_kind_completion = setup.completion(0xD3);
+    wrong_kind_completion.selection.model = ModelProfileId::from_bytes([4; 16]);
+    let err_wrong_kind = complete(
+        &setup.provider,
+        unconsented_space.clone(),
+        wrong_kind_completion,
+    )
+    .await
+    .expect_err("unauthorized resource with wrong model kind must fail Unavailable");
+    let mut over_cap_completion = setup.completion(0xD5);
+    over_cap_completion.budget.max_output_tokens = 999;
+    let err_over_cap = complete(
+        &setup.provider,
+        unconsented_space.clone(),
+        over_cap_completion,
+    )
+    .await
+    .expect_err("unauthorized resource exceeding model max_output_tokens must fail Unavailable");
+    for (label, err) in [
+        ("missing", err_missing),
+        ("wrong_epochs", err_wrong_epochs),
+        ("embed_completion_model", err_embed_completion_model),
+        (
+            "in_app_embed_completion_unattached",
+            err_in_app_embed_completion_unattached,
+        ),
+        ("wrong_kind", err_wrong_kind),
+        ("over_cap", err_over_cap),
+    ] {
+        assert!(
+            matches!(
+                err,
+                PortError::Domain(DomainError::Provider {
+                    error: ProviderErrorCode::Unavailable,
+                    ..
+                })
+            ),
+            "pg={pg}: unauthorized-Space {label} must uniformly return Provider(Unavailable), got {err:?}"
+        );
+    }
+
+    // Positive control for `InAppProvider`:
+    //   - `embed` targeting a Completion model on a consented Space fails `AccessDenied`
+    //     after `selection::policy` (`admission.rs:435-442`);
+    //   - `complete` from `InAppProvider` fails `AccessDenied` BEFORE `existing_read` and
+    //     `snapshot()` for BOTH existent and nonexistent `(resource_id, model_id)`.
+    let setup_space_catalog = setup
+        .fixture
+        .catalog
+        .space(budget(), setup.space.scope().space_id.clone())
+        .await
+        .unwrap();
+    *setup.egress.verified_spaces.lock().unwrap() = vec![setup_space_catalog.space.clone()];
+    let in_app_consented_auth = refreshed_auth
+        .for_agent_run(
+            AgentRunId::from_bytes([0xD9; 16]),
+            setup.space.scope().space_id.clone(),
+            notarium_core::auth::ChatAudience::Personal,
+            refreshed_auth.spaces().clone(),
+        )
+        .unwrap()
+        .for_in_app_provider(
+            notarium_core::auth::InAppProviderScope {
+                provider: setup.selection.provider.clone(),
+                model: setup.selection.model.clone(),
+                primary_space: setup.space.scope().space_id.clone(),
+                primary_project: None,
+                primary_classes: BTreeSet::from([DocClass::UserDoc]),
+            },
+            std::collections::BTreeMap::from([(
+                setup.space.scope().space_id.clone(),
+                notarium_core::auth::ProviderSpaceGrant {
+                    read_classes: BTreeSet::from([DocClass::UserDoc]),
+                    project_root: None,
+                },
+            )]),
+        )
+        .unwrap();
+    let in_app_consented_space =
+        SpaceContext::new(in_app_consented_auth, setup.space.scope().clone(), budget()).unwrap();
+    let err_in_app_embed_completion_consented = setup
+        .provider
+        .embed(
+            in_app_consented_space.clone(),
+            make_embed(
+                0xD9,
+                setup.selection.provider.clone(),
+                setup.selection.model.clone(),
+                None,
+            ),
+        )
+        .await;
+    assert!(
+        matches!(
+            err_in_app_embed_completion_consented,
+            Err(PortError::Domain(DomainError::AccessDenied))
+        ),
+        "pg={pg}: consented InAppProvider embed on Completion model must fail AccessDenied, got {err_in_app_embed_completion_consented:?}"
+    );
+    for (label, res, mdl, tag) in [
+        (
+            "existent",
+            setup.selection.provider.clone(),
+            setup.selection.model.clone(),
+            0xDA,
+        ),
+        (
+            "missing",
+            missing_resource.clone(),
+            missing_model.clone(),
+            0xDB,
+        ),
+    ] {
+        let mut probe_req = setup.completion(tag);
+        probe_req.selection.provider = res.clone();
+        probe_req.selection.policy.provider = res;
+        probe_req.selection.model = mdl;
+        probe_req.messages = vec![CompletionMessage {
+            role: CompletionRole::System,
+            instruction: Some(ProviderInstruction::from_orchestrator("ping".into()).unwrap()),
+            parts: vec![],
+            tool_calls: vec![],
+            result_for: None,
+        }];
+        let err = complete(&setup.provider, in_app_consented_space.clone(), probe_req).await;
+        assert!(
+            matches!(err, Err(PortError::Domain(DomainError::AccessDenied))),
+            "pg={pg}: InAppProvider completion ({label}) must fail AccessDenied before snapshot, got {err:?}"
+        );
+    }
+
+    // 1b. Cross-tenant `narrow_auth_for_provider`: a non-owner user whose primary
+    //     Space is NOT attached to `setup.selection.provider` must receive
+    //     `Provider(Unavailable)` (NOT `ProviderConsentRequired`).
+    let outsider = setup
+        .provider
+        .control
+        .create_account(
+            setup.ctx.clone(),
+            AccountMutation {
+                identity: command(&owner, &owner, 91, setup.revision),
+                input: NewAccount {
+                    username: "narrow-outsider".into(),
+                    email: None,
+                    display_name: "Narrow Outsider".into(),
+                },
+            },
+        )
+        .await
+        .unwrap()
+        .value;
+    let outsider_invite = setup
+        .provider
+        .control
+        .issue_one_time(
+            setup.ctx.clone(),
+            IssueOneTime {
+                account: outsider.id.clone(),
+                purpose: OneTimePurpose::Invite,
+                expected: outsider.revision,
+            },
+        )
+        .await
+        .unwrap();
+    let outsider_session = setup
+        .provider
+        .control
+        .consume_one_time(
+            budget(),
+            ConsumeOneTime {
+                token: outsider_invite.value.token,
+                purpose: OneTimePurpose::Invite,
+                password: SecretString::new("outsider password".into()),
+            },
+        )
+        .await
+        .unwrap();
+    let outsider_human = setup
+        .provider
+        .control
+        .resolve(evidence(
+            AuthEvidenceKind::Session,
+            outsider_session.token.expose(),
+        ))
+        .await
+        .unwrap();
+    let outsider_personal = outsider.personal_space.clone().unwrap();
+    let outsider_run = outsider_human
+        .for_agent_run(
+            AgentRunId::from_bytes([0xE5; 16]),
+            outsider_personal.clone(),
+            notarium_core::auth::ChatAudience::Personal,
+            outsider_human.spaces().clone(),
+        )
+        .unwrap();
+    let outsider_narrow_err = setup
+        .provider
+        .narrow_auth_for_provider(
+            AccountContext::new(outsider_run, budget()),
+            NarrowProviderAuth {
+                resource: setup.selection.provider.clone(),
+                model: setup.selection.model.clone(),
+                primary_space: outsider_personal,
+                primary_project: None,
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            outsider_narrow_err,
+            Err(PortError::Domain(DomainError::Provider {
+                error: ProviderErrorCode::Unavailable,
+            }))
+        ),
+        "pg={pg}: cross-tenant unattached narrow_auth_for_provider must fail Provider(Unavailable), got {outsider_narrow_err:?}"
+    );
+    // Paired control: the provider owner on their unconsented Space preserves
+    // `ProviderConsentRequired` (still actionable by the owner).
+    let owner_unconsented_run = refreshed_auth
+        .for_agent_run(
+            AgentRunId::from_bytes([0xE6; 16]),
+            unconsented.history.space_id.clone(),
+            notarium_core::auth::ChatAudience::Personal,
+            refreshed_auth.spaces().clone(),
+        )
+        .unwrap();
+    let owner_unconsented_narrow = setup
+        .provider
+        .narrow_auth_for_provider(
+            AccountContext::new(owner_unconsented_run, budget()),
+            NarrowProviderAuth {
+                resource: setup.selection.provider.clone(),
+                model: setup.selection.model.clone(),
+                primary_space: unconsented.history.space_id.clone(),
+                primary_project: None,
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            owner_unconsented_narrow,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == ValidationReason::ProviderConsentRequired
+        ),
+        "pg={pg}: owner narrow_auth_for_provider on unattached Space must preserve ProviderConsentRequired, got {owner_unconsented_narrow:?}"
+    );
+
+    // 2. Scope/grant/project_root checks MUST run BEFORE `accounting::existing_read`
+    //    and `self.snapshot(...)` — even when replaying an ALREADY-SETTLED `intent` key!
+    //    Restrict `verified_spaces` to `[setup_space_catalog.space]` and seed a completed
+    //    call record on `setup.space` (`intent = 0xD7`), verifying via positive control
+    //    that a conflicting replay hits `accounting::existing_read` (`IdempotencyKeyReused`).
+    *setup.egress.verified_spaces.lock().unwrap() = vec![setup_space_catalog.space.clone()];
+    let settled_intent = CommandKey::from_bytes([0xD7; 16]);
+    setup
+        .provider
+        .embed(
+            setup.space.clone(),
+            EmbeddingRequest::query(
+                settled_intent.clone(),
+                ModelProfileId::from_bytes([4; 16]),
+                setup.selection.provider.clone(),
+                EmbeddingQueryInput {
+                    text: "seed existing_read".into(),
+                    tokens: 2,
+                    classes: BTreeSet::from([DocClass::UserDoc]),
+                    project_scope: None,
+                    folder: None,
+                },
+            ),
+        )
+        .await
+        .expect("seeding settled_intent on consented setup.space must succeed");
+    let positive_control = setup
+        .provider
+        .embed(
+            setup.space.clone(),
+            EmbeddingRequest::query(
+                settled_intent.clone(),
+                ModelProfileId::from_bytes([4; 16]),
+                setup.selection.provider.clone(),
+                EmbeddingQueryInput {
+                    text: "different payload triggers existing_read".into(),
+                    tokens: 2,
+                    classes: BTreeSet::from([DocClass::UserDoc]),
+                    project_scope: None,
+                    folder: None,
+                },
+            ),
+        )
+        .await;
+    assert!(
+        matches!(
+            positive_control,
+            Err(PortError::Domain(DomainError::IdempotencyKeyReused))
+        ),
+        "pg={pg}: positive control replay on setup.space must hit accounting::existing_read (IdempotencyKeyReused), got {positive_control:?}"
+    );
+    let mut missing_res_req = setup.completion(0xD4);
+    missing_res_req.intent = settled_intent.clone();
+    missing_res_req.selection.provider = missing_resource.clone();
+    missing_res_req.selection.policy.provider = missing_resource.clone();
+    missing_res_req.selection.model = missing_model.clone();
+    missing_res_req.messages = vec![CompletionMessage {
+        role: CompletionRole::System,
+        instruction: Some(ProviderInstruction::from_orchestrator("probe".into()).unwrap()),
+        parts: vec![],
+        tool_calls: vec![],
+        result_for: None,
+    }];
+
+    //    (b) project.space_id != scope.space_id -> ScopeMismatch (even with settled intent!)
+    let mut wrong_space_proj = missing_res_req.clone();
+    wrong_space_proj.selection.project = Some(FolderRef {
+        space_id: unconsented.history.space_id.clone(),
+        folder_id: FolderId::from_bytes([0xE3; 16]),
+    });
+    let err_scope_mismatch = complete(&setup.provider, setup.space.clone(), wrong_space_proj).await;
+    assert!(
+        matches!(
+            err_scope_mismatch,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == ValidationReason::ScopeMismatch
+        ),
+        "pg={pg}: foreign project.space_id must fail ScopeMismatch before existing_read/snapshot, got {err_scope_mismatch:?}"
+    );
+
+    //    (c) grant.project_root = Some(..) with request project = None -> ResourceNotFound (even with settled intent!)
+    let mut pinned_spaces = refreshed_auth.spaces().clone();
+    pinned_spaces
+        .get_mut(&setup.space.scope().space_id)
+        .unwrap()
+        .project_root = Some(FolderId::from_bytes([0xE4; 16]));
+    let pinned_auth = refreshed_auth
+        .for_agent_run(
+            AgentRunId::from_bytes([0xE4; 16]),
+            setup.space.scope().space_id.clone(),
+            notarium_core::auth::ChatAudience::Personal,
+            pinned_spaces,
+        )
+        .unwrap();
+    let err_project_none = complete(
+        &setup.provider,
+        SpaceContext::new(pinned_auth, setup.space.scope().clone(), budget()).unwrap(),
+        missing_res_req.clone(),
+    )
+    .await;
+    assert!(
+        matches!(
+            err_project_none,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "pg={pg}: project_root=Some with project=None must fail ResourceNotFound before existing_read/snapshot, got {err_project_none:?}"
+    );
+
+    //    (a) Stale auth whose membership on the SAME Space (`setup.space`, where
+    //        `settled_intent` was proven live above) is removed -> AccessDenied before
+    //        `accounting::existing_read` / `snapshot()`.
+    let sql = if pg {
+        "DELETE FROM v1_control.space_members"
+    } else {
+        "DELETE FROM space_members"
+    };
+    setup.fixture.observer.execute(sql).await;
+    let err_no_space = complete(&setup.provider, setup.space.clone(), missing_res_req).await;
+    assert!(
+        matches!(
+            err_no_space,
+            Err(PortError::Domain(DomainError::AccessDenied))
+        ),
+        "pg={pg}: stale SpaceContext after membership removal on settled scope must fail AccessDenied before existing_read/snapshot, got {err_no_space:?}"
+    );
+
+    setup.close().await;
+}
+
+#[tokio::test]
+async fn sqlite_provider_perform_closes_stale_auth_and_cross_tenant_oracles() {
+    perform_stale_auth_and_cross_tenant_oracle(false).await;
+}
+
+#[tokio::test]
+async fn postgres_provider_perform_closes_stale_auth_and_cross_tenant_oracles() {
+    perform_stale_auth_and_cross_tenant_oracle(true).await;
 }
 
 #[path = "admission_tests.rs"]

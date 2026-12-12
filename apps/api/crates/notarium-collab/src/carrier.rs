@@ -167,6 +167,10 @@ pub(crate) struct RoomCarrierState {
     pub(crate) last_writer_auth: Option<EngineAuthContext>,
     pub(crate) last_writer_peer: Option<u64>,
     base_header: HeaderAnalysis,
+    pub(crate) base_fields_fit: bool,
+    // Peer overrides cannot change the protected title key. Check it once
+    // per carrier, even for an older header that exceeds the write limit.
+    pub(crate) has_header_title: DomainResult<bool>,
 }
 
 impl RoomCarrierState {
@@ -187,14 +191,41 @@ impl RoomCarrierState {
                 applied_fm: BTreeMap::new(),
                 last_writer_auth: None,
                 last_writer_peer: None,
+                has_header_title: has_header_title(&base_header),
+                base_fields_fit: frontmatter::validate_field_budget(base_header.fields.as_ref())
+                    .is_ok(),
                 base_header,
             },
             body,
         ))
     }
 
-    pub(crate) fn header_merge_source(&self) -> &str {
-        &self.header_source
+    pub(crate) fn max_projected_bytes(&self, body_bytes: usize) -> usize {
+        notarium_syntax::live::max_projected_bytes(&self.base_header.carrier, body_bytes)
+    }
+
+    fn field_source(&self) -> &str {
+        let base = &self.base_header.carrier;
+        if base.header.is_some() {
+            &self.header_source[..base.body.start()]
+        } else {
+            &self.header_source
+        }
+    }
+
+    pub(crate) fn header_merge_source(&self, raw: &notarium_core::patch::HeaderPatchPlan) -> &str {
+        // Only a headerless result needs the old body's EOL for later
+        // projections. Never charge the sentinel against a real header.
+        let start = self.base_header.carrier.body.start();
+        let end = raw.edits.iter().fold(start, |len, edit| {
+            len.saturating_sub(edit.bytes.0.len())
+                .saturating_add(edit.replacement.len())
+        });
+        if end == 0 || end == '\u{feff}'.len_utf8() {
+            &self.header_source
+        } else {
+            &self.header_source[..start]
+        }
     }
 
     pub(crate) fn matches_base(&self, candidate: &str) -> bool {
@@ -226,6 +257,8 @@ impl RoomCarrierState {
         self.carrier_rev_id = revision;
         self.carrier_blob_blake3 = digest;
         self.header_source = extract_header_source(carrier, &header.carrier);
+        self.has_header_title = has_header_title(&header);
+        self.base_fields_fit = frontmatter::validate_field_budget(header.fields.as_ref()).is_ok();
         self.base_header = header;
         self.fm_writable = writable;
         self.applied_fm = applied_fm;
@@ -262,9 +295,9 @@ impl RoomCarrierState {
         }
         let edits = self.delta_edits(current_fm)?;
         if edits.is_empty() {
-            return Ok(());
+            return frontmatter::validate_field_budget(self.base_header.fields.as_ref());
         }
-        frontmatter::patch_frontmatter(&self.header_source, DocClass::UserDoc, &edits)?;
+        frontmatter::patch_frontmatter(self.field_source(), DocClass::UserDoc, &edits)?;
         Ok(())
     }
 
@@ -306,8 +339,8 @@ impl RoomCarrierState {
             return project_scanned_body(&self.header_source, &self.base_header.carrier, body);
         }
         let updated = patch::apply(
-            &self.header_source,
-            &frontmatter::patch_frontmatter(&self.header_source, DocClass::UserDoc, &edits)?,
+            self.field_source(),
+            &frontmatter::patch_frontmatter(self.field_source(), DocClass::UserDoc, &edits)?,
         )?;
         project_body(&updated, body)
     }
@@ -333,6 +366,10 @@ fn extract_header_source(source: &str, carrier: &Carrier) -> String {
         None => "",
     };
     format!("{}x{body_eol}", &source[..carrier.body.start()])
+}
+
+fn has_header_title(header: &HeaderAnalysis) -> DomainResult<bool> {
+    markdown::note_title(header.fields.as_ref(), &[]).map(|title| title.is_some())
 }
 
 fn analyze_base(source: &str, digest: ContentDigest) -> DomainResult<(HeaderAnalysis, bool)> {
@@ -705,6 +742,36 @@ mod tests {
     }
 
     #[test]
+    fn replacing_all_prose_with_header_only_keeps_the_exact_closing_fence() {
+        use notarium_core::ids::HeaderIdentity;
+        use notarium_syntax::live::{
+            RoomCarrierState as LiveHeaderState, merge_raw_header, raw_header_plan_between,
+        };
+
+        let before = "Draft\r\n";
+        let after = "---\ntitle: New\n---";
+        let rev = RevisionId::from_bytes([1; 16]);
+        let id = HeaderIdentity::from_bytes([2; 16]);
+        let (state, _) =
+            RoomCarrierState::from_carrier(rev, content_digest(before), before).unwrap();
+        let header = raw_header_plan_between(before, after, DocClass::UserDoc, id.clone())
+            .unwrap()
+            .unwrap();
+        let merged = merge_raw_header(
+            &LiveHeaderState {
+                header_identity: id.clone(),
+                base_carrier: state.header_merge_source(&header).to_owned(),
+                pending_fields: BTreeMap::new(),
+            },
+            &header,
+            DocClass::UserDoc,
+            id,
+        )
+        .unwrap();
+        assert_eq!(project_body(&merged.final_carrier, "").unwrap(), after);
+    }
+
+    #[test]
     fn raw_header_merge_handles_empty_note_and_preserves_crlf_on_header_removal() {
         use notarium_core::ids::HeaderIdentity;
         use notarium_syntax::live::{
@@ -723,7 +790,7 @@ mod tests {
         let merged = merge_raw_header(
             &LiveHeaderState {
                 header_identity: header_id.clone(),
-                base_carrier: state.header_merge_source().to_owned(),
+                base_carrier: state.header_merge_source(&plan).to_owned(),
                 pending_fields: BTreeMap::new(),
             },
             &plan,
@@ -748,7 +815,7 @@ mod tests {
         let merged_crlf = merge_raw_header(
             &LiveHeaderState {
                 header_identity: header_id2.clone(),
-                base_carrier: crlf_state.header_merge_source().to_owned(),
+                base_carrier: crlf_state.header_merge_source(&remove_plan).to_owned(),
                 pending_fields: BTreeMap::new(),
             },
             &remove_plan,
@@ -771,7 +838,7 @@ mod tests {
         let merged_mixed = merge_raw_header(
             &LiveHeaderState {
                 header_identity: header_id3.clone(),
-                base_carrier: mixed_state.header_merge_source().to_owned(),
+                base_carrier: mixed_state.header_merge_source(&mixed_remove).to_owned(),
                 pending_fields: BTreeMap::new(),
             },
             &mixed_remove,
@@ -820,7 +887,7 @@ mod tests {
         let merged_cr = merge_raw_header(
             &LiveHeaderState {
                 header_identity: header_id5.clone(),
-                base_carrier: cr_h_state.header_merge_source().to_owned(),
+                base_carrier: cr_h_state.header_merge_source(&cr_remove).to_owned(),
                 pending_fields: BTreeMap::new(),
             },
             &cr_remove,
@@ -851,7 +918,7 @@ mod tests {
         let merged_cr_m_sentinel = merge_raw_header(
             &LiveHeaderState {
                 header_identity: header_id6.clone(),
-                base_carrier: cr_m_state.header_merge_source().to_owned(),
+                base_carrier: cr_m_state.header_merge_source(&cr_m_remove).to_owned(),
                 pending_fields: BTreeMap::new(),
             },
             &cr_m_remove,

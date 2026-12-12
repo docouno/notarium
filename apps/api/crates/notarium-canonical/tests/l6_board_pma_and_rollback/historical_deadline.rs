@@ -6,7 +6,9 @@ fn sqlite_note_reads_and_edits_preserve_the_budget_across_cas_and_writer_ack() {
         error::{CommitEffect, RetryAdvice},
         ids::ProjectionGeneration,
         model::SnapshotCut,
-        ports::{ChangeRead, Link, LinkTarget, PageLimit},
+        ports::{
+            ChangeRead, CreateNoteAt, Link, LinkTarget, MintAndPurge, NoteDestination, PageLimit,
+        },
     };
     use std::time::Duration;
 
@@ -38,6 +40,7 @@ fn sqlite_note_reads_and_edits_preserve_the_budget_across_cas_and_writer_ack() {
                         &scope,
                         &owner,
                         CreateNote {
+                            folder_page: false,
                             note: note.clone(),
                             parent: None,
                             slug: "before".into(),
@@ -58,6 +61,7 @@ fn sqlite_note_reads_and_edits_preserve_the_budget_across_cas_and_writer_ack() {
                             note: note.clone(),
                             slug: "after".into(),
                             title: None,
+                            plan: None,
                         },
                     ),
                 )
@@ -87,6 +91,7 @@ fn sqlite_note_reads_and_edits_preserve_the_budget_across_cas_and_writer_ack() {
             ).unwrap();
             let edit = next_mutation(&scope, &owner, EditNote { note: note.clone(), plan });
             let link = next_mutation(&scope, &owner, Link {
+                target_title: None,
                 source: note.clone(), target: LinkTarget::Note(note.clone()), relation: "related".into()
             });
             let cut = SnapshotCut {
@@ -94,7 +99,47 @@ fn sqlite_note_reads_and_edits_preserve_the_budget_across_cas_and_writer_ack() {
                 canonical_seq: changed.receipt.seq(), projected_seq: changed.receipt.seq(),
             };
 
-            // Each public operation needs the only blocking worker to verify the carrier.
+            // Creation queues carrier preparation before any CAS read.
+            let create = next_mutation(
+                &scope,
+                &owner,
+                CreateNote {
+                    note: sample_note_id(78),
+                    parent: None,
+                    slug: "queued".into(),
+                    class: DocClass::UserDoc,
+                    carrier: "x".repeat(72 * 1024),
+                    folder_page: false,
+                },
+            );
+            let create_at = next_mutation(
+                &scope,
+                &owner,
+                CreateNoteAt {
+                    note: sample_note_id(79),
+                    destination: NoteDestination::Existing(None),
+                    slug: "cancelled".into(),
+                    class: DocClass::UserDoc,
+                    carrier: create.input.carrier.clone(),
+                    folder_page: false,
+                },
+            );
+            let armor = include_str!("../../../notarium-syntax/tests/fixtures/age-v1.asc");
+            let padding = " ".repeat(72 * 1024);
+            let encrypted_carrier =
+                format!("---\nclass: encrypted-note\n---\n```age\n{armor}```\n{padding}\n");
+            notarium_syntax::encrypted::validate(&encrypted_carrier).unwrap();
+            let mint = next_mutation(
+                &scope,
+                &owner,
+                MintAndPurge {
+                    old_note: note.clone(),
+                    expected_revision: changed.value.revision.clone(),
+                    new_note: sample_note_id(80),
+                    new_slug: None,
+                    encrypted_carrier,
+                },
+            );
             let (occupied, ready) = tokio::sync::oneshot::channel();
             let (release, hold) = std::sync::mpsc::channel();
             let blocker = tokio::task::spawn_blocking(move || {
@@ -102,10 +147,21 @@ fn sqlite_note_reads_and_edits_preserve_the_budget_across_cas_and_writer_ack() {
                 let _ = hold.recv_timeout(Duration::from_secs(3));
             });
             ready.await.unwrap();
+            let cancellable = owner_ctx(&scope, owner.clone());
+            let token = cancellable.budget.cancellation.clone();
+            let mut pending_mint = store.mint_and_purge(cancellable.clone(), mint.clone());
+            assert!(futures_util::poll!(pending_mint.as_mut()).is_pending());
+            let mut pending = store.create_note_at(cancellable, create_at);
+            assert!(futures_util::poll!(pending.as_mut()).is_pending());
+            token.cancel();
             let mut limited = ctx.clone();
             limited.budget.remaining = Duration::from_millis(100);
             let requests = async {
                 tokio::join!(
+                    pending,
+                    pending_mint,
+                    store.mint_and_purge(limited.clone(), mint),
+                    store.create_note(limited.clone(), create),
                     store.get_note(limited.clone(), historical.clone()),
                     store.edit_note(limited.clone(), edit.clone()),
                     store.link(limited.clone(), link),
@@ -117,9 +173,24 @@ fn sqlite_note_reads_and_edits_preserve_the_budget_across_cas_and_writer_ack() {
             };
             let result = tokio::time::timeout(Duration::from_millis(500), requests).await;
             let _ = release.send(());
-            let (read_result, edit_result, link_result, cards, seed) = result.expect("CAS waits exceeded the caller's deadline");
+            let (cancelled, cancelled_mint, minted, created, read, edited, linked, cards, seed) =
+                result.expect("carrier waits exceeded the caller's deadline");
             blocker.await.unwrap();
-            for error in [read_result.unwrap_err(), edit_result.unwrap_err(), link_result.unwrap_err(), cards.unwrap_err(), seed.unwrap_err()] {
+            for error in [cancelled.unwrap_err(), cancelled_mint.unwrap_err()] {
+                assert!(matches!(
+                    error,
+                    PortError::Cancelled(f) if f.effect() == CommitEffect::NotCommitted
+                ));
+            }
+            for error in [
+                minted.unwrap_err(),
+                created.unwrap_err(),
+                read.unwrap_err(),
+                edited.unwrap_err(),
+                linked.unwrap_err(),
+                cards.unwrap_err(),
+                seed.unwrap_err(),
+            ] {
                 assert!(matches!(error, PortError::DeadlineExceeded(ref f) if f.effect()==CommitEffect::NotCommitted), "{error:?}");
             }
             assert!(store.get_note(ctx.clone(), historical).await.is_ok());

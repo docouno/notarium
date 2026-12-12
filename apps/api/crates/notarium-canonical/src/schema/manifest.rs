@@ -2,7 +2,7 @@ use std::{collections::BTreeSet, sync::LazyLock};
 
 use notarium_core::ids::ContentDigest;
 
-pub const CANONICAL_SCHEMA_VERSION: u32 = 8;
+pub const CANONICAL_SCHEMA_VERSION: u32 = 1;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LogicalColKind {
@@ -19,11 +19,27 @@ pub struct ColumnSpec {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HistoryIncarnationPolicy {
+    /// Table has no `history_incarnation` column.
+    None,
+    /// Authoritative `spaces` root updated together with `active_epoch` on restore.
+    SpaceRoot,
+    /// Space-scoped history table rebound to the new `history_incarnation` on restore.
+    RebindOnRestore,
+    /// Ephemeral idempotency table (`command_receipts`) cleared for `space_id` on restore
+    /// alongside receipt rows in `payload_owners` and `change_payloads`.
+    DeleteOnRestore,
+    /// Active hold table (`backup_holds`) verified empty before cursor rotation.
+    MustBeEmptyOnRestore,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TableSpec {
     pub name: &'static str,
     pub primary_key: &'static [&'static str],
     pub columns: &'static [ColumnSpec],
     pub indexes: &'static [&'static str],
+    pub history_incarnation: HistoryIncarnationPolicy,
 }
 
 const fn col(name: &'static str, kind: LogicalColKind, nullable: bool) -> ColumnSpec {
@@ -51,8 +67,10 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
             col("initialized_at_nsec", Int, false),
             col("updated_at_sec", Int, false),
             col("updated_at_nsec", Int, false),
+            col("open_session_id", Text, true),
         ],
         indexes: &[],
+        history_incarnation: HistoryIncarnationPolicy::None,
     },
     TableSpec {
         name: "spaces",
@@ -68,11 +86,17 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
             col("lifecycle_state", Text, false),
             col("active_epoch", Int, false),
             col("last_seq", Int, false),
+            col("erasure_batch_seq", Int, false),
             col("settings_json", Text, false),
             col("created_at_sec", Int, false),
             col("created_at_nsec", Int, false),
         ],
-        indexes: &["uq_spaces_slug_fold"],
+        indexes: &[
+            "uq_spaces_slug_fold",
+            "idx_spaces_personal_owner",
+            "uq_spaces_active_instance",
+        ],
+        history_incarnation: HistoryIncarnationPolicy::SpaceRoot,
     },
     TableSpec {
         name: "folder_heads",
@@ -105,7 +129,10 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
             "uq_folder_heads_active_project",
             "idx_folder_heads_parent_lifecycle",
             "idx_folder_heads_cover",
+            "idx_folder_heads_active_projects_id",
+            "idx_folder_heads_parent_updated",
         ],
+        history_incarnation: HistoryIncarnationPolicy::None,
     },
     TableSpec {
         name: "folder_aliases",
@@ -126,7 +153,9 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
         indexes: &[
             "idx_folder_aliases_lookup",
             "idx_folder_aliases_projection_seq",
+            "idx_folder_aliases_parent_seq",
         ],
+        history_incarnation: HistoryIncarnationPolicy::None,
     },
     TableSpec {
         name: "note_heads",
@@ -140,7 +169,6 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
             col("title", Text, false),
             col("title_fold", Text, false),
             col("doc_class", Text, false),
-            col("ability_id", Text, true),
             col("head_rev_id", Text, false),
             col("content_blake3", Bytes, true),
             col("byte_size", Int, false),
@@ -158,8 +186,12 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
         indexes: &[
             "uq_note_heads_active_sibling",
             "idx_note_heads_parent_lifecycle",
+            "idx_note_heads_active_skills",
             "idx_note_heads_created_seq",
+            "idx_note_heads_keyset",
+            "idx_note_heads_space_title_fold",
         ],
+        history_incarnation: HistoryIncarnationPolicy::None,
     },
     TableSpec {
         name: "note_aliases",
@@ -184,6 +216,7 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
             "idx_note_aliases_target",
             "idx_note_aliases_projection_seq",
         ],
+        history_incarnation: HistoryIncarnationPolicy::None,
     },
     TableSpec {
         name: "space_field_schemas",
@@ -204,6 +237,18 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
             "uq_space_field_schemas_current",
             "idx_space_field_schemas_vis",
         ],
+        history_incarnation: HistoryIncarnationPolicy::None,
+    },
+    TableSpec {
+        name: "space_schema_clears",
+        primary_key: &["space_id", "history_incarnation", "clear_seq"],
+        columns: &[
+            col("space_id", Text, false),
+            col("history_incarnation", Bytes, false),
+            col("clear_seq", Int, false),
+        ],
+        indexes: &[],
+        history_incarnation: HistoryIncarnationPolicy::RebindOnRestore,
     },
     TableSpec {
         name: "revisions",
@@ -231,11 +276,13 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
         ],
         indexes: &[
             "idx_revisions_entity_vis_seq",
+            "idx_revisions_note_entity_space_seq",
             "idx_revisions_agent_run",
             "idx_revisions_parent_rev",
             "idx_revisions_projection_rank_key",
             "idx_revisions_projection_rank_target",
         ],
+        history_incarnation: HistoryIncarnationPolicy::RebindOnRestore,
     },
     TableSpec {
         name: "revision_purge_fences",
@@ -250,27 +297,8 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
             col("created_at_sec", Int, false),
             col("created_at_nsec", Int, false),
         ],
-        indexes: &[],
-    },
-    TableSpec {
-        name: "ability_packages",
-        primary_key: &["space_id", "ability_id"],
-        columns: &[
-            col("space_id", Text, false),
-            col("ability_id", Text, false),
-            col("kind", Text, false),
-            col("slug_fold", Text, false),
-            col("entrypoint_note_id", Text, false),
-            col("manifest_rev_id", Text, false),
-            col("resource_manifest_json", Text, false),
-            col("lifecycle_state", Text, false),
-            col("created_seq", Int, false),
-            col("updated_seq", Int, false),
-        ],
-        indexes: &[
-            "uq_ability_packages_active_slug",
-            "idx_ability_packages_entrypoint",
-        ],
+        indexes: &["idx_revision_purge_fences_seq"],
+        history_incarnation: HistoryIncarnationPolicy::RebindOnRestore,
     },
     TableSpec {
         name: "view_rank_overlays",
@@ -293,35 +321,7 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
             "idx_view_rank_overlays_order",
             "idx_view_rank_overlays_target",
         ],
-    },
-    TableSpec {
-        name: "projection_rank_anchors",
-        primary_key: &["space_id"],
-        columns: &[
-            col("space_id", Text, false),
-            col("history_incarnation", Bytes, false),
-            col("anchor_seq", Int, false),
-        ],
-        indexes: &[],
-    },
-    TableSpec {
-        name: "projection_rank_anchor_rows",
-        primary_key: &["space_id", "view_note_id", "view_key", "target_note_id"],
-        columns: &[
-            col("space_id", Text, false),
-            col("view_note_id", Text, false),
-            col("view_key", Text, false),
-            col("target_note_id", Text, false),
-            col("group_key_msgpack", Bytes, false),
-            col("group_key_hex", Text, false),
-            col("sort_rank_lexo", Text, false),
-            col("rank_rev_id", Text, false),
-            col("placement_revision", Text, false),
-            col("placement_actor_id", Text, false),
-            col("placement_run_id", Text, true),
-            col("updated_seq", Int, false),
-        ],
-        indexes: &["idx_projection_rank_anchor_target"],
+        history_incarnation: HistoryIncarnationPolicy::None,
     },
     TableSpec {
         name: "blob_catalog",
@@ -338,6 +338,7 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
             col("touched_at_ms", Int, false),
         ],
         indexes: &["idx_blob_catalog_zero_ref"],
+        history_incarnation: HistoryIncarnationPolicy::None,
     },
     TableSpec {
         name: "blob_publications",
@@ -360,6 +361,7 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
             "uq_blob_publications_active_digest",
             "idx_blob_publications_digest_state",
         ],
+        history_incarnation: HistoryIncarnationPolicy::None,
     },
     TableSpec {
         name: "blob_parts",
@@ -376,6 +378,7 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
             col("upload_confirmed", Int, false),
         ],
         indexes: &["uq_blob_parts_physical_key"],
+        history_incarnation: HistoryIncarnationPolicy::None,
     },
     TableSpec {
         name: "blob_references",
@@ -397,6 +400,7 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
             col("created_seq", Int, false),
         ],
         indexes: &["idx_blob_references_owner", "idx_blob_references_digest"],
+        history_incarnation: HistoryIncarnationPolicy::None,
     },
     TableSpec {
         name: "blob_retirements",
@@ -413,6 +417,7 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
             col("completed_at_ms", Int, true),
         ],
         indexes: &["idx_blob_retirements_status"],
+        history_incarnation: HistoryIncarnationPolicy::RebindOnRestore,
     },
     TableSpec {
         name: "blob_retirement_targets",
@@ -430,7 +435,8 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
             col("versions_deleted", Int, false),
             col("target_completed", Int, false),
         ],
-        indexes: &[],
+        indexes: &["idx_blob_retirement_targets_digest"],
+        history_incarnation: HistoryIncarnationPolicy::None,
     },
     TableSpec {
         name: "backup_holds",
@@ -447,6 +453,7 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
             col("owner_generation", Text, false),
         ],
         indexes: &["idx_backup_holds_space"],
+        history_incarnation: HistoryIncarnationPolicy::MustBeEmptyOnRestore,
     },
     TableSpec {
         name: "backup_artifacts",
@@ -465,6 +472,7 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
             col("created_at_ms", Int, false),
         ],
         indexes: &["idx_backup_artifacts_backup"],
+        history_incarnation: HistoryIncarnationPolicy::None,
     },
     TableSpec {
         name: "command_receipts",
@@ -490,7 +498,9 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
         indexes: &[
             "idx_command_receipts_expires",
             "idx_receipt_exception_pointer",
+            "idx_command_receipts_seq",
         ],
+        history_incarnation: HistoryIncarnationPolicy::DeleteOnRestore,
     },
     TableSpec {
         name: "change_commands",
@@ -506,6 +516,7 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
             col("committed_at_ms", Int, false),
         ],
         indexes: &["uq_change_commands_last_seq"],
+        history_incarnation: HistoryIncarnationPolicy::RebindOnRestore,
     },
     TableSpec {
         name: "change_log",
@@ -526,7 +537,8 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
             col("payload_id", Text, true),
             col("committed_at_ms", Int, false),
         ],
-        indexes: &[],
+        indexes: &["idx_change_log_egress_fence", "idx_change_log_folder_cuts"],
+        history_incarnation: HistoryIncarnationPolicy::RebindOnRestore,
     },
     TableSpec {
         name: "change_payloads",
@@ -540,6 +552,7 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
             col("created_seq", Int, false),
         ],
         indexes: &[],
+        history_incarnation: HistoryIncarnationPolicy::None,
     },
     TableSpec {
         name: "payload_owners",
@@ -551,6 +564,7 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
             col("note_id", Text, false),
         ],
         indexes: &["idx_payload_owners_job"],
+        history_incarnation: HistoryIncarnationPolicy::None,
     },
     TableSpec {
         name: "agent_run_heads",
@@ -565,37 +579,7 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
             col("updated_at_nsec", Int, false),
         ],
         indexes: &[],
-    },
-    TableSpec {
-        name: "board_move_history",
-        primary_key: &["space_id", "command_end_seq", "ordinal"],
-        columns: &[
-            col("space_id", Text, false),
-            col("history_incarnation", Bytes, false),
-            col("command_end_seq", Int, false),
-            col("ordinal", Int, false),
-            col("facts_cutoff_seq", Int, false),
-            col("actor_id", Text, false),
-            col("agent_run_id", Text, true),
-            col("view_note_id", Text, false),
-            col("view_key", Text, false),
-            col("view_rev_id", Text, false),
-            col("schema_rev_id", Text, true),
-            col("descriptor_fingerprint", Bytes, false),
-            col("target_note_id", Text, false),
-            col("before_placement_revision", Text, true),
-            col("after_placement_revision", Text, false),
-            col("after_rank_rev_id", Text, false),
-            col("physical_precondition_json", Text, false),
-            col("before_placement_msgpack", Bytes, false),
-            col("after_placement_msgpack", Bytes, false),
-            col("base_order_binding", Bytes, false),
-        ],
-        indexes: &[
-            "idx_board_move_history_run",
-            "idx_board_move_history_target",
-            "idx_board_move_history_view",
-        ],
+        history_incarnation: HistoryIncarnationPolicy::RebindOnRestore,
     },
     TableSpec {
         name: "chat_threads",
@@ -619,8 +603,15 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
             col("created_at_nsec", Int, false),
             col("updated_at_sec", Int, false),
             col("updated_at_nsec", Int, false),
+            col("active_run_epoch", Int, true),
+            col("active_run_generation", Text, true),
         ],
-        indexes: &["idx_chat_threads_created_seq"],
+        indexes: &[
+            "idx_chat_threads_created_seq",
+            "idx_chat_threads_keyset",
+            "idx_chat_threads_active_run",
+        ],
+        history_incarnation: HistoryIncarnationPolicy::RebindOnRestore,
     },
     TableSpec {
         name: "chat_entries",
@@ -646,6 +637,11 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
             col("created_space_seq", Int, false),
             col("redacted_at_seq", Int, true),
             col("checkpoint_stale", Int, false),
+            col("human_origin", Int, true),
+            col("body_format", Int, false),
+            col("compacts_through", Int, true),
+            col("branch_egress_json", Text, true),
+            col("egress_anchor_seq", Int, true),
         ],
         indexes: &[
             "idx_chat_entries_parent",
@@ -653,7 +649,10 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
             "idx_chat_entries_projection",
             "idx_chat_entries_created_change",
             "idx_chat_entries_redacted_change",
+            "idx_chat_entries_thread_redacted",
+            "idx_chat_entries_thread_compaction_created",
         ],
+        history_incarnation: HistoryIncarnationPolicy::None,
     },
     TableSpec {
         name: "chat_entry_note_refs",
@@ -671,6 +670,24 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
             "idx_chat_entry_note_refs_created",
             "idx_chat_entry_note_refs_target",
         ],
+        history_incarnation: HistoryIncarnationPolicy::None,
+    },
+    TableSpec {
+        name: "chat_proposals",
+        primary_key: &["space_id", "thread_id", "entry_seq"],
+        columns: &[
+            col("space_id", Text, false),
+            col("thread_id", Text, false),
+            col("entry_seq", Int, false),
+            col("model_entry_seq", Int, false),
+            col("call_id", Text, false),
+            col("effect_kind", Text, false),
+            col("envelope_json", Text, false),
+            col("envelope_blake3", Bytes, false),
+            col("created_space_seq", Int, false),
+        ],
+        indexes: &["idx_chat_proposals_model_entry"],
+        history_incarnation: HistoryIncarnationPolicy::None,
     },
     TableSpec {
         name: "chat_pending_inputs",
@@ -689,12 +706,15 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
             col("status", Text, false),
             col("enqueued_seq", Int, false),
             col("consumed_entry_seq", Int, true),
-            col("ext_space_tainted", Int, false),
+            col("cancelled_by_run_id", Text, true),
         ],
         indexes: &[
             "uq_chat_pending_inputs_ordinal",
             "idx_chat_pending_inputs_active",
+            "idx_chat_pending_inputs_consumed",
+            "idx_chat_pending_inputs_cancelled_by_run",
         ],
+        history_incarnation: HistoryIncarnationPolicy::None,
     },
     TableSpec {
         name: "collab_sessions",
@@ -711,7 +731,8 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
             col("updated_seq", Int, false),
             col("yrs_snapshot_blob", Bytes, true),
         ],
-        indexes: &[],
+        indexes: &["idx_collab_sessions_unclosed"],
+        history_incarnation: HistoryIncarnationPolicy::None,
     },
     TableSpec {
         name: "collab_update_log",
@@ -725,6 +746,7 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
             col("created_at_ms", Int, false),
         ],
         indexes: &[],
+        history_incarnation: HistoryIncarnationPolicy::None,
     },
     TableSpec {
         name: "content_jobs",
@@ -735,6 +757,7 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
             col("job_kind", Text, false),
             col("payload_msgpack", Bytes, true),
             col("payload_erased_by_purge", Int, false),
+            col("required_classes_mask", Int, false),
             col("state", Text, false),
             col("lease_owner", Text, true),
             col("lease_epoch", Int, false),
@@ -748,14 +771,35 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
             col("created_seq", Int, false),
             col("updated_seq", Int, false),
         ],
-        indexes: &["idx_content_jobs_claim"],
+        indexes: &[
+            "idx_content_jobs_queued",
+            "idx_content_jobs_running_lease",
+            "idx_content_jobs_running_created",
+            "idx_content_jobs_created_seq",
+            "idx_content_jobs_state_created_seq",
+            "idx_content_jobs_mask_created_seq",
+            "idx_content_jobs_state_mask_created_seq",
+        ],
+        history_incarnation: HistoryIncarnationPolicy::None,
+    },
+    TableSpec {
+        name: "space_job_progress_versions",
+        primary_key: &["space_id", "required_classes_mask"],
+        columns: &[
+            col("space_id", Text, false),
+            col("required_classes_mask", Int, false),
+            col("progress_version", Int, false),
+        ],
+        indexes: &[],
+        history_incarnation: HistoryIncarnationPolicy::None,
     },
     TableSpec {
         name: "materialized_observations",
-        primary_key: &["space_id", "note_id", "rel_path"],
+        primary_key: &["space_id", "note_id", "rel_path_blake3"],
         columns: &[
             col("space_id", Text, false),
             col("note_id", Text, false),
+            col("rel_path_blake3", Bytes, false),
             col("rel_path", Text, false),
             col("inode", Int, true),
             col("mtime_ns", Int, true),
@@ -766,6 +810,7 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
             col("applied_seq", Int, false),
         ],
         indexes: &[],
+        history_incarnation: HistoryIncarnationPolicy::None,
     },
     TableSpec {
         name: "pending_purges",
@@ -788,7 +833,8 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
             col("created_at_ms", Int, false),
             col("updated_at_ms", Int, false),
         ],
-        indexes: &["idx_pending_purges_phase"],
+        indexes: &["idx_pending_purges_phase", "idx_pending_purges_successor"],
+        history_incarnation: HistoryIncarnationPolicy::RebindOnRestore,
     },
     TableSpec {
         name: "account_catalog_receipts",
@@ -801,6 +847,7 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
             col("result_msgpack", Bytes, true),
         ],
         indexes: &[],
+        history_incarnation: HistoryIncarnationPolicy::None,
     },
     TableSpec {
         name: "collab_checkpoints",
@@ -813,8 +860,76 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
             col("carrier_dirty", Int, false),
         ],
         indexes: &[],
+        history_incarnation: HistoryIncarnationPolicy::None,
     },
 ];
+
+const fn str_eq(a: &str, b: &str) -> bool {
+    let a = a.as_bytes();
+    let b = b.as_bytes();
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+const fn find_col(table: &TableSpec, name: &str) -> Option<ColumnSpec> {
+    let mut i = 0;
+    while i < table.columns.len() {
+        if str_eq(table.columns[i].name, name) {
+            return Some(table.columns[i]);
+        }
+        i += 1;
+    }
+    None
+}
+
+// Compile-time SSOT gate: every canonical table with a `history_incarnation`
+// column MUST declare a non-`None` `HistoryIncarnationPolicy` (and vice versa),
+// with non-null `Bytes` type and a `space_id` column, and exactly one `SpaceRoot`.
+const _: () = {
+    let mut i = 0;
+    let mut roots = 0usize;
+    while i < CANONICAL_TABLES.len() {
+        let table = &CANONICAL_TABLES[i];
+        let inc_col = find_col(table, "history_incarnation");
+        let has_inc = inc_col.is_some();
+        let has_policy = !matches!(table.history_incarnation, HistoryIncarnationPolicy::None);
+        assert!(
+            has_inc == has_policy,
+            "CANONICAL_TABLES history_incarnation policy must match history_incarnation column"
+        );
+        if let Some(col) = inc_col {
+            assert!(
+                matches!(col.kind, LogicalColKind::Bytes) && !col.nullable,
+                "history_incarnation column must be NOT NULL Bytes"
+            );
+            assert!(
+                find_col(table, "space_id").is_some(),
+                "history_incarnation table must also carry space_id"
+            );
+        }
+        if matches!(
+            table.history_incarnation,
+            HistoryIncarnationPolicy::SpaceRoot
+        ) {
+            assert!(str_eq(table.name, "spaces"), "only spaces may be SpaceRoot");
+            roots += 1;
+        }
+        i += 1;
+    }
+    assert!(
+        roots == 1,
+        "CANONICAL_TABLES must declare exactly one SpaceRoot"
+    );
+};
 
 pub fn manifest_checksum() -> ContentDigest {
     static CHECKSUM: LazyLock<ContentDigest> = LazyLock::new(|| {
@@ -869,8 +984,4 @@ pub fn expected_index_names() -> BTreeSet<&'static str> {
         .iter()
         .flat_map(|t| t.indexes.iter().copied())
         .collect()
-}
-
-pub fn find_table_spec(name: &str) -> Option<&'static TableSpec> {
-    CANONICAL_TABLES.iter().find(|t| t.name == name)
 }

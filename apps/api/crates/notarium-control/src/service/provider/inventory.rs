@@ -2,10 +2,7 @@ use super::{ProviderService, records::*};
 use crate::{
     error::invalid,
     store::{
-        ReadTransaction, Transaction,
-        lease::OperationBudget,
-        statements::{page_rows, rows},
-        target::*,
+        ReadTransaction, Transaction, lease::OperationBudget, statements::page_rows, target::*,
     },
 };
 use notarium_core::{
@@ -27,21 +24,57 @@ struct Cursor {
     resource_revision: Option<i64>,
     last: String,
 }
+pub(crate) const RESOURCE_VISIBLE_SQLITE_SQL: &str = "SELECT CAST(1 AS BIGINT) FROM provider_attachments p INDEXED BY attachment_resource JOIN space_members m ON m.space_id=p.target_space AND m.user_id=$2 JOIN space_admission a ON a.space_id=m.space_id WHERE p.resource_id=$1 AND p.target_space IN (SELECT value FROM json_each($3)) AND m.admission='active' AND a.state='active' AND ((p.target_kind='personal' AND p.target_owner=$2) OR (p.target_kind IN ('space','project') AND p.target_owner IS NULL AND m.role='owner')) LIMIT 1";
+pub(crate) const RESOURCE_VISIBLE_POSTGRES_SQL: &str = "SELECT 1::BIGINT FROM v1_control.provider_attachments p JOIN v1_control.space_members m ON m.space_id=p.target_space AND m.user_id=$2 JOIN v1_control.space_admission a ON a.space_id=m.space_id WHERE p.resource_id=$1 AND p.target_space = ANY($3::TEXT[]) AND m.admission='active' AND a.state='active' AND ((p.target_kind='personal' AND p.target_owner=$2) OR (p.target_kind IN ('space','project') AND p.target_owner IS NULL AND m.role='owner')) LIMIT 1";
+pub(crate) const LIST_CREDENTIALS_SQLITE_SQL: &str = "SELECT * FROM credentials WHERE owner_id=$1 AND kind='provider-header-v1' AND id>$2 ORDER BY id LIMIT $3";
+pub(crate) const LIST_CREDENTIALS_POSTGRES_SQL: &str = "SELECT * FROM v1_control.credentials WHERE owner_id=$1 AND kind='provider-header-v1' AND id>$2 ORDER BY id LIMIT $3";
+pub(crate) const LIST_RESOURCES_SQLITE_SQL: &str =
+    "SELECT * FROM provider_resources WHERE owner_id=$1 AND id>$2 ORDER BY id LIMIT $3";
+pub(crate) const LIST_RESOURCES_POSTGRES_SQL: &str =
+    "SELECT * FROM v1_control.provider_resources WHERE owner_id=$1 AND id>$2 ORDER BY id LIMIT $3";
+
 pub(super) async fn resource_visible(
     tx: &mut Transaction,
+    auth: &notarium_core::auth::EngineAuthContext,
     owner: &str,
     row: &ProviderResourcesRow,
 ) -> Result<(), PortError> {
-    if row.owner_id == owner {
+    if row.owner_id == owner && !auth.is_space_narrowed() {
         return Ok(());
     }
-    let count=rows!(tx,(i64,),fetch_one,
-        "SELECT count(*) FROM provider_attachments p JOIN space_members m ON m.space_id=p.target_space AND m.user_id=$2 JOIN space_admission a ON a.space_id=m.space_id WHERE p.resource_id=$1 AND m.admission='active' AND a.state='active' AND (p.target_owner=$2 OR m.role='owner')",
-        "SELECT count(*) FROM v1_control.provider_attachments p JOIN v1_control.space_members m ON m.space_id=p.target_space AND m.user_id=$2 JOIN v1_control.space_admission a ON a.space_id=m.space_id WHERE p.resource_id=$1 AND m.admission='active' AND a.state='active' AND (p.target_owner=$2 OR m.role='owner')";&row.id,owner)?.0;
-    if count == 0 {
+    let candidate_spaces: Vec<String> = auth
+        .spaces()
+        .iter()
+        .filter(|(_, grant)| !grant.read_classes.is_empty())
+        .map(|(space_id, _)| space_id.as_str().to_owned())
+        .collect();
+    if candidate_spaces.is_empty() {
         return Err(DomainError::ResourceNotFound.into());
     }
-    Ok(())
+    let visible: Option<(i64,)> = match tx {
+        Transaction::Sqlite(conn) => {
+            let encoded = serde_json::to_string(&candidate_spaces)
+                .map_err(|_| invalid(ValidationReason::InvalidState))?;
+            sqlx::query_as::<_, (i64,)>(RESOURCE_VISIBLE_SQLITE_SQL)
+                .bind(&row.id)
+                .bind(owner)
+                .bind(&encoded)
+                .fetch_optional(&mut **conn)
+                .await
+                .map_err(crate::error::database_not_committed)?
+        }
+        Transaction::Postgres(conn) => sqlx::query_as::<_, (i64,)>(RESOURCE_VISIBLE_POSTGRES_SQL)
+            .bind(&row.id)
+            .bind(owner)
+            .bind(&candidate_spaces)
+            .fetch_optional(&mut **conn)
+            .await
+            .map_err(crate::error::database_not_committed)?,
+    };
+    if visible.is_some() {
+        return Ok(());
+    }
+    Err(DomainError::ResourceNotFound.into())
 }
 impl ProviderService {
     async fn inventory(
@@ -51,7 +84,7 @@ impl ProviderService {
         id: Option<ProviderResourceId>,
         page: &ControlPageRequest,
     ) -> Result<(ReadTransaction, OperationBudget, Cursor), PortError> {
-        let old: Option<Cursor> = page.continuation().map(parse).transpose()?;
+        let old: Option<Cursor> = page.continuation().map(parse_closed).transpose()?;
         let budget = OperationBudget::new(ctx.budget.clone());
         let mut tx = self.control.store.read(budget.clone()).await?;
         let cursor = budget
@@ -63,7 +96,7 @@ impl ProviderService {
                         .await?;
                     let resource_revision = if let Some(id) = &id {
                         let row = resource_read(tx.inner_mut(), id.as_str()).await?;
-                        resource_visible(tx.inner_mut(), &owner.user_id, &row).await?;
+                        resource_visible(tx.inner_mut(), ctx.auth(), &owner.user_id, &row).await?;
                         Some(row.revision)
                     } else {
                         None
@@ -102,8 +135,8 @@ impl ProviderService {
     ) -> Result<ControlPage<ProviderCredentialInfo>, PortError> {
         let (mut tx, budget, cursor) = self.inventory(&ctx, "credentials", None, &page).await?;
         let rows=budget.run(async {page_rows!(tx.inner_mut(),CredentialsRow,TargetTable::Credentials,page.limit(),
-            "SELECT * FROM credentials WHERE owner_id=$1 AND kind='provider-header-v1' AND id>$2 ORDER BY id LIMIT $3",
-            "SELECT * FROM v1_control.credentials WHERE owner_id=$1 AND kind='provider-header-v1' AND id>$2 ORDER BY id LIMIT $3";ctx.auth().principal().as_str(),&cursor.last,i64::from(page.limit())+1)},CommitEffect::NotCommitted).await?;
+            LIST_CREDENTIALS_SQLITE_SQL,
+            LIST_CREDENTIALS_POSTGRES_SQL;ctx.auth().principal().as_str(),&cursor.last,i64::from(page.limit())+1)},CommitEffect::NotCommitted).await?;
         let continuation = continuation(
             cursor,
             rows.has_more,
@@ -129,8 +162,8 @@ impl ProviderService {
     ) -> Result<ControlPage<ProviderResourceInfo>, PortError> {
         let (mut tx, budget, cursor) = self.inventory(&ctx, "resources", None, &page).await?;
         let rows=budget.run(async {page_rows!(tx.inner_mut(),ProviderResourcesRow,TargetTable::ProviderResources,page.limit(),
-            "SELECT * FROM provider_resources WHERE owner_id=$1 AND id>$2 ORDER BY id LIMIT $3",
-            "SELECT * FROM v1_control.provider_resources WHERE owner_id=$1 AND id>$2 ORDER BY id LIMIT $3";ctx.auth().principal().as_str(),&cursor.last,i64::from(page.limit())+1)},CommitEffect::NotCommitted).await?;
+            LIST_RESOURCES_SQLITE_SQL,
+            LIST_RESOURCES_POSTGRES_SQL;ctx.auth().principal().as_str(),&cursor.last,i64::from(page.limit())+1)},CommitEffect::NotCommitted).await?;
         let continuation = continuation(
             cursor,
             rows.has_more,
@@ -184,19 +217,63 @@ impl ProviderService {
         let (mut tx, budget, cursor) = self
             .inventory(&ctx, "attachments", Some(id.clone()), &page)
             .await?;
-        let rows=budget.run(async {page_rows!(tx.inner_mut(),ProviderAttachmentsRow,TargetTable::ProviderAttachments,page.limit(),
-            "SELECT p.* FROM provider_attachments p JOIN provider_resources r ON r.id=p.resource_id WHERE p.resource_id=$1 AND p.id>$2 AND (r.owner_id=$3 OR EXISTS (SELECT 1 FROM space_members m JOIN space_admission a ON a.space_id=m.space_id WHERE m.space_id=p.target_space AND m.user_id=$3 AND m.admission='active' AND a.state='active' AND (p.target_owner=$3 OR m.role='owner'))) ORDER BY p.id LIMIT $4",
-            "SELECT p.* FROM v1_control.provider_attachments p JOIN v1_control.provider_resources r ON r.id=p.resource_id WHERE p.resource_id=$1 AND p.id>$2 AND (r.owner_id=$3 OR EXISTS (SELECT 1 FROM v1_control.space_members m JOIN v1_control.space_admission a ON a.space_id=m.space_id WHERE m.space_id=p.target_space AND m.user_id=$3 AND m.admission='active' AND a.state='active' AND (p.target_owner=$3 OR m.role='owner'))) ORDER BY p.id LIMIT $4";id.as_str(),&cursor.last,ctx.auth().principal().as_str(),i64::from(page.limit())+1)},CommitEffect::NotCommitted).await?;
-        let continuation = continuation(
-            cursor,
-            rows.has_more,
-            rows.rows.last().map(|row| row.id.as_str()),
-        )?;
-        let items = rows
-            .rows
-            .iter()
-            .map(attachment_info)
-            .collect::<Result<_, _>>()?;
+        let limit = usize::from(page.limit());
+        let (rows, has_more) = budget
+            .run(
+                async {
+                    let resource = resource_read(tx.inner_mut(), id.as_str()).await?;
+                    let owns_resource = resource.owner_id == ctx.auth().principal().as_str();
+                    let mut after = cursor.last.clone();
+                    let mut collected = Vec::with_capacity(limit);
+                    let mut has_more = false;
+                    let mut scanned = 0usize;
+                    const MAX_SCAN: usize = 2048;
+                    loop {
+                        let batch_size = (limit + 1)
+                            .clamp(16, 200)
+                            .min((MAX_SCAN + 1).saturating_sub(scanned).max(1));
+                        let batch = page_rows!(
+                            tx.inner_mut(),
+                            ProviderAttachmentsRow,
+                            TargetTable::ProviderAttachments,
+                            batch_size as u16,
+                            "SELECT p.* FROM provider_attachments p JOIN provider_resources r ON r.id=p.resource_id WHERE p.resource_id=$1 AND p.id>$2 AND (r.owner_id=$3 OR EXISTS (SELECT 1 FROM space_members m JOIN space_admission a ON a.space_id=m.space_id WHERE m.space_id=p.target_space AND m.user_id=$3 AND m.admission='active' AND a.state='active' AND ((p.target_kind='personal' AND p.target_owner=$3) OR (p.target_kind IN ('space','project') AND p.target_owner IS NULL AND m.role='owner')))) ORDER BY p.id LIMIT $4",
+                            "SELECT p.* FROM v1_control.provider_attachments p JOIN v1_control.provider_resources r ON r.id=p.resource_id WHERE p.resource_id=$1 AND p.id>$2 AND (r.owner_id=$3 OR EXISTS (SELECT 1 FROM v1_control.space_members m JOIN v1_control.space_admission a ON a.space_id=m.space_id WHERE m.space_id=p.target_space AND m.user_id=$3 AND m.admission='active' AND a.state='active' AND ((p.target_kind='personal' AND p.target_owner=$3) OR (p.target_kind IN ('space','project') AND p.target_owner IS NULL AND m.role='owner')))) ORDER BY p.id LIMIT $4";
+                            id.as_str(),
+                            &after,
+                            ctx.auth().principal().as_str(),
+                            i64::try_from(batch_size + 1).unwrap_or(201)
+                        )?;
+                        let batch_len = batch.rows.len();
+                        for row in batch.rows {
+                            after = row.id.clone();
+                            scanned = scanned.saturating_add(1);
+                            if scanned > MAX_SCAN {
+                                return Err(invalid(ValidationReason::BudgetExceeded));
+                            }
+                            let space = SpaceId::parse(&row.target_space)?;
+                            if (!owns_resource || ctx.auth().is_space_narrowed())
+                                && !ctx.auth().spaces().contains_key(&space)
+                            {
+                                continue;
+                            }
+                            if collected.len() == limit {
+                                has_more = true;
+                                break;
+                            }
+                            collected.push(row);
+                        }
+                        if has_more || !batch.has_more || batch_len == 0 {
+                            break;
+                        }
+                    }
+                    Ok::<_, PortError>((collected, has_more))
+                },
+                CommitEffect::NotCommitted,
+            )
+            .await?;
+        let continuation = continuation(cursor, has_more, rows.last().map(|row| row.id.as_str()))?;
+        let items = rows.iter().map(attachment_info).collect::<Result<_, _>>()?;
         budget
             .run(tx.rollback(), CommitEffect::NotCommitted)
             .await?;
@@ -210,7 +287,6 @@ impl ProviderService {
         ctx: AccountContext,
         id: RequestId,
     ) -> Result<ProviderAttachmentReview, PortError> {
-        let observed = self.observe_attachment(&ctx, &id).await?;
         let budget = OperationBudget::new(ctx.budget.clone());
         let mut tx = self.control.store.read(budget.clone()).await?;
         let result = budget
@@ -220,25 +296,44 @@ impl ProviderService {
                         .control
                         .manager_read(tx.inner_mut(), ctx.auth(), ctx.auth().principal())
                         .await?;
-                    let space = SpaceId::parse(&observed.target_space)?;
-                    let resource = resource_read(tx.inner_mut(), &observed.resource_id).await?;
                     let row = attachment_read(tx.inner_mut(), id.as_str()).await?;
-                    if row.resource_id != resource.id
-                        || attachment_target(&row)? != attachment_target(&observed)?
+                    let space = SpaceId::parse(&row.target_space)?;
+                    let resource = resource_read(tx.inner_mut(), &row.resource_id).await?;
+                    if resource.owner_id != owner.user_id {
+                        let admitted: Result<(), PortError> = async {
+                            super::attachments::check_member(tx.inner_mut(), ctx.auth(), &space)
+                                .await?;
+                            match row.target_kind.as_str() {
+                                "personal" => {
+                                    if row.target_owner.as_deref() != Some(owner.user_id.as_str()) {
+                                        return Err(DomainError::ResourceNotFound.into());
+                                    }
+                                }
+                                "space" | "project" => {
+                                    super::super::spaces::require_owner_read(
+                                        tx.inner_mut(),
+                                        ctx.auth(),
+                                        &space,
+                                    )
+                                    .await?;
+                                }
+                                _ => return Err(DomainError::ResourceNotFound.into()),
+                            }
+                            Ok(())
+                        }
+                        .await;
+                        if let Err(err) = admitted {
+                            return Err(match err {
+                                PortError::Domain(DomainError::AccessDenied) => {
+                                    DomainError::ResourceNotFound.into()
+                                }
+                                other => other,
+                            });
+                        }
+                    } else if ctx.auth().is_space_narrowed()
+                        && !ctx.auth().spaces().contains_key(&space)
                     {
                         return Err(DomainError::ResourceNotFound.into());
-                    }
-                    if resource.owner_id != owner.user_id {
-                        super::attachments::check_member(tx.inner_mut(), ctx.auth(), &space)
-                            .await?;
-                        if row.target_owner.as_deref() != Some(owner.user_id.as_str()) {
-                            super::super::spaces::require_owner_read(
-                                tx.inner_mut(),
-                                ctx.auth(),
-                                &space,
-                            )
-                            .await?;
-                        }
                     }
                     let current_credential_consent_epoch = if let Some(id) = &resource.credential_id
                     {

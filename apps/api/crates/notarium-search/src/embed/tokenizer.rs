@@ -4,10 +4,7 @@ use super::{
     tokenizer_model::{Model, ModelInput},
 };
 use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
-use cap_std::{
-    ambient_authority,
-    fs::{Dir, OpenOptions},
-};
+use cap_std::fs::{Dir, OpenOptions};
 use notarium_core::{DomainError, DomainResult, error::ValidationReason, ids::ModelProfileId};
 use notarium_syntax::chunk::TokenizerBudget;
 use serde::Deserialize;
@@ -146,17 +143,6 @@ pub struct LocalTokenizerBudget {
 }
 
 impl LocalTokenizerBudget {
-    pub fn open(
-        path: &Path,
-        profile: ModelProfileId,
-        max_tokens: u32,
-    ) -> Result<Self, EmbeddingError> {
-        let parent = path.parent().ok_or(EmbeddingError::InvalidModel)?;
-        let name = Path::new(path.file_name().ok_or(EmbeddingError::InvalidModel)?);
-        let dir = Dir::open_ambient_dir(parent, ambient_authority())?;
-        Self::open_in(&dir, name, profile, max_tokens)
-    }
-
     pub(super) fn open_in(
         dir: &Dir,
         name: &Path,

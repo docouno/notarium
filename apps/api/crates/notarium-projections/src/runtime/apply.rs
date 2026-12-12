@@ -4,7 +4,7 @@ use std::{
 };
 
 use notarium_canonical::{
-    LiveDenseLookup, LiveSpaceHandle, ProjectionErasures,
+    LiveDenseLookup, LiveSpaceHandle, ProjectionErasures, ProjectionRedactedEntry,
     codec::now_unix_ms,
     projection_chat::{ProjectionChatHead, ProjectionChatRef, ProjectionChatRefLimits},
     projection_read::{ProjectionAlias, ProjectionDelta, ProjectionNote},
@@ -132,14 +132,19 @@ async fn recover_cut(
         if min_through.is_some_and(|through| watermark.projected_seq < through) {
             return seed(engine, store, scope, slot, None, stop).await;
         }
-        let reopened = open_checkpoint(
-            engine,
-            store,
-            &watermark,
-            previous.as_ref().map(|cut| &cut.base),
-        )
-        .await?;
+        let reopened = if watermark.snapshot_seq >= purge_floor {
+            open_checkpoint(
+                engine,
+                store,
+                &watermark,
+                previous.as_ref().map(|cut| &cut.base),
+            )
+            .await?
+        } else {
+            None
+        };
         if let Some((base, graph_seq)) = reopened
+            && base.identity().seq >= purge_floor
             && let Some(delta) = replay::restore(store, &watermark, graph_seq, stop).await?
         {
             reclaim_unpublished_head(engine, store, &watermark).await?;
@@ -478,8 +483,8 @@ async fn seed_once(
         } else {
             BTreeMap::new()
         };
-        let mut prepared_page = Vec::with_capacity(page.rows.len());
         for note in page.rows {
+            check_stop(stop)?;
             let known = known_notes.get(&note.metadata.note_id).copied();
             let dense = match known {
                 Some(dense) => dense,
@@ -488,12 +493,11 @@ async fn seed_once(
             let outcome =
                 prepare_note(engine, scope, header.cutoff, note, dense, &folders, &fields).await?;
             count_note(&mut folders, &outcome.row, true)?;
-            prepared_page.push(outcome);
-        }
-        stage
-            .push(links.add_batch(&prepared_page, &topology).await?)
-            .await?;
-        for outcome in prepared_page {
+            // Stage the card before preparing the next carrier. Source links
+            // and folded titles can be much larger than the encoded metadata.
+            stage
+                .push(links.add_note(&outcome, &topology).await?)
+                .await?;
             stage
                 .push(note_mutations(outcome, watermark.schema.as_ref())?)
                 .await?;
@@ -575,7 +579,7 @@ async fn hydrate_visibility(
         .await?;
     let cutoff = cutoff.unwrap_or(head.at);
     let mut purge_floor = SpaceSeq::ZERO;
-    if head.has_purges {
+    if head.purge_floor > SpaceSeq::ZERO {
         let mut after = None;
         loop {
             check_stop(stop)?;
@@ -732,20 +736,6 @@ pub(super) async fn command_with_folders(
                 ProjectionDelta::Thread(head) => {
                     thread_changed = true;
                     sink.push(vec![thread_mutation(head, cutoff)]).await?;
-                }
-                ProjectionDelta::Ability(ability) => {
-                    if let Some(note) = ability.note {
-                        has_notes = true;
-                        if !notes_spilled {
-                            if buffered_notes.len() < BUFFERED_NOTE_LIMIT {
-                                buffered_notes.push(note);
-                            } else {
-                                buffered_notes.clear();
-                                buffered_note_aliases.clear();
-                                notes_spilled = true;
-                            }
-                        }
-                    }
                 }
                 ProjectionDelta::Rank {
                     rank,
@@ -960,10 +950,6 @@ pub(super) async fn command_with_folders(
                         for item in page.rows {
                             let note = match item {
                                 ProjectionDelta::Note(note) => note,
-                                ProjectionDelta::Ability(ability) => match ability.note {
-                                    Some(note) => note,
-                                    None => continue,
-                                },
                                 ProjectionDelta::Alias(alias @ ProjectionAlias::Note(_)) => {
                                     if let DerivedMutation::UpsertNoteAlias(row) =
                                         alias_mutation(scope, alias)
@@ -1165,7 +1151,8 @@ pub(super) async fn command_with_folders(
                 Some(index),
             )
         };
-    let chat_changes = delta_chats(engine, scope, after_seq, cutoff, &mut sink, stop).await?;
+    let (chat_changes, chat_redacted) =
+        delta_chats(engine, scope, after_seq, cutoff, &mut sink, stop).await?;
     let has_chat = thread_changed || chat_changes;
     check_stop(stop)?;
     // Large bitmap-wide moves and erasures rebuild from current derived rows.
@@ -1236,10 +1223,24 @@ pub(super) async fn command_with_folders(
         || force_checkpoint
         || cut.delta.should_checkpoint(std::time::Instant::now())
     {
-        if !purged.is_empty() {
-            engine.reads.invalidate_history(scope);
+        if !purged.is_empty() && store.generation() == engine.generation.load().store.generation() {
+            engine.reads.invalidate_history_before(scope, cutoff);
         }
         cut = checkpoint(engine, &cut, !purged.is_empty(), stop).await?;
+    }
+    if !purged.is_empty() || !chat_redacted.is_empty() {
+        engine.scrub_space_events(scope, cutoff);
+        engine
+            .erase_retained(
+                store,
+                &ProjectionErasures {
+                    scope: scope.clone(),
+                    through: cutoff,
+                    purged: purged.iter().cloned().collect(),
+                    redacted: chat_redacted,
+                },
+            )
+            .await?;
     }
     let mut events = Vec::new();
     if !purged.is_empty() && cut.watermark.graph_settled_seq > current.watermark.graph_settled_seq {
@@ -1568,10 +1569,11 @@ async fn delta_chats(
     cutoff: SpaceSeq,
     sink: &mut CommandSink<'_>,
     stop: &Cancellation,
-) -> Result<bool, PortError> {
+) -> Result<(bool, Vec<ProjectionRedactedEntry>), PortError> {
     let ctx = engine.projection_context();
     let mut position = None;
     let mut changed = false;
+    let mut redacted = Vec::new();
     loop {
         check_stop(stop)?;
         let page = engine
@@ -1588,6 +1590,11 @@ async fn delta_chats(
         for change in page.changes {
             changed = true;
             if change.removed {
+                redacted.push(ProjectionRedactedEntry {
+                    thread: change.entry.thread.clone(),
+                    entry: change.entry.seq,
+                    redacted_at: change.at,
+                });
                 sink.push(vec![DerivedMutation::RedactChatEntry(
                     change.entry.thread,
                     change.entry.seq,
@@ -1622,7 +1629,7 @@ async fn delta_chats(
             break;
         }
     }
-    Ok(changed)
+    Ok((changed, redacted))
 }
 
 fn thread_mutation(head: ProjectionChatHead, cutoff: SpaceSeq) -> DerivedMutation {
@@ -2019,9 +2026,20 @@ pub(super) async fn publish_checkpoint_file(
         return Err(visibility_cursor_stale());
     }
     store.validate_checkpoint_publication(scope, *seq).await?;
+    // A candidate can finish preparing an old image after the serving
+    // generation has swept this history. Check the canonical purge floor
+    // under the sweep lock, even if the candidate's SQL cut is unchanged.
+    let ctx = engine.projection_context();
+    let head = engine
+        .canonical
+        .read_projection_erasure_head(&ctx, scope)
+        .await?;
+    if *seq < head.purge_floor {
+        return Err(visibility_cursor_stale());
+    }
     engine
         .canonical
-        .check_projection_writer_candidate(&engine.projection_context(), &scope.space_id)?;
+        .check_projection_writer_candidate(&ctx, &scope.space_id)?;
     let mut nonce_bytes = [0u8; 16];
     getrandom::fill(&mut nonce_bytes).map_err(checkpoint_error)?;
     let file_nonce = hex::encode(nonce_bytes);
@@ -2109,15 +2127,14 @@ async fn publish_cut(
     let scope = &watermark.scope;
     base.register_for_erasure(&engine.pool);
     let active = store.generation() == engine.generation.load().store.generation()
-        && !engine.stopped.is_cancelled()
-        && (!engine.publication_closed.load(Ordering::Acquire)
-            || engine.startup_recovery.load(Ordering::Acquire));
+        && engine.is_publication_open_for_workers();
     let live = if active {
         bind_lookup(engine, store, scope, &base, slot).await?
     } else {
         engine.live_handle(scope)?
     };
-    let head = live.try_read()?.head();
+    let permit = live.try_read()?;
+    let head = permit.head();
     let fields = watermark
         .schema
         .as_ref()
@@ -2126,8 +2143,11 @@ async fn publish_cut(
         .unwrap_or_default();
     slot.check_attached()?;
     if active {
+        // Set the flag under the permit so a racing writer cannot lose its
+        // rebind request between the head check and publication.
         slot.lookup_bound.store(true, Ordering::Release);
     }
+    drop(permit);
     Ok(Arc::new(PublishedCut {
         handoff_graph_source: Weak::new(),
         slot: Arc::downgrade(slot),
@@ -2154,10 +2174,7 @@ async fn bind_lookup(
     base: &BaseIndexHandle,
     slot: &Arc<SpaceSlot>,
 ) -> Result<LiveSpaceHandle, PortError> {
-    if engine.stopped.is_cancelled()
-        || (engine.publication_closed.load(Ordering::Acquire)
-            && !engine.startup_recovery.load(Ordering::Acquire))
-    {
+    if engine.admissions_permanently_closed() {
         return Err(DomainError::validation(ValidationReason::NotReady).into());
     }
     let lookup = Arc::new(DenseLookup {
@@ -2192,8 +2209,10 @@ pub(super) async fn bind_prefetched_cut(
     .await?;
     slot.check_attached()?;
     let mut cut = prefetched.cut.clone();
-    cut.canonical_seq = live.try_read()?.head();
+    let permit = live.try_read()?;
+    cut.canonical_seq = permit.head();
     slot.lookup_bound.store(true, Ordering::Release);
+    drop(permit);
     Ok(Arc::new(PublishedCut {
         handoff_graph_source: Weak::new(),
         slot: Arc::downgrade(slot),
@@ -2282,6 +2301,13 @@ impl DenseLookup {
 }
 
 impl LiveDenseLookup for DenseLookup {
+    fn request_rebind(&self) {
+        if let Some(slot) = self.slot.upgrade() {
+            slot.lookup_bound.store(false, Ordering::Release);
+            slot.repair.notify_one();
+        }
+    }
+
     fn generation(&self) -> Option<ProjectionGeneration> {
         Some(self.base.identity().generation)
     }

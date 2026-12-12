@@ -130,12 +130,6 @@ pub const CORE_RUNTIME_DEPENDENCIES: &[&str] = &[
     "croaring",
 ];
 
-const FIXTURE_CRATES: &[&str] = &[
-    "notarium-canonical",
-    "notarium-projections",
-    "notarium-search",
-];
-
 struct WorkspaceDep<'a> {
     target: &'a str,
     alias: &'a str,
@@ -189,7 +183,10 @@ pub fn validate_metadata(metadata: &Value, root: &Path) -> Result<(), String> {
             if expected.contains(target) {
                 // Cargo builds a package's own integration tests as downstream crates.
                 // Self dev-dependencies select fixture methods only for test targets.
-                let self_test_harness = FIXTURE_CRATES.contains(&source)
+                let has_test_support = package["features"]
+                    .as_object()
+                    .is_some_and(|feats| feats.contains_key("test-support"));
+                let self_test_harness = has_test_support
                     && target == source
                     && dep["kind"] == "dev"
                     && dep["features"] == serde_json::json!(["test-support"])
@@ -252,6 +249,11 @@ pub fn validate_metadata(metadata: &Value, root: &Path) -> Result<(), String> {
 fn validate_fixture_feature_graph(
     graph: &BTreeMap<&str, WorkspacePackage<'_>>,
 ) -> Result<(), String> {
+    let fixture_crates: BTreeSet<&str> = graph
+        .iter()
+        .filter(|(_, pkg)| pkg.features.contains_key("test-support"))
+        .map(|(&name, _)| name)
+        .collect();
     for (&source, pkg) in graph {
         for dep in pkg.deps.iter().filter(|dep| !dep.is_dev) {
             let mut seeds: Vec<(&str, &str)> = dep
@@ -262,7 +264,7 @@ fn validate_fixture_feature_graph(
             if dep.uses_default_features {
                 seeds.push((dep.target, "default"));
             }
-            if let Some(fixture) = reaches_fixture_api(graph, seeds, None) {
+            if let Some(fixture) = reaches_fixture_api(graph, &fixture_crates, seeds, None) {
                 return Err(format!(
                     "fixture API enabled by dependency {source} -> {} (reaches {fixture}/test-support)",
                     dep.target
@@ -273,11 +275,14 @@ fn validate_fixture_feature_graph(
             if source == "fitness-gates" && feature_name != "default" {
                 continue;
             }
-            let own_fixture = FIXTURE_CRATES.contains(&source) && feature_name == "test-support";
+            let own_fixture = fixture_crates.contains(source) && feature_name == "test-support";
             let exempt_fixture = own_fixture.then_some(source);
-            if let Some(fixture) =
-                reaches_fixture_api(graph, [(source, feature_name)], exempt_fixture)
-            {
+            if let Some(fixture) = reaches_fixture_api(
+                graph,
+                &fixture_crates,
+                [(source, feature_name)],
+                exempt_fixture,
+            ) {
                 return Err(format!(
                     "fixture API enabled by feature {source}/{feature_name} (reaches {fixture}/test-support)"
                 ));
@@ -289,6 +294,7 @@ fn validate_fixture_feature_graph(
 
 fn reaches_fixture_api<'a>(
     graph: &BTreeMap<&'a str, WorkspacePackage<'a>>,
+    fixture_crates: &BTreeSet<&'a str>,
     seeds: impl IntoIterator<Item = (&'a str, &'a str)>,
     exempt_fixture: Option<&'a str>,
 ) -> Option<&'a str> {
@@ -322,7 +328,7 @@ fn reaches_fixture_api<'a>(
     }
     while let Some((pkg_name, feat_name)) = queue.pop_front() {
         if feat_name == "test-support"
-            && FIXTURE_CRATES.contains(&pkg_name)
+            && fixture_crates.contains(pkg_name)
             && exempt_fixture != Some(pkg_name)
         {
             return Some(pkg_name);

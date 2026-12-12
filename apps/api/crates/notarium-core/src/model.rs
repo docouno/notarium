@@ -1,6 +1,24 @@
 use crate::{DomainError, DomainResult, error::ValidationReason, ids::*};
 use serde::{Deserialize, Serialize};
 
+/// Maximum folder nesting depth below a Space root shared across canonical
+/// storage, projections, and path traversal.
+pub const MAX_FOLDER_DEPTH: usize = 256;
+
+/// Validates an agent-memory category slug (`[a-z][a-z0-9-]*`, max 64 bytes).
+pub fn validate_memory_category(category: &str) -> DomainResult<()> {
+    if category.is_empty()
+        || category.len() > 64
+        || !category.as_bytes()[0].is_ascii_lowercase()
+        || !category
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        return Err(DomainError::validation(ValidationReason::InvalidQuery));
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 pub struct HistoryScope {
     pub space_id: SpaceId,
@@ -20,12 +38,12 @@ impl HistoryScope {
         Ok(())
     }
 }
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct NoteRef {
     pub space_id: SpaceId,
     pub note_id: NoteId,
 }
-#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct FolderRef {
     pub space_id: SpaceId,
     pub folder_id: FolderId,
@@ -59,19 +77,6 @@ impl LifecycleMask {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
-pub enum AbilityResourceName {
-    Entrypoint,
-    /// An exact package manifest key, never a filesystem path to resolve.
-    Auxiliary(String),
-}
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct AbilityResourceRef {
-    pub space: SpaceId,
-    pub ability: AbilityId,
-    pub package_revision: RevisionId,
-    pub resource: AbilityResourceName,
-}
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct SnapshotCut {
     pub scope: HistoryScope,
@@ -96,6 +101,21 @@ impl DenseNodeId {
         }
         Ok(self.index)
     }
+}
+
+/// Compact generation-bound set of dense projection node indices.
+///
+/// `PortableRoaring` carries standard portable roaring bitmap bytes across the
+/// `notarium-projections` -> `notarium-search` port boundary without
+/// materializing `O(N)` `Vec<DenseNodeId>` allocations or adding `croaring` to
+/// `notarium-core`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DenseNodeSet {
+    Ids(Vec<DenseNodeId>),
+    PortableRoaring {
+        generation: ProjectionGeneration,
+        bytes: Vec<u8>,
+    },
 }
 
 /// A borrowed generation-bound traversal over compact snapshot indices.

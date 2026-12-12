@@ -15,13 +15,16 @@ stop transport ingress and call `hub.shutdown(&budget)` to settle and close
 active rooms cleanly before shutting down the canonical runtime. If the wait
 expires, retry shutdown with a fresh budget. After a crash
 or lease takeover, room admission or maintenance replays any acknowledged tail
-left to checkpoint. At composition time, wrap the shared
-session registry with `hub.revocations(registry)` for post-commit revocation
-and room settlement (including two-phase provider fencing). An authenticated
+left to checkpoint. At composition time, register the hub on the shared
+`SessionRevocationPort` (`CancellationRegistry`) with
+`hub.subscribe_revocations(registry)` for post-commit versioned revocation
+and room settlement. An authenticated
 transport calls `hub.connect` with its `SpaceContext`, the note ID and a
 `CollabSessionAuth`. The latter carries the same registration lease,
 cancellation signal and optional absolute expiry issued by the authentication
-owner. Autonomous agent and keeper edits enter through canonical commands.
+owner. Initial admission reads the room and its history in one snapshot
+within the caller's budget. After handoff, the peer has its own handshake
+timeout. Autonomous agent and keeper edits enter through canonical commands.
 
 Send binary payloads with `CollabPeerSession::send` and read authorized events
 with `recv`, or call `CollabPeerSession::split` to obtain independent
@@ -33,7 +36,8 @@ single-CTE re-certification on SQLite, and a single-statement autocommit CTE on
 PostgreSQL). Flow control stays
 at this boundary. `SessionEvent::Close` carries the transport close code and
 reason (`1000` disconnect, `1001` shutdown, `1002` protocol error, `1008`
-policy/revocation, `1009` oversize, `1011` internal/storage unavailable, `1013`
+policy/revocation, `1009` oversize, `1011` internal/storage unavailable,
+authorization timeout, or `NotReady`, `1013`
 slow consumer or room/peer capacity limit, `4409` lineage mismatch).
 The HTTP layer supplies the WebSocket upgrade and admission credentials.
 
@@ -115,12 +119,25 @@ with a byte-order-mark character or a literal Markdown fence.
 A new lineage installs its initial CRDT snapshot before the first Ready.
 Each peer update is validated in staging, committed to `collab_update_log`
 under the active lease and published to live state before the durable ACK.
+Before the log append, the room checks that the projected Markdown fits
+the 64 MiB uncompressed blob limit, including pending fields and generated
+view IDs. The selected [note title](syntax.md#note-titles) must also fit
+64 KiB before the room accepts a peer edit. The room validates the
+[resulting frontmatter](syntax.md#yaml-surgery) with pending field edits
+included. A reference in the first H1 can depend on the length of the
+document, so edits elsewhere can also require the room to recheck the title.
+Local edits update a conservative byte count. The room checks
+the exact projection when that count cannot establish that the update fits.
+An oversized update leaves the earlier accepted updates intact.
 The writer checks each author's current session registration after waiting
 for queue capacity. It checks cancellation and expiry for the whole batch
 before the mailbox send while those registrations are held.
 The write transaction checks the room lease and canonical write authority again.
-Closing a valid `nota` block can assign its ID as part of that same staged
-update. A checkpoint projects the committed CRDT state into Markdown,
+Closing a valid `nota` block in a peer update can assign its ID as part of
+that same staged update. A prepared command applies its planned body edits
+without generating IDs for other blocks. The room checks the complete
+proposed header, including fields outside the shared map.
+A checkpoint projects the committed CRDT state into Markdown,
 persists the snapshot and compacts the covered log prefix in one transaction.
 A durable peer ACK does not advance the canonical change feed. A checkpoint
 that changes the Markdown publishes the revision consumed by projections and search.
@@ -154,7 +171,7 @@ mismatches return `ValidationReason::InvalidAuthority` in both open and closed
 rooms. When an intercepted command races idle room unload, the room returns it
 before closing so the interceptor falls back cleanly to the closed-room path.
 The interceptor pins the current filename across both local and unhosted active
-room leases, preserves SQLite fast-path direct writes for closed notes, and
+room leases, preserves direct closed-room writes for closed notes, and
 keeps peer work separate from autonomous revisions so rollback can preserve the
 peer checkpoint. If live edits have changed a board card's persisted carrier,
 the room checkpoints it and returns the current revision so the caller can

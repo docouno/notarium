@@ -9,7 +9,11 @@ use super::{
 use crate::{
     error::{invalid, unavailable},
     outbound::{OutboundRequest, OutboundResponse},
-    store::{lease::OperationBudget, target::ProviderCallLogRow},
+    store::{lease::OperationBudget, statements::rows, target::ProviderCallLogRow},
+};
+use http::{
+    Method,
+    header::{ACCEPT, CONTENT_TYPE, HeaderValue},
 };
 use notarium_core::{
     DomainError,
@@ -19,10 +23,6 @@ use notarium_core::{
     ids::*,
     model::{FolderRef, Lifecycle},
     ports::{control::*, *},
-};
-use reqwest::{
-    Method,
-    header::{ACCEPT, CONTENT_TYPE, HeaderValue},
 };
 use std::{
     collections::BTreeSet,
@@ -51,6 +51,39 @@ struct Leases {
     canonical: Option<Box<dyn ProviderEgressLease>>,
     registration: Option<Box<dyn RevocationLease>>,
 }
+fn is_unknown_effect(error: &PortError) -> bool {
+    match error {
+        PortError::Cancelled(failure)
+        | PortError::DeadlineExceeded(failure)
+        | PortError::Unavailable(failure)
+        | PortError::Internal(failure) => failure.effect() == CommitEffect::Unknown,
+        PortError::Domain(_) => false,
+    }
+}
+
+fn unknown_failure(label: &str) -> notarium_core::error::OperationalFailure {
+    notarium_core::error::OperationalFailure::new(
+        ContentDigest::from_bytes(*blake3::hash(label.as_bytes()).as_bytes()),
+        CommitEffect::Unknown,
+        notarium_core::error::RetryAdvice::Never,
+        false,
+    )
+    .expect("non-retryable failure")
+}
+
+fn unknown_lease_error(error: PortError) -> PortError {
+    match error {
+        PortError::Cancelled(_) => {
+            PortError::Cancelled(unknown_failure("provider lease cancelled"))
+        }
+        PortError::DeadlineExceeded(_) => {
+            PortError::DeadlineExceeded(unknown_failure("provider lease expired"))
+        }
+        PortError::Unavailable(_) => unavailable("provider lease revoked", CommitEffect::Unknown),
+        _ => PortError::Cancelled(unknown_failure("provider lease revoked")),
+    }
+}
+
 impl Leases {
     fn check(&mut self) -> Result<(), PortError> {
         if let Some(lease) = &self.canonical {
@@ -66,15 +99,23 @@ impl Leases {
         runtime: &Runtime,
         operation: impl Future<Output = Result<T, PortError>>,
     ) -> Result<T, PortError> {
-        self.check()?;
+        if let Err(error) = self.check() {
+            return Err(unknown_lease_error(error));
+        }
         let result = runtime.run(operation, CommitEffect::Unknown).await;
-        self.check()?;
+        if let Err(error) = self.check() {
+            return Err(match result {
+                Err(existing) if is_unknown_effect(&existing) => existing,
+                _ => unknown_lease_error(error),
+            });
+        }
         result
     }
 }
 struct Progress {
     call: RequestId,
     reserved: bool,
+    pending_commit: Option<tokio::task::JoinHandle<Result<(), PortError>>>,
     submitted: bool,
     mismatch: bool,
     usage: ProviderUsage,
@@ -98,7 +139,12 @@ impl PortStream<CompletionEvent> for CompletionStream {
             if let Some(event) = self.receiver.recv().await {
                 return Ok(Some(event));
             }
-            if let Some(error) = self.error.lock().expect("provider stream result").take() {
+            if let Some(error) = self
+                .error
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take()
+            {
                 return Err(error);
             }
             Ok(None)
@@ -120,6 +166,9 @@ impl ProviderService {
         ctx: SpaceContext,
         request: CompletionRequest,
     ) -> Result<Box<dyn PortStream<CompletionEvent>>, PortError> {
+        if ctx.auth().in_app_provider().is_some() || ctx.auth().is_proposal_read() {
+            return Err(DomainError::AccessDenied.into());
+        }
         let permit = self.acquire_call_permit()?;
         let job = Job::completion(ctx, request);
         let runtime = Runtime::new(job.ctx.budget.clone());
@@ -149,7 +198,9 @@ impl ProviderService {
             }
             .await;
             if let Err(error) = result {
-                *terminal.lock().expect("provider stream result") = Some(error);
+                *terminal
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(error);
             }
         });
         Ok(Box::new(CompletionStream {
@@ -177,6 +228,17 @@ impl ProviderService {
         ctx: SpaceContext,
         request: EmbeddingRequest,
     ) -> Result<EmbeddingResult, PortError> {
+        if ctx.auth().is_proposal_read() {
+            return Err(DomainError::AccessDenied.into());
+        }
+        if request
+            .inputs
+            .iter()
+            .any(|input| matches!(input, EmbeddingInput::Query(_)))
+        {
+            ctx.auth()
+                .authorize_remote_embedding_query(&ctx.scope().space_id)?;
+        }
         match self.unary(Job::embedding(ctx, request)).await? {
             Output::Embedding(result) => Ok(result),
             _ => Err(protocol()),
@@ -201,6 +263,7 @@ impl ProviderService {
         let mut progress = Progress {
             call: RequestId::from_bytes(crate::auth::token::random()?),
             reserved: false,
+            pending_commit: None,
             submitted: false,
             mismatch: false,
             usage: ProviderUsage::Unknown,
@@ -208,14 +271,54 @@ impl ProviderService {
             response: None,
         };
         let mut result = self.perform(runtime, job, sender, &mut progress).await;
-        // Cancellation/drop only signals the transport. Keep every authority
-        // lease until its owned producer acknowledges actual network shutdown.
+        // Cancellation/drop only signals the transport. Keep any un-released
+        // source snapshot and live credential/consent registration active until
+        // actual network shutdown completes.
         if let Some(response) = progress.response.take()
             && let Err(error) = response.close().await
         {
             result = Err(error);
         }
+        if let Some(lease) = &mut progress.leases.canonical {
+            let _ = lease.close().await;
+        }
         drop(progress.leases);
+        let mut deferred_late_reserve: Option<tokio::task::JoinHandle<Result<(), PortError>>> =
+            None;
+        if let Some(mut handle) = progress.pending_commit.take() {
+            // Wait (bounded) for any spawned reserve/sending COMMIT task to
+            // finish before `finalize` runs so PostgreSQL does not race ahead
+            // of the in-flight COMMIT and miss the inserted row.
+            tokio::select! {
+                _ = &mut handle => {}
+                _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {
+                    deferred_late_reserve = Some(handle);
+                }
+            }
+        }
+        if let Some(handle) = deferred_late_reserve
+            && progress.reserved
+            && !progress.submitted
+        {
+            // A slow reserve COMMIT exceeded the inline wait before any remote
+            // call was sent: settle it asynchronously as NotSent once COMMIT
+            // resolves so quota is not stranded as Unknown.
+            let svc = self.clone();
+            let call_id = progress.call.clone();
+            tokio::spawn(async move {
+                let _ = handle.await;
+                let _ = svc
+                    .finalize(
+                        &call_id,
+                        Some(&svc.dispatcher),
+                        ProviderUsage::Unknown,
+                        ProviderOutcome::NotSent,
+                        None,
+                    )
+                    .await;
+            });
+            progress.reserved = false;
+        }
         if progress.reserved {
             let outcome = match &result {
                 Ok(_) => ProviderOutcome::Completed,
@@ -234,14 +337,40 @@ impl ProviderService {
                 Ok(_) if progress.mismatch => Some(ProviderErrorCode::BudgetMismatch),
                 _ => None,
             };
-            self.finalize(
-                &progress.call,
-                Some(&self.dispatcher),
-                progress.usage,
-                outcome,
-                diagnostic,
-            )
-            .await?;
+            if let Err(finalize_err) = self
+                .finalize(
+                    &progress.call,
+                    Some(&self.dispatcher),
+                    progress.usage,
+                    outcome,
+                    diagnostic,
+                )
+                .await
+                && result.is_ok()
+            {
+                result = Err(if progress.submitted {
+                    match finalize_err {
+                        PortError::Unavailable(failure) | PortError::Internal(failure)
+                            if failure.effect() == CommitEffect::NotCommitted =>
+                        {
+                            unavailable("provider settlement", CommitEffect::Unknown)
+                        }
+                        PortError::DeadlineExceeded(failure)
+                            if failure.effect() == CommitEffect::NotCommitted =>
+                        {
+                            PortError::DeadlineExceeded(unknown_failure("provider settlement"))
+                        }
+                        PortError::Cancelled(failure)
+                            if failure.effect() == CommitEffect::NotCommitted =>
+                        {
+                            PortError::Cancelled(unknown_failure("provider settlement"))
+                        }
+                        other => other,
+                    }
+                } else {
+                    finalize_err
+                });
+            }
         }
         result
     }
@@ -281,33 +410,57 @@ impl ProviderService {
         };
         let hash = job.fingerprint()?;
         let scope_key = job.scope_key()?;
-        let (mut tx, auth) = runtime
+        let (mut tx, auth, keeper) = runtime
             .run(
-                async {
-                    if allow_search_indexing {
-                        self.control
-                            .open_revalidated_read_for_search_indexing(
-                                &runtime.budget,
-                                &job.ctx.budget.request,
-                                job.ctx.auth(),
-                            )
-                            .await
-                    } else {
-                        self.control
-                            .open_revalidated_read(
-                                &runtime.budget,
-                                &job.ctx.budget.request,
-                                job.ctx.auth(),
-                            )
-                            .await
-                    }
-                },
+                self.control.open_revalidated_read_for_provider(
+                    &runtime.budget,
+                    &job.ctx.budget.request,
+                    job.ctx.auth(),
+                    allow_search_indexing,
+                ),
                 CommitEffect::NotCommitted,
             )
             .await?;
         runtime
             .run(
                 async {
+                    if auth.in_app_provider().is_some()
+                        && !matches!(job.request, Request::Embedding(_))
+                    {
+                        return Err(DomainError::AccessDenied.into());
+                    }
+                    if let Some(scope) = &job.scope {
+                        let grant = auth
+                            .spaces()
+                            .get(&scope.space_id)
+                            .ok_or(DomainError::AccessDenied)?;
+                        if let Some(project) = job.project()
+                            && project.space_id != scope.space_id
+                        {
+                            return Err(invalid(ValidationReason::ScopeMismatch));
+                        }
+                        if grant.project_root.as_ref().is_some_and(|root| {
+                            job.project().map(|project| &project.folder_id) != Some(root)
+                        }) {
+                            return Err(DomainError::ResourceNotFound.into());
+                        }
+                    } else {
+                        auth.authorize_human_management()?;
+                        super::super::authority::require_unpinned_human(&auth)?;
+                        let owner = rows!(
+                            tx.inner_mut(),
+                            (String,),
+                            fetch_optional,
+                            "SELECT owner_id FROM provider_resources WHERE id=$1",
+                            "SELECT owner_id FROM v1_control.provider_resources WHERE id=$1";
+                            job.resource().as_str()
+                        )?;
+                        if owner.as_ref().map(|(id,)| id.as_str())
+                            != Some(auth.principal().as_str())
+                        {
+                            return Err(DomainError::ResourceNotFound.into());
+                        }
+                    }
                     accounting::existing_read(
                         tx.inner_mut(),
                         auth.principal().as_str(),
@@ -323,20 +476,8 @@ impl ProviderService {
         runtime
             .run(tx.rollback(), CommitEffect::NotCommitted)
             .await?;
-        let snapshot = runtime
-            .run(
-                self.snapshot(&runtime.budget, job.resource(), job.model()),
-                CommitEffect::NotCommitted,
-            )
-            .await?;
-        if let Request::Embedding(request) = &job.request
-            && let Some(expected) = request.runtime_epochs()
-            && runtime_epochs(&snapshot.resource, snapshot.credential.as_ref())? != expected
-        {
-            return Err(selection::unavailable());
-        }
         let primary = if let Some(scope) = &job.scope {
-            let ctx = SpaceContext::new(job.ctx.auth().clone(), scope.clone(), runtime.context())?;
+            let ctx = SpaceContext::new(auth.clone(), scope.clone(), runtime.context())?;
             Some(
                 runtime
                     .run(
@@ -349,35 +490,53 @@ impl ProviderService {
             None
         };
         let parts = job.parts();
-        let current = if primary.is_some() {
-            let egress = job.egress(&parts)?;
+        let (current, verified_spaces) = if primary.is_some() {
+            if parts.len() > MAX_PROVIDER_ORIGINS {
+                return Err(invalid(ValidationReason::InvalidLimit));
+            }
+            let mut egress = job.egress(&parts)?;
+            egress.approved_abilities = keeper
+                .as_ref()
+                .and_then(crate::service::schedules::PrecheckedKeeper::egress_pin);
+            let extra_spaces = egress.extra_spaces.clone();
             let project_folders = egress.project_folders.clone();
             let lease = runtime
                 .run(
                     self.egress.acquire_egress(
-                        AccountContext::new(job.ctx.auth().clone(), runtime.context()),
+                        AccountContext::new(auth.clone(), runtime.context()),
                         egress,
                         runtime.cancelled.clone(),
                     ),
                     CommitEffect::NotCommitted,
                 )
                 .await?;
+            progress.leases.canonical = Some(lease);
+            let lease = progress
+                .leases
+                .canonical
+                .as_ref()
+                .expect("stored canonical lease");
             lease.check()?;
+            let verified_spaces = lease.verified_spaces().to_vec();
             if lease.project() != job.project()
                 || lease.project_folders() != &project_folders
-                || lease.current().len() > 4096
+                || lease.current().len() > MAX_PROVIDER_ORIGINS
+                || verified_spaces.len() > MAX_PROVIDER_SOURCE_SPACES
+                || extra_spaces
+                    .iter()
+                    .any(|id| !verified_spaces.iter().any(|space| &space.id == id))
             {
                 return Err(invalid(ValidationReason::SourceMismatch));
             }
-            let current = lease.current().to_vec();
-            progress.leases.canonical = Some(lease);
-            current
+            (lease.current().to_vec(), verified_spaces)
         } else {
-            Vec::new()
+            (Vec::new(), Vec::new())
         };
-        let keeper = self
-            .control
-            .precheck_keeper_catalog(job.ctx.auth(), &runtime.budget, &job.ctx.budget.request)
+        let snapshot = runtime
+            .run(
+                self.snapshot(&runtime.budget, job.resource(), job.model()),
+                CommitEffect::NotCommitted,
+            )
             .await?;
         let authority = || DispatchAuthority {
             snapshot: &snapshot,
@@ -391,32 +550,52 @@ impl ProviderService {
                 _ => None,
             },
             current: &current,
+            verified_spaces: &verified_spaces,
             keeper: keeper.as_ref(),
             allow_search_indexing,
         };
-        let body = job.encode(&snapshot)?;
         let mut tx = runtime
             .run(
                 self.control.store.write(runtime.budget.clone()),
                 CommitEffect::NotCommitted,
             )
             .await?;
-        runtime
+        let body = runtime
             .run(
                 async {
                     progress.leases.check()?;
                     let validated = self.validate_dispatch(tx.inner_mut(), authority()).await?;
+                    if let Request::Embedding(request) = &job.request
+                        && let Some(expected) = request.runtime_epochs()
+                        && runtime_epochs(&snapshot.resource, snapshot.credential.as_ref())?
+                            != expected
+                    {
+                        return Err(selection::unavailable());
+                    }
+                    let body = job.encode(&snapshot)?;
                     let row = ProviderCallLogRow {
                         call_id: progress.call.to_string(),
                         owner_id: snapshot.resource.owner_id.clone(),
                         principal: validated.auth.principal().to_string(),
-                        run_id: None,
+                        run_id: if validated.disclosed_classes.is_empty() {
+                            None
+                        } else {
+                            match validated.auth.kind() {
+                                PrincipalKind::AgentRun(run) | PrincipalKind::Keeper(run) => {
+                                    Some(run.to_string())
+                                }
+                                _ => None,
+                            }
+                        },
                         scope_id: scope_key,
                         intent_key: job.intent().to_string(),
                         request_hash: hash.to_vec(),
                         resource_id: snapshot.resource.id.clone(),
                         credential_id: snapshot.resource.credential_id.clone(),
-                        policy_epochs: snapshot.epochs()?,
+                        policy_epochs: snapshot.epochs(
+                            &validated.disclosed_classes,
+                            validated.disclosed_project_only.as_ref(),
+                        )?,
                         participating_spaces: json(&validated.spaces)?,
                         model_id: job.model().map(ToString::to_string),
                         reserved_tokens: job.reservation(&snapshot)?,
@@ -438,13 +617,24 @@ impl ProviderService {
                         self.control.clock.now_ms()?,
                     )
                     .await?;
-                    progress.reserved = true;
-                    Ok(())
+                    Ok(body)
                 },
                 CommitEffect::NotCommitted,
             )
             .await?;
-        runtime.run(tx.commit(), CommitEffect::Unknown).await?;
+        runtime.check(CommitEffect::NotCommitted)?;
+        progress.reserved = true;
+        progress.pending_commit = Some(tx.spawn_commit());
+        let reserve_commit = runtime
+            .await_commit_handle(&mut progress.pending_commit)
+            .await;
+        if let Err(ref err) = reserve_commit
+            && progress.pending_commit.is_none()
+            && !is_unknown_effect(err)
+        {
+            progress.reserved = false;
+        }
+        reserve_commit?;
         let mut material = runtime
             .run(
                 self.headers(&runtime.budget, &progress.call, &snapshot),
@@ -466,13 +656,13 @@ impl ProviderService {
                         witness.verify(tx.inner_mut()).await?;
                     }
                     accounting::sending(tx.inner_mut(), &progress.call, &self.dispatcher).await?;
-                    validated
-                        .selectors
-                        .push(RevocationSelector::ProviderCall(progress.call.clone()));
+                    validated.selectors.push(VersionedSelector::terminal(
+                        RevocationSelector::ProviderCall(progress.call.clone()),
+                    ));
                     progress.leases.registration = Some(
                         self.control
                             .revoker
-                            .register_provider(
+                            .register(
                                 MaintenanceContext {
                                     authority: ServiceAuthority::admit(ServicePurpose::Revocation),
                                     budget: runtime.context(),
@@ -488,7 +678,11 @@ impl ProviderService {
                 CommitEffect::NotCommitted,
             )
             .await?;
-        runtime.run(tx.commit(), CommitEffect::Unknown).await?;
+        runtime.check(CommitEffect::NotCommitted)?;
+        progress.pending_commit = Some(tx.spawn_commit());
+        runtime
+            .await_commit_handle(&mut progress.pending_commit)
+            .await?;
         progress.leases.check()?;
         let kind = wire(&snapshot.resource.wire)?;
         material
@@ -550,7 +744,19 @@ impl ProviderService {
             check_query_taint,
         )?);
         progress.submitted = true;
+        // Local SQLite keeps its in-memory Space disclosure pin across DNS/TCP/TLS,
+        // preflight(), and request-body upload before releasing in `mark_dispatched()`
+        // prior to upstream TTFB. Cloud PostgreSQL verifies sources atomically under a
+        // short read-only snapshot at `acquire_egress` and relies on `CancellationRegistry`
+        // cancellation during upload so network I/O never holds PG connections or locks.
         let response = progress.response.as_mut().expect("started transport");
+        let uploaded = progress
+            .leases
+            .run(runtime, response.wait_uploaded())
+            .await?;
+        if uploaded && let Some(lease) = &mut progress.leases.canonical {
+            let _ = lease.mark_dispatched().await;
+        }
         if let Err(error) = progress.leases.run(runtime, response.receive_head()).await {
             if matches!(&error,PortError::Unavailable(failure) if failure.effect()==CommitEffect::NotCommitted)
                 || matches!(&error, PortError::Domain(DomainError::CrossSpaceTainted))
@@ -579,9 +785,37 @@ impl EmbeddingProviderPort for ProviderService {
         folder: Option<FolderId>,
     ) -> PortFuture<'_, BTreeSet<DocClass>> {
         Box::pin(async move {
-            if ctx.auth().taint().is_tainted() {
-                return Err(DomainError::CrossSpaceTainted.into());
+            self.control.reject_search_indexing(ctx.auth())?;
+            if ctx.auth().is_proposal_read() {
+                return Err(DomainError::AccessDenied.into());
             }
+            ctx.auth()
+                .authorize_remote_embedding_query(&ctx.scope().space_id)?;
+            if let Some(project) = &project
+                && project.space_id != ctx.scope().space_id
+            {
+                return Err(invalid(ValidationReason::ScopeMismatch));
+            }
+            let budget = OperationBudget::new(ctx.budget.clone());
+            let (pre_tx, live_auth) = self
+                .control
+                .open_revalidated_read(&budget, &ctx.budget.request, ctx.auth())
+                .await?;
+            budget
+                .run(pre_tx.finish(), CommitEffect::NotCommitted)
+                .await?;
+            if live_auth.is_proposal_read() {
+                return Err(DomainError::AccessDenied.into());
+            }
+            live_auth.authorize_remote_embedding_query(&ctx.scope().space_id)?;
+            if !live_auth.spaces().contains_key(&ctx.scope().space_id) {
+                return Err(selection::unavailable());
+            }
+            ctx = SpaceContext::new(
+                live_auth,
+                ctx.scope().clone(),
+                budget.context(ctx.budget.request.clone()),
+            )?;
             if let (Some(project), Some(folder_id)) = (&project, folder) {
                 let budget = OperationBudget::new(ctx.budget.clone());
                 let reference = FolderRef {
@@ -604,23 +838,69 @@ impl EmbeddingProviderPort for ProviderService {
                     return Err(DomainError::AccessDenied.into());
                 }
             }
-            let caller_classes = ctx
-                .auth()
-                .spaces()
-                .get(&ctx.scope().space_id)
-                .map(|grant| grant.read_classes.clone())
-                .unwrap_or_default();
+            let mut caller_classes = ctx.auth().readable_classes_for_project(
+                &ctx.scope().space_id,
+                project.as_ref().map(|p| &p.folder_id),
+            );
+            if caller_classes.is_empty() {
+                return Ok(BTreeSet::new());
+            }
             let selected = self
                 .select_provider(
-                    ctx,
+                    ctx.clone(),
                     SelectProvider {
                         kind: PreferenceModelKind::Embedding,
                         resource: Some(provider),
                         model: Some(model),
-                        project,
+                        project: project.clone(),
                     },
                 )
                 .await?;
+            if matches!(
+                ctx.auth().kind(),
+                PrincipalKind::AgentRun(_) | PrincipalKind::Keeper(_)
+            ) {
+                let budget = OperationBudget::new(ctx.budget.clone());
+                let space = self.selection_catalog(&ctx, project.as_ref()).await?;
+                let (mut tx, auth) = self
+                    .control
+                    .open_revalidated_read(&budget, &ctx.budget.request, ctx.auth())
+                    .await?;
+                let live_caller_classes = auth.readable_classes_for_project(
+                    &ctx.scope().space_id,
+                    project.as_ref().map(|p| &p.folder_id),
+                );
+                caller_classes.retain(|class| live_caller_classes.contains(class));
+                if caller_classes.is_empty() {
+                    budget.run(tx.finish(), CommitEffect::NotCommitted).await?;
+                    return Ok(BTreeSet::new());
+                }
+                let required = budget
+                    .run(
+                        async {
+                            let grant = auth
+                                .spaces()
+                                .get(&space.space.id)
+                                .ok_or_else(selection::unavailable)?;
+                            super::admission::required_query_source_disclosure(
+                                tx.inner_mut(),
+                                &auth,
+                                grant,
+                            )
+                            .await
+                        },
+                        CommitEffect::NotCommitted,
+                    )
+                    .await;
+                budget.run(tx.finish(), CommitEffect::NotCommitted).await?;
+                let required = required?;
+                if !required.allows_embedder(
+                    &selected.policy.allowed_classes,
+                    selected.project_only.as_ref(),
+                ) {
+                    return Ok(BTreeSet::new());
+                }
+            }
             Ok(selected
                 .policy
                 .allowed_classes

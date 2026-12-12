@@ -1,7 +1,11 @@
 //! Typed account-state payloads have the same import and service invariants.
-use super::target::{AbilityTrailPayload, TargetRecord};
 use super::values::{closed_json as parse, schedule_timestamp};
-use crate::error::invalid;
+use super::{Transaction, target::TargetRecord};
+use crate::{
+    error::{database_not_committed, invalid},
+    service::{schedule_log_id, validate_stored_calendar},
+};
+use futures_util::TryStreamExt;
 use notarium_core::{
     error::{PortError, ValidationReason},
     ids::*,
@@ -9,9 +13,66 @@ use notarium_core::{
     ports::{control::*, telemetry::*},
 };
 use serde::{Serialize, de::DeserializeOwned};
-use std::str::FromStr;
 
-pub(crate) const MIN_SCHEDULE_INTERVAL_MS: i64 = 60_000;
+/// A paused schedule may resume at its saved due. Every retained run must
+/// precede that due, and its slot must stay covered by the monotonic edit
+/// guard after retention removes the receipt. An exhausted calendar has no
+/// due, and an overdue catch-up may legitimately precede the last edit.
+pub(super) async fn validate_schedule_slots(tx: &mut Transaction) -> Result<(), PortError> {
+    #[derive(sqlx::FromRow)]
+    struct Run {
+        schedule_id: String,
+        owner_id: String,
+        space_id: String,
+        keeper_log_id: Option<String>,
+        keeper_project_folder_id: Option<String>,
+        slot_conflict: bool,
+    }
+
+    // Stream one join, including tombstones whose audit is still readable.
+    // The owner and Space are immutable. The project belongs to the run.
+    let mut runs = match tx {
+        Transaction::Sqlite(conn) => sqlx::query_as::<_, Run>(
+            "SELECT s.schedule_id,s.owner_id,s.space_id,r.keeper_log_id,r.keeper_project_folder_id,
+                s.deleted_at IS NULL AND (s.revision=s.config_revision OR r.slot_utc_ms>s.updated_at
+                    OR (s.next_slot_utc_ms IS NOT NULL AND r.slot_utc_ms>=s.next_slot_utc_ms)) AS slot_conflict
+             FROM agent_schedules s JOIN agent_schedule_runs r ON r.schedule_id=s.schedule_id",
+        )
+        .fetch(&mut **conn),
+        Transaction::Postgres(conn) => sqlx::query_as::<_, Run>(
+            "SELECT s.schedule_id,s.owner_id,s.space_id,r.keeper_log_id,r.keeper_project_folder_id,
+                s.deleted_at IS NULL AND (s.revision=s.config_revision OR r.slot_utc_ms>s.updated_at
+                    OR (s.next_slot_utc_ms IS NOT NULL AND r.slot_utc_ms>=s.next_slot_utc_ms)) AS slot_conflict
+             FROM v1_control.agent_schedules s JOIN v1_control.agent_schedule_runs r ON r.schedule_id=s.schedule_id",
+        )
+        .fetch(&mut **conn),
+    };
+    while let Some(run) = runs.try_next().await.map_err(database_not_committed)? {
+        tokio::task::consume_budget().await;
+        if run.slot_conflict {
+            return Err(invalid(ValidationReason::InvalidState));
+        }
+        let Some(log) = run.keeper_log_id else {
+            // Historical runs without logs have no project binding.
+            continue;
+        };
+        let project = run
+            .keeper_project_folder_id
+            .as_deref()
+            .map(FolderId::parse)
+            .transpose()?;
+        let expected = schedule_log_id(
+            &ScheduleId::parse(&run.schedule_id)?,
+            &run.owner_id,
+            &SpaceId::parse(&run.space_id)?,
+            project.as_ref(),
+        );
+        if log != expected.as_str() {
+            return Err(invalid(ValidationReason::InvalidState));
+        }
+    }
+    Ok(())
+}
 
 // These strings are SQL keys, so semantic JSON equality is insufficient. The
 // importer accepts exactly the representation produced by ordinary mutations.
@@ -23,6 +84,49 @@ fn canonical<T: DeserializeOwned + Serialize>(s: &str) -> Result<T, PortError> {
         return Err(invalid(ValidationReason::InvalidState));
     }
     Ok(value)
+}
+
+fn validate_ability_ref(reference: &AbilityRef) -> Result<(), PortError> {
+    match (&reference.identity, &reference.scope) {
+        (AbilityIdentity::System { name }, AbilityScope::System) => {
+            if !AbilityIdentity::validate_system_name(name) {
+                return Err(invalid(ValidationReason::InvalidState));
+            }
+        }
+        (AbilityIdentity::Note { note }, AbilityScope::Space(space)) => {
+            if &note.space_id != space {
+                return Err(invalid(ValidationReason::ScopeMismatch));
+            }
+        }
+        (AbilityIdentity::Note { note }, AbilityScope::Project(project)) => {
+            if note.space_id != project.space_id {
+                return Err(invalid(ValidationReason::ScopeMismatch));
+            }
+        }
+        (AbilityIdentity::Note { .. }, AbilityScope::Instance) => {}
+        _ => return Err(invalid(ValidationReason::ScopeMismatch)),
+    }
+    Ok(())
+}
+
+fn skill_pins(value: &str) -> Result<(), PortError> {
+    if value.len() > 65_536 {
+        return Err(invalid(ValidationReason::InvalidState));
+    }
+    let refs: Vec<AbilityRef> = parse(value)?;
+    if refs.len() > MAX_ATTACHED_SKILLS
+        || refs.iter().enumerate().any(|(index, reference)| {
+            refs[..index]
+                .iter()
+                .any(|other| other.identity() == reference.identity())
+        })
+    {
+        return Err(invalid(ValidationReason::InvalidState));
+    }
+    for reference in &refs {
+        validate_ability_ref(reference)?;
+    }
+    Ok(())
 }
 fn scope(kind: &str, id: &str, space: &str, owner: &str) -> Result<(), PortError> {
     let valid = match kind {
@@ -38,27 +142,210 @@ fn scope(kind: &str, id: &str, space: &str, owner: &str) -> Result<(), PortError
 }
 pub(super) fn validate(record: &TargetRecord) -> Result<(), PortError> {
     match record {
-        TargetRecord::ProviderResources { wire, .. } => {
-            if !matches!(wire.as_str(), "openai-compatible" | "ollama") {
-                return Err(invalid(ValidationReason::InvalidState));
-            }
+        TargetRecord::Pats {
+            scope,
+            ability_write,
+            ..
         }
-        TargetRecord::ProviderPreferences { model_kind, .. } => {
-            if !matches!(model_kind.as_str(), "completion" | "embedding") {
-                return Err(invalid(ValidationReason::InvalidState));
-            }
+        | TargetRecord::OauthGrants {
+            scope,
+            ability_write,
+            ..
         }
-        TargetRecord::AgentEpisodes {
-            parent_id,
-            active_role,
-            name,
+        | TargetRecord::OauthAccessTokens {
+            scope,
+            ability_write,
             ..
         } => {
-            if let Some(parent) = parent_id {
-                EpisodeId::parse(parent)?;
+            if !matches!(scope.as_str(), "read" | "write")
+                || !matches!(ability_write, 0 | 1)
+                || (*ability_write == 1 && scope != "write")
+            {
+                return Err(invalid(ValidationReason::InvalidAuthority));
             }
-            if let Some(role) = active_role {
-                parse::<AbilityRef>(role)?;
+        }
+        TargetRecord::Credentials {
+            id,
+            owner_id,
+            name,
+            kind,
+            secret,
+            injection,
+            disabled_at,
+            rpm,
+            tpm,
+            consent_epoch,
+            runtime_epoch,
+            revision,
+            created_at,
+            updated_at,
+        } => {
+            crate::service::provider::records::validate_stored_credential(
+                &super::target::CredentialsRow {
+                    id: id.clone(),
+                    owner_id: owner_id.clone(),
+                    name: name.clone(),
+                    kind: kind.clone(),
+                    secret: secret.clone(),
+                    injection: injection.clone(),
+                    disabled_at: *disabled_at,
+                    rpm: *rpm,
+                    tpm: *tpm,
+                    consent_epoch: *consent_epoch,
+                    runtime_epoch: *runtime_epoch,
+                    revision: *revision,
+                    created_at: *created_at,
+                    updated_at: *updated_at,
+                },
+            )?;
+        }
+        TargetRecord::ProviderResources {
+            id,
+            owner_id,
+            name,
+            wire,
+            base_url,
+            headers,
+            credential_id,
+            consent_epoch,
+            runtime_epoch,
+            default_model,
+            timeouts,
+            rpm,
+            tpm,
+            disabled_at,
+            revision,
+        } => {
+            crate::service::provider::records::validate_stored_resource(
+                &super::target::ProviderResourcesRow {
+                    id: id.clone(),
+                    owner_id: owner_id.clone(),
+                    name: name.clone(),
+                    wire: wire.clone(),
+                    base_url: base_url.clone(),
+                    headers: headers.clone(),
+                    credential_id: credential_id.clone(),
+                    consent_epoch: *consent_epoch,
+                    runtime_epoch: *runtime_epoch,
+                    default_model: default_model.clone(),
+                    timeouts: timeouts.clone(),
+                    rpm: *rpm,
+                    tpm: *tpm,
+                    disabled_at: *disabled_at,
+                    revision: *revision,
+                },
+            )?;
+        }
+        TargetRecord::ProviderModels {
+            resource_id,
+            model_id,
+            wire_model_name,
+            kind,
+            tokenizer_profile,
+            max_input,
+            max_output,
+            dimension,
+            capabilities,
+            revision,
+        } => {
+            crate::service::provider::records::validate_stored_model(
+                &super::target::ProviderModelsRow {
+                    resource_id: resource_id.clone(),
+                    model_id: model_id.clone(),
+                    wire_model_name: wire_model_name.clone(),
+                    kind: kind.clone(),
+                    tokenizer_profile: tokenizer_profile.clone(),
+                    max_input: *max_input,
+                    max_output: *max_output,
+                    dimension: *dimension,
+                    capabilities: capabilities.clone(),
+                    revision: *revision,
+                },
+            )?;
+        }
+        TargetRecord::ProviderAttachments {
+            id,
+            resource_id,
+            target_kind,
+            target_owner,
+            target_space,
+            target_project,
+            resource_epoch,
+            credential_epoch,
+            state,
+            disclosure,
+            expires_at,
+            revision,
+        } => {
+            crate::service::provider::records::validate_stored_attachment(
+                &super::target::ProviderAttachmentsRow {
+                    id: id.clone(),
+                    resource_id: resource_id.clone(),
+                    target_kind: target_kind.clone(),
+                    target_owner: target_owner.clone(),
+                    target_space: target_space.clone(),
+                    target_project: target_project.clone(),
+                    resource_epoch: *resource_epoch,
+                    credential_epoch: *credential_epoch,
+                    state: state.clone(),
+                    disclosure: disclosure.clone(),
+                    expires_at: *expires_at,
+                    revision: *revision,
+                },
+            )?;
+        }
+        TargetRecord::ProviderCallLog {
+            delivery_state,
+            settled_at,
+            ..
+        } if (delivery_state == "settled") != settled_at.is_some() => {
+            return Err(invalid(ValidationReason::InvalidState));
+        }
+        TargetRecord::ProviderPreferences {
+            owner_id,
+            scope_kind,
+            scope_id,
+            model_kind,
+            resource_id,
+            revision,
+            ..
+        } => {
+            PrincipalId::parse(owner_id)?;
+            ProviderResourceId::parse(resource_id)?;
+            if !matches!(model_kind.as_str(), "completion" | "embedding") || *revision < 0 {
+                return Err(invalid(ValidationReason::InvalidState));
+            }
+            match scope_kind.as_str() {
+                "personal" => {
+                    if scope_id != owner_id {
+                        return Err(invalid(ValidationReason::InvalidState));
+                    }
+                }
+                "space" => {
+                    SpaceId::parse(scope_id)?;
+                }
+                "project" => {
+                    let (space, folder) = scope_id
+                        .split_once(':')
+                        .ok_or_else(|| invalid(ValidationReason::InvalidState))?;
+                    SpaceId::parse(space)?;
+                    FolderId::parse(folder)?;
+                }
+                _ => return Err(invalid(ValidationReason::InvalidState)),
+            }
+        }
+        TargetRecord::AgentSessions {
+            name,
+            project_id,
+            active_role_id,
+            ..
+        } => {
+            if let Some(project) = project_id {
+                let _: FolderRef = parse(project)?;
+            }
+            if let Some(role) = active_role_id {
+                let reference: AbilityRef = parse(role)?;
+                validate_ability_ref(&reference)?;
             }
             if name
                 .as_ref()
@@ -67,34 +354,17 @@ pub(super) fn validate(record: &TargetRecord) -> Result<(), PortError> {
                 return Err(invalid(ValidationReason::InvalidLimit));
             }
         }
-        TargetRecord::AbilityAvailability { placement, .. } => {
-            canonical::<AbilityPlacement>(placement)?;
-        }
-        TargetRecord::AbilityProjectBindings { placement, .. } => {
-            canonical::<AbilityPlacement>(placement)?;
-        }
-        TargetRecord::AbilityPreferences { placement, .. } => {
-            canonical::<AbilityPlacement>(placement)?;
-        }
-        TargetRecord::AbilityPlacementTrail {
-            source_placement,
-            ability_id,
-            destination_placement,
-            destination_id,
-            manifest_ref,
-            ..
+        TargetRecord::InstanceSpace {
+            singleton,
+            space_id,
         } => {
-            let source: AbilityPlacement = canonical(source_placement)?;
-            let destination: AbilityPlacement = canonical(destination_placement)?;
-            let trail: AbilityTrailPayload = parse(manifest_ref)?;
-            if trail.source.placement != source
-                || trail.source.id.as_str() != ability_id
-                || trail.destination.placement != destination
-                || trail.destination.id.as_str() != destination_id
-                || trail.source.identity() == trail.destination.identity()
-            {
-                return Err(invalid(ValidationReason::ScopeMismatch));
+            if *singleton != 1 {
+                return Err(invalid(ValidationReason::InvalidState));
             }
+            SpaceId::parse(space_id)?;
+        }
+        TargetRecord::AbilityMutes { ability_id, .. } => {
+            AbilityIdentity::parse_mute_key(ability_id)?;
         }
         TargetRecord::AgentTelemetryConfig {
             compact_retention_days,
@@ -284,25 +554,29 @@ pub(super) fn validate(record: &TargetRecord) -> Result<(), PortError> {
             cron_expr,
             timezone,
             approved_role,
+            approved_skills,
             budgets,
             next_slot_utc_ms,
             deleted_at,
             revision,
             ..
         } => {
-            schedule_timestamp(*next_slot_utc_ms)?;
             let role: AbilityRef = parse(approved_role)?;
-            let _ = role;
+            validate_ability_ref(&role)?;
+            skill_pins(approved_skills)?;
             let limits: RunLimits = parse(budgets)?;
+            let title_invalid = if deleted_at.is_some() {
+                !title.is_empty()
+            } else {
+                title.is_empty() || title.len() > 512 || title.chars().count() > 128
+            };
             let prompt_invalid = if deleted_at.is_some() {
-                init_prompt.len() > 32768
+                !init_prompt.is_empty()
             } else {
                 init_prompt.is_empty() || init_prompt.len() > 32768
             };
             if !limits.fits(RunLimits::HARD_CEILING)
-                || title.is_empty()
-                || title.len() > 512
-                || title.chars().count() > 128
+                || title_invalid
                 || prompt_invalid
                 || cron_expr.len() > 256
                 || timezone.len() > 128
@@ -312,24 +586,41 @@ pub(super) fn validate(record: &TargetRecord) -> Result<(), PortError> {
             {
                 return Err(invalid(ValidationReason::InvalidState));
             }
-            let cron = cron::Schedule::from_str(cron_expr)
-                .map_err(|_| invalid(ValidationReason::InvalidQuery))?;
-            let zone = chrono_tz::Tz::from_str(timezone)
-                .map_err(|_| invalid(ValidationReason::InvalidQuery))?;
-            let date = chrono::DateTime::from_timestamp_millis(*next_slot_utc_ms)
-                .ok_or_else(|| invalid(ValidationReason::InvalidTimestamp))?;
-            let zoned = date.with_timezone(&zone);
-            if *next_slot_utc_ms % 1000 != 0 || !cron.includes(zoned) {
-                return Err(invalid(ValidationReason::InvalidTimestamp));
-            }
-            if deleted_at.is_none()
-                && let Some(following) = cron.after(&zoned).next()
-                && following
-                    .timestamp_millis()
-                    .saturating_sub(*next_slot_utc_ms)
-                    < MIN_SCHEDULE_INTERVAL_MS
+            next_slot_utc_ms.map(schedule_timestamp).transpose()?;
+            validate_stored_calendar(cron_expr, timezone, *next_slot_utc_ms)?;
+        }
+        TargetRecord::McpDedup {
+            actor,
+            request_key,
+            request_hash,
+            operation,
+            safe_result,
+            effect,
+            state,
+            owner_call,
+            ..
+        } => {
+            notarium_core::ids::CommandKey::parse(request_key)?;
+            if actor.is_empty()
+                || actor.len() > 512
+                || operation.is_empty()
+                || operation.len() > 128
+                || request_hash.len() != 32
+                || safe_result.len() > 65_536
+                || !matches!(effect.as_str(), "none" | "read" | "write" | "external")
+                || !matches!(state.as_str(), "tentative" | "shared" | "committed")
             {
-                return Err(invalid(ValidationReason::InvalidQuery));
+                return Err(invalid(ValidationReason::InvalidState));
+            }
+            match (state.as_str(), owner_call.as_deref()) {
+                ("tentative", Some(call_id)) => {
+                    if call_id.len() > 256 {
+                        return Err(invalid(ValidationReason::InvalidState));
+                    }
+                    notarium_core::ids::RequestId::parse(call_id)?;
+                }
+                ("shared" | "committed", None) => {}
+                _ => return Err(invalid(ValidationReason::InvalidState)),
             }
         }
         TargetRecord::AgentScheduleRuns {
@@ -341,11 +632,17 @@ pub(super) fn validate(record: &TargetRecord) -> Result<(), PortError> {
             history_scope,
             expires_at,
             reserved_next_slot,
+            approved_skills,
+            keeper_log_id,
+            keeper_project_folder_id,
+            status,
+            finished_at,
             started_at,
             ..
         } => {
             schedule_timestamp(*slot_utc_ms)?;
-            schedule_timestamp(*reserved_next_slot)?;
+            reserved_next_slot.map(schedule_timestamp).transpose()?;
+            skill_pins(approved_skills)?;
             let _: HistoryScope = parse(history_scope)?;
             if history_scope.len() > 2048
                 || claim_request_hash.len() != 32
@@ -355,6 +652,10 @@ pub(super) fn validate(record: &TargetRecord) -> Result<(), PortError> {
                 || *owner_auth_version < 0
                 || *config_revision < 0
                 || *admission_epoch < 0
+                || reserved_next_slot.is_some_and(|slot| slot <= *slot_utc_ms)
+                || (keeper_log_id.is_none() && keeper_project_folder_id.is_some())
+                || matches!(status.as_str(), "succeeded" | "failed" | "unknown")
+                    != finished_at.is_some()
             {
                 return Err(invalid(ValidationReason::InvalidState));
             }

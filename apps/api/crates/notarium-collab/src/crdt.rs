@@ -339,8 +339,7 @@ impl TwinDoc {
         self.live.overrides(&self.live.doc.transact())
     }
 
-    #[cfg(test)]
-    pub(crate) fn staging_overrides(&self) -> Result<AppliedFm, Reject> {
+    fn staging_overrides(&self) -> Result<AppliedFm, Reject> {
         self.staging.overrides(&self.staging.doc.transact())
     }
 
@@ -363,10 +362,66 @@ impl TwinDoc {
         note: &NoteId,
         force_structural: bool,
     ) -> Result<(StagedUpdate, GuardPath), Reject> {
+        self.stage_peer_bounded(
+            bytes,
+            carrier,
+            note,
+            force_structural,
+            notarium_core::document::MAX_BLOB_BYTES,
+        )
+    }
+
+    // Only the final staged projection can be acknowledged. Include pending
+    // fields, Markdown framing and any IDs assigned by this peer update.
+    fn check_staged_document(
+        &mut self,
+        carrier: &RoomCarrierState,
+        limit: usize,
+    ) -> Result<(), Reject> {
+        match carrier.has_header_title {
+            Err(_) => return Err(Reject::InvalidFrontmatterValue),
+            Ok(false) if self.body.oversized_h1 => return Err(Reject::InvalidBodyContent),
+            _ => {}
+        }
+        if carrier.max_projected_bytes(self.body.max_utf8_bytes) <= limit {
+            return Ok(());
+        }
+        if self.body.len as usize > limit {
+            return Err(Reject::InvalidBodyContent);
+        }
+        let body = self.staging_body();
+        self.body.max_utf8_bytes = body.len();
+        guard_work!(
+            whole_body_passes += 1,
+            body_copy_bytes += body.len(),
+            carrier_projections += 1
+        );
+        if body.len() > limit
+            || carrier
+                .materialize(&body, &self.staging_overrides()?)
+                .map_err(|_| Reject::InvalidBodyContent)?
+                .len()
+                > limit
+        {
+            return Err(Reject::InvalidBodyContent);
+        }
+        Ok(())
+    }
+
+    fn stage_peer_bounded(
+        &mut self,
+        bytes: &[u8],
+        carrier: &RoomCarrierState,
+        note: &NoteId,
+        force_structural: bool,
+        limit: usize,
+    ) -> Result<(StagedUpdate, GuardPath), Reject> {
         let frame = update::inspect_peer(bytes, carrier.fm_writable)?;
         let input_bytes = bytes.len();
         let reserved = self.client_ids();
-        let local = (!force_structural)
+        // An older oversized header needs a field correction. In that case
+        // even a prose edit must validate the current pending overrides.
+        let local = (!force_structural && carrier.base_fields_fit)
             .then(|| self.local_edit(&frame, &reserved))
             .flatten();
         let mut evidence = local
@@ -393,6 +448,7 @@ impl TwinDoc {
                 local_units += inserted_len as usize;
             }
             self.body.apply(edit);
+            self.check_staged_document(carrier, limit)?;
             guard_work!(wal_copy_bytes += bytes.len());
             log_guard(
                 GuardPath::Ordinary,
@@ -470,6 +526,7 @@ impl TwinDoc {
             self.topology.apply_resolved(&encoded, &encoded_evidence)?;
             applied
         };
+        self.check_staged_document(carrier, limit)?;
         log_guard(
             GuardPath::Structural,
             input_bytes,
@@ -510,7 +567,6 @@ impl TwinDoc {
         body_plan: Option<&BodyPatchPlan>,
         overrides_delta: &AppliedFm,
         carrier: &RoomCarrierState,
-        note: &NoteId,
     ) -> Result<(Vec<u8>, Option<String>, AppliedFm), Reject> {
         let identity = CanonicalStore::derive_carrier_identities(&carrier.carrier_rev_id).0;
         let mut txn = self.staging.doc.transact_mut();
@@ -551,23 +607,17 @@ impl TwinDoc {
         let fields = self.staging.overrides(&txn)?;
         let delta = txn.encode_update_v1();
         drop(txn);
+        // A command already carries the caller's exact body edits. Only peer
+        // input generates view IDs. The room validates the complete header
+        // when projecting the command, including keys outside the shared map.
         if body_touched {
-            let body = body.expect("body_touched loaded verified body");
-            let (bytes, final_body) =
-                self.finalize_with_body(delta, carrier, note, body, &fields)?;
             self.rebuild_staging_index()?;
-            Ok((bytes, Some(final_body), fields))
-        } else {
-            carrier
-                .validate_overrides(&fields)
-                .map_err(|_| Reject::FrontmatterNotWritable)?;
-            if delta != EMPTY_UPDATE {
-                let encoded = update::inspect_snapshot(&delta, carrier.fm_writable)?;
-                let evidence = self.topology.prove(&encoded, &self.body, &[], None)?;
-                self.topology.apply_resolved(&encoded, &evidence)?;
-            }
-            Ok((delta, body, fields))
+        } else if delta != EMPTY_UPDATE {
+            let encoded = update::inspect_snapshot(&delta, carrier.fm_writable)?;
+            let evidence = self.topology.prove(&encoded, &self.body, &[], None)?;
+            self.topology.apply_resolved(&encoded, &evidence)?;
         }
+        Ok((delta, body, fields))
     }
 
     fn finalize(
@@ -578,31 +628,18 @@ impl TwinDoc {
         body: &str,
         fields: &AppliedFm,
     ) -> Result<Vec<u8>, Reject> {
-        let (bytes, _) =
-            self.finalize_with_body(applied, carrier, note, body.to_owned(), fields)?;
-        Ok(bytes)
-    }
-
-    fn finalize_with_body(
-        &mut self,
-        applied: Vec<u8>,
-        carrier: &RoomCarrierState,
-        note: &NoteId,
-        body: String,
-        fields: &AppliedFm,
-    ) -> Result<(Vec<u8>, String), Reject> {
         carrier
             .validate_overrides(fields)
             .map_err(|_| Reject::FrontmatterNotWritable)?;
         let identity = CanonicalStore::derive_carrier_identities(&carrier.carrier_rev_id).0;
         guard_work!(nota_finalizations += 1, nota_input_bytes += body.len());
-        let Some(plan) = finalize_nota_body(carrier, &body, fields, note, identity.clone())
+        let Some(plan) = finalize_nota_body(carrier, body, fields, note, identity.clone())
             .map_err(|_| Reject::InvalidBodyContent)?
         else {
-            return Ok((applied, body));
+            return Ok(applied);
         };
 
-        let expected = validate_body_plan(&body, &identity, &plan)?;
+        let expected = validate_body_plan(body, &identity, &plan)?;
         let mut txn = self.staging.doc.transact_mut();
         check_local_clock(&txn, Some(&plan), 0)?;
         apply_splices(&self.staging.body, &mut txn, &plan);
@@ -617,7 +654,7 @@ impl TwinDoc {
             .map_err(|_| Reject::MalformedUpdate)?;
         guard_work!(generated_binary_bytes += merged.len());
         update::inspect_snapshot(&merged, carrier.fm_writable)?;
-        Ok((merged, body))
+        Ok(merged)
     }
 
     fn rebuild_staging_index(&mut self) -> Result<(), Reject> {

@@ -148,6 +148,19 @@ pub trait SearchCarrierReadPort: Send + Sync {
         targets: Vec<SearchDocumentTarget>,
     ) -> PortFuture<'_, Vec<Option<Arc<ClassifiedDocument>>>>;
 
+    /// Bounded variant that stops adding targets to a batch once cumulative
+    /// carrier `byte_size` exceeds `max_batch_bytes` (always fetching at least
+    /// the first target). Returns a prefix `1..=targets.len()`.
+    fn read_authorized_documents_for_search_bounded(
+        &self,
+        ctx: SpaceContext,
+        targets: Vec<SearchDocumentTarget>,
+        max_batch_bytes: u64,
+    ) -> PortFuture<'_, Vec<Option<Arc<ClassifiedDocument>>>> {
+        let _ = max_batch_bytes;
+        self.read_authorized_documents_for_search(ctx, targets)
+    }
+
     fn visible_chat_hit_keys<'a>(
         &'a self,
         ctx: &'a SpaceContext,
@@ -155,13 +168,21 @@ pub trait SearchCarrierReadPort: Send + Sync {
     ) -> PortFuture<'a, Vec<(ChatThreadId, ThreadEntrySeq)>>;
 
     /// Prepare authorized candidate text without marking the caller's branch taint.
+    #[allow(clippy::type_complexity)]
     fn prepare_search_chat_hits<'a>(
         &'a self,
         authority: &'a ServiceAuthority,
         ctx: &'a SpaceContext,
         candidates: &'a [(ChatThreadId, ThreadEntrySeq)],
         limit: PageLimit,
-    ) -> PortFuture<'a, (Vec<HydratedChatHit>, bool)>;
+    ) -> PortFuture<
+        'a,
+        (
+            Vec<HydratedChatHit>,
+            bool,
+            Option<(ChatThreadId, ThreadEntrySeq)>,
+        ),
+    >;
 }
 
 impl SearchCarrierReadPort for CanonicalStore {
@@ -219,6 +240,22 @@ impl SearchCarrierReadPort for CanonicalStore {
         ))
     }
 
+    fn read_authorized_documents_for_search_bounded(
+        &self,
+        ctx: SpaceContext,
+        targets: Vec<SearchDocumentTarget>,
+        max_batch_bytes: u64,
+    ) -> PortFuture<'_, Vec<Option<Arc<ClassifiedDocument>>>> {
+        Box::pin(
+            CanonicalStore::read_authorized_documents_for_search_bounded(
+                self,
+                ctx,
+                targets,
+                Some(max_batch_bytes),
+            ),
+        )
+    }
+
     fn visible_chat_hit_keys<'a>(
         &'a self,
         ctx: &'a SpaceContext,
@@ -227,13 +264,21 @@ impl SearchCarrierReadPort for CanonicalStore {
         Box::pin(CanonicalStore::visible_chat_hit_keys(self, ctx, candidates))
     }
 
+    #[allow(clippy::type_complexity)]
     fn prepare_search_chat_hits<'a>(
         &'a self,
         authority: &'a ServiceAuthority,
         ctx: &'a SpaceContext,
         candidates: &'a [(ChatThreadId, ThreadEntrySeq)],
         limit: PageLimit,
-    ) -> PortFuture<'a, (Vec<HydratedChatHit>, bool)> {
+    ) -> PortFuture<
+        'a,
+        (
+            Vec<HydratedChatHit>,
+            bool,
+            Option<(ChatThreadId, ThreadEntrySeq)>,
+        ),
+    > {
         Box::pin(CanonicalStore::prepare_search_chat_hits(
             self, authority, ctx, candidates, limit,
         ))

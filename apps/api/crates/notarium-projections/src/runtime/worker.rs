@@ -29,11 +29,13 @@ pub(super) async fn supervise(
     generation: Arc<Generation>,
     initial: Vec<(Space, HistoryScope, FolderId, SpaceSeq)>,
     mut catalog: ProjectionCatalogSubscription,
+    mut discovery: tokio::sync::watch::Receiver<u64>,
     stop: Cancellation,
 ) -> Result<(), PortError> {
     let mut workers = JoinSet::<SpaceId>::new();
     let mut known = BTreeMap::<SpaceId, (HistoryScope, Cancellation, tokio::task::Id)>::new();
     let seed_slots = Arc::new(Semaphore::new(4));
+    let mut retry_refresh = false;
 
     refresh_workers(
         &engine,
@@ -44,41 +46,49 @@ pub(super) async fn supervise(
         initial,
     );
     loop {
-        let refresh = tokio::select! {
-            biased;
-            _ = stop.cancelled() => break,
-            notice = catalog.next() => match notice {
-                Some(_) => true,
-                None => break,
-            },
-            _ = engine.discovery.notified() => true,
-            result = workers.join_next_with_id(), if !workers.is_empty() => {
-                match result {
-                    Some(Err(error)) => {
-                        let failed_id = error.id();
-                        tracing::error!(error = %error, "projection worker panicked; scheduling restart");
-                        let crashed = known
-                            .iter()
-                            .find_map(|(space, (_, _, id))| (*id == failed_id).then(|| space.clone()));
-                        if let Some(space) = crashed {
+        let refresh = if retry_refresh {
+            retry_refresh = false;
+            true
+        } else {
+            tokio::select! {
+                biased;
+                _ = stop.cancelled() => break,
+                notice = catalog.next() => match notice {
+                    Some(_) => true,
+                    None => break,
+                },
+                changed = discovery.changed() => match changed {
+                    Ok(()) => true,
+                    Err(_) => break,
+                },
+                result = workers.join_next_with_id(), if !workers.is_empty() => {
+                    match result {
+                        Some(Err(error)) => {
+                            let failed_id = error.id();
+                            tracing::error!(error = %error, "projection worker panicked; scheduling restart");
+                            let crashed = known
+                                .iter()
+                                .find_map(|(space, (_, _, id))| (*id == failed_id).then(|| space.clone()));
+                            if let Some(space) = crashed {
+                                known.remove(&space);
+                            }
+                            tokio::select! {
+                                _ = stop.cancelled() => break,
+                                _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                            }
+                            true
+                        }
+                        Some(Ok((finished_id, space)))
+                            if known
+                                .get(&space)
+                                .is_some_and(|(_, _, id)| *id == finished_id) =>
+                        {
                             known.remove(&space);
+                            !stop.is_cancelled()
                         }
-                        tokio::select! {
-                            _ = stop.cancelled() => break,
-                            _ = tokio::time::sleep(Duration::from_millis(250)) => {}
-                        }
-                        true
+                        Some(Ok(_)) => false,
+                        None => false,
                     }
-                    Some(Ok((finished_id, space)))
-                        if known
-                            .get(&space)
-                            .is_some_and(|(_, _, id)| *id == finished_id) =>
-                    {
-                        known.remove(&space);
-                        !stop.is_cancelled()
-                    }
-                    Some(Ok(_)) => false,
-                    None => false,
                 }
             }
         };
@@ -100,7 +110,9 @@ pub(super) async fn supervise(
                     tracing::warn!(error = error.code(), "projection catalog refresh deferred");
                     tokio::select! {
                         _ = stop.cancelled() => break,
-                        _ = tokio::time::sleep(Duration::from_millis(250)) => engine.discovery.notify_one(),
+                        _ = tokio::time::sleep(Duration::from_millis(250)) => {
+                            retry_refresh = true;
+                        }
                     }
                 }
             }
@@ -111,6 +123,31 @@ pub(super) async fn supervise(
     }
     while workers.join_next().await.is_some() {}
     Ok(())
+}
+
+fn invalidate_detached_slot(
+    engine: &Arc<ProjectionEngine>,
+    generation: &Arc<Generation>,
+    scope: Option<&HistoryScope>,
+    slot: Arc<SpaceSlot>,
+) {
+    if let Some(cut) = slot.cut.load_full() {
+        // Close admissions and evict synchronously, then offload
+        // filesystem unlink/fsync off the supervisor loop.
+        cut.base.begin_invalidate(&engine.pool);
+        let base = cut.base.clone();
+        tokio::task::spawn_blocking(move || {
+            if let Err(error) = base.finish_invalidate() {
+                tracing::warn!(error = %error, "projection checkpoint invalidation deferred");
+            }
+        });
+    }
+    slot.replace(None);
+    if let Some(scope) = scope
+        && engine.generation.load().store.generation() == generation.store.generation()
+    {
+        engine.reads.invalidate_history(scope);
+    }
 }
 
 fn refresh_workers(
@@ -134,37 +171,34 @@ fn refresh_workers(
         let previous = generation.detach_slot(id);
         cancellation.cancel();
         if let Some(slot) = previous {
-            if let Some(cut) = slot.cut.load_full() {
-                // Close admissions and evict synchronously, then offload
-                // filesystem unlink/fsync off the supervisor loop.
-                cut.base.begin_invalidate(&engine.pool);
-                let base = cut.base.clone();
-                tokio::task::spawn_blocking(move || {
-                    if let Err(error) = base.finish_invalidate() {
-                        tracing::warn!(error = %error, "projection checkpoint invalidation deferred");
-                    }
-                });
-            }
-            slot.replace(None);
-        }
-        if engine.generation.load().store.generation() == generation.store.generation() {
+            invalidate_detached_slot(engine, generation, Some(scope), slot);
+        } else if engine.generation.load().store.generation() == generation.store.generation() {
             engine.reads.invalidate_history(scope);
         }
         false
     });
+    // Also clean up any slots orphaned by a prior worker panic/exit when the
+    // Space was deleted or restored before `refresh_workers` ran.
+    for (old_scope, slot) in generation.detach_orphaned_slots(&current) {
+        invalidate_detached_slot(engine, generation, old_scope.as_ref(), slot);
+    }
     for (id, scope) in current {
         known.entry(id.clone()).or_insert_with(|| {
             let stop = Cancellation::default();
-            let engine = Arc::clone(engine);
+            let engine_clone = Arc::clone(engine);
             let generation_clone = Arc::clone(generation);
-            let slot = generation.ensure_slot(&id);
+            let (slot, replaced) = generation.ensure_slot_for_scope(&scope);
+            if let Some(old_slot) = replaced {
+                let old_scope = old_slot.scope.get().cloned();
+                invalidate_detached_slot(engine, generation, old_scope.as_ref(), old_slot);
+            }
             let scope_clone = scope.clone();
             let seed_slots = Arc::clone(seed_slots);
             let worker_stop = stop.clone();
             let space_id = id.clone();
             let handle = workers.spawn(async move {
                 run_space(
-                    engine,
+                    engine_clone,
                     generation_clone,
                     slot,
                     scope_clone,
@@ -254,7 +288,7 @@ async fn run_space(
                         engine.reads.invalidate_history(&scope);
                     }
                 }
-                engine.discovery.notify_one();
+                engine.notify_discovery();
             }
             Err(error) => {
                 if engine.control.is_postgres() && check_writer(&engine, &scope).is_err() {
@@ -342,10 +376,15 @@ async fn run_feed(
         }
         _ => None,
     };
+    let required_erasure = engine
+        .canonical
+        .live_visibility_fence()
+        .required_erasure_seq(scope);
     let usable = slot.cut.load_full().filter(|cut| {
         required_through.is_none()
             && cut.cut.scope == *scope
             && !cut.base.repair_pending()
+            && cut.cut.projected_seq >= required_erasure
             && stored.as_ref().is_some_and(|row| {
                 row.scope == cut.cut.scope
                     && row.projected_seq == cut.cut.projected_seq

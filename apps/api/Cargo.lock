@@ -2839,10 +2839,14 @@ dependencies = [
 name = "notarium-agents"
 version = "1.0.0-dev.0"
 dependencies = [
+ "blake3",
+ "getrandom 0.4.3",
  "notarium-control",
  "notarium-core",
  "notarium-syntax",
- "reqwest",
+ "proptest",
+ "serde",
+ "serde_json",
  "tokio",
  "tracing",
 ]
@@ -2865,8 +2869,6 @@ dependencies = [
  "notarium-syntax",
  "notarium-vault",
  "tokio",
- "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]
@@ -2938,6 +2940,7 @@ dependencies = [
  "argon2",
  "base64 0.22.1",
  "blake3",
+ "bytes",
  "cap-fs-ext",
  "cap-std",
  "chrono",
@@ -2947,13 +2950,16 @@ dependencies = [
  "getrandom 0.4.3",
  "hkdf 0.13.0",
  "hmac 0.13.0",
+ "http",
+ "hyper",
+ "hyper-util",
  "ipnet",
  "libsqlite3-sys",
  "notarium-core",
  "openidconnect",
- "reqwest",
  "rusqlite",
  "rustls",
+ "rustls-platform-verifier",
  "scrypt 0.12.0",
  "serde",
  "serde_json",
@@ -2961,6 +2967,7 @@ dependencies = [
  "sqlx",
  "subtle",
  "tokio",
+ "tokio-rustls",
  "url",
  "zeroize",
 ]
@@ -2981,11 +2988,6 @@ name = "notarium-http"
 version = "1.0.0-dev.0"
 dependencies = [
  "axum",
- "notarium-agents",
- "notarium-collab",
- "notarium-control",
- "notarium-core",
- "notarium-vault",
  "prost",
  "serde",
  "serde_json",
@@ -3011,12 +3013,6 @@ dependencies = [
 [[package]]
 name = "notarium-migrate"
 version = "1.0.0-dev.0"
-dependencies = [
- "notarium-canonical",
- "notarium-control",
- "notarium-core",
- "notarium-syntax",
-]
 
 [[package]]
 name = "notarium-projections"

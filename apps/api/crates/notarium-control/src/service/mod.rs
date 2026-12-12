@@ -3,12 +3,15 @@ mod abilities;
 mod accounts;
 mod auth_port;
 mod authority;
+mod canonical_effects;
 mod commands;
+pub(crate) use commands::validate_command_operation_ref;
 mod context_state;
 mod control_port;
 pub use control_port::ControlPlane;
 mod episodes;
 mod lifecycle;
+mod mcp_dedup;
 mod metadata;
 pub mod oauth;
 pub mod oidc;
@@ -19,6 +22,9 @@ mod pats;
 pub mod provider;
 mod provisioning;
 mod schedules;
+pub(crate) use schedules::{schedule_log_id, validate_stored_calendar};
+#[cfg(test)]
+mod plan_tests;
 mod sessions;
 mod spaces;
 mod telemetry;
@@ -69,6 +75,15 @@ pub struct ControlService {
     clock: Arc<dyn ControlClock>,
     config: ControlConfig,
     installation: InstallationId,
+    outbox_delivery: Arc<tokio::sync::Semaphore>,
+    outbox_waiters: Arc<tokio::sync::Semaphore>,
+    telemetry_cleanup_cursor: std::sync::atomic::AtomicUsize,
+    shutdown: Cancellation,
+}
+impl Drop for ControlService {
+    fn drop(&mut self) {
+        self.shutdown.cancel();
+    }
 }
 impl ControlService {
     /// The composition owner publishes a consistent paired data-root epoch first.
@@ -112,6 +127,14 @@ impl ControlService {
             clock,
             config,
             installation,
+            outbox_delivery: Arc::new(tokio::sync::Semaphore::new(
+                outbox::MAX_CONCURRENT_REVOCATION_DELIVERIES,
+            )),
+            outbox_waiters: Arc::new(tokio::sync::Semaphore::new(
+                outbox::MAX_QUEUED_REVOCATION_WAITERS,
+            )),
+            telemetry_cleanup_cursor: std::sync::atomic::AtomicUsize::new(0),
+            shutdown: Cancellation::default(),
         };
         service.resume_pending_spaces(&operation).await?;
         loop {

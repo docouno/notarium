@@ -4,6 +4,21 @@
 It performs no filesystem, database or network I/O. Carrier bytes outside
 explicitly authorized edits remain exact. Storage and live-room owners apply
 these plans within their own atomic admission/commit protocols.
+Patch application checks the final size against the 64 MiB uncompressed
+blob limit before allocating the output. Section and view edits also
+budget repeated quote and list prefixes before expanding them.
+
+## Note titles
+
+On creation or content edits, the selected note title may occupy up to
+64 KiB in UTF-8 after trimming whitespace. A nonblank string in the YAML
+`title` field takes precedence over the first level-one Markdown heading.
+If neither provides a title, the filename stem supplies it. Other headings
+remain part of the document and do not count toward the title limit.
+
+An oversized title returns `TitleTooLong` before the write commits. To keep a
+long heading in the body, set a shorter explicit `title`. Existing revisions
+retain the complete stored title.
 
 ## Units, origins and live editing
 
@@ -45,6 +60,14 @@ Header offsets never index `Y.Text`.
 
 ## YAML surgery
 
+Creating or editing a note checks two independent limits on structured
+frontmatter. The YAML source can occupy up to 1 MiB. The resulting tree can
+contain up to 8192 nodes, counting every key, scalar and collection, including
+the root mapping. For example, `items: [a, b]` has five nodes. Exceeding the
+node limit returns `BudgetExceeded` and leaves the note unchanged. Reading an
+existing revision preserves all fields. This limit does not apply to a
+`nota` block in the body.
+
 The scanner tracks actual tokens, comments, root shape and paired punctuation.
 Semantic YAML validation does not supply slicing offsets. Existing scalar edits
 replace only their value tokens; an explicitly replaced collection may change
@@ -66,8 +89,10 @@ fence. Flow mappings insert inside their braces: `{status: todo}` becomes
 `{status: todo, "owner": "editor"}`, not a second mapping after the closing brace.
 Empty mappings and first/middle/last/only-key deletion have explicit punctuation
 rules. The same surgery supports missing view IDs in flow mappings. Results are
-reparsed to verify the requested semantic postcondition. Frontmatter edits also
-revalidate the complete carrier and verify that its body is unchanged.
+reparsed to verify the requested semantic postcondition. Frontmatter planning
+validates the original document and reparses the edited prefix to check that
+the header still ends at the body boundary. This lets a single command grow
+the header and shorten the body within the final document size limit.
 Plain scalar punctuation and URL colons remain scalar data. Replacement encoding
 accounts for block versus flow context, quoting commas/brackets when necessary.
 
@@ -97,13 +122,29 @@ Explicit structured view commands may reject an invalid requested configuration
 atomically. Authentication, protected metadata and encrypted-carrier checks
 remain strict.
 
+`patch_view_block` addresses a ready block by its stable view key. Before
+lookup, the keys and string values supplied in `set` operations must fit
+the 1 MiB YAML budget. The resulting YAML must also fit after combining
+root and nested edits, including indentation and comments. The command can
+edit source fields, common view fields and options (preserving sibling keys
+and comments inside `source:` and `options:` mappings) and validates the
+resulting `nota` view specification via `notarium_syntax::nota::spec` against
+the Space field schema before returning a patch. The block keeps its ID,
+and the surrounding Markdown retains its original bytes. The proposed carrier
+is reparsed before the patch is returned, including fences inside quotations
+and lists. MCP exposes this operation through `edit_note.view`. Its ordinary
+text-edit modes preserve existing view blocks. Detailed note reads use a
+bounded view projection for display and retain the original carrier in the
+structured response.
+
 A missing ID is inserted only into a closed, unambiguous mapping. The seed uses
 note identity, missing-block source identity/ordinal and a policy version, with
 deterministic collision handling. Existing IDs are never silently repaired or
 regenerated after moving a block. Duplicate explicit IDs invalidate all affected
 occurrences. If existing IDs cannot be reserved unambiguously, insertion is
 deferred with diagnostics while raw save remains allowed. Unknown options are
-preserved; semantic query compilation belongs to projections.
+preserved; semantic view-spec compilation lives in `notarium_syntax::nota::spec`
+while execution against projected rows belongs to projections.
 The unchanged hash prefix is prepared once per missing ID; reservation retries
 clone its state and append the counter, without rehashing the whole YAML payload.
 If concrete ID insertion is unsupported, the block receives a local diagnostic

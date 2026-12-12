@@ -5,23 +5,26 @@ use std::{
 
 use notarium_core::{
     DomainError, DomainResult,
-    classes::{AbilityKind, DocClass},
+    classes::DocClass,
     error::{
         CommitEffect, Diagnostic, OperationalFailure, PortError, RetryAdvice, ValidationReason,
     },
     ids::{
-        AbilityId, AgentRunId, ArtifactId, ChatThreadId, ContentDigest, FolderId, NoteId,
-        PrincipalId, RevisionId, SpaceSeq, ThreadEntrySeq, ViewKey,
+        AgentRunId, ChatThreadId, ContentDigest, FolderId, NoteId, PrincipalId, RevisionId,
+        SpaceSeq, ThreadEntrySeq, ViewKey,
     },
     model::Lifecycle,
     ports::{ChatThreadKind, GroupKey},
     query::{FieldObservation, FieldSchema, FieldValue},
     value::{Timestamp, YamlValue},
 };
-use notarium_syntax::unicode::{lookup_key, validate_component};
+use notarium_syntax::unicode::lookup_key;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 pub const MAX_MSGPACK_DECODE_BYTES: usize = 4 * 1024 * 1024;
+// Historical notes can hold a full-carrier heading plus raw and evaluated
+// fields, identity and clocks. New writes validate the title separately.
+const MAX_NOTE_REVISION_METADATA_BYTES: usize = 2 * notarium_core::document::MAX_BLOB_BYTES;
 pub const EFFECT_PAYLOAD_BUDGET_BYTES: usize = 64 * 1024;
 pub const EFFECT_MAX_NOTES: usize = 8;
 
@@ -153,33 +156,6 @@ pub fn ordered_id_16() -> Result<[u8; 16], PortError> {
     Ok(bytes)
 }
 
-/// Generates `count` monotonic 128-bit IDs using a single CSPRNG syscall.
-pub fn ordered_ids_batch(count: usize) -> Result<Vec<[u8; 16]>, PortError> {
-    if count == 0 {
-        return Ok(Vec::new());
-    }
-    let mut rand_buf = vec![0u8; count * 8];
-    getrandom::fill(&mut rand_buf)
-        .map_err(|err| internal_not_committed("ordered_ids_batch_csprng", err.to_string()))?;
-    let ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
-    let ms_be = ms.to_be_bytes();
-    let count_u16 = u16::try_from(count).unwrap_or(u16::MAX);
-    let base_seq = MONO_ID_SEQ.fetch_add(count_u16, std::sync::atomic::Ordering::Relaxed);
-    let mut out = Vec::with_capacity(count);
-    for i in 0..count {
-        let mut bytes = [0u8; 16];
-        bytes[0..6].copy_from_slice(&ms_be[2..8]);
-        let seq = base_seq.wrapping_add(i as u16);
-        bytes[6..8].copy_from_slice(&seq.to_be_bytes());
-        bytes[8..16].copy_from_slice(&rand_buf[i * 8..(i + 1) * 8]);
-        out.push(bytes);
-    }
-    Ok(out)
-}
-
 pub fn csprng_32() -> Result<[u8; 32], PortError> {
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes)
@@ -189,10 +165,6 @@ pub fn csprng_32() -> Result<[u8; 32], PortError> {
 
 pub fn new_revision_id() -> Result<RevisionId, PortError> {
     Ok(RevisionId::from_bytes(ordered_id_16()?))
-}
-
-pub fn new_artifact_id() -> Result<ArtifactId, PortError> {
-    Ok(ArtifactId::from_bytes(ordered_id_16()?))
 }
 
 pub fn new_prefixed_hex_id(prefix: &str) -> Result<String, PortError> {
@@ -229,7 +201,7 @@ pub fn decode_timestamp_parts(sec: i64, nsec: i32) -> DomainResult<Timestamp> {
 }
 
 pub fn normalize_slug_key(slug: &str) -> DomainResult<String> {
-    validate_component(slug)?;
+    notarium_syntax::unicode::PortableFilename::parse(slug)?;
     Ok(lookup_key(slug))
 }
 
@@ -271,10 +243,6 @@ pub fn group_key_hex(group: &GroupKey) -> Result<(Vec<u8>, String), PortError> {
     hasher.update(&encoded);
     let digest = ContentDigest::from_bytes(*hasher.finalize().as_bytes());
     Ok((encoded, digest.to_hex()))
-}
-
-pub fn checked_seq_to_i64(seq: SpaceSeq) -> i64 {
-    seq.get() as i64
 }
 
 pub fn i64_to_space_seq(raw: i64) -> DomainResult<SpaceSeq> {
@@ -327,24 +295,6 @@ pub fn lifecycle_from_db(value: &str) -> Result<Lifecycle, PortError> {
     }
 }
 
-pub fn ability_kind_to_db(kind: AbilityKind) -> &'static str {
-    match kind {
-        AbilityKind::Role => "role",
-        AbilityKind::Skill => "skill",
-    }
-}
-
-pub fn ability_kind_from_db(value: &str) -> Result<AbilityKind, PortError> {
-    match value {
-        "role" => Ok(AbilityKind::Role),
-        "skill" => Ok(AbilityKind::Skill),
-        other => Err(internal_not_committed(
-            "corrupt_ability_kind",
-            format!("unexpected ability kind '{other}'"),
-        )),
-    }
-}
-
 pub fn chat_thread_kind_to_db(kind: ChatThreadKind) -> &'static str {
     match kind {
         ChatThreadKind::Personal => "personal",
@@ -385,12 +335,29 @@ impl RevisionMetadataEnvelope {
         }
     }
 
+    fn byte_limit(&self) -> usize {
+        match &self.payload {
+            RevisionMetadataPayload::Note(_) => MAX_NOTE_REVISION_METADATA_BYTES,
+            _ => MAX_MSGPACK_DECODE_BYTES,
+        }
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>, PortError> {
-        encode_msgpack(self)
+        let bytes = encode_msgpack(self)?;
+        if bytes.len() > self.byte_limit() {
+            return Err(DomainError::validation(ValidationReason::InvalidRange).into());
+        }
+        Ok(bytes)
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, PortError> {
-        let decoded: Self = decode_msgpack_bounded(bytes, MAX_MSGPACK_DECODE_BYTES)?;
+        let decoded: Self = decode_msgpack_bounded(bytes, MAX_NOTE_REVISION_METADATA_BYTES)?;
+        if bytes.len() > decoded.byte_limit() {
+            return Err(internal_not_committed(
+                "msgpack_size_limit",
+                "revision metadata exceeds its payload limit",
+            ));
+        }
         if decoded.version != Self::VERSION {
             return Err(internal_not_committed(
                 "unsupported_revision_metadata_version",
@@ -407,13 +374,14 @@ pub enum RevisionMetadataPayload {
     Note(NoteRevisionMetadata),
     Folder(FolderRevisionMetadata),
     Thread(ThreadRevisionMetadata),
-    Ability(AbilityRevisionMetadata),
     Rank(RankRevisionMetadata),
     AgentRun(AgentRunRevisionMetadata),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct NoteRevisionMetadata {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub folder_page: bool,
     pub note_id: NoteId,
     pub parent_folder_id: FolderId,
     pub is_root_child: bool,
@@ -421,7 +389,6 @@ pub struct NoteRevisionMetadata {
     pub slug_fold: String,
     pub title: String,
     pub doc_class: DocClass,
-    pub ability_id: Option<AbilityId>,
     pub lifecycle: Lifecycle,
     pub visibility_mask: i32,
     pub byte_size: u64,
@@ -430,10 +397,17 @@ pub struct NoteRevisionMetadata {
     pub raw_fields: Option<BTreeMap<String, YamlValue>>,
     pub evaluated_fields: BTreeMap<String, FieldObservation<FieldValue>>,
     pub diagnostics: Vec<Diagnostic>,
+    /// Preserves the restored pre-run note `updated_at` on rollback restoration
+    /// revisions while keeping wall-clock `revisions.created_at_{sec,nsec}`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logical_updated_at: Option<Timestamp>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct FolderRevisionMetadata {
+    /// Only folder creations inside one confirmed proposal share this witness.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmation: Option<ContentDigest>,
     pub folder_id: FolderId,
     pub parent_folder_id: Option<FolderId>,
     pub is_root: bool,
@@ -457,18 +431,22 @@ pub struct ThreadRevisionMetadata {
     pub title: String,
     pub head_leaf_seq: ThreadEntrySeq,
     pub tainted: bool,
+    #[serde(default)]
+    pub taint_mask: u32,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct AbilityRevisionMetadata {
-    pub ability_id: AbilityId,
-    pub kind: AbilityKind,
-    pub slug_fold: String,
-    pub entrypoint_note_id: NoteId,
-    pub entrypoint_revision: RevisionId,
-    pub lifecycle: Lifecycle,
-    pub resources: BTreeMap<String, ContentDigest>,
-    pub total_bytes: u64,
+impl ThreadRevisionMetadata {
+    pub(crate) fn encode_for_creation(self) -> Result<Vec<u8>, PortError> {
+        // The title and scope stay fixed. Only the head and taint mask can
+        // grow in MessagePack. The boolean always takes one byte.
+        let initial = encode_msgpack(&(self.head_leaf_seq, self.taint_mask))?.len();
+        let widest = encode_msgpack(&(ThreadEntrySeq::MAX, u32::MAX))?.len();
+        let bytes = RevisionMetadataEnvelope::v1(RevisionMetadataPayload::Thread(self)).encode()?;
+        if bytes.len() + (widest - initial) > MAX_MSGPACK_DECODE_BYTES {
+            return Err(DomainError::validation(ValidationReason::InvalidRange).into());
+        }
+        Ok(bytes)
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -632,5 +610,53 @@ fn convert_yaml_scalar(
         (YamlValue::Bool(b), None) => Ok(ScalarValue::Bool(*b)),
         (YamlValue::Number(n), None) => Ok(ScalarValue::Number(n.clone())),
         (_, None) => Err(ValidationReason::InvalidState),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn thread_revision(size: usize) -> RevisionMetadataEnvelope {
+        let envelope = |title| {
+            RevisionMetadataEnvelope::v1(RevisionMetadataPayload::Thread(ThreadRevisionMetadata {
+                thread_id: ChatThreadId::from_bytes([1; 16]),
+                kind: ChatThreadKind::Personal,
+                owner_id: PrincipalId::from_bytes([2; 16]),
+                project_folder_id: None,
+                title,
+                head_leaf_seq: ThreadEntrySeq::ZERO,
+                tainted: false,
+                taint_mask: 0,
+            }))
+        };
+        // Both strings use a str32 prefix, so only their content length changes.
+        let probe = encode_msgpack(&envelope("x".repeat(size))).unwrap();
+        let overhead = probe.len() - size;
+        envelope("x".repeat(size - overhead))
+    }
+
+    #[test]
+    fn non_note_envelope_encode_limit() {
+        let exact = thread_revision(MAX_MSGPACK_DECODE_BYTES);
+        let bytes = exact.encode().unwrap();
+        assert_eq!(bytes.len(), MAX_MSGPACK_DECODE_BYTES);
+        assert!(RevisionMetadataEnvelope::decode(&bytes).unwrap() == exact);
+
+        let over = thread_revision(MAX_MSGPACK_DECODE_BYTES + 1);
+        let error = DomainError::validation(ValidationReason::InvalidRange);
+        assert_eq!(over.encode().err(), Some(PortError::Domain(error)));
+    }
+
+    #[test]
+    fn non_note_envelope_decode_limit() {
+        // Construct a stored row independently of the write-side check.
+        let over = thread_revision(MAX_MSGPACK_DECODE_BYTES + 1);
+        let bytes = encode_msgpack(&over).unwrap();
+        assert_eq!(bytes.len(), MAX_MSGPACK_DECODE_BYTES + 1);
+        assert!(matches!(
+            RevisionMetadataEnvelope::decode(&bytes),
+            Err(PortError::Internal(_))
+        ));
     }
 }

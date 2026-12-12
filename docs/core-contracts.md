@@ -28,21 +28,41 @@ incompatible and damaged states. Missing, invalid and unreadable observations
 remain different; an I/O error cannot authorize initialization. `DataRoot` only
 constructs the shared layout from a supplied path.
 
-Verified authority enters through trusted owners, not deserialization of an auth
-context. Delegation intersects role, class and project grants. Interactive
-`human_management` attestation is separate from `Cap::AbilityWrite`:
-`human_management` does not grant `Cap::AbilityWrite`, while `Cap::AbilityWrite`
-additionally requires `human_management`; Agent, Keeper, OAuth and PAT contexts
-can obtain neither. Both old and new resource facts
-are checked on direct writes, including auxiliary ability files. A run pins its
+Trusted owners attest verified authority in process. Delegation intersects role,
+class and project grants. Interactive ability authoring requires a separate
+attestation alongside `human_management`. The authentication owner builds a PAT
+or OAuth context from live credential and membership evidence. A bearer can carry
+`Cap::AbilityWrite` when its write scope, durable opt-in and live write grant
+agree. Account management requires interactive human authority. Agent and Keeper
+contexts carry zero ability-authoring and human-management authority. Both old and new resource facts
+are checked on direct writes. A run pins its
 write Space; non-tainting metadata visibility checks (`can_view_resource`,
 `can_view_folder`) filter listings and references without tainting the branch,
-whereas content-bearing `authorize_read` / `authorize_folder_read` taint
-already-existing clones before external content returns. Shared chat limits reads
+whereas Canonical, Projection, Events and Search reads enforce a unified
+Two-Phase Space Boundary Gate (`check_space_boundary` +
+`PendingTaint::finish_boundary`, backed by monotonic `u32` `BranchTaint` bits):
+Phase 0 validates Space membership, active lifecycle, history incarnation and
+pure filter syntax without tainting, and Phase 1 stages the Space boundary so
+`Ok` and post-boundary `DomainError` results commit taint while non-`Domain`
+operational `PortError` variants (`Cancelled`, `DeadlineExceeded`,
+`Unavailable`, `Internal`), `DomainError::RateLimited`, and resync validation
+errors (`HistoryIncarnationMismatch`, `NotReady`, `GenerationMismatch`) discard
+it (`PendingTaint::commits_on_error`). Content-bearing `check_read` /
+`check_folder_read` likewise return a linear `#[must_use]` `PendingTaint` that
+callers stage in `TaintScope` and commit on delivery or discard on rejection. Shared chat limits reads
 to its Space (and to matching project-scoped threads when a Keeper is pinned to a
 `project_root`) and excludes the sender's profile.
-Nested Keeper runs can retain or drop approved package read exceptions; they
-cannot add exceptions outside their parent's project authority.
+A scheduled credential also binds its own Keeper log. Nested Keeper runs can
+retain or drop approved ability read exceptions within their parent's project
+authority.
+
+Explicit proposal confirmation uses two independently revalidated interactive
+contexts with fresh taint latches. The proposal reader has read authority and
+cannot derive a run or perform management or document writes. The write context
+retains the original credential, project and membership ceilings while
+restricting `write_classes` to `{DocClass::UserDoc, DocClass::AgentMemory}`
+(excluding `Profile`, `Skill`, and `EncryptedNote`). A typed
+confirmation witness binds each approved mutation step to its source chat entry.
 
 Canonical owners create classified documents. `ClassEgressFence` creates private
 projection/search/provider wrappers only after read, lifecycle and class checks.
@@ -56,13 +76,33 @@ These constructors are trusted in-process boundaries, not isolation from malicio
 Rust code that controls the canonical/admission owner. Adapters must recheck live
 visibility and revocation at use time.
 
-Provider dispatch uses `ProviderEgressCatalogPort` to pin current metadata for
-every origin and the selected active project. Its lease excludes changes to class,
-lifecycle, provenance and project ancestry until release, or cancels the call and
-waits for release. Chat origins include their canonical digest and optional project;
-current taint remains authoritative. `ClassEgressFence::revalidate` checks these
-fresh facts against the exact source and current provider disclosure. No document
-bodies or SQL handles cross the metadata port.
+Provider dispatch uses `ProviderEgressCatalogPort` to verify current metadata for
+every origin and the selected active project under a short read-only snapshot,
+while isolating scheduled Keeper `ApprovedAbilitiesPin` liveness checks
+(`ProviderEgressRequest::resolve_approved_abilities`) from disclosure origins at
+the type level (`DisclosureSpaces` vs `AbilitySpaces`). On
+local SQLite, its in-memory disclosure pin excludes local canonical mutations to
+participating Spaces until `mark_dispatched` / release; on Cloud PostgreSQL, the
+read-only snapshot returns its connection immediately after verification so
+upstream network I/O never holds database locks or exhausts the pool, while
+Control authority, consent, membership, credential and run revocations cancel
+in-flight calls immediately through `SessionRevocationPort`
+(`CancellationRegistry` with per-selector monotonic `authority_version`). Chat
+origins include their canonical digest and optional project; current taint
+remains authoritative. Folder and Space metadata carry their own canonical
+revision or digest. Each derived chat entry records its branch's monotonic
+`BranchEgressScope` (disclosed classes, project confinement and bounded
+note/folder egress witnesses) alongside `compacts_through` on compaction
+summaries and temporal redaction checks comparing `chat_entries.redacted_at_seq`
+against each derived entry's `created_space_seq`. When exact witnesses in a
+single class/project bucket exceed `BUCKET_COLLAPSE_THRESHOLD`, the canonical
+store rejects caller-supplied buckets and performs server-owned bucket collapse
+after live verification, stamping a per-Space `(verified_incarnation, verified_at_seq)`
+watermark that fails closed (`SourceMismatch`) if any subsequent egress-relevant
+mutation appears in `idx_change_log_egress_fence`.
+`ClassEgressFence::revalidate` checks the exact source and current provider
+disclosure before dispatch. The metadata port carries identities, placement,
+lifecycle and proofs.
 
 Completion messages retain roles, classified parts and ordered tool-call/result
 associations. `ProviderInstruction` carries trusted orchestration text on `System`,
@@ -101,12 +141,25 @@ The current Space owner checks lifecycle and authority before delivery. A caller
 cannot use a retained handle to read through a revoked owner or a replaced
 history. Unconfirmed owner admission returns a typed `not_ready` reason.
 
-Protected package reads select an exact AbilityId, package revision and entrypoint
-or auxiliary manifest key through `NoteReadPort::read_ability_resource`. Auxiliary
-files need no synthetic NoteId. The canonical owner checks current visibility and
-history before returning a `ClassifiedAbilityResource`; absent revisions never
-fall back to latest. Explicit reads require authority, and provider use additionally
-requires an active package and consent through `ClassEgressFence::ability`.
+Ability roles and skills are ordinary `DocClass::Skill` markdown notes stored
+under `.abilities/` in a Space, project, or the singleton Instance Space, plus
+embedded system abilities. Note-backed abilities flow through the same canonical
+note read, lifecycle, authorization, project-confinement and provider-egress
+fences as other documents, while embedded system abilities pass through
+`ClassEgressFence::system_ability`. A project-confined in-app provider sees only
+its consented project (plus `Instance` and `System` abilities when `Skill` is
+consented) and never reads Space-root `.abilities/` outside Space-wide consent;
+a project-scoped Keeper running under a Space-wide provider retains read-only
+access to its exact approved Space role and all approved Space-level skills
+bound to exact revisions while staying confined to its project for all other
+notes. Every accessible Space in `EngineAuthContext` is represented by a
+single flat `SpaceGrant` (Space-wide or pinned to one project root on the
+primary Space; `for_in_app_provider` and multi-Space provider reconciliation
+admit secondary Shared Spaces only under Space-wide provider consent and drop
+project-pinned secondary Shared Space grants, while local single-Space
+`restrict_to_project` on a consented secondary Space remains permitted by
+dropping the primary Space, and the singleton `Instance` Space stays unpinned
+as read-only `DocClass::Skill` whenever the primary Space admits `Skill`).
 
 `ContentPart` binds an extracted chunk to the original shared canonical document,
 source digest, body ranges and source heading context. It verifies that the exact
@@ -136,9 +189,8 @@ zero. Each nonzero head must match a durable command boundary. A cutoff
 mismatch leaves every requested Space unchanged.
 After restoring a backup at sequence 100, a client's old token for 101 stays
 invalid even when a different mutation reaches 101. Restore invalidates old
-snapshot handles, streams and idempotency namespaces. Internal saved ack cursors
-are clamped to restored ceilings and rebound during the same cutover; this does
-not make external old tokens valid. Mutations retried with stale history must
+snapshot handles, streams and idempotency namespaces; external old tokens never
+become valid across restored histories. Mutations retried with stale history must
 not become new writes. Idempotency is scoped by history, Space, actor and command
 key; a reused key with a different command hash is rejected.
 
@@ -226,7 +278,7 @@ Context types distinguish these cases instead of optional auth or dummy IDs:
 | Context | Operations | Required authority |
 | --- | --- | --- |
 | PreAuth | Resolve credentials | Evidence and budget; verified auth is the result |
-| Account | Whoami, accessible Spaces, account episodes and preferences | Verified account principal/grants; each scoped reference or ack is checked separately |
+| Account | Whoami, accessible Spaces, account episodes and preferences | Verified account principal/grants; each scoped reference is checked separately |
 | ExistingSpace | Engine mutations/reads and scoped control/content requests | Verified auth, Space and expected history |
 | Maintenance | Internal change workers, event publication, revocation, paired backup | Trusted service authority admitted by the owning runtime; scoped payloads still retain their history |
 
@@ -246,15 +298,25 @@ following fields, in addition to its command-specific input.
 | --- | --- |
 | Edit, trash, restore, purge, mint-and-purge, move or rename an existing note, append memory, link, accept an external observation, move a board card, update the Space schema note | `revision`, `lease`, `lineage` on the target or source note |
 | Move or rename a folder, rename a project, fork or append to a chat, consume pending input, redact a chat entry | `revision` on the folder or thread |
-| Create a note or chat, queue chat input, publish an ability package, roll back an agent run, create or cancel a content job | Empty envelope |
+| Create a note (including atomic folder creation) or chat, roll back an agent run, create or cancel a content job | Empty envelope |
 
 Batch note and link items follow the corresponding single-operation rule.
 An unsupported field produces `InvalidState` after checking command identity
 and before using a receipt. It needs no knowledge of resource existence.
 Supported conditions are checked under current resource authority. A schema
-update that supplies a note revision requires an existing note. The expected
-package revision, queue base leaf, rollback run/entity/rank expectations and
-job cancellation lease belong to their typed inputs.
+update that supplies a note revision requires an existing note. `submit_user_chat_input`
+carries its `expected_leaf` on `SubmitUserChatInput` outside `Mutation<T>`, and the
+job cancellation lease belongs to its typed input.
+
+`rollback_agent_run_by_id` is the sole canonical rollback command and resolves
+run provenance directly inside the canonical owner. Its command identity binds
+the run ID independently of note revisions, so a retry reaches the original
+receipt even after revisions advance. When a Space has no live collaboration
+rooms or fences, rollback executes directly in a single writer transaction on
+both SQLite and PostgreSQL; when live rooms or fences are present, it reserves
+closed rooms in deterministic `NoteId` order before submitting the same writer
+transaction. Before replay, Canonical checks current access to the run's
+sources and to every note named in the stored result.
 
 ## Complete mutation intent across live rooms
 
@@ -356,9 +418,10 @@ Owner management admission can target an archived Space without granting content
 read/write access. Revocation callbacks receive the durable event request ID for
 idempotent delivery; a committed mutation cannot return success before their ACK.
 
-Schedule claims carry the next slot computed by the scheduler. A committed claim
-advances that slot atomically; repeated claims return an inspection receipt,
-without permission to dispatch again. Terminal run results are typed and do not
+Control computes the next schedule slot authoritatively from the schedule
+calendar and Control clock inside the claim transaction. A committed claim
+advances the slot or records calendar exhaustion atomically. Repeated claims
+return an inspection receipt. A fresh winning claim authorizes dispatch. Terminal run results are typed and do not
 carry a next slot. Only a new winning claim returns a non-deserializable
 ScheduledRun/Keeper context. Scheduler maintenance authority owns claims and
 terminal audit; human schedule edits use account commands and configuration CAS.
@@ -390,28 +453,31 @@ canonical revisions for immediate search. Wait watermarks require an indexed cut
 Results carry a `SnapshotCut`, a truncation flag, and any embedding degradation.
 See [search and recall](search.md).
 
-The following 28 tool names are consumer coverage, not a tool registry in core:
+The [agent tool registry](agents.md#tool-registry) maps these 27 names to core
+ports.
 
 | Consumer tools | Typed operations |
 | --- | --- |
-| `start_session` | Start/resume episode, bootstrap context, acknowledge delta, read changes |
-| `list_abilities` | Discover abilities |
-| `use_role`, `use_skill` | Resolve exact ability; only role selection updates the episode |
+| `start_session` | Start/resume flat session, bootstrap context, visible abilities and optional `abilitiesNextCursor` |
+| `list_abilities` | Discover `.abilities/*.md` and system abilities (filtered by `ability_mutes`) with server-side opaque pagination cursors |
+| `use_role`, `use_skill` | Resolve exact ability; only role selection updates the session |
 | `whoami`, `get_my_projects` | Principal read, accessible project listing |
-| `list_notes`, `recent_activity` | Note listing, scoped activity/change page |
+| `list_notes` | Folder and note listing with server-side opaque pagination cursors |
 | `search`, `recall` | Search/recall and structural snapshots |
-| `get_note`, `get_ability` | Note snapshot/view query, ability descriptor/package read |
-| `create_ability`, `edit_ability`, `delete_ability` | Publish protected package, protected lifecycle, binding update |
-| `create_note`, `create_notes`, `edit_note` | Create, ordered batch outcomes, edit |
+| `get_note`, `get_ability` | Note snapshot/view query, ability Markdown note/system read |
+| `create_ability`, `edit_ability`, `delete_ability` | Create, edit, mute or delete `.abilities/*.md` (`DocClass::Skill`) ability notes |
+| `create_note`, `create_notes`, `edit_note` | Atomic create (with intermediate folders), ordered batch outcomes, edit |
 | `remember_about_user`, `remember_about_project` | Resolve fixed memory target, append memory |
 | `link`, `link_many` | Typed link and bounded batch |
-| `delete_note`, `move_note`, `rename_note` | Note lifecycle and location commands |
+| `delete_note`, `move_note`, `rename_note` | Note lifecycle and atomic location commands |
 | `move_folder`, `rename_folder`, `rename_project` | Stable folder/project mutations |
 
-Chat create/fork/append/queue/consume/redact, board moves, graph tiers, content jobs,
+Chat create/fork/append/submit/consume/redact, board moves, graph tiers, content jobs,
 rollback and external file observations have additional typed interfaces. A full
 pending-input queue returns `Full` without a mutation receipt. Successful queueing
-returns the accepted input and receipt. Limits and authority must also be enforced
+returns `SubmitUserChatOutcome::Queued(QueuedChatInput)` backed by a durable
+idempotency record for retry and `lookup_user_chat_input`, while immediate appends
+return `SubmitUserChatOutcome::Appended` with a mutation receipt. Limits and authority must also be enforced
 by each runtime owner before performing effects; port declarations are not adapters.
 
 Graph nodes and edge endpoints distinguish `GraphNodeId::Note(NoteId)` from
@@ -419,15 +485,19 @@ Graph nodes and edge endpoints distinguish `GraphNodeId::Note(NoteId)` from
 CSPRNG cluster identities and matches them across generations within a history
 scope; representative notes and generation-local dense indices do not serve as
 cluster identities, and isolated degree-0 notes remain unclustered.
-`GraphTier::Superclusters` requires full plain-note access across the Space
-(`AccessDenied` for narrowed grants) so hidden cluster topology cannot be
-inferred. Requests carry that scope through `SpaceContext`, and results retain
-it in `SnapshotCut`. Cluster supernodes have no fabricated note card. A `Lens`
-may select a cluster, intersecting its members with the existing project, tag
-and field filters. An unknown or unauthorized cluster returns
-`ResourceNotFound`, without widening the query to the whole Space.
+`GraphTier::Superclusters` and cluster-selected `GraphTier::Lens` queries
+require full plain-note access across the Space (`AccessDenied` for
+project-pinned or class-narrowed `SpaceGrant` ceilings) so hidden cluster
+topology cannot be inferred. Requests carry that scope through `SpaceContext`,
+and results retain it in `SnapshotCut`. Cluster supernodes have no fabricated
+note card. A `Lens` may select a cluster, intersecting its members with the
+existing project, tag and field filters; for callers with full plain-note
+access, an unknown or empty-authorized cluster returns `ResourceNotFound`,
+without widening the query to the whole Space.
 `GraphResult.hidden_count` counts active non-encrypted notes excluded by filters
-or node caps, never unauthorized notes. Clustering, identity matching and
+or node caps, never unauthorized notes. `GraphQuery` also accepts an optional
+`causal` basis so callers such as `get_note` can wait briefly for recent
+canonical edits before reading graph neighbors. Clustering, identity matching and
 membership lookup remain projection owner responsibilities. The existing
 500/2000 node caps and 1–2 hop bound remain. `Personal` chat thread reads,
 backlinks, and event delivery share one centralized authorization rule enforcing

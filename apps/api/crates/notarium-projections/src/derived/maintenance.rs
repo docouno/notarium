@@ -207,7 +207,7 @@ impl GenerationFiles {
         .await
         .map_err(|_| internal("projection_generation_worker"))??;
         match status {
-            MetadataState::Obsolete => Self::remove(root, generation, false, lease).await,
+            MetadataState::Obsolete { .. } => Self::remove(root, generation, false, lease).await,
             MetadataState::Current => Ok(()),
             MetadataState::Empty => Err(generation_mismatch()),
         }
@@ -658,7 +658,10 @@ pub(super) async fn reset_obsolete_postgres(
         // Another founder may have already cleared the obsolete tables.
         return Ok(());
     }
-    if metadata_state(tx, &relation, generation).await? == MetadataState::Obsolete {
+    if matches!(
+        metadata_state(tx, &relation, generation).await?,
+        MetadataState::Obsolete { .. }
+    ) {
         // Keep the namespace stable for ordinary openers and let the
         // schema initializer populate it under its own transaction.
         drop_postgres_tables(tx, schema).await?;

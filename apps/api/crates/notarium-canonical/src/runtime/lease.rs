@@ -20,6 +20,7 @@ struct Attempt {
     abandoned: Cancellation,
     shutdown: Cancellation,
     committing: AtomicBool,
+    postgres: bool,
 }
 
 impl Attempt {
@@ -47,18 +48,30 @@ impl Attempt {
     }
 
     fn interruption(&self, cancelled: bool) -> PortError {
-        let effect = if self.committing.load(Ordering::Acquire) {
-            CommitEffect::Unknown
+        let (effect, retry, idempotent) = if self.committing.load(Ordering::Acquire) {
+            if self.postgres {
+                // On PostgreSQL, if COMMIT succeeds remotely and the connection drops
+                // before the ack arrives, `PendingWriterEpochGuard` drops without
+                // granting the epoch locally, so retrying the same epoch fails with
+                // `InvalidState`; callers must re-read `active_epoch` instead.
+                (CommitEffect::Unknown, RetryAdvice::Never, false)
+            } else {
+                (CommitEffect::Unknown, RetryAdvice::RetrySameCommand, true)
+            }
         } else {
-            CommitEffect::NotCommitted
+            (
+                CommitEffect::NotCommitted,
+                RetryAdvice::RetrySameCommand,
+                true,
+            )
         };
         let failure = OperationalFailure::new(
             crate::codec::diagnostic_digest("advance_space_lease", "interrupted"),
             effect,
-            RetryAdvice::RetrySameCommand,
-            true,
+            retry,
+            idempotent,
         )
-        .expect("a retry specifies the same history and epoch");
+        .expect("interrupted lease failure invariants");
         if cancelled {
             PortError::Cancelled(failure)
         } else {
@@ -93,6 +106,7 @@ impl CanonicalStore {
             abandoned: Cancellation::default(),
             shutdown: self.inner.backup_shutdown.clone(),
             committing: AtomicBool::new(false),
+            postgres: matches!(&self.inner.sql, SqlDriverState::Postgres { .. }),
         });
         attempt.check()?;
         let _abandon = CancelOnDrop(attempt.abandoned.clone());
@@ -120,7 +134,6 @@ impl CanonicalStore {
             drop(turnover);
             match result {
                 Ok(true) => {
-                    store.inner.grant_writer_epoch(&scope.space_id, new_epoch);
                     if matches!(&store.inner.sql, SqlDriverState::Postgres { .. }) {
                         store
                             .inner
@@ -154,98 +167,9 @@ impl CanonicalStore {
             let _ = recovery.await;
         });
         register_cleanup_task(&self.inner, task);
-        result
-            .await
-            .map_err(|e| crate::codec::unknown_commit_outcome("lease_worker", e.to_string()))?
-    }
-
-    pub(crate) fn resume_deferred_projection_purges(&self) {
-        let store = self.clone();
-        let task = self.inner.backup_executor.spawn(async move {
-            let mut backoff = Duration::from_millis(50);
-            let recover = async {
-                loop {
-                    let retry = match store.recover_deferred_projection_purges().await {
-                        Ok(delay) => delay,
-                        Err(error) => {
-                            tracing::warn!(?error, "cannot scan pending projection purges");
-                            crate::blobs::retirement_worker::retry_after(&error)
-                        }
-                    };
-                    let Some(minimum) = retry else { break };
-                    tokio::time::sleep(backoff.max(minimum)).await;
-                    backoff = (backoff * 2).min(Duration::from_secs(5));
-                }
-            };
-            tokio::select! {
-                () = store.inner.backup_shutdown.cancelled() => {}
-                () = recover => {}
-            }
-        });
-        register_cleanup_task(&self.inner, task);
-    }
-
-    async fn recover_deferred_projection_purges(&self) -> Result<Option<Duration>, PortError> {
-        // Walk the Space primary key even across clean pages. A phase-index lookup
-        // per Space avoids traversing its completed purge history on registration.
-        const PAGE: &str = concat!(
-            "SELECT s.space_id, ",
-            include_str!("../domain/purge/has_pending.sql"),
-            " FROM spaces s WHERE s.space_id>$1 ORDER BY s.space_id LIMIT 64"
-        );
-        let mut after = String::new();
-        let mut retry = None;
-        loop {
-            let cursor = after.clone();
-            let page: Vec<(String, bool)> = self
-                .with_read_tx(move |tx| {
-                    Box::pin(async move {
-                        match tx {
-                            BackendConn::Sqlite(c) => {
-                                sqlx::query_as(PAGE).bind(cursor).fetch_all(&mut **c).await
-                            }
-                            BackendConn::Postgres(c) => {
-                                sqlx::query_as(PAGE).bind(cursor).fetch_all(&mut **c).await
-                            }
-                        }
-                        .map_err(|error| pg_read_error("projection_pending_purges", error))
-                    })
-                })
-                .await?;
-            if page.is_empty() {
-                return Ok(retry);
-            }
-            for (id, has_purges) in page {
-                after = id;
-                if !has_purges {
-                    continue;
-                }
-                let result = async {
-                    let space = self.read_space(&SpaceId::parse(&after)?).await?;
-                    if self
-                        .inner
-                        .check_writer_epoch(&space.scope.space_id, space.active_epoch)
-                        .is_ok()
-                    {
-                        // A concurrent takeover scan may already be returning "deferred".
-                        self.resume_pending_storage_for_space(
-                            &space.scope,
-                            space.active_epoch,
-                            RetirementRecovery::Online,
-                        )
-                        .await?;
-                    }
-                    Ok::<_, PortError>(())
-                }
-                .await;
-                if let Err(error) = result {
-                    tracing::warn!(?error, space_id=%after, "projection purge recovery remains pending");
-                    if let Some(minimum) = crate::blobs::retirement_worker::retry_after(&error) {
-                        retry = Some(retry.unwrap_or_default().max(minimum));
-                    }
-                }
-            }
-        }
+        result.await.map_err(|e| {
+            crate::codec::unknown_commit_non_idempotent("lease_worker", e.to_string())
+        })?
     }
 
     async fn lease_recovery(
@@ -325,14 +249,14 @@ impl CanonicalStore {
     ) -> Result<bool, PortError> {
         if let SqlDriverState::Postgres { pool, .. } = &self.inner.sql {
             let room_fences = &self.inner.room_fences;
-            let takeover_sync = {
+            let pg_step = {
                 let _gate = self.inner.writer()?.acquire_commit_read_guard().await;
                 let mut visibility = self
                     .inner
                     .live_visibility
                     .for_write(vec![scope.space_id.clone()])
                     .await;
-                let fenced = {
+                let tx_outcome = {
                     let mut connection = pool.acquire().await.map_err(|e| {
                         unavailable_retryable(
                             "pg_acquire_lease",
@@ -354,46 +278,115 @@ impl CanonicalStore {
                         .begin_with(sqlx::AssertSqlSafe(begin))
                         .await
                         .map_err(|e| internal_not_committed("pg_begin_lease", e.to_string()))?;
-                    let changed = self
+                    match self
                         .update_lease_rows(
                             &mut BackendConn::Postgres(&mut tx),
                             scope,
                             new_epoch,
                             &attempt,
                         )
-                        .await?;
-                    if !changed {
-                        tx.rollback().await.map_err(|e| {
-                            unavailable_retryable(
-                                "pg_end_lease_recheck",
-                                e.to_string(),
-                                Duration::from_millis(50),
+                        .await?
+                    {
+                        LeaseRowsOutcome::AlreadyOwned => {
+                            tx.rollback().await.map_err(|e| {
+                                unavailable_retryable(
+                                    "pg_end_lease_recheck",
+                                    e.to_string(),
+                                    Duration::from_millis(50),
+                                )
+                            })?;
+                            lease.complete();
+                            None
+                        }
+                        LeaseRowsOutcome::PendingLocalGrant(notify) => {
+                            tx.rollback().await.map_err(|e| {
+                                unavailable_retryable(
+                                    "pg_end_lease_pending_wait",
+                                    e.to_string(),
+                                    Duration::from_millis(50),
+                                )
+                            })?;
+                            lease.complete();
+                            Some(Err(notify))
+                        }
+                        LeaseRowsOutcome::Updated => {
+                            let fenced = crate::peers::list_fenced_collab_leases_tx(
+                                &mut BackendConn::Postgres(&mut tx),
+                                &scope.space_id,
+                                i64::MAX,
                             )
-                        })?;
-                        lease.complete();
-                        return Ok(false);
+                            .await?;
+                            attempt.submit()?;
+                            let pending_grant = self
+                                .inner
+                                .begin_pending_writer_epoch(&scope.space_id, new_epoch);
+                            visibility.committing();
+                            tx.commit().await.map_err(|e| {
+                                crate::codec::unknown_commit_non_idempotent(
+                                    "pg_commit_lease",
+                                    e.to_string(),
+                                )
+                            })?;
+                            lease.complete();
+                            Some(Ok((pending_grant, fenced)))
+                        }
                     }
-                    let fenced = crate::peers::list_fenced_collab_leases_tx(
-                        &mut BackendConn::Postgres(&mut tx),
-                        &scope.space_id,
-                        i64::MAX,
-                    )
-                    .await?;
-                    attempt.submit()?;
-                    visibility.committing();
-                    tx.commit().await.map_err(|e| {
-                        crate::codec::unknown_commit_outcome("pg_commit_lease", e.to_string())
-                    })?;
-                    lease.complete();
-                    fenced
                 };
-                // Capture all local and fenced slots AFTER releasing the PG
-                // connection (avoiding single-conn pool starvation) while STILL
-                // holding `_gate` and per-Space `visibility` so neither a local
-                // Space restore nor a concurrent `advance_space_lease` for a
-                // remote-restored incarnation can interleave before `space_sync`
-                // records `(sync_gen, inc, epoch)`.
-                room_fences.begin_space_takeover_sync(scope, new_epoch, fenced)
+                match tx_outcome {
+                    None => return Ok(false),
+                    Some(Err(notify)) => Err(notify),
+                    Some(Ok((pending_grant, fenced))) => {
+                        // Capture all local and fenced slots AFTER releasing the PG
+                        // connection (avoiding single-conn pool starvation) while STILL
+                        // holding `_gate` and per-Space `visibility` so neither a local
+                        // Space restore nor a concurrent `advance_space_lease` for a
+                        // remote-restored incarnation can interleave before `space_sync`
+                        // records `(sync_gen, inc, epoch)`.
+                        Ok((
+                            pending_grant,
+                            room_fences.begin_space_takeover_sync(scope, new_epoch, fenced),
+                        ))
+                    }
+                }
+            };
+            let (pending_grant, takeover_sync) = match pg_step {
+                Ok(updated) => updated,
+                Err(notify) => {
+                    // A same-pod `advance_space_lease` already committed `new_epoch`
+                    // in PostgreSQL and is finishing `takeover_sync`. Wait outside
+                    // `_gate`, `visibility`, and the PG pool so retries honoring
+                    // `RetryAdvice::RetrySameCommand` resolve idempotently.
+                    loop {
+                        let notified = notify.notified();
+                        tokio::pin!(notified);
+                        notified.as_mut().enable();
+                        match self
+                            .inner
+                            .classify_writer_epoch_for_read(&scope.space_id, new_epoch)
+                        {
+                            crate::runtime::WriterReadGuard::PendingLocalGrant(_) => {}
+                            crate::runtime::WriterReadGuard::Owned => {
+                                attempt.check()?;
+                                return Ok(false);
+                            }
+                            crate::runtime::WriterReadGuard::StaleSnapshot
+                            | crate::runtime::WriterReadGuard::NotOwner => {
+                                attempt.check()?;
+                                return Err(DomainError::validation(
+                                    ValidationReason::InvalidState,
+                                )
+                                .into());
+                            }
+                        }
+                        #[cfg(feature = "test-support")]
+                        let _waiter_guard = self.inner.track_pending_writer_waiter();
+                        tokio::select! {
+                            biased;
+                            err = attempt.stopped() => return Err(err),
+                            () = notified => {}
+                        }
+                    }
+                }
             };
             // Lock and update each captured slot AFTER releasing `_gate` so
             // waiting on an in-flight local room fence never blocks safe points.
@@ -410,18 +403,23 @@ impl CanonicalStore {
                     );
                 }
             }
+            pending_grant.grant_and_finish();
             return Ok(true);
         }
         let scope = scope.clone();
         let space = scope.space_id.clone();
         let store = self.clone();
         self.with_visibility_write_tx(
+            Some(space.clone()),
             Some(space),
             move |tx| {
                 Box::pin(async move {
-                    let changed = store
-                        .update_lease_rows(tx, &scope, new_epoch, &attempt)
-                        .await?;
+                    let changed = matches!(
+                        store
+                            .update_lease_rows(tx, &scope, new_epoch, &attempt)
+                            .await?,
+                        LeaseRowsOutcome::Updated
+                    );
                     if changed {
                         attempt.submit()?;
                     }
@@ -439,19 +437,27 @@ impl CanonicalStore {
         scope: &HistoryScope,
         new_epoch: LeaseEpoch,
         attempt: &Attempt,
-    ) -> Result<bool, PortError> {
+    ) -> Result<LeaseRowsOutcome, PortError> {
         let current = load_space_record_for_update_opt(tx, &scope.space_id)
             .await?
             .ok_or(DomainError::ResourceNotFound)?;
         current.scope.check(scope)?;
-        if new_epoch == current.active_epoch
-            && self
+        if new_epoch == current.active_epoch {
+            match self
                 .inner
-                .check_writer_epoch(&scope.space_id, new_epoch)
-                .is_ok()
-        {
-            attempt.check()?;
-            return Ok(false);
+                .classify_writer_epoch_for_read(&scope.space_id, new_epoch)
+            {
+                crate::runtime::WriterReadGuard::Owned => {
+                    attempt.check()?;
+                    return Ok(LeaseRowsOutcome::AlreadyOwned);
+                }
+                crate::runtime::WriterReadGuard::PendingLocalGrant(notify) => {
+                    attempt.check()?;
+                    return Ok(LeaseRowsOutcome::PendingLocalGrant(notify));
+                }
+                crate::runtime::WriterReadGuard::StaleSnapshot
+                | crate::runtime::WriterReadGuard::NotOwner => {}
+            }
         }
         if new_epoch <= current.active_epoch {
             return Err(DomainError::validation(ValidationReason::InvalidState).into());
@@ -486,6 +492,12 @@ impl CanonicalStore {
         if tx.is_postgres() {
             crate::peers::fence_rooms_on_takeover_tx(tx, scope).await?;
         }
-        Ok(true)
+        Ok(LeaseRowsOutcome::Updated)
     }
+}
+
+enum LeaseRowsOutcome {
+    Updated,
+    AlreadyOwned,
+    PendingLocalGrant(Arc<tokio::sync::Notify>),
 }

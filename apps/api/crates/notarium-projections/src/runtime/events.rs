@@ -1,6 +1,6 @@
 use std::{
     collections::BTreeSet,
-    sync::{Arc, Mutex, Weak, atomic::Ordering},
+    sync::{Arc, Mutex, Weak},
 };
 
 use notarium_canonical::{
@@ -10,26 +10,26 @@ use notarium_canonical::{
 };
 use notarium_core::{
     DomainError,
-    auth::{ChatAudience, SpaceLifecycle},
+    auth::{ChatAudience, PendingTaint, SpaceKind, SpaceLifecycle},
     classes::DocClass,
     error::{PortError, ValidationReason},
     ids::{NoteId, ProjectionGeneration, SpaceSeq},
     model::{HistoryScope, Lifecycle},
     ports::{
         BoardDelta, CallBudget, Cancellation, Change, ChangeKind, ChangeRead, ChangeReadResult,
-        CommandSeqRange, ContentJobKind, EntityId, EventBusPort, MaintenanceContext, PageLimit,
-        PortFuture, PortStream, ServicePurpose, SpaceContext, SpaceEvent, SpaceEventKind,
+        CommandSeqRange, ContentJobKind, ContentJobPort, EntityId, EventBusPort,
+        MaintenanceContext, PageLimit, PortFuture, PortStream, ServicePurpose, SpaceContext,
+        SpaceEvent, SpaceEventKind,
     },
     receipt::{ChangeCursor, MutationEffect},
 };
-use tokio::sync::{RwLockReadGuard, broadcast, watch};
-
-use crate::query::entry_folder;
+use tokio::sync::{broadcast, watch};
 
 use super::{
-    ProjectionEngine, PublishedCut, SpaceSlot, apply,
+    DeliveryAdmission, DeliveryGuard, ProjectionEngine, PublishedCut, SpaceSlot, apply,
     board_events::{
-        BoardAudience, BoardNotice, BoardNoticePayload, MAX_BOARD_EVENT_ITEMS, ScrubbableBoardDelta,
+        BoardAudience, BoardNotice, BoardNoticeData, BoardNoticePayload, MAX_BOARD_EVENT_ITEMS,
+        ScrubbableBoardNotice,
     },
 };
 
@@ -267,21 +267,52 @@ impl EventBusPort for SpaceEventBus {
             let engine = self.running()?;
             let seq = after.check(ctx.scope())?;
             let scope = ctx.scope();
+            if !ctx.auth().spaces().contains_key(&scope.space_id) {
+                return Err(DomainError::ResourceNotFound.into());
+            }
             // Verify slot existence before inserting a SpaceEventChannel so
             // invalid or unauthorized Space IDs never allocate phantom channels.
+            // Never hold `engine.publication.read()` across `.await` of canonical
+            // fence admission, so generation rotation cannot starve readers.
             let activation = engine.activation.subscribe();
-            let current_generation = engine.generation.load_full();
-            let generation = current_generation.store.generation();
-            let _admission = engine.current_admission(generation)?;
-            let slot = current_generation
-                .slot(&scope.space_id)
-                .ok_or_else(|| DomainError::validation(ValidationReason::NotReady))?;
+            let generation = {
+                let current_generation = engine.generation.load_full();
+                let generation = current_generation.store.generation();
+                let _pre = engine.admit_delivery(DeliveryAdmission::Generation(generation))?;
+                let _slot = current_generation
+                    .slot(&scope.space_id)
+                    .ok_or_else(|| DomainError::validation(ValidationReason::NotReady))?;
+                generation
+            };
             // Register on the verified Space channel before reading the live
             // permit so any concurrent event published during admission is queued.
             let recv = engine.subscribe_space_events(&scope.space_id);
-            let permit = engine.live_handle(scope)?.try_read()?;
-            authorize_subscription(&ctx, &permit, seq)?;
+            let fence = engine.canonical.live_visibility_fence();
+            let permit = engine
+                .await_admission(fence.read_verified_for_projection(scope, &ctx.budget))
+                .await?;
+            let _admission = engine.admit_delivery(DeliveryAdmission::Generation(generation))?;
+            // Re-load the slot AFTER `read_verified_for_projection` so a Space
+            // restore (`I1 -> I2`) in the same generation cannot attach the
+            // already-cancelled `slot_I1.history_ended` to a live `(S, I2)` stream.
+            let history_ended = {
+                let current_generation = engine.generation.load_full();
+                let slot = current_generation
+                    .slot(&scope.space_id)
+                    .ok_or_else(|| DomainError::validation(ValidationReason::NotReady))?;
+                if slot.is_detached()
+                    || slot.scope.get() != Some(scope)
+                    || slot
+                        .cut
+                        .load_full()
+                        .is_some_and(|cut| cut.cut.scope != *scope)
+                {
+                    return Err(DomainError::validation(ValidationReason::NotReady).into());
+                }
+                slot.history_ended.clone()
+            };
             let initial = admitted_seq(&engine, scope);
+            authorize_subscription(&ctx, &permit, seq)?;
             let pending = match initial {
                 Some(projected) if projected > seq => Some(PendingEvent::Initial(projected)),
                 Some(_) => None,
@@ -294,7 +325,7 @@ impl EventBusPort for SpaceEventBus {
                 ctx,
                 recv,
                 activation,
-                history_ended: slot.history_ended.clone(),
+                history_ended,
                 stopped: engine.stopped.clone(),
                 terminal: false,
                 generation,
@@ -359,12 +390,15 @@ impl EventStream {
             let Some(engine) = self.engine.upgrade() else {
                 return Ok(None);
             };
+            if engine.admissions_permanently_closed() {
+                return Err(DomainError::validation(ValidationReason::NotReady).into());
+            }
             if engine.generation.load().store.generation() != self.generation {
                 let history_ended = self.history_ended.clone();
                 return tokio::select! {
                     biased;
                     _ = history_ended.cancelled() => Ok(Some(self.finish_history())),
-                    event = self.rebind_generation(&engine) => event.map(Some),
+                    event = engine.await_admission(self.rebind_generation(&engine)) => event.map(Some),
                 };
             }
             if let Some(pending) = &mut self.pending {
@@ -425,9 +459,19 @@ impl EventStream {
                 let Some(verified) = result? else {
                     continue;
                 };
+                verified.change_taint.commit(self.ctx.auth());
                 let seq = verified.seq;
                 let kind = verified.kind;
-                self.delivered = self.delivered.max(seq);
+                // Only sequential Change / Resync events certify that all changes up to `seq`
+                // were delivered. Out-of-band Job / Lifecycle / GraphSettled / Board notices
+                // can carry a canonical head ahead of the projector and must never skip
+                // intervening `Changed` events.
+                if matches!(
+                    kind,
+                    SpaceEventKind::Changed(_) | SpaceEventKind::ResyncRequired
+                ) {
+                    self.delivered = self.delivered.max(seq);
+                }
                 if matches!(kind, SpaceEventKind::ResyncRequired) {
                     self.floor = self.floor.max(verified.floor);
                 }
@@ -457,6 +501,9 @@ impl EventStream {
             let Some(engine) = self.engine.upgrade() else {
                 return Ok(None);
             };
+            if engine.admissions_permanently_closed() {
+                return Err(DomainError::validation(ValidationReason::NotReady).into());
+            }
             if engine.generation.load().store.generation() != self.generation {
                 continue;
             }
@@ -472,14 +519,10 @@ impl EventStream {
                     if event_scope != *scope || generation != self.generation {
                         continue;
                     }
-                    let Some(event) = event.clone_event() else {
+                    let Some(peeked) = event.clone_event() else {
                         if scrubbable && seq >= self.delivered && seq > self.floor {
                             let target = engine.erasure_floor(&event_scope).max(seq);
-                            self.pending = Some(PendingEvent::Space(SpaceEvent {
-                                scope: event_scope,
-                                seq: target,
-                                kind: SpaceEventKind::ResyncRequired,
-                            }));
+                            self.pending = Some(PendingEvent::ResyncRequired(target));
                         }
                         continue;
                     };
@@ -487,19 +530,28 @@ impl EventStream {
                     // settlement, content job notices and Space lifecycle
                     // transitions can arrive at the current floor sequence.
                     let same_seq_allowed = matches!(
-                        event.kind,
+                        peeked.kind,
                         SpaceEventKind::GraphSettled { .. }
                             | SpaceEventKind::Job(_)
                             | SpaceEventKind::Lifecycle(_)
                     );
-                    if !matches!(event.kind, SpaceEventKind::ResyncRequired)
-                        && (event.seq < self.delivered
-                            || (event.seq <= self.floor && !same_seq_allowed)
-                            || matches!(event.kind, SpaceEventKind::GraphSettled { generation } if generation != self.generation))
+                    if !matches!(peeked.kind, SpaceEventKind::ResyncRequired)
+                        && (peeked.seq < self.delivered
+                            || (peeked.seq <= self.floor && !same_seq_allowed)
+                            || matches!(peeked.kind, SpaceEventKind::GraphSettled { generation } if generation != self.generation))
                     {
                         continue;
                     }
-                    self.pending = Some(PendingEvent::Space(event));
+                    if matches!(peeked.kind, SpaceEventKind::ResyncRequired) {
+                        self.pending = Some(PendingEvent::ResyncRequired(peeked.seq));
+                    } else {
+                        self.pending = Some(PendingEvent::Space {
+                            scope: event_scope,
+                            seq,
+                            scrubbable,
+                            event,
+                        });
+                    }
                 }
                 Ok(QueuedEvent::Board(notice)) => {
                     if notice.scope != *scope
@@ -548,14 +600,14 @@ impl EventStream {
                     {
                         continue;
                     }
-                    self.pending = Some(PendingEvent::Command(PendingCommandRefresh {
+                    self.pending = Some(PendingEvent::Command(Box::new(PendingCommandRefresh {
                         range,
                         after: SpaceSeq::new(range.first_seq.get() - 1)?,
                         proof: None,
                         page_limit: PageLimit::new(64)?,
                         page_in_flight: false,
                         direct,
-                    }));
+                    })));
                     continue;
                 }
                 Err(broadcast::error::RecvError::Closed) => return Ok(None),
@@ -580,6 +632,9 @@ impl EventStream {
             }
             result = tokio::time::timeout(budget.remaining, async {
                 loop {
+                    if engine.admissions_permanently_closed() {
+                        return Err(DomainError::validation(ValidationReason::NotReady).into());
+                    }
                     let scope = self.ctx.scope();
                     if let Err(error) = engine.canonical.live_visibility_fence().space(scope)
                         && apply::is_history_mismatch(&error)
@@ -589,13 +644,15 @@ impl EventStream {
                     let target = engine.generation.load_full();
                     let Some(slot) = target.slot(&scope.space_id) else {
                         let slot_added = target.slot_added.notified();
-                        engine.discovery.notify_one();
+                        tokio::pin!(slot_added);
+                        slot_added.as_mut().enable();
+                        engine.notify_discovery();
                         if target.slot(&scope.space_id).is_some() {
                             continue;
                         }
                         tokio::select! {
                             biased;
-                            _ = slot_added => {}
+                            _ = &mut slot_added => {}
                             _ = activation.changed() => {}
                         }
                         continue;
@@ -659,17 +716,19 @@ impl EventStream {
         let Some(permit) = rebind_permit(&cut, budget, activation, &mut progress).await? else {
             return Ok(None);
         };
-        let Ok(_admission) = engine.current_admission(generation) else {
+        let Ok(_admission) = engine.admit_delivery(DeliveryAdmission::Generation(generation))
+        else {
             drop(permit);
             wait_event_publication(engine, generation).await?;
             return Ok(None);
         };
-        authorize_entry(&self.ctx, &permit)?;
-        // Rebind can race with withdrawal of a failed mmap.
-        // A live owner permit alone does not prove this cut can serve reads.
-        if !still_admitted() {
+        can_view_entry(&self.ctx, &permit)?;
+        // A failed mmap can withdraw the cut. Redaction leaves the same
+        // lookup in place but raises the floor while we wait for this permit.
+        if !still_admitted() || cut.cut.projected_seq < permit.required_erasure_seq() {
             return Ok(None);
         }
+        authorize_entry(&self.ctx, &permit)?;
         let projected = cut.cut.projected_seq;
         // Restricted subscribers keep their previously delivered sequence so
         // generation rotation never discloses global write counts in hidden
@@ -756,44 +815,26 @@ fn authorize_subscription(
     permit: &LiveReadPermit,
     seq: SpaceSeq,
 ) -> Result<(), PortError> {
-    authorize_entry(ctx, permit)?;
-    if seq > permit.head() {
-        return Err(DomainError::validation(ValidationReason::InvalidCutoff).into());
-    }
-    Ok(())
+    can_view_entry(ctx, permit)?;
+    let boundary = ctx.auth().check_space_boundary(permit.space())?;
+    let outcome = if seq > permit.head() {
+        Err(DomainError::validation(ValidationReason::InvalidCutoff).into())
+    } else {
+        Ok(())
+    };
+    boundary.finish_boundary(ctx.auth(), outcome)
 }
 
 pub(super) fn authorize_entry(
     ctx: &SpaceContext,
     permit: &LiveReadPermit,
 ) -> Result<(), PortError> {
-    let grant = ctx
-        .auth()
-        .spaces()
-        .get(&ctx.scope().space_id)
-        .ok_or(DomainError::ResourceNotFound)?;
-    super::read::authorize_entry(
-        permit,
-        ctx,
-        entry_folder(grant, permit.root_folder_id(), None),
-    )
+    super::read::authorize_space_entry(permit, ctx, permit.root_folder_id(), true)
 }
 
 /// Read-only entry check that never mutates shared branch taint.
 fn can_view_entry(ctx: &SpaceContext, permit: &LiveReadPermit) -> Result<(), PortError> {
-    ctx.check_current(permit.scope())?;
-    let grant = ctx
-        .auth()
-        .spaces()
-        .get(&ctx.scope().space_id)
-        .ok_or(DomainError::ResourceNotFound)?;
-    let folder = entry_folder(grant, permit.root_folder_id(), None);
-    let facts = permit
-        .folder_facts(folder)
-        .ok_or(DomainError::ResourceNotFound)?;
-    ctx.auth()
-        .can_view_folder(permit.space(), folder, &facts.ancestor_folders)?;
-    Ok(())
+    super::read::can_view_space_entry(permit, ctx, permit.root_folder_id(), true)
 }
 
 /// Lifecycle closing/archiving notices must remain deliverable even after
@@ -806,6 +847,10 @@ fn can_view_lifecycle_entry(ctx: &SpaceContext, permit: &LiveReadPermit) -> Resu
         .get(&ctx.scope().space_id)
         .ok_or(DomainError::ResourceNotFound)?;
     if grant.read_classes.is_empty() {
+        return Err(DomainError::ResourceNotFound.into());
+    }
+    if permit.space().kind == SpaceKind::Instance && !grant.read_classes.contains(&DocClass::Skill)
+    {
         return Err(DomainError::ResourceNotFound.into());
     }
     if let Some(root) = &grant.project_root {
@@ -850,7 +895,7 @@ fn can_confirm_change_at_current_head(
                 .can_view_folder(permit.space(), folder, &facts.ancestor_folders)
                 .is_ok()
         })),
-        EntityId::Ability(_) | EntityId::Thread(_) | EntityId::Job(_) => Ok(false),
+        EntityId::Thread(_) | EntityId::Job(_) => Ok(false),
     }
 }
 
@@ -873,18 +918,21 @@ async fn publish_board(
         })??,
     };
     if let Some(definition) = definition {
+        let payload = if delta.groups.len() + delta.ranks.len() < MAX_BOARD_EVENT_ITEMS {
+            BoardNoticePayload::Published(delta.clone())
+        } else {
+            BoardNoticePayload::ResyncOnly
+        };
         engine.emit_board(BoardNotice {
-            scope: delta.scope.clone(),
+            scope: delta.scope,
             seq: delta.seq,
             generation: cut.cut.generation,
-            view: delta.view.clone(),
-            source: Arc::new(definition.source),
-            affected: Arc::from([]),
-            payload: if delta.groups.len() + delta.ranks.len() < MAX_BOARD_EVENT_ITEMS {
-                BoardNoticePayload::Published(ScrubbableBoardDelta::new(delta))
-            } else {
-                BoardNoticePayload::ResyncOnly
-            },
+            data: ScrubbableBoardNotice::new(BoardNoticeData {
+                view: delta.view,
+                source: Arc::new(definition.source),
+                affected: Arc::from([]),
+                payload,
+            }),
         });
     }
     Ok(())
@@ -894,17 +942,30 @@ struct EventDelivery<'engine> {
     seq: SpaceSeq,
     floor: SpaceSeq,
     kind: SpaceEventKind,
-    _permit: Option<LiveReadPermit>,
-    _admission: RwLockReadGuard<'engine, ()>,
+    permit: LiveReadPermit,
+    change_taint: PendingTaint,
+    _admission: DeliveryGuard<'engine>,
+}
+
+impl EventDelivery<'_> {
+    fn discard(self) {
+        self.change_taint.discard();
+    }
 }
 
 enum PendingEvent {
     Initial(SpaceSeq),
     AwaitInitialCut(SpaceSeq),
     RecoveryReady(SpaceSeq),
+    ResyncRequired(SpaceSeq),
     Board(BoardNotice),
-    Command(PendingCommandRefresh),
-    Space(SpaceEvent),
+    Command(Box<PendingCommandRefresh>),
+    Space {
+        scope: HistoryScope,
+        seq: SpaceSeq,
+        scrubbable: bool,
+        event: ScrubbableSpaceEvent,
+    },
     Lagged,
 }
 
@@ -941,6 +1002,53 @@ async fn pending_delivery<'engine>(
     delivered: SpaceSeq,
     pending: &mut PendingEvent,
 ) -> Result<Option<EventDelivery<'engine>>, PortError> {
+    loop {
+        let Some(delivery) = prepare_delivery(engine, ctx, generation, delivered, pending).await?
+        else {
+            return Ok(None);
+        };
+        if matches!(delivery.kind, SpaceEventKind::ResyncRequired) {
+            // A redaction can raise the live floor without replacing the lookup.
+            // Only initial sync and recovery promise a specific projected cut.
+            // An external transport cursor may still be ahead of projection.
+            let through = match pending {
+                PendingEvent::Initial(seq) | PendingEvent::RecoveryReady(seq) => *seq,
+                _ => SpaceSeq::ZERO,
+            };
+            let required = through.max(delivery.permit.required_erasure_seq());
+            if admitted_seq(engine, ctx.scope()).is_none_or(|seq| seq < required) {
+                // Release both gates before waiting. Recompute the event and
+                // its authority under the original receive deadline.
+                delivery.discard();
+                let cut = engine
+                    .wait_for_cut(ctx.scope(), required, &ctx.budget, ctx.budget.remaining)
+                    .await?;
+                if cut.cut.generation != generation {
+                    return Ok(None);
+                }
+                continue;
+            }
+        }
+        if matches!(
+            delivery.kind,
+            SpaceEventKind::Lifecycle(SpaceLifecycle::Closing | SpaceLifecycle::Archived)
+        ) && delivery.permit.space().lifecycle != SpaceLifecycle::Active
+        {
+            can_view_lifecycle_entry(ctx, &delivery.permit)?;
+        } else {
+            authorize_entry(ctx, &delivery.permit)?;
+        }
+        return Ok(Some(delivery));
+    }
+}
+
+async fn prepare_delivery<'engine>(
+    engine: &'engine ProjectionEngine,
+    ctx: &SpaceContext,
+    generation: ProjectionGeneration,
+    delivered: SpaceSeq,
+    pending: &mut PendingEvent,
+) -> Result<Option<EventDelivery<'engine>>, PortError> {
     match pending {
         PendingEvent::Initial(through) => {
             initial_refresh(engine, ctx, generation, delivered, *through).await
@@ -966,11 +1074,28 @@ async fn pending_delivery<'engine>(
             *pending = PendingEvent::Initial(seq);
             initial_refresh(engine, ctx, generation, delivered, seq).await
         }
-        PendingEvent::Space(event) if matches!(event.kind, SpaceEventKind::ResyncRequired) => {
-            transport_refresh(engine, ctx, generation, delivered, Some(event.seq)).await
+        PendingEvent::ResyncRequired(seq) => {
+            transport_refresh(engine, ctx, generation, delivered, Some(*seq)).await
         }
-        PendingEvent::Space(event) => {
-            space_delivery(engine, ctx, generation, delivered, event).await
+        PendingEvent::Space {
+            scope,
+            seq,
+            scrubbable,
+            event,
+        } => {
+            let Some(live) = event.clone_event() else {
+                return if *scrubbable {
+                    let target = engine.erasure_floor(scope).max(*seq);
+                    transport_refresh(engine, ctx, generation, delivered, Some(target)).await
+                } else {
+                    Ok(None)
+                };
+            };
+            if matches!(live.kind, SpaceEventKind::ResyncRequired) {
+                transport_refresh(engine, ctx, generation, delivered, Some(live.seq)).await
+            } else {
+                space_delivery(engine, ctx, generation, delivered, &live).await
+            }
         }
         PendingEvent::Lagged => transport_refresh(engine, ctx, generation, delivered, None).await,
         PendingEvent::Board(notice) => board_delivery(engine, ctx, delivered, notice).await,
@@ -1010,13 +1135,19 @@ async fn wait_event_publication(
 ) -> Result<bool, PortError> {
     let mut activation = engine.activation.subscribe();
     loop {
+        if engine.admissions_permanently_closed() {
+            return Err(DomainError::validation(ValidationReason::NotReady).into());
+        }
         // An aborted handoff can reopen the same generation. Do not hold a
         // canonical permit while waiting for the publication lock or activation.
         let publication = engine.publication.read().await;
+        if engine.admissions_permanently_closed() {
+            return Err(DomainError::validation(ValidationReason::NotReady).into());
+        }
         if engine.generation.load().store.generation() != generation {
             return Ok(false);
         }
-        if !engine.publication_closed.load(Ordering::Acquire) {
+        if engine.is_publication_serving() {
             return Ok(true);
         }
         drop(publication);
@@ -1039,7 +1170,11 @@ fn admitted_seq(engine: &ProjectionEngine, scope: &HistoryScope) -> Option<Space
 }
 
 fn has_full_space_access(ctx: &SpaceContext) -> bool {
-    ctx.auth()
+    !matches!(
+        ctx.auth().kind(),
+        notarium_core::auth::PrincipalKind::Keeper(_)
+    ) && ctx
+        .auth()
         .spaces()
         .get(&ctx.scope().space_id)
         .is_some_and(|grant| grant.project_root.is_none() && grant.read_classes == DocClass::all())
@@ -1061,7 +1196,7 @@ async fn space_delivery<'engine>(
     );
     let mut head_retries = 0usize;
     while wait_event_publication(engine, generation).await? {
-        let live = engine.live_handle(ctx.scope())?;
+        let live = engine.live_handle_async(ctx.scope(), &ctx.budget).await?;
         let mut permit = live.read(&ctx.budget).await?;
         if lifecycle_closing {
             can_view_lifecycle_entry(ctx, &permit)?;
@@ -1072,6 +1207,7 @@ async fn space_delivery<'engine>(
             return Ok(None);
         }
 
+        let mut pending_change_taint = PendingTaint::CLEAN;
         let kind = if let SpaceEventKind::Changed(change) = &event.kind {
             let floor = engine.erasure_floor(&event.scope);
             if event.seq <= floor {
@@ -1099,7 +1235,7 @@ async fn space_delivery<'engine>(
                     .await?;
                 permit = live.read(&ctx.budget).await?;
                 can_view_entry(ctx, &permit)?;
-                let Some(change) = visible else {
+                let Some((change, change_taint)) = visible else {
                     if permit.head() != head && head_retries < MAX_HEAD_RETRIES {
                         head_retries += 1;
                         continue;
@@ -1109,31 +1245,54 @@ async fn space_delivery<'engine>(
                 if permit.head() != head {
                     head_retries += 1;
                     if head_retries < MAX_HEAD_RETRIES {
+                        change_taint.discard();
                         continue;
                     }
                     if can_confirm_change_at_current_head(ctx, &permit, &change)? {
+                        pending_change_taint = change_taint;
                         SpaceEventKind::ResyncRequired
                     } else {
+                        change_taint.discard();
                         return Ok(None);
                     }
                 } else {
+                    pending_change_taint = change_taint;
                     SpaceEventKind::Changed(change)
                 }
             }
         } else {
             if let SpaceEventKind::Job(job) = &event.kind {
-                let floor = engine.erasure_floor(&event.scope);
-                if event.seq <= floor {
-                    drop(permit);
-                    let target = floor.max(event.seq);
-                    return transport_refresh(engine, ctx, generation, delivered, Some(target))
-                        .await;
+                if ctx
+                    .auth()
+                    .can_view_job_kind(permit.space(), &job.kind)
+                    .is_err()
+                {
+                    return Ok(None);
                 }
-                let Some(grant) = ctx.auth().spaces().get(&event.scope.space_id) else {
-                    return Ok(None);
-                };
-                if grant.project_root.is_some() {
-                    return Ok(None);
+                if !has_full_space_access(ctx) {
+                    let staged_ctx = ctx.with_staged_taint();
+                    drop(permit);
+                    let visible = match engine.canonical().get_job(staged_ctx, job.id.clone()).await
+                    {
+                        Ok(_) => true,
+                        Err(PortError::Domain(DomainError::ResourceNotFound)) => false,
+                        Err(err) => return Err(err),
+                    };
+                    if !visible {
+                        return Ok(None);
+                    }
+                    permit = live.read(&ctx.budget).await?;
+                    can_view_entry(ctx, &permit)?;
+                    if event.seq > permit.head() {
+                        return Ok(None);
+                    }
+                    if ctx
+                        .auth()
+                        .can_view_job_kind(permit.space(), &job.kind)
+                        .is_err()
+                    {
+                        return Ok(None);
+                    }
                 }
                 if let ContentJobKind::Export { notes, .. } = &job.kind {
                     for note in notes {
@@ -1142,27 +1301,33 @@ async fn space_delivery<'engine>(
                         }
                     }
                 }
+                let floor = engine.erasure_floor(&event.scope);
+                if event.seq <= floor {
+                    drop(permit);
+                    let target = floor.max(event.seq);
+                    return transport_refresh(engine, ctx, generation, delivered, Some(target))
+                        .await;
+                }
             }
             event.kind.clone()
         };
-        let Ok(admission) = engine.current_admission(generation) else {
+        let Ok(admission) = engine.admit_delivery(DeliveryAdmission::Generation(generation)) else {
+            pending_change_taint.discard();
             continue;
         };
-        // Only record cross-space branch taint once the full event is admitted.
-        if lifecycle_closing {
-            if permit.space().lifecycle == SpaceLifecycle::Active {
-                authorize_entry(ctx, &permit)?;
-            } else {
-                can_view_lifecycle_entry(ctx, &permit)?;
-            }
+        let seq = if matches!(kind, SpaceEventKind::Lifecycle(_) | SpaceEventKind::Job(_))
+            && !has_full_space_access(ctx)
+        {
+            delivered
         } else {
-            authorize_entry(ctx, &permit)?;
-        }
+            event.seq
+        };
         return Ok(Some(EventDelivery {
-            seq: event.seq,
+            seq,
             floor: event.seq,
             kind,
-            _permit: Some(permit),
+            permit,
+            change_taint: pending_change_taint,
             _admission: admission,
         }));
     }
@@ -1177,29 +1342,20 @@ async fn transport_refresh<'engine>(
     requested: Option<SpaceSeq>,
 ) -> Result<Option<EventDelivery<'engine>>, PortError> {
     while wait_event_publication(engine, generation).await? {
-        let permit = if requested.is_none() {
-            Some(engine.live_handle(ctx.scope())?.read(&ctx.budget).await?)
-        } else {
-            // A history reset can invalidate the old live scope entirely.
-            // In that case only the previously delivered cursor may be reused.
-            engine
-                .live_handle(ctx.scope())
-                .and_then(|live| live.try_read())
-                .ok()
-        };
-        if let Some(permit) = &permit {
-            authorize_entry(ctx, permit)?;
-        }
-        let Ok(admission) = engine.current_admission(generation) else {
+        let permit = engine
+            .live_handle_async(ctx.scope(), &ctx.budget)
+            .await?
+            .read(&ctx.budget)
+            .await?;
+        can_view_entry(ctx, &permit)?;
+        let Ok(admission) = engine.admit_delivery(DeliveryAdmission::Generation(generation)) else {
             continue;
         };
         // A transport notification may lead projection. Refreshing at a newer
         // canonical cursor would suppress the delivery when its cut catches up.
         let projected = admitted_seq(engine, ctx.scope()).unwrap_or(delivered);
         let floor = match requested {
-            Some(seq) => permit
-                .as_ref()
-                .map_or(delivered, |live| seq.min(live.head()).min(projected)),
+            Some(seq) => seq.min(permit.head()).min(projected),
             None => projected,
         }
         .max(delivered);
@@ -1212,7 +1368,8 @@ async fn transport_refresh<'engine>(
             seq,
             floor,
             kind: SpaceEventKind::ResyncRequired,
-            _permit: permit,
+            permit,
+            change_taint: PendingTaint::CLEAN,
             _admission: admission,
         }));
     }
@@ -1236,24 +1393,24 @@ async fn direct_refresh<'engine>(
                 return Ok(None);
             }
         }
-        let permit = engine.live_handle(ctx.scope())?.read(&ctx.budget).await?;
-        authorize_entry(ctx, &permit)?;
+        let permit = engine
+            .live_handle_async(ctx.scope(), &ctx.budget)
+            .await?
+            .read(&ctx.budget)
+            .await?;
+        can_view_entry(ctx, &permit)?;
         if seq > permit.head() {
             return Ok(None);
         }
-        let Ok(admission) = engine.current_admission(generation) else {
+        let Ok(admission) = engine.admit_delivery(DeliveryAdmission::Generation(generation)) else {
             continue;
         };
-        if ready_through.is_some_and(|through| {
-            admitted_seq(engine, ctx.scope()).is_none_or(|projected| projected < through)
-        }) {
-            continue;
-        }
         return Ok(Some(EventDelivery {
             seq,
             floor: floor.max(seq),
             kind: SpaceEventKind::ResyncRequired,
-            _permit: Some(permit),
+            permit,
+            change_taint: PendingTaint::CLEAN,
             _admission: admission,
         }));
     }
@@ -1269,7 +1426,7 @@ async fn command_refresh<'engine>(
     let mut head_retries = 0usize;
     while wait_event_publication(engine, generation).await? {
         if let Some(proof) = &command.proof {
-            let live = engine.live_handle(ctx.scope())?;
+            let live = engine.live_handle_async(ctx.scope(), &ctx.budget).await?;
             let head = {
                 let permit = live.read(&ctx.budget).await?;
                 can_view_entry(ctx, &permit)?;
@@ -1288,33 +1445,37 @@ async fn command_refresh<'engine>(
                 .await?;
             let permit = live.read(&ctx.budget).await?;
             can_view_entry(ctx, &permit)?;
-            if visible.is_none() {
+            let Some((_change, change_taint)) = visible else {
                 if permit.head() != head && head_retries < MAX_HEAD_RETRIES {
                     head_retries += 1;
                     continue;
                 }
                 command.proof = None;
                 continue;
-            }
+            };
             if permit.head() != head {
                 head_retries += 1;
                 if head_retries < MAX_HEAD_RETRIES {
+                    change_taint.discard();
                     continue;
                 }
                 if !can_confirm_change_at_current_head(ctx, &permit, proof)? {
+                    change_taint.discard();
                     command.proof = None;
                     return Ok(None);
                 }
             }
-            let Ok(admission) = engine.current_admission(generation) else {
+            let Ok(admission) = engine.admit_delivery(DeliveryAdmission::Generation(generation))
+            else {
+                change_taint.discard();
                 continue;
             };
-            authorize_entry(ctx, &permit)?;
             return Ok(Some(EventDelivery {
                 seq: command.range.last_seq,
                 floor: command.range.last_seq,
                 kind: SpaceEventKind::ResyncRequired,
-                _permit: Some(permit),
+                permit,
+                change_taint,
                 _admission: admission,
             }));
         }
@@ -1349,7 +1510,7 @@ async fn scan_command_changes(
     let ChangeReadResult::Log(page) = engine
         .canonical()
         .read_changes(
-            ctx.clone(),
+            ctx.with_staged_taint(),
             ChangeRead::Log {
                 after,
                 through: span.last_seq,
@@ -1425,32 +1586,44 @@ async fn board_delivery<'engine>(
     notice: &mut BoardNotice,
 ) -> Result<Option<EventDelivery<'engine>>, PortError> {
     let mut head_retries = 0usize;
+    let mut resync_only = false;
     loop {
         if !wait_event_publication(engine, notice.generation).await? {
             return Ok(None);
         }
         let early_floor = engine.erasure_floor(&notice.scope);
         if notice.seq <= early_floor {
-            notice.payload = BoardNoticePayload::ResyncOnly;
+            resync_only = true;
         }
-        let live = engine.live_handle(&notice.scope)?;
-        let (head, lazy_compute) = {
+        let live = engine.live_handle_async(&notice.scope, &ctx.budget).await?;
+        let (head, view, source, lazy_compute) = {
             let permit = live.read(&ctx.budget).await?;
             can_view_entry(ctx, &permit)?;
             if notice.seq > permit.head() {
                 return Ok(None);
             }
-            let Some(audience) = board_audience_now(ctx, &permit, notice)? else {
+            let Some(data) = notice.data.clone_data() else {
+                drop(permit);
+                let floor = engine.erasure_floor(&notice.scope);
+                return transport_refresh(
+                    engine,
+                    ctx,
+                    notice.generation,
+                    delivered,
+                    Some(floor.max(notice.seq)),
+                )
+                .await;
+            };
+            let Some(audience) = board_audience_now(ctx, &permit, &data)? else {
                 return Ok(None);
             };
             if audience == BoardAudience::Scoped
-                && !notice.affected_visible(ctx, &permit, &notice.source)?
+                && !data.affected_visible(ctx, &permit, &data.source)?
             {
                 return Ok(None);
             }
             let floor = engine.erasure_floor(&notice.scope);
             if notice.seq <= floor {
-                notice.payload = BoardNoticePayload::ResyncOnly;
                 drop(permit);
                 return transport_refresh(
                     engine,
@@ -1462,66 +1635,82 @@ async fn board_delivery<'engine>(
                 .await;
             }
             if permit.head() == notice.seq {
-                match (
-                    audience,
-                    std::mem::replace(&mut notice.payload, BoardNoticePayload::ResyncOnly),
-                ) {
-                    (BoardAudience::Full, BoardNoticePayload::Lazy { descriptor, budget }) => {
-                        (permit.head(), Some((descriptor, budget)))
-                    }
-                    (BoardAudience::Full, BoardNoticePayload::Published(slot)) => {
-                        let Ok(admission) = engine.current_admission(notice.generation) else {
+                let payload = if resync_only {
+                    BoardNoticePayload::ResyncOnly
+                } else {
+                    resync_only = true;
+                    data.payload
+                };
+                match (audience, payload) {
+                    (BoardAudience::Full, BoardNoticePayload::Lazy { descriptor, budget }) => (
+                        permit.head(),
+                        data.view,
+                        data.source,
+                        Some((descriptor, budget)),
+                    ),
+                    (BoardAudience::Full, BoardNoticePayload::Published(delta)) => {
+                        let Ok(admission) =
+                            engine.admit_delivery(DeliveryAdmission::Generation(notice.generation))
+                        else {
                             continue;
-                        };
-                        let Some(delta) = slot.clone_payload() else {
-                            drop(permit);
-                            let floor = engine.erasure_floor(&notice.scope);
-                            return transport_refresh(
-                                engine,
-                                ctx,
-                                notice.generation,
-                                delivered,
-                                Some(floor.max(notice.seq)),
-                            )
-                            .await;
                         };
                         if !board_ranks_visible(ctx, &permit, &delta)? {
                             return Ok(None);
                         }
                         let kind = SpaceEventKind::Board(delta);
-                        authorize_entry(ctx, &permit)?;
                         return Ok(Some(EventDelivery {
                             seq: notice.seq,
                             floor: notice.seq,
                             kind,
-                            _permit: Some(permit),
+                            permit,
+                            change_taint: PendingTaint::CLEAN,
                             _admission: admission,
                         }));
                     }
                     _ => {
-                        let Ok(admission) = engine.current_admission(notice.generation) else {
+                        let Ok(admission) =
+                            engine.admit_delivery(DeliveryAdmission::Generation(notice.generation))
+                        else {
                             continue;
                         };
-                        authorize_entry(ctx, &permit)?;
                         return Ok(Some(EventDelivery {
                             seq: notice.seq,
                             floor: notice.seq,
                             kind: SpaceEventKind::ResyncRequired,
-                            _permit: Some(permit),
+                            permit,
+                            change_taint: PendingTaint::CLEAN,
                             _admission: admission,
                         }));
                     }
                 }
             } else {
-                (permit.head(), None)
+                (permit.head(), data.view, data.source, None)
             }
         };
 
         if let Some((descriptor, budget)) = lazy_compute {
             let delta = engine
-                .compute_board_delta(notice, &descriptor, budget)
+                .compute_board_delta(
+                    &notice.scope,
+                    notice.generation,
+                    notice.seq,
+                    &view,
+                    source.folder(),
+                    &descriptor,
+                    budget,
+                )
                 .await?;
             let floor = engine.erasure_floor(&notice.scope);
+            let Some(data) = notice.data.clone_data() else {
+                return transport_refresh(
+                    engine,
+                    ctx,
+                    notice.generation,
+                    delivered,
+                    Some(floor.max(notice.seq)),
+                )
+                .await;
+            };
             if notice.seq <= floor {
                 return transport_refresh(
                     engine,
@@ -1536,13 +1725,15 @@ async fn board_delivery<'engine>(
             can_view_entry(ctx, &permit)?;
             if permit.head() != notice.seq {
                 // Canonical head moved while materializing the board payload.
-                // Re-enter the loop with `ResyncOnly` to validate the current source.
+                // Re-enter the loop with `resync_only = true` to validate the current source.
                 continue;
             }
-            let Some(audience) = board_audience_now(ctx, &permit, notice)? else {
+            let Some(audience) = board_audience_now(ctx, &permit, &data)? else {
                 return Ok(None);
             };
-            let Ok(admission) = engine.current_admission(notice.generation) else {
+            let Ok(admission) =
+                engine.admit_delivery(DeliveryAdmission::Generation(notice.generation))
+            else {
                 continue;
             };
             let kind = match (audience, delta) {
@@ -1554,19 +1745,19 @@ async fn board_delivery<'engine>(
                 }
                 _ => SpaceEventKind::ResyncRequired,
             };
-            authorize_entry(ctx, &permit)?;
             return Ok(Some(EventDelivery {
                 seq: notice.seq,
                 floor: notice.seq,
                 kind,
-                _permit: Some(permit),
+                permit,
+                change_taint: PendingTaint::CLEAN,
                 _admission: admission,
             }));
         }
 
         // Counts may include now-hidden contributors. Keep only the immutable
         // source facts while the projection catches up to the canonical head.
-        notice.payload = BoardNoticePayload::ResyncOnly;
+        resync_only = true;
 
         let cut = engine
             .wait_for_cut(&notice.scope, head, &ctx.budget, ctx.budget.remaining)
@@ -1575,13 +1766,39 @@ async fn board_delivery<'engine>(
             return Ok(None);
         }
         let definition = engine
-            .board_definition(&cut, cut.cut.projected_seq, &notice.view)
+            .board_definition(&cut, cut.cut.projected_seq, &view)
             .await;
         let permit = live.read(&ctx.budget).await?;
         can_view_entry(ctx, &permit)?;
-        if permit.head() != cut.cut.projected_seq && head_retries < MAX_HEAD_RETRIES {
-            head_retries += 1;
-            continue;
+        let floor = engine.erasure_floor(&notice.scope);
+        let Some(data) = notice.data.clone_data() else {
+            drop(permit);
+            return transport_refresh(
+                engine,
+                ctx,
+                notice.generation,
+                delivered,
+                Some(floor.max(notice.seq)),
+            )
+            .await;
+        };
+        if notice.seq <= floor {
+            drop(permit);
+            return transport_refresh(
+                engine,
+                ctx,
+                notice.generation,
+                delivered,
+                Some(floor.max(notice.seq)),
+            )
+            .await;
+        }
+        if permit.head() != cut.cut.projected_seq {
+            if head_retries < MAX_HEAD_RETRIES {
+                head_retries += 1;
+                continue;
+            }
+            return Ok(None);
         }
 
         let definition = match definition {
@@ -1590,26 +1807,27 @@ async fn board_delivery<'engine>(
             Err(PortError::Domain(ref error)) if error.requires_resync() => return Ok(None),
             Err(error) => return Err(error),
         };
-        let Some(previous) = board_audience_now(ctx, &permit, notice)? else {
+        let Some(previous) = board_audience_now(ctx, &permit, &data)? else {
             return Ok(None);
         };
         let Some(current) = definition.source.audience(ctx, &permit) else {
             return Ok(None);
         };
         if (previous == BoardAudience::Scoped || current == BoardAudience::Scoped)
-            && !notice.affected_visible(ctx, &permit, &definition.source)?
+            && !data.affected_visible(ctx, &permit, &definition.source)?
         {
             return Ok(None);
         }
-        let Ok(admission) = engine.current_admission(notice.generation) else {
+        let Ok(admission) = engine.admit_delivery(DeliveryAdmission::Generation(notice.generation))
+        else {
             continue;
         };
-        authorize_entry(ctx, &permit)?;
         return Ok(Some(EventDelivery {
             seq: notice.seq,
             floor: notice.seq,
             kind: SpaceEventKind::ResyncRequired,
-            _permit: Some(permit),
+            permit,
+            change_taint: PendingTaint::CLEAN,
             _admission: admission,
         }));
     }
@@ -1618,16 +1836,15 @@ async fn board_delivery<'engine>(
 fn board_audience_now(
     ctx: &SpaceContext,
     permit: &LiveReadPermit,
-    notice: &BoardNotice,
+    data: &BoardNoticeData,
 ) -> Result<Option<BoardAudience>, PortError> {
-    let LiveNoteStatus::ActiveVisible(facts) = permit.classify(ctx, &notice.view.note, true)?
-    else {
+    let LiveNoteStatus::ActiveVisible(facts) = permit.classify(ctx, &data.view.note, true)? else {
         return Ok(None);
     };
     if ctx.auth().can_view_resource(&facts).is_err() {
         return Ok(None);
     }
-    Ok(notice.source.audience(ctx, permit))
+    Ok(data.source.audience(ctx, permit))
 }
 
 fn board_ranks_visible(
@@ -1668,5 +1885,168 @@ mod tests {
             assert_eq!(command.after, after);
             assert!(!command.page_in_flight);
         }
+    }
+
+    #[tokio::test]
+    async fn scan_command_changes_uses_staged_taint_without_mutating_caller() {
+        use notarium_canonical::{CanonicalConfig, CanonicalRuntime, CreateSpaceSpec};
+        use notarium_core::{
+            auth::{EngineAuthContext, SpaceGrant, SpaceKind, SpaceRole, VerifiedHuman},
+            epoch::DataRoot,
+            ids::{
+                AgentRunId, CommandKey, ContentDigest, FolderId, GrantId, HistoryIncarnation,
+                InstallationId, LeaseEpoch, NoteId, PrincipalId, ProjectionGeneration, RequestId,
+                SpaceId,
+            },
+            ports::{CreateNote, Mutation, NoteWritePort, Preconditions, ServiceAuthority},
+            receipt::CommandIdentity,
+        };
+        use std::{collections::BTreeMap, time::Duration};
+
+        let dir =
+            std::env::temp_dir().join(format!("notarium-scan-staged-taint-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = DataRoot::new(&dir);
+        let budget = || CallBudget {
+            request: RequestId::from_bytes([0x60; 16]),
+            remaining: Duration::from_secs(10),
+            cancellation: Cancellation::default(),
+        };
+        let (canonical, runtime) = CanonicalRuntime::open(CanonicalConfig::local_default(
+            InstallationId::from_bytes([0x61; 16]),
+            root.clone(),
+        ))
+        .await
+        .unwrap();
+        let owner = PrincipalId::from_bytes([0x62; 16]);
+        let primary_id = SpaceId::from_bytes([0x63; 16]);
+        let foreign_id = SpaceId::from_bytes([0x64; 16]);
+        let primary_scope = canonical
+            .create_space(CreateSpaceSpec {
+                space_id: primary_id.clone(),
+                incarnation: HistoryIncarnation::from_bytes([0x63; 16]),
+                root_folder_id: FolderId::from_bytes([0x63; 16]),
+                slug: "scan-primary".into(),
+                kind: SpaceKind::Personal,
+                owner: owner.clone(),
+                active_epoch: LeaseEpoch::new(1).unwrap(),
+                initial_last_seq: SpaceSeq::ZERO,
+                created_at: None,
+            })
+            .await
+            .unwrap()
+            .scope;
+        let foreign_scope = canonical
+            .create_space(CreateSpaceSpec {
+                space_id: foreign_id.clone(),
+                incarnation: HistoryIncarnation::from_bytes([0x64; 16]),
+                root_folder_id: FolderId::from_bytes([0x64; 16]),
+                slug: "scan-foreign".into(),
+                kind: SpaceKind::Shared,
+                owner: owner.clone(),
+                active_epoch: LeaseEpoch::new(1).unwrap(),
+                initial_last_seq: SpaceSeq::ZERO,
+                created_at: None,
+            })
+            .await
+            .unwrap()
+            .scope;
+        let grants = BTreeMap::from([
+            (
+                primary_scope.space_id.clone(),
+                SpaceGrant {
+                    role: SpaceRole::Owner,
+                    read_classes: DocClass::all(),
+                    write_classes: DocClass::all(),
+                    project_root: None,
+                },
+            ),
+            (
+                foreign_scope.space_id.clone(),
+                SpaceGrant {
+                    role: SpaceRole::Owner,
+                    read_classes: DocClass::all(),
+                    write_classes: DocClass::all(),
+                    project_root: None,
+                },
+            ),
+        ]);
+        let owner_auth = EngineAuthContext::for_human(VerifiedHuman::attest(
+            owner.clone(),
+            GrantId::from_bytes([0x65; 16]),
+            grants.clone(),
+            true,
+        ));
+        let created = canonical
+            .create_note(
+                SpaceContext::new(owner_auth.clone(), foreign_scope.clone(), budget()).unwrap(),
+                Mutation {
+                    identity: CommandIdentity {
+                        scope: foreign_scope.clone(),
+                        actor: owner,
+                        key: CommandKey::from_bytes([0x68; 16]),
+                        hash: ContentDigest::from_bytes([0x69; 32]),
+                    },
+                    preconditions: Preconditions::default(),
+                    input: CreateNote {
+                        folder_page: false,
+                        note: NoteId::from_bytes([0x66; 16]),
+                        parent: None,
+                        slug: "foreign-note".into(),
+                        class: DocClass::UserDoc,
+                        carrier: "# Foreign\n".into(),
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        let proj_runtime = crate::ProjectorRuntime::start_sqlite(
+            canonical.clone(),
+            MaintenanceContext {
+                authority: ServiceAuthority::admit(ServicePurpose::Projection),
+                budget: budget(),
+            },
+            root,
+            ProjectionGeneration::new(1).unwrap(),
+            crate::ProjectionConfig::default(),
+        )
+        .await
+        .unwrap();
+        let proj_engine = proj_runtime.engine();
+        // Pinned to `primary_scope`, scanning `foreign_scope`: `read_changes` on
+        // a foreign Space commits `TAINT_EXTERNAL_SPACE` to the passed context.
+        // Because `scan_command_changes` passes `ctx.with_staged_taint()`, the
+        // caller's live `BranchTaint` MUST remain clean (0) until delivery admission.
+        let foreign_run_auth = owner_auth
+            .for_agent_run(
+                AgentRunId::from_bytes([0x67; 16]),
+                primary_scope.space_id.clone(),
+                ChatAudience::Personal,
+                grants,
+            )
+            .unwrap();
+        let foreign_run_ctx =
+            SpaceContext::new(foreign_run_auth, foreign_scope.clone(), budget()).unwrap();
+        let seq = created.receipt.seq();
+        let mut cmd = PendingCommandRefresh {
+            range: CommandSeqRange::new(seq, seq).unwrap(),
+            after: SpaceSeq::ZERO,
+            proof: None,
+            page_limit: PageLimit::new(64).unwrap(),
+            page_in_flight: false,
+            direct: false,
+        };
+        scan_command_changes(&proj_engine, &foreign_run_ctx, &mut cmd)
+            .await
+            .unwrap();
+        assert_eq!(
+            foreign_run_ctx.auth().taint().bits(),
+            0,
+            "scan_command_changes must not mutate caller live taint before delivery admission"
+        );
+        assert!(cmd.proof.is_some());
+        proj_runtime.shutdown().await.unwrap();
+        runtime.shutdown().await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

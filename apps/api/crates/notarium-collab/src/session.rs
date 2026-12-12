@@ -9,8 +9,10 @@ use std::{
 
 use notarium_canonical::CanonicalStore;
 use notarium_core::{
+    DomainError,
     auth::ResourceFacts,
     classes::DocClass,
+    error::{PortError, ValidationReason},
     ids::{LeaseEpoch, LineageEpoch, NoteId},
     model::HistoryScope,
     ports::{CallBudget, Cancellation, RevocationLease, SpaceContext},
@@ -162,6 +164,10 @@ pub struct CollabPeerReceiver {
     pending: Option<Outgoing>,
     last_verified: Option<VerifiedSqliteGen>,
     delivered_close: bool,
+    #[cfg(test)]
+    stall_auth: Option<Arc<tokio::sync::Notify>>,
+    #[cfg(test)]
+    auth_timeout_override: Option<Duration>,
 }
 
 impl CollabPeerReceiver {
@@ -269,15 +275,25 @@ impl CollabPeerReceiver {
         }
 
         let gen_before = self.store.sqlite_auth_commit_generation();
+        #[cfg(test)]
+        let remaining = self.auth_timeout_override.unwrap_or(AUTHORIZATION_TIMEOUT);
+        #[cfg(not(test))]
+        let remaining = AUTHORIZATION_TIMEOUT;
         let budget = CallBudget {
             request: self.context.budget.request.clone(),
             cancellation: Cancellation::default(),
-            remaining: AUTHORIZATION_TIMEOUT,
+            remaining,
         };
         let store = &self.store;
         let context = &self.context;
         let note = &self.note;
+        #[cfg(test)]
+        let stall_auth = self.stall_auth.clone();
         let check = async {
+            #[cfg(test)]
+            if let Some(stall) = stall_auth {
+                stall.notified().await;
+            }
             let (facts, role) = match authority {
                 OutboundAuthority::Active {
                     scope,
@@ -300,7 +316,7 @@ impl CollabPeerReceiver {
                 ),
                 _ => return Err(SessionClose::POLICY),
             };
-            let facts = facts.map_err(|_| SessionClose::POLICY)?;
+            let facts = facts.map_err(|error| close_for_auth_error(&error))?;
             if is_authorized(context, role, &facts) {
                 Ok(())
             } else {
@@ -309,7 +325,7 @@ impl CollabPeerReceiver {
         };
         let res = timeout(budget.remaining, check)
             .await
-            .unwrap_or(Err(SessionClose::POLICY));
+            .unwrap_or(Err(SessionClose::UNAVAILABLE));
         if res.is_ok()
             && let (Some(before), Some(after)) =
                 (gen_before, self.store.sqlite_auth_commit_generation())
@@ -454,6 +470,10 @@ impl CollabPeerSession {
                     pending: None,
                     last_verified: None,
                     delivered_close: false,
+                    #[cfg(test)]
+                    stall_auth: None,
+                    #[cfg(test)]
+                    auth_timeout_override: None,
                 },
             },
             PeerOutbound { guard, output },
@@ -482,7 +502,8 @@ impl CollabPeerSession {
 pub(crate) fn is_authorized(context: &SpaceContext, role: PeerRole, facts: &ResourceFacts) -> bool {
     facts.space.id == context.scope().space_id
         && facts.class == DocClass::UserDoc
-        && context.auth().authorize_read(facts).is_ok()
+        && context.auth().is_external_principal()
+        && context.auth().can_view_resource(facts).is_ok()
         && (role == PeerRole::Viewer || context.auth().authorize_direct_write(facts, facts).is_ok())
 }
 
@@ -512,6 +533,7 @@ pub(crate) struct PeerGuard {
     input_stopped: Cancellation,
     stopped: Cancellation,
     lease_lost: Cancellation,
+    policy_closed: std::sync::atomic::AtomicBool,
 }
 
 pub(crate) struct PeerAdmission<'a> {
@@ -544,6 +566,7 @@ impl PeerGuard {
             input_stopped: Cancellation::default(),
             stopped: Cancellation::default(),
             lease_lost: Cancellation::default(),
+            policy_closed: std::sync::atomic::AtomicBool::new(false),
         });
         let peer = Arc::downgrade(&guard);
         let released = guard.lease_lost.clone();
@@ -570,7 +593,7 @@ impl PeerGuard {
     pub(crate) fn attach_hub_registration(&self, hub: Weak<HubInner>, id: u64) {
         if self.lease_lost.is_cancelled() {
             if let Some(hub) = hub.upgrade() {
-                hub.unregister_peer(id, self.cancellation.is_cancelled());
+                hub.unregister_peer(id, self.is_policy_evicted());
             }
             return;
         }
@@ -578,6 +601,13 @@ impl PeerGuard {
         if self.lease_lost.is_cancelled() {
             self.unregister_hub_peer();
         }
+    }
+
+    fn is_policy_evicted(&self) -> bool {
+        self.cancellation.is_cancelled()
+            || self
+                .policy_closed
+                .load(std::sync::atomic::Ordering::Acquire)
     }
 
     fn unregister_hub_peer(&self) {
@@ -589,7 +619,7 @@ impl PeerGuard {
         if let Some((hub, id)) = entry
             && let Some(hub) = hub.upgrade()
         {
-            hub.unregister_peer(id, self.cancellation.is_cancelled());
+            hub.unregister_peer(id, self.is_policy_evicted());
         }
     }
 
@@ -714,13 +744,15 @@ impl PeerGuard {
     }
 
     fn close_locked(&self, mut state: MutexGuard<'_, PeerState>, close: SessionClose) {
+        if close.code == SessionClose::POLICY.code {
+            self.policy_closed
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
         let retired = std::mem::replace(&mut *state, PeerState::Closed(close));
-        // Record pending revocation settlement and remove the peer from the
-        // hub BEFORE dropping `retired` (which releases `RevocationLease` and
-        // unblocks Phase-1 `fence_provider`) and while `state` is still held
-        // (so no reader observes `Ending::Closed` before the lease is released).
-        // Lock order: `PeerGuard::state` -> `hub_peer` -> `HubInner::{peers,
-        // active, pending_revoke_settlement}`.
+        // Mark any policy eviction pending on the active room and remove the
+        // peer from the hub before dropping `retired` (releasing the
+        // `RevocationLease`) while `state` is still held.
+        // Lock order: `PeerGuard::state` -> `hub_peer` -> `HubInner::{peers, active}`.
         self.unregister_hub_peer();
         drop(retired);
         self.peer_capacity
@@ -742,6 +774,21 @@ impl Drop for PeerGuard {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take();
+    }
+}
+
+/// Maps a storage authorization or admission error to its documented transport
+/// close code (`1011 UNAVAILABLE` for operational failures and `NotReady`;
+/// `1008 POLICY` for domain access/lease/lineage denials).
+pub(crate) fn close_for_auth_error(error: &PortError) -> SessionClose {
+    match error {
+        PortError::Domain(DomainError::ValidationFailed { diagnostic })
+            if diagnostic.reason == ValidationReason::NotReady =>
+        {
+            SessionClose::UNAVAILABLE
+        }
+        PortError::Domain(_) => SessionClose::POLICY,
+        _ => SessionClose::UNAVAILABLE,
     }
 }
 
@@ -908,5 +955,209 @@ mod tests {
         assert!(guard.finish_delivery(Ok(()), true));
         released.try_recv().unwrap();
         assert!(matches!(guard.ending(), Some(Ending::Closed(close)) if close == expected_close));
+    }
+
+    #[test]
+    fn close_for_auth_error_separates_operational_and_not_ready_from_policy() {
+        use notarium_core::{
+            error::{CommitEffect, OperationalFailure, RetryAdvice},
+            ids::ContentDigest,
+        };
+        assert_eq!(
+            close_for_auth_error(&PortError::from(DomainError::validation(
+                ValidationReason::NotReady
+            ))),
+            SessionClose::UNAVAILABLE
+        );
+        assert_eq!(
+            close_for_auth_error(&PortError::Unavailable(
+                OperationalFailure::new(
+                    ContentDigest::from_bytes([0xE1; 32]),
+                    CommitEffect::NotCommitted,
+                    RetryAdvice::Never,
+                    false,
+                )
+                .unwrap()
+            )),
+            SessionClose::UNAVAILABLE
+        );
+        assert_eq!(
+            close_for_auth_error(&PortError::DeadlineExceeded(
+                OperationalFailure::new(
+                    ContentDigest::from_bytes([0xE2; 32]),
+                    CommitEffect::NotCommitted,
+                    RetryAdvice::Never,
+                    false,
+                )
+                .unwrap()
+            )),
+            SessionClose::UNAVAILABLE
+        );
+        assert_eq!(
+            close_for_auth_error(&PortError::from(DomainError::AccessDenied)),
+            SessionClose::POLICY
+        );
+        assert_eq!(
+            close_for_auth_error(&PortError::from(DomainError::ResourceNotFound)),
+            SessionClose::POLICY
+        );
+        assert_eq!(
+            close_for_auth_error(&PortError::from(DomainError::validation(
+                ValidationReason::ClassMismatch
+            ))),
+            SessionClose::POLICY
+        );
+    }
+
+    fn test_space_context(scope: &HistoryScope) -> SpaceContext {
+        use notarium_core::{
+            auth::{EngineAuthContext, SpaceGrant, SpaceRole, VerifiedHuman},
+            ids::{GrantId, PrincipalId, RequestId},
+        };
+        use std::collections::{BTreeMap, BTreeSet};
+
+        let grant = SpaceGrant {
+            role: SpaceRole::Editor,
+            read_classes: BTreeSet::from([DocClass::UserDoc]),
+            write_classes: BTreeSet::from([DocClass::UserDoc]),
+            project_root: None,
+        };
+        let auth = EngineAuthContext::for_human(VerifiedHuman::attest(
+            PrincipalId::from_bytes([0x61; 16]),
+            GrantId::from_bytes([0x62; 16]),
+            BTreeMap::from([(scope.space_id.clone(), grant)]),
+            false,
+        ));
+        SpaceContext::new(
+            auth,
+            scope.clone(),
+            CallBudget {
+                request: RequestId::from_bytes([0x63; 16]),
+                cancellation: Cancellation::default(),
+                remaining: Duration::from_secs(5),
+            },
+        )
+        .unwrap()
+    }
+
+    struct TempTestDir(std::path::PathBuf);
+    impl TempTestDir {
+        fn new(label: &str) -> Self {
+            static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "notarium-collab-session-{label}-{}-{n}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+    impl Drop for TempTestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn receiver_authorize_maps_storage_unavailable_and_domain_denial_end_to_end() {
+        use notarium_canonical::{CanonicalConfig, CanonicalRuntime};
+        use notarium_core::ids::{HistoryIncarnation, InstallationId};
+
+        let dir = TempTestDir::new("auth-errors");
+        let (store, runtime) = CanonicalRuntime::open(CanonicalConfig::local_default(
+            InstallationId::from_bytes([0x6A; 16]),
+            notarium_core::epoch::DataRoot::new(&dir.0),
+        ))
+        .await
+        .unwrap();
+        let scope = HistoryScope {
+            space_id: SpaceId::from_bytes([0x64; 16]),
+            incarnation: HistoryIncarnation::from_bytes([0x65; 16]),
+        };
+        let note = NoteId::from_bytes([0x66; 16]);
+        let ctx = test_space_context(&scope);
+
+        // Live store with nonexistent space/note returns DomainError::ResourceNotFound -> POLICY (1008).
+        let (guard_policy, _, _) = registration(None);
+        let (session_policy, outbound_policy, _in_policy) =
+            CollabPeerSession::pair(store.clone(), ctx.clone(), note.clone(), guard_policy);
+        let (_tx_policy, mut rx_policy) = session_policy.split();
+        outbound_policy
+            .send(
+                vec![1, 2, 3],
+                OutboundAuthority::Admission {
+                    scope: scope.clone(),
+                    role: PeerRole::Editor,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            rx_policy.recv().await,
+            Some(SessionEvent::Close(SessionClose::POLICY))
+        );
+
+        // Shut down runtime so storage read fails with NotReady/Unavailable -> UNAVAILABLE (1011).
+        runtime.shutdown().await.unwrap();
+        let (guard_unavail, _, _) = registration(None);
+        let (session_unavail, outbound_unavail, _in_unavail) =
+            CollabPeerSession::pair(store, ctx, note, guard_unavail);
+        let (_tx_unavail, mut rx_unavail) = session_unavail.split();
+        outbound_unavail
+            .send(
+                vec![4, 5, 6],
+                OutboundAuthority::Admission {
+                    scope,
+                    role: PeerRole::Editor,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            rx_unavail.recv().await,
+            Some(SessionEvent::Close(SessionClose::UNAVAILABLE))
+        );
+    }
+
+    #[tokio::test]
+    async fn receiver_authorize_timeout_closes_with_unavailable() {
+        use notarium_canonical::{CanonicalConfig, CanonicalRuntime};
+        use notarium_core::ids::{HistoryIncarnation, InstallationId};
+
+        let dir = TempTestDir::new("auth-timeout");
+        let (store, runtime) = CanonicalRuntime::open(CanonicalConfig::local_default(
+            InstallationId::from_bytes([0x6B; 16]),
+            notarium_core::epoch::DataRoot::new(&dir.0),
+        ))
+        .await
+        .unwrap();
+        let scope = HistoryScope {
+            space_id: SpaceId::from_bytes([0x67; 16]),
+            incarnation: HistoryIncarnation::from_bytes([0x68; 16]),
+        };
+        let note = NoteId::from_bytes([0x69; 16]);
+        let ctx = test_space_context(&scope);
+        let (guard, _, _) = registration(None);
+        let (session, outbound, _ingress) = CollabPeerSession::pair(store, ctx, note, guard);
+        let (_tx, mut rx) = session.split();
+        let stall = Arc::new(tokio::sync::Notify::new());
+        rx.stall_auth = Some(Arc::clone(&stall));
+        rx.auth_timeout_override = Some(Duration::from_millis(25));
+        outbound
+            .send(
+                vec![7, 8, 9],
+                OutboundAuthority::Admission {
+                    scope,
+                    role: PeerRole::Editor,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            rx.recv().await,
+            Some(SessionEvent::Close(SessionClose::UNAVAILABLE))
+        );
+        drop(outbound);
+        drop(rx);
+        runtime.shutdown().await.unwrap();
     }
 }

@@ -33,7 +33,6 @@ struct ReadFixture {
     notes: Vec<NoteSnapshot>,
     threads: Vec<ChatThread>,
     jobs: Vec<ContentJob>,
-    resources: BTreeMap<(AbilityId, RevisionId, AbilityResourceName), ClassifiedAbilityResource>,
 }
 impl ReadFixture {
     fn seed(&self, ctx: SpaceContext, request: ChangeRead) -> PortFuture<'_, ChangeReadResult> {
@@ -56,7 +55,9 @@ impl ReadFixture {
                     cursor.cutoff.check(&scope(1))?;
                     (cursor.cutoff, Some(cursor.after), cursor.limit)
                 }
-                ChangeRead::Log { .. } => return Err(DomainError::ResourceNotFound.into()),
+                ChangeRead::Log { .. } => {
+                    return Err(DomainError::ResourceNotFound.into());
+                }
             };
             let mut positions = Vec::new();
             positions.extend(
@@ -102,44 +103,6 @@ impl ReadFixture {
             }))
         })
     }
-    fn publish(
-        &mut self,
-        package: PublishAbilityPackage,
-        revision: RevisionId,
-    ) -> AbilityPackageRevision {
-        auth().authorize_ability_mutation().unwrap();
-        let mut manifest = BTreeMap::new();
-        for file in package.files {
-            let name = if file.path == "SKILL.md" {
-                AbilityResourceName::Entrypoint
-            } else {
-                AbilityResourceName::Auxiliary(file.path.clone())
-            };
-            manifest.insert(file.path, file.digest);
-            let mut facts = resource_facts(DocClass::Skill);
-            facts.ability_package = Some(package.ability.clone());
-            let resource = ClassifiedAbilityResource::from_canonical(
-                AbilityResourceRef {
-                    space: scope(1).space_id,
-                    ability: package.ability.clone(),
-                    package_revision: revision.clone(),
-                    resource: name.clone(),
-                },
-                facts,
-                Lifecycle::Active,
-                file.content,
-                file.digest,
-            )
-            .unwrap();
-            self.resources
-                .insert((package.ability.clone(), revision.clone(), name), resource);
-        }
-        AbilityPackageRevision {
-            ability: package.ability,
-            revision,
-            manifest,
-        }
-    }
 }
 fn resource_facts(class: DocClass) -> ResourceFacts {
     ResourceFacts {
@@ -149,9 +112,10 @@ fn resource_facts(class: DocClass) -> ResourceFacts {
             kind: SpaceKind::Personal,
         },
         class,
+        project: None,
         ancestor_folders: vec![],
         folder_write_locked: false,
-        ability_package: None,
+        note: None,
     }
 }
 fn note_snapshot(byte: u8, class: DocClass, lifecycle: Lifecycle) -> NoteSnapshot {
@@ -172,9 +136,52 @@ fn note_snapshot(byte: u8, class: DocClass, lifecycle: Lifecycle) -> NoteSnapsho
         byte_size: 13,
         fields: BTreeMap::new(),
         diagnostics: vec![],
+        provenance: None,
     }
 }
 impl NoteReadPort for ReadFixture {
+    fn resolve_folder_path(
+        &self,
+        ctx: SpaceContext,
+        base: Option<FolderId>,
+        path: String,
+    ) -> PortFuture<'_, Option<FolderSnapshot>> {
+        support::RejectingPorts.resolve_folder_path(ctx, base, path)
+    }
+    fn list_child_folders(
+        &self,
+        ctx: SpaceContext,
+        base: Option<FolderId>,
+        after: Option<FolderId>,
+        at_seq: Option<SpaceSeq>,
+        limit: PageLimit,
+    ) -> PortFuture<'_, ChildFolders> {
+        support::RejectingPorts.list_child_folders(ctx, base, after, at_seq, limit)
+    }
+    fn note_claims_authored_link(
+        &self,
+        ctx: SpaceContext,
+        note: NoteId,
+        revision: Option<RevisionId>,
+        authored_name: String,
+    ) -> PortFuture<'_, bool> {
+        support::RejectingPorts.note_claims_authored_link(ctx, note, revision, authored_name)
+    }
+    fn space_schema_snapshot(
+        &self,
+        ctx: SpaceContext,
+        revision: Option<RevisionId>,
+    ) -> PortFuture<'_, SpaceSchemaSnapshot> {
+        support::RejectingPorts.space_schema_snapshot(ctx, revision)
+    }
+    fn project_note_counts(
+        &self,
+        ctx: SpaceContext,
+        project: FolderRef,
+        causal: CausalBasis,
+    ) -> PortFuture<'_, ProjectNoteCounts> {
+        support::RejectingPorts.project_note_counts(ctx, project, causal)
+    }
     fn get_note(&self, ctx: SpaceContext, request: GetNote) -> PortFuture<'_, NoteSnapshot> {
         Box::pin(async move {
             ctx.check_current(&scope(1))?;
@@ -187,6 +194,21 @@ impl NoteReadPort for ReadFixture {
             Ok(note.clone())
         })
     }
+    fn get_note_metadata(
+        &self,
+        ctx: SpaceContext,
+        request: GetNote,
+    ) -> PortFuture<'_, NoteMetadataSnapshot> {
+        Box::pin(async move {
+            let snapshot = self.get_note(ctx, request).await?;
+            Ok(NoteMetadataSnapshot {
+                metadata: snapshot.document.metadata(),
+                parent: snapshot.parent,
+                byte_size: snapshot.byte_size,
+                provenance: snapshot.provenance,
+            })
+        })
+    }
     fn list_notes(
         &self,
         ctx: SpaceContext,
@@ -197,7 +219,7 @@ impl NoteReadPort for ReadFixture {
             let ReadRequest::Open { query, .. } = request else {
                 return Err(DomainError::ResourceNotFound.into());
             };
-            let items = self
+            let items: Vec<NoteListCard> = self
                 .notes
                 .iter()
                 .filter(|n| {
@@ -209,6 +231,8 @@ impl NoteReadPort for ReadFixture {
                         document: n.document.listing(ctx.auth())?,
                         title: "Title".into(),
                         path: "note.md".into(),
+                        tags: vec![],
+                        view_type: None,
                     })
                 })
                 .collect::<notarium_core::DomainResult<_>>()?;
@@ -218,6 +242,7 @@ impl NoteReadPort for ReadFixture {
                     folder_id: FolderId::from_bytes([1; 16]),
                 },
                 page: None,
+                total: items.len() as u64,
                 children: CursorPage {
                     items,
                     next: None,
@@ -228,21 +253,6 @@ impl NoteReadPort for ReadFixture {
                     diagnostics: vec![],
                 },
             })
-        })
-    }
-    fn read_ability_resource(
-        &self,
-        ctx: SpaceContext,
-        request: ReadAbilityResource,
-    ) -> PortFuture<'_, ClassifiedAbilityResource> {
-        Box::pin(async move {
-            ctx.check_current(&scope(1))?;
-            let resource = self
-                .resources
-                .get(&(request.ability, request.package_revision, request.resource))
-                .ok_or(DomainError::ResourceNotFound)?;
-            resource.explicit_read(ctx.auth())?;
-            Ok(resource.clone())
         })
     }
     fn recent_activity(
@@ -353,9 +363,13 @@ fn paginated_seed_and_jobs_preserve_their_own_identity_types_and_cut() {
                     kind: ChatThreadKind::Personal,
                     owner: PrincipalId::from_bytes([1; 16]),
                     project_folder: None,
+                    title: String::new(),
+                    active_run: None,
                     head: ThreadEntrySeq::ZERO,
                     revision: RevisionId::from_bytes([n; 16]),
+                    updated_seq: SpaceSeq::new(u64::from(n)).unwrap(),
                     tainted: false,
+                    taint_mask: 0,
                 })
                 .collect(),
             jobs: (1..=201)
@@ -369,7 +383,6 @@ fn paginated_seed_and_jobs_preserve_their_own_identity_types_and_cut() {
                     artifacts: vec![],
                 })
                 .collect(),
-            ..ReadFixture::default()
         };
         let reader: &dyn NoteReadPort = &fixture;
         let mut request = ChangeRead::Seed {
@@ -474,6 +487,7 @@ fn trash_is_readable_and_listable_without_secondary_content_capabilities() {
                 recursive: true,
                 classes: DocClass::all(),
                 lifecycle: LifecycleMask::Trashed,
+                tag: None,
                 filter: FieldFilterAstV1 {
                     version: 1,
                     predicate: Predicate::All(vec![]),
@@ -509,93 +523,6 @@ fn trash_is_readable_and_listable_without_secondary_content_capabilities() {
     );
 }
 
-#[test]
-fn package_reads_select_exact_entrypoint_and_auxiliary_revisions() {
-    let ability = AbilityId::from_bytes([1; 16]);
-    let mut fixture = ReadFixture::default();
-    for n in [1, 2] {
-        let package = PublishAbilityPackage {
-            ability: ability.clone(),
-            kind: AbilityKind::Skill,
-            entrypoint: NoteId::from_bytes([1; 16]),
-            expected_package_revision: None,
-            files: ["SKILL.md", "resources/rules.md"]
-                .into_iter()
-                .map(|path| AbilityFile {
-                    path: path.into(),
-                    content: format!("{path} revision {n}"),
-                    digest: ContentDigest::from_bytes([n; 32]),
-                })
-                .collect(),
-        };
-        let committed = fixture.publish(package, RevisionId::from_bytes([n; 16]));
-        assert_eq!(committed.manifest.len(), 2);
-    }
-    let reader: &dyn NoteReadPort = &fixture;
-    let policy = ProviderPolicy {
-        provider: ProviderResourceId::from_bytes([1; 16]),
-        audience: ProviderAudience::Personal { consented: true },
-        allowed_classes: DocClass::all(),
-    };
-    for n in [1, 2] {
-        for (resource, path) in [
-            (AbilityResourceName::Entrypoint, "SKILL.md"),
-            (
-                AbilityResourceName::Auxiliary("resources/rules.md".into()),
-                "resources/rules.md",
-            ),
-        ] {
-            let read = ready(reader.read_ability_resource(
-                context(),
-                ReadAbilityResource {
-                    ability: ability.clone(),
-                    package_revision: RevisionId::from_bytes([n; 16]),
-                    resource,
-                },
-            ))
-            .unwrap();
-            assert_eq!(
-                read.explicit_read(&auth()).unwrap(),
-                format!("{path} revision {n}")
-            );
-            assert_eq!(
-                read.reference().package_revision,
-                RevisionId::from_bytes([n; 16])
-            );
-            assert_eq!(read.digest(), ContentDigest::from_bytes([n; 32]));
-            assert!(!format!("{read:?}").contains("revision 1"));
-            let provider = ClassEgressFence::ability(read.clone(), &auth(), &policy).unwrap();
-            assert_eq!(provider.text(), read.explicit_read(&auth()).unwrap());
-            assert!(
-                ClassEgressFence::ability(
-                    read,
-                    &auth(),
-                    &ProviderPolicy {
-                        audience: ProviderAudience::Personal { consented: false },
-                        ..policy.clone()
-                    }
-                )
-                .is_err()
-            );
-        }
-    }
-    for (revision, resource) in [
-        (3, AbilityResourceName::Entrypoint),
-        (1, AbilityResourceName::Auxiliary("missing.md".into())),
-    ] {
-        assert!(
-            ready(reader.read_ability_resource(
-                context(),
-                ReadAbilityResource {
-                    ability: ability.clone(),
-                    package_revision: RevisionId::from_bytes([revision; 16]),
-                    resource
-                }
-            ))
-            .is_err()
-        );
-    }
-}
 fn scope(history: u8) -> HistoryScope {
     HistoryScope {
         space_id: SpaceId::from_bytes([1; 16]),
@@ -847,7 +774,7 @@ fn completion_accepts_authorized_chat_provenance_without_inventing_a_note() {
 }
 
 #[test]
-fn mcp_coverage_has_28_named_operations_and_typed_method_witnesses() {
+fn mcp_coverage_has_27_named_operations_and_typed_method_witnesses() {
     // Registry orchestration belongs to the agent adapter. These references fail
     // to compile if its required domain operation disappears or becomes generic.
     let tools = [
@@ -858,7 +785,6 @@ fn mcp_coverage_has_28_named_operations_and_typed_method_witnesses() {
         "whoami",
         "get_my_projects",
         "list_notes",
-        "recent_activity",
         "search",
         "get_note",
         "recall",
@@ -885,20 +811,19 @@ fn mcp_coverage_has_28_named_operations_and_typed_method_witnesses() {
             .into_iter()
             .collect::<std::collections::BTreeSet<_>>()
             .len(),
-        28
+        27
     );
     let _ = (
         <dyn ControlPort>::start_or_resume_episode,
+        <dyn ControlPort>::get_episode_by_name,
         <dyn ControlPort>::bootstrap_context,
-        <dyn ControlPort>::acknowledge_delta,
-        <dyn ControlPort>::discover_abilities,
-        <dyn ControlPort>::resolve_ability,
+        <dyn ControlPort>::list_ability_mutes,
+        <dyn ControlPort>::set_ability_mute,
+        <dyn ControlPort>::narrow_auth_for_provider,
         <dyn ControlPort>::update_episode,
         <dyn ControlPort>::whoami,
         <dyn ControlPort>::list_projects,
-        <dyn ControlPort>::get_ability,
-        <dyn ControlPort>::update_ability_binding,
-        <dyn ControlPort>::resolve_memory_target,
+        <dyn ControlPort>::inspect_memory_target,
     );
     let _ = (
         <dyn EnginePort>::list_notes,
@@ -907,8 +832,8 @@ fn mcp_coverage_has_28_named_operations_and_typed_method_witnesses() {
         <dyn EnginePort>::get_note,
         <dyn EnginePort>::query_view,
         <dyn EnginePort>::recall,
-        <dyn EnginePort>::publish_ability_package,
         <dyn EnginePort>::create_note,
+        <dyn EnginePort>::create_note_at,
         <dyn EnginePort>::accept_batch,
         <dyn EnginePort>::edit_note,
         <dyn EnginePort>::append_memory,
@@ -916,6 +841,7 @@ fn mcp_coverage_has_28_named_operations_and_typed_method_witnesses() {
         <dyn EnginePort>::link_many,
         <dyn EnginePort>::delete_note,
         <dyn EnginePort>::move_note,
+        <dyn EnginePort>::move_note_to,
         <dyn EnginePort>::rename_note,
         <dyn EnginePort>::move_folder,
         <dyn EnginePort>::rename_folder,
@@ -1029,6 +955,7 @@ fn cluster_identity_survives_membership_changes_and_selects_a_typed_lens() {
             version: 1,
             predicate: Predicate::All(vec![]),
         },
+        causal: None,
     };
     let old = ClusterGraphFixture {
         cut: fixture_read().cut,
@@ -1246,9 +1173,10 @@ impl StructuralReadPort for StructuralFixture {
                             kind: SpaceKind::Personal,
                         },
                         class: DocClass::UserDoc,
+                        project: None,
                         ancestor_folders: vec![],
                         folder_write_locked: false,
-                        ability_package: None,
+                        note: None,
                     },
                     Lifecycle::Active,
                     ContentDigest::from_bytes([1; 32]),
@@ -1718,26 +1646,575 @@ fn canonical_seams_enforce_command_ranges_chat_staging_and_nanosecond_timestamps
     assert!(!DomainError::validation(ValidationReason::InvalidCutoff).requires_resync());
     assert!(!DomainError::validation(ValidationReason::NotReady).requires_resync());
 
-    assert!(
-        StagedChatBlob::attest_canonical(
-            scope(1).space_id,
-            PrincipalId::from_bytes([1; 16]),
-            ContentDigest::from_bytes([1; 32]),
-            512,
-        )
-        .is_err()
-    );
-    let staged = StagedChatBlob::attest_canonical(
-        scope(1).space_id,
-        PrincipalId::from_bytes([1; 16]),
-        ContentDigest::from_bytes([2; 32]),
-        513,
-    )
-    .unwrap();
-    assert_eq!(staged.byte_len(), 513);
+    assert_eq!(ChatInputBody::INLINE_MAX_BYTES, 32 * 1024);
+    assert_eq!(ChatInputBody::MAX_ENTRY_BYTES, 256 * 1024);
 
     let ts = Timestamp::parse("2026-11-15T12:34:56.123456789Z").unwrap();
     let roundtrip = Timestamp::from_unix_parts(ts.unix_seconds(), ts.nanosecond()).unwrap();
     assert_eq!(ts, roundtrip);
     assert!(Timestamp::from_unix_parts(ts.unix_seconds(), 1_000_000_000).is_err());
+}
+
+#[test]
+fn resolve_approved_abilities_enforces_all_fail_closed_guards() {
+    use notarium_core::{
+        auth::{
+            AuthenticatedCredential, ChatAudience, EngineAuthContext, SpaceGrant, SpaceRole,
+            VerifiedHuman,
+        },
+        classes::DocClass,
+        error::ValidationReason,
+        ids::{
+            AgentRunId, ChatThreadId, GrantId, LeaseEpoch, NoteId, PrincipalId, RevisionId,
+            ScheduleId, SpaceId,
+        },
+        model::NoteRef,
+        ports::{
+            AbilityIdentity, AbilityRef, AbilityScope, ApprovedAbilitiesPin,
+            MAX_APPROVED_EGRESS_ABILITIES, ProviderEgressRequest,
+        },
+    };
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let primary = scope(1);
+    let inst_id = SpaceId::from_bytes([9; 16]);
+    let foreign_id = SpaceId::from_bytes([8; 16]);
+    let owner = PrincipalId::from_bytes([0x01; 16]);
+    let other_owner = PrincipalId::from_bytes([0x02; 16]);
+    let run = AgentRunId::from_bytes([0x11; 16]);
+    let other_run = AgentRunId::from_bytes([0x12; 16]);
+    let schedule = ScheduleId::from_bytes([0x21; 16]);
+    let grant = GrantId::from_bytes([0x31; 16]);
+    let other_grant = GrantId::from_bytes([0x32; 16]);
+    let log_a = ChatThreadId::from_bytes([0x41; 16]);
+    let log_b = ChatThreadId::from_bytes([0x42; 16]);
+    let sched_cred = AuthenticatedCredential::ScheduledRun {
+        schedule: schedule.clone(),
+        run: run.clone(),
+        lease: LeaseEpoch::new(1).unwrap(),
+    };
+
+    let mut full_spaces = BTreeMap::new();
+    full_spaces.insert(
+        primary.space_id.clone(),
+        SpaceGrant {
+            role: SpaceRole::Owner,
+            read_classes: BTreeSet::from([DocClass::UserDoc, DocClass::Skill]),
+            write_classes: BTreeSet::from([DocClass::UserDoc]),
+            project_root: None,
+        },
+    );
+    full_spaces.insert(
+        inst_id.clone(),
+        SpaceGrant {
+            role: SpaceRole::Viewer,
+            read_classes: BTreeSet::from([DocClass::Skill]),
+            write_classes: BTreeSet::new(),
+            project_root: None,
+        },
+    );
+    full_spaces.insert(
+        foreign_id.clone(),
+        SpaceGrant {
+            role: SpaceRole::Viewer,
+            read_classes: BTreeSet::from([DocClass::Skill]),
+            write_classes: BTreeSet::new(),
+            project_root: None,
+        },
+    );
+    let make_keeper = |principal: PrincipalId,
+                       grant_id: GrantId,
+                       cred: AuthenticatedCredential,
+                       run_id: AgentRunId,
+                       write_space: SpaceId,
+                       inst: Option<SpaceId>,
+                       keeper_log: Option<ChatThreadId>| {
+        let base = EngineAuthContext::for_human(
+            VerifiedHuman::attest(principal, grant_id, full_spaces.clone(), false)
+                .with_credential(cred)
+                .with_instance_space(inst),
+        )
+        .for_keeper(run_id, write_space, None, BTreeSet::new())
+        .unwrap();
+        if let Some(log) = keeper_log {
+            base.with_verified_keeper_log(log).unwrap()
+        } else {
+            base
+        }
+    };
+
+    let keeper = make_keeper(
+        owner.clone(),
+        grant.clone(),
+        sched_cred.clone(),
+        run.clone(),
+        primary.space_id.clone(),
+        Some(inst_id.clone()),
+        Some(log_a.clone()),
+    );
+    let inst_ref = AbilityRef {
+        identity: AbilityIdentity::Note {
+            note: NoteRef {
+                space_id: inst_id.clone(),
+                note_id: NoteId::from_bytes([0xA1; 16]),
+            },
+        },
+        scope: AbilityScope::Instance,
+        revision: RevisionId::from_bytes([0xB1; 16]),
+    };
+    let foreign_ref = AbilityRef {
+        identity: AbilityIdentity::Note {
+            note: NoteRef {
+                space_id: foreign_id.clone(),
+                note_id: NoteId::from_bytes([0xA2; 16]),
+            },
+        },
+        scope: AbilityScope::Space(foreign_id.clone()),
+        revision: RevisionId::from_bytes([0xB2; 16]),
+    };
+    let make_req = |pin: ApprovedAbilitiesPin| ProviderEgressRequest {
+        origins: Vec::new(),
+        primary: primary.clone(),
+        project: None,
+        extra_spaces: BTreeSet::new(),
+        project_folders: BTreeSet::new(),
+        approved_abilities: Some(pin),
+    };
+
+    // 1. Positive control: valid ScheduledRun Keeper + Instance ability note succeeds.
+    let ok_req = make_req(ApprovedAbilitiesPin {
+        abilities: vec![inst_ref.clone()],
+        auth: Some(keeper.clone()),
+        shadow_check_mutes: None,
+    });
+    let ok = ok_req
+        .resolve_approved_abilities(&keeper)
+        .expect("valid ScheduledRun Keeper must resolve approved abilities")
+        .expect("non-empty abilities must return Some");
+    assert_eq!(ok.abilities.len(), 1);
+
+    // 2. Limit overflow (> MAX_APPROVED_EGRESS_ABILITIES) -> InvalidLimit.
+    let overflow: Vec<AbilityRef> = (0..=MAX_APPROVED_EGRESS_ABILITIES)
+        .map(|i| AbilityRef {
+            identity: AbilityIdentity::Note {
+                note: NoteRef {
+                    space_id: primary.space_id.clone(),
+                    note_id: NoteId::from_bytes([i as u8; 16]),
+                },
+            },
+            scope: AbilityScope::Space(primary.space_id.clone()),
+            revision: RevisionId::from_bytes([i as u8; 16]),
+        })
+        .collect();
+    assert!(matches!(
+        make_req(ApprovedAbilitiesPin {
+            abilities: overflow,
+            auth: None,
+            shadow_check_mutes: None,
+        })
+        .resolve_approved_abilities(&keeper),
+        Err(DomainError::ValidationFailed { ref diagnostic })
+            if diagnostic.reason == ValidationReason::InvalidLimit
+    ));
+
+    // 3. Non-Keeper (DirectHuman / AgentRun) and non-ScheduledRun Keeper -> AccessDenied.
+    let human_auth = EngineAuthContext::for_human(VerifiedHuman::attest(
+        owner.clone(),
+        grant.clone(),
+        full_spaces.clone(),
+        false,
+    ));
+    let agent_auth = human_auth
+        .for_agent_run(
+            run.clone(),
+            primary.space_id.clone(),
+            ChatAudience::Personal,
+            full_spaces.clone(),
+        )
+        .unwrap();
+    let non_sched_keeper = make_keeper(
+        owner.clone(),
+        grant.clone(),
+        AuthenticatedCredential::TrustedNone,
+        run.clone(),
+        primary.space_id.clone(),
+        Some(inst_id.clone()),
+        None,
+    );
+    let wrong_primary_keeper = make_keeper(
+        owner.clone(),
+        grant.clone(),
+        sched_cred.clone(),
+        run.clone(),
+        foreign_id.clone(),
+        Some(inst_id.clone()),
+        Some(log_a.clone()),
+    );
+    for bad_caller in [
+        human_auth,
+        agent_auth,
+        non_sched_keeper,
+        wrong_primary_keeper,
+    ] {
+        assert!(matches!(
+            make_req(ApprovedAbilitiesPin {
+                abilities: vec![inst_ref.clone()],
+                auth: None,
+                shadow_check_mutes: None,
+            })
+            .resolve_approved_abilities(&bad_caller),
+            Err(DomainError::AccessDenied)
+        ));
+    }
+
+    // 4. Mismatched `pin.auth` on EVERY identity field fails closed EVEN WHEN `abilities` is empty!
+    let other_run_cred = AuthenticatedCredential::ScheduledRun {
+        schedule: schedule.clone(),
+        run: other_run.clone(),
+        lease: LeaseEpoch::new(1).unwrap(),
+    };
+    let other_lease_cred = AuthenticatedCredential::ScheduledRun {
+        schedule,
+        run: run.clone(),
+        lease: LeaseEpoch::new(2).unwrap(),
+    };
+    let mismatched_overrides = [
+        make_keeper(
+            other_owner,
+            grant.clone(),
+            sched_cred.clone(),
+            run.clone(),
+            primary.space_id.clone(),
+            Some(inst_id.clone()),
+            Some(log_a.clone()),
+        ),
+        make_keeper(
+            owner.clone(),
+            other_grant,
+            sched_cred.clone(),
+            run.clone(),
+            primary.space_id.clone(),
+            Some(inst_id.clone()),
+            Some(log_a.clone()),
+        ),
+        make_keeper(
+            owner.clone(),
+            grant.clone(),
+            AuthenticatedCredential::TrustedNone,
+            run.clone(),
+            primary.space_id.clone(),
+            Some(inst_id.clone()),
+            None,
+        ),
+        make_keeper(
+            owner.clone(),
+            grant.clone(),
+            other_lease_cred,
+            run.clone(),
+            primary.space_id.clone(),
+            Some(inst_id.clone()),
+            Some(log_a.clone()),
+        ),
+        make_keeper(
+            owner.clone(),
+            grant.clone(),
+            other_run_cred,
+            other_run,
+            primary.space_id.clone(),
+            Some(inst_id.clone()),
+            Some(log_a.clone()),
+        ),
+        make_keeper(
+            owner.clone(),
+            grant.clone(),
+            sched_cred.clone(),
+            run.clone(),
+            primary.space_id.clone(),
+            Some(inst_id.clone()),
+            Some(log_b),
+        ),
+        make_keeper(
+            owner.clone(),
+            grant.clone(),
+            sched_cred.clone(),
+            run.clone(),
+            foreign_id.clone(),
+            Some(inst_id.clone()),
+            Some(log_a.clone()),
+        ),
+    ];
+    for bad_override in mismatched_overrides {
+        assert!(matches!(
+            make_req(ApprovedAbilitiesPin {
+                abilities: Vec::new(),
+                auth: Some(bad_override),
+                shadow_check_mutes: None,
+            })
+            .resolve_approved_abilities(&keeper),
+            Err(DomainError::AccessDenied)
+        ));
+    }
+
+    // 5. Foreign ability note -> ResourceNotFound; override `instance_space` spoofing or
+    //    stripping -> AccessDenied (even with empty abilities or shadow_check_mutes).
+    assert!(matches!(
+        make_req(ApprovedAbilitiesPin {
+            abilities: vec![foreign_ref.clone()],
+            auth: None,
+            shadow_check_mutes: None,
+        })
+        .resolve_approved_abilities(&keeper),
+        Err(DomainError::ResourceNotFound)
+    ));
+    let spoofed_inst_override = make_keeper(
+        owner.clone(),
+        grant.clone(),
+        sched_cred.clone(),
+        run.clone(),
+        primary.space_id.clone(),
+        Some(foreign_id),
+        Some(log_a.clone()),
+    );
+    let stripped_inst_override = make_keeper(
+        owner,
+        grant,
+        sched_cred,
+        run,
+        primary.space_id.clone(),
+        None,
+        Some(log_a),
+    );
+    for bad_inst in [spoofed_inst_override, stripped_inst_override] {
+        for (abilities, shadow) in [
+            (vec![foreign_ref.clone()], None),
+            (Vec::new(), Some(BTreeSet::new())),
+        ] {
+            assert!(matches!(
+                make_req(ApprovedAbilitiesPin {
+                    abilities,
+                    auth: Some(bad_inst.clone()),
+                    shadow_check_mutes: shadow,
+                })
+                .resolve_approved_abilities(&keeper),
+                Err(DomainError::AccessDenied)
+            ));
+        }
+    }
+}
+
+#[test]
+fn branch_egress_scope_preserves_exact_skills_for_keepers() {
+    use notarium_core::{
+        classes::DocClass,
+        ids::{FolderId, HistoryIncarnation, NoteId, SpaceId, SpaceSeq},
+        model::NoteRef,
+        ports::{BranchEgressScope, NoteEgressWitness},
+    };
+    use std::collections::BTreeMap;
+
+    let space_id = SpaceId::from_bytes([0x51; 16]);
+    let mut scope = BranchEgressScope::default();
+    // 33 approved Skill notes in one bucket (densest bucket!) + 270 UserDoc notes
+    // across 9 projects (30 each).
+    for i in 0..33u8 {
+        scope.notes.insert(NoteEgressWitness {
+            reference: NoteRef {
+                space_id: space_id.clone(),
+                note_id: NoteId::from_bytes([0x10, i, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+            },
+            class: DocClass::Skill,
+            project: None,
+        });
+    }
+    for proj in 0..9u8 {
+        let project = FolderId::from_bytes([0x20, proj, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        for i in 0..30u8 {
+            scope.notes.insert(NoteEgressWitness {
+                reference: NoteRef {
+                    space_id: space_id.clone(),
+                    note_id: NoteId::from_bytes([
+                        0x30, proj, i, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                    ]),
+                },
+                class: DocClass::UserDoc,
+                project: Some(project.clone()),
+            });
+        }
+    }
+    let (plan_notes, _) = scope.plan_bucket_collapse_with_options(true);
+    assert!(
+        !plan_notes.iter().any(|n| n.class == DocClass::Skill),
+        "Keeper bucket collapse must never plan collapsing DocClass::Skill witnesses"
+    );
+    let watermarks = BTreeMap::from([(
+        space_id,
+        (
+            HistoryIncarnation::from_bytes([0x52; 16]),
+            SpaceSeq::new(10).unwrap(),
+        ),
+    )]);
+    scope
+        .collapse_oversized_buckets_with_watermarks_and_options(&watermarks, true)
+        .unwrap();
+    assert!(
+        !scope
+            .note_buckets
+            .iter()
+            .any(|b| b.class == DocClass::Skill),
+        "Keeper collapse must never create a DocClass::Skill bucket witness"
+    );
+    assert_eq!(
+        scope
+            .notes
+            .iter()
+            .filter(|n| n.class == DocClass::Skill)
+            .count(),
+        33,
+        "all 33 exact Skill note witnesses must be preserved"
+    );
+    assert!(
+        scope.notes.len() <= BranchEgressScope::MAX_EXACT_NOTES,
+        "non-Skill buckets must still collapse to respect MAX_EXACT_NOTES"
+    );
+}
+
+#[test]
+fn branch_taint_bitmask_preserves_secret_bits_and_finish_boundary_commits_cursor_stale() {
+    use notarium_core::{
+        auth::{
+            EngineAuthContext, PendingTaint, Space, SpaceGrant, SpaceKind, SpaceLifecycle,
+            SpaceRole, TAINT_EXTERNAL_SPACE, TAINT_SECRET_CONTENT, VerifiedHuman,
+        },
+        classes::DocClass,
+        error::{PortError, ValidationReason},
+        ids::{ChatThreadId, GrantId, PrincipalId},
+        ports::{ChatThreadKind, SpaceContext},
+    };
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let space_id = scope(1).space_id;
+    let owner = PrincipalId::from_bytes([0x01; 16]);
+    let grant = GrantId::from_bytes([0x61; 16]);
+    let spaces = BTreeMap::from([(
+        space_id.clone(),
+        SpaceGrant {
+            role: SpaceRole::Owner,
+            read_classes: BTreeSet::from([DocClass::UserDoc]),
+            write_classes: BTreeSet::from([DocClass::UserDoc]),
+            project_root: None,
+        },
+    )]);
+    let auth = EngineAuthContext::for_human(
+        VerifiedHuman::attest(owner.clone(), grant.clone(), spaces.clone(), false)
+            .with_credential(AuthenticatedCredential::TrustedNone),
+    );
+    auth.taint().mark_bits(TAINT_SECRET_CONTENT);
+    assert_eq!(auth.taint().bits(), TAINT_SECRET_CONTENT);
+
+    // Staged & preflight clones must preserve TAINT_SECRET_CONTENT without fabricating bit 0.
+    let staged = auth.with_staged_taint();
+    assert_eq!(staged.taint().bits(), TAINT_SECRET_CONTENT);
+    assert!(!staged.taint().has_external_read());
+    let preflight = auth.with_preflight_taint();
+    assert_eq!(preflight.taint().bits(), TAINT_SECRET_CONTENT);
+    assert!(!preflight.taint().has_external_read());
+
+    // SpaceContext::commit_staged_taint must merge exact bits without fabricating bit 0.
+    let fresh_auth = EngineAuthContext::for_human(
+        VerifiedHuman::attest(owner.clone(), grant.clone(), spaces.clone(), false)
+            .with_credential(AuthenticatedCredential::TrustedNone),
+    );
+    let base_ctx = SpaceContext::new(fresh_auth.clone(), scope(1), budget()).unwrap();
+    let staged_ctx = base_ctx.with_staged_taint();
+    staged_ctx.auth().taint().mark_bits(TAINT_SECRET_CONTENT);
+    base_ctx.commit_staged_taint(&staged_ctx);
+    assert_eq!(fresh_auth.taint().bits(), TAINT_SECRET_CONTENT);
+
+    // intersect_current and check_external_not_narrowed must detect distinct bits.
+    let ext_only = EngineAuthContext::for_human(
+        VerifiedHuman::attest(owner.clone(), grant.clone(), spaces.clone(), false)
+            .with_credential(AuthenticatedCredential::TrustedNone),
+    );
+    ext_only.taint().mark_external_read();
+    let intersected = ext_only.intersect_current(&auth).unwrap();
+    assert_eq!(
+        intersected.taint().bits(),
+        TAINT_EXTERNAL_SPACE | TAINT_SECRET_CONTENT
+    );
+    assert!(matches!(
+        ext_only.check_external_not_narrowed(&intersected, false, false),
+        Err(DomainError::CrossSpaceTainted)
+    ));
+
+    // check_chat_thread_read_mask must preserve TAINT_SECRET_CONTENT without fabricating bit 0.
+    let space_obj = Space {
+        id: space_id,
+        lifecycle: SpaceLifecycle::Active,
+        kind: SpaceKind::Personal,
+    };
+    let pending = fresh_auth
+        .check_chat_thread_read_mask(
+            &space_obj,
+            &ChatThreadId::from_bytes([0x62; 16]),
+            ChatThreadKind::Personal,
+            &owner,
+            None,
+            TAINT_SECRET_CONTENT,
+        )
+        .unwrap();
+    assert_eq!(pending.bits(), TAINT_SECRET_CONTENT);
+    pending.discard();
+
+    // PendingTaint::finish_boundary MUST commit on post-boundary CursorStale AND
+    // CursorScopeMismatch (fail-closed).
+    for reason in [
+        ValidationReason::CursorStale,
+        ValidationReason::CursorScopeMismatch,
+    ] {
+        let clean = EngineAuthContext::for_human(VerifiedHuman::attest(
+            owner.clone(),
+            grant.clone(),
+            spaces.clone(),
+            false,
+        ));
+        let err: Result<(), PortError> = Err(DomainError::validation(reason).into());
+        let _ = PendingTaint::external().finish_boundary(&clean, err);
+        assert!(
+            clean.taint().has_external_read(),
+            "post-boundary {reason:?} must commit boundary taint"
+        );
+    }
+
+    // ClassEgressFence::{chat_transcript, chat} must preserve exact TAINT_SECRET_CONTENT
+    // bits without fabricating TAINT_EXTERNAL_SPACE.
+    let transcript_auth = EngineAuthContext::for_human(VerifiedHuman::attest(
+        owner.clone(),
+        grant.clone(),
+        spaces.clone(),
+        false,
+    ));
+    let chat_content = CanonicalChatContent::from_canonical_mask(
+        space_obj.clone(),
+        ChatThreadId::from_bytes([0x63; 16]),
+        ThreadEntrySeq::new(1).unwrap(),
+        TAINT_SECRET_CONTENT,
+        "secret reply".into(),
+        ContentDigest::from_bytes([0x63; 32]),
+        None,
+    );
+    assert_eq!(
+        ClassEgressFence::chat_transcript(&chat_content, &transcript_auth).unwrap(),
+        "secret reply"
+    );
+    assert_eq!(transcript_auth.taint().bits(), TAINT_SECRET_CONTENT);
+
+    let fence_auth =
+        EngineAuthContext::for_human(VerifiedHuman::attest(owner, grant, spaces, false));
+    let policy = ProviderPolicy {
+        provider: ProviderResourceId::from_bytes([0x64; 16]),
+        allowed_classes: BTreeSet::from([DocClass::UserDoc]),
+        audience: ProviderAudience::Personal { consented: true },
+    };
+    let _ = ClassEgressFence::chat(chat_content, &fence_auth, &policy).unwrap();
+    assert_eq!(fence_auth.taint().bits(), TAINT_SECRET_CONTENT);
 }

@@ -8,7 +8,7 @@ mod schema;
 
 pub(crate) use analysis::ChunkRelevance;
 pub use analysis::{TOKENIZER_VERSION, extract_note_body};
-pub use collector::LexicalFilter;
+pub use collector::{ChatVisibility, LexicalFilter};
 pub(crate) use pool::IdleReaderOwner;
 pub use pool::{ReaderCache, SeedLease, WriterPool};
 
@@ -42,7 +42,7 @@ use tantivy::{
     directory::RamDirectory,
     indexer::NoMergePolicy,
     query::Bm25StatisticsProvider,
-    schema::{Field, IndexRecordOption, Schema},
+    schema::{Field, IndexRecordOption},
     tokenizer::TokenizerManager,
 };
 
@@ -100,6 +100,13 @@ pub struct LexicalHit {
     pub score: f32,
 }
 
+/// Strict matches precede any weaker single-clause matches in the shared window.
+#[derive(Default)]
+pub(crate) struct RankedLexical {
+    pub hits: Vec<LexicalHit>,
+    pub strict_len: usize,
+}
+
 /// Receipt matches and the pinned segment used to score them.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct OverlayHits {
@@ -116,7 +123,7 @@ impl OverlayHits {
         candidate_limit: usize,
         floor: usize,
         browse: bool,
-    ) -> Vec<LexicalHit> {
+    ) -> RankedLexical {
         let note_order = |left: &LexicalHit, right: &LexicalHit| match (&left.key, &right.key) {
             (HitKey::Note(a), HitKey::Note(b)) => a.cmp(b),
             _ => Ordering::Equal,
@@ -136,7 +143,8 @@ impl OverlayHits {
             }
         }
         strict.truncate(candidate_limit);
-        let missing = floor.min(candidate_limit).saturating_sub(strict.len());
+        let strict_len = strict.len();
+        let missing = floor.min(candidate_limit).saturating_sub(strict_len);
         if missing != 0 {
             if !self.fallback.is_empty() {
                 fallback.extend_from_slice(&self.fallback);
@@ -144,7 +152,10 @@ impl OverlayHits {
             }
             strict.extend(fallback.into_iter().take(missing));
         }
-        strict
+        RankedLexical {
+            hits: strict,
+            strict_len,
+        }
     }
 }
 
@@ -193,6 +204,7 @@ impl LexicalIndex {
         Self::from_index(path.to_owned(), index, fields)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn open(path: &Path) -> Result<Self, LexicalError> {
         let (index, fields) = Self::open_index(path)?;
         Self::from_index(path.to_owned(), index, fields)
@@ -222,7 +234,8 @@ impl LexicalIndex {
         })
     }
 
-    pub fn schema(&self) -> &Schema {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn schema(&self) -> &tantivy::schema::Schema {
         &self.fields.schema
     }
 
@@ -238,6 +251,7 @@ impl LexicalIndex {
         Ok(self.index.load_metas()?.opstamp)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn apply(&self, pool: &WriterPool, updates: &[Update<'_>]) -> Result<usize, LexicalError> {
         self.commit_updates(pool, updates, None)
     }
@@ -391,6 +405,7 @@ impl LexicalIndex {
         Ok(result)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn search(
         &self,
         text: &str,
@@ -409,6 +424,7 @@ impl LexicalIndex {
         )
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn search_pinned(
         &self,
         searcher: &Searcher,
@@ -423,10 +439,11 @@ impl LexicalIndex {
             text,
             filter,
             candidate_limit,
-            top_k,
+            top_k.min(MAX_FALLBACK_FLOOR),
             filtered,
             &OverlayHits::default(),
         )
+        .map(|ranked| ranked.hits)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -436,12 +453,12 @@ impl LexicalIndex {
         text: &str,
         filter: &LexicalFilter<'_>,
         candidate_limit: usize,
-        top_k: usize,
+        fallback_floor: usize,
         filtered: bool,
         overlay: &OverlayHits,
-    ) -> Result<Vec<LexicalHit>, LexicalError> {
+    ) -> Result<RankedLexical, LexicalError> {
         if candidate_limit == 0 || (filter.classes == 0 && !filter.include_chats) {
-            return Ok(Vec::new());
+            return Ok(RankedLexical::default());
         }
         let fields = if filter.include_chats {
             &self.fields.bodies[..]
@@ -478,7 +495,7 @@ impl LexicalIndex {
         };
         let decode = |(score, address)| decode_hit(searcher, address, score);
         let ranked = collect(false, candidate_limit)?;
-        let floor = top_k.min(candidate_limit).min(MAX_FALLBACK_FLOOR);
+        let floor = fallback_floor.min(candidate_limit);
         let missing = floor.saturating_sub(ranked.len() + overlay.strict.len());
         let fallback = if missing != 0 && query.can_fallback() {
             let seen: HashSet<_> = ranked.iter().map(|(_, address)| *address).collect();
@@ -712,7 +729,7 @@ impl<'a> LexicalFilter<'a> {
             notes,
             classes,
             include_chats,
-            chat_viewer: None,
+            chat_visibility: ChatVisibility::SpaceGroupOnly,
             excluded: None,
             budget: None,
         }
@@ -729,7 +746,12 @@ impl<'a> LexicalFilter<'a> {
     }
 
     pub fn visible_chats_for(mut self, principal: &'a PrincipalId) -> Self {
-        self.chat_viewer = Some(principal);
+        self.chat_visibility = ChatVisibility::SpaceGroupAndOwner(principal);
+        self
+    }
+
+    pub fn visible_keeper_log(mut self, owner: &'a PrincipalId, thread: &'a ChatThreadId) -> Self {
+        self.chat_visibility = ChatVisibility::KeeperLog { owner, thread };
         self
     }
 }

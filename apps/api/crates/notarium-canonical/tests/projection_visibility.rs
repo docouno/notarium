@@ -13,8 +13,7 @@ use std::{
 
 use notarium_canonical::{
     CanonicalConfig, CanonicalRuntime, CanonicalStore, CreateFolderSpec, CreateSpaceSpec,
-    LiveDenseLookup, LiveNoteStatus, ProjectionErasures, ProjectionVisibilityCleanup, SpaceRecord,
-    StoppedProjectionOwner,
+    LiveDenseLookup, LiveNoteStatus, SpaceRecord, StoppedProjectionOwner,
     changes::SyntheticNoteSpec,
     writer::{BatchEventDraft, ItemCommitArtifacts, PreparedWriteIntent},
 };
@@ -27,11 +26,10 @@ use notarium_core::{
     model::Lifecycle,
     ports::{
         ChangeBroadcast, ChangeNotice, DeleteDisposition, DeleteNote, Mutation, NoteWritePort,
-        PortFuture, Preconditions, ServicePurpose, SpaceContext,
+        Preconditions, ServicePurpose, SpaceContext,
     },
     receipt::{ChangeCursor, CommandIdentity},
 };
-use tokio::sync::Notify;
 
 use support::{
     StorageTestFixtures, TempDataRoot, assert_validation_err, maintenance_ctx, sample_folder_id,
@@ -40,31 +38,6 @@ use support::{
 };
 
 struct OneNote(NoteId, Option<ProjectionGeneration>);
-
-#[derive(Default)]
-struct HeldCleanup {
-    purged: std::sync::Mutex<Vec<NoteId>>,
-    started: Notify,
-    complete: Notify,
-}
-
-impl ProjectionVisibilityCleanup for HeldCleanup {
-    fn erase_visibility<'a>(
-        &'a self,
-        _canonical: &'a CanonicalStore,
-        erasures: &'a ProjectionErasures,
-    ) -> PortFuture<'a, ()> {
-        Box::pin(async move {
-            self.purged
-                .lock()
-                .unwrap()
-                .extend_from_slice(&erasures.purged);
-            self.started.notify_one();
-            self.complete.notified().await;
-            Ok(())
-        })
-    }
-}
 
 impl LiveDenseLookup for OneNote {
     fn slots(&self) -> u32 {
@@ -77,6 +50,30 @@ impl LiveDenseLookup for OneNote {
 
     fn generation(&self) -> Option<ProjectionGeneration> {
         self.1
+    }
+}
+
+struct SeqLookup {
+    note: NoteId,
+    generation: ProjectionGeneration,
+    seq: SpaceSeq,
+}
+
+impl LiveDenseLookup for SeqLookup {
+    fn slots(&self) -> u32 {
+        1
+    }
+
+    fn dense_id(&self, note: &NoteId) -> Option<u32> {
+        (note == &self.note).then_some(0)
+    }
+
+    fn generation(&self) -> Option<ProjectionGeneration> {
+        Some(self.generation)
+    }
+
+    fn published_seq(&self) -> Option<SpaceSeq> {
+        Some(self.seq)
     }
 }
 
@@ -351,11 +348,6 @@ async fn a_late_lookup_cannot_replace_a_promoted_or_retired_generation() {
     assert_validation_err(&bind(1).await.map(|_| ()), ValidationReason::NotReady);
     assert!(serving.try_read().is_ok());
 
-    let cleanup = Arc::new(HeldCleanup::default());
-    cleanup.complete.notify_one();
-    store
-        .set_projection_visibility_cleanup(&projection, cleanup)
-        .unwrap();
     store
         .commit_synthetic_note_purge_for_test(&space.scope, space.active_epoch, &note)
         .await
@@ -395,7 +387,7 @@ async fn a_late_lookup_cannot_replace_a_promoted_or_retired_generation() {
 }
 
 #[tokio::test]
-async fn purge_waits_for_derived_erasure_even_when_space_is_suspended() {
+async fn purge_advances_required_erasure_seq_even_when_space_is_suspended() {
     let root = TempDataRoot::new("projection-erase-sqlite");
     let config = CanonicalConfig::local_default(sample_installation_id(31), root.data_root());
     let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
@@ -410,49 +402,38 @@ async fn purge_waits_for_derived_erasure_even_when_space_is_suspended() {
         .suspend_projection_space(&projection, &space.scope)
         .await
         .unwrap();
-    let cleanup = Arc::new(HeldCleanup::default());
-    store
-        .set_projection_visibility_cleanup(&projection, cleanup.clone())
-        .unwrap();
+    assert!(held.try_read().is_err());
 
-    let writer = store.clone();
-    let target = note.clone();
-    let scope = space.scope.clone();
-    let epoch = space.active_epoch;
-    let committing = tokio::spawn(async move {
-        writer
-            .commit_synthetic_note_purge_for_test(&scope, epoch, &target)
-            .await
-    });
-    tokio::time::timeout(Duration::from_secs(3), cleanup.started.notified())
+    let purge_seq = store
+        .commit_synthetic_note_purge_for_test(&space.scope, space.active_epoch, &note)
         .await
         .unwrap();
-    assert_eq!(*cleanup.purged.lock().unwrap(), vec![note.clone()]);
-    assert!(held.try_read().is_err());
-    assert!(!committing.is_finished());
-    cleanup.complete.notify_one();
-    committing.await.unwrap().unwrap();
+    assert_eq!(
+        store
+            .live_visibility_fence()
+            .required_erasure_seq(&space.scope),
+        purge_seq
+    );
 
     let fresh = store
         .admit_projection_space(&projection, &space.scope)
         .await
         .unwrap();
+    let permit = fresh.try_read().unwrap();
+    assert_eq!(permit.required_erasure_seq(), purge_seq);
     assert_eq!(
-        fresh
-            .try_read()
-            .unwrap()
-            .classify(&owner_ctx(&space), &note, true)
-            .unwrap(),
+        permit.classify(&owner_ctx(&space), &note, true).unwrap(),
         LiveNoteStatus::PurgedOrAbsent,
     );
+    drop(permit);
     runtime.shutdown().await.unwrap();
 }
 
 #[tokio::test]
-async fn cold_purge_receipt_repairs_derived_erasure_after_lost_commit_reply() {
+async fn cold_purge_receipt_records_required_erasure_seq_after_lost_commit_reply() {
     let root = TempDataRoot::new("projection-erase-unknown-sqlite");
     let config = CanonicalConfig::local_default(sample_installation_id(34), root.data_root());
-    let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
+    let (store, runtime) = CanonicalRuntime::open(config.clone()).await.unwrap();
     let space = create_space(&store, 34).await;
     let (_, _, note) = folder_and_note(&store, &space).await;
     let revision = store
@@ -461,11 +442,6 @@ async fn cold_purge_receipt_repairs_derived_erasure_after_lost_commit_reply() {
         .unwrap()
         .unwrap()
         .revision_id;
-    let projection = maintenance_ctx(ServicePurpose::Projection);
-    let cleanup = Arc::new(HeldCleanup::default());
-    store
-        .set_projection_visibility_cleanup(&projection, cleanup.clone())
-        .unwrap();
     let mutation = Mutation {
         identity: CommandIdentity {
             scope: space.scope.clone(),
@@ -492,19 +468,32 @@ async fn cold_purge_receipt_repairs_derived_erasure_after_lost_commit_reply() {
         initial,
         Err(PortError::Unavailable(failure)) if failure.effect() == CommitEffect::Unknown
     ));
-    assert!(cleanup.purged.lock().unwrap().is_empty());
 
-    let worker = store.clone();
-    let ctx = owner_ctx(&space);
-    let retry = tokio::spawn(async move { worker.delete_note(ctx, mutation).await });
-    tokio::time::timeout(Duration::from_secs(3), cleanup.started.notified())
+    let replayed = store
+        .delete_note(owner_ctx(&space), mutation)
         .await
         .unwrap();
-    assert_eq!(*cleanup.purged.lock().unwrap(), vec![note]);
-    assert!(!retry.is_finished());
-    cleanup.complete.notify_one();
-    retry.await.unwrap().unwrap();
+    assert_eq!(
+        store
+            .live_visibility_fence()
+            .required_erasure_seq(&space.scope),
+        replayed.receipt.seq(),
+    );
+    drop(store);
     runtime.shutdown().await.unwrap();
+
+    // Cold reopen must hydrate `required_erasure_seq` from canonical purge fences on admission.
+    let (reopened, reopened_runtime) = CanonicalRuntime::open(config).await.unwrap();
+    let projection = maintenance_ctx(ServicePurpose::Projection);
+    let admitted = reopened
+        .admit_projection_space(&projection, &space.scope)
+        .await
+        .unwrap();
+    assert_eq!(
+        admitted.try_read().unwrap().required_erasure_seq(),
+        replayed.receipt.seq(),
+    );
+    reopened_runtime.shutdown().await.unwrap();
 }
 
 fn queued_owner_write(space: &SpaceRecord) -> PreparedWriteIntent {
@@ -547,10 +536,10 @@ async fn postgres_next_epoch_requires_the_previous_runtime_to_drain() {
     let fixtures = StorageTestFixtures::load_required();
     let schema = fixtures.fresh_pg_schema();
     let installation = sample_installation_id(25);
-    let local_a = TempDataRoot::new("projection-owner-pg-a");
-    let local_b = TempDataRoot::new("projection-owner-pg-b");
-    let first_config = fixtures.pg_local_config(installation.clone(), &schema, local_a.data_root());
-    let second_config = fixtures.pg_local_config(installation, &schema, local_b.data_root());
+    let first_config = fixtures
+        .open_pg_s3_config(installation.clone(), &schema)
+        .await;
+    let second_config = fixtures.open_pg_s3_config(installation, &schema).await;
     let (first, first_runtime) = CanonicalRuntime::open(first_config).await.unwrap();
     let (second, second_runtime) = CanonicalRuntime::open(second_config).await.unwrap();
     let space = create_space(&first, 26).await;
@@ -713,6 +702,7 @@ async fn suspend_revokes_queued_writer_gate_and_re_admission_observes_post_write
                 },
                 preconditions: Preconditions::default(),
                 input: notarium_core::ports::CreateNote {
+                    folder_page: false,
                     note: note.clone(),
                     parent: None,
                     slug: "race-note".into(),
@@ -785,8 +775,9 @@ async fn suspend_revokes_queued_writer_gate_and_re_admission_observes_post_write
 async fn postgres_drain_blocks_concurrent_re_admission_and_single_conn_pool_never_deadlocks() {
     let fixtures = StorageTestFixtures::load_required();
     let schema = fixtures.fresh_pg_schema();
-    let dir = TempDataRoot::new("projection-pg-single-conn");
-    let mut config = fixtures.pg_local_config(sample_installation_id(32), &schema, dir.data_root());
+    let mut config = fixtures
+        .open_pg_s3_config(sample_installation_id(32), &schema)
+        .await;
     if let notarium_canonical::SqlBackendConfig::Postgres {
         ref mut pool_size, ..
     } = config.sql
@@ -817,37 +808,6 @@ async fn postgres_drain_blocks_concurrent_re_admission_and_single_conn_pool_neve
         projection.budget.clone(),
     )
     .unwrap();
-
-    // Cleanup hook that fails once on the first purge while space is suspended (creating
-    // cleanup_debt), then succeeds on the subsequent write on a 1-connection pool.
-    struct FailOnceCleanup {
-        failed_once: std::sync::atomic::AtomicBool,
-        calls: std::sync::atomic::AtomicUsize,
-    }
-    impl ProjectionVisibilityCleanup for FailOnceCleanup {
-        fn erase_visibility<'a>(
-            &'a self,
-            _canonical: &'a CanonicalStore,
-            _erasures: &'a ProjectionErasures,
-        ) -> PortFuture<'a, ()> {
-            Box::pin(async move {
-                self.calls.fetch_add(1, Ordering::SeqCst);
-                if !self.failed_once.swap(true, Ordering::SeqCst) {
-                    return Err(PortError::Domain(DomainError::validation(
-                        ValidationReason::NotReady,
-                    )));
-                }
-                Ok(())
-            })
-        }
-    }
-    let cleanup = Arc::new(FailOnceCleanup {
-        failed_once: std::sync::atomic::AtomicBool::new(false),
-        calls: std::sync::atomic::AtomicUsize::new(0),
-    });
-    store
-        .set_projection_visibility_cleanup(&projection, cleanup.clone())
-        .unwrap();
 
     let handle = store
         .admit_projection_space(&projection, &space.scope)
@@ -891,6 +851,7 @@ async fn postgres_drain_blocks_concurrent_re_admission_and_single_conn_pool_neve
         },
         preconditions: Preconditions::default(),
         input: notarium_core::ports::CreateNote {
+            folder_page: false,
             note: note_a.clone(),
             parent: None,
             slug: "pool-one-a".into(),
@@ -905,14 +866,13 @@ async fn postgres_drain_blocks_concurrent_re_admission_and_single_conn_pool_neve
     let replayed = store.create_note(owner.clone(), create_cmd).await.unwrap();
     assert_eq!(created.receipt.seq(), replayed.receipt.seq());
 
-    // 3. Suspend space, purge note_a (cleanup fails once -> records cleanup_debt), then commit
-    //    note_b on pool_size = 1: writer must drop cached_pg_conn before draining cleanup_debt
-    //    and return Ok (not UnknownCommit).
+    // 3. Suspend space, purge note_a (advances required_erasure_seq immediately),
+    //    then commit note_b on pool_size = 1 without self-deadlock.
     store
         .suspend_projection_space(&projection, &space.scope)
         .await
         .unwrap();
-    let purge_err = store
+    let purged = store
         .delete_note(
             owner.clone(),
             Mutation {
@@ -930,15 +890,13 @@ async fn postgres_drain_blocks_concurrent_re_admission_and_single_conn_pool_neve
             },
         )
         .await
-        .unwrap_err();
-    assert!(
-        matches!(
-            purge_err,
-            PortError::Unavailable(ref failure) if failure.effect() == CommitEffect::Unknown
-        ),
-        "expected UnknownCommit when cleanup hook fails once, got {purge_err:?}"
+        .expect("suspended purge on pool_size=1 must commit cleanly");
+    assert_eq!(
+        store
+            .live_visibility_fence()
+            .required_erasure_seq(&space.scope),
+        purged.receipt.seq()
     );
-    assert_eq!(cleanup.calls.load(Ordering::SeqCst), 1);
 
     let note_b = sample_note_id(36);
     store
@@ -953,6 +911,7 @@ async fn postgres_drain_blocks_concurrent_re_admission_and_single_conn_pool_neve
                 },
                 preconditions: Preconditions::default(),
                 input: notarium_core::ports::CreateNote {
+                    folder_page: false,
                     note: note_b,
                     parent: None,
                     slug: "pool-one-b".into(),
@@ -962,8 +921,7 @@ async fn postgres_drain_blocks_concurrent_re_admission_and_single_conn_pool_neve
             },
         )
         .await
-        .expect("subsequent write draining cleanup_debt on pool_size=1 must not self-deadlock");
-    assert!(cleanup.calls.load(Ordering::SeqCst) >= 2);
+        .expect("subsequent write after suspended purge on pool_size=1 must not self-deadlock");
 
     // 4. Re-admit the suspended space concurrently with another write on pool_size = 1.
     drop(handle);
@@ -981,6 +939,7 @@ async fn postgres_drain_blocks_concurrent_re_admission_and_single_conn_pool_neve
                 },
                 preconditions: Preconditions::default(),
                 input: notarium_core::ports::CreateNote {
+                    folder_page: false,
                     note: note_c,
                     parent: None,
                     slug: "pool-one-c".into(),
@@ -1040,8 +999,9 @@ async fn postgres_drain_blocks_concurrent_re_admission_and_single_conn_pool_neve
 async fn postgres_multi_space_pool_size_two_concurrent_purges_never_self_deadlock() {
     let fixtures = StorageTestFixtures::load_required();
     let schema = fixtures.fresh_pg_schema();
-    let dir = TempDataRoot::new("projection-pg-pool-two");
-    let mut config = fixtures.pg_local_config(sample_installation_id(38), &schema, dir.data_root());
+    let mut config = fixtures
+        .open_pg_s3_config(sample_installation_id(38), &schema)
+        .await;
     if let notarium_canonical::SqlBackendConfig::Postgres {
         ref mut pool_size, ..
     } = config.sql
@@ -1050,28 +1010,6 @@ async fn postgres_multi_space_pool_size_two_concurrent_purges_never_self_deadloc
     }
     let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
     let projection = maintenance_ctx(ServicePurpose::Projection);
-
-    struct CountingCleanup {
-        calls: std::sync::atomic::AtomicUsize,
-    }
-    impl ProjectionVisibilityCleanup for CountingCleanup {
-        fn erase_visibility<'a>(
-            &'a self,
-            _canonical: &'a CanonicalStore,
-            _erasures: &'a ProjectionErasures,
-        ) -> PortFuture<'a, ()> {
-            Box::pin(async move {
-                self.calls.fetch_add(1, Ordering::SeqCst);
-                Ok(())
-            })
-        }
-    }
-    let cleanup = Arc::new(CountingCleanup {
-        calls: std::sync::atomic::AtomicUsize::new(0),
-    });
-    store
-        .set_projection_visibility_cleanup(&projection, cleanup.clone())
-        .unwrap();
 
     let space_a = create_space(&store, 38).await;
     let space_b = create_space(&store, 39).await;
@@ -1127,6 +1065,7 @@ async fn postgres_multi_space_pool_size_two_concurrent_purges_never_self_deadloc
                     },
                     preconditions: Preconditions::default(),
                     input: notarium_core::ports::CreateNote {
+                        folder_page: false,
                         note: note_a.clone(),
                         parent: None,
                         slug: format!("p2-a-{round}"),
@@ -1146,6 +1085,7 @@ async fn postgres_multi_space_pool_size_two_concurrent_purges_never_self_deadloc
                     },
                     preconditions: Preconditions::default(),
                     input: notarium_core::ports::CreateNote {
+                        folder_page: false,
                         note: note_b.clone(),
                         parent: None,
                         slug: format!("p2-b-{round}"),
@@ -1192,8 +1132,20 @@ async fn postgres_multi_space_pool_size_two_concurrent_purges_never_self_deadloc
                 },
             ),
         );
-        pa.expect("concurrent purge on space A with pool_size=2 must not self-deadlock");
-        pb.expect("concurrent purge on space B with pool_size=2 must not self-deadlock");
+        let pa = pa.expect("concurrent purge on space A with pool_size=2 must not self-deadlock");
+        let pb = pb.expect("concurrent purge on space B with pool_size=2 must not self-deadlock");
+        assert!(
+            store
+                .live_visibility_fence()
+                .required_erasure_seq(&space_a.scope)
+                >= pa.receipt.seq()
+        );
+        assert!(
+            store
+                .live_visibility_fence()
+                .required_erasure_seq(&space_b.scope)
+                >= pb.receipt.seq()
+        );
         assert!(
             store
                 .live_visibility_fence()
@@ -1210,11 +1162,6 @@ async fn postgres_multi_space_pool_size_two_concurrent_purges_never_self_deadloc
         );
     }
 
-    assert!(
-        cleanup.calls.load(Ordering::SeqCst) >= 12,
-        "expected cleanup hook to run on all 6 rounds x 2 spaces, got {}",
-        cleanup.calls.load(Ordering::SeqCst)
-    );
     runtime.shutdown().await.unwrap();
     fixtures.drop_pg_schema(&schema).await;
 }
@@ -1223,8 +1170,9 @@ async fn postgres_multi_space_pool_size_two_concurrent_purges_never_self_deadloc
 async fn postgres_pool_size_one_back_to_back_writes_racing_admit_never_abba_deadlock() {
     let fixtures = StorageTestFixtures::load_required();
     let schema = fixtures.fresh_pg_schema();
-    let dir = TempDataRoot::new("projection-pg-pool-one-abba");
-    let mut config = fixtures.pg_local_config(sample_installation_id(42), &schema, dir.data_root());
+    let mut config = fixtures
+        .open_pg_s3_config(sample_installation_id(42), &schema)
+        .await;
     if let notarium_canonical::SqlBackendConfig::Postgres {
         ref mut pool_size, ..
     } = config.sql
@@ -1295,8 +1243,9 @@ async fn postgres_pool_size_one_back_to_back_writes_racing_admit_never_abba_dead
 async fn postgres_multi_space_trickle_writes_never_starve_admit() {
     let fixtures = StorageTestFixtures::load_required();
     let schema = fixtures.fresh_pg_schema();
-    let dir = TempDataRoot::new("projection-pg-pool-three-trickle");
-    let mut config = fixtures.pg_local_config(sample_installation_id(60), &schema, dir.data_root());
+    let mut config = fixtures
+        .open_pg_s3_config(sample_installation_id(60), &schema)
+        .await;
     if let notarium_canonical::SqlBackendConfig::Postgres {
         ref mut pool_size, ..
     } = config.sql
@@ -1386,65 +1335,139 @@ async fn postgres_multi_space_trickle_writes_never_starve_admit() {
 }
 
 #[tokio::test]
-async fn admit_rejects_stale_lookup_across_repeated_retries_after_unadmitted_purge_debt() {
-    struct SeqLookup {
-        note: NoteId,
-        generation: ProjectionGeneration,
-        seq: SpaceSeq,
-    }
-
-    impl LiveDenseLookup for SeqLookup {
-        fn slots(&self) -> u32 {
-            1
-        }
-
-        fn dense_id(&self, note: &NoteId) -> Option<u32> {
-            (note == &self.note).then_some(0)
-        }
-
-        fn generation(&self) -> Option<ProjectionGeneration> {
-            Some(self.generation)
-        }
-
-        fn published_seq(&self) -> Option<SpaceSeq> {
-            Some(self.seq)
-        }
-    }
-
-    struct FailOnceCleanup {
-        failed_once: std::sync::atomic::AtomicBool,
-    }
-
-    impl ProjectionVisibilityCleanup for FailOnceCleanup {
-        fn erase_visibility<'a>(
-            &'a self,
-            _canonical: &'a CanonicalStore,
-            _erasures: &'a ProjectionErasures,
-        ) -> PortFuture<'a, ()> {
-            Box::pin(async move {
-                if !self.failed_once.swap(true, Ordering::AcqRel) {
-                    return Err(DomainError::validation(ValidationReason::NotReady).into());
-                }
-                Ok(())
-            })
-        }
-    }
-
-    let root = TempDataRoot::new("visibility-retired-floor");
-    let (store, runtime) = CanonicalRuntime::open(CanonicalConfig::local_default(
-        sample_installation_id(77),
-        root.data_root(),
-    ))
-    .await
-    .unwrap();
+async fn mixed_batch_retires_lookups_at_the_purge_but_waits_for_the_tail_on_delivery() {
+    let root = TempDataRoot::new("visibility-mixed-purge");
+    let config = CanonicalConfig::local_default(sample_installation_id(76), root.data_root());
+    let (store, runtime) = CanonicalRuntime::open(config.clone()).await.unwrap();
     let projection = maintenance_ctx(ServicePurpose::Projection);
-    let registration = store
-        .prepare_projection_visibility_cleanup(&projection, "0123456789abcdef0123456789abcdef")
+    let space = create_space(&store, 76).await;
+    let (_, _, note) = folder_and_note(&store, &space).await;
+    let admitted = store
+        .admit_projection_space(&projection, &space.scope)
         .await
         .unwrap();
-    registration.attach(Arc::new(FailOnceCleanup {
-        failed_once: std::sync::atomic::AtomicBool::new(false),
-    }));
+    let before = admitted.try_read().unwrap().head();
+
+    // Hold a separate command after batch assembly so the actor sees the
+    // purge and ordinary write together on the next mailbox drain.
+    let hold = store.acquire_writer_safe_point().await.unwrap();
+    tokio::select! {
+        result = store.submit_fixture_write_command::<u64>(&projection.budget, queued_owner_write(&space)) =>
+            panic!("writer bypassed safe point: {result:?}"),
+        blocked = store.wait_for_writer_safe_point_block_for_test() => blocked.unwrap(),
+        _ = tokio::time::sleep(Duration::from_secs(3)) => panic!("writer did not reach safe point"),
+    }
+    assert!(!store.has_active_sqlite_writes_for_test().unwrap());
+    let mutation = Mutation {
+        identity: CommandIdentity {
+            scope: space.scope.clone(),
+            actor: space.owner.clone(),
+            key: CommandKey::from_bytes([76; 16]),
+            hash: ContentDigest::from_bytes([76; 32]),
+        },
+        preconditions: Preconditions::default(),
+        input: DeleteNote {
+            note,
+            disposition: DeleteDisposition::Purge,
+        },
+    };
+    let mut purge = pin!(store.delete_note(owner_ctx(&space), mutation.clone()));
+    poll_fn(|cx| {
+        assert!(purge.as_mut().poll(cx).is_pending());
+        if store.has_active_sqlite_writes_for_test().unwrap() {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    })
+    .await;
+    let mut tail = pin!(
+        store.submit_fixture_write_command::<u64>(&projection.budget, queued_owner_write(&space))
+    );
+    poll_fn(|cx| {
+        assert!(tail.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    drop(hold);
+
+    let purge_seq = purge.await.unwrap().receipt.seq();
+    let through = SpaceSeq::new(tail.await.unwrap()).unwrap();
+    assert_eq!(through, purge_seq.checked_next().unwrap());
+    assert_eq!(admitted.try_read().unwrap().required_erasure_seq(), through);
+    assert_eq!(
+        store
+            .live_visibility_fence()
+            .required_erasure_seq(&space.scope),
+        through
+    );
+    let lookup = |seq| {
+        Arc::new(SeqLookup {
+            note: sample_note_id(78),
+            generation: ProjectionGeneration::new(1).unwrap(),
+            seq,
+        })
+    };
+    let stale = store
+        .admit_projection_space_with_lookup(&projection, &space.scope, lookup(before))
+        .await
+        .map(|_| ());
+    assert_validation_err(&stale, ValidationReason::NotReady);
+    let recovered = store
+        .admit_projection_space_with_lookup(&projection, &space.scope, lookup(purge_seq))
+        .await
+        .unwrap();
+    assert_eq!(
+        recovered.try_read().unwrap().required_erasure_seq(),
+        through
+    );
+
+    // A later ordinary batch must neither clear the delivery floor nor
+    // force recovery to wait for unrelated commands at the current head.
+    let later = store
+        .submit_fixture_write_command::<u64>(&projection.budget, queued_owner_write(&space))
+        .await
+        .unwrap();
+    assert!(later > through.get());
+    store
+        .drain_projection_owner(&maintenance_ctx(ServicePurpose::Revocation), &space.scope)
+        .await
+        .unwrap();
+    assert!(recovered.try_read().is_err());
+    let readmitted = store
+        .admit_projection_space_with_lookup(&projection, &space.scope, lookup(purge_seq))
+        .await
+        .unwrap();
+    assert_eq!(
+        readmitted.try_read().unwrap().required_erasure_seq(),
+        through
+    );
+    runtime.shutdown().await.unwrap();
+
+    let (fresh, runtime) = CanonicalRuntime::open(config).await.unwrap();
+    let replay = fresh
+        .delete_note(owner_ctx(&space), mutation)
+        .await
+        .unwrap();
+    assert_eq!(replay.receipt.seq(), purge_seq);
+    let floor = fresh
+        .live_visibility_fence()
+        .required_erasure_seq(&space.scope);
+    assert!((purge_seq..=through).contains(&floor));
+    let cold = fresh
+        .admit_projection_space_with_lookup(&projection, &space.scope, lookup(purge_seq))
+        .await
+        .unwrap();
+    assert_eq!(cold.try_read().unwrap().required_erasure_seq(), through);
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn admit_rejects_stale_lookup_across_repeated_retries_after_unadmitted_purge() {
+    let root = TempDataRoot::new("visibility-retired-floor");
+    let config = CanonicalConfig::local_default(sample_installation_id(77), root.data_root());
+    let (store, runtime) = CanonicalRuntime::open(config.clone()).await.unwrap();
+    let projection = maintenance_ctx(ServicePurpose::Projection);
 
     let space = create_space(&store, 77).await;
     let ctx = owner_ctx(&space);
@@ -1473,10 +1496,8 @@ async fn admit_rejects_stale_lookup_across_repeated_retries_after_unadmitted_pur
         .unwrap()
         .last_seq;
 
-    // Purge while the Space is unadmitted (GateData::Empty). The cleanup
-    // callback fails on its first call, leaving purge debt recorded on the
-    // fence without an admitted LiveState.
-    let purge_err = store
+    // Purge while the Space is unadmitted (GateData::Empty).
+    let purged = store
         .delete_note(
             ctx.clone(),
             Mutation {
@@ -1494,19 +1515,21 @@ async fn admit_rejects_stale_lookup_across_repeated_retries_after_unadmitted_pur
             },
         )
         .await
-        .unwrap_err();
-    assert!(matches!(
-        purge_err,
-        PortError::Unavailable(failure) | PortError::Internal(failure)
-            if failure.effect() == CommitEffect::Unknown
-    ));
+        .unwrap();
 
     let post_purge_seq = store
         .read_space(&space.scope.space_id)
         .await
         .unwrap()
         .last_seq;
+    assert_eq!(post_purge_seq, purged.receipt.seq());
     assert!(post_purge_seq > pre_purge_seq);
+    assert_eq!(
+        store
+            .live_visibility_fence()
+            .required_erasure_seq(&space.scope),
+        post_purge_seq
+    );
 
     let gen1 = ProjectionGeneration::new(1).unwrap();
     let stale_lookup: Arc<dyn LiveDenseLookup> = Arc::new(SeqLookup {
@@ -1515,33 +1538,509 @@ async fn admit_rejects_stale_lookup_across_repeated_retries_after_unadmitted_pur
         seq: pre_purge_seq,
     });
 
-    // Call #1 drains cleanup_debt, records retired_floor on the fence, and
-    // rejects the pre-purge lookup.
-    let res1 = store
-        .admit_projection_space_with_lookup(&projection, &space.scope, Arc::clone(&stale_lookup))
-        .await
-        .map(|_| ());
-    assert_validation_err(&res1, ValidationReason::NotReady);
+    // Repeated retries MUST reject the pre-purge lookup.
+    for _ in 0..2 {
+        let res = store
+            .admit_projection_space_with_lookup(
+                &projection,
+                &space.scope,
+                Arc::clone(&stale_lookup),
+            )
+            .await
+            .map(|_| ());
+        assert_validation_err(&res, ValidationReason::NotReady);
+    }
 
-    // Call #2 (after cleanup_debt has already been removed) MUST still reject
-    // the pre-purge lookup using the persisted retired_floor on the fence.
-    let res2 = store
+    // Reopening from cold storage MUST also reject the pre-purge lookup using
+    // canonical `revision_purge_fences` and accept a fresh post-purge lookup.
+    drop(store);
+    runtime.shutdown().await.unwrap();
+    let (reopened, reopened_runtime) = CanonicalRuntime::open(config).await.unwrap();
+    let res_cold = reopened
         .admit_projection_space_with_lookup(&projection, &space.scope, stale_lookup)
         .await
         .map(|_| ());
-    assert_validation_err(&res2, ValidationReason::NotReady);
+    assert_validation_err(&res_cold, ValidationReason::NotReady);
 
-    // A fresh post-purge lookup at `post_purge_seq` MUST be admitted.
     let fresh_lookup: Arc<dyn LiveDenseLookup> = Arc::new(SeqLookup {
         note: note_id,
         generation: gen1,
         seq: post_purge_seq,
     });
-    let admitted = store
+    let admitted = reopened
         .admit_projection_space_with_lookup(&projection, &space.scope, fresh_lookup)
         .await
         .unwrap();
-    assert!(admitted.try_read().is_ok());
+    assert_eq!(
+        admitted.try_read().unwrap().required_erasure_seq(),
+        post_purge_seq
+    );
+
+    reopened_runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn restore_rotation_returns_not_ready_for_new_incarnation_and_releases_old_lookup() {
+    use notarium_core::{model::HistoryScope, ports::BackupParticipantPort, receipt::ChangeCursor};
+
+    let temp = TempDataRoot::new("visibility-restore-rotation");
+    let config = CanonicalConfig::local_default(sample_installation_id(95), temp.data_root());
+    let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
+    let projection = maintenance_ctx(ServicePurpose::Projection);
+    let space = create_space(&store, 95).await;
+    let note_id = NoteId::from_bytes([95; 16]);
+    let gen1 = ProjectionGeneration::new(1).unwrap();
+    let old_lookup: Arc<dyn LiveDenseLookup> = Arc::new(SeqLookup {
+        note: note_id,
+        generation: gen1,
+        seq: space.last_seq,
+    });
+    let weak_old_lookup = Arc::downgrade(&old_lookup);
+    let _admitted_i1 = store
+        .admit_projection_space_with_lookup(&projection, &space.scope, old_lookup)
+        .await
+        .unwrap();
+    assert!(
+        weak_old_lookup.upgrade().is_some(),
+        "admitted LiveState must hold lookup before restore"
+    );
+
+    let scope_i2 = HistoryScope {
+        space_id: space.scope.space_id.clone(),
+        incarnation: sample_incarnation(195),
+    };
+    let cursor = ChangeCursor {
+        scope: scope_i2.clone(),
+        after: space.last_seq,
+    };
+    store
+        .restore_cursors(maintenance_ctx(ServicePurpose::Restore), vec![cursor])
+        .await
+        .unwrap();
+
+    // Stale pre-restore lookup must be released immediately on visibility invalidation.
+    assert!(
+        weak_old_lookup.upgrade().is_none(),
+        "restore invalidation must drop pre-restore DenseLookup rather than pinning old generation handles"
+    );
+
+    // Valid post-restore scope (S, I2) must see NotReady (not HistoryIncarnationMismatch)
+    // across all three LiveLifecycleFence read entrypoints until (S, I2) is admitted.
+    let fence = store.live_visibility_fence();
+    let read_budget = projection.budget.clone();
+    assert_validation_err(
+        &fence.space(&scope_i2).map(|_| ()),
+        ValidationReason::NotReady,
+    );
+    assert_validation_err(
+        &fence.read_space(&scope_i2, &read_budget).await.map(|_| ()),
+        ValidationReason::NotReady,
+    );
+    assert_validation_err(
+        &fence
+            .read_verified_for_projection(&scope_i2, &read_budget)
+            .await
+            .map(|_| ()),
+        ValidationReason::NotReady,
+    );
+
+    // Once (S, I2) is admitted, (S, I2) succeeds and stale (S, I1) is rejected as
+    // HistoryIncarnationMismatch.
+    let _admitted_i2 = store
+        .admit_projection_space(&projection, &scope_i2)
+        .await
+        .unwrap();
+    assert!(fence.space(&scope_i2).is_ok());
+    assert_validation_err(
+        &fence.space(&space.scope).map(|_| ()),
+        ValidationReason::HistoryIncarnationMismatch,
+    );
 
     runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn invalidated_dense_lookup_state_never_resurrects_readable_on_subsequent_write() {
+    let temp = TempDataRoot::new("visibility-no-resurrect");
+    let config = CanonicalConfig::local_default(sample_installation_id(96), temp.data_root());
+    let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
+    let projection = maintenance_ctx(ServicePurpose::Projection);
+    let space = create_space(&store, 96).await;
+    let ctx = owner_ctx(&space);
+
+    let note_1 = sample_note_id(96);
+    let cmd_id = |b: u8| CommandIdentity {
+        scope: space.scope.clone(),
+        actor: space.owner.clone(),
+        key: CommandKey::from_bytes([b; 16]),
+        hash: ContentDigest::from_bytes([b; 32]),
+    };
+    store
+        .create_note(
+            ctx.clone(),
+            Mutation {
+                identity: cmd_id(0x60),
+                preconditions: Preconditions::default(),
+                input: notarium_core::ports::CreateNote {
+                    folder_page: false,
+                    note: note_1.clone(),
+                    parent: None,
+                    slug: "dense-one".into(),
+                    class: DocClass::UserDoc,
+                    carrier: "# Dense One\n".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+
+    // Admit with dense lookup so `note_1` is stored ONLY in `state.dense`, not `state.delta`.
+    let lookup: Arc<dyn LiveDenseLookup> = Arc::new(OneNote(
+        note_1.clone(),
+        Some(ProjectionGeneration::new(1).unwrap()),
+    ));
+    let admitted = store
+        .admit_projection_space_with_lookup(&projection, &space.scope, lookup)
+        .await
+        .unwrap();
+    {
+        let permit = admitted.try_read().unwrap();
+        assert!(matches!(
+            permit.classify(&ctx, &note_1, false).unwrap(),
+            LiveNoteStatus::ActiveVisible(_)
+        ));
+    }
+
+    // Trigger `LiveWriteSet::drop` invalidation (`readable = false`, `lookup = None`)
+    // via a rolled-back unknown commit while `state.dense` still holds `note_1`.
+    store
+        .writer_faults()
+        .unwrap()
+        .rollback_commit_response_once
+        .store(true, Ordering::SeqCst);
+    let note_rb = sample_note_id(97);
+    let unknown_err = store
+        .create_note(
+            ctx.clone(),
+            Mutation {
+                identity: cmd_id(0x61),
+                preconditions: Preconditions::default(),
+                input: notarium_core::ports::CreateNote {
+                    folder_page: false,
+                    note: note_rb,
+                    parent: None,
+                    slug: "dense-rb".into(),
+                    class: DocClass::UserDoc,
+                    carrier: "# Rolled Back\n".into(),
+                },
+            },
+        )
+        .await
+        .expect_err("fault-injected rollback must report UnknownCommit");
+    assert!(matches!(
+        unknown_err,
+        PortError::Unavailable(ref f) if f.effect() == CommitEffect::Unknown
+    ));
+
+    let fence = store.live_visibility_fence();
+    assert_validation_err(
+        &fence.space(&space.scope).map(|_| ()),
+        ValidationReason::NotReady,
+    );
+
+    // A subsequent normal write runs `LiveWriteSet::published`. It must NOT
+    // flip the invalidated `LiveState` back to `readable = true` with dropped lookup!
+    let note_2 = sample_note_id(98);
+    store
+        .create_note(
+            ctx.clone(),
+            Mutation {
+                identity: cmd_id(0x62),
+                preconditions: Preconditions::default(),
+                input: notarium_core::ports::CreateNote {
+                    folder_page: false,
+                    note: note_2.clone(),
+                    parent: None,
+                    slug: "dense-two".into(),
+                    class: DocClass::UserDoc,
+                    carrier: "# Dense Two\n".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+
+    assert_validation_err(
+        &fence.space(&space.scope).map(|_| ()),
+        ValidationReason::NotReady,
+    );
+    assert_validation_err(&admitted.try_read().map(|_| ()), ValidationReason::NotReady);
+
+    // Full re-admission re-seeds all notes so both `note_1` and `note_2` stay ActiveVisible.
+    let re_admitted = store
+        .admit_projection_space(&projection, &space.scope)
+        .await
+        .unwrap();
+    {
+        let permit = re_admitted.try_read().unwrap();
+        assert!(matches!(
+            permit.classify(&ctx, &note_1, false).unwrap(),
+            LiveNoteStatus::ActiveVisible(_)
+        ));
+        assert!(matches!(
+            permit.classify(&ctx, &note_2, false).unwrap(),
+            LiveNoteStatus::ActiveVisible(_)
+        ));
+    }
+
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn post_restore_unadmitted_space_allows_suspend_and_pg_drain_and_preserves_erasure_floors() {
+    use notarium_core::{model::HistoryScope, ports::BackupParticipantPort};
+
+    // Part 1 (SQLite): verify post-restore `(S, I2)` erasure floors are not
+    // clobbered by stale `(S, I1)` state, and `suspend_projection_space` rejects
+    // stale `(S, I1)` while accepting valid `(S, I2)` before re-admission.
+    {
+        let temp = TempDataRoot::new("visibility-restore-suspend-floors");
+        let config = CanonicalConfig::local_default(sample_installation_id(99), temp.data_root());
+        let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
+        let projection = maintenance_ctx(ServicePurpose::Projection);
+        let space = create_space(&store, 99).await;
+        let ctx_i1 = owner_ctx(&space);
+
+        let n1 = sample_note_id(199);
+        let n2 = sample_note_id(200);
+        let n3 = sample_note_id(201);
+        for (idx, (id, slug)) in [(&n1, "n1"), (&n2, "n2"), (&n3, "n3")]
+            .into_iter()
+            .enumerate()
+        {
+            store
+                .create_note(
+                    ctx_i1.clone(),
+                    Mutation {
+                        identity: CommandIdentity {
+                            scope: space.scope.clone(),
+                            actor: space.owner.clone(),
+                            key: CommandKey::from_bytes([0x70 + idx as u8; 16]),
+                            hash: ContentDigest::from_bytes([0x70 + idx as u8; 32]),
+                        },
+                        preconditions: Preconditions::default(),
+                        input: notarium_core::ports::CreateNote {
+                            folder_page: false,
+                            note: id.clone(),
+                            parent: None,
+                            slug: slug.into(),
+                            class: DocClass::UserDoc,
+                            carrier: format!("# {slug}\n"),
+                        },
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        let _admitted_i1 = store
+            .admit_projection_space(&projection, &space.scope)
+            .await
+            .unwrap();
+        let first_purge = Mutation {
+            identity: CommandIdentity {
+                scope: space.scope.clone(),
+                actor: space.owner.clone(),
+                key: CommandKey::from_bytes([0x75; 16]),
+                hash: ContentDigest::from_bytes([0x75; 32]),
+            },
+            preconditions: Preconditions::default(),
+            input: DeleteNote {
+                note: n1,
+                disposition: DeleteDisposition::Purge,
+            },
+        };
+        let initial = store
+            .delete_note(ctx_i1.clone(), first_purge.clone())
+            .await
+            .unwrap();
+
+        // Leave the replay reply queued until the next incarnation has
+        // committed its own purge. The caller no longer owns the Space gate.
+        let (committed, resume) = store.pause_next_visibility_commit_for_test();
+        let mut replay = pin!(store.delete_note(ctx_i1, first_purge));
+        tokio::select! {
+            result = &mut replay => panic!("replay finished before writer pause: {result:?}"),
+            observed = committed => observed.unwrap(),
+            _ = tokio::time::sleep(Duration::from_secs(3)) => panic!("writer did not reach replay commit"),
+        }
+        resume.send(()).unwrap();
+
+        let after_seq = store
+            .read_space(&space.scope.space_id)
+            .await
+            .unwrap()
+            .last_seq;
+        let scope_i2 = HistoryScope {
+            space_id: space.scope.space_id.clone(),
+            incarnation: sample_incarnation(209),
+        };
+        store
+            .restore_cursors(
+                maintenance_ctx(ServicePurpose::Restore),
+                vec![ChangeCursor {
+                    scope: scope_i2.clone(),
+                    after: after_seq,
+                }],
+            )
+            .await
+            .unwrap();
+
+        let rec_i2 = store.read_space(&scope_i2.space_id).await.unwrap();
+        let ctx_i2 = owner_ctx(&rec_i2);
+        // Purge a note under `(S, I2)` before `(S, I2)` is re-admitted, then perform
+        // another write: `(S, I2)` required_erasure_seq must remain monotonic and
+        // must not be wiped by stale `(S, I1)` state.
+        let purge_i2 = store
+            .delete_note(
+                ctx_i2.clone(),
+                Mutation {
+                    identity: CommandIdentity {
+                        scope: scope_i2.clone(),
+                        actor: rec_i2.owner.clone(),
+                        key: CommandKey::from_bytes([0x76; 16]),
+                        hash: ContentDigest::from_bytes([0x76; 32]),
+                    },
+                    preconditions: Preconditions::default(),
+                    input: DeleteNote {
+                        note: n2,
+                        disposition: DeleteDisposition::Purge,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        let n4 = sample_note_id(202);
+        store
+            .create_note(
+                ctx_i2.clone(),
+                Mutation {
+                    identity: CommandIdentity {
+                        scope: scope_i2.clone(),
+                        actor: rec_i2.owner.clone(),
+                        key: CommandKey::from_bytes([0x77; 16]),
+                        hash: ContentDigest::from_bytes([0x77; 32]),
+                    },
+                    preconditions: Preconditions::default(),
+                    input: notarium_core::ports::CreateNote {
+                        folder_page: false,
+                        note: n4,
+                        parent: None,
+                        slug: "n4".into(),
+                        class: DocClass::UserDoc,
+                        carrier: "# n4\n".into(),
+                    },
+                },
+            )
+            .await
+            .unwrap();
+
+        let fence = store.live_visibility_fence();
+        assert!(
+            fence.required_erasure_seq(&scope_i2) >= purge_i2.receipt.seq(),
+            "subsequent write on unadmitted (S, I2) must not clobber (S, I2) erasure floor with stale (S, I1)"
+        );
+
+        let replayed = replay.await.unwrap();
+        assert!(replayed.replayed);
+        assert_eq!(replayed.receipt.seq(), initial.receipt.seq());
+        assert_eq!(
+            fence.required_erasure_seq(&scope_i2),
+            purge_i2.receipt.seq()
+        );
+        assert_eq!(fence.required_erasure_seq(&space.scope), SpaceSeq::ZERO);
+
+        // Stale `(S, I1)` suspend must fail with HistoryIncarnationMismatch;
+        // valid `(S, I2)` suspend before re-admission must succeed.
+        assert_validation_err(
+            &store
+                .suspend_projection_space(&projection, &space.scope)
+                .await,
+            ValidationReason::HistoryIncarnationMismatch,
+        );
+        store
+            .suspend_projection_space(&projection, &scope_i2)
+            .await
+            .expect("suspend_projection_space on valid post-restore (S, I2) must succeed");
+
+        runtime.shutdown().await.unwrap();
+    }
+
+    // Part 2 (PostgreSQL): post-restore `drain_projection_owner(&scope_i2)` must
+    // reject stale `(S, I1)` without wiping state, succeed on valid `(S, I2)` before
+    // re-admission, and unblock Pod B's `advance_space_lease` takeover.
+    {
+        let fixtures = StorageTestFixtures::load_required();
+        let schema = fixtures.fresh_pg_schema();
+        let install = sample_installation_id(102);
+        let (pod_a, rt_a) =
+            CanonicalRuntime::open(fixtures.open_pg_s3_config(install.clone(), &schema).await)
+                .await
+                .unwrap();
+        let (pod_b, rt_b) =
+            CanonicalRuntime::open(fixtures.open_pg_s3_config(install, &schema).await)
+                .await
+                .unwrap();
+        let projection = maintenance_ctx(ServicePurpose::Projection);
+        let revocation = maintenance_ctx(ServicePurpose::Revocation);
+
+        let space = create_space(&pod_a, 102).await;
+        let _admitted_i1 = pod_a
+            .admit_projection_space(&projection, &space.scope)
+            .await
+            .unwrap();
+
+        let scope_i2 = HistoryScope {
+            space_id: space.scope.space_id.clone(),
+            incarnation: sample_incarnation(212),
+        };
+        pod_a
+            .restore_cursors(
+                maintenance_ctx(ServicePurpose::Restore),
+                vec![ChangeCursor {
+                    scope: scope_i2.clone(),
+                    after: space.last_seq,
+                }],
+            )
+            .await
+            .unwrap();
+        let rec_i2 = pod_a.read_space(&scope_i2.space_id).await.unwrap();
+
+        // Stale `(S, I1)` drain must fail HistoryIncarnationMismatch without breaking `(S, I2)` drain.
+        assert_validation_err(
+            &pod_a
+                .drain_projection_owner(&revocation, &space.scope)
+                .await,
+            ValidationReason::HistoryIncarnationMismatch,
+        );
+        // Valid `(S, I2)` drain before re-admission must succeed and release PG ownership.
+        pod_a
+            .drain_projection_owner(&revocation, &scope_i2)
+            .await
+            .expect("drain_projection_owner on valid post-restore (S, I2) must succeed before re-admission");
+
+        let next_epoch = rec_i2.active_epoch.checked_next().unwrap();
+        assert_eq!(
+            pod_b
+                .advance_space_lease(&revocation, &scope_i2, next_epoch)
+                .await
+                .expect(
+                    "Pod B advance_space_lease must succeed after Pod A drains post-restore (S, I2)"
+                ),
+            next_epoch
+        );
+
+        rt_a.shutdown().await.unwrap();
+        rt_b.shutdown().await.unwrap();
+        fixtures.drop_pg_schema(&schema).await;
+    }
 }

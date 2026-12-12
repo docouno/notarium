@@ -237,7 +237,6 @@ pub(super) fn project_note(
             .dense
             .first()
             .ok_or(DomainError::ResourceNotFound)?,
-        ability_id: m.ability_id,
         slug: m.slug,
         slug_fold: m.slug_fold,
         title_fold: if plain {
@@ -308,6 +307,7 @@ pub(super) fn persisted_schema(
     snapshot: &ProjectedSchemaSnapshot,
 ) -> Result<ProjectionSchema, PortError> {
     Ok(ProjectionSchema {
+        note_id: snapshot.schema_note_id.clone(),
         revision: snapshot.schema_rev_id.clone(),
         fingerprint: snapshot.descriptor_fingerprint,
         fields_msgpack: encode_msgpack(&snapshot.fields)?,
@@ -458,7 +458,6 @@ pub(super) fn index_note_with_parts(
         trashed_ancestor: location.trashed,
         fields,
         tags,
-        ability: row.ability_id.as_ref(),
     })
     .map_err(checkpoint_error)
 }

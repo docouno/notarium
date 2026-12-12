@@ -30,8 +30,11 @@ synchronizes the file before publishing its trusted digest and nonce. Opening
 checks the format (`v2`), locked CRoaring ABI, Space and history, section bounds
 and alignment, and single-pass BLAKE3 digest before using aligned bitmap views.
 Resident mappings have a bounded least-recently-used pool with defaults of 64
-Spaces on Desktop and 256 on Server and Cloud. On Unix, purges unlink erased
-checkpoint files immediately while active mappings remain valid until released.
+Spaces on Desktop and 256 on Server and Cloud. On Unix, hard purges immediately
+fence reads of stale cuts across derived and canonical paths; physical unlinking
+of obsolete `.mmap` checkpoint files for the active history happens as the
+projector catches up past the purge, while active mappings remain valid until
+released.
 
 The projector consumes complete canonical commands and advances durable
 watermarks at command boundaries. Ordinary incremental commands apply directly
@@ -56,7 +59,9 @@ unauthorized global `projected_seq`. A retained cursor identifies its original
 history, generation and cut; when derived state advances past a cursor's cut in
 the same generation, continuation returns `CursorStale` so callers reopen on the
 current cut, while `StructuralReadPort::hydrate` can fall back to canonical
-storage at the requested cut. Cursor expiry releases the retained checkpoint
+storage at the requested cut unless `snapshot.projected_seq < required_erasure_seq`
+(in which case both derived and canonical fallback paths fail closed with
+`CursorStale` so reads never cross a hard-purge erasure fence). Cursor expiry releases the retained checkpoint
 even when the Space receives no further reads or changes. A restored history gets
 a new identity and requires clients to reopen their reads. Canonical storage
 and CAS are the authoritative recovery inputs. See [canonical storage](storage.md).
@@ -76,6 +81,17 @@ owner's current visibility state. PostgreSQL records single-Space ownership
 state outside the portable backup; ownership handoffs require a completed drain
 or explicit evidence that the previous owner process has terminated. Cluster-wide
 multi-peer generation handoff is deferred to the horizontal transport wave.
+
+If a write has an uncertain outcome or a visibility refresh fails, canonical
+storage invalidates the lookup and wakes its projection worker. The worker
+rebinds a usable checkpoint or recovers from storage, even if the write rolled
+back and no change event follows. A revoked admission cannot acknowledge a
+projected sequence. A running PostgreSQL worker can rebind after a drain and
+a new grant without waiting for a write, even if the old lookup was suspended.
+Suspension releases the current gate. A running publisher can readmit it.
+During event stream recovery, the
+projector checks the erasure floor again under the final owner permit.
+Shutdown interrupts waits for both publication and history verification.
 
 Startup can rebuild a recognized older layout into a new generation under the
 same single-owner control descriptor and reclaim obsolete schemas and cache files
@@ -132,11 +148,16 @@ When a mutation cannot be represented in the bounded overlay, the read waits
 for projection through its command boundary. A deadline or cancellation ends
 that wait. A continuation keeps its opened cut while derived state stays at that
 cut (or across rotation on the retired generation's final cut) and still checks
-current lifecycle and authority; once derived advances in the same generation,
-continuation returns `CursorStale`. Each Space uses its own event broadcast
-channel so bursts in one Space do not lag subscribers in another. Both `Purge`
-and `RedactChatEntry` immediately scrub queued `SpaceEvent` and `BoardDelta`
-payloads in memory before disk or SQL cleanup. The Space worker records
+current lifecycle and authority through the unified `admit_delivery` /
+`finalize_delivery` gate (`LiveSpaceHandle -> publication` lock order, failing
+closed when admissions are permanently closed while permitting Blue-Green
+generation rotation); once derived advances in the same generation,
+continuation returns `CursorStale`. Each Space uses its own event broadcast channel so bursts in one Space do not
+lag subscribers in another. Canonical `Purge`, `MintAndPurge`, and
+`RedactChatEntry` advance `required_erasure_seq` synchronously at commit so
+projection reads and subscribers refuse stale pre-erasure cuts immediately; the
+asynchronous Space projector then scrubs queued `SpaceEvent` and `BoardDelta`
+payloads in memory and applies derived SQL cleanup during catch-up. The Space worker records
 lightweight board source and affected-card facts; full-audience subscribers
 compute `BoardDelta` group counts and ranks lazily on delivery when the cut is
 still current, while older cuts deliver a resync after re-checking authority.
@@ -164,6 +185,23 @@ filenames, titles and frontmatter slugs within the live folder, then historical
 note aliases scoped to that folder. If a directory segment no longer exists,
 the folder-move aliases can resolve it when each segment and the final note are
 unambiguous. Active candidates tie-break by creation time and then note ID.
+
+Derived schema 6 stores each note's sorted set of link candidates by dense
+note ID and position within the set. PostgreSQL indexes the first 256
+characters of long titles, link names and directory paths. Lookups compare
+the complete text, so names with a common prefix remain distinct. When a
+folder moves, the projector checks the full path for subtree membership.
+It resumes the internal scan by indexed prefix, source ID and link ordinal.
+SQLite uses the full strings in its indexes.
+
+During a cold build, note and alias pages have byte budgets in addition to
+row limits. A single oversized record can advance the cursor. The projector
+stages each card before preparing the next one and flushes link keys by
+size. Checkpoint construction also reads note pages by size.
+During replay and purge recovery, the projector measures link rows before
+reading their targets. A page can hold 16 MiB or one larger row. The next
+page starts after the last returned link, even when the page is short.
+
 A folder move updates matching path references and keeps the unqualified
 title candidates. For a subtree moving between active ancestors, the projector
 shifts the subtree membership bitmap and active note count across the affected
@@ -201,20 +239,37 @@ visibility change journal, readers verify the old cut in short batches and
 release the Space read lock between them. A change to the canonical head
 invalidates that scan. For chat backlinks across owners,
 applications can register a `BacklinkOwnerResolver` with in-process owner
-endpoints. The read holds the source and target owner permits through
-verification and response assembly. Redaction removes source references and
-invalidated context entries from eligible results. Both SQLite and PostgreSQL
-erasure hooks remain active on the canonical writer after the local projector
-stops so offline purges and redactions still clean derived databases and local
-checkpoint files. After a full process restart, start the projector with its
-existing cache. The canonical writer remembers that this installation uses
-projections and requires the cleanup handler before acknowledging a purge or
-chat redaction, including retries with the original command key. A SQLite
-installation binds the cache identity even when the projection cache and
-canonical database use different directories. PostgreSQL binds the identity
-of the shared generation control schema, so each serving node can keep its own
-local cache. Portable backups carry canonical data and exclude these
-installation bindings.
+endpoints. To avoid holding owner read permits across canonical database awaits,
+the read captures each source and target owner's `(scope, head)` under short
+permits acquired in deterministic `SpaceId` order, releases them while querying
+canonical storage, then re-acquires permits briefly to verify every checked
+Space stayed at its captured head (retrying up to a bounded limit on concurrent
+advance) and holds those final permits across response assembly. Redaction removes source references and invalidated context entries from
+eligible results. Erasure visibility across both SQLite and PostgreSQL is gated
+through `LiveLifecycleFence`'s O(1) `required_erasure_seq`: when canonical
+storage commits a `Purge`, `MintAndPurge`, or `RedactChatEntry`, it advances
+`required_erasure_seq` for that history scope without blocking on synchronous
+derived cleanup callbacks. Projection reads, continuations, causal waits and
+backlink checks refuse any derived cut with `projected_seq < required_erasure_seq`
+until asynchronous catch-up applies the erasure, scrubs derived rows and
+in-memory event queues, and (for note `Purge`/`MintAndPurge`) unlinks obsolete
+local `.mmap` checkpoints. Cleanup covers the same history in current, candidate
+and retained generations, including generations pinned by another Space.
+Recovery also applies offline erasures. SQL cleanup supports derived
+schemas 5 and 6, even if the index format or Unicode versions are obsolete.
+Startup rebuilds schema 5 in a fresh generation before serving reads. Incompatible tables stay unavailable until their generation
+can be reclaimed after the last handle closes. Portable backups carry canonical data and exclude
+installation-local projection cache bindings.
+
+A batch with a purge or redaction records its last sequence in
+`spaces.erasure_batch_seq` alongside the head update. Delivery waits for
+that sequence even after an ownership transfer or restart. Before admission,
+a replayed receipt establishes a lower bound in the local fence. Admission
+loads the durable batch tail before a reader can use the fence. Recovery can
+bind a replacement checkpoint at the last purge and apply the remaining
+commands from there. Later ordinary writes leave the delivery barrier intact.
+A delayed receipt from an older history cannot replace the restored history's
+erasure barriers.
 
 For each new PostgreSQL node using a persistent local mmap volume, call
 `PostgresProjectionCache::provision(root)` once on its intended cache volume.
@@ -226,36 +281,30 @@ path-only configuration, record the 32-character ID from
 `ProjectorRuntime::start_postgres` on every start. Stateless nodes backed by an
 ephemeral local cache directory (such as a pod `emptyDir`) can instead call
 `ProjectorRuntime::start_postgres_ephemeral`, which clears leftover local files
-under the exclusive directory lock on boot and binds cleanup to the shared
-PostgreSQL control schema. Only one active `ProjectorRuntime` may serve a given
-PostgreSQL cache root at a time, while sequential restarts in the same process
-remain allowed even while retained snapshots hold the prior owner lease. If a
-persistent cache volume is permanently destroyed out of band after stopping its
-projector and draining all pending purges, an operator can explicitly clear the
-stale cleanup registration via
-`CanonicalStore::confirm_projection_cleanup_decommissioned` (which refuses while
-a live cleanup handler is attached or any purge remains incomplete). Each peer
-keeps its own configured ID. If a persistent mount is missing, empty or belongs
-to another peer, restore the intended volume and retry startup.
+under the exclusive directory lock on boot. Only one active `ProjectorRuntime`
+may serve a given PostgreSQL cache root at a time, while sequential restarts in
+the same process remain allowed even while retained snapshots hold the prior
+owner lease. Each peer keeps its own configured ID. If a persistent mount is
+missing, empty or belongs to another peer, restore the intended volume and
+retry startup.
 
-The cleanup handler verifies its own cache volume when
-it erases data. If that volume is offline or the shared PostgreSQL control
-schema has changed identity, restore the original target and retry the command.
-
-A purge verifies the current canonical history while holding
-the same cache lock used for checkpoint publication. For that Space it removes
-checkpoints below the purge sequence in the current history and checkpoints
-from previous histories at any sequence. When an active or reserved generation
-has no SQL floor, its matching files keep the purge pending. A retired SQLite
-generation containing only checkpoints can release matching files while readers
-of other Spaces keep their shared leases. If `derived.sqlite` is missing or empty
-and its WAL or rollback journal remains, purges and chat redactions stay pending.
-Startup also preserves these files. Stop all users of that derived cache, then
-restore the matching SQLite database and journal set or discard the affected
-disposable projection generation offline. Restart and retry the original command.
-Canonical databases and blob storage are outside this recovery operation.
-SQLite checkpoint writers verify the generation descriptor and the floor in
-the current database before publication.
+When the projector catches up past a note `Purge` or `MintAndPurge`, it verifies
+the current canonical history while holding the same cache lock used for
+checkpoint publication, removes obsolete `.mmap` checkpoints below the erasure
+cut in the current history incarnation, and publishes the replacement cut once
+derived state reaches or passes `required_erasure_seq`. Standalone
+`RedactChatEntry` scrubs derived SQL rows and queued events and reuses the
+structural `.mmap` checkpoint (which contains no chat text). Checkpoints from
+retired history incarnations are excluded by `HistoryIncarnation` scoping rather
+than deleted during online purge catch-up; retire or clear the local projection
+cache volume offline when physical removal of retired incarnations is required.
+If `derived.sqlite` is missing or empty while its WAL
+or rollback journal remains, startup preserves those files rather than
+silently reinitializing; stop all users of that derived cache, then restore the
+matching SQLite database and journal set or discard the affected disposable
+projection generation offline. Canonical databases and blob storage are outside
+this recovery operation. SQLite checkpoint writers verify the generation
+descriptor and the floor in the current database before publication.
 Worker recovery uses only the exact history being built.
 
 ## Verification
@@ -283,7 +332,8 @@ down the connection pool) and advises `POSIX_FADV_DONTNEED` on the derived
 SQLite database and WAL files. For PostgreSQL cold board queries, the local
 mmap checkpoint is evicted from RAM and OS page cache while PostgreSQL
 `shared_buffers` remains warm across samples in the same fixture instance. The
-PostgreSQL profile uses a local Unix socket and local CAS. Its results describe
+PostgreSQL profile uses a local Unix socket and S3 (`S3ChunkedV1` over local
+UDS). Its results describe
 the storage and projection workload under that setup. Both drivers also measure
 the warm and cold 50-row read after a canonical drag materializes the
 destination column. Every sample checks column counts, note order and the

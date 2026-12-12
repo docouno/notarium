@@ -3,6 +3,51 @@ use notarium_core::{
     DomainError, DomainResult, error::ValidationReason, ids::*, patch::*, span::*,
 };
 
+/// Keep the unchanged UTF-8 prefix and suffix out of a single replacement.
+/// The returned coordinates refer to the original carrier.
+pub fn minimal_edit(
+    source: &str,
+    origin: CarrierEditOrigin,
+    span: ByteSpan,
+    replacement: &str,
+) -> DomainResult<(CarrierEditOrigin, ByteSpan, String)> {
+    let (span, text) = minimal_edit_ref(source, span, replacement)?;
+    Ok((origin, span, text.to_owned()))
+}
+
+/// Return the changed span in the original carrier and the corresponding
+/// slice of the replacement without copying either string.
+pub fn minimal_edit_ref<'a>(
+    source: &str,
+    span: ByteSpan,
+    replacement: &'a str,
+) -> DomainResult<(ByteSpan, &'a str)> {
+    let original = span.slice(source)?;
+    let mut prefix = original
+        .bytes()
+        .zip(replacement.bytes())
+        .take_while(|(a, b)| a == b)
+        .count();
+    while !original.is_char_boundary(prefix) || !replacement.is_char_boundary(prefix) {
+        prefix -= 1;
+    }
+    let mut suffix = original[prefix..]
+        .bytes()
+        .rev()
+        .zip(replacement[prefix..].bytes().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    while !original.is_char_boundary(original.len() - suffix)
+        || !replacement.is_char_boundary(replacement.len() - suffix)
+    {
+        suffix -= 1;
+    }
+    Ok((
+        ByteSpan::new(span.start() + prefix, span.end() - suffix)?,
+        &replacement[prefix..replacement.len() - suffix],
+    ))
+}
+
 pub fn plan(
     source: &str,
     body_range: ByteSpan,
@@ -25,8 +70,17 @@ pub fn plan(
         }
         changed.push((origin, bytes, replacement));
     }
-    changed.sort_by_key(|(_, bytes, _)| (bytes.start(), bytes.end()));
-    check_disjoint(changed.iter().map(|(_, bytes, _)| *bytes))?;
+    changed.sort_by_key(|(origin, bytes, _)| {
+        (
+            bytes.start(),
+            bytes.end(),
+            matches!(origin, CarrierEditOrigin::Body),
+        )
+    });
+    check_disjoint(
+        body_range,
+        changed.iter().map(|(origin, bytes, _)| (*origin, *bytes)),
+    )?;
     let mut units = UnitCursor::default();
     let mut splices = Vec::with_capacity(changed.len());
     for (origin, bytes, replacement) in changed {
@@ -63,19 +117,32 @@ impl UnitCursor {
         Utf16Span::new(start, self.units)
     }
 }
-fn check_disjoint(spans: impl IntoIterator<Item = ByteSpan>) -> DomainResult<()> {
-    let mut previous: Option<ByteSpan> = None;
-    for span in spans {
-        if previous.is_some_and(|p| p.end() > span.start() || p.start() == span.start()) {
-            return Err(DomainError::validation(ValidationReason::OverlappingEdits));
+fn check_disjoint(
+    body: ByteSpan,
+    spans: impl IntoIterator<Item = (CarrierEditOrigin, ByteSpan)>,
+) -> DomainResult<()> {
+    let mut previous: Option<(CarrierEditOrigin, ByteSpan)> = None;
+    for (origin, span) in spans {
+        if let Some((previous_origin, previous_span)) = previous {
+            // A header insertion at this boundary belongs before a
+            // simultaneous edit to the first body byte.
+            let adjacent_origins = previous_origin == CarrierEditOrigin::Header
+                && previous_span.is_empty()
+                && origin == CarrierEditOrigin::Body
+                && span.start() == body.start();
+            if previous_span.end() > span.start()
+                || previous_span.start() == span.start() && !adjacent_origins
+            {
+                return Err(DomainError::validation(ValidationReason::OverlappingEdits));
+            }
         }
-        previous = Some(span);
+        previous = Some((origin, span));
     }
     Ok(())
 }
 pub fn apply(source: &str, plan: &CarrierPatchPlan) -> DomainResult<String> {
-    validate(source, plan)?;
-    let mut result = String::new();
+    let bytes = validate(source, plan)?;
+    let mut result = String::with_capacity(bytes);
     let mut cursor = 0;
     for edit in &plan.edits {
         result.push_str(&source[cursor..edit.bytes.0.start()]);
@@ -86,7 +153,7 @@ pub fn apply(source: &str, plan: &CarrierPatchPlan) -> DomainResult<String> {
     Ok(result)
 }
 
-fn validate(source: &str, plan: &CarrierPatchPlan) -> DomainResult<()> {
+fn validate(source: &str, plan: &CarrierPatchPlan) -> DomainResult<usize> {
     if content_digest(source) != plan.base_content_hash {
         return Err(DomainError::validation(ValidationReason::SourceMismatch));
     }
@@ -94,8 +161,13 @@ fn validate(source: &str, plan: &CarrierPatchPlan) -> DomainResult<()> {
     if plan.body_range.end() != source.len() {
         return Err(DomainError::validation(ValidationReason::OriginMismatch));
     }
-    check_disjoint(plan.edits.iter().map(|e| e.bytes.0))?;
+    check_disjoint(
+        plan.body_range,
+        plan.edits.iter().map(|e| (e.origin, e.bytes.0)),
+    )?;
     let mut units = UnitCursor::default();
+    let mut retained = source.len();
+    let mut added = 0usize;
     for edit in &plan.edits {
         let bytes = edit.bytes.0;
         if (edit.origin == CarrierEditOrigin::Body && bytes.start() < plan.body_range.start())
@@ -108,8 +180,14 @@ fn validate(source: &str, plan: &CarrierPatchPlan) -> DomainResult<()> {
         {
             return Err(DomainError::validation(ValidationReason::SourceMismatch));
         }
+        retained -= bytes.len();
+        added = added.saturating_add(edit.replacement.len());
     }
-    Ok(())
+    let size = retained.saturating_add(added);
+    if size > notarium_core::document::MAX_BLOB_BYTES {
+        return Err(DomainError::validation(ValidationReason::InvalidRange));
+    }
+    Ok(size)
 }
 
 pub fn body_plan(

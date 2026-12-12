@@ -122,7 +122,6 @@ fn note(scope: &HistoryScope, title: &str, version: u8) -> ProjectedNote {
         rev_id: rev(version),
         parent_folder_id: root_folder(),
         dense_folder_id: 0,
-        ability_id: None,
         slug: "note".to_owned(),
         slug_fold: "note".to_owned(),
         title: title.to_owned(),
@@ -287,6 +286,338 @@ async fn test_trashed_and_active_folder_path_uniqueness(store: &DerivedStore) {
     assert_eq!(found.folder_id, active_id);
 }
 
+async fn test_preview_card_byte_budget(store: &DerivedStore) {
+    use notarium_core::document::MAX_BATCH_METADATA_BYTES;
+
+    let history = scope(0x97, 0x98);
+    let mut row = note(&history, "short", 1);
+    // Historical titles can predate today's write limit. One physical
+    // row expands to 200 result slots, counting UTF-8 bytes, not characters.
+    row.title = "界".repeat(MAX_BATCH_METADATA_BYTES / 200 / 3 + 1);
+    row.title_fold.clone_from(&row.title);
+    store
+        .apply(&SpaceApply {
+            expected: None,
+            watermark: water(&history, seq(1)),
+            mutations: vec![
+                DerivedMutation::UpsertFolder(folder(&history, None)),
+                DerivedMutation::UpsertNote(Box::new(row)),
+            ],
+        })
+        .await
+        .unwrap();
+
+    let one =
+        (MAX_BATCH_METADATA_BYTES / 200 / 3 + 1) * 3 + "note.md".len() + "preview short".len();
+    let mut remaining = one * 2;
+    let rows = store
+        .hydrate_card_rows(
+            &history,
+            seq(1),
+            &[1, 0, 1],
+            &mut remaining,
+            super::CardFields::Preview,
+        )
+        .await
+        .unwrap();
+    assert_eq!(remaining, 0);
+    assert_eq!(rows[0].as_ref().unwrap().preview, "preview short");
+    assert!(rows[1].is_none());
+    assert_eq!(rows[2].as_ref().unwrap().path, "note.md");
+    assert!(matches!(
+        store.hydrate_current_cards(&history, seq(1), &[1; 200]).await,
+        Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+            if diagnostic.reason == ValidationReason::BudgetExceeded
+    ));
+}
+
+async fn test_list_card_byte_budget(store: &DerivedStore) {
+    use std::collections::BTreeMap;
+
+    use notarium_core::{
+        document::{MAX_BATCH_METADATA_BYTES, ViewBlock, ViewState},
+        span::ByteSpan,
+        value::YamlValue,
+    };
+
+    let history = scope(0x95, 0x96);
+    let mut row = note(&history, "short", 1);
+    // Each vector fits even at 200 slots. Together they exceed the batch
+    // budget, while SQL only has to store and read one distinct row.
+    let payload = YamlValue::String("界".repeat(116 * 1024));
+    row.raw_fields_msgpack = encode(&Some(BTreeMap::from([("extra", payload.clone())]))).unwrap();
+    row.view_blocks_msgpack = encode(&[crate::nota::ViewInput::from(ViewBlock {
+        span: ByteSpan::new(0, 1).unwrap(),
+        state: ViewState::Ready,
+        id: Some(ViewKey::from_bytes([1; 16])),
+        raw_yaml: String::new(),
+        config: Some(YamlValue::Mapping(BTreeMap::from([
+            ("type".to_owned(), YamlValue::String("table".to_owned())),
+            ("options".to_owned(), payload),
+        ]))),
+        diagnostics: Vec::new(),
+    })])
+    .unwrap();
+    store
+        .apply(&SpaceApply {
+            expected: None,
+            watermark: water(&history, seq(1)),
+            mutations: vec![DerivedMutation::UpsertNote(Box::new(row))],
+        })
+        .await
+        .unwrap();
+
+    let mut remaining = MAX_BATCH_METADATA_BYTES;
+    let rows = store
+        .hydrate_list_rows(&history, seq(1), &[1, 91, 1], &mut remaining)
+        .await
+        .unwrap();
+    let kinds: Vec<_> = rows
+        .iter()
+        .map(|row| row.as_ref().and_then(|row| row.view_type.as_deref()))
+        .collect();
+    assert_eq!(kinds, [Some("table"), None, Some("table")]);
+    assert!(matches!(
+        store
+            .hydrate_list_rows(&history, seq(1), &[1; 200], &mut remaining)
+            .await,
+        Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+            if diagnostic.reason == ValidationReason::BudgetExceeded
+    ));
+}
+
+async fn test_notes_page_byte_budget(store: &DerivedStore) {
+    let history = scope(0x91, 0x92);
+    let mut watermark = water(&history, seq(1));
+    watermark.next_dense_id = 15;
+    let mut mutations = Vec::new();
+    // Both title columns count in bytes. Two 9 MiB rows cannot share a
+    // page, and the 16.5 MiB row must still advance a sparse dense cursor.
+    for (id, blocks) in [(0u8, 0), (2, 6), (5, 6), (8, 11), (11, 0), (14, 0)] {
+        let mut row = note(&history, "short", 1);
+        row.dense_id = u32::from(id);
+        row.note_id = NoteId::from_bytes([id + 1; 16]);
+        if blocks > 0 {
+            row.title = "界".repeat(blocks * 256 * 1024);
+            row.title_fold.clone_from(&row.title);
+        }
+        mutations.push(DerivedMutation::UpsertNote(Box::new(row)));
+    }
+    store
+        .apply(&SpaceApply {
+            expected: None,
+            watermark,
+            mutations,
+        })
+        .await
+        .unwrap();
+
+    let limit = PageLimit::new(200).unwrap();
+    let mut after = None;
+    for expected in [&[0u32, 2][..], &[5], &[8], &[11, 14], &[]] {
+        let page = store
+            .notes_page(&history, seq(1), after, limit)
+            .await
+            .unwrap();
+        let ids: Vec<_> = page.iter().map(|row| row.dense_id).collect();
+        assert_eq!(ids, expected);
+        if ids == [8] {
+            assert_eq!(page[0].title.len(), 11 * 3 * 256 * 1024);
+            assert_eq!(page[0].title_fold, page[0].title);
+        }
+        after = ids.last().copied();
+    }
+}
+
+async fn test_replay_link_page_byte_budget(store: &DerivedStore) {
+    let history = scope(0x93, 0x94);
+    let mut mutations = Vec::new();
+    // Two exact matches cannot share a page. The small first child fits
+    // beside the second exact match, but must never skip over it.
+    for (ordinal, directory, blocks) in [
+        (1, "move", 6),
+        (7, "move", 6),
+        (11, "move/a", 0),
+        (12, "move/b", 6),
+        (14, "move/c", 11),
+        (20, "move/d", 0),
+    ] {
+        let text = "界".repeat(blocks * 256 * 1024);
+        let (prefix, leaf) = if ordinal == 12 {
+            (format!("{directory}/{text}"), "target".to_owned())
+        } else {
+            (directory.to_owned(), format!("target{text}"))
+        };
+        mutations.push(DerivedMutation::UpsertLink(ProjectedLink {
+            space_id: history.space_id.clone(),
+            src_dense_id: 1,
+            link_ord: ordinal,
+            src_folder_id: root_folder(),
+            raw_target: format!("/{prefix}/{leaf}"),
+            target_kind_tag: 0,
+            dir_norm_prefix: prefix,
+            leaf_norm_key: leaf,
+            uses_relative_prefix: false,
+            resolved_dense_id: None,
+            resolved_tier: None,
+        }));
+    }
+    store
+        .apply(&SpaceApply {
+            expected: None,
+            watermark: water(&history, seq(1)),
+            mutations,
+        })
+        .await
+        .unwrap();
+
+    let space = &history.space_id;
+    let limit = PageLimit::new(200).unwrap();
+    for address in [
+        Some(LinkAddress::Prefix("move")),
+        Some(LinkAddress::Source(1)),
+        None,
+    ] {
+        let mut after = None;
+        for expected in [&[1u32][..], &[7, 11], &[12], &[14], &[20], &[]] {
+            let rows = match address {
+                Some(key) => store.link_page(space, key, after.as_ref(), limit).await,
+                None => {
+                    store
+                        .unresolved_or_alias_links_page(space, after.as_ref(), limit)
+                        .await
+                }
+            }
+            .unwrap();
+            let ids: Vec<_> = rows.iter().map(|row| row.link_ord).collect();
+            assert_eq!(ids, expected);
+            if ids == [14] {
+                assert_eq!(rows[0].leaf_norm_key.len(), 6 + 11 * 3 * 256 * 1024);
+                assert!(rows[0].raw_target.ends_with(&rows[0].leaf_norm_key));
+            }
+            after = rows.last().map(LinkPosition::from);
+        }
+    }
+}
+
+async fn test_long_lookup_keys(store: &DerivedStore) {
+    // All keys share the same prefix, including the first 256 Unicode characters.
+    // Random-looking components keep the path larger than a PostgreSQL index item.
+    let mut path = "資料/".repeat(4);
+    for i in 0u16..56 {
+        path.push_str(&blake3::hash(&i.to_be_bytes()).to_hex());
+        path.push('/');
+    }
+    path.push_str("parent");
+    let child = format!("{path}/child");
+    let neighbor = format!("{path}!neighbor");
+    let earlier = format!("{path}/another");
+    let history = scope(0xe1, 0xe2);
+    let mut wm = water(&history, seq(1));
+    wm.next_dense_folder_id = 5;
+    let mut rows = vec![DerivedMutation::UpsertFolder(folder(&history, None))];
+    for (i, key) in [&path, &neighbor, &child, &earlier].into_iter().enumerate() {
+        let n = 1 + i as u32;
+        rows.push(DerivedMutation::UpsertFolder(ProjectedFolder {
+            folder_id: FolderId::from_bytes([10 + n as u8; 16]),
+            dense_folder_id: n,
+            norm_path_prefix: Some(key.clone()),
+            ..folder(&history, None)
+        }));
+        rows.push(DerivedMutation::UpsertLink(ProjectedLink {
+            space_id: history.space_id.clone(),
+            src_dense_id: 1,
+            link_ord: n,
+            src_folder_id: root_folder(),
+            raw_target: format!("{key}/{key}"),
+            target_kind_tag: 0,
+            dir_norm_prefix: key.clone(),
+            leaf_norm_key: key.clone(),
+            uses_relative_prefix: false,
+            resolved_dense_id: None,
+            resolved_tier: None,
+        }));
+        rows.push(DerivedMutation::UpsertCandidate(CandidateLookupKey {
+            space_id: history.space_id.clone(),
+            key_ord: u64::from(n),
+            tier: 50,
+            scope_folder_dense_id: -1,
+            leaf_norm_key: key.clone(),
+            target_dense_id: 1,
+            target_note_id: note_id(),
+            created_at_sec: 0,
+            created_at_nsec: 0,
+        }));
+    }
+    store
+        .apply(&SpaceApply {
+            expected: None,
+            watermark: wm,
+            mutations: rows,
+        })
+        .await
+        .expect("publish long folder, candidate and link keys");
+    let parent = store
+        .folder_by_path(&history, seq(1), &path)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(parent.dense_folder_id, 1);
+    let descendants = store
+        .active_descendants(&history, seq(1), &parent.folder_id, &path)
+        .await
+        .unwrap();
+    assert_eq!(
+        descendants,
+        [
+            FolderId::from_bytes([13; 16]),
+            FolderId::from_bytes([14; 16])
+        ]
+    );
+    let space = &history.space_id;
+    let limit = PageLimit::new(1).unwrap();
+    let prefix = LinkAddress::Prefix(&path);
+    let first = store.link_page(space, prefix, None, limit).await.unwrap();
+    assert_eq!(first[0].link_ord, 1);
+    let cursor = LinkPosition::from(&first[0]);
+    let page = store
+        .link_page(space, prefix, Some(&cursor), limit)
+        .await
+        .unwrap();
+    let last = store
+        .link_page(space, prefix, Some(&LinkPosition::from(&page[0])), limit)
+        .await
+        .unwrap();
+    let mut children = [page[0].link_ord, last[0].link_ord];
+    children.sort();
+    assert_eq!(children, [3, 4]);
+    assert!(
+        store
+            .link_page(space, prefix, Some(&LinkPosition::from(&last[0])), limit)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let by_leaf = store
+        .link_page(space, LinkAddress::Leaf(&neighbor), None, limit)
+        .await
+        .unwrap();
+    assert_eq!(by_leaf[0].link_ord, 2);
+    for leaf in [&path, &child, &neighbor, &earlier] {
+        let query = CandidateQuery {
+            space,
+            folder: -1,
+            leaf,
+            min_tier: 50,
+            max_tier: 50,
+            exact_note: None,
+        };
+        let candidates = store.candidates(query, None, 2).await.unwrap();
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(&candidates[0].leaf_norm_key, leaf);
+    }
+}
+
 async fn test_storage(store: &DerivedStore) {
     let local = scope(1, 2);
     let source = scope(2, 3);
@@ -334,6 +665,7 @@ async fn test_storage(store: &DerivedStore) {
     )))];
     let candidate = CandidateLookupKey {
         space_id: local.space_id.clone(),
+        key_ord: 0,
         tier: 20,
         scope_folder_dense_id: -1,
         leaf_norm_key: "earlier-name".into(),
@@ -543,6 +875,7 @@ async fn test_storage(store: &DerivedStore) {
         }),
         DerivedMutation::UpsertCandidate(CandidateLookupKey {
             space_id: local.space_id.clone(),
+            key_ord: 0,
             tier: 2,
             scope_folder_dense_id: 0,
             leaf_norm_key: "old".to_owned(),
@@ -805,6 +1138,11 @@ async fn sqlite_projection_state_and_short_reads() {
         .unwrap();
     test_storage(&store).await;
     test_trashed_and_active_folder_path_uniqueness(&store).await;
+    test_long_lookup_keys(&store).await;
+    test_list_card_byte_budget(&store).await;
+    test_preview_card_byte_budget(&store).await;
+    test_notes_page_byte_budget(&store).await;
+    test_replay_link_page_byte_budget(&store).await;
     test_replay_publication(&store).await;
     test_short_reads(&store).await;
     let control = GenerationControl::open_sqlite(&scratch.data())
@@ -843,7 +1181,7 @@ struct PgFixture {
     pg_database: String,
 }
 
-async fn postgres_fixture() -> PgPool {
+fn postgres_connect_options() -> PgConnectOptions {
     let manifest = std::env::var_os("NOTARIUM_STORAGE_FIXTURES_MANIFEST")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
@@ -858,17 +1196,19 @@ async fn postgres_fixture() -> PgPool {
         .into_iter()
         .find(|directory| directory.join(&socket_name).exists())
         .expect("PostgreSQL fixture socket");
+    PgConnectOptions::new()
+        .socket(socket)
+        .port(fixture.pg_port)
+        .username(&fixture.pg_user)
+        .password(&fixture.pg_password)
+        .database(&fixture.pg_database)
+        .ssl_mode(PgSslMode::Disable)
+}
+
+async fn postgres_fixture() -> PgPool {
     PgPoolOptions::new()
         .max_connections(8)
-        .connect_with(
-            PgConnectOptions::new()
-                .socket(socket)
-                .port(fixture.pg_port)
-                .username(&fixture.pg_user)
-                .password(&fixture.pg_password)
-                .database(&fixture.pg_database)
-                .ssl_mode(PgSslMode::Disable),
-        )
+        .connect_with(postgres_connect_options())
         .await
         .expect("PostgreSQL fixture pool")
 }
@@ -884,6 +1224,11 @@ async fn postgres_projection_state_and_short_reads() {
     test_storage(&store).await;
     test_trashed_and_active_folder_path_uniqueness(&store).await;
     test_postgres_seed_batches(&store).await;
+    test_long_lookup_keys(&store).await;
+    test_list_card_byte_budget(&store).await;
+    test_preview_card_byte_budget(&store).await;
+    test_notes_page_byte_budget(&store).await;
+    test_replay_link_page_byte_budget(&store).await;
     test_replay_publication(&store).await;
     test_short_reads(&store).await;
     let control = GenerationControl::open_postgres(pool.clone(), &prefix)
@@ -1119,4 +1464,95 @@ async fn sqlite_explain_query_plan_covers_slot_occupant_and_replay_edges_without
             .any(|detail| detail.contains("COVERING INDEX projected_link_resolved")),
         "single-target graph_edges_page must use covering index projected_link_resolved without ANALYZE: {target_edge_plan:?}"
     );
+}
+
+#[tokio::test]
+async fn postgres_rotation_witness_honors_single_deadline_and_linearizes_for_update() {
+    use std::time::{Duration, Instant};
+
+    use sqlx::{AssertSqlSafe, Connection as _, postgres::PgPoolOptions};
+
+    let connect_opts = postgres_connect_options();
+    let mut suffix = [0u8; 6];
+    getrandom::fill(&mut suffix).expect("random prefix");
+    let prefix = format!("test_witness_{}", hex::encode(suffix));
+    let pool = PgPoolOptions::new()
+        .max_connections(2)
+        .connect_with(connect_opts.clone())
+        .await
+        .expect("connect witness fixture pool");
+    let control = GenerationControl::open_postgres(pool.clone(), &prefix)
+        .await
+        .expect("open postgres GenerationControl");
+    let old = GenerationDescriptor {
+        generation: ProjectionGeneration::new(1).unwrap(),
+        publication_epoch: 1,
+        cut_fingerprint: ContentDigest::from_bytes([0x11; 32]),
+    };
+    assert!(control.compare_and_swap(None, &old).await.unwrap());
+
+    // 1. Hold FOR UPDATE on a separate connection AND hold the remaining pool connection
+    //    for 220 ms while calling `postgres_rotation_witness(320 ms)`. Under one shared
+    //    deadline across acquire + FOR UPDATE, the witness MUST time out around ~320 ms
+    //    instead of doubling the budget to 220 + 320 = 540 ms.
+    let mut locker = sqlx::PgConnection::connect_with(&connect_opts)
+        .await
+        .unwrap();
+    sqlx::query("BEGIN").execute(&mut locker).await.unwrap();
+    let lock_sql = format!(
+        "SELECT descriptor FROM \"{prefix}_ctrl\".projection_generation_control WHERE row_id = 1 FOR UPDATE"
+    );
+    sqlx::query(AssertSqlSafe(lock_sql.as_str()))
+        .fetch_one(&mut locker)
+        .await
+        .unwrap();
+
+    // Occupy both pool slots for 220 ms so `pool.acquire()` consumes most of the 320 ms budget.
+    let held_a = pool.acquire().await.unwrap();
+    let held_b = pool.acquire().await.unwrap();
+    let release_pool = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(220)).await;
+        drop(held_a);
+        drop(held_b);
+    });
+    let start = Instant::now();
+    let timed_out = control
+        .postgres_rotation_witness(Duration::from_millis(320))
+        .await;
+    let elapsed = start.elapsed();
+    release_pool.await.unwrap();
+    assert!(
+        timed_out.is_err(),
+        "witness blocked by pool wait + FOR UPDATE must fail at shared deadline"
+    );
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "witness exceeded shared 320ms deadline (likely double-counted acquire + query): {elapsed:?}"
+    );
+
+    // 2. While `locker` still holds FOR UPDATE, roll it back after 100 ms: the witness
+    //    must wait for the rollback and linearize `active == Some(old)`.
+    let witness_handle = {
+        let control = control.clone();
+        tokio::spawn(async move {
+            control
+                .postgres_rotation_witness(Duration::from_secs(2))
+                .await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    sqlx::query("ROLLBACK").execute(&mut locker).await.unwrap();
+    let state_after_rollback = witness_handle
+        .await
+        .unwrap()
+        .expect("witness after rollback");
+    assert_eq!(state_after_rollback.active, Some(old));
+
+    let _ = locker.close().await;
+    let cleanup = format!("DROP SCHEMA IF EXISTS \"{prefix}_ctrl\" CASCADE;");
+    sqlx::raw_sql(AssertSqlSafe(cleanup.as_str()))
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
 }

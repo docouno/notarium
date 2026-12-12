@@ -2,7 +2,10 @@
 use crate::{
     CanonicalStore, ProjectionRedactedEntry,
     changes::list_thread_keys_at_or_below_cutoff_tx,
-    codec::{RevisionMetadataEnvelope, RevisionMetadataPayload, internal_not_committed},
+    codec::{
+        RevisionMetadataEnvelope, RevisionMetadataPayload, ThreadRevisionMetadata,
+        internal_not_committed,
+    },
     projection_read::ProjectionPage,
     runtime::{
         is_note_purge_fenced_tx, pg_read_error, purge_fenced_note_ids_tx,
@@ -79,6 +82,42 @@ macro_rules! chat_fetch_scalar {
 pub struct ProjectionChatHead {
     pub thread: ChatThread,
     pub title: String,
+    pub taint_mask: u32,
+}
+
+impl ProjectionChatHead {
+    fn at_revision(
+        scope: &HistoryScope,
+        revision: RevisionId,
+        updated_seq: SpaceSeq,
+        meta: ThreadRevisionMetadata,
+        live_taint_mask: Option<i64>,
+    ) -> Self {
+        let live_mask = live_taint_mask
+            .map(crate::chats::decode_chat_taint_mask)
+            .unwrap_or(0);
+        let taint_mask =
+            crate::chats::merge_thread_taint_mask(live_mask, meta.taint_mask, meta.tainted);
+        Self {
+            title: meta.title.clone(),
+            taint_mask,
+            thread: ChatThread {
+                id: meta.thread_id,
+                space: scope.space_id.clone(),
+                kind: meta.kind,
+                owner: meta.owner_id,
+                project_folder: meta.project_folder_id,
+                title: meta.title,
+                // Historical revisions contain no transient run claim.
+                active_run: None,
+                head: meta.head_leaf_seq,
+                revision,
+                updated_seq,
+                tainted: taint_mask != 0,
+                taint_mask,
+            },
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -186,7 +225,9 @@ pub struct ProjectionChatRedactionPosition {
 #[derive(Clone, Copy, Debug)]
 pub struct ProjectionErasureHead {
     pub at: SpaceSeq,
-    pub has_purges: bool,
+    /// Oldest valid structural checkpoint, independent of chat redactions
+    /// and the end of a batch that contains a purge.
+    pub purge_floor: SpaceSeq,
     pub has_chat_redactions: bool,
 }
 
@@ -408,14 +449,14 @@ impl CanonicalStore {
         self.with_projection_read(ctx, move |tx| {
             Box::pin(async move {
                 const HEAD: &str = "SELECT s.history_incarnation, s.last_seq,
-                    EXISTS (SELECT 1 FROM revision_purge_fences p
-                        WHERE p.space_id=s.space_id AND p.history_incarnation=s.history_incarnation),
+                    COALESCE((SELECT MAX(p.purge_seq) FROM revision_purge_fences p
+                        WHERE p.space_id=s.space_id AND p.history_incarnation=s.history_incarnation), 0),
                     EXISTS (SELECT 1 FROM chat_entries e WHERE e.space_id=s.space_id
                         AND e.redacted_at_seq IS NOT NULL)
                     FROM spaces s WHERE s.space_id=$1";
-                let record: Option<(Vec<u8>, i64, bool, bool)> =
+                let record: Option<(Vec<u8>, i64, i64, bool)> =
                     chat_fetch_optional!(tx, HEAD, scope.space_id.as_str());
-                let (incarnation, at, has_purges, has_chat_redactions) =
+                let (incarnation, at, purge_floor, has_chat_redactions) =
                     record.ok_or(DomainError::ResourceNotFound)?;
                 scope.check(&HistoryScope {
                     space_id: scope.space_id.clone(),
@@ -427,7 +468,7 @@ impl CanonicalStore {
                 })?;
                 Ok(ProjectionErasureHead {
                     at: SpaceSeq::new(stored_sequence(at)?)?,
-                    has_purges,
+                    purge_floor: SpaceSeq::new(stored_sequence(purge_floor)?)?,
                     has_chat_redactions,
                 })
             })
@@ -686,6 +727,27 @@ impl CanonicalStore {
     }
 }
 
+const SQLITE_READ_HEADS_BATCH: &str = "WITH picked(rev_id) AS MATERIALIZED (
+    SELECT (
+        SELECT r2.rev_id
+        FROM revisions r2
+        WHERE r2.space_id = ?1 AND r2.history_incarnation = ?2
+          AND r2.entity_type = 'thread' AND r2.entity_key = j.value
+          AND r2.visibility_seq <= ?3
+        ORDER BY r2.visibility_seq DESC, r2.space_seq DESC
+        LIMIT 1
+    )
+    FROM json_each(?4) j
+)
+SELECT r.entity_key, r.rev_id, r.visibility_seq, r.metadata_msgpack,
+       COALESCE(ct.ext_space_tainted_mask, 0)
+FROM picked
+CROSS JOIN revisions r
+  ON r.space_id = ?1 AND r.rev_id = picked.rev_id
+LEFT JOIN chat_threads ct
+  ON ct.space_id = ?1 AND ct.thread_id = r.entity_key
+WHERE picked.rev_id IS NOT NULL";
+
 pub(crate) async fn read_heads_batch(
     tx: &mut BackendConn<'_>,
     scope: &HistoryScope,
@@ -698,15 +760,23 @@ pub(crate) async fn read_heads_batch(
     let space = scope.space_id.as_str();
     let incarnation = scope.incarnation.as_bytes().as_slice();
     let cut = cutoff.get() as i64;
-    let rows: Vec<(String, String, Vec<u8>)> = match tx {
+    let rows: Vec<(String, String, i64, Vec<u8>, i64)> = match tx {
         BackendConn::Postgres(conn) => {
             let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
             sqlx::query_as(
-                "SELECT DISTINCT ON (entity_key) entity_key, rev_id, metadata_msgpack
-                 FROM revisions
-                 WHERE space_id = $1 AND history_incarnation = $2 AND entity_type = 'thread'
-                   AND entity_key = ANY($3) AND visibility_seq <= $4
-                 ORDER BY entity_key, visibility_seq DESC, space_seq DESC",
+                "SELECT r.entity_key, r.rev_id, r.visibility_seq, r.metadata_msgpack,
+                        COALESCE(ct.ext_space_tainted_mask, 0)::BIGINT
+                 FROM unnest($3::text[]) AS k(entity_key)
+                 CROSS JOIN LATERAL (
+                     SELECT entity_key, rev_id, visibility_seq, metadata_msgpack
+                     FROM revisions
+                     WHERE space_id = $1 AND history_incarnation = $2 AND entity_type = 'thread'
+                       AND entity_key = k.entity_key AND visibility_seq <= $4
+                     ORDER BY visibility_seq DESC, space_seq DESC
+                     LIMIT 1
+                 ) r
+                 LEFT JOIN chat_threads ct
+                   ON ct.space_id = $1 AND ct.thread_id = r.entity_key",
             )
             .bind(space)
             .bind(incarnation)
@@ -719,35 +789,25 @@ pub(crate) async fn read_heads_batch(
         BackendConn::Sqlite(conn) => {
             let mut acc = Vec::with_capacity(keys.len());
             for chunk in keys.chunks(200) {
-                let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
-                    "SELECT entity_key, rev_id, metadata_msgpack FROM (
-                        SELECT entity_key, rev_id, metadata_msgpack,
-                               ROW_NUMBER() OVER (PARTITION BY entity_key ORDER BY visibility_seq DESC, space_seq DESC) AS rn
-                        FROM revisions
-                        WHERE space_id = ",
-                );
-                qb.push_bind(space)
-                    .push(" AND history_incarnation = ")
-                    .push_bind(incarnation)
-                    .push(" AND entity_type = 'thread' AND entity_key IN (");
-                let mut sep = qb.separated(", ");
-                for key in chunk {
-                    sep.push_bind(key.as_str());
-                }
-                sep.push_unseparated(") AND visibility_seq <= ");
-                qb.push_bind(cut).push(") WHERE rn = 1");
-                let part: Vec<(String, String, Vec<u8>)> = qb
-                    .build_query_as()
-                    .fetch_all(&mut **conn)
-                    .await
-                    .map_err(sqlite_read_error)?;
+                let encoded = serde_json::to_string(chunk).map_err(|err| {
+                    internal_not_committed("encode_projection_chat_head_keys", err.to_string())
+                })?;
+                let part: Vec<(String, String, i64, Vec<u8>, i64)> =
+                    sqlx::query_as(SQLITE_READ_HEADS_BATCH)
+                        .bind(space)
+                        .bind(incarnation)
+                        .bind(cut)
+                        .bind(&encoded)
+                        .fetch_all(&mut **conn)
+                        .await
+                        .map_err(sqlite_read_error)?;
                 acc.extend(part);
             }
             acc
         }
     };
     let mut out = HashMap::with_capacity(rows.len());
-    for (entity_key, rev_id, meta_bytes) in rows {
+    for (entity_key, rev_id, vis_seq, meta_bytes, live_mask) in rows {
         let RevisionMetadataPayload::Thread(meta) =
             RevisionMetadataEnvelope::decode(&meta_bytes)?.payload
         else {
@@ -755,19 +815,13 @@ pub(crate) async fn read_heads_batch(
         };
         out.insert(
             entity_key,
-            ProjectionChatHead {
-                thread: ChatThread {
-                    id: meta.thread_id,
-                    space: scope.space_id.clone(),
-                    kind: meta.kind,
-                    owner: meta.owner_id,
-                    project_folder: meta.project_folder_id,
-                    head: meta.head_leaf_seq,
-                    revision: RevisionId::parse(&rev_id)?,
-                    tainted: meta.tainted,
-                },
-                title: meta.title,
-            },
+            ProjectionChatHead::at_revision(
+                scope,
+                RevisionId::parse(&rev_id)?,
+                crate::codec::i64_to_space_seq(vis_seq)?,
+                meta,
+                Some(live_mask),
+            ),
         );
     }
     Ok(out)
@@ -785,19 +839,31 @@ pub(crate) async fn read_head(
     let RevisionMetadataPayload::Thread(meta) = revision.metadata.payload else {
         return Err(corrupt("non-thread payload in a thread revision"));
     };
-    Ok(Some(ProjectionChatHead {
-        thread: ChatThread {
-            id: meta.thread_id,
-            space: scope.space_id.clone(),
-            kind: meta.kind,
-            owner: meta.owner_id,
-            project_folder: meta.project_folder_id,
-            head: meta.head_leaf_seq,
-            revision: revision.revision_id,
-            tainted: meta.tainted,
-        },
-        title: meta.title,
-    }))
+    let live_mask: Option<i64> = match tx {
+        BackendConn::Sqlite(conn) => sqlx::query_scalar(
+            "SELECT ext_space_tainted_mask FROM chat_threads WHERE space_id = ?1 AND thread_id = ?2",
+        )
+        .bind(scope.space_id.as_str())
+        .bind(key)
+        .fetch_optional(&mut **conn)
+        .await
+        .map_err(sqlite_read_error)?,
+        BackendConn::Postgres(conn) => sqlx::query_scalar(
+            "SELECT ext_space_tainted_mask::BIGINT FROM chat_threads WHERE space_id = $1 AND thread_id = $2",
+        )
+        .bind(scope.space_id.as_str())
+        .bind(key)
+        .fetch_optional(&mut **conn)
+        .await
+        .map_err(pg_chat_read_error)?,
+    };
+    Ok(Some(ProjectionChatHead::at_revision(
+        scope,
+        revision.revision_id,
+        revision.visibility_seq,
+        meta,
+        live_mask,
+    )))
 }
 
 struct EntryHead {
@@ -1555,6 +1621,53 @@ pub(crate) async fn clear_chat_note_refs_tx(
     .map_err(|err| internal_not_committed("clear_chat_note_refs", err.to_string()))
 }
 
+pub(crate) async fn clear_chat_note_refs_batch_tx(
+    tx: &mut BackendConn<'_>,
+    space_id: &SpaceId,
+    thread_id: &ChatThreadId,
+    entry_seqs: &[i64],
+) -> Result<(), PortError> {
+    if entry_seqs.is_empty() {
+        return Ok(());
+    }
+    if entry_seqs.len() == 1 {
+        return clear_chat_note_refs_tx(tx, space_id, thread_id, entry_seqs[0]).await;
+    }
+    for chunk in entry_seqs.chunks(200) {
+        match tx {
+            BackendConn::Sqlite(conn) => {
+                let encoded = serde_json::to_string(chunk).map_err(|_| {
+                    internal_not_committed("encode_chat_note_refs_batch", "json encode failed")
+                })?;
+                sqlx::query(
+                    "DELETE FROM chat_entry_note_refs
+                     WHERE space_id = ?1 AND thread_id = ?2
+                       AND entry_seq IN (SELECT CAST(value AS INTEGER) FROM json_each(?3))",
+                )
+                .bind(space_id.as_str())
+                .bind(thread_id.as_str())
+                .bind(&encoded)
+                .execute(&mut **conn)
+                .await
+                .map(|_| ())
+            }
+            BackendConn::Postgres(conn) => sqlx::query(
+                "DELETE FROM chat_entry_note_refs
+                 WHERE space_id = $1 AND thread_id = $2
+                   AND entry_seq = ANY($3::bigint[])",
+            )
+            .bind(space_id.as_str())
+            .bind(thread_id.as_str())
+            .bind(chunk)
+            .execute(&mut **conn)
+            .await
+            .map(|_| ()),
+        }
+        .map_err(|err| internal_not_committed("clear_chat_note_refs_batch", err.to_string()))?;
+    }
+    Ok(())
+}
+
 fn stored_sequence(value: i64) -> Result<u64, PortError> {
     u64::try_from(value).map_err(|_| corrupt("negative sequence in chat projection"))
 }
@@ -1672,6 +1785,42 @@ mod sqlite_access_tests {
             opened,
             [root],
             "the exact entry probe must never open the overflow-bearing table"
+        );
+    }
+
+    #[test]
+    fn read_heads_batch_seeks_one_revision_per_thread() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(crate::schema::SQLITE_BASELINE_DDL)
+            .unwrap();
+        let plan: Vec<String> = db
+            .prepare(&format!(
+                "EXPLAIN QUERY PLAN {}",
+                super::SQLITE_READ_HEADS_BATCH
+            ))
+            .unwrap()
+            .query_map(
+                params!["s", &b"0123456789abcdef"[..], 10_i64, "[\"t1\"]"],
+                |row| row.get::<_, String>(3),
+            )
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert!(
+            plan.iter()
+                .any(|s| s.contains("idx_revisions_entity_vis_seq")),
+            "expected LIMIT 1 index seek on idx_revisions_entity_vis_seq, got {plan:?}"
+        );
+        assert!(
+            plan.iter()
+                .any(|s| s.contains("sqlite_autoindex_revisions_1")),
+            "expected PK seek on revisions for picked rev_id, got {plan:?}"
+        );
+        assert!(
+            !plan
+                .iter()
+                .any(|s| s.contains("CO-ROUTINE") && s.contains("ranked")),
+            "must not use O(K*H) window coroutine: {plan:?}"
         );
     }
 }

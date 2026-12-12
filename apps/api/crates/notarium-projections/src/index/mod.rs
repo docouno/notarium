@@ -161,7 +161,6 @@ impl IndexView {
         })
     }
 
-    #[cfg(any(test, feature = "test-support"))]
     pub fn folder_id_str(&self, index: u32) -> Option<&str> {
         self.l0
             .folders
@@ -182,6 +181,62 @@ impl IndexView {
     pub fn tags_bucketed(&self) -> bool {
         self.base
             .has_posting(&bucket_marker(&[TAG_NAMESPACE]), false)
+    }
+
+    /// Exact direct-tag postings are already sorted in each index layer.
+    /// Bucketed checkpoints require verification against the projected rows.
+    pub(crate) fn visible_tags<'a>(
+        &'a self,
+        visible: &Bitmap,
+        limit: usize,
+    ) -> Result<Option<Vec<&'a str>>, IndexError> {
+        if self.tags_bucketed() {
+            return Ok(None);
+        }
+        // Borrow keys across layers until the final selection is byte-checked.
+        const PREFIX: &[u8] = &[TAG_NAMESPACE];
+        let mut tags = std::collections::BTreeSet::<&str>::new();
+        let mut error = None;
+        let mut visit = |key: &'a [u8]| {
+            let Ok(tag) = std::str::from_utf8(&key[1..]) else {
+                error = Some(IndexError::Untrusted("invalid tag posting"));
+                return false;
+            };
+            if tags.len() == limit && tags.last().is_some_and(|last| tag >= *last) {
+                return false;
+            }
+            match self.ordinary_posting_in(key, visible) {
+                Ok(rows) if !rows.is_empty() => {
+                    tags.insert(tag);
+                    if tags.len() > limit {
+                        tags.pop_last();
+                    }
+                }
+                Ok(_) => (),
+                Err(e) => {
+                    error = Some(e);
+                    return false;
+                }
+            }
+            true
+        };
+        self.base.visit_posting_keys(PREFIX, &mut visit);
+        for layer in self.l0.iter_layers_newest_first() {
+            for key in layer
+                .postings
+                .range(PREFIX.to_vec()..)
+                .map(|(key, _)| key)
+                .take_while(|key| key.starts_with(PREFIX))
+            {
+                if !visit(key) {
+                    break;
+                }
+            }
+        }
+        match error {
+            Some(error) => Err(error),
+            None => Ok(Some(tags.into_iter().collect())),
+        }
     }
 
     pub fn posting(&self, key: &PostingKey) -> Result<Bitmap, IndexError> {

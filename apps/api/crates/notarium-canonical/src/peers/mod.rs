@@ -56,7 +56,7 @@ use crate::{
             note_rank_version_digest, validate_mutation_identity,
         },
         notes::{
-            analyze_and_prepare_carrier_opt_preparsed, changed_revision_fields_tx,
+            analyze_and_prepare_carrier_async, changed_revision_fields_tx,
             enforce_room_frontmatter_unchanged_with_header,
         },
     },
@@ -76,6 +76,7 @@ struct RetainedJobRead {
     id: EffectiveReadId,
     scope: HistoryScope,
     principal: PrincipalId,
+    caller_mask: i32,
     fingerprint: ContentDigest,
     base_cut: SpaceSeq,
     progress_digest: Option<ContentDigest>,
@@ -249,10 +250,11 @@ struct StoredCommittedJobV1 {
 }
 
 impl StoredCommittedJobV1 {
-    fn into_committed(self) -> Committed<ContentJob> {
+    fn into_committed(self, replayed: bool) -> Committed<ContentJob> {
         Committed {
             value: self.value.into(),
             receipt: self.receipt,
+            replayed,
         }
     }
 }
@@ -641,22 +643,30 @@ impl CanonicalStore {
     }
 }
 
+pub(crate) const FENCE_ROOMS_ON_TAKEOVER_SQL: &str =
+    "UPDATE collab_sessions SET room_state = 'fenced',
+           lease_epoch = lease_epoch + 1, owner_id = NULL
+           WHERE space_id = $1 AND room_state = 'active' AND room_state <> 'closed'";
+
+pub(crate) const RECONCILE_SQLITE_ACTIVE_COLLAB_SQL: &str = "UPDATE collab_sessions
+    SET room_state = 'fenced',
+        lease_epoch = lease_epoch + 1,
+        owner_id = NULL
+    WHERE room_state = 'active' AND room_state <> 'closed'";
+
 /// Fence active rooms when a Space writer changes. Snapshots and uncompacted
 /// updates remain available to the new owner for explicit recovery.
 pub(crate) async fn fence_rooms_on_takeover_tx(
     tx: &mut BackendConn<'_>,
     scope: &HistoryScope,
 ) -> Result<(), PortError> {
-    let sql = "UPDATE collab_sessions SET room_state = 'fenced',
-               lease_epoch = lease_epoch + 1, owner_id = NULL
-               WHERE space_id = $1 AND room_state = 'active'";
     match tx {
-        BackendConn::Postgres(conn) => sqlx::query(sql)
+        BackendConn::Postgres(conn) => sqlx::query(FENCE_ROOMS_ON_TAKEOVER_SQL)
             .bind(scope.space_id.as_str())
             .execute(&mut **conn)
             .await
             .map(|_| ()),
-        BackendConn::Sqlite(conn) => sqlx::query(sql)
+        BackendConn::Sqlite(conn) => sqlx::query(FENCE_ROOMS_ON_TAKEOVER_SQL)
             .bind(scope.space_id.as_str())
             .execute(&mut **conn)
             .await
@@ -679,18 +689,15 @@ pub(crate) async fn reconcile_collab_fences_on_startup(
             .with_write_tx(|tx| {
                 Box::pin(async move {
                     if let BackendConn::Sqlite(conn) = tx {
-                        sqlx::query(
-                            "UPDATE collab_sessions
-                             SET room_state = 'fenced',
-                                 lease_epoch = lease_epoch + 1,
-                                 owner_id = NULL
-                             WHERE room_state = 'active'",
-                        )
-                        .execute(&mut **conn)
-                        .await
-                        .map_err(|err| {
-                            internal_not_committed("sqlite_fence_active_collab", err.to_string())
-                        })?;
+                        sqlx::query(RECONCILE_SQLITE_ACTIVE_COLLAB_SQL)
+                            .execute(&mut **conn)
+                            .await
+                            .map_err(|err| {
+                                internal_not_committed(
+                                    "sqlite_fence_active_collab",
+                                    err.to_string(),
+                                )
+                            })?;
                     }
                     Ok(())
                 })
@@ -823,32 +830,19 @@ fn job_state_from_db(raw: &str) -> Result<JobState, PortError> {
     }
 }
 
-fn authorize_job_read_on_space(auth: &EngineAuthContext, space: &Space) -> Result<(), DomainError> {
-    let grant = auth
-        .spaces()
-        .get(&space.id)
-        .ok_or(DomainError::ResourceNotFound)?;
-    if space.lifecycle != SpaceLifecycle::Active || grant.project_root.is_some() {
-        return Err(DomainError::ResourceNotFound);
-    }
-    // Note: EngineAuthContext::authorize_chat_read marks external read taint when reading outside write_space;
-    // mirror that whole-Space read check for unscoped job metadata.
-    auth.authorize_chat_read(space, None, false)
+fn check_job_read_on_space(
+    auth: &EngineAuthContext,
+    space: &Space,
+) -> Result<notarium_core::auth::PendingTaint, DomainError> {
+    auth.check_job_read(space, None)
 }
 
 fn authorize_job_write_on_space(
     auth: &EngineAuthContext,
     space: &Space,
+    kind: Option<&ContentJobKind>,
 ) -> Result<(), DomainError> {
-    auth.authorize_space_write(space)?;
-    let grant = auth
-        .spaces()
-        .get(&space.id)
-        .ok_or(DomainError::ResourceNotFound)?;
-    if grant.project_root.is_some() {
-        return Err(DomainError::SpaceReadOnly);
-    }
-    Ok(())
+    auth.authorize_job_write(space, kind)
 }
 
 fn new_job_id() -> Result<JobId, PortError> {
@@ -867,9 +861,11 @@ fn new_effective_read_id() -> Result<EffectiveReadId, PortError> {
 
 fn sanitize_erased_job_kind(job_kind_raw: &str) -> Result<ContentJobKind, PortError> {
     match job_kind_raw {
+        // Fail closed once payload metadata is erased by hard-purge: without the
+        // original payload we cannot prove the export excluded encrypted notes.
         "export" => Ok(ContentJobKind::Export {
             notes: Vec::new(),
-            encrypted: false,
+            encrypted: true,
         }),
         "backup" => Ok(ContentJobKind::Backup),
         "reindex" => Ok(ContentJobKind::Reindex),
@@ -933,31 +929,58 @@ fn decode_content_job_row(
     })
 }
 
-#[allow(clippy::type_complexity)]
+pub(crate) const fn doc_class_mask_bit(class: DocClass) -> i32 {
+    match class {
+        DocClass::UserDoc => 1 << 0,
+        DocClass::EncryptedNote => 1 << 1,
+        DocClass::AgentMemory => 1 << 2,
+        DocClass::Skill => 1 << 3,
+        DocClass::Profile => 1 << 4,
+    }
+}
+
+fn caller_readable_classes_mask(auth: &EngineAuthContext, space_id: &SpaceId) -> i32 {
+    let Some(grant) = auth.spaces().get(space_id) else {
+        return 0;
+    };
+    grant
+        .read_classes
+        .iter()
+        .fold(0i32, |acc, class| acc | doc_class_mask_bit(*class))
+}
+
+struct LoadedJobRow {
+    job: ContentJob,
+    lease_owner: Option<String>,
+    attempts: u64,
+    payload_erased_by_purge: bool,
+    required_classes_mask: i32,
+}
+
 async fn load_job_row_opt_tx(
     tx: &mut BackendConn<'_>,
     space_id: &SpaceId,
     job_id: &JobId,
-) -> Result<Option<(ContentJob, Option<String>, Option<i64>, u64, bool, SpaceSeq)>, PortError> {
+) -> Result<Option<LoadedJobRow>, PortError> {
+    #[allow(clippy::type_complexity)]
     let raw: Option<(
         String,
         Option<Vec<u8>>,
         i64,
+        i64,
         String,
         Option<String>,
         i64,
-        Option<i64>,
         i64,
         i64,
         Option<i64>,
         String,
-        i64,
     )> = match tx {
         BackendConn::Sqlite(conn) => {
             let r = sqlx::query(
-                "SELECT job_kind, payload_msgpack, payload_erased_by_purge, state,
-                        lease_owner, lease_epoch, lease_until_ms, attempts,
-                        completed_units, total_units, artifacts_json, created_seq
+                "SELECT job_kind, payload_msgpack, payload_erased_by_purge, required_classes_mask,
+                        state, lease_owner, lease_epoch, attempts,
+                        completed_units, total_units, artifacts_json
                  FROM content_jobs
                  WHERE space_id = ? AND job_id = ?",
             )
@@ -971,23 +994,23 @@ async fn load_job_row_opt_tx(
                     row.get("job_kind"),
                     row.get("payload_msgpack"),
                     row.get("payload_erased_by_purge"),
+                    row.get("required_classes_mask"),
                     row.get("state"),
                     row.get("lease_owner"),
                     row.get("lease_epoch"),
-                    row.get("lease_until_ms"),
                     row.get("attempts"),
                     row.get("completed_units"),
                     row.get("total_units"),
                     row.get("artifacts_json"),
-                    row.get("created_seq"),
                 )
             })
         }
         BackendConn::Postgres(conn) => {
             let r = sqlx::query(
-                "SELECT job_kind, payload_msgpack, payload_erased_by_purge::BIGINT AS pe, state,
-                        lease_owner, lease_epoch, lease_until_ms, attempts::BIGINT AS att,
-                        completed_units, total_units, artifacts_json, created_seq
+                "SELECT job_kind, payload_msgpack, payload_erased_by_purge::BIGINT AS pe,
+                        required_classes_mask::BIGINT AS rcm, state,
+                        lease_owner, lease_epoch, attempts::BIGINT AS att,
+                        completed_units, total_units, artifacts_json
                  FROM content_jobs
                  WHERE space_id = $1 AND job_id = $2",
             )
@@ -1001,15 +1024,14 @@ async fn load_job_row_opt_tx(
                     row.get("job_kind"),
                     row.get("payload_msgpack"),
                     row.get("pe"),
+                    row.get("rcm"),
                     row.get("state"),
                     row.get("lease_owner"),
                     row.get("lease_epoch"),
-                    row.get("lease_until_ms"),
                     row.get("att"),
                     row.get("completed_units"),
                     row.get("total_units"),
                     row.get("artifacts_json"),
-                    row.get("created_seq"),
                 )
             })
         }
@@ -1019,15 +1041,14 @@ async fn load_job_row_opt_tx(
         jkind,
         pmsg,
         perased,
+        rcm_raw,
         state_raw,
-        lowner,
+        lease_owner,
         lepoch,
-        luntil,
         att_raw,
         comp_raw,
         tot_opt,
         art_json,
-        cseq_raw,
     )) = raw
     else {
         return Ok(None);
@@ -1046,15 +1067,15 @@ async fn load_job_row_opt_tx(
     )?;
     let attempts = u64::try_from(att_raw)
         .map_err(|_| internal_not_committed("corrupt_job_attempts", "negative attempts"))?;
-    let created_seq = i64_to_space_seq(cseq_raw)?;
-    Ok(Some((
+    let required_classes_mask = i32::try_from(rcm_raw)
+        .map_err(|_| internal_not_committed("corrupt_job_mask", "invalid required_classes_mask"))?;
+    Ok(Some(LoadedJobRow {
         job,
-        lowner,
-        luntil,
+        lease_owner,
         attempts,
-        perased != 0,
-        created_seq,
-    )))
+        payload_erased_by_purge: perased != 0,
+        required_classes_mask,
+    }))
 }
 
 async fn authorize_export_notes_tx(
@@ -1062,7 +1083,11 @@ async fn authorize_export_notes_tx(
     space: &Space,
     auth: &EngineAuthContext,
     notes: &[NoteId],
-) -> Result<(), PortError> {
+    folders: &mut FolderAncestryCache,
+) -> Result<(notarium_core::auth::PendingTaint, i32), PortError> {
+    if notes.is_empty() {
+        return Ok((notarium_core::auth::PendingTaint::CLEAN, 0));
+    }
     if crate::runtime::are_any_notes_purge_fenced_tx(tx, &space.id, notes).await? {
         return Err(DomainError::ResourceNotFound.into());
     }
@@ -1070,7 +1095,13 @@ async fn authorize_export_notes_tx(
     if notes.iter().any(|note| !heads.contains_key(note)) {
         return Err(DomainError::ResourceNotFound.into());
     }
-    let mut folders = FolderAncestryCache::default();
+    let seeds: Vec<notarium_core::ids::FolderId> = heads
+        .values()
+        .map(|head| head.parent_folder_id.clone())
+        .collect();
+    folders.preload_batch_tx(tx, &space.id, &seeds).await?;
+    let mut verified_facts = Vec::with_capacity(heads.len());
+    let mut classes_mask = 0i32;
     for head in heads.into_values() {
         if head.lifecycle != Lifecycle::Active {
             return Err(DomainError::ResourceNotFound.into());
@@ -1081,25 +1112,32 @@ async fn authorize_export_notes_tx(
                 space,
                 &head.parent_folder_id,
                 head.doc_class,
-                head.ability_id,
+                Some(head.note_id.clone()),
                 true,
             )
             .await?;
-        auth.authorize_read(&facts)?;
+        auth.can_view_resource(&facts)?;
+        classes_mask |= doc_class_mask_bit(head.doc_class);
+        verified_facts.push(facts);
     }
-    Ok(())
+    let mut pending = notarium_core::auth::PendingTaint::CLEAN;
+    for facts in &verified_facts {
+        pending.merge(auth.check_read(facts)?);
+    }
+    Ok((pending, classes_mask))
 }
 
-async fn authorize_job_payload_tx(
-    tx: &mut BackendConn<'_>,
+fn authorize_job_row_access(
     space: &Space,
     auth: &EngineAuthContext,
-    job: &ContentJob,
-) -> Result<(), PortError> {
-    if let ContentJobKind::Export { notes, .. } = &job.kind {
-        authorize_export_notes_tx(tx, space, auth, notes).await?;
+    row: &LoadedJobRow,
+) -> Result<notarium_core::auth::PendingTaint, PortError> {
+    auth.can_view_job_kind(space, &row.job.kind)?;
+    let caller_mask = caller_readable_classes_mask(auth, &space.id);
+    if (row.required_classes_mask & caller_mask) != row.required_classes_mask {
+        return Err(DomainError::ResourceNotFound.into());
     }
-    Ok(())
+    Ok(auth.check_job_read(space, Some(&row.job.kind))?)
 }
 
 pub(crate) async fn authorize_job_replay_tx(
@@ -1108,15 +1146,24 @@ pub(crate) async fn authorize_job_replay_tx(
     auth: &EngineAuthContext,
     job: Option<&JobId>,
     notes: &[NoteId],
-) -> Result<(), PortError> {
-    authorize_job_write_on_space(auth, space)?;
+    kind: Option<&ContentJobKind>,
+) -> Result<notarium_core::auth::PendingTaint, PortError> {
+    authorize_job_write_on_space(auth, space, kind)?;
+    let mut pending = notarium_core::auth::PendingTaint::CLEAN;
     if let Some(id) = job {
-        let (current, ..) = load_job_row_opt_tx(tx, &space.id, id)
+        let current = load_job_row_opt_tx(tx, &space.id, id)
             .await?
             .ok_or(DomainError::ResourceNotFound)?;
-        authorize_job_payload_tx(tx, space, auth, &current).await?;
+        pending.merge(authorize_job_row_access(space, auth, &current)?);
+        authorize_job_write_on_space(auth, space, Some(&current.job.kind))?;
     }
-    authorize_export_notes_tx(tx, space, auth, notes).await
+    if !notes.is_empty() {
+        let mut folders = FolderAncestryCache::default();
+        let (export_taint, _) =
+            authorize_export_notes_tx(tx, space, auth, notes, &mut folders).await?;
+        pending.merge(export_taint);
+    }
+    Ok(pending)
 }
 
 async fn create_job_impl(
@@ -1138,10 +1185,10 @@ async fn create_job_impl(
     let payload_bytes = encode_msgpack(&payload_wire)?;
     let export_notes = match &request.input {
         ContentJobKind::Export { notes, .. } => notes.as_slice(),
-        _ => &[],
+        _ => &[][..],
     };
-    let idemp = derive_command_identity_spec(&request.identity, "create_job", &payload_bytes)
-        .for_job(ctx.auth(), None, export_notes);
+    let idemp = derive_command_identity_spec(&ctx, &request.identity, "create_job", &payload_bytes)
+        .for_job(ctx.auth(), None, export_notes, Some(request.input.clone()));
 
     let scope = space_rec.scope.clone();
     let active_epoch = space_rec.active_epoch;
@@ -1158,13 +1205,27 @@ async fn create_job_impl(
         execute: Box::new(move |tx, item_ctx| {
             Box::pin(async move {
                 let live_space = load_space_record(tx, &scope.space_id).await?;
-                authorize_job_write_on_space(&auth, &live_space.space)?;
+                authorize_job_write_on_space(&auth, &live_space.space, Some(&input))?;
 
                 let mut owner_notes: Vec<NoteId> = Vec::new();
                 let mut total_units: Option<u64> = None;
+                let mut required_classes_mask = 0i32;
 
-                if let ContentJobKind::Export { notes, .. } = &input {
-                    authorize_export_notes_tx(tx, &live_space.space, &auth, notes).await?;
+                if let ContentJobKind::Export { notes, encrypted } = &input {
+                    let mut folders = FolderAncestryCache::default();
+                    let (taint, notes_mask) = authorize_export_notes_tx(
+                        tx,
+                        &live_space.space,
+                        &auth,
+                        notes,
+                        &mut folders,
+                    )
+                    .await?;
+                    required_classes_mask |= notes_mask;
+                    if *encrypted {
+                        required_classes_mask |= doc_class_mask_bit(DocClass::EncryptedNote);
+                    }
+                    item_ctx.record_delivery_taint(auth.clone(), taint);
                     let mut seen = BTreeSet::new();
                     owner_notes.extend(notes.iter().filter(|note| seen.insert(*note)).cloned());
                     total_units = Some(notes.len() as u64);
@@ -1182,15 +1243,16 @@ async fn create_job_impl(
                         sqlx::query(
                             "INSERT INTO content_jobs (
                                 space_id, job_id, job_kind, payload_msgpack, payload_erased_by_purge,
-                                state, lease_owner, lease_epoch, lease_until_ms, attempts,
-                                completed_units, total_units, artifacts_json, result_msgpack, error_ref,
-                                created_seq, updated_seq
-                             ) VALUES (?, ?, ?, ?, 0, 'queued', NULL, 0, NULL, 0, 0, ?, '[]', NULL, NULL, ?, ?)",
+                                required_classes_mask, state, lease_owner, lease_epoch, lease_until_ms,
+                                attempts, completed_units, total_units, artifacts_json, result_msgpack,
+                                error_ref, created_seq, updated_seq
+                             ) VALUES (?, ?, ?, ?, 0, ?, 'queued', NULL, 0, NULL, 0, 0, ?, '[]', NULL, NULL, ?, ?)",
                         )
                         .bind(scope.space_id.as_str())
                         .bind(job_id.as_str())
                         .bind(jkind_str)
                         .bind(&payload_bytes)
+                        .bind(required_classes_mask)
                         .bind(tot_i64)
                         .bind(seq_i64)
                         .bind(seq_i64)
@@ -1198,18 +1260,19 @@ async fn create_job_impl(
                         .await
                         .map_err(|err| internal_not_committed("sqlite_create_job", err.to_string()))?;
 
-                        for nid in &owner_notes {
-                            sqlx::query(
+                        for chunk in owner_notes.chunks(200) {
+                            let mut qb: sqlx::QueryBuilder<sqlx::Sqlite> = sqlx::QueryBuilder::new(
                                 "INSERT OR IGNORE INTO payload_owners (
-                                    space_id, payload_kind, payload_id, note_id
-                                 ) VALUES (?, 'content_job', ?, ?)",
-                            )
-                            .bind(scope.space_id.as_str())
-                            .bind(job_id.as_str())
-                            .bind(nid.as_str())
-                            .execute(&mut **conn)
-                            .await
-                            .map_err(|err| {
+                                        space_id, payload_kind, payload_id, note_id
+                                     ) ",
+                            );
+                            qb.push_values(chunk, |mut b, nid| {
+                                b.push_bind(scope.space_id.as_str())
+                                    .push_bind("content_job")
+                                    .push_bind(job_id.as_str())
+                                    .push_bind(nid.as_str());
+                            });
+                            qb.build().execute(&mut **conn).await.map_err(|err| {
                                 internal_not_committed("sqlite_job_payload_owner", err.to_string())
                             })?;
                         }
@@ -1218,31 +1281,36 @@ async fn create_job_impl(
                         sqlx::query(
                             "INSERT INTO content_jobs (
                                 space_id, job_id, job_kind, payload_msgpack, payload_erased_by_purge,
-                                state, lease_owner, lease_epoch, lease_until_ms, attempts,
-                                completed_units, total_units, artifacts_json, result_msgpack, error_ref,
-                                created_seq, updated_seq
-                             ) VALUES ($1, $2, $3, $4, 0, 'queued', NULL, 0, NULL, 0, 0, $5, '[]', NULL, NULL, $6, $6)",
+                                required_classes_mask, state, lease_owner, lease_epoch, lease_until_ms,
+                                attempts, completed_units, total_units, artifacts_json, result_msgpack,
+                                error_ref, created_seq, updated_seq
+                             ) VALUES ($1, $2, $3, $4, 0, $5, 'queued', NULL, 0, NULL, 0, 0, $6, '[]', NULL, NULL, $7, $7)",
                         )
                         .bind(scope.space_id.as_str())
                         .bind(job_id.as_str())
                         .bind(jkind_str)
                         .bind(&payload_bytes)
+                        .bind(required_classes_mask)
                         .bind(tot_i64)
                         .bind(seq_i64)
                         .execute(&mut **conn)
                         .await
                         .map_err(|err| internal_not_committed("pg_create_job", err.to_string()))?;
 
-                        for nid in &owner_notes {
+                        if !owner_notes.is_empty() {
+                            let note_ids: Vec<&str> =
+                                owner_notes.iter().map(NoteId::as_str).collect();
                             sqlx::query(
                                 "INSERT INTO payload_owners (
                                     space_id, payload_kind, payload_id, note_id
-                                 ) VALUES ($1, 'content_job', $2, $3)
+                                 )
+                                 SELECT $1, 'content_job', $2, note_id
+                                 FROM UNNEST($3::text[]) AS note_id
                                  ON CONFLICT DO NOTHING",
                             )
                             .bind(scope.space_id.as_str())
                             .bind(job_id.as_str())
-                            .bind(nid.as_str())
+                            .bind(&note_ids[..])
                             .execute(&mut **conn)
                             .await
                             .map_err(|err| {
@@ -1271,10 +1339,7 @@ async fn create_job_impl(
                 let (detail_blob, sanitized_blob) = if !owner_notes.is_empty() {
                     let sanitized_job = ContentJob {
                         id: job_id.clone(),
-                        kind: ContentJobKind::Export {
-                            notes: Vec::new(),
-                            encrypted: false,
-                        },
+                        kind: sanitize_erased_job_kind("export")?,
                         state: JobState::Queued,
                         completed_units: 0,
                         total_units,
@@ -1329,8 +1394,10 @@ async fn create_job_impl(
         }),
     };
 
-    let stored: StoredCommittedJobV1 = deadline.submit(store, &ctx.budget, intent).await?;
-    Ok(stored.into_committed())
+    let (stored, replayed) = deadline
+        .submit_with_replay::<StoredCommittedJobV1>(store, &ctx.budget, intent)
+        .await?;
+    Ok(stored.into_committed(replayed))
 }
 
 pub(crate) async fn read_visible_job_tx(
@@ -1338,14 +1405,14 @@ pub(crate) async fn read_visible_job_tx(
     space: &Space,
     auth: &EngineAuthContext,
     job: &JobId,
-) -> Result<ContentJob, PortError> {
-    authorize_job_read_on_space(auth, space)?;
+) -> Result<(ContentJob, notarium_core::auth::PendingTaint), PortError> {
+    auth.can_view_job_kind(space, &ContentJobKind::Backup)?;
 
-    let Some((found, ..)) = load_job_row_opt_tx(tx, &space.id, job).await? else {
+    let Some(found) = load_job_row_opt_tx(tx, &space.id, job).await? else {
         return Err(DomainError::ResourceNotFound.into());
     };
-    authorize_job_payload_tx(tx, space, auth, &found).await?;
-    Ok(found)
+    let taint = authorize_job_row_access(space, auth, &found)?;
+    Ok((found.job, taint))
 }
 
 async fn get_job_impl(
@@ -1356,15 +1423,25 @@ async fn get_job_impl(
     let scope = ctx.scope().clone();
     let auth = ctx.auth().clone();
 
-    store
+    let (tx_result, boundary) = store
         .with_read_tx_budget(Some(&ctx.budget), |tx| {
             Box::pin(async move {
                 let srec = load_space_record(tx, &scope.space_id).await?;
                 srec.scope.check(&scope)?;
-                read_visible_job_tx(tx, &srec.space, &auth, &job).await
+                auth.can_view_job_kind(&srec.space, &ContentJobKind::Backup)?;
+                let mut boundary = auth.check_space_boundary(&srec.space)?;
+                let inner = match read_visible_job_tx(tx, &srec.space, &auth, &job).await {
+                    Ok((found, item_taint)) => {
+                        boundary.merge(item_taint);
+                        Ok(found)
+                    }
+                    Err(err) => Err(err),
+                };
+                Ok((inner, boundary))
             })
         })
-        .await
+        .await?;
+    boundary.finish_boundary(ctx.auth(), tx_result)
 }
 
 fn canonicalize_job_states(states: &[JobState]) -> Vec<JobState> {
@@ -1406,276 +1483,1051 @@ async fn list_jobs_impl(
     let auth = ctx.auth().clone();
     let inner = std::sync::Arc::clone(&store.inner);
 
-    store
+    let (tx_result, boundary) = store
         .with_read_tx_budget(Some(&ctx.budget), |tx| {
             Box::pin(async move {
                 let job_reads = &inner.job_reads;
                 let srec = load_space_record(tx, &scope_in.space_id).await?;
                 srec.scope.check(&scope_in)?;
-                authorize_job_read_on_space(&auth, &srec.space)?;
-
-                let (effective_read_id, base_cut, fingerprint, states, limit, after_key_opt) =
-                    match request {
-                        ReadRequest::Open { query, causal } => {
-                            match &causal {
-                                CausalBasis::Exact(receipts) => {
-                                    for r in receipts.for_scope(&srec.scope)? {
-                                        if r.seq() > srec.last_seq {
+                let page_taint = check_job_read_on_space(&auth, &srec.space)?;
+                if let ReadRequest::Continue { cursor } = &request {
+                    if let Err(err) = srec.scope.check(&cursor.scope) {
+                        page_taint.discard();
+                        return Err(err.into());
+                    }
+                    if cursor.version != 1 {
+                        page_taint.discard();
+                        return Err(
+                            DomainError::validation(ValidationReason::CursorScopeMismatch).into(),
+                        );
+                    }
+                }
+                let caller_mask = caller_readable_classes_mask(&auth, &srec.scope.space_id);
+                let inner = async {
+                    let (effective_read_id, base_cut, fingerprint, states, limit, after_key_opt) =
+                        match request {
+                            ReadRequest::Open { query, causal } => {
+                                match &causal {
+                                    CausalBasis::Exact(receipts) => {
+                                        for r in receipts.for_scope(&srec.scope)? {
+                                            if r.seq() > srec.last_seq {
+                                                return Err(DomainError::validation(
+                                                    ValidationReason::InvalidCutoff,
+                                                )
+                                                .into());
+                                            }
+                                        }
+                                    }
+                                    CausalBasis::Await(watermarks) => {
+                                        if watermarks.required(&srec.scope)? > srec.last_seq {
                                             return Err(DomainError::validation(
-                                                ValidationReason::InvalidCutoff,
+                                                ValidationReason::NotReady,
                                             )
                                             .into());
                                         }
                                     }
                                 }
-                                CausalBasis::Await(watermarks) => {
-                                    if watermarks.required(&srec.scope)? > srec.last_seq {
-                                        return Err(DomainError::validation(
-                                            ValidationReason::NotReady,
-                                        )
-                                        .into());
-                                    }
-                                }
-                            }
-                            let norm_states = canonicalize_job_states(&query.states);
-                            let fp = compute_job_query_fingerprint(&srec.scope, &norm_states);
-                            let read_id = new_effective_read_id()?;
-                            (
-                                read_id,
-                                srec.last_seq,
-                                fp,
-                                norm_states,
-                                query.limit,
-                                None::<(i64, String)>,
-                            )
-                        }
-                        ReadRequest::Continue { cursor } => {
-                            srec.scope.check(&cursor.scope)?;
-                            if cursor.version != 1 {
-                                return Err(DomainError::validation(
-                                    ValidationReason::CursorScopeMismatch,
+                                let norm_states = canonicalize_job_states(&query.states);
+                                let fp = compute_job_query_fingerprint(&srec.scope, &norm_states);
+                                let read_id = new_effective_read_id()?;
+                                (
+                                    read_id,
+                                    srec.last_seq,
+                                    fp,
+                                    norm_states,
+                                    query.limit,
+                                    None::<(i64, String)>,
                                 )
-                                .into());
                             }
-                            let Some(retained) = job_reads.get(&cursor.effective_read) else {
-                                return Err(
-                                    DomainError::validation(ValidationReason::CursorStale).into()
-                                );
-                            };
-                            if retained.principal != *auth.principal() {
-                                return Err(DomainError::validation(
-                                    ValidationReason::CursorScopeMismatch,
-                                )
-                                .into());
-                            }
-                            let eff = EffectiveRead {
-                                id: retained.id.clone(),
-                                cut: SnapshotCut {
-                                    scope: retained.scope.clone(),
-                                    generation: ProjectionGeneration::ZERO,
-                                    canonical_seq: retained.base_cut,
-                                    projected_seq: retained.base_cut,
-                                },
-                                fingerprint: retained.fingerprint,
-                                exact_receipts: ReceiptSet::default(),
-                                overlay: Vec::new(),
-                            };
-                            cursor.check(&eff)?;
-                            if retained.base_cut != srec.last_seq
-                                || retained.progress_digest
-                                    != job_progress_digest(
-                                        tx,
-                                        &srec.scope.space_id,
-                                        &retained.states,
+                            ReadRequest::Continue { cursor } => {
+                                let Some(retained) = job_reads.get(&cursor.effective_read) else {
+                                    return Err(DomainError::validation(
+                                        ValidationReason::CursorStale,
                                     )
-                                    .await?
-                            {
-                                return Err(
-                                    DomainError::validation(ValidationReason::CursorStale).into()
-                                );
-                            }
-                            if cursor.last.cells.len() != 1 {
-                                return Err(DomainError::validation(
-                                    ValidationReason::CursorScopeMismatch,
+                                    .into());
+                                };
+                                if retained.principal != *auth.principal() {
+                                    return Err(DomainError::validation(
+                                        ValidationReason::CursorScopeMismatch,
+                                    )
+                                    .into());
+                                }
+                                let eff = EffectiveRead {
+                                    id: retained.id.clone(),
+                                    cut: SnapshotCut {
+                                        scope: retained.scope.clone(),
+                                        generation: ProjectionGeneration::ZERO,
+                                        canonical_seq: retained.base_cut,
+                                        projected_seq: retained.base_cut,
+                                    },
+                                    fingerprint: retained.fingerprint,
+                                    exact_receipts: ReceiptSet::default(),
+                                    overlay: Vec::new(),
+                                };
+                                cursor.check(&eff)?;
+                                if retained.caller_mask != caller_mask
+                                    || retained.base_cut != srec.last_seq
+                                    || retained.progress_digest
+                                        != job_progress_digest(
+                                            tx,
+                                            &srec.scope.space_id,
+                                            caller_mask,
+                                            &retained.states,
+                                        )
+                                        .await?
+                                {
+                                    return Err(DomainError::validation(
+                                        ValidationReason::CursorStale,
+                                    )
+                                    .into());
+                                }
+                                if cursor.last.cells.len() != 1 {
+                                    return Err(DomainError::validation(
+                                        ValidationReason::CursorScopeMismatch,
+                                    )
+                                    .into());
+                                }
+                                let SortCell::Value(ScalarValue::Number(num)) =
+                                    &cursor.last.cells[0]
+                                else {
+                                    return Err(DomainError::validation(
+                                        ValidationReason::CursorScopeMismatch,
+                                    )
+                                    .into());
+                                };
+                                let last_seq_i64: i64 =
+                                    num.as_json().as_i64().ok_or_else(|| {
+                                        DomainError::validation(
+                                            ValidationReason::CursorScopeMismatch,
+                                        )
+                                    })?;
+                                (
+                                    retained.id,
+                                    retained.base_cut,
+                                    retained.fingerprint,
+                                    retained.states,
+                                    retained.limit,
+                                    Some((last_seq_i64, cursor.last.entity_id.as_str().to_owned())),
                                 )
-                                .into());
                             }
-                            let SortCell::Value(ScalarValue::Number(num)) = &cursor.last.cells[0]
-                            else {
-                                return Err(DomainError::validation(
-                                    ValidationReason::CursorScopeMismatch,
-                                )
-                                .into());
-                            };
-                            let last_seq_i64: i64 = num.as_json().as_i64().ok_or_else(|| {
-                                DomainError::validation(ValidationReason::CursorScopeMismatch)
-                            })?;
-                            (
-                                retained.id,
-                                retained.base_cut,
-                                retained.fingerprint,
-                                retained.states,
-                                retained.limit,
-                                Some((last_seq_i64, cursor.last.entity_id.as_str().to_owned())),
-                            )
-                        }
-                    };
+                        };
 
-                let fetch_limit = i64::from(limit.get()) + 1;
-                let base_cut_i64 = base_cut.get() as i64;
-                let page_cap = usize::from(limit.get());
-                let mut items = Vec::with_capacity(page_cap);
-                let mut scan_after = after_key_opt.clone();
-                let mut last_seq_for_cursor = 0;
-                // Read ahead to the next visible job; hidden exports must not become cursor keys.
-                let has_more = 'pages: loop {
-                    let rows = query_jobs_page_tx(
+                    let fetch_limit = i64::from(limit.get()) + 1;
+                    let base_cut_i64 = base_cut.get() as i64;
+                    let page_cap = usize::from(limit.get());
+                    let mut rows = query_jobs_page_tx(
                         tx,
                         &srec.scope.space_id,
                         base_cut_i64,
+                        caller_mask,
                         &states,
-                        scan_after.as_ref(),
+                        after_key_opt.as_ref(),
                         fetch_limit,
                     )
                     .await?;
-                    let exhausted = rows.len() < fetch_limit as usize;
-                    for (seq, job) in rows {
-                        scan_after = Some((seq, job.id.as_str().to_owned()));
-                        match authorize_job_payload_tx(tx, &srec.space, &auth, &job).await {
-                            Ok(()) => {}
-                            Err(PortError::Domain(DomainError::ResourceNotFound)) => continue,
-                            Err(err) => return Err(err),
-                        }
-                        if items.len() == page_cap {
-                            break 'pages true;
-                        }
-                        last_seq_for_cursor = seq;
-                        items.push(job);
+                    let has_more = rows.len() > page_cap;
+                    if has_more {
+                        rows.truncate(page_cap);
                     }
-                    if exhausted {
-                        break false;
-                    }
-                };
+                    let last_seq_for_cursor = rows.last().map_or(0, |(seq, _)| *seq);
+                    let items: Vec<ContentJob> = rows.into_iter().map(|(_, job)| job).collect();
 
-                let next = if has_more {
-                    let last_job = items.last().expect("non-empty page when has_more");
-                    if after_key_opt.is_none() {
-                        job_reads.register(RetainedJobRead {
-                            id: effective_read_id.clone(),
-                            scope: srec.scope.clone(),
-                            principal: auth.principal().clone(),
-                            fingerprint,
-                            base_cut,
-                            progress_digest: job_progress_digest(tx, &srec.scope.space_id, &states)
+                    let next = if has_more {
+                        let last_job = items.last().expect("non-empty page when has_more");
+                        if after_key_opt.is_none() {
+                            job_reads.register(RetainedJobRead {
+                                id: effective_read_id.clone(),
+                                scope: srec.scope.clone(),
+                                principal: auth.principal().clone(),
+                                caller_mask,
+                                fingerprint,
+                                base_cut,
+                                progress_digest: job_progress_digest(
+                                    tx,
+                                    &srec.scope.space_id,
+                                    caller_mask,
+                                    &states,
+                                )
                                 .await?,
-                            states,
-                            limit,
-                            created_at: Instant::now(),
-                        });
-                    }
-                    let seq_num = ExactNumber::from(last_seq_for_cursor);
-                    Some(KeysetCursor {
-                        version: 1,
-                        scope: srec.scope.clone(),
-                        fingerprint,
-                        effective_read: effective_read_id,
-                        generation: ProjectionGeneration::ZERO,
-                        base_cut,
-                        last: SortTuple {
-                            cells: vec![SortCell::Value(ScalarValue::Number(seq_num))],
-                            entity_id: last_job.id.clone(),
-                        },
-                    })
-                } else {
-                    None
-                };
+                                states,
+                                limit,
+                                created_at: Instant::now(),
+                            });
+                        }
+                        let seq_num = ExactNumber::from(last_seq_for_cursor);
+                        Some(KeysetCursor {
+                            version: 1,
+                            scope: srec.scope.clone(),
+                            fingerprint,
+                            effective_read: effective_read_id,
+                            generation: ProjectionGeneration::ZERO,
+                            base_cut,
+                            last: SortTuple {
+                                cells: vec![SortCell::Value(ScalarValue::Number(seq_num))],
+                                entity_id: last_job.id.clone(),
+                            },
+                        })
+                    } else {
+                        None
+                    };
 
-                Ok(CursorPage {
-                    items,
-                    next,
-                    scope: srec.scope,
-                    canonical_seq: base_cut,
-                    projected_seq: base_cut,
-                    incomplete: false,
-                    diagnostics: Vec::new(),
-                })
+                    Ok(CursorPage {
+                        items,
+                        next,
+                        scope: srec.scope,
+                        canonical_seq: base_cut,
+                        projected_seq: base_cut,
+                        incomplete: false,
+                        diagnostics: Vec::new(),
+                    })
+                }
+                .await;
+                Ok((inner, page_taint))
             })
         })
-        .await
+        .await?;
+    boundary.finish_boundary(ctx.auth(), tx_result)
+}
+
+const ALL_JOB_STATE_COUNT: usize = 5;
+
+fn unique_job_state_strs(states: &[JobState]) -> Vec<&'static str> {
+    let mut out = Vec::with_capacity(states.len().min(ALL_JOB_STATE_COUNT));
+    for state in states {
+        let db = job_state_to_db(*state);
+        if !out.contains(&db) {
+            out.push(db);
+        }
+    }
+    out
+}
+
+const SQLITE_JOB_PROGRESS_DIGEST_SQL: &str = "SELECT required_classes_mask, progress_version
+     FROM space_job_progress_versions
+     WHERE space_id = ?1
+     ORDER BY required_classes_mask ASC";
+
+const PG_JOB_PROGRESS_DIGEST_SQL: &str = "SELECT required_classes_mask, progress_version
+     FROM space_job_progress_versions
+     WHERE space_id = $1
+     ORDER BY required_classes_mask ASC";
+
+const EXPIRED_LEASE_PROBE_LIMIT: usize = 65;
+
+const SQLITE_CLAIM_QUEUED_SQL: &str = "SELECT job_id, created_seq FROM content_jobs
+     WHERE space_id = ?1 AND state = 'queued'
+     ORDER BY created_seq ASC, job_id ASC
+     LIMIT 1";
+
+const SQLITE_CLAIM_EXPIRED_PROBE_SQL: &str =
+    "SELECT job_id, created_seq FROM content_jobs INDEXED BY idx_content_jobs_running_lease
+     WHERE space_id = ?1 AND state = 'running'
+       AND lease_until_ms IS NOT NULL AND lease_until_ms <= ?2
+     ORDER BY lease_until_ms ASC, created_seq ASC, job_id ASC
+     LIMIT 65";
+
+const SQLITE_CLAIM_EXPIRED_FIFO_SQL: &str =
+    "SELECT job_id, created_seq FROM content_jobs INDEXED BY idx_content_jobs_running_created
+     WHERE space_id = ?1 AND state = 'running'
+       AND lease_until_ms IS NOT NULL AND lease_until_ms <= ?2
+       AND created_seq <= ?3
+     ORDER BY created_seq ASC, job_id ASC
+     LIMIT 1";
+
+const PG_CLAIM_QUEUED_SQL: &str = "SELECT job_id, created_seq FROM content_jobs
+     WHERE space_id = $1 AND state = 'queued'
+     ORDER BY created_seq ASC, job_id COLLATE \"C\" ASC
+     LIMIT 1";
+
+const PG_CLAIM_EXPIRED_PROBE_SQL: &str = "SELECT job_id, created_seq FROM content_jobs
+     WHERE space_id = $1 AND state = 'running'
+       AND lease_until_ms IS NOT NULL AND lease_until_ms <= $2
+     ORDER BY lease_until_ms ASC, created_seq ASC, job_id COLLATE \"C\" ASC
+     LIMIT 65";
+
+const PG_CLAIM_EXPIRED_FIFO_SQL: &str = "SELECT job_id, created_seq FROM content_jobs
+     WHERE space_id = $1 AND state = 'running'
+       AND lease_until_ms IS NOT NULL AND lease_until_ms <= $2
+       AND created_seq <= $3
+     ORDER BY created_seq ASC, job_id COLLATE \"C\" ASC
+     LIMIT 1";
+
+/// Adaptive O(1) FIFO selection across queued jobs and expired running leases:
+/// 1. Seek oldest queued job via `idx_content_jobs_queued`.
+/// 2. Probe up to `EXPIRED_LEASE_PROBE_LIMIT` (65) expired running jobs via
+///    `idx_content_jobs_running_lease` (`O(1)` when 0..64 leases are expired,
+///    regardless of how many live running jobs exist).
+/// 3. Only if an outage backlog produces >= 65 expired running jobs, seek the
+///    oldest expired job in exact `(created_seq, job_id)` FIFO order via
+///    `idx_content_jobs_running_created` bounded by `created_seq <= max_seq`
+///    (when no earlier queued job caps `max_seq`, this fallback scans earlier
+///    still-active running leases linearly until the first expired lease).
+async fn select_claim_next_job_tx(
+    tx: &mut BackendConn<'_>,
+    space_id: &SpaceId,
+    now_ms: i64,
+    is_read_probe: bool,
+) -> Result<Option<String>, PortError> {
+    let map_pg = |stage: &'static str, err: sqlx::Error| {
+        if is_read_probe {
+            crate::runtime::pg_read_error(stage, err)
+        } else {
+            internal_not_committed(stage, err.to_string())
+        }
+    };
+    let queued: Option<(String, i64)> = match tx {
+        BackendConn::Sqlite(conn) => sqlx::query_as(SQLITE_CLAIM_QUEUED_SQL)
+            .bind(space_id.as_str())
+            .fetch_optional(&mut **conn)
+            .await
+            .map_err(|err| internal_not_committed("sqlite_claim_queued", err.to_string()))?,
+        BackendConn::Postgres(conn) => sqlx::query_as(PG_CLAIM_QUEUED_SQL)
+            .bind(space_id.as_str())
+            .fetch_optional(&mut **conn)
+            .await
+            .map_err(|err| map_pg("pg_claim_queued", err))?,
+    };
+    let expired_probe: Vec<(String, i64)> = match tx {
+        BackendConn::Sqlite(conn) => sqlx::query_as(SQLITE_CLAIM_EXPIRED_PROBE_SQL)
+            .bind(space_id.as_str())
+            .bind(now_ms)
+            .fetch_all(&mut **conn)
+            .await
+            .map_err(|err| internal_not_committed("sqlite_claim_expired_probe", err.to_string()))?,
+        BackendConn::Postgres(conn) => sqlx::query_as(PG_CLAIM_EXPIRED_PROBE_SQL)
+            .bind(space_id.as_str())
+            .bind(now_ms)
+            .fetch_all(&mut **conn)
+            .await
+            .map_err(|err| map_pg("pg_claim_expired_probe", err))?,
+    };
+    let expired: Option<(String, i64)> = if expired_probe.len() < EXPIRED_LEASE_PROBE_LIMIT {
+        expired_probe
+            .into_iter()
+            .min_by(|(ja, sa), (jb, sb)| sa.cmp(sb).then_with(|| ja.cmp(jb)))
+    } else {
+        let max_seq = queued.as_ref().map_or(i64::MAX, |(_, seq)| *seq);
+        match tx {
+            BackendConn::Sqlite(conn) => sqlx::query_as(SQLITE_CLAIM_EXPIRED_FIFO_SQL)
+                .bind(space_id.as_str())
+                .bind(now_ms)
+                .bind(max_seq)
+                .fetch_optional(&mut **conn)
+                .await
+                .map_err(|err| {
+                    internal_not_committed("sqlite_claim_expired_fifo", err.to_string())
+                })?,
+            BackendConn::Postgres(conn) => sqlx::query_as(PG_CLAIM_EXPIRED_FIFO_SQL)
+                .bind(space_id.as_str())
+                .bind(now_ms)
+                .bind(max_seq)
+                .fetch_optional(&mut **conn)
+                .await
+                .map_err(|err| map_pg("pg_claim_expired_fifo", err))?,
+        }
+    };
+    Ok([queued, expired]
+        .into_iter()
+        .flatten()
+        .min_by(|(ja, sa), (jb, sb)| sa.cmp(sb).then_with(|| ja.cmp(jb)))
+        .map(|(job_id, _)| job_id))
 }
 
 /// Heartbeats can change the visible progress of a running job without a SpaceSeq.
+/// Read the O(1) (at most 32 mask buckets) per-Space progress version table and
+/// hash only masks satisfied by `caller_mask`, so hidden running jobs never
+/// trigger spurious `CursorStale` or linear scans of `content_jobs`.
 async fn job_progress_digest(
     tx: &mut BackendConn<'_>,
-    space: &SpaceId,
+    space_id: &SpaceId,
+    caller_mask: i32,
     states: &[JobState],
 ) -> Result<Option<ContentDigest>, PortError> {
     if !states.is_empty() && !states.contains(&JobState::Running) {
         return Ok(None);
     }
-    use futures_util::TryStreamExt;
-    type Progress = (String, i64, Option<i64>);
-    let mut rows = match tx {
-        BackendConn::Sqlite(conn) => sqlx::query_as::<_, Progress>(
-            "SELECT job_id, completed_units, total_units FROM content_jobs
-             WHERE space_id = ? AND state = 'running' ORDER BY job_id",
-        )
-        .bind(space.as_str())
-        .fetch(&mut **conn),
-        BackendConn::Postgres(conn) => sqlx::query_as::<_, Progress>(
-            "SELECT job_id, completed_units, total_units FROM content_jobs
-             WHERE space_id = $1 AND state = 'running' ORDER BY job_id",
-        )
-        .bind(space.as_str())
-        .fetch(&mut **conn),
+    type ProgressVersionRow = (i32, i64);
+    let rows: Vec<ProgressVersionRow> = match tx {
+        BackendConn::Sqlite(conn) => {
+            sqlx::query_as::<_, ProgressVersionRow>(SQLITE_JOB_PROGRESS_DIGEST_SQL)
+                .bind(space_id.as_str())
+                .fetch_all(&mut **conn)
+                .await
+                .map_err(|err| {
+                    internal_not_committed("sqlite_job_progress_digest", err.to_string())
+                })?
+        }
+        BackendConn::Postgres(conn) => {
+            sqlx::query_as::<_, ProgressVersionRow>(PG_JOB_PROGRESS_DIGEST_SQL)
+                .bind(space_id.as_str())
+                .fetch_all(&mut **conn)
+                .await
+                .map_err(|err| crate::runtime::pg_read_error("job_progress_digest", err))?
+        }
     };
     let mut hash = blake3::Hasher::new();
-    while let Some((id, done, total)) = rows
-        .try_next()
-        .await
-        .map_err(|err| crate::runtime::pg_read_error("job_progress_digest", err))?
-    {
-        hash.update(id.as_bytes());
-        hash.update(&done.to_be_bytes());
-        hash.update(&total.unwrap_or(-1).to_be_bytes());
+    for (mask, version) in rows {
+        if (mask & caller_mask) == mask {
+            hash.update(&mask.to_be_bytes());
+            hash.update(&version.to_be_bytes());
+        }
     }
     Ok(Some(ContentDigest::from_bytes(*hash.finalize().as_bytes())))
+}
+
+const ALL_DOC_CLASSES_MASK: i32 = 31;
+
+/// Enumerate every 5-bit `required_classes_mask` value satisfied by `caller_mask`.
+/// Returns `None` when the caller holds all five document classes so `list_jobs`
+/// can use the mask-free indexes directly without a residual bitmask filter.
+fn compatible_job_masks(caller_mask: i32) -> Option<Vec<i32>> {
+    let effective = caller_mask & ALL_DOC_CLASSES_MASK;
+    if effective == ALL_DOC_CLASSES_MASK {
+        return None;
+    }
+    let mut masks = Vec::with_capacity(1usize << effective.count_ones());
+    let mut sub = effective;
+    loop {
+        masks.push(sub);
+        if sub == 0 {
+            break;
+        }
+        sub = (sub - 1) & effective;
+    }
+    Some(masks)
+}
+
+fn jobs_page_arms(
+    caller_mask: i32,
+    state_strs: &[&'static str],
+) -> Vec<(Option<&'static str>, Option<i32>)> {
+    let states: Vec<Option<&'static str>> =
+        if state_strs.is_empty() || state_strs.len() >= ALL_JOB_STATE_COUNT {
+            vec![None]
+        } else {
+            state_strs.iter().copied().map(Some).collect()
+        };
+    let masks: Vec<Option<i32>> = match compatible_job_masks(caller_mask) {
+        None => vec![None],
+        Some(submasks) => submasks.into_iter().map(Some).collect(),
+    };
+    let mut arms = Vec::with_capacity(states.len() * masks.len());
+    for state in states {
+        for &mask in &masks {
+            arms.push((state, mask));
+        }
+    }
+    arms
+}
+
+fn push_sqlite_jobs_arm_sql(
+    qb: &mut sqlx::QueryBuilder<sqlx::Sqlite>,
+    space_id: &str,
+    base_cut_i64: i64,
+    arm: (Option<&'static str>, Option<i32>),
+    after_key: Option<&(i64, String)>,
+    fetch_limit: i64,
+    keys_only: bool,
+) {
+    let (single_state, exact_mask) = arm;
+    if keys_only {
+        qb.push("SELECT job_id, created_seq FROM content_jobs WHERE space_id = ");
+    } else {
+        qb.push(
+            "SELECT job_id, job_kind, payload_msgpack, payload_erased_by_purge,
+                    state, completed_units, total_units, lease_epoch, artifacts_json, created_seq
+             FROM content_jobs
+             WHERE space_id = ",
+        );
+    }
+    qb.push_bind(space_id);
+    if let Some(state) = single_state {
+        qb.push(" AND state = ");
+        qb.push_bind(state);
+    }
+    if let Some(mask) = exact_mask {
+        qb.push(" AND required_classes_mask = ");
+        qb.push_bind(mask);
+    }
+    if let Some((after_seq, after_id)) = after_key {
+        let bound_seq = base_cut_i64.min(*after_seq);
+        qb.push(" AND created_seq <= ");
+        qb.push_bind(bound_seq);
+        qb.push(" AND (created_seq < ");
+        qb.push_bind(*after_seq);
+        qb.push(" OR (created_seq = ");
+        qb.push_bind(*after_seq);
+        qb.push(" AND job_id > ");
+        qb.push_bind(after_id.as_str());
+        qb.push("))");
+    } else {
+        qb.push(" AND created_seq <= ");
+        qb.push_bind(base_cut_i64);
+    }
+    qb.push(" ORDER BY created_seq DESC, job_id ASC LIMIT ");
+    qb.push_bind(fetch_limit);
+}
+
+fn push_sqlite_jobs_page_sql(
+    qb: &mut sqlx::QueryBuilder<sqlx::Sqlite>,
+    space_id: &str,
+    base_cut_i64: i64,
+    caller_mask: i32,
+    state_strs: &[&'static str],
+    after_key: Option<&(i64, String)>,
+    fetch_limit: i64,
+) -> bool {
+    let arms = jobs_page_arms(caller_mask, state_strs);
+    if arms.len() == 1 {
+        push_sqlite_jobs_arm_sql(
+            qb,
+            space_id,
+            base_cut_i64,
+            arms[0],
+            after_key,
+            fetch_limit,
+            false,
+        );
+        true
+    } else {
+        // Project only covering `(job_id, created_seq)` inside each UNION ALL arm so
+        // SQLite never copies `payload_msgpack` BLOBs into temp B-trees, then fetch
+        // full rows by PK for at most `fetch_limit` winners.
+        qb.push(
+            "SELECT cj.job_id, cj.job_kind, cj.payload_msgpack, cj.payload_erased_by_purge,
+                    cj.state, cj.completed_units, cj.total_units, cj.lease_epoch,
+                    cj.artifacts_json, cj.created_seq
+             FROM (
+                 SELECT job_id, created_seq FROM (",
+        );
+        for (idx, arm) in arms.into_iter().enumerate() {
+            if idx > 0 {
+                qb.push(" UNION ALL ");
+            }
+            qb.push("SELECT * FROM (");
+            push_sqlite_jobs_arm_sql(
+                qb,
+                space_id,
+                base_cut_i64,
+                arm,
+                after_key,
+                fetch_limit,
+                true,
+            );
+            qb.push(")");
+        }
+        qb.push(") ORDER BY created_seq DESC, job_id ASC LIMIT ");
+        qb.push_bind(fetch_limit);
+        qb.push(") AS winners CROSS JOIN content_jobs cj ON cj.space_id = ");
+        qb.push_bind(space_id);
+        qb.push(
+            " AND cj.job_id = winners.job_id ORDER BY winners.created_seq DESC, winners.job_id ASC",
+        );
+        false
+    }
+}
+
+fn push_pg_jobs_arm_sql(
+    qb: &mut sqlx::QueryBuilder<sqlx::Postgres>,
+    space_id: &str,
+    base_cut_i64: i64,
+    arm: (Option<&'static str>, Option<i32>),
+    after_key: Option<&(i64, String)>,
+    fetch_limit: i64,
+    keys_only: bool,
+) {
+    let (single_state, exact_mask) = arm;
+    if keys_only {
+        qb.push("SELECT job_id, created_seq FROM content_jobs WHERE space_id = ");
+    } else {
+        qb.push(
+            "SELECT job_id, job_kind, payload_msgpack, payload_erased_by_purge::BIGINT AS pe,
+                    state, completed_units, total_units, lease_epoch, artifacts_json, created_seq
+             FROM content_jobs
+             WHERE space_id = ",
+        );
+    }
+    qb.push_bind(space_id);
+    if let Some(state) = single_state {
+        qb.push(" AND state = ");
+        qb.push_bind(state);
+    }
+    if let Some(mask) = exact_mask {
+        qb.push(" AND required_classes_mask = ");
+        qb.push_bind(mask);
+    }
+    if let Some((after_seq, after_id)) = after_key {
+        let bound_seq = base_cut_i64.min(*after_seq);
+        qb.push(" AND created_seq <= ");
+        qb.push_bind(bound_seq);
+        qb.push(" AND (created_seq < ");
+        qb.push_bind(*after_seq);
+        qb.push(" OR (created_seq = ");
+        qb.push_bind(*after_seq);
+        qb.push(" AND job_id COLLATE \"C\" > ");
+        qb.push_bind(after_id.as_str());
+        qb.push("))");
+    } else {
+        qb.push(" AND created_seq <= ");
+        qb.push_bind(base_cut_i64);
+    }
+    qb.push(" ORDER BY created_seq DESC, job_id COLLATE \"C\" ASC LIMIT ");
+    qb.push_bind(fetch_limit);
+}
+
+fn push_pg_jobs_page_sql(
+    qb: &mut sqlx::QueryBuilder<sqlx::Postgres>,
+    space_id: &str,
+    base_cut_i64: i64,
+    caller_mask: i32,
+    state_strs: &[&'static str],
+    after_key: Option<&(i64, String)>,
+    fetch_limit: i64,
+) -> bool {
+    let arms = jobs_page_arms(caller_mask, state_strs);
+    if arms.len() == 1 {
+        push_pg_jobs_arm_sql(
+            qb,
+            space_id,
+            base_cut_i64,
+            arms[0],
+            after_key,
+            fetch_limit,
+            false,
+        );
+        true
+    } else {
+        // Project only covering `(job_id, created_seq)` inside each UNION ALL arm so
+        // PostgreSQL uses Index Only Scans without fetching heap/TOAST BLOBs for
+        // discarded rows, materialize the `<= fetch_limit` winners, and drive a
+        // LATERAL PK lookup per winner so PG never swaps `content_jobs` to the outer side.
+        qb.push(
+            "WITH winners AS MATERIALIZED (
+                 SELECT job_id, created_seq FROM (",
+        );
+        for (idx, arm) in arms.into_iter().enumerate() {
+            if idx > 0 {
+                qb.push(" UNION ALL ");
+            }
+            qb.push("(");
+            push_pg_jobs_arm_sql(
+                qb,
+                space_id,
+                base_cut_i64,
+                arm,
+                after_key,
+                fetch_limit,
+                true,
+            );
+            qb.push(")");
+        }
+        qb.push(") AS filtered_jobs ORDER BY created_seq DESC, job_id COLLATE \"C\" ASC LIMIT ");
+        qb.push_bind(fetch_limit);
+        qb.push(
+            ") SELECT cj.job_id, cj.job_kind, cj.payload_msgpack,
+                     cj.payload_erased_by_purge::BIGINT AS pe,
+                     cj.state, cj.completed_units, cj.total_units, cj.lease_epoch,
+                     cj.artifacts_json, cj.created_seq
+              FROM winners w
+              JOIN LATERAL (
+                  SELECT cj.job_id, cj.job_kind, cj.payload_msgpack,
+                         cj.payload_erased_by_purge, cj.state, cj.completed_units,
+                         cj.total_units, cj.lease_epoch, cj.artifacts_json, cj.created_seq
+                  FROM content_jobs cj
+                  WHERE cj.space_id = ",
+        );
+        qb.push_bind(space_id);
+        qb.push(
+            " AND cj.job_id = w.job_id
+                  LIMIT 1
+              ) cj ON TRUE
+              ORDER BY w.created_seq DESC, w.job_id COLLATE \"C\" ASC",
+        );
+        false
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl CanonicalStore {
+    /// Returns the joined `EXPLAIN QUERY PLAN` (SQLite) or `EXPLAIN (COSTS OFF)`
+    /// (PostgreSQL, with `SET LOCAL enable_seqscan = off`) output for the exact
+    /// production `list_jobs` page SQL.
+    pub async fn explain_list_jobs_plan_for_test(
+        &self,
+        space_id: &SpaceId,
+        base_cut: SpaceSeq,
+        caller_mask: i32,
+        states: &[JobState],
+        after_key: Option<(SpaceSeq, JobId)>,
+        limit: u16,
+    ) -> Result<String, PortError> {
+        let space_str = space_id.as_str().to_owned();
+        let base_cut_i64 = base_cut.get() as i64;
+        let states_owned = states.to_vec();
+        let after_owned = after_key.map(|(s, id)| (s.get() as i64, id.as_str().to_owned()));
+        let fetch_limit = i64::from(limit) + 1;
+        self.with_read_tx(|tx| {
+            Box::pin(async move {
+                let state_strs = unique_job_state_strs(&states_owned);
+                match tx {
+                    BackendConn::Sqlite(conn) => {
+                        let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new("EXPLAIN QUERY PLAN ");
+                        push_sqlite_jobs_page_sql(
+                            &mut qb,
+                            &space_str,
+                            base_cut_i64,
+                            caller_mask,
+                            &state_strs,
+                            after_owned.as_ref(),
+                            fetch_limit,
+                        );
+                        let rows: Vec<(i64, i64, i64, String)> = qb
+                            .build_query_as()
+                            .fetch_all(&mut **conn)
+                            .await
+                            .map_err(|err| {
+                                internal_not_committed("sqlite_explain_list_jobs", err.to_string())
+                            })?;
+                        Ok(rows
+                            .into_iter()
+                            .map(|(_, _, _, detail)| detail)
+                            .collect::<Vec<_>>()
+                            .join("\n"))
+                    }
+                    BackendConn::Postgres(conn) => {
+                        sqlx::query("SET LOCAL enable_seqscan = off")
+                            .execute(&mut **conn)
+                            .await
+                            .map_err(|err| {
+                                crate::runtime::pg_read_error("pg_explain_disable_seqscan", err)
+                            })?;
+                        let mut qb =
+                            sqlx::QueryBuilder::<sqlx::Postgres>::new("EXPLAIN (COSTS OFF) ");
+                        push_pg_jobs_page_sql(
+                            &mut qb,
+                            &space_str,
+                            base_cut_i64,
+                            caller_mask,
+                            &state_strs,
+                            after_owned.as_ref(),
+                            fetch_limit,
+                        );
+                        let rows: Vec<String> = qb
+                            .build_query_scalar()
+                            .fetch_all(&mut **conn)
+                            .await
+                            .map_err(|err| {
+                                crate::runtime::pg_read_error("pg_explain_list_jobs", err)
+                            })?;
+                        Ok(rows.join("\n"))
+                    }
+                }
+            })
+        })
+        .await
+    }
+
+    /// Returns the joined `EXPLAIN QUERY PLAN` (SQLite) or `EXPLAIN (COSTS OFF)`
+    /// (PostgreSQL, with `SET LOCAL enable_seqscan = off`) output for the exact
+    /// production `job_progress_digest` SQL.
+    pub async fn explain_job_progress_digest_plan_for_test(
+        &self,
+        space_id: &SpaceId,
+        _caller_mask: i32,
+    ) -> Result<String, PortError> {
+        let space_str = space_id.as_str().to_owned();
+        self.with_read_tx(|tx| {
+            Box::pin(async move {
+                match tx {
+                    BackendConn::Sqlite(conn) => {
+                        let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new("EXPLAIN QUERY PLAN ");
+                        qb.push(SQLITE_JOB_PROGRESS_DIGEST_SQL);
+                        let rows: Vec<(i64, i64, i64, String)> = qb
+                            .build_query_as()
+                            .bind(&space_str)
+                            .fetch_all(&mut **conn)
+                            .await
+                            .map_err(|err| {
+                                internal_not_committed(
+                                    "sqlite_explain_job_progress_digest",
+                                    err.to_string(),
+                                )
+                            })?;
+                        Ok(rows
+                            .into_iter()
+                            .map(|(_, _, _, detail)| detail)
+                            .collect::<Vec<_>>()
+                            .join("\n"))
+                    }
+                    BackendConn::Postgres(conn) => {
+                        sqlx::query("SET LOCAL enable_seqscan = off")
+                            .execute(&mut **conn)
+                            .await
+                            .map_err(|err| {
+                                crate::runtime::pg_read_error("pg_explain_disable_seqscan", err)
+                            })?;
+                        let mut qb =
+                            sqlx::QueryBuilder::<sqlx::Postgres>::new("EXPLAIN (COSTS OFF) ");
+                        qb.push(PG_JOB_PROGRESS_DIGEST_SQL);
+                        let rows: Vec<String> = qb
+                            .build_query_scalar()
+                            .bind(&space_str)
+                            .fetch_all(&mut **conn)
+                            .await
+                            .map_err(|err| {
+                                crate::runtime::pg_read_error("pg_explain_job_progress_digest", err)
+                            })?;
+                        Ok(rows.join("\n"))
+                    }
+                }
+            })
+        })
+        .await
+    }
+
+    /// Returns the joined `EXPLAIN QUERY PLAN` (SQLite) or `EXPLAIN (COSTS OFF)`
+    /// (PostgreSQL, with `SET LOCAL enable_seqscan = off`) output for the exact
+    /// production `claim_next_job` candidate-selection SQL.
+    pub async fn explain_claim_next_job_plan_for_test(
+        &self,
+        space_id: &SpaceId,
+        now_ms: i64,
+    ) -> Result<String, PortError> {
+        let space_str = space_id.as_str().to_owned();
+        self.with_read_tx(|tx| {
+            Box::pin(async move {
+                match tx {
+                    BackendConn::Sqlite(conn) => {
+                        let mut sections = Vec::with_capacity(3);
+                        let q_rows: Vec<(i64, i64, i64, String)> = sqlx::query_as(
+                            sqlx::AssertSqlSafe(format!(
+                                "EXPLAIN QUERY PLAN {SQLITE_CLAIM_QUEUED_SQL}"
+                            )),
+                        )
+                        .bind(&space_str)
+                        .fetch_all(&mut **conn)
+                        .await
+                        .map_err(|err| {
+                            internal_not_committed("sqlite_explain_claim_queued", err.to_string())
+                        })?;
+                        sections.extend(q_rows.into_iter().map(|(_, _, _, d)| d));
+
+                        let p_rows: Vec<(i64, i64, i64, String)> = sqlx::query_as(
+                            sqlx::AssertSqlSafe(format!(
+                                "EXPLAIN QUERY PLAN {SQLITE_CLAIM_EXPIRED_PROBE_SQL}"
+                            )),
+                        )
+                        .bind(&space_str)
+                        .bind(now_ms)
+                        .fetch_all(&mut **conn)
+                        .await
+                        .map_err(|err| {
+                            internal_not_committed("sqlite_explain_claim_probe", err.to_string())
+                        })?;
+                        sections.extend(p_rows.into_iter().map(|(_, _, _, d)| d));
+
+                        let f_rows: Vec<(i64, i64, i64, String)> =
+                            sqlx::query_as(sqlx::AssertSqlSafe(format!(
+                                "EXPLAIN QUERY PLAN {SQLITE_CLAIM_EXPIRED_FIFO_SQL}"
+                            )))
+                            .bind(&space_str)
+                            .bind(now_ms)
+                            .bind(i64::MAX)
+                            .fetch_all(&mut **conn)
+                            .await
+                            .map_err(|err| {
+                                internal_not_committed("sqlite_explain_claim_fifo", err.to_string())
+                            })?;
+                        sections.extend(f_rows.into_iter().map(|(_, _, _, d)| d));
+
+                        Ok(sections.join("\n"))
+                    }
+                    BackendConn::Postgres(conn) => {
+                        sqlx::query("SET LOCAL enable_seqscan = off")
+                            .execute(&mut **conn)
+                            .await
+                            .map_err(|err| {
+                                crate::runtime::pg_read_error("pg_explain_disable_seqscan", err)
+                            })?;
+                        let mut sections = Vec::with_capacity(3);
+                        let q_rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                            "EXPLAIN (COSTS OFF) {PG_CLAIM_QUEUED_SQL}"
+                        )))
+                        .bind(&space_str)
+                        .fetch_all(&mut **conn)
+                        .await
+                        .map_err(|err| {
+                            crate::runtime::pg_read_error("pg_explain_claim_queued", err)
+                        })?;
+                        sections.extend(q_rows);
+
+                        let p_rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                            "EXPLAIN (COSTS OFF) {PG_CLAIM_EXPIRED_PROBE_SQL}"
+                        )))
+                        .bind(&space_str)
+                        .bind(now_ms)
+                        .fetch_all(&mut **conn)
+                        .await
+                        .map_err(|err| {
+                            crate::runtime::pg_read_error("pg_explain_claim_probe", err)
+                        })?;
+                        sections.extend(p_rows);
+
+                        let f_rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                            "EXPLAIN (COSTS OFF) {PG_CLAIM_EXPIRED_FIFO_SQL}"
+                        )))
+                        .bind(&space_str)
+                        .bind(now_ms)
+                        .bind(i64::MAX)
+                        .fetch_all(&mut **conn)
+                        .await
+                        .map_err(|err| {
+                            crate::runtime::pg_read_error("pg_explain_claim_fifo", err)
+                        })?;
+                        sections.extend(f_rows);
+
+                        Ok(sections.join("\n"))
+                    }
+                }
+            })
+        })
+        .await
+    }
+
+    /// Explains the production `collab_sessions` recovery/takeover SQL constants on
+    /// SQLite (all 4 queries) or PostgreSQL (all 3 dual-DB queries) so tests assert
+    /// `idx_collab_sessions_unclosed` usage against the real SQL strings.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn explain_collab_unclosed_plans_for_test(
+        &self,
+        space_id: &SpaceId,
+    ) -> Result<Vec<(&'static str, String)>, PortError> {
+        let space_str = space_id.as_str().to_owned();
+        self.with_read_tx(|tx| {
+            Box::pin(async move {
+                match tx {
+                    BackendConn::Sqlite(conn) => {
+                        let mut plans = Vec::with_capacity(4);
+                        for (label, rows) in [
+                            (
+                                "LIST_FENCED_COLLAB_LEASES_SQL",
+                                sqlx::query_as::<_, (i64, i64, i64, String)>(sqlx::AssertSqlSafe(
+                                    format!(
+                                        "EXPLAIN QUERY PLAN {}",
+                                        admission::LIST_FENCED_COLLAB_LEASES_SQL
+                                    ),
+                                ))
+                                .bind(&space_str)
+                                .bind(64i64)
+                                .fetch_all(&mut **conn)
+                                .await
+                                .map_err(|e| internal_not_committed("eqp_fenced", e.to_string()))?,
+                            ),
+                            (
+                                "LIST_OWNED_ACTIVE_COLLAB_SESSIONS_SQL",
+                                sqlx::query_as::<_, (i64, i64, i64, String)>(sqlx::AssertSqlSafe(
+                                    format!(
+                                        "EXPLAIN QUERY PLAN {}",
+                                        admission::LIST_OWNED_ACTIVE_COLLAB_SESSIONS_SQL
+                                    ),
+                                ))
+                                .bind(&space_str)
+                                .bind("owner-1")
+                                .bind(64i64)
+                                .fetch_all(&mut **conn)
+                                .await
+                                .map_err(|e| internal_not_committed("eqp_owned", e.to_string()))?,
+                            ),
+                            (
+                                "FENCE_ROOMS_ON_TAKEOVER_SQL",
+                                sqlx::query_as::<_, (i64, i64, i64, String)>(sqlx::AssertSqlSafe(
+                                    format!("EXPLAIN QUERY PLAN {FENCE_ROOMS_ON_TAKEOVER_SQL}"),
+                                ))
+                                .bind(&space_str)
+                                .fetch_all(&mut **conn)
+                                .await
+                                .map_err(|e| {
+                                    internal_not_committed("eqp_takeover", e.to_string())
+                                })?,
+                            ),
+                            (
+                                "RECONCILE_SQLITE_ACTIVE_COLLAB_SQL",
+                                sqlx::query_as::<_, (i64, i64, i64, String)>(sqlx::AssertSqlSafe(
+                                    format!(
+                                        "EXPLAIN QUERY PLAN {RECONCILE_SQLITE_ACTIVE_COLLAB_SQL}"
+                                    ),
+                                ))
+                                .fetch_all(&mut **conn)
+                                .await
+                                .map_err(|e| {
+                                    internal_not_committed("eqp_reconcile", e.to_string())
+                                })?,
+                            ),
+                        ] {
+                            let joined = rows
+                                .into_iter()
+                                .map(|(_, _, _, detail)| detail)
+                                .collect::<Vec<_>>()
+                                .join(" | ");
+                            plans.push((label, joined));
+                        }
+                        Ok(plans)
+                    }
+                    BackendConn::Postgres(conn) => {
+                        let mut plans = Vec::with_capacity(3);
+                        let p_fenced: Vec<String> =
+                            sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                                "EXPLAIN (COSTS OFF) {}",
+                                admission::LIST_FENCED_COLLAB_LEASES_SQL
+                            )))
+                            .bind(&space_str)
+                            .bind(64i64)
+                            .fetch_all(&mut **conn)
+                            .await
+                            .map_err(|e| crate::runtime::pg_read_error("pg_eqp_fenced", e))?;
+                        plans.push(("LIST_FENCED_COLLAB_LEASES_SQL", p_fenced.join("\n")));
+
+                        let p_owned: Vec<String> =
+                            sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                                "EXPLAIN (COSTS OFF) {}",
+                                admission::LIST_OWNED_ACTIVE_COLLAB_SESSIONS_SQL
+                            )))
+                            .bind(&space_str)
+                            .bind("owner-1")
+                            .bind(64i64)
+                            .fetch_all(&mut **conn)
+                            .await
+                            .map_err(|e| crate::runtime::pg_read_error("pg_eqp_owned", e))?;
+                        plans.push(("LIST_OWNED_ACTIVE_COLLAB_SESSIONS_SQL", p_owned.join("\n")));
+
+                        let p_takeover: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(
+                            format!("EXPLAIN (COSTS OFF) {FENCE_ROOMS_ON_TAKEOVER_SQL}"),
+                        ))
+                        .bind(&space_str)
+                        .fetch_all(&mut **conn)
+                        .await
+                        .map_err(|e| crate::runtime::pg_read_error("pg_eqp_takeover", e))?;
+                        plans.push(("FENCE_ROOMS_ON_TAKEOVER_SQL", p_takeover.join("\n")));
+
+                        Ok(plans)
+                    }
+                }
+            })
+        })
+        .await
+    }
 }
 
 async fn query_jobs_page_tx(
     tx: &mut BackendConn<'_>,
     space_id: &SpaceId,
     base_cut_i64: i64,
+    caller_mask: i32,
     states: &[JobState],
     after_key: Option<&(i64, String)>,
     fetch_limit: i64,
 ) -> Result<Vec<(i64, ContentJob)>, PortError> {
-    let allow_all = states.is_empty();
-    let s0 = states
-        .first()
-        .map(|s| job_state_to_db(*s))
-        .unwrap_or("__none__");
-    let s1 = states
-        .get(1)
-        .map(|s| job_state_to_db(*s))
-        .unwrap_or("__none__");
-    let s2 = states
-        .get(2)
-        .map(|s| job_state_to_db(*s))
-        .unwrap_or("__none__");
-    let s3 = states
-        .get(3)
-        .map(|s| job_state_to_db(*s))
-        .unwrap_or("__none__");
-    let s4 = states
-        .get(4)
-        .map(|s| job_state_to_db(*s))
-        .unwrap_or("__none__");
-
-    let (has_after, after_seq, after_id) = match after_key {
-        Some((seq, id)) => (1i64, *seq, id.as_str()),
-        None => (0i64, i64::MAX, ""),
-    };
+    let state_strs = unique_job_state_strs(states);
 
     #[allow(clippy::type_complexity)]
     let raw_rows: Vec<(
@@ -1691,33 +2543,22 @@ async fn query_jobs_page_tx(
         i64,
     )> = match tx {
         BackendConn::Sqlite(conn) => {
-            let rows = sqlx::query(
-                "SELECT job_id, job_kind, payload_msgpack, payload_erased_by_purge,
-                        state, completed_units, total_units, lease_epoch, artifacts_json, created_seq
-                 FROM content_jobs
-                 WHERE space_id = ?
-                   AND created_seq <= ?
-                   AND (? = 1 OR state IN (?, ?, ?, ?, ?))
-                   AND (? = 0 OR created_seq < ? OR (created_seq = ? AND job_id > ?))
-                 ORDER BY created_seq DESC, job_id ASC
-                 LIMIT ?",
-            )
-            .bind(space_id.as_str())
-            .bind(base_cut_i64)
-            .bind(i64::from(u8::from(allow_all)))
-            .bind(s0)
-            .bind(s1)
-            .bind(s2)
-            .bind(s3)
-            .bind(s4)
-            .bind(has_after)
-            .bind(after_seq)
-            .bind(after_seq)
-            .bind(after_id)
-            .bind(fetch_limit)
-            .fetch_all(&mut **conn)
-            .await
-            .map_err(|err| internal_not_committed("sqlite_list_jobs", err.to_string()))?;
+            let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new("");
+            let persistent = push_sqlite_jobs_page_sql(
+                &mut qb,
+                space_id.as_str(),
+                base_cut_i64,
+                caller_mask,
+                &state_strs,
+                after_key,
+                fetch_limit,
+            );
+            let rows = qb
+                .build()
+                .persistent(persistent)
+                .fetch_all(&mut **conn)
+                .await
+                .map_err(|err| internal_not_committed("sqlite_list_jobs", err.to_string()))?;
 
             rows.into_iter()
                 .map(|r| {
@@ -1737,32 +2578,22 @@ async fn query_jobs_page_tx(
                 .collect()
         }
         BackendConn::Postgres(conn) => {
-            let rows = sqlx::query(
-                "SELECT job_id, job_kind, payload_msgpack, payload_erased_by_purge::BIGINT AS pe,
-                        state, completed_units, total_units, lease_epoch, artifacts_json, created_seq
-                 FROM content_jobs
-                 WHERE space_id = $1
-                   AND created_seq <= $2
-                   AND ($3 = 1 OR state IN ($4, $5, $6, $7, $8))
-                   AND ($9 = 0 OR created_seq < $10 OR (created_seq = $10 AND job_id > $11))
-                 ORDER BY created_seq DESC, job_id ASC
-                 LIMIT $12",
-            )
-            .bind(space_id.as_str())
-            .bind(base_cut_i64)
-            .bind(i64::from(u8::from(allow_all)))
-            .bind(s0)
-            .bind(s1)
-            .bind(s2)
-            .bind(s3)
-            .bind(s4)
-            .bind(has_after)
-            .bind(after_seq)
-            .bind(after_id)
-            .bind(fetch_limit)
-            .fetch_all(&mut **conn)
-            .await
-            .map_err(|err| crate::runtime::pg_read_error("pg_list_jobs", err))?;
+            let mut qb = sqlx::QueryBuilder::<sqlx::Postgres>::new("");
+            let persistent = push_pg_jobs_page_sql(
+                &mut qb,
+                space_id.as_str(),
+                base_cut_i64,
+                caller_mask,
+                &state_strs,
+                after_key,
+                fetch_limit,
+            );
+            let rows = qb
+                .build()
+                .persistent(persistent)
+                .fetch_all(&mut **conn)
+                .await
+                .map_err(|err| crate::runtime::pg_read_error("pg_list_jobs", err))?;
 
             rows.into_iter()
                 .map(|r| {
@@ -1851,8 +2682,8 @@ async fn cancel_job_impl(
         request.input.job.as_str(),
         request.input.expected_lease.get()
     );
-    let idemp = derive_command_identity_spec(&request.identity, "cancel_job", fp.as_bytes())
-        .for_job(ctx.auth(), Some(&request.input.job), &[]);
+    let idemp = derive_command_identity_spec(&ctx, &request.identity, "cancel_job", fp.as_bytes())
+        .for_job(ctx.auth(), Some(&request.input.job), &[], None);
 
     let scope = space_rec.scope.clone();
     let active_epoch = space_rec.active_epoch;
@@ -1869,17 +2700,17 @@ async fn cancel_job_impl(
         execute: Box::new(move |tx, item_ctx| {
             Box::pin(async move {
                 let live_space = load_space_record(tx, &scope.space_id).await?;
-                authorize_job_write_on_space(&auth, &live_space.space)?;
+                authorize_job_write_on_space(&auth, &live_space.space, None)?;
 
-                let Some((mut cur_job, ..)) =
-                    load_job_row_opt_tx(tx, &scope.space_id, &input.job).await?
+                let Some(loaded) = load_job_row_opt_tx(tx, &scope.space_id, &input.job).await?
                 else {
                     return Err(DomainError::ResourceNotFound.into());
                 };
 
-                if let ContentJobKind::Export { notes, .. } = &cur_job.kind {
-                    authorize_export_notes_tx(tx, &live_space.space, &auth, notes).await?;
-                }
+                let taint = authorize_job_row_access(&live_space.space, &auth, &loaded)?;
+                item_ctx.record_delivery_taint(auth.clone(), taint);
+                let mut cur_job = loaded.job;
+                authorize_job_write_on_space(&auth, &live_space.space, Some(&cur_job.kind))?;
 
                 if cur_job.lease != input.expected_lease {
                     return Err(DomainError::validation(ValidationReason::InvalidAuthority).into());
@@ -1948,10 +2779,7 @@ async fn cancel_job_impl(
                 let (detail_blob, sanitized_blob) = if !owner_notes.is_empty() {
                     let mut san_job = cur_job.clone();
                     if matches!(san_job.kind, ContentJobKind::Export { .. }) {
-                        san_job.kind = ContentJobKind::Export {
-                            notes: Vec::new(),
-                            encrypted: false,
-                        };
+                        san_job.kind = sanitize_erased_job_kind("export")?;
                         san_job.artifacts.clear();
                     }
                     let san_resp = StoredCommittedJobV1 {
@@ -2002,8 +2830,10 @@ async fn cancel_job_impl(
         }),
     };
 
-    let stored: StoredCommittedJobV1 = deadline.submit(store, &ctx.budget, intent).await?;
-    Ok(stored.into_committed())
+    let (stored, replayed) = deadline
+        .submit_with_replay::<StoredCommittedJobV1>(store, &ctx.budget, intent)
+        .await?;
+    Ok(stored.into_committed(replayed))
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -2026,49 +2856,32 @@ async fn claim_next_job_impl(
     if worker_id.trim().is_empty() || lease_duration.is_zero() {
         return Err(DomainError::validation(ValidationReason::InvalidRange).into());
     }
+    let dur_ms = i64::try_from(lease_duration.as_millis().max(1))
+        .map_err(|_| DomainError::validation(ValidationReason::InvalidRange))?;
     let now_check = now_unix_ms()?;
     let scope_read = scope.clone();
 
     // Quick read precheck so empty queues do not allocate sequence numbers or write transactions.
-    let candidate_opt: Option<JobId> = deadline.prepare(budget, || store
-        .with_read_tx_budget(Some(budget), |tx| {
-            Box::pin(async move {
-                let srec = load_space_record(tx, &scope_read.space_id).await?;
-                srec.scope.check(&scope_read)?;
-                let raw_opt: Option<String> = match tx {
-                    BackendConn::Sqlite(conn) => sqlx::query_scalar(
-                        "SELECT job_id FROM content_jobs
-                         WHERE space_id = ?
-                           AND (state = 'queued' OR (state = 'running' AND lease_until_ms IS NOT NULL AND lease_until_ms <= ?))
-                         ORDER BY created_seq ASC, job_id ASC
-                         LIMIT 1",
-                    )
-                    .bind(scope_read.space_id.as_str())
-                    .bind(now_check)
-                    .fetch_optional(&mut **conn)
-                    .await
-                    .map_err(|err| internal_not_committed("sqlite_probe_claim_job", err.to_string()))?,
-                    BackendConn::Postgres(conn) => sqlx::query_scalar(
-                        "SELECT job_id FROM content_jobs
-                         WHERE space_id = $1
-                           AND (state = 'queued' OR (state = 'running' AND lease_until_ms IS NOT NULL AND lease_until_ms <= $2))
-                         ORDER BY created_seq ASC, job_id ASC
-                         LIMIT 1",
-                    )
-                    .bind(scope_read.space_id.as_str())
-                    .bind(now_check)
-                    .fetch_optional(&mut **conn)
-                    .await
-                    .map_err(|err| crate::runtime::pg_read_error("pg_probe_claim_job", err))?,
-                };
-                match raw_opt {
-                    Some(s) => Ok(Some(JobId::parse(&s).map_err(|_| {
-                        internal_not_committed("corrupt_claim_job_id", "invalid JobId")
-                    })?)),
-                    None => Ok(None),
-                }
+    let candidate_opt: Option<JobId> = deadline
+        .prepare(budget, || {
+            store.with_read_tx_budget(Some(budget), |tx| {
+                Box::pin(async move {
+                    let srec = load_space_record(tx, &scope_read.space_id).await?;
+                    srec.scope.check(&scope_read)?;
+                    if srec.space.lifecycle != SpaceLifecycle::Active {
+                        return Err(DomainError::ResourceNotFound.into());
+                    }
+                    let raw_opt: Option<String> =
+                        select_claim_next_job_tx(tx, &scope_read.space_id, now_check, true).await?;
+                    match raw_opt {
+                        Some(s) => Ok(Some(JobId::parse(&s).map_err(|_| {
+                            internal_not_committed("corrupt_claim_job_id", "invalid JobId")
+                        })?)),
+                        None => Ok(None),
+                    }
+                })
             })
-        }))
+        })
         .await?;
 
     if candidate_opt.is_none() {
@@ -2081,9 +2894,11 @@ async fn claim_next_job_impl(
         })
         .await?;
     space_rec.scope.check(scope)?;
+    if space_rec.space.lifecycle != SpaceLifecycle::Active {
+        return Err(DomainError::ResourceNotFound.into());
+    }
     let scope_cl = space_rec.scope.clone();
     let worker_owned = worker_id.to_owned();
-    let dur_ms = i64::try_from(lease_duration.as_millis().max(1)).unwrap_or(60_000);
 
     let intent = PreparedWriteIntent {
         scope: scope_cl.clone(),
@@ -2094,33 +2909,25 @@ async fn claim_next_job_impl(
         required_semantic_cut: None,
         execute: Box::new(move |tx, item_ctx| {
             Box::pin(async move {
+                if item_ctx.space.lifecycle != SpaceLifecycle::Active {
+                    return Err(DomainError::ResourceNotFound.into());
+                }
                 let now_ms = now_unix_ms()?;
-                let next_id_opt: Option<String> = match tx {
-                    BackendConn::Sqlite(conn) => sqlx::query_scalar(
+                let picked =
+                    select_claim_next_job_tx(tx, &scope_cl.space_id, now_ms, false).await?;
+                let next_id_opt: Option<String> = match (&mut *tx, picked) {
+                    (BackendConn::Sqlite(_), picked) => picked,
+                    (BackendConn::Postgres(conn), Some(jid)) => sqlx::query_scalar(
                         "SELECT job_id FROM content_jobs
-                         WHERE space_id = ?
-                           AND (state = 'queued' OR (state = 'running' AND lease_until_ms IS NOT NULL AND lease_until_ms <= ?))
-                         ORDER BY created_seq ASC, job_id ASC
-                         LIMIT 1",
-                    )
-                    .bind(scope_cl.space_id.as_str())
-                    .bind(now_ms)
-                    .fetch_optional(&mut **conn)
-                    .await
-                    .map_err(|err| internal_not_committed("sqlite_select_claim_job", err.to_string()))?,
-                    BackendConn::Postgres(conn) => sqlx::query_scalar(
-                        "SELECT job_id FROM content_jobs
-                         WHERE space_id = $1
-                           AND (state = 'queued' OR (state = 'running' AND lease_until_ms IS NOT NULL AND lease_until_ms <= $2))
-                         ORDER BY created_seq ASC, job_id ASC
-                         LIMIT 1
+                         WHERE space_id = $1 AND job_id = $2
                          FOR UPDATE",
                     )
                     .bind(scope_cl.space_id.as_str())
-                    .bind(now_ms)
+                    .bind(jid.as_str())
                     .fetch_optional(&mut **conn)
                     .await
-                    .map_err(|err| internal_not_committed("pg_select_claim_job", err.to_string()))?,
+                    .map_err(|err| internal_not_committed("pg_lock_claim_job", err.to_string()))?,
+                    (BackendConn::Postgres(_), None) => None,
                 };
 
                 let Some(jid_raw) = next_id_opt else {
@@ -2128,10 +2935,14 @@ async fn claim_next_job_impl(
                 };
                 let jid = JobId::parse(&jid_raw)
                     .map_err(|_| internal_not_committed("corrupt_claim_id", "invalid JobId"))?;
-                let (mut job, _, _, prev_attempts, erased, _) =
-                    load_job_row_opt_tx(tx, &scope_cl.space_id, &jid)
-                        .await?
-                        .ok_or(DomainError::ResourceNotFound)?;
+                let LoadedJobRow {
+                    mut job,
+                    attempts: prev_attempts,
+                    payload_erased_by_purge: erased,
+                    ..
+                } = load_job_row_opt_tx(tx, &scope_cl.space_id, &jid)
+                    .await?
+                    .ok_or(DomainError::ResourceNotFound)?;
 
                 let new_lease = job.lease.checked_next()?;
                 let new_attempts = prev_attempts.saturating_add(1);
@@ -2256,19 +3067,41 @@ async fn heartbeat_job_lease_impl(
     total_units: Option<u64>,
 ) -> Result<ContentJob, PortError> {
     let deadline = crate::domain::common::CommandDeadline::start(budget, "heartbeat_job_lease");
+    if worker_id.trim().is_empty() || lease_duration.is_zero() {
+        return Err(DomainError::validation(ValidationReason::InvalidRange).into());
+    }
+    let dur_ms = i64::try_from(lease_duration.as_millis().max(1))
+        .map_err(|_| DomainError::validation(ValidationReason::InvalidRange))?;
+    if total_units.is_some_and(|total| completed_units > total) {
+        return Err(DomainError::validation(ValidationReason::InvalidRange).into());
+    }
+    let comp_i64 = i64::try_from(completed_units)
+        .map_err(|_| DomainError::validation(ValidationReason::InvalidRange))?;
+    let tot_i64 = total_units
+        .map(i64::try_from)
+        .transpose()
+        .map_err(|_| DomainError::validation(ValidationReason::InvalidRange))?;
     let scope_cl = scope.clone();
     let jid = job_id.clone();
     let worker_owned = worker_id.to_owned();
-    let dur_ms = i64::try_from(lease_duration.as_millis().max(1)).unwrap_or(60_000);
 
     let inner = std::sync::Arc::clone(&store.inner);
+    let space = scope.space_id.clone();
+    let timing = Some((budget, deadline));
     store
-        .with_auxiliary_command(Some((budget, deadline)), Ok, move |tx| {
+        .with_standalone_command(space, timing, Ok, move |tx| {
             Box::pin(async move {
-                lock_peer_space(tx, &inner, &scope_cl).await?;
+                let srec = lock_peer_space(tx, &inner, &scope_cl).await?;
+                if srec.space.lifecycle != SpaceLifecycle::Active {
+                    return Err(DomainError::ResourceNotFound.into());
+                }
 
-                let Some((mut cur_job, cur_owner, ..)) =
-                    load_job_row_opt_tx(tx, &scope_cl.space_id, &jid).await?
+                let Some(LoadedJobRow {
+                    job: mut cur_job,
+                    lease_owner: cur_owner,
+                    required_classes_mask,
+                    ..
+                }) = load_job_row_opt_tx(tx, &scope_cl.space_id, &jid).await?
                 else {
                     return Err(DomainError::ResourceNotFound.into());
                 };
@@ -2281,8 +3114,8 @@ async fn heartbeat_job_lease_impl(
 
                 let now_ms = now_unix_ms()?;
                 let new_until = now_ms.saturating_add(dur_ms);
-                let comp_i64 = completed_units as i64;
-                let tot_i64 = total_units.map(|u| u as i64);
+                let progress_changed = completed_units != cur_job.completed_units
+                    || total_units != cur_job.total_units;
 
                 match tx {
                     BackendConn::Sqlite(conn) => {
@@ -2302,6 +3135,25 @@ async fn heartbeat_job_lease_impl(
                         .map_err(|err| {
                             internal_not_committed("sqlite_heartbeat_job", err.to_string())
                         })?;
+                        if progress_changed {
+                            sqlx::query(
+                                "INSERT INTO space_job_progress_versions
+                                     (space_id, required_classes_mask, progress_version)
+                                 VALUES (?1, ?2, 1)
+                                 ON CONFLICT (space_id, required_classes_mask)
+                                 DO UPDATE SET progress_version = progress_version + 1",
+                            )
+                            .bind(scope_cl.space_id.as_str())
+                            .bind(required_classes_mask)
+                            .execute(&mut **conn)
+                            .await
+                            .map_err(|err| {
+                                internal_not_committed(
+                                    "sqlite_bump_job_progress_version",
+                                    err.to_string(),
+                                )
+                            })?;
+                        }
                     }
                     BackendConn::Postgres(conn) => {
                         sqlx::query(
@@ -2320,6 +3172,26 @@ async fn heartbeat_job_lease_impl(
                         .map_err(|err| {
                             internal_not_committed("pg_heartbeat_job", err.to_string())
                         })?;
+                        if progress_changed {
+                            sqlx::query(
+                                "INSERT INTO space_job_progress_versions
+                                     (space_id, required_classes_mask, progress_version)
+                                 VALUES ($1, $2, 1)
+                                 ON CONFLICT (space_id, required_classes_mask)
+                                 DO UPDATE SET progress_version =
+                                     space_job_progress_versions.progress_version + 1",
+                            )
+                            .bind(scope_cl.space_id.as_str())
+                            .bind(required_classes_mask)
+                            .execute(&mut **conn)
+                            .await
+                            .map_err(|err| {
+                                internal_not_committed(
+                                    "pg_bump_job_progress_version",
+                                    err.to_string(),
+                                )
+                            })?;
+                        }
                     }
                 }
 
@@ -2341,12 +3213,40 @@ async fn complete_job_impl(
     outcome: JobCompletionOutcome,
 ) -> Result<Committed<ContentJob>, PortError> {
     let deadline = crate::domain::common::CommandDeadline::start(budget, "complete_job");
+    if worker_id.trim().is_empty() {
+        return Err(DomainError::validation(ValidationReason::InvalidRange).into());
+    }
+    let (comp_check, tot_check) = match &outcome {
+        JobCompletionOutcome::Succeeded {
+            completed_units,
+            total_units,
+            ..
+        }
+        | JobCompletionOutcome::Failed {
+            completed_units,
+            total_units,
+            ..
+        } => (*completed_units, *total_units),
+    };
+    if tot_check.is_some_and(|total| comp_check > total) {
+        return Err(DomainError::validation(ValidationReason::InvalidRange).into());
+    }
+    let comp_i64 = i64::try_from(comp_check)
+        .map_err(|_| DomainError::validation(ValidationReason::InvalidRange))?;
+    let tot_i64 = tot_check
+        .map(i64::try_from)
+        .transpose()
+        .map_err(|_| DomainError::validation(ValidationReason::InvalidRange))?;
+
     let space_rec = deadline
         .prepare(budget, || {
             store.read_space_fast_or_pool(&scope.space_id, Some(budget))
         })
         .await?;
     space_rec.scope.check(scope)?;
+    if space_rec.space.lifecycle != SpaceLifecycle::Active {
+        return Err(DomainError::ResourceNotFound.into());
+    }
 
     let scope_cl = space_rec.scope.clone();
     let jid = job_id.clone();
@@ -2361,8 +3261,15 @@ async fn complete_job_impl(
         required_semantic_cut: None,
         execute: Box::new(move |tx, item_ctx| {
             Box::pin(async move {
-                let Some((mut cur_job, cur_owner, _, _, erased, _)) =
-                    load_job_row_opt_tx(tx, &scope_cl.space_id, &jid).await?
+                if item_ctx.space.lifecycle != SpaceLifecycle::Active {
+                    return Err(DomainError::ResourceNotFound.into());
+                }
+                let Some(LoadedJobRow {
+                    job: mut cur_job,
+                    lease_owner: cur_owner,
+                    payload_erased_by_purge: erased,
+                    ..
+                }) = load_job_row_opt_tx(tx, &scope_cl.space_id, &jid).await?
                 else {
                     return Err(DomainError::ResourceNotFound.into());
                 };
@@ -2434,8 +3341,8 @@ async fn complete_job_impl(
                         )
                         .bind(state_str)
                         .bind(new_lease.get() as i64)
-                        .bind(comp_u64 as i64)
-                        .bind(tot_opt.map(|u| u as i64))
+                        .bind(comp_i64)
+                        .bind(tot_i64)
                         .bind(&art_json)
                         .bind(res_msgpack.as_deref())
                         .bind(err_slice)
@@ -2465,8 +3372,8 @@ async fn complete_job_impl(
                         )
                         .bind(state_str)
                         .bind(new_lease.get() as i64)
-                        .bind(comp_u64 as i64)
-                        .bind(tot_opt.map(|u| u as i64))
+                        .bind(comp_i64)
+                        .bind(tot_i64)
                         .bind(&art_json)
                         .bind(res_msgpack.as_deref())
                         .bind(err_slice)
@@ -2517,8 +3424,10 @@ async fn complete_job_impl(
         }),
     };
 
-    let stored: StoredCommittedJobV1 = deadline.submit(store, budget, intent).await?;
-    Ok(stored.into_committed())
+    let (stored, replayed) = deadline
+        .submit_with_replay::<StoredCommittedJobV1>(store, budget, intent)
+        .await?;
+    Ok(stored.into_committed(replayed))
 }
 
 async fn load_collab_session_opt_tx(
@@ -2789,10 +3698,11 @@ async fn open_collab_session_impl(
     let inner = std::sync::Arc::clone(&store.inner);
     let room_store = store.clone();
     let timing = Some((budget, deadline));
+    let space = spec.scope.space_id.clone();
     #[cfg(feature = "test-support")]
     let faults = store.writer_faults()?;
     store
-        .with_auxiliary_command(timing, move |transition| {
+        .with_standalone_command(space, timing, move |transition| {
             #[cfg(feature = "test-support")]
             if faults.drop_room_open_response_once.swap(false, std::sync::atomic::Ordering::SeqCst) {
                 // COMMIT succeeded. Dropping the unpublished transition keeps
@@ -3289,10 +4199,15 @@ async fn checkpoint_collab_snapshot_impl(
     spec: CheckpointCollabSession,
 ) -> Result<CollabSessionRecord, PortError> {
     let inner = std::sync::Arc::clone(&store.inner);
+    let space = spec.scope.space_id.clone();
+    let timing = Some((budget, deadline));
     store
-        .with_auxiliary_command(Some((budget, deadline)), Ok, move |tx| {
+        .with_standalone_command(space, timing, Ok, move |tx| {
             Box::pin(async move {
                 let srec = lock_peer_space(tx, &inner, &spec.scope).await?;
+                if srec.space.lifecycle != SpaceLifecycle::Active {
+                    return Err(DomainError::ResourceNotFound.into());
+                }
                 if is_note_purge_fenced_tx(tx, &srec.scope.space_id, spec.note.as_str()).await? {
                     return Err(DomainError::ResourceNotFound.into());
                 }
@@ -3425,11 +4340,15 @@ async fn close_collab_snapshot_impl(
     let inner = std::sync::Arc::clone(&store.inner);
     let room_store = store.clone();
     let timing = Some((budget, deadline));
+    let space = spec.scope.space_id.clone();
     store
-        .with_auxiliary_command(timing, RoomTransition::confirmed, move |tx| {
+        .with_standalone_command(space, timing, RoomTransition::confirmed, move |tx| {
             let spec_cl = spec;
             Box::pin(async move {
                 let srec = lock_peer_space(tx, &inner, &spec_cl.scope).await?;
+                if srec.space.lifecycle != SpaceLifecycle::Active {
+                    return Err(DomainError::ResourceNotFound.into());
+                }
                 if is_note_purge_fenced_tx(tx, &srec.scope.space_id, spec_cl.note.as_str()).await? {
                     return Err(DomainError::ResourceNotFound.into());
                 }
@@ -3581,12 +4500,21 @@ async fn fence_collab_session_impl(
     let deadline = crate::domain::common::CommandDeadline::start(budget, "fence_collab_session");
     let room_store = store.clone();
     store
-        .with_auxiliary_command(
+        .with_standalone_command(
+            spec.scope.space_id.clone(),
             Some((budget, deadline)),
             RoomTransition::confirmed,
             move |tx| {
                 Box::pin(async move {
                     let space = lock_peer_space(tx, &room_store.inner, &spec.scope).await?;
+                    if space.space.lifecycle != SpaceLifecycle::Active {
+                        return Err(DomainError::ResourceNotFound.into());
+                    }
+                    if is_note_purge_fenced_tx(tx, &space.scope.space_id, spec.note.as_str())
+                        .await?
+                    {
+                        return Err(DomainError::ResourceNotFound.into());
+                    }
                     let guard = room_store
                         .inner
                         .room_fences
@@ -3677,6 +4605,21 @@ fn validate_settlement_room(
 }
 
 impl CollabSettlementActor {
+    fn authorize_space(&self, space: &Space) -> Result<(), PortError> {
+        match self {
+            Self::Writer(auth) => {
+                auth.authorize_space_write(space)?;
+            }
+            Self::Recovery { authority } => {
+                authority.require(ServicePurpose::CollabRecovery)?;
+                if space.lifecycle != SpaceLifecycle::Active {
+                    return Err(DomainError::ResourceNotFound.into());
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn authorize_resource(&self, facts: &ResourceFacts) -> Result<(), PortError> {
         match self {
             Self::Writer(auth) => {
@@ -3827,14 +4770,16 @@ async fn settle_and_update_collab_session(
         &settlement.carrier,
         base_head.doc_class,
     )?;
-    let info = analyze_and_prepare_carrier_opt_preparsed(
+    let info = analyze_and_prepare_carrier_async(
+        deadline,
+        budget,
         &settlement.carrier,
         base_head.doc_class,
-        &note,
         &base_head.slug,
         store.blob_codec(),
         header,
-    )?;
+    )
+    .await?;
     let ticket = deadline
         .prepare(budget, || {
             store.stage_blob_for_batch(
@@ -3857,6 +4802,7 @@ async fn settle_and_update_collab_session(
         required_semantic_cut: None,
         execute: Box::new(move |tx, item_ctx| {
             Box::pin(async move {
+                settlement.actor.authorize_space(&item_ctx.space)?;
                 let head = load_note_head_row_tx(tx, &scope_cl.space_id, &note).await?;
                 if head.lifecycle != Lifecycle::Active {
                     return Err(DomainError::ResourceNotFound.into());
@@ -3869,7 +4815,7 @@ async fn settle_and_update_collab_session(
                     &item_ctx.space,
                     &head.parent_folder_id,
                     head.doc_class,
-                    head.ability_id.clone(),
+                    Some(head.note_id.clone()),
                     require_active_folders,
                 )
                 .await?;
@@ -3977,6 +4923,19 @@ async fn settle_and_update_collab_session(
                     }
                 }
 
+                if info.title_fold != head.title_fold {
+                    crate::domain::common::insert_note_alias_tx(
+                        tx,
+                        &scope_cl.space_id,
+                        &head.parent_folder_id,
+                        &head.slug_fold,
+                        &head.title_fold,
+                        &note,
+                        seq,
+                    )
+                    .await?;
+                }
+
                 let current_schema = load_current_space_schema_tx(tx, &scope_cl.space_id).await?;
                 let eval_fields = evaluate_fields_with_schema(
                     info.raw_fields.as_ref(),
@@ -3988,6 +4947,7 @@ async fn settle_and_update_collab_session(
                         .await?;
                 let meta = RevisionMetadataEnvelope::v1(RevisionMetadataPayload::Note(
                     NoteRevisionMetadata {
+                        folder_page: anc.cover_note.as_ref() == Some(&note),
                         note_id: note.clone(),
                         parent_folder_id: head.parent_folder_id.clone(),
                         is_root_child: anc.is_root_child,
@@ -3995,7 +4955,6 @@ async fn settle_and_update_collab_session(
                         slug_fold: head.slug_fold,
                         title: info.title,
                         doc_class: head.doc_class,
-                        ability_id: head.ability_id,
                         lifecycle: Lifecycle::Active,
                         visibility_mask: head.visibility_mask,
                         byte_size: info.byte_size,
@@ -4004,6 +4963,7 @@ async fn settle_and_update_collab_session(
                         raw_fields: info.raw_fields,
                         evaluated_fields: eval_fields,
                         diagnostics: info.diagnostics,
+                        logical_updated_at: None,
                     },
                 ))
                 .encode()?;
@@ -4167,6 +5127,7 @@ impl RoomCarrierTransition {
                 Box::pin(async move {
                     let srec = load_space_record(tx, &scope.space_id).await?;
                     srec.scope.check(&scope)?;
+                    actor.authorize_space(&srec.space)?;
                     let head = load_note_head_row_tx(tx, &scope.space_id, &note).await?;
                     if head.lifecycle != Lifecycle::Active
                         || is_note_purge_fenced_tx(tx, &scope.space_id, note.as_str()).await?
@@ -4180,7 +5141,7 @@ impl RoomCarrierTransition {
                         &srec.space,
                         &head.parent_folder_id,
                         head.doc_class,
-                        head.ability_id.clone(),
+                        Some(head.note_id.clone()),
                         require_active_folders,
                     )
                     .await?;
@@ -4372,5 +5333,167 @@ impl RoomCarrierTransition {
             item_ctx.on_commit(move || transition.publish());
         }
         Ok(out_rec)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        FENCE_ROOMS_ON_TAKEOVER_SQL, RECONCILE_SQLITE_ACTIVE_COLLAB_SQL,
+        admission::{LIST_FENCED_COLLAB_LEASES_SQL, LIST_OWNED_ACTIVE_COLLAB_SESSIONS_SQL},
+    };
+    use crate::config::CanonicalConfig;
+    use crate::runtime::{CanonicalRuntime, CreateSpaceSpec};
+    use notarium_core::{
+        auth::SpaceKind,
+        epoch::DataRoot,
+        ids::{
+            FolderId, HistoryIncarnation, InstallationId, LeaseEpoch, PrincipalId, SpaceId,
+            SpaceSeq,
+        },
+    };
+    use sqlx::{Connection, Row};
+
+    struct TestDir(std::path::PathBuf);
+    impl TestDir {
+        fn new(tag: &str) -> Self {
+            let mut rnd = [0u8; 8];
+            let _ = getrandom::fill(&mut rnd);
+            let path = std::env::temp_dir()
+                .join(format!("notarium-{tag}-{:016x}", u64::from_le_bytes(rnd)));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn sqlite_collab_unclosed_partial_index_used_by_production_queries() {
+        let dir = TestDir::new("collab-unclosed-plan");
+        let data_root = DataRoot::new(&dir.0);
+        let db_path = data_root.canonical();
+        let (store, runtime) = CanonicalRuntime::open(CanonicalConfig::local_default(
+            InstallationId::from_bytes([0x61; 16]),
+            data_root,
+        ))
+        .await
+        .unwrap();
+        let space = SpaceId::from_bytes([0x62; 16]);
+        let root = FolderId::from_bytes([0x63; 16]);
+        store
+            .create_space(CreateSpaceSpec {
+                space_id: space.clone(),
+                incarnation: HistoryIncarnation::from_bytes([0x64; 16]),
+                slug: "plan-test".into(),
+                root_folder_id: root.clone(),
+                kind: SpaceKind::Shared,
+                owner: PrincipalId::from_bytes([0x65; 16]),
+                active_epoch: LeaseEpoch::new(1).unwrap(),
+                initial_last_seq: SpaceSeq::ZERO,
+                created_at: None,
+            })
+            .await
+            .unwrap();
+        runtime.shutdown().await.unwrap();
+
+        let mut raw = sqlx::SqliteConnection::connect(&format!("sqlite://{}", db_path.display()))
+            .await
+            .unwrap();
+        for i in 0..200_u32 {
+            let note_id = format!("note_{i:032x}");
+            let state = match i {
+                0 => "active",
+                1 => "fenced",
+                _ => "closed",
+            };
+            let owner = (state == "active").then_some("owner-1");
+            sqlx::query(
+                "INSERT INTO note_heads(
+                    space_id, note_id, parent_folder_id, slug, slug_fold, title, title_fold,
+                    doc_class, head_rev_id, content_blake3, byte_size, lifecycle_state,
+                    visibility_mask, settlement_successor_id, created_seq, updated_seq,
+                    created_at_sec, created_at_nsec, updated_at_sec, updated_at_nsec, last_actor_id
+                 ) VALUES (?, ?, ?, ?, ?, 'T', 't', 'user-doc', 'rev1', zeroblob(32), 1, 'active', 1, NULL, 1, 1, 0, 0, 0, 0, 'owner')",
+            )
+            .bind(space.as_str())
+            .bind(&note_id)
+            .bind(root.as_str())
+            .bind(format!("n-{i}"))
+            .bind(format!("n-{i}"))
+            .execute(&mut raw)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO collab_sessions(
+                    space_id, note_id, lease_epoch, lineage_epoch, carrier_rev_id,
+                    yrs_snapshot_blake3, room_state, owner_id, updated_seq, yrs_snapshot_blob
+                 ) VALUES (?, ?, 1, 1, 'rev1', NULL, ?, ?, 1, NULL)",
+            )
+            .bind(space.as_str())
+            .bind(&note_id)
+            .bind(state)
+            .bind(owner)
+            .execute(&mut raw)
+            .await
+            .unwrap();
+        }
+        sqlx::raw_sql("ANALYZE").execute(&mut raw).await.unwrap();
+
+        let plan_fenced = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN QUERY PLAN {LIST_FENCED_COLLAB_LEASES_SQL}"
+        )))
+        .bind(space.as_str())
+        .bind(64i64)
+        .fetch_all(&mut raw)
+        .await
+        .unwrap();
+        let plan_owned = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN QUERY PLAN {LIST_OWNED_ACTIVE_COLLAB_SESSIONS_SQL}"
+        )))
+        .bind(space.as_str())
+        .bind("owner-1")
+        .bind(64i64)
+        .fetch_all(&mut raw)
+        .await
+        .unwrap();
+        let plan_takeover = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN QUERY PLAN {FENCE_ROOMS_ON_TAKEOVER_SQL}"
+        )))
+        .bind(space.as_str())
+        .fetch_all(&mut raw)
+        .await
+        .unwrap();
+        let plan_startup = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN QUERY PLAN {RECONCILE_SQLITE_ACTIVE_COLLAB_SQL}"
+        )))
+        .fetch_all(&mut raw)
+        .await
+        .unwrap();
+
+        for (label, rows) in [
+            ("LIST_FENCED_COLLAB_LEASES_SQL", plan_fenced),
+            ("LIST_OWNED_ACTIVE_COLLAB_SESSIONS_SQL", plan_owned),
+            ("FENCE_ROOMS_ON_TAKEOVER_SQL", plan_takeover),
+            ("RECONCILE_SQLITE_ACTIVE_COLLAB_SQL", plan_startup),
+        ] {
+            let joined = rows
+                .into_iter()
+                .map(|r| r.get::<String, _>("detail"))
+                .collect::<Vec<_>>()
+                .join(" | ");
+            assert!(
+                joined.contains("idx_collab_sessions_unclosed"),
+                "{label} must use idx_collab_sessions_unclosed on SQLite, got plan: {joined}"
+            );
+            assert!(
+                !joined.contains("USE TEMP B-TREE"),
+                "{label} must not build a temp B-tree, got plan: {joined}"
+            );
+        }
+        let _ = raw.close().await;
     }
 }

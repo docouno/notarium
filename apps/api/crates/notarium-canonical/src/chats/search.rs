@@ -1,7 +1,7 @@
 //! Search admission for active chat entries and bounded historical seed pages.
 
 use super::{
-    ThreadHeadRow, jump_to_ancestor_at_depth_tx, load_entry_depth_and_taint_tx,
+    ThreadAccessRow, entry_effective_taint_mask, jump_to_ancestor_at_depth_tx, load_entry_depth_tx,
     load_thread_heads_batch_tx,
 };
 use crate::{
@@ -15,9 +15,11 @@ use crate::{
     },
     sql_exec::BackendConn,
 };
+use futures_util::stream::{self, StreamExt};
+use notarium_core::ports::ChatInputBody;
 use notarium_core::{
     DomainError,
-    auth::{Space, SpaceLifecycle},
+    auth::{Space, SpaceKind, SpaceLifecycle},
     error::{PortError, ValidationReason},
     ids::{ChatThreadId, ContentDigest, FolderId, PrincipalId, SpaceId, SpaceSeq, ThreadEntrySeq},
     model::HistoryScope,
@@ -26,7 +28,8 @@ use notarium_core::{
     },
 };
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
+    sync::Arc,
     time::Duration,
 };
 
@@ -45,7 +48,7 @@ pub struct HydratedChatHit {
 pub struct SearchDeliveryAdmission {
     pub space: Space,
     pub head: SpaceSeq,
-    pub entries: BTreeMap<(ChatThreadId, ThreadEntrySeq), bool>,
+    pub entries: BTreeMap<(ChatThreadId, ThreadEntrySeq), u32>,
 }
 
 pub struct SearchChatEntriesPage {
@@ -74,6 +77,7 @@ struct Entry {
     branch_depth: i64,
     kind: String,
     author_id: String,
+    body_format: i32,
     inline_text: Option<String>,
     payload_blake3: Option<Vec<u8>>,
     checkpoint_stale: i64,
@@ -103,6 +107,7 @@ struct BatchEntry {
     branch_depth: i64,
     kind: String,
     author_id: String,
+    body_format: i32,
     inline_text: Option<String>,
     payload_blake3: Option<Vec<u8>>,
     checkpoint_stale: i64,
@@ -118,6 +123,7 @@ impl BatchEntry {
                 branch_depth: self.branch_depth,
                 kind: self.kind,
                 author_id: self.author_id,
+                body_format: self.body_format,
                 inline_text: self.inline_text,
                 payload_blake3: self.payload_blake3,
                 checkpoint_stale: self.checkpoint_stale,
@@ -310,10 +316,38 @@ impl CanonicalStore {
         stop_at: Option<ThreadEntrySeq>,
         limit: PageLimit,
     ) -> Result<SearchChatEntriesPage, PortError> {
+        self.read_searchable_chat_entries_page_until_with_cap(
+            authority,
+            budget,
+            scope,
+            thread,
+            cutoff,
+            before,
+            stop_at,
+            limit,
+            super::content::MAX_CHAT_READ_HYDRATE_BYTES,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn read_searchable_chat_entries_page_until_with_cap(
+        &self,
+        authority: &ServiceAuthority,
+        budget: &CallBudget,
+        scope: &HistoryScope,
+        thread: &ChatThreadId,
+        cutoff: SpaceSeq,
+        before: Option<ThreadEntrySeq>,
+        stop_at: Option<ThreadEntrySeq>,
+        limit: PageLimit,
+        max_hydrate_bytes: usize,
+    ) -> Result<SearchChatEntriesPage, PortError> {
         authority.require(ServicePurpose::Search)?;
         let deadline = CommandDeadline::start(budget, "read_search_chat_chain");
         let key = thread.clone();
         let history = scope.clone();
+        let uses_s3 = self.uses_s3_blobs();
         let planned = self
             .with_read_tx_budget(Some(&tx_budget(budget, &deadline)?), |tx| {
                 Box::pin(async move {
@@ -352,6 +386,7 @@ impl CanonicalStore {
                             meta.project_folder_id,
                             meta.owner_id,
                             Vec::new(),
+                            HashMap::new(),
                             None,
                         )));
                     }
@@ -362,28 +397,62 @@ impl CanonicalStore {
                         .map(entry_seq)
                         .transpose()?
                         .filter(|parent| Some(*parent) != stop_at);
+                    let digests = collect_search_blob_digests(&rows)?;
+                    let blob_reads = crate::blobs::load_active_blob_reads_batch_tx(
+                        tx,
+                        &space.space.id,
+                        &digests,
+                        uses_s3,
+                    )
+                    .await?;
                     Ok(Some((
                         meta.kind,
                         meta.project_folder_id,
                         meta.owner_id,
                         rows,
+                        blob_reads,
                         next,
                     )))
                 })
             })
             .await?;
-        let Some((kind, project, owner, rows, next_before)) = planned else {
+        let Some((kind, project, owner, mut rows, blob_reads, mut next_before)) = planned else {
             return Ok(SearchChatEntriesPage {
                 entries: vec![],
                 next_before: None,
             });
         };
-        let mut entries = Vec::new();
-        for entry in rows.into_iter().filter(Entry::searchable) {
-            if let Some(text) = self
-                .read_search_chat_text(scope, budget, &deadline, &entry)
-                .await?
+        let mut hydrated_bytes = 0usize;
+        let mut kept_searchable = 0usize;
+        let mut cut_index = rows.len();
+        for (idx, entry) in rows.iter().enumerate() {
+            if !entry.searchable() {
+                continue;
+            }
+            let entry_bytes = search_entry_raw_bytes(entry, &blob_reads)?;
+            if kept_searchable > 0 && hydrated_bytes.saturating_add(entry_bytes) > max_hydrate_bytes
             {
+                next_before = Some(entry.seq()?);
+                cut_index = idx;
+                break;
+            }
+            hydrated_bytes = hydrated_bytes.saturating_add(entry_bytes);
+            kept_searchable += 1;
+        }
+        rows.truncate(cut_index);
+        let searchable_rows: Vec<Entry> = rows.into_iter().filter(Entry::searchable).collect();
+        let fetched_blobs = self
+            .fetch_search_chat_blobs(
+                &scope.space_id,
+                budget,
+                &deadline,
+                &searchable_rows,
+                &blob_reads,
+            )
+            .await?;
+        let mut entries = Vec::with_capacity(searchable_rows.len());
+        for entry in searchable_rows {
+            if let Some(text) = decode_search_chat_text(&entry, &fetched_blobs)? {
                 entries.push(make_hit(
                     thread,
                     kind,
@@ -434,7 +503,7 @@ impl CanonicalStore {
         }
         let deadline = CommandDeadline::start(&ctx.budget, "filter_search_chat");
         let planned = self
-            .plan_chat_hits(ctx, &deadline, candidates.to_vec(), candidates.len())
+            .plan_chat_hits(ctx, &deadline, candidates.to_vec(), candidates.len(), false)
             .await?;
         planned
             .rows
@@ -451,7 +520,7 @@ impl CanonicalStore {
         candidates: &[(ChatThreadId, ThreadEntrySeq)],
     ) -> Result<SearchDeliveryAdmission, PortError> {
         authority.require(ServicePurpose::Search)?;
-        if candidates.len() > 200 {
+        if candidates.len() > 201 {
             return Err(DomainError::validation(ValidationReason::InvalidLimit).into());
         }
         if candidates.is_empty() {
@@ -470,16 +539,14 @@ impl CanonicalStore {
         }
         let deadline = CommandDeadline::start(&ctx.budget, "admit_search_delivery");
         let planned = self
-            .plan_chat_hits(ctx, &deadline, candidates.to_vec(), candidates.len())
+            .plan_chat_hits(ctx, &deadline, candidates.to_vec(), candidates.len(), false)
             .await?;
         let entries = planned
             .rows
             .into_iter()
             .map(|(thread, entry)| {
-                Ok((
-                    (thread.thread_id, entry.seq()?),
-                    thread.tainted_mask != 0 || entry.tainted(),
-                ))
+                let mask = entry_effective_taint_mask(thread.taint_mask(), entry.tainted());
+                Ok(((thread.thread_id, entry.seq()?), mask))
             })
             .collect::<Result<_, PortError>>()?;
         Ok(SearchDeliveryAdmission {
@@ -495,25 +562,64 @@ impl CanonicalStore {
         candidates: &[(ChatThreadId, ThreadEntrySeq)],
         limit: PageLimit,
     ) -> Result<(Vec<HydratedChatHit>, bool), PortError> {
-        let page = self.hydrate_chat_candidates(ctx, candidates, limit).await?;
-        if !page.hits.is_empty() {
-            ctx.auth().mark_chat_read_taint(&page.space, page.tainted);
+        if candidates.len() > 201 {
+            return Err(DomainError::validation(ValidationReason::InvalidLimit).into());
         }
-        Ok((page.hits, page.truncated))
+        let record = self
+            .read_space_fast_or_pool(&ctx.scope().space_id, Some(&ctx.budget))
+            .await?;
+        ctx.check_current(&record.scope)?;
+        if record.space.lifecycle != SpaceLifecycle::Active
+            || ctx.auth().is_search_indexing()
+            || record.space.kind == SpaceKind::Instance
+        {
+            return Err(DomainError::ResourceNotFound.into());
+        }
+        let mut space_boundary = ctx.auth().check_space_boundary(&record.space)?;
+        let err_boundary = crate::runtime::taint::BoundaryTaint::new();
+        err_boundary.stage_bits(space_boundary.bits());
+        match self
+            .hydrate_chat_candidates(ctx, candidates, limit, Some(&err_boundary))
+            .await
+        {
+            Ok(page) => {
+                if (!page.hits.is_empty() || page.truncated) && page.taint_mask != 0 {
+                    space_boundary.merge(notarium_core::auth::PendingTaint::from_bits(
+                        page.taint_mask,
+                    ));
+                }
+                space_boundary.commit(ctx.auth());
+                Ok((page.hits, page.truncated))
+            }
+            Err(err) => {
+                space_boundary.discard();
+                err_boundary.finish_err(ctx.auth(), err)
+            }
+        }
     }
 
     /// Prepare authorized snippets for the search service. Disclosure and its
-    /// branch taint are committed only when the service delivers its final page.
+    /// branch taint (including any lookahead truncation witness) are committed
+    /// only when the service delivers its final page.
     pub async fn prepare_search_chat_hits(
         &self,
         authority: &ServiceAuthority,
         ctx: &SpaceContext,
         candidates: &[(ChatThreadId, ThreadEntrySeq)],
         limit: PageLimit,
-    ) -> Result<(Vec<HydratedChatHit>, bool), PortError> {
+    ) -> Result<
+        (
+            Vec<HydratedChatHit>,
+            bool,
+            Option<(ChatThreadId, ThreadEntrySeq)>,
+        ),
+        PortError,
+    > {
         authority.require(ServicePurpose::Search)?;
-        let page = self.hydrate_chat_candidates(ctx, candidates, limit).await?;
-        Ok((page.hits, page.truncated))
+        let page = self
+            .hydrate_chat_candidates(ctx, candidates, limit, None)
+            .await?;
+        Ok((page.hits, page.truncated, page.overflow_witness))
     }
 
     async fn hydrate_chat_candidates(
@@ -521,6 +627,25 @@ impl CanonicalStore {
         ctx: &SpaceContext,
         candidates: &[(ChatThreadId, ThreadEntrySeq)],
         limit: PageLimit,
+        err_boundary: Option<&crate::runtime::taint::BoundaryTaint>,
+    ) -> Result<HydratedChatPage, PortError> {
+        self.hydrate_chat_candidates_with_cap(
+            ctx,
+            candidates,
+            limit,
+            err_boundary,
+            super::content::MAX_CHAT_READ_HYDRATE_BYTES,
+        )
+        .await
+    }
+
+    async fn hydrate_chat_candidates_with_cap(
+        &self,
+        ctx: &SpaceContext,
+        candidates: &[(ChatThreadId, ThreadEntrySeq)],
+        limit: PageLimit,
+        err_boundary: Option<&crate::runtime::taint::BoundaryTaint>,
+        max_hydrate_bytes: usize,
     ) -> Result<HydratedChatPage, PortError> {
         // One additional candidate witnesses truncation at the largest page limit.
         if candidates.len() > 201 {
@@ -528,22 +653,61 @@ impl CanonicalStore {
         }
         let deadline = CommandDeadline::start(&ctx.budget, "hydrate_search_chat");
         let max = usize::from(limit.get());
-        let planned = self
-            .plan_chat_hits(ctx, &deadline, candidates.to_vec(), max)
+        let mut planned = self
+            .plan_chat_hits(ctx, &deadline, candidates.to_vec(), max, true)
+            .await?;
+        let mut hydrated_bytes = 0usize;
+        let mut kept_rows = Vec::with_capacity(planned.rows.len());
+        let mut overflow_from_cap = Vec::new();
+        let mut capped = false;
+        for (thread, row) in planned.rows {
+            if capped {
+                overflow_from_cap.push((thread.thread_id, row.seq()?));
+                continue;
+            }
+            let entry_bytes = search_entry_raw_bytes(&row, &planned.blob_reads)?;
+            if !kept_rows.is_empty()
+                && hydrated_bytes.saturating_add(entry_bytes) > max_hydrate_bytes
+            {
+                capped = true;
+                overflow_from_cap.push((thread.thread_id, row.seq()?));
+                continue;
+            }
+            hydrated_bytes = hydrated_bytes.saturating_add(entry_bytes);
+            kept_rows.push((thread, row));
+        }
+        if !overflow_from_cap.is_empty() {
+            overflow_from_cap.append(&mut planned.remaining);
+            planned.remaining = overflow_from_cap;
+        }
+        if let Some(boundary) = err_boundary {
+            for (thread, row) in &kept_rows {
+                boundary.stage_bits(entry_effective_taint_mask(
+                    thread.taint_mask(),
+                    row.tainted(),
+                ));
+            }
+        }
+        let entries_to_fetch: Vec<&Entry> = kept_rows.iter().map(|(_, row)| row).collect();
+        let fetched_blobs = self
+            .fetch_search_chat_blobs_refs(
+                &ctx.scope().space_id,
+                &ctx.budget,
+                &deadline,
+                &entries_to_fetch,
+                &planned.blob_reads,
+            )
             .await?;
         let mut hydrated = BTreeMap::new();
         let mut keys = Vec::new();
-        for (thread, row) in planned.rows {
-            if let Some(text) = self
-                .read_search_chat_text(ctx.scope(), &ctx.budget, &deadline, &row)
-                .await?
-            {
+        for (thread, row) in kept_rows {
+            if let Some(text) = decode_search_chat_text(&row, &fetched_blobs)? {
                 let key = (thread.thread_id, row.seq()?);
                 keys.push(key.clone());
                 hydrated.insert(key, text);
             }
         }
-        let (space, current, truncated) = self
+        let (_space, current, overflow_witness) = self
             .recheck_hydrated_chat_hits(
                 ctx,
                 &deadline,
@@ -553,12 +717,13 @@ impl CanonicalStore {
             )
             .await?;
         let mut hits = Vec::with_capacity(current.len());
-        let mut any_tainted = false;
+        let mut taint_mask = 0u32;
         for (thread, row) in current {
             let Some(text) = hydrated.remove(&(thread.thread_id.clone(), row.seq()?)) else {
                 continue;
             };
-            any_tainted |= thread.tainted_mask != 0 || row.tainted();
+            let mask = entry_effective_taint_mask(thread.taint_mask(), row.tainted());
+            taint_mask |= mask;
             hits.push(make_hit(
                 &thread.thread_id,
                 thread.kind,
@@ -568,11 +733,16 @@ impl CanonicalStore {
                 text,
             )?);
         }
+        let truncated = overflow_witness.is_some();
+        let witness_key = overflow_witness.map(|(key, mask)| {
+            taint_mask |= mask;
+            key
+        });
         Ok(HydratedChatPage {
-            space,
             hits,
             truncated,
-            tainted: any_tainted,
+            overflow_witness: witness_key,
+            taint_mask,
         })
     }
 
@@ -582,9 +752,11 @@ impl CanonicalStore {
         deadline: &CommandDeadline,
         candidates: Vec<(ChatThreadId, ThreadEntrySeq)>,
         limit: usize,
+        load_blobs: bool,
     ) -> Result<PlannedChatHits, PortError> {
         let scope = ctx.scope().clone();
         let auth = ctx.auth().clone();
+        let uses_s3 = self.uses_s3_blobs();
         self.with_read_tx_budget(Some(&tx_budget(&ctx.budget, deadline)?), |tx| {
             Box::pin(async move {
                 let record = active_space(tx, &scope).await?;
@@ -629,6 +801,7 @@ impl CanonicalStore {
                     jump_to_ancestors_at_depth_batch_tx(tx, &space.id, &jump_requests).await?;
                 let mut rows = Vec::new();
                 let mut verified_tips = BTreeMap::new();
+                let mut remaining = Vec::new();
                 for (index, head, row, reach) in prefiltered {
                     let seq = row.seq()?;
                     let is_reachable = match reach {
@@ -642,22 +815,26 @@ impl CanonicalStore {
                     }
                     verified_tips.insert((head.thread_id.clone(), seq), head.head_leaf_seq);
                     if rows.len() == limit {
-                        return Ok(PlannedChatHits {
-                            space,
-                            head: record.last_seq,
-                            rows,
-                            remaining: deduped[index..].to_vec(),
-                            verified_tips,
-                        });
+                        remaining = deduped[index..].to_vec();
+                        break;
                     }
                     rows.push((head, row));
                 }
+                let blob_reads = if load_blobs {
+                    let entry_refs: Vec<&Entry> = rows.iter().map(|(_, row)| row).collect();
+                    let digests = collect_search_blob_digests_refs(&entry_refs)?;
+                    crate::blobs::load_active_blob_reads_batch_tx(tx, &space.id, &digests, uses_s3)
+                        .await?
+                } else {
+                    HashMap::new()
+                };
                 Ok(PlannedChatHits {
                     space,
                     head: record.last_seq,
                     rows,
-                    remaining: Vec::new(),
+                    remaining,
                     verified_tips,
+                    blob_reads,
                 })
             })
         })
@@ -671,7 +848,14 @@ impl CanonicalStore {
         keys: Vec<(ChatThreadId, ThreadEntrySeq)>,
         remaining: Vec<(ChatThreadId, ThreadEntrySeq)>,
         verified_tips: BTreeMap<(ChatThreadId, ThreadEntrySeq), ThreadEntrySeq>,
-    ) -> Result<(Space, Vec<(ThreadHeadRow, Entry)>, bool), PortError> {
+    ) -> Result<
+        (
+            Space,
+            Vec<(ThreadAccessRow, Entry)>,
+            Option<((ChatThreadId, ThreadEntrySeq), u32)>,
+        ),
+        PortError,
+    > {
         let scope = ctx.scope().clone();
         let auth = ctx.auth().clone();
         self.with_read_tx_budget(Some(&tx_budget(&ctx.budget, deadline)?), |tx| {
@@ -703,7 +887,7 @@ impl CanonicalStore {
                         key_candidates.push((head, row, reach));
                     }
                 }
-                let mut truncated_verified = false;
+                let mut verified_overflow: Option<((ChatThreadId, ThreadEntrySeq), u32)> = None;
                 let mut remaining_jumps = Vec::new();
                 for candidate in &remaining {
                     if let Some((head, row, reach)) = prefilter_chat_candidate(
@@ -716,7 +900,10 @@ impl CanonicalStore {
                     )? {
                         match reach {
                             ReachCheck::Verified => {
-                                truncated_verified = true;
+                                let seq = row.seq()?;
+                                let mask =
+                                    entry_effective_taint_mask(head.taint_mask(), row.tainted());
+                                verified_overflow = Some(((head.thread_id, seq), mask));
                                 break;
                             }
                             ReachCheck::NeedsJump { tip, depth } => {
@@ -725,7 +912,10 @@ impl CanonicalStore {
                         }
                     }
                 }
-                if !truncated_verified {
+                let needs_remaining_jumps = verified_overflow
+                    .as_ref()
+                    .is_none_or(|(_, mask)| *mask != 0);
+                if needs_remaining_jumps {
                     for (head, _, tip, depth) in &remaining_jumps {
                         jump_set.insert((head.thread_id.clone(), *tip, *depth));
                     }
@@ -746,69 +936,188 @@ impl CanonicalStore {
                         current.push((head, row));
                     }
                 }
-                let mut truncated = truncated_verified;
-                if !truncated {
+                let mut overflow_witness = None;
+                if needs_remaining_jumps {
                     for (head, row, tip, depth) in remaining_jumps {
                         let seq = row.seq()?;
-                        if landed.get(&(head.thread_id, tip, depth)) == Some(&seq) {
-                            truncated = true;
+                        if landed.get(&(head.thread_id.clone(), tip, depth)) == Some(&seq) {
+                            let mask = entry_effective_taint_mask(head.taint_mask(), row.tainted());
+                            overflow_witness = Some(((head.thread_id, seq), mask));
                             break;
                         }
                     }
                 }
-                Ok((space, current, truncated))
+                if overflow_witness.is_none() {
+                    overflow_witness = verified_overflow;
+                }
+                Ok((space, current, overflow_witness))
             })
         })
         .await
     }
 
-    async fn read_search_chat_text(
+    async fn fetch_search_chat_blobs(
         &self,
-        scope: &HistoryScope,
+        space_id: &SpaceId,
         budget: &CallBudget,
         deadline: &CommandDeadline,
-        entry: &Entry,
-    ) -> Result<Option<String>, PortError> {
-        if let Some(text) = &entry.inline_text {
-            return Ok(Some(text.clone()));
-        }
-        let digest = ContentDigest::from_bytes(
-            entry
-                .payload_blake3
-                .as_deref()
-                .and_then(|bytes| bytes.try_into().ok())
-                .ok_or_else(|| {
-                    internal_not_committed("search_chat_payload", "invalid payload digest")
-                })?,
-        );
-        let mut budget = budget.clone();
-        budget.remaining = deadline.remaining(&budget)?;
-        match self
-            .read_verified_blob_with_budget(scope, digest, Some(&budget))
+        entries: &[Entry],
+        blob_reads: &HashMap<ContentDigest, crate::blobs::PreparedBlobRead>,
+    ) -> Result<HashMap<ContentDigest, Option<String>>, PortError> {
+        let refs: Vec<&Entry> = entries.iter().collect();
+        self.fetch_search_chat_blobs_refs(space_id, budget, deadline, &refs, blob_reads)
             .await
-        {
-            Ok(bytes) => Ok(Some(String::from_utf8(bytes).map_err(|_| {
-                internal_not_committed("search_chat_payload", "payload is not UTF-8")
-            })?)),
-            Err(PortError::Domain(DomainError::ResourceNotFound)) => Ok(None),
-            Err(error) => Err(error),
+    }
+
+    async fn fetch_search_chat_blobs_refs(
+        &self,
+        space_id: &SpaceId,
+        budget: &CallBudget,
+        deadline: &CommandDeadline,
+        entries: &[&Entry],
+        blob_reads: &HashMap<ContentDigest, crate::blobs::PreparedBlobRead>,
+    ) -> Result<HashMap<ContentDigest, Option<String>>, PortError> {
+        const SEARCH_CHAT_BLOB_FETCH_CONCURRENCY: usize = 8;
+        const MAX_INFLIGHT_SEARCH_BLOB_KIB: u32 = 16 * 1024;
+        let digests = collect_search_blob_digests_refs(entries)?;
+        if digests.is_empty() {
+            return Ok(HashMap::new());
         }
+        let mut to_fetch = Vec::with_capacity(digests.len());
+        let mut out = HashMap::with_capacity(digests.len());
+        for digest in digests {
+            if let Some(plan) = blob_reads.get(&digest) {
+                to_fetch.push((digest, plan.clone()));
+            } else {
+                out.insert(digest, None);
+            }
+        }
+        let byte_limiter = Arc::new(tokio::sync::Semaphore::new(
+            MAX_INFLIGHT_SEARCH_BLOB_KIB as usize,
+        ));
+        let mut fetched = stream::iter(to_fetch.into_iter().map(|(digest, plan)| {
+            let space_id_cl = space_id.clone();
+            let budget_cl = budget.clone();
+            let limiter_cl = Arc::clone(&byte_limiter);
+            async move {
+                let permits =
+                    (plan.raw_size.div_ceil(1024) as u32).clamp(1, MAX_INFLIGHT_SEARCH_BLOB_KIB);
+                let _permit = limiter_cl
+                    .acquire_many_owned(permits)
+                    .await
+                    .map_err(|err| {
+                        internal_not_committed("search_chat_blob_byte_sem", err.to_string())
+                    })?;
+                let mut call_budget = budget_cl;
+                call_budget.remaining = deadline.remaining(&call_budget)?;
+                match self
+                    .read_prepared_blob_bounded(
+                        &space_id_cl,
+                        &plan,
+                        Some(&call_budget),
+                        MAX_SEARCH_CHAT_ENTRY_BYTES,
+                    )
+                    .await
+                {
+                    Ok(bytes) => {
+                        let text = String::from_utf8(bytes).map_err(|_| {
+                            internal_not_committed("search_chat_payload", "payload is not UTF-8")
+                        })?;
+                        Ok::<_, PortError>((digest, Some(text)))
+                    }
+                    Err(PortError::Domain(DomainError::ResourceNotFound)) => Ok((digest, None)),
+                    Err(error) => Err(error),
+                }
+            }
+        }))
+        .buffer_unordered(SEARCH_CHAT_BLOB_FETCH_CONCURRENCY);
+        while let Some(item) = fetched.next().await {
+            let (digest, text) = item?;
+            out.insert(digest, text);
+        }
+        Ok(out)
     }
 }
 
+const MAX_SEARCH_CHAT_ENTRY_BYTES: u64 = ChatInputBody::MAX_ENTRY_BYTES as u64;
+
+fn entry_payload_digest(entry: &Entry) -> Result<ContentDigest, PortError> {
+    let bytes: [u8; 32] = entry
+        .payload_blake3
+        .as_deref()
+        .and_then(|raw| raw.try_into().ok())
+        .ok_or_else(|| internal_not_committed("search_chat_payload", "invalid payload digest"))?;
+    Ok(ContentDigest::from_bytes(bytes))
+}
+
+fn collect_search_blob_digests(entries: &[Entry]) -> Result<Vec<ContentDigest>, PortError> {
+    let refs: Vec<&Entry> = entries.iter().collect();
+    collect_search_blob_digests_refs(&refs)
+}
+
+fn collect_search_blob_digests_refs(entries: &[&Entry]) -> Result<Vec<ContentDigest>, PortError> {
+    let mut seen = BTreeSet::new();
+    let mut digests = Vec::new();
+    for entry in entries {
+        if !entry.searchable() || entry.inline_text.is_some() {
+            continue;
+        }
+        let digest = entry_payload_digest(entry)?;
+        if seen.insert(digest) {
+            digests.push(digest);
+        }
+    }
+    Ok(digests)
+}
+
+fn search_entry_raw_bytes(
+    entry: &Entry,
+    blob_reads: &HashMap<ContentDigest, crate::blobs::PreparedBlobRead>,
+) -> Result<usize, PortError> {
+    if let Some(text) = &entry.inline_text {
+        return Ok(text.len());
+    }
+    let digest = entry_payload_digest(entry)?;
+    let Some(plan) = blob_reads.get(&digest) else {
+        return Ok(0);
+    };
+    if plan.raw_size > MAX_SEARCH_CHAT_ENTRY_BYTES {
+        return Err(DomainError::validation(ValidationReason::BudgetExceeded).into());
+    }
+    usize::try_from(plan.raw_size)
+        .map_err(|_| DomainError::validation(ValidationReason::BudgetExceeded).into())
+}
+
+fn decode_search_chat_text(
+    entry: &Entry,
+    fetched_blobs: &HashMap<ContentDigest, Option<String>>,
+) -> Result<Option<String>, PortError> {
+    let raw = if let Some(text) = &entry.inline_text {
+        text.clone()
+    } else {
+        let digest = entry_payload_digest(entry)?;
+        let Some(Some(text)) = fetched_blobs.get(&digest) else {
+            return Ok(None);
+        };
+        text.clone()
+    };
+    super::content::decode_turn(entry.body_format, &entry.kind, raw).map(|turn| Some(turn.text))
+}
+
 struct HydratedChatPage {
-    space: Space,
     hits: Vec<HydratedChatHit>,
     truncated: bool,
-    tainted: bool,
+    overflow_witness: Option<(ChatThreadId, ThreadEntrySeq)>,
+    taint_mask: u32,
 }
 
 struct PlannedChatHits {
     space: Space,
     head: SpaceSeq,
-    rows: Vec<(ThreadHeadRow, Entry)>,
+    rows: Vec<(ThreadAccessRow, Entry)>,
     remaining: Vec<(ChatThreadId, ThreadEntrySeq)>,
     verified_tips: BTreeMap<(ChatThreadId, ThreadEntrySeq), ThreadEntrySeq>,
+    blob_reads: HashMap<ContentDigest, crate::blobs::PreparedBlobRead>,
 }
 
 #[derive(Clone, Copy)]
@@ -823,7 +1132,7 @@ async fn load_chat_candidates_batch_tx(
     candidates: &[(ChatThreadId, ThreadEntrySeq)],
 ) -> Result<
     (
-        BTreeMap<ChatThreadId, ThreadHeadRow>,
+        BTreeMap<ChatThreadId, ThreadAccessRow>,
         BTreeMap<ChatThreadId, BTreeMap<ThreadEntrySeq, Entry>>,
     ),
     PortError,
@@ -856,11 +1165,11 @@ async fn load_chat_candidates_batch_tx(
 fn prefilter_chat_candidate(
     space: &Space,
     auth: &notarium_core::auth::EngineAuthContext,
-    heads: &BTreeMap<ChatThreadId, ThreadHeadRow>,
+    heads: &BTreeMap<ChatThreadId, ThreadAccessRow>,
     entries_by_thread: &BTreeMap<ChatThreadId, BTreeMap<ThreadEntrySeq, Entry>>,
     verified_tips: Option<&BTreeMap<(ChatThreadId, ThreadEntrySeq), ThreadEntrySeq>>,
     candidate: &(ChatThreadId, ThreadEntrySeq),
-) -> Result<Option<(ThreadHeadRow, Entry, ReachCheck)>, PortError> {
+) -> Result<Option<(ThreadAccessRow, Entry, ReachCheck)>, PortError> {
     let (thread, seq) = candidate;
     let Some(head) = heads.get(thread) else {
         return Ok(None);
@@ -874,10 +1183,11 @@ fn prefilter_chat_candidate(
     if !row.searchable() {
         return Ok(None);
     }
-    let tainted = head.tainted_mask != 0 || row.tainted();
+    let tainted = head.taint_mask() != 0 || row.tainted();
     if auth
         .can_view_chat_thread(
             space,
+            thread,
             head.kind,
             &head.owner,
             head.project_folder.as_ref(),
@@ -931,7 +1241,7 @@ async fn load_entries_batch_tx(
                 qb.push(
                     ") SELECT e.thread_id, e.entry_seq, e.parent_seq,
                              CAST(e.branch_depth AS BIGINT) AS branch_depth,
-                             e.kind, e.author_id, e.inline_text, e.payload_blake3,
+                             e.kind, e.author_id, e.body_format, e.inline_text, e.payload_blake3,
                              CAST(e.checkpoint_stale AS BIGINT) AS checkpoint_stale,
                              CAST(e.ext_space_tainted AS BIGINT) AS ext_space_tainted
                       FROM keys
@@ -957,7 +1267,7 @@ async fn load_entries_batch_tx(
         BackendConn::Postgres(conn) => {
             const SQL: &str = "SELECT e.thread_id, e.entry_seq, e.parent_seq,
                         CAST(e.branch_depth AS BIGINT) AS branch_depth,
-                        e.kind, e.author_id, e.inline_text, e.payload_blake3,
+                        e.kind, e.author_id, e.body_format, e.inline_text, e.payload_blake3,
                         CAST(e.checkpoint_stale AS BIGINT) AS checkpoint_stale,
                         CAST(e.ext_space_tainted AS BIGINT) AS ext_space_tainted
                  FROM UNNEST($2::text[], $3::bigint[]) AS k(t, s)
@@ -982,7 +1292,7 @@ async fn load_entries_batch_tx(
     Ok(out)
 }
 
-async fn jump_to_ancestors_at_depth_batch_tx(
+pub(crate) async fn jump_to_ancestors_at_depth_batch_tx(
     tx: &mut BackendConn<'_>,
     space_id: &SpaceId,
     requests: &[(ChatThreadId, ThreadEntrySeq, u32)],
@@ -991,6 +1301,8 @@ async fn jump_to_ancestors_at_depth_batch_tx(
     if requests.is_empty() {
         return Ok(out);
     }
+    let unique: BTreeSet<&(ChatThreadId, ThreadEntrySeq, u32)> = requests.iter().collect();
+    let requests: Vec<(ChatThreadId, ThreadEntrySeq, u32)> = unique.into_iter().cloned().collect();
     let rows: Vec<(String, i64, i64, i64)> = match tx {
         BackendConn::Sqlite(conn) => {
             let mut acc = Vec::with_capacity(requests.len());
@@ -1013,8 +1325,8 @@ async fn jump_to_ancestors_at_depth_batch_tx(
                          SELECT r.thread_id, r.start_seq, r.target_depth,
                                 e.entry_seq, e.branch_depth, e.parent_seq, e.anc_16_seq, e.anc_256_seq, 0
                          FROM reqs r
-                         JOIN chat_entries e
-                           ON e.space_id = ",
+                         CROSS JOIN chat_entries e
+                         WHERE e.space_id = ",
                 );
                 qb.push_bind(space_id.as_str());
                 qb.push(
@@ -1023,8 +1335,8 @@ async fn jump_to_ancestors_at_depth_batch_tx(
                          SELECT j.thread_id, j.start_seq, j.target_depth,
                                 e.entry_seq, e.branch_depth, e.parent_seq, e.anc_16_seq, e.anc_256_seq, j.hops + 1
                          FROM jump j
-                         JOIN chat_entries e
-                           ON e.space_id = ",
+                         CROSS JOIN chat_entries e
+                         WHERE e.space_id = ",
                 );
                 qb.push_bind(space_id.as_str());
                 qb.push(
@@ -1034,7 +1346,7 @@ async fn jump_to_ancestors_at_depth_batch_tx(
                               WHEN j.branch_depth - j.target_depth >= 16 AND j.anc_16_seq IS NOT NULL THEN j.anc_16_seq
                               ELSE j.parent_seq
                           END
-                         WHERE j.branch_depth > j.target_depth AND j.hops < 100000
+                          AND j.branch_depth > j.target_depth AND j.hops < 100000
                      )
                      SELECT thread_id, start_seq, target_depth, entry_seq
                      FROM jump
@@ -1061,36 +1373,55 @@ async fn jump_to_ancestors_at_depth_batch_tx(
                      SELECT r.thread_id, r.start_seq, r.target_depth,
                             e.entry_seq, e.branch_depth::BIGINT, e.parent_seq, e.anc_16_seq, e.anc_256_seq, 0::BIGINT
                      FROM reqs r
-                     JOIN chat_entries e
-                       ON e.space_id = $1 AND e.thread_id = r.thread_id AND e.entry_seq = r.start_seq
+                     CROSS JOIN LATERAL (
+                         SELECT entry_seq, branch_depth, parent_seq, anc_16_seq, anc_256_seq
+                         FROM chat_entries ce
+                         WHERE ce.space_id = $1
+                           AND ce.thread_id = r.thread_id
+                           AND ce.entry_seq = r.start_seq
+                         LIMIT 1
+                     ) e
                      UNION ALL
                      SELECT j.thread_id, j.start_seq, j.target_depth,
                             e.entry_seq, e.branch_depth::BIGINT, e.parent_seq, e.anc_16_seq, e.anc_256_seq, j.hops + 1
                      FROM jump j
-                     JOIN chat_entries e
-                       ON e.space_id = $1
-                      AND e.thread_id = j.thread_id
-                      AND e.entry_seq = CASE
-                          WHEN j.branch_depth - j.target_depth >= 256 AND j.anc_256_seq IS NOT NULL THEN j.anc_256_seq
-                          WHEN j.branch_depth - j.target_depth >= 16 AND j.anc_16_seq IS NOT NULL THEN j.anc_16_seq
-                          ELSE j.parent_seq
-                      END
+                     CROSS JOIN LATERAL (
+                         SELECT entry_seq, branch_depth, parent_seq, anc_16_seq, anc_256_seq
+                         FROM chat_entries ce
+                         WHERE ce.space_id = $1
+                           AND ce.thread_id = j.thread_id
+                           AND ce.entry_seq = CASE
+                               WHEN j.branch_depth - j.target_depth >= 256 AND j.anc_256_seq IS NOT NULL THEN j.anc_256_seq
+                               WHEN j.branch_depth - j.target_depth >= 16 AND j.anc_16_seq IS NOT NULL THEN j.anc_16_seq
+                               ELSE j.parent_seq
+                           END
+                         LIMIT 1
+                     ) e
                      WHERE j.branch_depth > j.target_depth AND j.hops < 100000
                  )
                  SELECT thread_id, start_seq, target_depth, entry_seq
                  FROM jump
                  WHERE branch_depth = target_depth";
-            let threads: Vec<&str> = requests.iter().map(|(t, _, _)| t.as_str()).collect();
-            let starts: Vec<i64> = requests.iter().map(|(_, s, _)| s.get() as i64).collect();
-            let targets: Vec<i64> = requests.iter().map(|(_, _, d)| i64::from(*d)).collect();
-            sqlx::query_as(SQL)
-                .bind(space_id.as_str())
-                .bind(&threads)
-                .bind(&starts)
-                .bind(&targets)
-                .fetch_all(&mut **conn)
-                .await
-                .map_err(|error| pg_read_error("pg_jump_ancestors_batch", error))?
+            let mut acc = Vec::with_capacity(requests.len());
+            for chunk in requests.chunks(256) {
+                let threads: Vec<&str> = chunk.iter().map(|(t, _, _)| t.as_str()).collect();
+                let starts: Vec<i64> = chunk.iter().map(|(_, s, _)| s.get() as i64).collect();
+                let targets: Vec<i64> = chunk.iter().map(|(_, _, d)| i64::from(*d)).collect();
+                let part = sqlx::query_as::<_, (String, i64, i64, i64)>(SQL)
+                    // Use an unnamed statement so PostgreSQL never reuses a cached small-table
+                    // `Seq Scan` generic plan prepared under default `enable_seqscan = on` on
+                    // earlier tiny-thread callers when a large branch runs under `enable_seqscan = off`.
+                    .persistent(false)
+                    .bind(space_id.as_str())
+                    .bind(&threads)
+                    .bind(&starts)
+                    .bind(&targets)
+                    .fetch_all(&mut **conn)
+                    .await
+                    .map_err(|error| pg_read_error("pg_jump_ancestors_batch", error))?;
+                acc.extend(part);
+            }
+            acc
         }
     };
     for (thread_raw, start_raw, depth_raw, landed_raw) in rows {
@@ -1114,7 +1445,9 @@ async fn thread_has_redaction_or_compaction_after_tx(
 ) -> Result<bool, PortError> {
     const REDACTION_SQL: &str = "SELECT EXISTS (SELECT 1 FROM chat_entries
         WHERE space_id = $1 AND redacted_at_seq IS NOT NULL AND redacted_at_seq > $2 AND thread_id = $3)";
-    const COMPACTION_SQL: &str = "SELECT EXISTS (SELECT 1 FROM chat_entries
+    const COMPACTION_SQLITE_SQL: &str = "SELECT EXISTS (SELECT 1 FROM chat_entries
+        WHERE space_id = $1 AND thread_id = $2 AND kind = 'compaction' AND created_space_seq > $3 AND created_space_seq <= $4)";
+    const COMPACTION_PG_SQL: &str = "SELECT EXISTS (SELECT 1 FROM chat_entries
         WHERE space_id = $1 AND thread_id = $2 AND kind = 'compaction' AND created_space_seq > $3 AND created_space_seq <= $4)";
     let after_seq = after.get() as i64;
     let redacted: bool = match tx {
@@ -1139,7 +1472,7 @@ async fn thread_has_redaction_or_compaction_after_tx(
         return Ok(true);
     }
     match tx {
-        BackendConn::Sqlite(conn) => sqlx::query_scalar(COMPACTION_SQL)
+        BackendConn::Sqlite(conn) => sqlx::query_scalar(COMPACTION_SQLITE_SQL)
             .bind(space_id.as_str())
             .bind(thread.as_str())
             .bind(after_seq)
@@ -1149,7 +1482,7 @@ async fn thread_has_redaction_or_compaction_after_tx(
             .map_err(|err| {
                 internal_not_committed("sqlite_search_chat_delta_compact", err.to_string())
             }),
-        BackendConn::Postgres(conn) => sqlx::query_scalar(COMPACTION_SQL)
+        BackendConn::Postgres(conn) => sqlx::query_scalar(COMPACTION_PG_SQL)
             .bind(space_id.as_str())
             .bind(thread.as_str())
             .bind(after_seq)
@@ -1207,9 +1540,7 @@ async fn reachable(
     let tip_depth = if entry.seq()? == tip || entry.seq()? > tip {
         None
     } else {
-        load_entry_depth_and_taint_tx(tx, space, thread, tip)
-            .await?
-            .map(|(depth, _)| depth)
+        load_entry_depth_tx(tx, space, thread, tip).await?
     };
     reachable_with_tip_depth(tx, space, thread, tip, tip_depth, entry).await
 }
@@ -1246,7 +1577,7 @@ async fn load_entry(
     seq: ThreadEntrySeq,
 ) -> Result<Option<Entry>, PortError> {
     const SQL: &str = "SELECT entry_seq, parent_seq, CAST(branch_depth AS BIGINT) AS branch_depth,
-        kind, author_id, inline_text, payload_blake3, CAST(checkpoint_stale AS BIGINT) AS checkpoint_stale,
+        kind, author_id, body_format, inline_text, payload_blake3, CAST(checkpoint_stale AS BIGINT) AS checkpoint_stale,
         CAST(ext_space_tainted AS BIGINT) AS ext_space_tainted FROM chat_entries
         WHERE space_id = $1 AND thread_id = $2 AND entry_seq = $3";
     match tx {
@@ -1283,7 +1614,7 @@ async fn load_entries_for_thread_batch_tx(
             for chunk in seqs.chunks(200) {
                 let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
                     "SELECT entry_seq, parent_seq, CAST(branch_depth AS BIGINT) AS branch_depth,
-                        kind, author_id, inline_text, payload_blake3,
+                        kind, author_id, body_format, inline_text, payload_blake3,
                         CAST(checkpoint_stale AS BIGINT) AS checkpoint_stale,
                         CAST(ext_space_tainted AS BIGINT) AS ext_space_tainted
                      FROM chat_entries WHERE space_id = ",
@@ -1314,7 +1645,7 @@ async fn load_entries_for_thread_batch_tx(
         BackendConn::Postgres(conn) => {
             const SQL: &str =
                 "SELECT entry_seq, parent_seq, CAST(branch_depth AS BIGINT) AS branch_depth,
-                kind, author_id, inline_text, payload_blake3,
+                kind, author_id, body_format, inline_text, payload_blake3,
                 CAST(checkpoint_stale AS BIGINT) AS checkpoint_stale,
                 CAST(ext_space_tainted AS BIGINT) AS ext_space_tainted
                 FROM chat_entries WHERE space_id = $1 AND thread_id = $2 AND entry_seq = ANY($3)";
@@ -1342,19 +1673,26 @@ async fn read_chain(
     stop_at: Option<ThreadEntrySeq>,
     limit: PageLimit,
 ) -> Result<Vec<Entry>, PortError> {
-    const SQL: &str = "WITH RECURSIVE chain(entry_seq, parent_seq, hops) AS (
-        SELECT entry_seq, parent_seq, 1 FROM chat_entries
+    const SQL: &str = "WITH RECURSIVE chain(
+        entry_seq, parent_seq, branch_depth, kind, author_id, body_format,
+        inline_text, payload_blake3, checkpoint_stale, ext_space_tainted, hops
+    ) AS (
+        SELECT entry_seq, parent_seq, CAST(branch_depth AS BIGINT), kind, author_id, body_format,
+               inline_text, payload_blake3, CAST(checkpoint_stale AS BIGINT), CAST(ext_space_tainted AS BIGINT), 1
+        FROM chat_entries
         WHERE space_id = $1 AND thread_id = $2 AND entry_seq = $3 AND entry_seq <> $5
         UNION ALL
-        SELECT p.entry_seq, p.parent_seq, c.hops + 1 FROM chain c
-        JOIN chat_entries p ON p.space_id = $1 AND p.thread_id = $2 AND p.entry_seq = c.parent_seq
-        WHERE c.hops < $4 AND p.entry_seq <> $5
-    ) SELECT e.entry_seq, e.parent_seq, CAST(e.branch_depth AS BIGINT) AS branch_depth,
-        e.kind, e.author_id, e.inline_text, e.payload_blake3,
-        CAST(e.checkpoint_stale AS BIGINT) AS checkpoint_stale,
-        CAST(e.ext_space_tainted AS BIGINT) AS ext_space_tainted
-        FROM chain c JOIN chat_entries e ON e.space_id = $1 AND e.thread_id = $2 AND e.entry_seq = c.entry_seq
-        ORDER BY c.hops";
+        SELECT p.entry_seq, p.parent_seq, CAST(p.branch_depth AS BIGINT), p.kind, p.author_id, p.body_format,
+               p.inline_text, p.payload_blake3, CAST(p.checkpoint_stale AS BIGINT), CAST(p.ext_space_tainted AS BIGINT), c.hops + 1
+        FROM chain c
+        CROSS JOIN chat_entries p
+        WHERE c.hops < $4
+          AND p.space_id = $1 AND p.thread_id = $2 AND p.entry_seq = c.parent_seq
+          AND p.entry_seq <> $5
+    ) SELECT entry_seq, parent_seq, branch_depth, kind, author_id, body_format,
+             inline_text, payload_blake3, checkpoint_stale, ext_space_tainted
+      FROM chain
+      ORDER BY hops ASC";
     let stop_seq = stop_at.map_or(-1_i64, |seq| seq.get() as i64);
     match tx {
         BackendConn::Sqlite(conn) => sqlx::query_as(SQL)
@@ -1375,5 +1713,479 @@ async fn read_chain(
             .fetch_all(&mut **conn)
             .await
             .map_err(|error| pg_read_error("pg_search_chat_chain", error)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{CanonicalConfig, CanonicalRuntime, CreateSpaceSpec};
+    use notarium_core::{
+        auth::{
+            EngineAuthContext, PendingTaint, SpaceGrant, SpaceRole, TAINT_SECRET_CONTENT,
+            VerifiedHuman,
+        },
+        classes::DocClass,
+        epoch::DataRoot,
+        ids::{
+            CommandKey, FolderId, GrantId, HistoryIncarnation, InstallationId, LeaseEpoch,
+            PrincipalId, RequestId, SpaceId,
+        },
+        ports::{
+            AppendChat, Cancellation, ChatEntryKind, ChatPort, CreateChat, Mutation, Preconditions,
+        },
+        receipt::CommandIdentity,
+    };
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    static TEST_COUNTER: AtomicU8 = AtomicU8::new(1);
+
+    fn temp_root(tag: &str) -> DataRoot {
+        let dir = std::env::temp_dir().join(format!(
+            "notarium-chat-search-unit-{tag}-{}-{}",
+            std::process::id(),
+            TEST_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        DataRoot::new(dir)
+    }
+
+    fn owner_ctx(scope: &HistoryScope, owner: &PrincipalId, seed: u8) -> SpaceContext {
+        let grant = SpaceGrant {
+            role: SpaceRole::Owner,
+            read_classes: DocClass::all(),
+            write_classes: DocClass::all(),
+            project_root: None,
+        };
+        let auth = EngineAuthContext::for_human(VerifiedHuman::attest(
+            owner.clone(),
+            GrantId::from_bytes([seed; 16]),
+            BTreeMap::from([(scope.space_id.clone(), grant)]),
+            true,
+        ));
+        SpaceContext::new(
+            auth,
+            scope.clone(),
+            CallBudget {
+                request: RequestId::from_bytes([seed; 16]),
+                remaining: Duration::from_secs(10),
+                cancellation: Cancellation::default(),
+            },
+        )
+        .unwrap()
+    }
+
+    fn mut_req<T>(scope: &HistoryScope, actor: &PrincipalId, seed: u8, input: T) -> Mutation<T> {
+        Mutation {
+            identity: CommandIdentity {
+                scope: scope.clone(),
+                actor: actor.clone(),
+                key: CommandKey::from_bytes([seed; 16]),
+                hash: ContentDigest::from_bytes([seed; 32]),
+            },
+            preconditions: Preconditions::default(),
+            input,
+        }
+    }
+
+    async fn create_thread(
+        store: &CanonicalStore,
+        ctx: &SpaceContext,
+        owner: &PrincipalId,
+        thread: &ChatThreadId,
+        seed: u8,
+    ) {
+        store
+            .create_chat(
+                ctx.clone(),
+                mut_req(
+                    ctx.scope(),
+                    owner,
+                    seed,
+                    CreateChat {
+                        thread: thread.clone(),
+                        kind: ChatThreadKind::Personal,
+                        owner: owner.clone(),
+                        project_folder: None,
+                        title: format!("Thread {seed}"),
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn append_text(
+        store: &CanonicalStore,
+        ctx: &SpaceContext,
+        owner: &PrincipalId,
+        thread: &ChatThreadId,
+        parent: ThreadEntrySeq,
+        text: String,
+        tainted: bool,
+        seed: u8,
+    ) -> ThreadEntrySeq {
+        store
+            .append_chat(
+                ctx.clone(),
+                mut_req(
+                    ctx.scope(),
+                    owner,
+                    seed,
+                    AppendChat {
+                        thread: thread.clone(),
+                        parent,
+                        kind: ChatEntryKind::Human,
+                        body: ChatInputBody::Text(text),
+                        referenced_notes: Vec::new(),
+                        tool_calls: Vec::new(),
+                        compacts_through: None,
+                        egress_delta: None,
+                        interruption: None,
+                        proposed_diff: None,
+                        proposed_effect: None,
+                        tainted,
+                    },
+                ),
+            )
+            .await
+            .unwrap()
+            .value
+            .seq
+    }
+
+    #[tokio::test]
+    async fn recheck_hydrated_chat_hits_preserves_rank_order_and_clean_overflow_witness() {
+        let root = temp_root("recheck-rank");
+        let (store, runtime) = CanonicalRuntime::open(CanonicalConfig::local_default(
+            InstallationId::from_bytes([0x61; 16]),
+            root.clone(),
+        ))
+        .await
+        .unwrap();
+
+        let owner = PrincipalId::from_bytes([0x61; 16]);
+        let scope = store
+            .create_space(CreateSpaceSpec {
+                space_id: SpaceId::from_bytes([0x61; 16]),
+                incarnation: HistoryIncarnation::from_bytes([0x61; 16]),
+                root_folder_id: FolderId::from_bytes([0x61; 16]),
+                slug: "recheck-rank".into(),
+                kind: SpaceKind::Personal,
+                owner: owner.clone(),
+                active_epoch: LeaseEpoch::new(1).unwrap(),
+                initial_last_seq: SpaceSeq::ZERO,
+                created_at: None,
+            })
+            .await
+            .unwrap()
+            .scope;
+        let ctx = owner_ctx(&scope, &owner, 0x61);
+
+        // 1. Clean thread with non-tip active ancestor `clean_non_tip` (NeedsJump when omitted from `verified_tips`)
+        let clean_thread = ChatThreadId::from_bytes([0x71; 16]);
+        create_thread(&store, &ctx, &owner, &clean_thread, 1).await;
+        let clean_non_tip = append_text(
+            &store,
+            &ctx,
+            &owner,
+            &clean_thread,
+            ThreadEntrySeq::ZERO,
+            "clean ancestor".into(),
+            false,
+            2,
+        )
+        .await;
+        let clean_tip = append_text(
+            &store,
+            &ctx,
+            &owner,
+            &clean_thread,
+            clean_non_tip,
+            "clean tip".into(),
+            false,
+            3,
+        )
+        .await;
+
+        // 2. Tainted thread (exact TAINT_SECRET_CONTENT) with both non-tip ancestor and tip
+        let tainted_thread = ChatThreadId::from_bytes([0x72; 16]);
+        create_thread(&store, &ctx, &owner, &tainted_thread, 4).await;
+        let secret_ctx = owner_ctx(&scope, &owner, 0x62);
+        PendingTaint::from_bits(TAINT_SECRET_CONTENT).commit(secret_ctx.auth());
+        let tainted_non_tip = append_text(
+            &store,
+            &secret_ctx,
+            &owner,
+            &tainted_thread,
+            ThreadEntrySeq::ZERO,
+            "tainted ancestor".into(),
+            false,
+            5,
+        )
+        .await;
+        let tainted_tip = append_text(
+            &store,
+            &secret_ctx,
+            &owner,
+            &tainted_thread,
+            tainted_non_tip,
+            "tainted tip".into(),
+            false,
+            6,
+        )
+        .await;
+
+        // 3. Thread with an unreachable sibling branch entry `detached_entry` (fails NeedsJump)
+        let detached_thread = ChatThreadId::from_bytes([0x73; 16]);
+        create_thread(&store, &ctx, &owner, &detached_thread, 7).await;
+        let detached_entry = append_text(
+            &store,
+            &ctx,
+            &owner,
+            &detached_thread,
+            ThreadEntrySeq::ZERO,
+            "stale sibling".into(),
+            false,
+            8,
+        )
+        .await;
+        let _active_sibling = append_text(
+            &store,
+            &ctx,
+            &owner,
+            &detached_thread,
+            ThreadEntrySeq::ZERO,
+            "active sibling tip".into(),
+            false,
+            9,
+        )
+        .await;
+
+        let deadline = CommandDeadline::start(&ctx.budget, "recheck_unit");
+
+        // Case A (rank-order inversion test): `[clean_non_tip (NeedsJump), tainted_tip (Verified)]`
+        // Passing empty `verified_tips` forces `clean_non_tip` through `NeedsJump` while `tainted_tip`
+        // takes `ReachCheck::Verified`. `clean_non_tip` MUST win with zero taint mask!
+        let (_, _, overflow_a) = store
+            .recheck_hydrated_chat_hits(
+                &ctx,
+                &deadline,
+                Vec::new(),
+                vec![
+                    (clean_thread.clone(), clean_non_tip),
+                    (tainted_thread.clone(), tainted_tip),
+                ],
+                BTreeMap::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            overflow_a,
+            Some(((clean_thread.clone(), clean_non_tip), 0)),
+            "higher-ranked reachable clean NeedsJump must beat lower-ranked tainted Verified overflow"
+        );
+
+        // Case B (unreachable control): `[detached_entry (NeedsJump, unreachable), tainted_tip (Verified)]`
+        // Must fall back to `tainted_tip` with exact `TAINT_SECRET_CONTENT` mask.
+        let (_, _, overflow_b) = store
+            .recheck_hydrated_chat_hits(
+                &ctx,
+                &deadline,
+                Vec::new(),
+                vec![
+                    (detached_thread, detached_entry),
+                    (tainted_thread.clone(), tainted_tip),
+                ],
+                BTreeMap::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            overflow_b,
+            Some(((tainted_thread.clone(), tainted_tip), TAINT_SECRET_CONTENT)),
+            "unreachable NeedsJump must fall back to verified tainted overflow with exact mask"
+        );
+
+        // Case C (clean Verified short-circuit): `[tainted_non_tip (NeedsJump), clean_tip (Verified)]`
+        // Clean verified overflow witness avoids unnecessary tainted-jump over-tainting.
+        let (_, _, overflow_c) = store
+            .recheck_hydrated_chat_hits(
+                &ctx,
+                &deadline,
+                Vec::new(),
+                vec![
+                    (tainted_thread, tainted_non_tip),
+                    (clean_thread.clone(), clean_tip),
+                ],
+                BTreeMap::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            overflow_c,
+            Some(((clean_thread, clean_tip), 0)),
+            "clean Verified overflow must short-circuit tainted NeedsJump without leaking taint"
+        );
+
+        runtime.shutdown().await.unwrap();
+        let _ = std::fs::remove_dir_all(root.root());
+    }
+
+    #[tokio::test]
+    async fn search_chat_hydration_enforces_parameterized_byte_cap_for_inline_and_cas_blobs() {
+        let root = temp_root("byte-cap");
+        let (store, runtime) = CanonicalRuntime::open(CanonicalConfig::local_default(
+            InstallationId::from_bytes([0x64; 16]),
+            root.clone(),
+        ))
+        .await
+        .unwrap();
+
+        let owner = PrincipalId::from_bytes([0x64; 16]);
+        let scope = store
+            .create_space(CreateSpaceSpec {
+                space_id: SpaceId::from_bytes([0x64; 16]),
+                incarnation: HistoryIncarnation::from_bytes([0x64; 16]),
+                root_folder_id: FolderId::from_bytes([0x64; 16]),
+                slug: "byte-cap".into(),
+                kind: SpaceKind::Personal,
+                owner: owner.clone(),
+                active_epoch: LeaseEpoch::new(1).unwrap(),
+                initial_last_seq: SpaceSeq::ZERO,
+                created_at: None,
+            })
+            .await
+            .unwrap()
+            .scope;
+        let ctx = owner_ctx(&scope, &owner, 0x64);
+        let thread = ChatThreadId::from_bytes([0x74; 16]);
+        create_thread(&store, &ctx, &owner, &thread, 11).await;
+
+        // Entry 1: inline 200B; Entry 2: CAS blob (>32 KiB); Entry 3: inline 200B.
+        let e1 = append_text(
+            &store,
+            &ctx,
+            &owner,
+            &thread,
+            ThreadEntrySeq::ZERO,
+            "a".repeat(200),
+            false,
+            12,
+        )
+        .await;
+        let blob_len = (ChatInputBody::INLINE_MAX_BYTES as usize) + 4096;
+        let e2 = append_text(
+            &store,
+            &ctx,
+            &owner,
+            &thread,
+            e1,
+            "b".repeat(blob_len),
+            false,
+            13,
+        )
+        .await;
+        let e3 = append_text(
+            &store,
+            &ctx,
+            &owner,
+            &thread,
+            e2,
+            "c".repeat(200),
+            false,
+            14,
+        )
+        .await;
+        let cutoff = store.read_space(&scope.space_id).await.unwrap().last_seq;
+        let search_auth = ServiceAuthority::admit(ServicePurpose::Search);
+
+        // 1. Seed reader (`read_searchable_chat_entries_page_until_with_cap`):
+        // Walks backwards from tip `e3` (200B), then hits CAS blob `e2` (~36 KiB) > cap 1024B ->
+        // keeps `e3`, sets `next_before = Some(e2)`.
+        let page1 = store
+            .read_searchable_chat_entries_page_until_with_cap(
+                &search_auth,
+                &ctx.budget,
+                &scope,
+                &thread,
+                cutoff,
+                None,
+                None,
+                PageLimit::new(10).unwrap(),
+                1024,
+            )
+            .await
+            .unwrap();
+        assert_eq!(page1.entries.len(), 1);
+        assert_eq!(page1.entries[0].entry, e3);
+        assert_eq!(page1.next_before, Some(e2));
+
+        // Second page starts at oversized CAS blob `e2`: first entry is always admitted even when
+        // exceeding cap, while `e1` is deferred to `next_before = Some(e1)`.
+        let page2 = store
+            .read_searchable_chat_entries_page_until_with_cap(
+                &search_auth,
+                &ctx.budget,
+                &scope,
+                &thread,
+                cutoff,
+                page1.next_before,
+                None,
+                PageLimit::new(10).unwrap(),
+                1024,
+            )
+            .await
+            .unwrap();
+        assert_eq!(page2.entries.len(), 1);
+        assert_eq!(page2.entries[0].entry, e2);
+        assert_eq!(page2.entries[0].text.len(), blob_len);
+        assert_eq!(page2.next_before, Some(e1));
+
+        // 2. Candidate hydration (`hydrate_chat_candidates_with_cap`):
+        // With cap 1024B over `[e3 (200B), e2 (~36 KiB CAS blob), e1 (200B)]`,
+        // only `e3` fits, `e2` triggers truncation and becomes the overflow witness.
+        let hydrated = store
+            .hydrate_chat_candidates_with_cap(
+                &ctx,
+                &[
+                    (thread.clone(), e3),
+                    (thread.clone(), e2),
+                    (thread.clone(), e1),
+                ],
+                PageLimit::new(10).unwrap(),
+                None,
+                1024,
+            )
+            .await
+            .unwrap();
+        assert_eq!(hydrated.hits.len(), 1);
+        assert_eq!(hydrated.hits[0].entry, e3);
+        assert!(hydrated.truncated);
+        assert_eq!(hydrated.overflow_witness, Some((thread.clone(), e2)));
+
+        // Control: raising cap above `blob_len + 400` hydrates all 3 entries without truncation.
+        let full = store
+            .hydrate_chat_candidates_with_cap(
+                &ctx,
+                &[
+                    (thread.clone(), e3),
+                    (thread.clone(), e2),
+                    (thread.clone(), e1),
+                ],
+                PageLimit::new(10).unwrap(),
+                None,
+                blob_len + 1024,
+            )
+            .await
+            .unwrap();
+        assert_eq!(full.hits.len(), 3);
+        assert!(!full.truncated);
+        assert_eq!(full.overflow_witness, None);
+
+        runtime.shutdown().await.unwrap();
+        let _ = std::fs::remove_dir_all(root.root());
     }
 }

@@ -20,6 +20,19 @@ impl AgentTelemetryPort for ControlService {
     ) -> PortFuture<'_, ()> {
         Box::pin(Self::finish_agent_call(self, ctx, request))
     }
+    fn finish_external_agent_call(
+        &self,
+        account: AccountContext,
+        maintenance: MaintenanceContext,
+        request: FinishExternalAgentCall,
+    ) -> PortFuture<'_, Result<(), PortError>> {
+        Box::pin(Self::finish_external_agent_call(
+            self,
+            account,
+            maintenance,
+            request,
+        ))
+    }
     fn record_agent_retrieval(
         &self,
         ctx: AccountContext,

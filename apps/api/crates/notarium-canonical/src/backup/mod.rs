@@ -42,14 +42,13 @@ use crate::{
         decode_msgpack_bounded, encode_msgpack, i64_to_space_seq, internal_not_committed,
         now_unix_ms, unavailable_retryable,
     },
-    config::{BlobBackendConfig, SqlBackendConfig},
+    config::SqlBackendConfig,
     domain::purge::has_incomplete_pending_purges_tx,
     runtime::{
         CanonicalInner, SqlDriverState, load_space_record_for_update_opt, require_command_end_tx,
     },
     schema::manifest::{
-        CANONICAL_SCHEMA_VERSION, CANONICAL_TABLES, LogicalColKind, TableSpec, checksum_tables,
-        manifest_checksum,
+        CANONICAL_SCHEMA_VERSION, CANONICAL_TABLES, LogicalColKind, TableSpec, manifest_checksum,
     },
     sql_exec::BackendConn,
     wal::BackupWalPinGuard,
@@ -167,8 +166,51 @@ fn decode_witness_json(raw: &str) -> Result<BackupWitness, PortError> {
 
 pub(crate) fn register_cleanup_task(inner: &CanonicalInner, handle: tokio::task::JoinHandle<()>) {
     let mut guard = inner.backup_cleanups.lock().expect("backup cleanups mutex");
+    if inner
+        .backup_cleanups_closed
+        .load(std::sync::atomic::Ordering::SeqCst)
+    {
+        handle.abort();
+        return;
+    }
     guard.retain(|h| !h.is_finished());
     guard.push(handle);
+}
+
+pub(crate) fn spawn_cleanup_task_if_open<F>(inner: &CanonicalInner, future: F) -> bool
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    let mut guard = inner.backup_cleanups.lock().expect("backup cleanups mutex");
+    if inner
+        .backup_cleanups_closed
+        .load(std::sync::atomic::Ordering::SeqCst)
+        || inner.backup_shutdown.is_cancelled()
+    {
+        return false;
+    }
+    guard.retain(|h| !h.is_finished());
+    guard.push(inner.backup_executor.spawn(future));
+    true
+}
+
+/// Like `spawn_cleanup_task_if_open`, but permits registering cleanup for already-committed
+/// work (such as undelivered chat leases or backup holds) until `drain_shutdown` closes
+/// the cleanup admission queue.
+pub(crate) fn spawn_cleanup_task_unless_closed<F>(inner: &CanonicalInner, future: F) -> bool
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    let mut guard = inner.backup_cleanups.lock().expect("backup cleanups mutex");
+    if inner
+        .backup_cleanups_closed
+        .load(std::sync::atomic::Ordering::SeqCst)
+    {
+        return false;
+    }
+    guard.retain(|h| !h.is_finished());
+    guard.push(inner.backup_executor.spawn(future));
+    true
 }
 
 fn resolve_spool_dir(inner: &CanonicalInner) -> Result<PathBuf, PortError> {
@@ -182,10 +224,9 @@ fn resolve_spool_dir(inner: &CanonicalInner) -> Result<PathBuf, PortError> {
         return Ok(custom);
     }
 
-    let dir = match (&inner.config.sql, &inner.config.blobs) {
-        (SqlBackendConfig::Sqlite { data_root, .. }, _) => data_root.staging().join("backups"),
-        (_, BlobBackendConfig::Local { data_root }) => data_root.staging().join("backups"),
-        _ => std::env::temp_dir().join(format!(
+    let dir = match &inner.config.sql {
+        SqlBackendConfig::Sqlite { data_root, .. } => data_root.staging().join("backups"),
+        SqlBackendConfig::Postgres { .. } => std::env::temp_dir().join(format!(
             "notarium-backup-spool-{}",
             inner.config.installation_id.as_str()
         )),
@@ -296,6 +337,12 @@ async fn wait_for_phase<T>(
     shutdown: &Cancellation,
     operation: impl std::future::Future<Output = Result<T, PortError>>,
 ) -> Result<T, PortError> {
+    if shutdown.is_cancelled() {
+        return Err(cancelled_not_committed(
+            "backup_shutdown",
+            "backup shutting down",
+        ));
+    }
     if cancellation.is_cancelled() {
         return Err(cancelled_not_committed(
             "backup_cancelled",
@@ -306,6 +353,7 @@ async fn wait_for_phase<T>(
         return Err(DomainError::validation(ValidationReason::BudgetExceeded).into());
     }
     tokio::select! {
+        biased;
         () = shutdown.cancelled() => Err(cancelled_not_committed("backup_shutdown", "backup shutting down")),
         () = cancellation.cancelled() => Err(cancelled_not_committed("backup_cancelled", "backup cancelled")),
         result = tokio::time::timeout(remaining, operation) => result.map_err(|_| DomainError::validation(ValidationReason::BudgetExceeded))?,
@@ -564,6 +612,7 @@ impl SqliteBackupWorkerHandle {
     fn spawn(
         src_path: PathBuf,
         tmp_path: PathBuf,
+        backup_shutdown: Cancellation,
         finished: tokio::sync::oneshot::Sender<()>,
     ) -> Result<Self, PortError> {
         // Pre-create private `0600` destination file before opening SQLite on it.
@@ -581,7 +630,14 @@ impl SqliteBackupWorkerHandle {
             .name("notarium-sqlite-backup".to_owned())
             .spawn(move || {
                 let _finished = finished;
-                sqlite_backup_worker_loop(src_path, tmp_cl, cancel_cl, init_tx, cmd_rx);
+                sqlite_backup_worker_loop(
+                    src_path,
+                    tmp_cl,
+                    cancel_cl,
+                    backup_shutdown,
+                    init_tx,
+                    cmd_rx,
+                );
             })
             .map_err(|err| {
                 remove_tmp_artifacts_best_effort(&tmp_path);
@@ -692,6 +748,7 @@ fn sqlite_backup_worker_loop(
     src_path: PathBuf,
     tmp_path: PathBuf,
     cancel_flag: Arc<AtomicBool>,
+    backup_shutdown: Cancellation,
     init_tx: mpsc::SyncSender<Result<rusqlite::InterruptHandle, PortError>>,
     cmd_rx: mpsc::Receiver<SqliteWorkerCmd>,
 ) {
@@ -766,9 +823,13 @@ fn sqlite_backup_worker_loop(
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
         } else {
-            match cmd_rx.recv() {
+            if backup_shutdown.is_cancelled() {
+                break;
+            }
+            match cmd_rx.recv_timeout(Duration::from_millis(5)) {
                 Ok(cmd) => cmd,
-                Err(_) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
         };
         match cmd {
@@ -1131,8 +1192,12 @@ fn run_sqlite_spool_on_owner_thread(
         )
         .map_err(|err| internal_not_committed("sqlite_verify_progress", err.to_string()))?;
         // Holds protect source CAS objects until the backup owner releases them.
-        // Normalize the private copy before hashing and publishing its single database file.
-        dst.execute_batch("PRAGMA journal_mode = DELETE; DELETE FROM backup_holds;")
+        // Normalize the private copy before hashing and publishing its single database file,
+        // and clear `open_session_id` so opening a backup copy against a live CAS can never
+        // match an active open session's `.inflight` markers.
+        dst.execute_batch(
+            "PRAGMA journal_mode = DELETE; DELETE FROM backup_holds; UPDATE schema_meta SET open_session_id = NULL WHERE singleton_id = 1;",
+        )
             .map_err(|err| {
                 internal_not_committed("sqlite_backup_clear_source_holds", err.to_string())
             })?;
@@ -2003,82 +2068,31 @@ async fn sleep_async_interruptible(
     Ok(())
 }
 
-#[cfg(test)]
-#[test]
-fn historical_spool_shapes_match_their_published_manifests() {
-    for version in [6, 7] {
-        let observed = checksum_tables(version, spool_tables(version));
-        assert!(crate::schema::migrate::recognized_predecessor(
-            i64::from(version),
-            observed.as_bytes()
-        ));
+fn verified_spool_tables(
+    version: u32,
+    digest: ContentDigest,
+) -> Result<impl Iterator<Item = TableSpec> + Clone, PortError> {
+    if version != CANONICAL_SCHEMA_VERSION {
+        return Err(DomainError::validation(ValidationReason::InvalidState).into());
     }
+    if digest != manifest_checksum() {
+        return Err(DomainError::validation(ValidationReason::InvalidDigest).into());
+    }
+    Ok(CANONICAL_TABLES.iter().copied())
 }
 
-fn spool_tables(schema_version: u32) -> impl Iterator<Item = TableSpec> + Clone {
-    CANONICAL_TABLES
-        .iter()
-        .copied()
-        .filter_map(move |mut table| {
-            if schema_version == 7 && table.name == "chat_entry_note_refs" {
-                table.columns = &table.columns[..6];
-                table.indexes = &["idx_chat_entry_note_refs_target"];
-            }
-            if schema_version < 7 {
-                match table.name {
-                    "projection_rank_anchors"
-                    | "projection_rank_anchor_rows"
-                    | "chat_entry_note_refs" => return None,
-                    "folder_aliases" => table.indexes = &["idx_folder_aliases_lookup"],
-                    "note_aliases" => {
-                        table.indexes = &[
-                            "idx_note_aliases_slug_lookup",
-                            "idx_note_aliases_title_lookup",
-                            "idx_note_aliases_target",
-                        ];
-                    }
-                    "revisions" => {
-                        table.indexes = &[
-                            "idx_revisions_entity_vis_seq",
-                            "idx_revisions_agent_run",
-                            "idx_revisions_parent_rev",
-                        ];
-                    }
-                    "chat_entries" => {
-                        table.indexes = &["idx_chat_entries_parent", "idx_chat_entries_compaction"];
-                    }
-                    _ => {}
-                }
-            }
-            if schema_version < 5 && table.name == "command_receipts" {
-                table.indexes = &["idx_command_receipts_expires"];
-            }
-            if schema_version < 5 && table.name == "payload_owners" {
-                table.primary_key = &["space_id", "payload_kind", "payload_id", "note_id"];
-                table.indexes = &[];
-            }
-            if schema_version < 4 && table.name == "blob_references" {
-                table.indexes = &["idx_blob_references_non_note_owner"];
-            }
-            if schema_version < 3 {
-                match table.name {
-                    "collab_checkpoints" => return None,
-                    "backup_holds" => table.columns = &table.columns[..8],
-                    _ => {}
-                }
-            }
-            if schema_version == 1 {
-                match table.name {
-                    "account_catalog_receipts" => return None,
-                    "chat_pending_inputs" => {
-                        // Version 2 appended ext_space_tainted after consumed_entry_seq.
-                        table.columns = &table.columns[..13];
-                    }
-                    _ => {}
-                }
-            }
-            Some(table)
-        })
+#[cfg(test)]
+#[test]
+fn spool_table_verification_accepts_only_v1_manifest() {
+    let digest = manifest_checksum();
+    let tables: Vec<_> = verified_spool_tables(CANONICAL_SCHEMA_VERSION, digest)
+        .unwrap()
+        .collect();
+    assert_eq!(tables.len(), CANONICAL_TABLES.len());
+    assert!(verified_spool_tables(CANONICAL_SCHEMA_VERSION + 1, digest).is_err());
+    assert!(verified_spool_tables(0, digest).is_err());
+    let bad = ContentDigest::from_bytes([0xff; 32]);
+    assert!(verified_spool_tables(CANONICAL_SCHEMA_VERSION, bad).is_err());
 }
 
 /// Materializes a verified canonical spool for offline inspection within the default budget.
@@ -2150,27 +2164,10 @@ pub fn decode_postgres_spool_v1_bounded(
     let mut u32_buf = [0u8; 4];
     reader.read_exact_body(&mut u32_buf, body_limit)?;
     let schema_version = u32::from_be_bytes(u32_buf);
-    let expected_tables = spool_tables(schema_version);
-    let expected_checksum = match schema_version {
-        CANONICAL_SCHEMA_VERSION => manifest_checksum(),
-        1..=7 => {
-            let digest = checksum_tables(schema_version, expected_tables.clone());
-            if !crate::schema::migrate::recognized_predecessor(
-                i64::from(schema_version),
-                digest.as_bytes(),
-            ) {
-                return Err(DomainError::validation(ValidationReason::InvalidDigest).into());
-            }
-            digest
-        }
-        _ => return Err(DomainError::validation(ValidationReason::InvalidState).into()),
-    };
     let mut checksum_buf = [0u8; 32];
     reader.read_exact_body(&mut checksum_buf, body_limit)?;
     let observed_checksum = ContentDigest::from_bytes(checksum_buf);
-    if observed_checksum != expected_checksum {
-        return Err(DomainError::validation(ValidationReason::InvalidDigest).into());
-    }
+    let expected_tables = verified_spool_tables(schema_version, observed_checksum)?;
 
     reader.read_exact_body(&mut u32_buf, body_limit)?;
     let witness_len = u32::from_be_bytes(u32_buf) as usize;
@@ -2765,7 +2762,10 @@ impl CanonicalBackupSnapshot {
                 .as_mut()
                 .ok_or_else(|| DomainError::validation(ValidationReason::InvalidState))?;
             lease.begin_publication();
+            #[cfg(feature = "test-support")]
             let step_delay_us = self.store.inner.backup_step_delay_us.load(Ordering::SeqCst);
+            #[cfg(not(feature = "test-support"))]
+            let step_delay_us = 0u64;
 
             let (encoding, rel_name, bytes, digest, stats) = match pinned {
                 PinnedSnapshotDriver::Sqlite {
@@ -2790,12 +2790,20 @@ impl CanonicalBackupSnapshot {
                             DomainError::validation(ValidationReason::BudgetExceeded).into()
                         );
                     }
+                    let abort_flag_cl = Arc::clone(&abort_flag);
                     let abort_notify_cl = abort_notify;
                     let caller_cancel_cl = cancellation.clone();
 
                     let watcher = tokio::spawn(async move {
                         loop {
+                            let abort_notified = abort_notify_cl.notified();
+                            tokio::pin!(abort_notified);
+                            abort_notified.as_mut().enable();
                             if cancel_bridge_stop_cl.load(Ordering::SeqCst) {
+                                break;
+                            }
+                            if abort_flag_cl.load(Ordering::Acquire) {
+                                interrupt_cl.interrupt();
                                 break;
                             }
                             if caller_cancel_cl.is_cancelled() {
@@ -2804,7 +2812,7 @@ impl CanonicalBackupSnapshot {
                                 break;
                             }
                             tokio::select! {
-                                _ = abort_notify_cl.notified() => {
+                                _ = abort_notified => {
                                     interrupt_cl.interrupt();
                                     break;
                                 }
@@ -3087,14 +3095,28 @@ impl PreparedBackup for CanonicalPreparedBackup {
             let abandoned = Cancellation::default();
             let _cancel_on_drop = CancelOnDrop(abandoned.clone());
             let worker = self.store.inner.backup_executor.spawn(async move {
+                let _aux_guard = tokio::select! {
+                    biased;
+                    () = store.inner.backup_shutdown.cancelled() => {
+                        return Err(cancelled_not_committed("backup_shutdown", "backup shutting down"));
+                    }
+                    () = caller.cancelled() => {
+                        return Err(cancelled_not_committed("backup_cancelled", "backup cancelled"));
+                    }
+                    () = abandoned.cancelled() => {
+                        return Err(cancelled_not_committed("backup_hold_abandoned", "hold acquisition dropped"));
+                    }
+                    guard = store.inner.backup_hold_workers.read() => guard,
+                };
                 let generation = mint_artifact_id()?;
                 let stop = async {
                     tokio::select! {
+                        biased;
+                        () = store.inner.backup_shutdown.cancelled() => cancelled_not_committed("backup_shutdown", "backup shutting down"),
                         () = tokio::time::sleep_until(deadline) =>
                             DomainError::validation(ValidationReason::BudgetExceeded).into(),
                         () = caller.cancelled() => cancelled_not_committed("backup_cancelled", "backup cancelled"),
                         () = abandoned.cancelled() => cancelled_not_committed("backup_hold_abandoned", "hold acquisition dropped"),
-                        () = store.inner.backup_shutdown.cancelled() => cancelled_not_committed("backup_shutdown", "backup shutting down"),
                     }
                 };
                 let (owner, witness) = acquire_owned_hold(&store, &backup_id, &generation, deadline, stop).await?;
@@ -3112,15 +3134,36 @@ impl PreparedBackup for CanonicalPreparedBackup {
                     finished,
                 };
                 let inner = Arc::clone(&store.inner);
-                let cleanup = inner.backup_executor.spawn(async move {
+                let cleanup_store = store.clone();
+                let cleanup_backup_id = backup_id.clone();
+                let cleanup_proof = proof.clone();
+                let registered = spawn_cleanup_task_unless_closed(&inner, async move {
                     tokio::select! {
-                        () = proof.release.cancelled() => {},
-                        () = store.inner.backup_shutdown.cancelled() => {},
+                        () = cleanup_proof.release.cancelled() => {},
+                        () = cleanup_store.inner.backup_shutdown.cancelled() => {},
                     }
-                    proof.release.cancel();
-                    let _drained = proof.copying.write().await;
-                    let mut owner = proof.owner.lock().await.take().expect("hold owns session");
+                    cleanup_proof.release.cancel();
+                    let _drained = cleanup_proof.copying.write().await;
+                    let mut owner = cleanup_proof
+                        .owner
+                        .lock()
+                        .await
+                        .take()
+                        .expect("hold owns session");
                     let result = delete_backup_hold_rows(
+                        &cleanup_store,
+                        &mut owner,
+                        &cleanup_backup_id,
+                        &cleanup_proof.generation,
+                        held_count,
+                    )
+                    .await;
+                    drop(owner);
+                    let _ = done.send(result);
+                });
+                if !registered {
+                    let mut owner = proof.owner.lock().await.take().expect("hold owns session");
+                    let _ = delete_backup_hold_rows(
                         &store,
                         &mut owner,
                         &backup_id,
@@ -3128,10 +3171,11 @@ impl PreparedBackup for CanonicalPreparedBackup {
                         held_count,
                     )
                     .await;
-                    drop(owner);
-                    let _ = done.send(result);
-                });
-                register_cleanup_task(&inner, cleanup);
+                    return Err(cancelled_not_committed(
+                        "backup_shutdown",
+                        "backup shutting down",
+                    ));
+                }
                 Ok::<_, PortError>(hold)
             });
             let hold = worker
@@ -3167,7 +3211,7 @@ impl PreparedBackup for CanonicalPreparedBackup {
                 &self.caller_cancel,
                 &self.store.inner.backup_shutdown,
                 async {
-                    let guard = self.store.inner.writer()?.acquire_safe_point().await;
+                    let guard = self.store.inner.writer_safe_point().await?;
                     let mut barrier = match &mut drv {
                         PreparedBackendDriver::Postgres(pg) => pg.barrier.take(),
                         PreparedBackendDriver::Sqlite(_) => None,
@@ -3293,20 +3337,27 @@ impl CanonicalStore {
                 // A cancelled preparation can leave native initialization in flight.
                 // Track the thread through its last database and staging-file access.
                 let (finished, completion) = tokio::sync::oneshot::channel();
-                register_cleanup_task(
-                    &store.inner,
-                    store.inner.backup_executor.spawn(async move {
-                        let _ = completion.await;
-                    }),
-                );
+                if !spawn_cleanup_task_if_open(&store.inner, async move {
+                    let _ = completion.await;
+                }) {
+                    return Err(cancelled_not_committed(
+                        "backup_shutdown",
+                        "backup shutting down",
+                    ));
+                }
+                let worker_shutdown = store.inner.backup_shutdown.clone();
                 wait_for_phase(
                     remaining,
                     &ctx.budget.cancellation,
                     &store.inner.backup_shutdown,
                     async move {
                         tokio::task::spawn_blocking(move || {
-                            let worker =
-                                SqliteBackupWorkerHandle::spawn(src_path, tmp_path, finished)?;
+                            let worker = SqliteBackupWorkerHandle::spawn(
+                                src_path,
+                                tmp_path,
+                                worker_shutdown,
+                                finished,
+                            )?;
                             Ok((PreparedBackendDriver::Sqlite(worker), artifact_lease))
                         })
                         .await
@@ -3934,142 +3985,181 @@ async fn apply_restore_cursor_tx(
     target: &ChangeCursor,
     next_epoch: LeaseEpoch,
 ) -> Result<bool, PortError> {
+    use crate::schema::manifest::{CANONICAL_TABLES, HistoryIncarnationPolicy};
+
     let next_epoch_i64 = next_epoch.get() as i64;
     let sid = target.scope.space_id.as_str();
     let new_inc = target.scope.incarnation.as_bytes().as_slice();
 
     let mut rebound_retirements = false;
-    let history_scoped_tables = [
-        "revisions",
-        "revision_purge_fences",
-        "blob_retirements",
-        "change_commands",
-        "change_log",
-        "agent_run_heads",
-        "board_move_history",
-        "chat_threads",
-        "pending_purges",
-        "projection_rank_anchors",
-    ];
 
-    match tx {
-        BackendConn::Sqlite(conn) => {
-            sqlx::query("DELETE FROM command_receipts WHERE space_id = ?")
-                .bind(sid)
-                .execute(&mut **conn)
-                .await
-                .map_err(|err| {
-                    internal_not_committed("sqlite_restore_clear_receipts", err.to_string())
-                })?;
-
-            sqlx::query(
-                "DELETE FROM payload_owners
-                 WHERE space_id = ? AND payload_kind = 'command_receipt'",
-            )
-            .bind(sid)
-            .execute(&mut **conn)
-            .await
-            .map_err(|err| {
-                internal_not_committed("sqlite_restore_clear_receipt_owners", err.to_string())
-            })?;
-
-            sqlx::query(
-                "DELETE FROM change_payloads
-                 WHERE space_id = ? AND codec = 'receipt_detail_v1'",
-            )
-            .bind(sid)
-            .execute(&mut **conn)
-            .await
-            .map_err(|err| {
-                internal_not_committed("sqlite_restore_clear_receipt_payloads", err.to_string())
-            })?;
-
-            for table in history_scoped_tables {
-                let result = sqlx::query(sqlx::AssertSqlSafe(format!(
-                    "UPDATE {table} SET history_incarnation = ? WHERE space_id = ?"
-                )))
-                .bind(new_inc)
-                .bind(sid)
-                .execute(&mut **conn)
-                .await
-                .map_err(|err| {
-                    internal_not_committed("sqlite_restore_rebind_inc", err.to_string())
-                })?;
-                if table == "blob_retirements" {
-                    rebound_retirements = result.rows_affected() > 0;
-                }
+    for table in CANONICAL_TABLES {
+        match table.history_incarnation {
+            HistoryIncarnationPolicy::None => {}
+            HistoryIncarnationPolicy::MustBeEmptyOnRestore => {
+                // Verified hold-free by `prepare_restore_cursor_tx` prior to rotation.
             }
-
-            sqlx::query(
-                "UPDATE spaces
-                 SET history_incarnation = ?, active_epoch = ?
-                 WHERE space_id = ?",
-            )
-            .bind(new_inc)
-            .bind(next_epoch_i64)
-            .bind(sid)
-            .execute(&mut **conn)
-            .await
-            .map_err(|err| {
-                internal_not_committed("sqlite_restore_update_space", err.to_string())
-            })?;
+            HistoryIncarnationPolicy::DeleteOnRestore => match tx {
+                BackendConn::Sqlite(conn) => {
+                    sqlx::query(sqlx::AssertSqlSafe(format!(
+                        "DELETE FROM {} WHERE space_id = ?",
+                        table.name
+                    )))
+                    .bind(sid)
+                    .execute(&mut **conn)
+                    .await
+                    .map_err(|err| {
+                        internal_not_committed("sqlite_restore_clear_receipts", err.to_string())
+                    })?;
+                    if table.name == "command_receipts" {
+                        sqlx::query(
+                            "DELETE FROM payload_owners
+                             WHERE space_id = ? AND payload_kind = 'command_receipt'",
+                        )
+                        .bind(sid)
+                        .execute(&mut **conn)
+                        .await
+                        .map_err(|err| {
+                            internal_not_committed(
+                                "sqlite_restore_clear_receipt_owners",
+                                err.to_string(),
+                            )
+                        })?;
+                        sqlx::query(
+                            "DELETE FROM change_payloads
+                             WHERE space_id = ? AND codec = 'receipt_detail_v1'",
+                        )
+                        .bind(sid)
+                        .execute(&mut **conn)
+                        .await
+                        .map_err(|err| {
+                            internal_not_committed(
+                                "sqlite_restore_clear_receipt_payloads",
+                                err.to_string(),
+                            )
+                        })?;
+                    }
+                }
+                BackendConn::Postgres(conn) => {
+                    sqlx::query(sqlx::AssertSqlSafe(format!(
+                        "DELETE FROM {} WHERE space_id = $1",
+                        table.name
+                    )))
+                    .bind(sid)
+                    .execute(&mut **conn)
+                    .await
+                    .map_err(|err| {
+                        internal_not_committed("pg_restore_clear_receipts", err.to_string())
+                    })?;
+                    if table.name == "command_receipts" {
+                        sqlx::query(
+                            "DELETE FROM payload_owners
+                             WHERE space_id = $1 AND payload_kind = 'command_receipt'",
+                        )
+                        .bind(sid)
+                        .execute(&mut **conn)
+                        .await
+                        .map_err(|err| {
+                            internal_not_committed(
+                                "pg_restore_clear_receipt_owners",
+                                err.to_string(),
+                            )
+                        })?;
+                        sqlx::query(
+                            "DELETE FROM change_payloads
+                             WHERE space_id = $1 AND codec = 'receipt_detail_v1'",
+                        )
+                        .bind(sid)
+                        .execute(&mut **conn)
+                        .await
+                        .map_err(|err| {
+                            internal_not_committed(
+                                "pg_restore_clear_receipt_payloads",
+                                err.to_string(),
+                            )
+                        })?;
+                    }
+                }
+            },
+            HistoryIncarnationPolicy::RebindOnRestore => match tx {
+                BackendConn::Sqlite(conn) => {
+                    let result = sqlx::query(sqlx::AssertSqlSafe(format!(
+                        "UPDATE {} SET history_incarnation = ? WHERE space_id = ?",
+                        table.name
+                    )))
+                    .bind(new_inc)
+                    .bind(sid)
+                    .execute(&mut **conn)
+                    .await
+                    .map_err(|err| {
+                        internal_not_committed("sqlite_restore_rebind_inc", err.to_string())
+                    })?;
+                    if table.name == "blob_retirements" {
+                        rebound_retirements |= result.rows_affected() > 0;
+                    }
+                }
+                BackendConn::Postgres(conn) => {
+                    let result = sqlx::query(sqlx::AssertSqlSafe(format!(
+                        "UPDATE {} SET history_incarnation = $1 WHERE space_id = $2",
+                        table.name
+                    )))
+                    .bind(new_inc)
+                    .bind(sid)
+                    .execute(&mut **conn)
+                    .await
+                    .map_err(|err| {
+                        internal_not_committed("pg_restore_rebind_inc", err.to_string())
+                    })?;
+                    if table.name == "blob_retirements" {
+                        rebound_retirements |= result.rows_affected() > 0;
+                    }
+                }
+            },
+            HistoryIncarnationPolicy::SpaceRoot => {
+                // Updated last after all child history tables are rebound.
+            }
         }
-        BackendConn::Postgres(conn) => {
-            sqlx::query("DELETE FROM command_receipts WHERE space_id = $1")
-                .bind(sid)
-                .execute(&mut **conn)
-                .await
-                .map_err(|err| {
-                    internal_not_committed("pg_restore_clear_receipts", err.to_string())
-                })?;
+    }
 
-            sqlx::query(
-                "DELETE FROM payload_owners
-                 WHERE space_id = $1 AND payload_kind = 'command_receipt'",
-            )
-            .bind(sid)
-            .execute(&mut **conn)
-            .await
-            .map_err(|err| {
-                internal_not_committed("pg_restore_clear_receipt_owners", err.to_string())
-            })?;
-
-            sqlx::query(
-                "DELETE FROM change_payloads
-                 WHERE space_id = $1 AND codec = 'receipt_detail_v1'",
-            )
-            .bind(sid)
-            .execute(&mut **conn)
-            .await
-            .map_err(|err| {
-                internal_not_committed("pg_restore_clear_receipt_payloads", err.to_string())
-            })?;
-
-            for table in history_scoped_tables {
-                let result = sqlx::query(sqlx::AssertSqlSafe(format!(
-                    "UPDATE {table} SET history_incarnation = $1 WHERE space_id = $2"
-                )))
-                .bind(new_inc)
-                .bind(sid)
-                .execute(&mut **conn)
-                .await
-                .map_err(|err| internal_not_committed("pg_restore_rebind_inc", err.to_string()))?;
-                if table == "blob_retirements" {
-                    rebound_retirements = result.rows_affected() > 0;
+    for table in CANONICAL_TABLES {
+        if matches!(
+            table.history_incarnation,
+            HistoryIncarnationPolicy::SpaceRoot
+        ) {
+            match tx {
+                BackendConn::Sqlite(conn) => {
+                    sqlx::query(sqlx::AssertSqlSafe(format!(
+                        "UPDATE {}
+                         SET history_incarnation = ?, active_epoch = ?
+                         WHERE space_id = ?",
+                        table.name
+                    )))
+                    .bind(new_inc)
+                    .bind(next_epoch_i64)
+                    .bind(sid)
+                    .execute(&mut **conn)
+                    .await
+                    .map_err(|err| {
+                        internal_not_committed("sqlite_restore_update_space", err.to_string())
+                    })?;
+                }
+                BackendConn::Postgres(conn) => {
+                    sqlx::query(sqlx::AssertSqlSafe(format!(
+                        "UPDATE {}
+                         SET history_incarnation = $1, active_epoch = $2
+                         WHERE space_id = $3",
+                        table.name
+                    )))
+                    .bind(new_inc)
+                    .bind(next_epoch_i64)
+                    .bind(sid)
+                    .execute(&mut **conn)
+                    .await
+                    .map_err(|err| {
+                        internal_not_committed("pg_restore_update_space", err.to_string())
+                    })?;
                 }
             }
-
-            sqlx::query(
-                "UPDATE spaces
-                 SET history_incarnation = $1, active_epoch = $2
-                 WHERE space_id = $3",
-            )
-            .bind(new_inc)
-            .bind(next_epoch_i64)
-            .bind(sid)
-            .execute(&mut **conn)
-            .await
-            .map_err(|err| internal_not_committed("pg_restore_update_space", err.to_string()))?;
         }
     }
 
@@ -4120,8 +4210,7 @@ async fn load_restored_room_fences(
 mod sqlite_sync_tests {
     use super::*;
     use crate::dialect::sqlite::{
-        open_rusqlite_checkpoint_connection, open_rusqlite_writer_connection,
-        open_sqlite_writer_connection,
+        open_rusqlite_checkpoint_connection, open_sqlite_writer_connection,
     };
 
     #[test]
@@ -4204,7 +4293,6 @@ mod sqlite_sync_tests {
         let target = root.join("backup.sqlite");
         std::fs::File::create(&target).unwrap();
         for conn in [
-            open_rusqlite_writer_connection(&path).unwrap(),
             open_rusqlite_checkpoint_connection(&path).unwrap(),
             open_sqlite_backup_destination(&target).unwrap(),
         ] {

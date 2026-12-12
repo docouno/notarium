@@ -1,930 +1,459 @@
-//! Effective ability metadata; immutable package content remains canonical-owned.
-mod mutations;
+//! Per-owner ability mutes and live role validation against canonical skill notes.
 use super::{
     ControlService,
     authority::*,
-    metadata::{digest, hidden},
+    commands::{Command, SavedResult},
+    metadata::hidden,
 };
 use crate::{
     error::invalid,
-    store::{Transaction, lease::OperationBudget, statements::rows, target::*},
+    store::{
+        Transaction,
+        lease::OperationBudget,
+        statements::{execute, rows},
+        target::*,
+    },
 };
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use notarium_core::{
     DomainError,
-    auth::{Cap, SpaceKind},
+    auth::{Cap, PrincipalKind},
     classes::{AbilityKind, DocClass},
     error::{CommitEffect, PortError, ValidationReason},
     ids::*,
-    model::{FolderRef, Lifecycle},
+    model::{FolderRef, Lifecycle, NoteRef},
     ports::{control::*, *},
 };
-use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
-pub(super) fn placement(value: &AbilityPlacement) -> Result<String, PortError> {
-    serde_json::to_string(value).map_err(|_| invalid(ValidationReason::InvalidState))
-}
-pub(super) fn role_placement_matches_project(
-    placement: &AbilityPlacement,
+pub(crate) const ABILITY_MUTES_BY_OWNER_SQLITE_SQL: &str =
+    "SELECT ability_id FROM ability_mutes WHERE owner_id=$1 ORDER BY ability_id LIMIT 4097";
+pub(crate) const ABILITY_MUTES_BY_OWNER_POSTGRES_SQL: &str = "SELECT ability_id FROM v1_control.ability_mutes WHERE owner_id=$1 ORDER BY ability_id LIMIT 4097";
+
+pub(super) fn role_scope_matches_project(
+    scope: &AbilityScope,
     project: Option<&FolderRef>,
 ) -> bool {
-    match placement {
-        AbilityPlacement::OwnedProject(role_project) => project == Some(role_project),
-        AbilityPlacement::OwnedSpace(role_space) => {
+    match scope {
+        AbilityScope::Project(role_project) => project == Some(role_project),
+        AbilityScope::Space(role_space) => {
             project.is_none_or(|active| &active.space_id == role_space)
         }
-        AbilityPlacement::OwnedPersonal(_) | AbilityPlacement::System => true,
+        AbilityScope::Instance | AbilityScope::System => true,
     }
 }
-fn classify_resolution(
-    winner: Option<AbilityDescriptor>,
-    expected_kind: Option<AbilityKind>,
-) -> AbilityResolution {
-    let Some(value) = winner else {
-        return AbilityResolution::Missing;
+
+pub(super) fn role_admitted_by_auth(
+    auth: &notarium_core::auth::EngineAuthContext,
+    reference: &AbilityRef,
+) -> bool {
+    match (&reference.scope, &reference.identity) {
+        (AbilityScope::System, AbilityIdentity::System { name }) => {
+            auth.can_view_system_ability(name)
+        }
+        (AbilityScope::Instance, AbilityIdentity::Note { note }) => {
+            auth.is_instance_space(&note.space_id)
+                && auth
+                    .in_app_provider()
+                    .is_none_or(|iap| iap.primary_classes.contains(&DocClass::Skill))
+                && auth.spaces().get(&note.space_id).is_some_and(|grant| {
+                    grant.read_classes.contains(&DocClass::Skill) && grant.project_root.is_none()
+                })
+        }
+        (AbilityScope::Space(space), AbilityIdentity::Note { note }) => {
+            &note.space_id == space
+                && !auth.is_instance_space(space)
+                && auth.spaces().get(space).is_some_and(|grant| {
+                    grant.read_classes.contains(&DocClass::Skill) && grant.project_root.is_none()
+                })
+        }
+        (AbilityScope::Project(project), AbilityIdentity::Note { note }) => {
+            note.space_id == project.space_id
+                && !auth.is_instance_space(&project.space_id)
+                && auth.spaces().get(&project.space_id).is_some_and(|grant| {
+                    grant.read_classes.contains(&DocClass::Skill)
+                        && grant
+                            .project_root
+                            .as_ref()
+                            .is_none_or(|root| root == &project.folder_id)
+                })
+        }
+        _ => false,
+    }
+}
+
+pub(super) async fn is_ability_muted_db(
+    tx: &mut Transaction,
+    owner: &PrincipalId,
+    identity: &AbilityIdentity,
+) -> Result<bool, PortError> {
+    let key = identity.mute_key();
+    let row = rows!(
+        tx,
+        (i64,),
+        fetch_optional,
+        "SELECT CAST(1 AS BIGINT) FROM ability_mutes WHERE owner_id=$1 AND ability_id=$2",
+        "SELECT CAST(1 AS BIGINT) FROM v1_control.ability_mutes WHERE owner_id=$1 AND ability_id=$2";
+        owner.as_str(),
+        &key
+    )?;
+    Ok(row.is_some())
+}
+
+pub(super) async fn any_ability_muted_db(
+    tx: &mut Transaction,
+    owner: &PrincipalId,
+    identities: &[AbilityIdentity],
+) -> Result<bool, PortError> {
+    if identities.is_empty() {
+        return Ok(false);
+    }
+    if identities.len() == 1 {
+        return is_ability_muted_db(tx, owner, &identities[0]).await;
+    }
+    let mut keys: Vec<String> = identities.iter().map(AbilityIdentity::mute_key).collect();
+    keys.sort();
+    keys.dedup();
+    let found: Option<i64> = match tx {
+        Transaction::Sqlite(conn) => {
+            let encoded = serde_json::to_string(&keys)
+                .map_err(|_| invalid(ValidationReason::InvalidState))?;
+            sqlx::query_scalar(
+                "SELECT CAST(1 AS BIGINT) \
+                 FROM json_each(?2) j \
+                 CROSS JOIN ability_mutes m \
+                 WHERE m.owner_id = ?1 AND m.ability_id = j.value \
+                 LIMIT 1",
+            )
+            .bind(owner.as_str())
+            .bind(&encoded)
+            .fetch_optional(&mut **conn)
+            .await
+            .map_err(crate::error::database_not_committed)?
+        }
+        Transaction::Postgres(conn) => sqlx::query_scalar(
+            "SELECT CAST(1 AS BIGINT) \
+             FROM v1_control.ability_mutes \
+             WHERE owner_id = $1 AND ability_id = ANY($2::text[]) \
+             LIMIT 1",
+        )
+        .bind(owner.as_str())
+        .bind(&keys)
+        .fetch_optional(&mut **conn)
+        .await
+        .map_err(crate::error::database_not_committed)?,
     };
-    if expected_kind.is_some_and(|kind| kind != value.kind) {
-        AbilityResolution::WrongKind
-    } else if !value.enabled {
-        AbilityResolution::Disabled
-    } else if !value.healthy {
-        AbilityResolution::Unhealthy
-    } else {
-        AbilityResolution::Resolved(Box::new(value))
+    Ok(found.is_some())
+}
+
+pub(super) async fn list_ability_mutes_db(
+    tx: &mut Transaction,
+    owner: &PrincipalId,
+) -> Result<BTreeSet<AbilityIdentity>, PortError> {
+    let fetched = rows!(
+        tx,
+        (String,),
+        fetch_all,
+        ABILITY_MUTES_BY_OWNER_SQLITE_SQL,
+        ABILITY_MUTES_BY_OWNER_POSTGRES_SQL;
+        owner.as_str()
+    )?;
+    if fetched.len() > 4096 {
+        return Err(invalid(ValidationReason::BudgetExceeded));
     }
-}
-fn valid_name(value: &str) -> Result<(), PortError> {
-    if value.is_empty() || value.chars().count() > 128 || value.contains('\0') {
-        return Err(invalid(ValidationReason::InvalidQuery));
+    let mut out = BTreeSet::new();
+    for (raw,) in fetched {
+        out.insert(AbilityIdentity::parse_mute_key(&raw)?);
     }
-    Ok(())
+    Ok(out)
 }
-use crate::store::target::AbilityTrailPayload as Trail;
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Cursor {
-    version: u8,
-    scope: ContentDigest,
-    inner: String,
-}
+
 impl ControlService {
-    pub(super) async fn ability_placement(
-        &self,
-        ctx: &AccountContext,
-        value: &AbilityPlacement,
-    ) -> Result<(), PortError> {
-        match value {
-            AbilityPlacement::OwnedPersonal(owner) if owner != ctx.auth().principal() => {
-                Err(DomainError::ResourceNotFound.into())
-            }
-            AbilityPlacement::OwnedSpace(space) => self.catalog_space(ctx, space).await.map(|_| ()),
-            AbilityPlacement::OwnedProject(project) => {
-                self.catalog_project(ctx, project).await.map(|_| ())
-            }
-            _ => Ok(()),
-        }
-    }
-    async fn ability_placement_cached(
-        &self,
-        ctx: &AccountContext,
-        value: &AbilityPlacement,
-        checked_spaces: &mut BTreeSet<SpaceId>,
-        checked_projects: &mut BTreeSet<(SpaceId, FolderId)>,
-    ) -> Result<(), PortError> {
-        match value {
-            AbilityPlacement::OwnedPersonal(owner) if owner != ctx.auth().principal() => {
-                Err(DomainError::ResourceNotFound.into())
-            }
-            AbilityPlacement::OwnedSpace(space) => {
-                if !checked_spaces.contains(space) {
-                    self.catalog_space(ctx, space).await?;
-                    checked_spaces.insert(space.clone());
-                }
-                Ok(())
-            }
-            AbilityPlacement::OwnedProject(project) => {
-                let key = (project.space_id.clone(), project.folder_id.clone());
-                if !checked_projects.contains(&key) {
-                    self.catalog_project(ctx, project).await?;
-                    checked_projects.insert(key);
-                }
-                Ok(())
-            }
-            _ => Ok(()),
-        }
-    }
-    pub(super) async fn raw_ability(
-        &self,
-        ctx: &AccountContext,
-        identity: AbilityIdentity,
-    ) -> Result<AbilityDescriptor, PortError> {
-        let mut spaces = BTreeSet::new();
-        let mut projects = BTreeSet::new();
-        self.raw_ability_uncached(ctx, identity, &mut spaces, &mut projects)
-            .await
-    }
-    async fn raw_ability_uncached(
-        &self,
-        ctx: &AccountContext,
-        identity: AbilityIdentity,
-        checked_spaces: &mut BTreeSet<SpaceId>,
-        checked_projects: &mut BTreeSet<(SpaceId, FolderId)>,
-    ) -> Result<AbilityDescriptor, PortError> {
-        self.ability_placement_cached(ctx, &identity.placement, checked_spaces, checked_projects)
-            .await?;
-        let tip = self
-            .catalog
-            .current_ability(ctx.clone(), identity.clone())
-            .await?;
-        if tip.reference.identity() != identity {
-            return Err(invalid(ValidationReason::InvalidState));
-        }
-        // A package tip may predate a move of its entrypoint. The exact lookup
-        // also checks the placement where this manifest was published.
-        let value = self
-            .catalog
-            .ability(ctx.clone(), tip.reference.clone())
-            .await?;
-        if value.reference != tip.reference {
-            return Err(invalid(ValidationReason::InvalidState));
-        }
-        if valid_name(&value.name).is_err()
-            || value.auxiliary_files.len() > MAX_ABILITY_AUX_FILES
-            || value.auxiliary_files.iter().any(|name| {
-                name.is_empty() || name.len() > MAX_ABILITY_AUX_PATH_BYTES || name.contains('\0')
-            })
-        {
-            return Err(invalid(ValidationReason::InvalidState));
-        }
-        if value.lifecycle != Lifecycle::Active {
-            return Err(DomainError::ResourceNotFound.into());
-        }
-        if identity.placement != AbilityPlacement::System {
-            let note = self.catalog_note(ctx, &value.entrypoint).await?;
-            if note.facts.class != DocClass::Skill
-                || note.facts.ability_package.as_ref() != Some(&identity.id)
-            {
-                return Err(invalid(ValidationReason::InvalidState));
-            }
-            match identity.placement {
-                AbilityPlacement::OwnedSpace(space) if space != value.entrypoint.space_id => {
-                    return Err(invalid(ValidationReason::InvalidState));
-                }
-                AbilityPlacement::OwnedProject(project)
-                    if project.space_id != value.entrypoint.space_id
-                        || !note.facts.ancestor_folders.contains(&project.folder_id) =>
-                {
-                    return Err(invalid(ValidationReason::InvalidState));
-                }
-                AbilityPlacement::OwnedPersonal(_)
-                    if note.facts.space.kind != SpaceKind::Personal =>
-                {
-                    return Err(invalid(ValidationReason::InvalidState));
-                }
-                _ => (),
-            }
-        }
-        Ok(value)
-    }
-    async fn raw_ability_cached(
-        &self,
-        ctx: &AccountContext,
-        identity: AbilityIdentity,
-        checked_spaces: &mut BTreeSet<SpaceId>,
-        checked_projects: &mut BTreeSet<(SpaceId, FolderId)>,
-        cache: &mut BTreeMap<(String, AbilityId), Option<AbilityDescriptor>>,
-    ) -> Result<Option<AbilityDescriptor>, PortError> {
-        let key = (placement(&identity.placement)?, identity.id.clone());
-        if let Some(existing) = cache.get(&key) {
-            return Ok(existing.clone());
-        }
-        let resolved = match self
-            .raw_ability_uncached(ctx, identity, checked_spaces, checked_projects)
-            .await
-        {
-            Ok(value) => Some(value),
-            Err(error) if hidden(&error) => None,
-            Err(error) => return Err(error),
-        };
-        cache.insert(key, resolved.clone());
-        Ok(resolved)
-    }
-    pub(super) async fn overlay(
-        &self,
-        tx: &mut Transaction,
-        ctx: &AccountContext,
-        mut value: AbilityDescriptor,
-        project: Option<&FolderRef>,
-    ) -> Result<AbilityDescriptor, PortError> {
-        let key = placement(&value.reference.placement)?;
-        let id = value.reference.id.as_str();
-        let availability = rows!(tx,AbilityAvailabilityRow,fetch_optional,"SELECT * FROM ability_availability WHERE placement=$1 AND ability_id=$2","SELECT * FROM v1_control.ability_availability WHERE placement=$1 AND ability_id=$2";&key,id)?;
-        if let Some(row) = availability {
-            value.enabled &= row.enabled == 1;
-            if row.mode == "selected-projects" {
-                let selected = if let Some(project) = project {
-                    rows!(tx,AbilityProjectBindingsRow,fetch_optional,"SELECT * FROM ability_project_bindings WHERE placement=$1 AND ability_id=$2 AND target_space=$3 AND project_id=$4","SELECT * FROM v1_control.ability_project_bindings WHERE placement=$1 AND ability_id=$2 AND target_space=$3 AND project_id=$4";&key,id,project.space_id.as_str(),project.folder_id.as_str())?.is_some()
-                } else {
-                    false
-                };
-                value.enabled &= selected;
-            } else if row.mode != "all-projects" {
-                return Err(invalid(ValidationReason::InvalidState));
-            }
-        }
-        let preference = rows!(tx,AbilityPreferencesRow,fetch_optional,"SELECT * FROM ability_preferences WHERE owner_id=$1 AND placement=$2 AND ability_id=$3","SELECT * FROM v1_control.ability_preferences WHERE owner_id=$1 AND placement=$2 AND ability_id=$3";ctx.auth().principal().as_str(),&key,id)?;
-        if let Some(row) = preference {
-            value.enabled &= row.enabled == 1;
-        }
-        Ok(value)
-    }
-    async fn select_overlaid_winner(
-        &self,
-        tx: &mut Transaction,
-        ctx: &AccountContext,
-        project: Option<&FolderRef>,
-        candidates: Vec<AbilityDescriptor>,
-    ) -> Result<Option<AbilityDescriptor>, PortError> {
-        let mut winner: Option<AbilityDescriptor> = None;
-        let mut ambiguous = false;
-        for current in candidates {
-            let candidate = self.overlay(tx, ctx, current, project).await?;
-            if let Some(previous) = &winner {
-                let level = candidate
-                    .reference
-                    .placement
-                    .precedence()
-                    .cmp(&previous.reference.placement.precedence());
-                if level.is_gt() {
-                    continue;
-                }
-                if level.is_eq() {
-                    if candidate.reference.identity() != previous.reference.identity() {
-                        ambiguous = true;
-                    }
-                    continue;
-                }
-            }
-            winner = Some(candidate);
-            ambiguous = false;
-        }
-        if ambiguous {
-            return Err(invalid(ValidationReason::InvalidState));
-        }
-        Ok(winner)
-    }
     pub(super) async fn check_active_role_catalog(
         &self,
         ctx: &AccountContext,
-        role: &AbilityRef,
-        followed: Result<(AbilityRef, Vec<AbilityPlacement>), PortError>,
+        reference: &AbilityRef,
         project: Option<&FolderRef>,
-    ) -> Result<Option<AbilityDescriptor>, PortError> {
-        if !role_placement_matches_project(&role.placement, project) {
-            return Ok(None);
-        }
-        let (final_ref, visited) = match followed {
-            Ok(pair) => pair,
-            Err(error) if hidden(&error) => return Ok(None),
-            Err(error) => return Err(error),
-        };
-        if final_ref != *role {
-            return Ok(None);
-        }
-        for item in &visited {
-            match self.ability_placement(ctx, item).await {
-                Ok(()) => (),
-                Err(error) if hidden(&error) => return Ok(None),
-                Err(error) => return Err(error),
-            }
-        }
-        let raw = match self.raw_ability(ctx, role.identity()).await {
-            Ok(raw) => raw,
-            Err(error) if hidden(&error) => return Ok(None),
-            Err(error) => return Err(error),
-        };
-        if raw.reference != *role || raw.kind != AbilityKind::Role || !raw.healthy {
-            return Ok(None);
-        }
-        Ok(Some(raw))
-    }
-    pub(super) async fn current_role_db_only(
-        &self,
-        tx: &mut Transaction,
-        ctx: &AccountContext,
-        raw: AbilityDescriptor,
-        project: Option<&FolderRef>,
-    ) -> Result<bool, PortError> {
-        if !role_placement_matches_project(&raw.reference.placement, project) {
-            return Ok(false);
-        }
-        if self
-            .follow_ability_db(tx, ctx, raw.reference.clone())
-            .await?
-            != raw.reference
+    ) -> Result<Option<AbilitySummary>, PortError> {
+        if !role_admitted_by_auth(ctx.auth(), reference)
+            || !role_scope_matches_project(&reference.scope, project)
         {
-            return Ok(false);
+            return Ok(None);
         }
-        if raw.kind != AbilityKind::Role || !raw.healthy {
-            return Ok(false);
-        }
-        Ok(self.overlay(tx, ctx, raw, project).await?.enabled)
-    }
-    pub(super) async fn follow_ability_db(
-        &self,
-        tx: &mut Transaction,
-        ctx: &AccountContext,
-        reference: AbilityRef,
-    ) -> Result<AbilityRef, PortError> {
-        self.follow_ability_chain_db(tx, ctx, reference)
+        let summary = match self
+            .catalog
+            .ability_summary(ctx.clone(), reference.identity.clone())
             .await
-            .map(|(final_ref, _)| final_ref)
-    }
-    pub(super) async fn follow_ability_chain_db(
-        &self,
-        tx: &mut Transaction,
-        ctx: &AccountContext,
-        mut reference: AbilityRef,
-    ) -> Result<(AbilityRef, Vec<AbilityPlacement>), PortError> {
-        let mut visited = Vec::with_capacity(17);
-        let mut placements = Vec::with_capacity(17);
-        for hop in 0..=16 {
-            match &reference.placement {
-                AbilityPlacement::OwnedPersonal(owner) if owner != ctx.auth().principal() => {
-                    return Err(DomainError::ResourceNotFound.into());
-                }
-                AbilityPlacement::OwnedSpace(space) if !ctx.auth().spaces().contains_key(space) => {
-                    return Err(DomainError::ResourceNotFound.into());
-                }
-                AbilityPlacement::OwnedProject(project)
-                    if !ctx.auth().spaces().contains_key(&project.space_id) =>
-                {
-                    return Err(DomainError::ResourceNotFound.into());
-                }
-                _ => (),
-            }
-            let key = placement(&reference.placement)?;
-            let identity = (key.clone(), reference.id.clone());
-            if visited.contains(&identity) {
-                return Err(invalid(ValidationReason::InvalidState));
-            }
-            visited.push(identity);
-            placements.push(reference.placement.clone());
-            let row = rows!(tx,AbilityPlacementTrailRow,fetch_optional,"SELECT * FROM ability_placement_trail WHERE source_placement=$1 AND ability_id=$2","SELECT * FROM v1_control.ability_placement_trail WHERE source_placement=$1 AND ability_id=$2";&key,reference.id.as_str())?;
-            let Some(row) = row else {
-                return Ok((reference, placements));
-            };
-            let trail: Trail = serde_json::from_str(&row.manifest_ref)
-                .map_err(|_| invalid(ValidationReason::InvalidState))?;
-            if trail.source != reference {
-                return Ok((reference, placements));
-            }
-            if hop == 16 {
-                return Err(invalid(ValidationReason::InvalidState));
-            }
-            if placement(&trail.destination.placement)? != row.destination_placement
-                || trail.destination.id.as_str() != row.destination_id
-            {
-                return Err(invalid(ValidationReason::InvalidState));
-            }
-            reference = trail.destination;
-        }
-        Err(invalid(ValidationReason::InvalidState))
-    }
-    pub async fn resolve_ability(
-        &self,
-        ctx: AccountContext,
-        request: AbilitySelection,
-    ) -> Result<AbilityResolution, PortError> {
-        if let AbilitySelection::Name { name, .. } = &request {
-            valid_name(name)?;
-        }
-        let budget = OperationBudget::new(ctx.budget.clone());
-        let (mut rtx, auth) = self
-            .open_revalidated_read(&budget, &ctx.budget.request, ctx.auth())
-            .await?;
-        let current = AccountContext::new(auth, budget.context(ctx.budget.request.clone()));
-        match request {
-            AbilitySelection::Exact { reference, project } => {
-                let followed = budget
-                    .run(
-                        self.follow_ability_chain_db(rtx.inner_mut(), &current, reference),
-                        CommitEffect::NotCommitted,
-                    )
-                    .await;
-                budget.run(rtx.finish(), CommitEffect::NotCommitted).await?;
-                let (value, effective_project) = match budget
-                    .run(
-                        async {
-                            if let Some(project) = &project {
-                                match self.catalog_project(&current, project).await {
-                                    Ok(_) => (),
-                                    Err(error) if hidden(&error) => {
-                                        return Ok(Err(AbilityResolution::OutOfScope));
-                                    }
-                                    Err(error) => return Err(error),
-                                }
-                            }
-                            let (reference, visited) = match followed {
-                                Ok(pair) => pair,
-                                Err(error) if hidden(&error) => {
-                                    return Ok(Err(AbilityResolution::OutOfScope));
-                                }
-                                Err(error) => return Err(error),
-                            };
-                            for item in &visited {
-                                match self.ability_placement(&current, item).await {
-                                    Ok(()) => (),
-                                    Err(error) if hidden(&error) => {
-                                        return Ok(Err(AbilityResolution::OutOfScope));
-                                    }
-                                    Err(error) => return Err(error),
-                                }
-                            }
-                            match (&reference.placement, project.as_ref()) {
-                                (AbilityPlacement::OwnedProject(placement), Some(active))
-                                    if placement != active =>
-                                {
-                                    return Ok(Err(AbilityResolution::OutOfScope));
-                                }
-                                (AbilityPlacement::OwnedSpace(space), Some(active))
-                                    if *space != active.space_id =>
-                                {
-                                    return Ok(Err(AbilityResolution::OutOfScope));
-                                }
-                                _ => (),
-                            }
-                            let value = match self.raw_ability(&current, reference.identity()).await
-                            {
-                                Ok(value) => value,
-                                Err(error) if hidden(&error) => {
-                                    return Ok(Err(AbilityResolution::Missing));
-                                }
-                                Err(error) => return Err(error),
-                            };
-                            if value.reference != reference {
-                                return Ok(Err(AbilityResolution::Stale));
-                            }
-                            let effective = match &reference.placement {
-                                AbilityPlacement::OwnedProject(placement) => {
-                                    Some(placement.clone())
-                                }
-                                _ => project,
-                            };
-                            Ok(Ok((value, effective)))
-                        },
-                        CommitEffect::NotCommitted,
-                    )
-                    .await?
-                {
-                    Ok(pair) => pair,
-                    Err(early) => return Ok(early),
-                };
-                let mut rtx = self.store.read(budget.clone()).await?;
-                let overlaid = budget
-                    .run(
-                        self.overlay(rtx.inner_mut(), &current, value, effective_project.as_ref()),
-                        CommitEffect::NotCommitted,
-                    )
-                    .await;
-                budget.run(rtx.finish(), CommitEffect::NotCommitted).await?;
-                Ok(classify_resolution(Some(overlaid?), None))
-            }
-            AbilitySelection::Name {
-                kind,
-                name,
-                project,
-            } => {
-                budget.run(rtx.finish(), CommitEffect::NotCommitted).await?;
-                let candidates = budget
-                    .run(
-                        async {
-                            let mut checked_spaces = BTreeSet::new();
-                            let mut checked_projects = BTreeSet::new();
-                            let mut raw_cache = BTreeMap::new();
-                            if let Some(project) = &project {
-                                self.catalog_project(&current, project).await?;
-                                checked_projects
-                                    .insert((project.space_id.clone(), project.folder_id.clone()));
-                                checked_spaces.insert(project.space_id.clone());
-                            }
-                            let page = self
-                                .catalog
-                                .abilities(
-                                    current.clone(),
-                                    AbilityQuery {
-                                        page: ControlPageRequest::new(200, None)?,
-                                        project: project.clone(),
-                                        kind: None,
-                                        name: Some(name.clone()),
-                                        authoring: false,
-                                    },
-                                )
-                                .await?;
-                            if page.items.len() > 200 || page.continuation.is_some() {
-                                return Err(invalid(ValidationReason::BudgetExceeded));
-                            }
-                            let mut verified = Vec::new();
-                            for candidate in page.items {
-                                if candidate.name != name {
-                                    return Err(invalid(ValidationReason::InvalidState));
-                                }
-                                if !role_placement_matches_project(
-                                    &candidate.reference.placement,
-                                    project.as_ref(),
-                                ) {
-                                    continue;
-                                }
-                                let Some(actual) = self
-                                    .raw_ability_cached(
-                                        &current,
-                                        candidate.reference.identity(),
-                                        &mut checked_spaces,
-                                        &mut checked_projects,
-                                        &mut raw_cache,
-                                    )
-                                    .await?
-                                else {
-                                    continue;
-                                };
-                                if actual.reference != candidate.reference {
-                                    continue;
-                                }
-                                if actual.name != name {
-                                    return Err(invalid(ValidationReason::InvalidState));
-                                }
-                                verified.push(actual);
-                            }
-                            Ok(verified)
-                        },
-                        CommitEffect::NotCommitted,
-                    )
-                    .await?;
-                if candidates.is_empty() {
-                    return Ok(AbilityResolution::Missing);
-                }
-                let mut rtx = self.store.read(budget.clone()).await?;
-                let winner = budget
-                    .run(
-                        self.select_overlaid_winner(
-                            rtx.inner_mut(),
-                            &current,
-                            project.as_ref(),
-                            candidates,
-                        ),
-                        CommitEffect::NotCommitted,
-                    )
-                    .await;
-                budget.run(rtx.finish(), CommitEffect::NotCommitted).await?;
-                Ok(classify_resolution(winner?, Some(kind)))
-            }
-        }
-    }
-    pub async fn get_ability(
-        &self,
-        ctx: AccountContext,
-        reference: AbilityRef,
-        project: Option<FolderRef>,
-    ) -> Result<AbilityDescriptor, PortError> {
-        match self
-            .resolve_ability(ctx, AbilitySelection::Exact { reference, project })
-            .await?
         {
-            AbilityResolution::Resolved(value) => Ok(*value),
-            _ => Err(DomainError::ResourceNotFound.into()),
+            Ok(summary) => summary,
+            Err(error) if hidden(&error) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if summary.reference == *reference
+            && summary.kind == AbilityKind::Role
+            && summary.lifecycle == Lifecycle::Active
+            && summary.healthy
+        {
+            Ok(Some(summary))
+        } else {
+            Ok(None)
         }
     }
-    async fn ability_scope(
-        &self,
-        tx: &mut Transaction,
-        ctx: &AccountContext,
-        query: &AbilityQuery,
-    ) -> Result<ContentDigest, PortError> {
-        let owner = user_read(tx, ctx.auth().principal().as_str()).await?;
-        let mut revisions = Vec::with_capacity(ctx.auth().spaces().len());
-        for space in ctx.auth().spaces().keys() {
-            revisions.push((
-                space,
-                super::spaces::admission(tx, space, false).await?.revision,
-            ));
-        }
-        digest(
-            ctx.auth(),
-            (
-                "abilities",
-                owner.metadata_revision,
-                revisions,
-                &query.project,
-                query.kind,
-                &query.name,
-                query.authoring,
-            ),
-        )
-    }
-    pub async fn discover_abilities(
+}
+
+fn authorize_ability_mute_target(
+    auth: &notarium_core::auth::EngineAuthContext,
+    ability: &AbilityIdentity,
+) -> Result<(), PortError> {
+    Ok(auth.authorize_ability_mute(ability)?)
+}
+
+impl ControlService {
+    pub async fn list_ability_mutes(
         &self,
         ctx: AccountContext,
-        query: AbilityQuery,
-    ) -> Result<ControlPage<AbilityDescriptor>, PortError> {
-        if let Some(name) = &query.name {
-            valid_name(name)?;
-        }
+    ) -> Result<BTreeSet<AbilityIdentity>, PortError> {
         let budget = OperationBudget::new(ctx.budget.clone());
         let (mut rtx, auth) = self
             .open_revalidated_read(&budget, &ctx.budget.request, ctx.auth())
             .await?;
-        if query.authoring && !auth.has_cap(Cap::AbilityWrite) {
-            let _ = rtx.finish().await;
-            return Err(DomainError::AbilityWriteForbidden.into());
-        }
-        let current = AccountContext::new(auth, budget.context(ctx.budget.request.clone()));
-        let scope_result = budget
+        let result = budget
             .run(
-                self.ability_scope(rtx.inner_mut(), &current, &query),
+                list_ability_mutes_db(rtx.inner_mut(), auth.principal()),
                 CommitEffect::NotCommitted,
             )
             .await;
         budget.run(rtx.finish(), CommitEffect::NotCommitted).await?;
-        let scope = scope_result?;
-        let (page_candidates, by_name_candidates, continuation) = budget
-            .run(
-                async {
-                    let mut checked_spaces = BTreeSet::new();
-                    let mut checked_projects = BTreeSet::new();
-                    let mut raw_cache = BTreeMap::new();
-                    if let Some(project) = &query.project {
-                        self.catalog_project(&current, project).await?;
-                        checked_projects
-                            .insert((project.space_id.clone(), project.folder_id.clone()));
-                        checked_spaces.insert(project.space_id.clone());
-                    }
-                    let inner = query
-                        .page
-                        .continuation()
-                        .map(|value| {
-                            let cursor: Cursor = serde_json::from_str(value)
-                                .map_err(|_| invalid(ValidationReason::InvalidQuery))?;
-                            if cursor.version != 1 || cursor.scope != scope {
-                                return Err(invalid(ValidationReason::CursorStale));
-                            }
-                            let bytes = URL_SAFE_NO_PAD
-                                .decode(cursor.inner)
-                                .map_err(|_| invalid(ValidationReason::InvalidQuery))?;
-                            if bytes.is_empty() || bytes.len() > 2048 {
-                                return Err(invalid(ValidationReason::InvalidLimit));
-                            }
-                            String::from_utf8(bytes)
-                                .map_err(|_| invalid(ValidationReason::InvalidQuery))
-                        })
-                        .transpose()?;
-                    let raw = self
-                        .catalog
-                        .abilities(
-                            current.clone(),
-                            AbilityQuery {
-                                page: ControlPageRequest::new(query.page.limit(), inner.clone())?,
-                                ..query.clone()
-                            },
+        let mut mutes = result?;
+        let is_keeper = matches!(auth.kind(), PrincipalKind::Keeper(_));
+        let provider_allows_instance_skill = auth
+            .in_app_provider()
+            .is_none_or(|iap| iap.primary_classes.contains(&DocClass::Skill));
+        mutes.retain(|id| match id {
+            AbilityIdentity::Note { note } => {
+                auth.spaces()
+                    .get(&note.space_id)
+                    .is_some_and(|g| g.read_classes.contains(&DocClass::Skill))
+                    && (!auth.is_instance_space(&note.space_id) || provider_allows_instance_skill)
+                    && (!is_keeper || auth.readonly_abilities().contains(note))
+            }
+            AbilityIdentity::System { name } => auth.can_view_system_ability(name),
+        });
+        let pinned_notes: Vec<NoteRef> = mutes
+            .iter()
+            .filter_map(|id| match id {
+                AbilityIdentity::Note { note }
+                    if auth
+                        .spaces()
+                        .get(&note.space_id)
+                        .is_some_and(|g| g.project_root.is_some()) =>
+                {
+                    Some(note.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        if !pinned_notes.is_empty() {
+            let current = AccountContext::new(auth.clone(), budget.context(ctx.budget.request));
+            let mut visible = BTreeSet::new();
+            for chunk in pinned_notes.chunks(200) {
+                visible.extend(
+                    budget
+                        .run(
+                            self.catalog_visible_notes_batch(&current, chunk.to_vec()),
+                            CommitEffect::NotCommitted,
                         )
-                        .await?;
-                    if raw.items.len() > usize::from(query.page.limit())
-                        || raw.continuation.as_ref().is_some_and(|value| {
-                            value.is_empty() || value.len() > 2048 || Some(value) == inner.as_ref()
-                        })
-                    {
-                        return Err(invalid(ValidationReason::InvalidState));
-                    }
-                    let complete_unfiltered_page =
-                        inner.is_none() && raw.continuation.is_none() && query.kind.is_none();
-                    let mut page_candidates = Vec::with_capacity(raw.items.len());
-                    for candidate in raw.items {
-                        if query.kind.is_some_and(|kind| kind != candidate.kind)
-                            || query
-                                .name
-                                .as_ref()
-                                .is_some_and(|name| name != &candidate.name)
-                        {
-                            return Err(invalid(ValidationReason::InvalidState));
-                        }
-                        if !role_placement_matches_project(
-                            &candidate.reference.placement,
-                            query.project.as_ref(),
-                        ) {
-                            continue;
-                        }
-                        let Some(value) = self
-                            .raw_ability_cached(
-                                &current,
-                                candidate.reference.identity(),
-                                &mut checked_spaces,
-                                &mut checked_projects,
-                                &mut raw_cache,
-                            )
-                            .await?
-                        else {
-                            continue;
-                        };
-                        if value.reference != candidate.reference {
-                            continue;
-                        }
-                        page_candidates.push(value);
-                    }
-                    let mut by_name_candidates: BTreeMap<String, Vec<AbilityDescriptor>> =
-                        BTreeMap::new();
-                    if !query.authoring && !page_candidates.is_empty() {
-                        if complete_unfiltered_page {
-                            for candidate in &page_candidates {
-                                by_name_candidates
-                                    .entry(candidate.name.clone())
-                                    .or_default()
-                                    .push(candidate.clone());
-                            }
-                        } else {
-                            let page_names: BTreeSet<String> =
-                                page_candidates.iter().map(|c| c.name.clone()).collect();
-                            let mut bulk_complete = false;
-                            if page_names.len() > 1 {
-                                let all = self
-                                    .catalog
-                                    .abilities(
-                                        current.clone(),
-                                        AbilityQuery {
-                                            page: ControlPageRequest::new(200, None)?,
-                                            project: query.project.clone(),
-                                            kind: None,
-                                            name: query.name.clone(),
-                                            authoring: false,
-                                        },
-                                    )
-                                    .await?;
-                                if all.items.len() <= 200 && all.continuation.is_none() {
-                                    bulk_complete = true;
-                                    for candidate in all.items {
-                                        if !page_names.contains(&candidate.name) {
-                                            continue;
-                                        }
-                                        if !role_placement_matches_project(
-                                            &candidate.reference.placement,
-                                            query.project.as_ref(),
-                                        ) {
-                                            continue;
-                                        }
-                                        let Some(actual) = self
-                                            .raw_ability_cached(
-                                                &current,
-                                                candidate.reference.identity(),
-                                                &mut checked_spaces,
-                                                &mut checked_projects,
-                                                &mut raw_cache,
-                                            )
-                                            .await?
-                                        else {
-                                            continue;
-                                        };
-                                        if actual.reference != candidate.reference {
-                                            continue;
-                                        }
-                                        if actual.name != candidate.name {
-                                            return Err(invalid(ValidationReason::InvalidState));
-                                        }
-                                        by_name_candidates
-                                            .entry(actual.name.clone())
-                                            .or_default()
-                                            .push(actual);
-                                    }
-                                }
-                            }
-                            if !bulk_complete {
-                                for item in &page_candidates {
-                                    if by_name_candidates.contains_key(&item.name) {
-                                        continue;
-                                    }
-                                    let page = self
-                                        .catalog
-                                        .abilities(
-                                            current.clone(),
-                                            AbilityQuery {
-                                                page: ControlPageRequest::new(200, None)?,
-                                                project: query.project.clone(),
-                                                kind: None,
-                                                name: Some(item.name.clone()),
-                                                authoring: false,
-                                            },
-                                        )
-                                        .await?;
-                                    if page.items.len() > 200 || page.continuation.is_some() {
-                                        return Err(invalid(ValidationReason::BudgetExceeded));
-                                    }
-                                    let mut group = Vec::new();
-                                    for candidate in page.items {
-                                        if candidate.name != item.name {
-                                            return Err(invalid(ValidationReason::InvalidState));
-                                        }
-                                        if !role_placement_matches_project(
-                                            &candidate.reference.placement,
-                                            query.project.as_ref(),
-                                        ) {
-                                            continue;
-                                        }
-                                        let Some(actual) = self
-                                            .raw_ability_cached(
-                                                &current,
-                                                candidate.reference.identity(),
-                                                &mut checked_spaces,
-                                                &mut checked_projects,
-                                                &mut raw_cache,
-                                            )
-                                            .await?
-                                        else {
-                                            continue;
-                                        };
-                                        if actual.reference != candidate.reference {
-                                            continue;
-                                        }
-                                        if actual.name != item.name {
-                                            return Err(invalid(ValidationReason::InvalidState));
-                                        }
-                                        group.push(actual);
-                                    }
-                                    by_name_candidates.insert(item.name.clone(), group);
-                                }
-                            }
-                        }
-                    }
-                    let continuation = raw
-                        .continuation
-                        .map(|inner| {
-                            serde_json::to_string(&Cursor {
-                                version: 1,
-                                scope,
-                                inner: URL_SAFE_NO_PAD.encode(inner),
-                            })
-                            .map_err(|_| invalid(ValidationReason::InvalidState))
-                        })
-                        .transpose()?;
-                    ControlPageRequest::new(query.page.limit(), continuation.clone())?;
-                    Ok((page_candidates, by_name_candidates, continuation))
-                },
-                CommitEffect::NotCommitted,
-            )
-            .await?;
-        if page_candidates.is_empty() {
-            return Ok(ControlPage {
-                items: Vec::new(),
-                continuation,
+                        .await?,
+                );
+            }
+            mutes.retain(|id| match id {
+                AbilityIdentity::Note { note }
+                    if auth
+                        .spaces()
+                        .get(&note.space_id)
+                        .is_some_and(|g| g.project_root.is_some()) =>
+                {
+                    visible.contains(note)
+                }
+                _ => true,
             });
         }
-        let mut rtx = self.store.read(budget.clone()).await?;
-        let items = budget
+        Ok(mutes)
+    }
+
+    pub async fn set_ability_mute(
+        &self,
+        ctx: AccountContext,
+        request: AccountMutation<SetAbilityMute>,
+    ) -> Result<ControlCommit<SetAbilityMute>, PortError> {
+        let input = request.input;
+        if let AbilityIdentity::System { name } = &input.ability
+            && !AbilityIdentity::validate_system_name(name)
+        {
+            return Err(invalid(ValidationReason::InvalidQuery));
+        }
+        if !(ctx.auth().human_management() || ctx.auth().has_cap(Cap::AbilityWrite)) {
+            return Err(DomainError::AbilityWriteForbidden.into());
+        }
+        if ctx.auth().taint().is_tainted() {
+            return Err(DomainError::CrossSpaceTainted.into());
+        }
+        let command = Command::new(request.identity, "set-ability-mute", &input)?;
+        command.require(ctx.auth().principal(), ctx.auth().principal())?;
+        let budget = OperationBudget::new(ctx.budget.clone());
+        let mut ability_pin: Option<Box<dyn ScheduleAbilityLease>> = None;
+        if let Some(expected) = &input.expected_revision {
+            let (mut rtx, auth) = self
+                .open_revalidated_read(&budget, &ctx.budget.request, ctx.auth())
+                .await?;
+            let replayed = budget
+                .run(
+                    async {
+                        authorize_ability_mute_target(&auth, &input.ability)?;
+                        let _owner = user_read(rtx.inner_mut(), auth.principal().as_str()).await?;
+                        command.replay::<SetAbilityMute>(rtx.inner_mut()).await
+                    },
+                    CommitEffect::NotCommitted,
+                )
+                .await;
+            let finish = budget.run(rtx.finish(), CommitEffect::NotCommitted).await;
+            let replayed = replayed?;
+            finish?;
+            if let Some((revision, saved)) = replayed {
+                return Ok(ControlCommit {
+                    revision,
+                    value: saved.value,
+                });
+            }
+            let catalog_ctx = AccountContext::new(auth, budget.context(ctx.budget.request.clone()));
+            match &input.ability {
+                AbilityIdentity::Note { note } => {
+                    ability_pin = Some(
+                        self.catalog
+                            .pin_ability_revision(catalog_ctx, note.clone(), expected.clone())
+                            .await?,
+                    );
+                }
+                AbilityIdentity::System { .. } => {
+                    let summary = self
+                        .catalog
+                        .ability_summary(catalog_ctx, input.ability.clone())
+                        .await?;
+                    if &summary.reference.revision != expected {
+                        return Err(DomainError::RevisionConflict {
+                            current: summary.reference.revision,
+                            lineage: None,
+                        }
+                        .into());
+                    }
+                }
+            }
+        }
+        let write_budget =
+            budget.clamped_to_pin(ability_pin.as_deref().and_then(|pin| pin.pin_deadline()));
+        let mut tx = match self.store.write(write_budget.clone()).await {
+            Ok(tx) => tx,
+            Err(err) => {
+                if let Some(mut pin) = ability_pin {
+                    let _ = pin.close().await;
+                }
+                return Err(err);
+            }
+        };
+        if let Some(pin) = ability_pin {
+            tx.hold_schedule_pin(pin);
+        }
+        let mute_res = write_budget
             .run(
                 async {
-                    let mut items = Vec::new();
-                    if query.authoring {
-                        for value in page_candidates {
-                            items.push(
-                                self.overlay(
-                                    rtx.inner_mut(),
-                                    &current,
-                                    value,
-                                    query.project.as_ref(),
-                                )
-                                .await?,
-                            );
-                        }
-                    } else {
-                        let mut winners: BTreeMap<String, Option<AbilityDescriptor>> =
-                            BTreeMap::new();
-                        for (name, candidates) in by_name_candidates {
-                            let winner = self
-                                .select_overlaid_winner(
-                                    rtx.inner_mut(),
-                                    &current,
-                                    query.project.as_ref(),
-                                    candidates,
-                                )
-                                .await?;
-                            winners.insert(name, winner.filter(|w| w.enabled && w.healthy));
-                        }
-                        for candidate in page_candidates {
-                            if let Some(winner) =
-                                winners.get(&candidate.name).and_then(Clone::clone)
-                                && winner.kind == candidate.kind
-                                && winner.reference == candidate.reference
-                            {
-                                items.push(winner);
+                    let auth = self.revalidate(tx.inner_mut(), ctx.auth()).await?;
+                    authorize_ability_mute_target(&auth, &input.ability)?;
+                    let owner = user(tx.inner_mut(), auth.principal().as_str()).await?;
+                    if let Some((revision, saved)) =
+                        command.replay::<SetAbilityMute>(tx.inner_mut()).await?
+                    {
+                        return Ok((revision, saved));
+                    }
+                    if command.identity.expected != ControlRevision::ZERO {
+                        expect_revision(&owner, command.identity.expected)?;
+                    }
+                    let now = self.clock.now_ms()?;
+                    let key = input.ability.mute_key();
+                    if input.muted {
+                        let exists: Option<(i64,)> = rows!(
+                            tx.inner_mut(),
+                            (i64,),
+                            fetch_optional,
+                            "SELECT 1 FROM ability_mutes WHERE owner_id=$1 AND ability_id=$2",
+                            "SELECT 1::BIGINT FROM v1_control.ability_mutes WHERE owner_id=$1 AND ability_id=$2";
+                            &owner.user_id,
+                            &key
+                        )?;
+                        if exists.is_none() {
+                            let count: (i64,) = rows!(
+                                tx.inner_mut(),
+                                (i64,),
+                                fetch_one,
+                                "SELECT count(*) FROM (SELECT 1 FROM ability_mutes WHERE owner_id=$1 LIMIT 4096)",
+                                "SELECT count(*)::BIGINT FROM (SELECT 1 FROM v1_control.ability_mutes WHERE owner_id=$1 LIMIT 4096) existing";
+                                &owner.user_id
+                            )?;
+                            if count.0 >= 4096 {
+                                return Err(invalid(ValidationReason::BudgetExceeded));
                             }
                         }
+                        let record = TargetRecord::from(AbilityMutesRow {
+                            owner_id: owner.user_id.clone(),
+                            ability_id: key.clone(),
+                            muted_at: now,
+                        });
+                        record.validate()?;
+                        execute!(
+                            tx.inner_mut(),
+                            "INSERT INTO ability_mutes(owner_id,ability_id,muted_at) VALUES($1,$2,$3) ON CONFLICT(owner_id,ability_id) DO UPDATE SET muted_at=excluded.muted_at",
+                            "INSERT INTO v1_control.ability_mutes(owner_id,ability_id,muted_at) VALUES($1,$2,$3) ON CONFLICT(owner_id,ability_id) DO UPDATE SET muted_at=excluded.muted_at";
+                            &owner.user_id,
+                            &key,
+                            now
+                        )?;
+                    } else {
+                        execute!(
+                            tx.inner_mut(),
+                            "DELETE FROM ability_mutes WHERE owner_id=$1 AND ability_id=$2",
+                            "DELETE FROM v1_control.ability_mutes WHERE owner_id=$1 AND ability_id=$2";
+                            &owner.user_id,
+                            &key
+                        )?;
                     }
-                    Ok::<_, PortError>(items)
+                    let next_rev = next(owner.revision)?;
+                    execute!(
+                        tx.inner_mut(),
+                        "UPDATE users SET revision=$1 WHERE user_id=$2",
+                        "UPDATE v1_control.users SET revision=$1 WHERE user_id=$2";
+                        next_rev,
+                        &owner.user_id
+                    )?;
+                    let revision = ControlRevision::new(next_rev as u64)?;
+                    let saved = SavedResult {
+                        value: input,
+                        events: vec![],
+                    };
+                    command.save(tx.inner_mut(), revision, &saved, now).await?;
+                    Ok((revision, saved))
                 },
                 CommitEffect::NotCommitted,
             )
             .await;
-        budget.run(rtx.finish(), CommitEffect::NotCommitted).await?;
-        Ok(ControlPage {
-            items: items?,
-            continuation,
+        let (revision, saved) = match mute_res {
+            Ok(values) => values,
+            Err(err) => {
+                write_budget.rollback_tx(tx).await;
+                return Err(err);
+            }
+        };
+        write_budget.commit_tx(tx).await?;
+        Ok(ControlCommit {
+            revision,
+            value: saved.value,
         })
     }
 }

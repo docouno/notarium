@@ -1,5 +1,5 @@
 use super::*;
-use crate::{CanonicalConfig, CanonicalRuntime};
+use crate::{CanonicalConfig, CanonicalRuntime, domain::common::CommandDeadline};
 use notarium_core::{
     epoch::DataRoot,
     ids::{InstallationId, RequestId},
@@ -131,7 +131,6 @@ async fn cancelled_post_cannot_interrupt_the_next_checkout() {
     let first = pool.with_read_conn_and_post(
         wal,
         Some(&first_budget),
-        true,
         |_| Ok(()),
         move |_| {
             entered_post.send(()).unwrap();
@@ -208,7 +207,6 @@ fn worker_queue_and_post_use_the_caller_deadline() {
         let read = pool.with_read_conn_and_post(
             wal,
             Some(&budget),
-            true,
             |conn| {
                 conn.query_row("SELECT 17", [], |row| row.get::<_, i64>(0))
                     .map_err(|err| map_interrupt_or_internal(err, "queued_read"))
@@ -238,7 +236,6 @@ fn worker_queue_and_post_use_the_caller_deadline() {
         let read = pool.with_read_conn_and_post(
             wal,
             Some(&short_budget),
-            true,
             |_| Ok(()),
             move |_| {
                 post_entered.send(()).unwrap();
@@ -390,5 +387,262 @@ async fn native_sqlite_shutdown_releases_waiters_without_a_checkout() {
     drop(reserved);
     assert!(matches!(read.await, Err(PortError::Unavailable(_))));
     assert_eq!(wal.telemetry().active_readers, 0);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn multi_thread_fast_read_interrupt_cancels_slow_query() {
+    let (store, runtime, _, path) = fixture().await;
+    let cancel = Cancellation::default();
+    let budget = CallBudget {
+        request: RequestId::from_bytes([0x88; 16]),
+        cancellation: cancel.clone(),
+        remaining: Duration::from_secs(10),
+    };
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let inner = Arc::clone(&store.inner);
+    let reader = tokio::spawn(async move {
+        let SqlDriverState::Sqlite { fast_read_pool, .. } = &inner.sql else {
+            unreachable!()
+        };
+        let wal = inner.wal_coord.get().unwrap();
+        fast_read_pool
+            .with_read_conn(wal, Some(&budget), move |conn| {
+                let _ = started_tx.send(());
+                // Heavy recursive SQL query that runs until sqlite3_interrupt triggers.
+                let mut stmt = conn
+                    .prepare("WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n < 50000000) SELECT count(*) FROM r")
+                    .map_err(|e| internal_not_committed("prep", e.to_string()))?;
+                let _: i64 = stmt
+                    .query_row([], |r| r.get(0))
+                    .map_err(|e| map_interrupt_or_internal(e, "slow_query"))?;
+                Ok(())
+            })
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(2), started_rx)
+        .await
+        .expect("query started on blocking pool")
+        .unwrap();
+    cancel.cancel();
+    let outcome = tokio::time::timeout(Duration::from_secs(2), reader)
+        .await
+        .expect("multi-thread SqliteFastReadPool must interrupt query promptly")
+        .unwrap();
+    assert!(
+        matches!(outcome, Err(PortError::Cancelled(_))),
+        "cancelled fast read must return PortError::Cancelled, got {outcome:?}"
+    );
+    let wal = store.inner.wal_coord.get().unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+    while wal.telemetry().active_readers != 0 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        wal.telemetry().active_readers,
+        0,
+        "interrupted blocking reader must release its WAL reader gate promptly"
+    );
+    runtime.shutdown().await.unwrap();
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn small_note_eager_cas_read_after_checkout_release_respects_shutdown_without_taint() {
+    use crate::CreateSpaceSpec;
+    use notarium_core::{
+        auth::{ChatAudience, EngineAuthContext, SpaceGrant, SpaceRole, VerifiedHuman},
+        ids::{AgentRunId, CommandKey, GrantId, SpaceSeq},
+        ports::{CreateNote, Mutation, NoteWritePort, Preconditions},
+        receipt::CommandIdentity,
+    };
+
+    let (store, runtime, _, path) = fixture().await;
+    let owner = PrincipalId::from_bytes([0xA1; 16]);
+    let primary_space_id = SpaceId::from_bytes([0xA2; 16]);
+    let primary_scope = store
+        .create_space(CreateSpaceSpec {
+            space_id: primary_space_id.clone(),
+            incarnation: HistoryIncarnation::from_bytes([0xA2; 16]),
+            root_folder_id: FolderId::from_bytes([0xA2; 16]),
+            slug: "eager-cas-primary".to_owned(),
+            kind: SpaceKind::Personal,
+            owner: owner.clone(),
+            active_epoch: LeaseEpoch::new(1).unwrap(),
+            initial_last_seq: SpaceSeq::ZERO,
+            created_at: None,
+        })
+        .await
+        .unwrap()
+        .scope;
+    let foreign_space_id = SpaceId::from_bytes([0xA3; 16]);
+    let foreign_root = FolderId::from_bytes([0xA3; 16]);
+    let foreign_scope = store
+        .create_space(CreateSpaceSpec {
+            space_id: foreign_space_id.clone(),
+            incarnation: HistoryIncarnation::from_bytes([0xA3; 16]),
+            root_folder_id: foreign_root.clone(),
+            slug: "eager-cas-foreign".to_owned(),
+            kind: SpaceKind::Shared,
+            owner: owner.clone(),
+            active_epoch: LeaseEpoch::new(1).unwrap(),
+            initial_last_seq: SpaceSeq::ZERO,
+            created_at: None,
+        })
+        .await
+        .unwrap()
+        .scope;
+    let full_grants = BTreeMap::from([
+        (
+            primary_space_id.clone(),
+            SpaceGrant {
+                role: SpaceRole::Owner,
+                read_classes: DocClass::all(),
+                write_classes: DocClass::all(),
+                project_root: None,
+            },
+        ),
+        (
+            foreign_space_id.clone(),
+            SpaceGrant {
+                role: SpaceRole::Owner,
+                read_classes: DocClass::all(),
+                write_classes: DocClass::all(),
+                project_root: None,
+            },
+        ),
+    ]);
+    let human = EngineAuthContext::for_human(VerifiedHuman::attest(
+        owner.clone(),
+        GrantId::from_bytes([0xA4; 16]),
+        full_grants.clone(),
+        true,
+    ));
+    let note_id = NoteId::from_bytes([0xA5; 16]);
+    let small_carrier = "---\ntitle: Small Eager Note\n---\n# Small Eager Note\nhello\n";
+    assert!(small_carrier.len() <= 64 * 1024);
+    store
+        .create_note(
+            SpaceContext::new(human.clone(), foreign_scope.clone(), budget()).unwrap(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: foreign_scope.clone(),
+                    actor: owner.clone(),
+                    key: CommandKey::from_bytes([0xA6; 16]),
+                    hash: ContentDigest::from_bytes([0xA6; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: CreateNote {
+                    note: note_id.clone(),
+                    class: DocClass::UserDoc,
+                    parent: Some(foreign_root),
+                    slug: "small-eager-note".to_owned(),
+                    carrier: small_carrier.to_owned(),
+                    folder_page: false,
+                },
+            },
+        )
+        .await
+        .unwrap();
+
+    // Baseline: an agent run pinned to `primary_space_id` reading `foreign_space_id`
+    // commits non-zero external-space taint on a normal fast-path `get_note`.
+    let baseline_auth = human
+        .for_agent_run(
+            AgentRunId::from_bytes([0xA7; 16]),
+            primary_scope.space_id.clone(),
+            ChatAudience::Personal,
+            full_grants.clone(),
+        )
+        .unwrap();
+    let baseline_ctx =
+        SpaceContext::new(baseline_auth.clone(), foreign_scope.clone(), budget()).unwrap();
+    let baseline_snap = store
+        .get_note(
+            baseline_ctx,
+            GetNote {
+                note: note_id.clone(),
+                revision: None,
+                causal: CausalBasis::Await(Default::default()),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(baseline_snap.byte_size as usize, small_carrier.len());
+    assert_ne!(
+        baseline_auth.taint().bits(),
+        0,
+        "baseline foreign get_note must commit external taint"
+    );
+
+    // Pause a second `<= 64 KiB` fast-path `get_note` strictly AFTER `drop(checkout)`
+    // and BEFORE eager `FastLocalBlobReadPlan::read_verified_or_not_found()`.
+    let SqlDriverState::Sqlite { fast_read_pool, .. } = &store.inner.sql else {
+        unreachable!()
+    };
+    let (paused_tx, paused_rx) = mpsc::channel();
+    let (resume_tx, resume_rx) = mpsc::channel();
+    fast_read_pool.set_after_checkout_release_hook(move || {
+        paused_tx.send(()).unwrap();
+        let _ = resume_rx.recv_timeout(Duration::from_secs(5));
+    });
+
+    let shutdown_auth = human
+        .for_agent_run(
+            AgentRunId::from_bytes([0xA8; 16]),
+            primary_scope.space_id.clone(),
+            ChatAudience::Personal,
+            full_grants,
+        )
+        .unwrap();
+    let shutdown_ctx =
+        SpaceContext::new(shutdown_auth.clone(), foreign_scope.clone(), budget()).unwrap();
+    let store_reader = store.clone();
+    let note_reader = note_id.clone();
+    let reader = tokio::spawn(async move {
+        store_reader
+            .get_note(
+                shutdown_ctx,
+                GetNote {
+                    note: note_reader,
+                    revision: None,
+                    causal: CausalBasis::Await(Default::default()),
+                },
+            )
+            .await
+    });
+
+    paused_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("get_note must reach post-checkout hook before eager CAS read");
+
+    // Because `checkout` was already released, `runtime.shutdown()` must finish
+    // cleanly without waiting on the paused eager CAS reader, while flipping the
+    // local CAS shutdown gate.
+    tokio::time::timeout(Duration::from_secs(2), runtime.shutdown())
+        .await
+        .expect("runtime.shutdown() must not block after fast-read checkout release")
+        .unwrap();
+
+    resume_tx.send(()).unwrap();
+    let outcome = tokio::time::timeout(Duration::from_secs(2), reader)
+        .await
+        .expect("resumed eager CAS reader must terminate promptly")
+        .unwrap();
+    let expected = unavailable_retryable(
+        "local_cas_shutting_down",
+        "canonical storage is shutting down",
+        Duration::from_millis(50),
+    );
+    assert_eq!(
+        outcome.unwrap_err(),
+        expected,
+        "eager CAS read after shutdown must fail with local_cas_shutting_down"
+    );
+    assert_eq!(
+        shutdown_auth.taint().bits(),
+        0,
+        "transient local_cas_shutting_down failure must not commit external taint"
+    );
     std::fs::remove_dir_all(path).unwrap();
 }

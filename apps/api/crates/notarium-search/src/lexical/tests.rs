@@ -185,6 +185,7 @@ fn note_with_id(
         },
         revision_id,
         ResourceFacts {
+            project: None,
             space: Space {
                 id: scope.space_id.clone(),
                 kind: SpaceKind::Personal,
@@ -193,7 +194,7 @@ fn note_with_id(
             class,
             ancestor_folders: vec![],
             folder_write_locked: false,
-            ability_package: None,
+            note: None,
         },
         Lifecycle::Active,
         source.to_owned(),
@@ -209,7 +210,7 @@ fn lexical_queries_use_morphology_code_and_exact_phrase_positions() {
     let scratch = TestDir::new();
     let snapshot = Snapshot::new([NoteId::from_bytes([1; 16]), NoteId::from_bytes([2; 16])]);
     let index = LexicalIndex::create(&scratch.0).unwrap();
-    assert_eq!(TOKENIZER_VERSION, 2);
+    assert_eq!(TOKENIZER_VERSION, 3);
     assert!(index.schema().get_field("memory_body_prose").is_err());
     assert!(index.schema().get_field("memory_body_exact").is_err());
     for name in ["doc_kind", "doc_class_ord", "parent_folder_ord"] {
@@ -441,10 +442,10 @@ fn overlay_ranking_runs_outside_writer_pool_and_separates_fallback() {
 
         let browse = LexicalIndex::rank_overlay("", &updates, None, true, budget).unwrap();
         assert!(browse.fallback.is_empty());
-        let first = browse.merge(Vec::new(), Vec::new(), 1, 0, true);
+        let first = browse.merge(Vec::new(), Vec::new(), 1, 0, true).hits;
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].key, HitKey::Note(NoteId::from_bytes([1; 16])));
-        let strict_only = ranked.merge(Vec::new(), Vec::new(), 1, 2, false);
+        let strict_only = ranked.merge(Vec::new(), Vec::new(), 1, 2, false).hits;
         assert_eq!(strict_only.len(), 1);
         assert_eq!(
             strict_only[0].key,
@@ -515,7 +516,8 @@ fn receipt_and_indexed_candidates_share_the_same_rrf_window() {
             LexicalIndex::rank_overlay(query, &receipt, Some(&base), browse, budget).unwrap();
         let hits = index
             .search_with_overlay(&base, query, &filter, limit, 1, browse, &overlay)
-            .unwrap();
+            .unwrap()
+            .hits;
         let expected: Vec<_> = (0..expected_len)
             .map(|i| HitKey::Note(ordinal_note_id(i)))
             .collect();
@@ -525,6 +527,26 @@ fn receipt_and_indexed_candidates_share_the_same_rrf_window() {
         );
         before.push(hits);
     }
+    // Before recipient admission, a strict receipt and weaker disk matches
+    // share the same bounded lexical window and keep the strict boundary.
+    let strict_receipt = [Update::Note {
+        content: &docs[0],
+        title: "strongmarker",
+        folder,
+    }];
+    let query = "beta strongmarker absentterm";
+    let overlay =
+        LexicalIndex::rank_overlay(query, &strict_receipt, Some(&base), false, budget).unwrap();
+    let window = index
+        .search_with_overlay(&base, query, &filter, limit, limit, false, &overlay)
+        .unwrap();
+    assert_eq!(window.strict_len, 1);
+    assert_eq!(window.hits.len(), limit);
+    assert_eq!(window.hits[0].key, HitKey::Note(ordinal_note_id(0)));
+    assert_eq!(
+        window.hits[limit - 1].key,
+        HitKey::Note(ordinal_note_id(99))
+    );
     // Note 100 ranks 30th in the vector stream. A spurious 101st lexical
     // vote would put it ahead of the winner of either individual stream.
     let vectors = (200..229)
@@ -1592,4 +1614,112 @@ fn admits_note_skips_vanished_doc_class_and_propagates_not_ready() {
         Err(LexicalError::Domain(DomainError::ValidationFailed { diagnostic }))
             if diagnostic.reason == ValidationReason::NotReady
     ));
+}
+
+#[test]
+fn visible_keeper_log_excludes_space_group_personal_and_sibling_keeper_logs() {
+    use notarium_core::{
+        ids::{ChatThreadId, PrincipalId, ThreadEntrySeq},
+        ports::ChatThreadKind,
+    };
+
+    let scratch = TestDir::new();
+    let snapshot = Snapshot::new([]);
+    let index = LexicalIndex::create(&scratch.0).unwrap();
+    let owner = PrincipalId::from_bytes([0xA1; 16]);
+    let other_owner = PrincipalId::from_bytes([0xA2; 16]);
+    let group_thread = ChatThreadId::from_bytes([0xB1; 16]);
+    let personal_thread = ChatThreadId::from_bytes([0xB2; 16]);
+    let target_keeper_thread = ChatThreadId::from_bytes([0xB3; 16]);
+    let sibling_keeper_thread = ChatThreadId::from_bytes([0xB4; 16]);
+    let other_keeper_thread = ChatThreadId::from_bytes([0xB5; 16]);
+
+    let make_hit = |thread: &ChatThreadId, seq: u64, kind: ChatThreadKind, who: &PrincipalId| {
+        HydratedChatHit {
+            thread: thread.clone(),
+            entry: ThreadEntrySeq::new(seq).unwrap(),
+            kind,
+            project_folder: None,
+            owner: who.clone(),
+            author: who.clone(),
+            text: format!("quantum keeper needle entry {seq}"),
+        }
+    };
+    let hits = [
+        make_hit(&group_thread, 1, ChatThreadKind::SpaceGroup, &owner),
+        make_hit(&group_thread, 2, ChatThreadKind::SpaceGroup, &other_owner),
+        make_hit(&personal_thread, 1, ChatThreadKind::Personal, &owner),
+        make_hit(&target_keeper_thread, 1, ChatThreadKind::KeeperLog, &owner),
+        make_hit(&target_keeper_thread, 2, ChatThreadKind::KeeperLog, &owner),
+        make_hit(&sibling_keeper_thread, 1, ChatThreadKind::KeeperLog, &owner),
+        make_hit(
+            &other_keeper_thread,
+            1,
+            ChatThreadKind::KeeperLog,
+            &other_owner,
+        ),
+    ];
+    let updates: Vec<Update<'_>> = hits
+        .iter()
+        .map(|hit| Update::Chat { hit, folder: None })
+        .collect();
+    index.apply(&WriterPool::default(), &updates).unwrap();
+
+    // KeeperLog visibility admits ONLY entries belonging to `(owner, target_keeper_thread)`.
+    let keeper_filter = LexicalFilter::new(&snapshot, None, None, [], true)
+        .visible_keeper_log(&owner, &target_keeper_thread);
+    let keeper_hits = index
+        .search("quantum", &keeper_filter, 20, 20, false)
+        .unwrap();
+    assert_eq!(keeper_hits.len(), 2);
+    assert!(keeper_hits.iter().all(|h| matches!(
+        &h.key,
+        HitKey::Chat { thread, kind: ChatThreadKind::KeeperLog, .. } if thread == &target_keeper_thread
+    )));
+
+    // Wrong owner for the same KeeperLog thread admits zero hits.
+    let wrong_owner_filter = LexicalFilter::new(&snapshot, None, None, [], true)
+        .visible_keeper_log(&other_owner, &target_keeper_thread);
+    assert!(
+        index
+            .search("quantum", &wrong_owner_filter, 20, 20, false)
+            .unwrap()
+            .is_empty()
+    );
+
+    // Non-existent thread in this Space (e.g. foreign Space) admits zero hits.
+    let missing_thread = ChatThreadId::from_bytes([0xFF; 16]);
+    let foreign_filter = LexicalFilter::new(&snapshot, None, None, [], true)
+        .visible_keeper_log(&owner, &missing_thread);
+    assert!(
+        index
+            .search("quantum", &foreign_filter, 20, 20, false)
+            .unwrap()
+            .is_empty()
+    );
+
+    // SpaceGroupOnly admits ONLY SpaceGroup entries.
+    let group_only = LexicalFilter::new(&snapshot, None, None, [], true);
+    let group_hits = index.search("quantum", &group_only, 20, 20, false).unwrap();
+    assert_eq!(group_hits.len(), 2);
+    assert!(group_hits.iter().all(|h| matches!(
+        &h.key,
+        HitKey::Chat {
+            kind: ChatThreadKind::SpaceGroup,
+            ..
+        }
+    )));
+
+    // SpaceGroupAndOwner admits SpaceGroup + owner's Personal + owner's KeeperLogs (6 total),
+    // excluding other_owner's KeeperLog.
+    let human_filter =
+        LexicalFilter::new(&snapshot, None, None, [], true).visible_chats_for(&owner);
+    let human_hits = index
+        .search("quantum", &human_filter, 20, 20, false)
+        .unwrap();
+    assert_eq!(human_hits.len(), 6);
+    assert!(human_hits.iter().all(|h| !matches!(
+        &h.key,
+        HitKey::Chat { thread, .. } if thread == &other_keeper_thread
+    )));
 }

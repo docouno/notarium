@@ -54,6 +54,48 @@ macro_rules! read_rows {
     }};
 }
 
+// Both reads share a snapshot and the same ordered keyset. Probe only lengths,
+// including one lookahead row, so a large payload never crosses the driver
+// boundary merely to discover the next cursor. Always admit the first row.
+macro_rules! read_sized_page {
+    ($tx:expr, $kind:literal, $ty:ty, $payload:literal, $columns:expr, $keyset:expr,
+        $limit:expr, $($arg:expr),+ $(,)?) => {{
+        const SEED_PAGE_BYTES: i64 = 4 * 1024 * 1024;
+        let sizes = read_rows!(
+            $tx,
+            fetch_all,
+            $kind,
+            (i64,),
+            concat!("SELECT CAST(COALESCE(octet_length(", $payload, "), 0) AS BIGINT) ", $keyset),
+            $($arg,)+
+            i64::from($limit.get()) + 1,
+        )?;
+        let mut bytes = 0;
+        let mut count = 0;
+        for &(size,) in sizes.iter().take(usize::from($limit.get())) {
+            bytes += size;
+            if count > 0 && bytes > SEED_PAGE_BYTES {
+                break;
+            }
+            count += 1;
+        }
+        let rows = if count == 0 {
+            Vec::new()
+        } else {
+            read_rows!(
+                $tx,
+                fetch_all,
+                $kind,
+                $ty,
+                concat!("SELECT ", $columns, " ", $keyset),
+                $($arg,)+
+                count as i64,
+            )?
+        };
+        (rows, count < sizes.len())
+    }};
+}
+
 mod aliases;
 mod children;
 mod delta;
@@ -63,9 +105,11 @@ mod ranks;
 pub use aliases::{
     ProjectionAlias, ProjectionAliasCursor, ProjectionFolderAlias, ProjectionNoteAlias,
 };
-pub use delta::{ProjectionAbility, ProjectionDelta};
+pub use delta::ProjectionDelta;
 pub(crate) use exact::structural_overlay_supported;
 pub use exact::{ProjectionOverlayNote, ProjectionOverlaySelection};
+#[cfg(feature = "test-support")]
+pub use ranks::{PROJECTION_RANKS_BATCH_PG_SQL, PROJECTION_RANKS_BATCH_SQLITE_SQL};
 pub use ranks::{ProjectionRank, ProjectionRankKey};
 
 const PROJECTION_READ_LIMIT: Duration = Duration::from_millis(240);
@@ -250,6 +294,7 @@ impl CanonicalStore {
                         let kind = match kind.as_str() {
                             "personal" => SpaceKind::Personal,
                             "shared" => SpaceKind::Shared,
+                            "instance" => SpaceKind::Instance,
                             _ => return Err(corrupt("invalid Space kind")),
                         };
                         let lifecycle = match lifecycle.as_str() {
@@ -354,22 +399,22 @@ impl CanonicalStore {
                 Box::pin(async move {
                     let scope = scope_for_read;
                     checked_cut(tx, &scope, cutoff).await?;
-                    let mut records = read_rows!(
+                    let (records, more) = read_sized_page!(
                         tx,
-                        fetch_all,
                         "projection_notes_page",
                         NoteRow,
+                        "r.metadata_msgpack",
+                        note_snapshot_columns!(),
                         concat!(
-                            note_snapshot_sql!(),
+                            note_snapshot_from!("h.created_seq"),
                             " h.note_id > $4 ORDER BY h.note_id LIMIT $5"
                         ),
+                        limit,
                         scope.space_id.as_str(),
                         scope.incarnation.as_bytes().as_slice(),
                         cutoff.get() as i64,
                         after.as_ref().map_or("", NoteId::as_str),
-                        usize::from(limit.get()) as i64 + 1,
-                    )?;
-                    let more = truncate_page(&mut records, limit);
+                    );
                     Ok((records, more))
                 })
             })
@@ -648,7 +693,16 @@ pub(crate) async fn schema_at(
     const QUERY: &str = "SELECT s.schema_rev_id, s.schema_note_id,
             s.descriptor_fingerprint, s.descriptor_msgpack
         FROM space_field_schemas s
-        WHERE s.space_id = $1 AND s.visibility_seq <= $2
+        WHERE s.space_id = $1
+          AND s.visibility_seq <= $2
+          AND s.visibility_seq > COALESCE(
+              (SELECT MAX(c.clear_seq)
+               FROM space_schema_clears c
+               WHERE c.space_id = $1
+                 AND c.history_incarnation = $3
+                 AND c.clear_seq <= $2),
+              0
+          )
         ORDER BY s.visibility_seq DESC, s.schema_rev_id DESC LIMIT 1";
     read_rows!(
         tx,
@@ -658,6 +712,7 @@ pub(crate) async fn schema_at(
         QUERY,
         scope.space_id.as_str(),
         cut.get() as i64,
+        scope.incarnation.as_bytes().as_slice(),
     )?
     .map(|(rev, note, fingerprint, descriptor)| {
         Ok(ProjectedSchemaSnapshot {
@@ -677,36 +732,41 @@ pub(crate) async fn schema_at(
 // The correlated probes use canonical's entity/cut indexes. The head maps
 // stable key and creation witnesses while the revisions supply content as of
 // the cut. Ability publishers can change attachment without a note revision.
-macro_rules! note_snapshot_sql {
+macro_rules! note_snapshot_columns {
     () => {
-        note_snapshot_sql!("h.created_seq")
-    };
-    ($created_seq:literal) => {
-        concat!("SELECT h.note_id, h.created_at_sec, CAST(h.created_at_nsec AS BIGINT),
+        "h.note_id, h.created_at_sec, CAST(h.created_at_nsec AS BIGINT),
             r.rev_id, r.visibility_seq, r.created_at_sec, CAST(r.created_at_nsec AS BIGINT),
-            r.content_blake3, r.metadata_msgpack, b.rev_id, b.metadata_msgpack, r.actor_id
-         FROM note_heads h
+            r.content_blake3, r.metadata_msgpack, r.actor_id"
+    };
+}
+
+macro_rules! note_snapshot_from {
+    ($created_seq:literal) => {
+        concat!("FROM note_heads h
          LEFT JOIN revisions r ON r.space_id = h.space_id AND r.rev_id = (
             SELECT x.rev_id FROM revisions x
             WHERE x.space_id = h.space_id AND x.entity_type = 'note'
               AND x.entity_key = h.note_id AND x.visibility_seq <= $3 AND x.history_incarnation = $2
             ORDER BY x.visibility_seq DESC, x.space_seq DESC LIMIT 1
          )
-         LEFT JOIN revisions b ON b.space_id = h.space_id AND b.rev_id = (
-            SELECT x.rev_id FROM ability_packages ap
-            CROSS JOIN revisions x
-            WHERE ap.space_id = h.space_id
-              AND ap.entrypoint_note_id = h.note_id
-              AND ap.lifecycle_state <> 'purged'
-              AND x.space_id = ap.space_id AND x.entity_type = 'ability'
-              AND x.entity_key = ap.ability_id
-              AND x.visibility_seq <= $3 AND x.history_incarnation = $2
-            ORDER BY x.visibility_seq DESC, x.space_seq DESC LIMIT 1
-         )
          WHERE h.space_id = $1 AND ", $created_seq, " <= $3 AND NOT EXISTS (
             SELECT 1 FROM revision_purge_fences p
             WHERE p.space_id = h.space_id AND p.note_id = h.note_id
          ) AND ")
+    };
+}
+
+macro_rules! note_snapshot_sql {
+    () => {
+        note_snapshot_sql!("h.created_seq")
+    };
+    ($created_seq:literal) => {
+        concat!(
+            "SELECT ",
+            note_snapshot_columns!(),
+            " ",
+            note_snapshot_from!($created_seq)
+        )
     };
 }
 
@@ -724,7 +784,8 @@ macro_rules! folder_snapshot_sql {
 }
 
 use folder_snapshot_sql;
-use note_snapshot_sql;
+use note_snapshot_columns;
+use note_snapshot_from;
 
 type NoteRow = (
     String,
@@ -735,8 +796,6 @@ type NoteRow = (
     Option<i64>,
     Option<i64>,
     Option<Vec<u8>>,
-    Option<Vec<u8>>,
-    Option<String>,
     Option<Vec<u8>>,
     Option<String>,
 );
@@ -776,8 +835,6 @@ fn note_from_row(
         updated_nsec,
         digest,
         meta,
-        ability_rev,
-        ability_meta,
         actor,
     ): NoteRow,
 ) -> Result<ProjectionNote, PortError> {
@@ -795,25 +852,7 @@ fn note_from_row(
     if metadata.note_id.as_str() != id || metadata.lifecycle == Lifecycle::Purged {
         return Err(corrupt("note revision identity does not match its head"));
     }
-    metadata.ability_id = if let Some(bytes) = ability_meta {
-        let RevisionMetadataPayload::Ability(ability) =
-            RevisionMetadataEnvelope::decode(&bytes)?.payload
-        else {
-            return Err(corrupt("expected an ability revision"));
-        };
-        if ability.entrypoint_note_id != metadata.note_id {
-            return Err(corrupt("ability revision does not match its entrypoint"));
-        }
-        (ability.lifecycle == Lifecycle::Active).then_some(ability.ability_id)
-    } else {
-        None
-    };
-    let rank_version = note_rank_version_digest(
-        &revision_id,
-        ability_rev
-            .as_deref()
-            .filter(|_| metadata.ability_id.is_some()),
-    );
+    let rank_version = note_rank_version_digest(&revision_id, None);
     let (carrier_digest, header_diagnostic) = if metadata.doc_class == DocClass::EncryptedNote {
         metadata.raw_fields = None;
         metadata.evaluated_fields.clear();
@@ -842,13 +881,16 @@ fn note_from_row(
         note_id: metadata.note_id.clone(),
         digest: carrier_digest,
     };
+    let updated_at = metadata
+        .logical_updated_at
+        .unwrap_or(timestamp(updated_sec, updated_nsec)?);
     Ok(ProjectionNote {
         revision_actor: PrincipalId::parse(&actor.ok_or_else(stale)?)?,
         metadata,
         revision_id,
         visibility_seq: i64_to_space_seq(visible)?,
         created_at: timestamp(created_sec, created_nsec)?,
-        updated_at: timestamp(updated_sec, updated_nsec)?,
+        updated_at,
         rank_version,
         header_diagnostic,
         carrier,
@@ -860,33 +902,43 @@ fn timestamp(seconds: i64, nanos: i64) -> Result<Timestamp, PortError> {
     Ok(decode_timestamp_parts(seconds, nanos)?)
 }
 
-pub(super) async fn notes_at_batch(
+pub(crate) async fn notes_at_batch(
     tx: &mut BackendConn<'_>,
     scope: &HistoryScope,
     cutoff: SpaceSeq,
     ids: &[NoteId],
 ) -> Result<HashMap<NoteId, ProjectionNote>, PortError> {
-    if ids.is_empty() {
-        return Ok(HashMap::new());
-    }
+    map_notes_at_batch(tx, scope, cutoff, ids, Ok).await
+}
+
+/// Validate each snapshot before reducing it, so callers that only need
+/// historical facts never accumulate the full encoded or decoded batch.
+pub(crate) async fn map_notes_at_batch<T>(
+    tx: &mut BackendConn<'_>,
+    scope: &HistoryScope,
+    cutoff: SpaceSeq,
+    ids: &[NoteId],
+    mut project: impl FnMut(ProjectionNote) -> Result<T, PortError>,
+) -> Result<HashMap<NoteId, T>, PortError> {
+    use futures_util::TryStreamExt;
+
     let space = scope.space_id.as_str();
     let incarnation = scope.incarnation.as_bytes().as_slice();
     let cut = cutoff.get() as i64;
-    let records: Vec<NoteRow> = match tx {
-        BackendConn::Postgres(conn) => {
-            let id_strs: Vec<&str> = ids.iter().map(NoteId::as_str).collect();
-            sqlx::query_as::<_, NoteRow>(concat!(note_snapshot_sql!(), " h.note_id = ANY($4)"))
-                .bind(space)
-                .bind(incarnation)
-                .bind(cut)
-                .bind(&id_strs)
-                .fetch_all(&mut **conn)
-                .await
-                .map_err(|err| pg_read_error("pg_projection_notes_batch", err))?
-        }
-        BackendConn::Sqlite(conn) => {
-            let mut acc = Vec::with_capacity(ids.len());
-            for chunk in ids.chunks(200) {
+    let postgres = tx.is_postgres();
+    let mut out = HashMap::with_capacity(ids.len());
+    for chunk in ids.chunks(200) {
+        let mut rows = match &mut *tx {
+            BackendConn::Postgres(conn) => {
+                let id_strs: Vec<&str> = chunk.iter().map(NoteId::as_str).collect();
+                sqlx::query_as::<_, NoteRow>(concat!(note_snapshot_sql!(), " h.note_id = ANY($4)"))
+                    .bind(space)
+                    .bind(incarnation)
+                    .bind(cut)
+                    .bind(id_strs)
+                    .fetch(&mut **conn)
+            }
+            BackendConn::Sqlite(conn) => {
                 let sql = sqlite_selected_note_sql(chunk.len());
                 let mut query = sqlx::query_as::<_, NoteRow>(sqlx::AssertSqlSafe(sql))
                     .bind(space)
@@ -895,18 +947,19 @@ pub(super) async fn notes_at_batch(
                 for id in chunk {
                     query = query.bind(id.as_str());
                 }
-                let part = query.fetch_all(&mut **conn).await.map_err(|err| {
-                    internal_not_committed("sqlite_projection_notes_batch", err.to_string())
-                })?;
-                acc.extend(part);
+                query.fetch(&mut **conn)
             }
-            acc
+        };
+        while let Some(record) = rows.try_next().await.map_err(|err| {
+            if postgres {
+                pg_read_error("pg_projection_notes_batch", err)
+            } else {
+                internal_not_committed("sqlite_projection_notes_batch", err.to_string())
+            }
+        })? {
+            let note = note_from_row(scope, cutoff, record)?;
+            out.insert(note.metadata.note_id.clone(), project(note)?);
         }
-    };
-    let mut out = HashMap::with_capacity(records.len());
-    for record in records {
-        let note = note_from_row(scope, cutoff, record)?;
-        out.insert(note.metadata.note_id.clone(), note);
     }
     Ok(out)
 }

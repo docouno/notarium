@@ -134,6 +134,7 @@ fn ns(t: Duration) -> u64 {
     u64::try_from(t.as_nanos()).expect("duration fits u64 ns")
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_worker(
     worker: usize,
     users: usize,
@@ -222,7 +223,9 @@ fn write_json(path: &Path, val: &Value) {
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 4)]
 pub(super) async fn series(args: &[String]) {
-    assert!(!cfg!(debug_assertions), "release executable required");
+    if cfg!(debug_assertions) {
+        panic!("release executable required");
+    }
     let a = args;
     assert_eq!(a.len(), 4, "expected backend, users, output and data path");
     let users: usize = a[1].parse().unwrap();
@@ -265,6 +268,12 @@ pub(super) async fn series(args: &[String]) {
             .await
             .expect("reserve unique schema");
         cfg.sql = SqlBackendConfig::postgres_default(opts, &schema);
+        let bucket = fixtures.fresh_s3_bucket("interactive");
+        let s3_cfg = fixtures.s3_config(bucket);
+        admin_ensure_bucket(&s3_cfg, Some("Enabled"))
+            .await
+            .expect("ensure interactive benchmark S3 bucket");
+        cfg.blobs = BlobBackendConfig::S3(Box::new(s3_cfg));
         pg = Some(conn);
     } else {
         assert_eq!(a[0], "sqlite")
@@ -325,6 +334,7 @@ pub(super) async fn series(args: &[String]) {
                     &scope,
                     &actor,
                     CreateNote {
+                        folder_page: false,
                         note: id.clone(),
                         parent: None,
                         slug: format!("field-notes-{w}"),

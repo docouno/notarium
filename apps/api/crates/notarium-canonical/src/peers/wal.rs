@@ -4,10 +4,9 @@ use notarium_core::{
     classes::DocClass,
     error::{PortError, ValidationReason},
     ids::{LeaseEpoch, LineageEpoch, NoteId},
-    model::{HistoryScope, Lifecycle},
+    model::HistoryScope,
     ports::CallBudget,
 };
-use rusqlite::{OptionalExtension, params};
 
 #[cfg(any(test, feature = "test-support"))]
 use super::AppendCollabUpdate;
@@ -18,13 +17,7 @@ use crate::{
     domain::common::CommandDeadline,
     runtime::pg_read_error,
     sql_exec::BackendConn,
-    sqlite_fast::{
-        DeferredAppendRows, FastBatchSqlCache, FastItemExecError, SqliteSyncItemPlan,
-        build_resource_facts_cached, load_note_head_row_rusqlite,
-    },
-    writer::{
-        ItemCommitArtifacts, ItemExecCtx, ItemExecuteFn, PreparedWriteIntent, RoomWalAdmission,
-    },
+    writer::{ItemCommitArtifacts, PreparedWriteIntent, RoomWalAdmission},
 };
 
 pub(crate) struct PendingWalBatch {
@@ -108,8 +101,6 @@ pub(super) async fn append_collab_updates_impl(
     let replay_safe = batch.replay_safe;
     let scope = batch.scope.clone();
     let note = batch.note.clone();
-    let batch = std::sync::Arc::new(batch);
-    let batch_async = std::sync::Arc::clone(&batch);
     let intent = PreparedWriteIntent {
         scope,
         active_epoch: LeaseEpoch::ZERO,
@@ -119,293 +110,16 @@ pub(super) async fn append_collab_updates_impl(
         required_semantic_cut: None,
         execute: Box::new(move |tx, ctx| {
             Box::pin(async move {
-                append_batch_tx(tx, &ctx.space, &batch_async).await?;
+                append_batch_tx(tx, &ctx.space, &batch).await?;
                 Ok(ItemCommitArtifacts::unsequenced(
                     CanonicalStore::encode_command_outcome(&last_seq)?,
                 ))
             })
         }),
     };
-    let fast_plan: Option<Box<dyn SqliteSyncItemPlan>> = store
-        .is_sqlite_local()
-        .then(|| Box::new(RoomWalFastPlan { batch, last_seq }) as Box<dyn SqliteSyncItemPlan>);
     store
-        .submit_room_wal(
-            budget,
-            deadline.at,
-            intent,
-            replay_safe,
-            fast_plan,
-            admission,
-        )
+        .submit_room_wal(budget, deadline.at, intent, replay_safe, admission)
         .await
-}
-
-struct RoomWalFastPlan {
-    batch: std::sync::Arc<PendingWalBatch>,
-    last_seq: u64,
-}
-
-impl SqliteSyncItemPlan for RoomWalFastPlan {
-    fn take_deferred_local_staging(&self) -> Option<crate::blobs::local::DeferredLocalStaging> {
-        None
-    }
-
-    fn is_unsequenced_room_wal(&self) -> bool {
-        true
-    }
-
-    fn replay_safe(&self) -> bool {
-        self.batch.replay_safe
-    }
-
-    fn into_async_exec(self: Box<Self>) -> ItemExecuteFn {
-        let me = *self;
-        Box::new(move |tx, ctx| {
-            Box::pin(async move {
-                append_batch_tx(tx, &ctx.space, &me.batch).await?;
-                Ok(ItemCommitArtifacts::unsequenced(
-                    CanonicalStore::encode_command_outcome(&me.last_seq)?,
-                ))
-            })
-        })
-    }
-
-    fn execute_sqlite_sync(
-        &self,
-        conn: &rusqlite::Connection,
-        item_ctx: &mut ItemExecCtx,
-        cache: &mut FastBatchSqlCache,
-        _batch_now_ts: notarium_core::value::Timestamp,
-        batch_now_ms: i64,
-        _defer_append: Option<&mut DeferredAppendRows>,
-    ) -> Result<ItemCommitArtifacts, FastItemExecError> {
-        let batch = &self.batch;
-        let space_id = batch.scope.space_id.as_str();
-        let note = batch.note.as_str();
-        let lease = batch.lease.get() as i64;
-        let lineage = batch.lineage.get() as i64;
-
-        let lease_row: Option<(i64, i64, String, Option<String>)> = conn
-            .prepare_cached(
-                "SELECT lease_epoch, lineage_epoch, room_state, owner_id
-                 FROM collab_sessions WHERE space_id = ?1 AND note_id = ?2",
-            )
-            .and_then(|mut s| {
-                s.query_row(params![space_id, note], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-                })
-                .optional()
-            })
-            .map_err(|err| {
-                FastItemExecError::PreWrite(internal_not_committed(
-                    "sqlite_read_collab_wal_lease",
-                    err.to_string(),
-                ))
-            })?;
-        verify_lease_row(lease_row, &batch.owner_id, batch.lease, batch.lineage)
-            .map_err(FastItemExecError::PreWrite)?;
-
-        let coverage: Option<(i64, i64, i64)> = conn
-            .prepare_cached(
-                "SELECT snapshot_lease_epoch, snapshot_update_seq, carrier_dirty
-                 FROM collab_checkpoints WHERE space_id = ?1 AND note_id = ?2",
-            )
-            .and_then(|mut s| {
-                s.query_row(params![space_id, note], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-                })
-                .optional()
-            })
-            .map_err(|err| {
-                FastItemExecError::PreWrite(internal_not_committed(
-                    "sqlite_collab_wal_checkpoint_coverage",
-                    err.to_string(),
-                ))
-            })?;
-        let first_seq = batch.entries[0].seq as i64;
-        if coverage.is_some_and(|(covered_lease, through, _)| {
-            (lease, first_seq) <= (covered_lease, through)
-        }) {
-            return Err(FastItemExecError::PreWrite(
-                DomainError::validation(ValidationReason::DuplicateKey).into(),
-            ));
-        }
-
-        if batch.replay_safe {
-            let max_seq: Option<i64> = conn
-                .prepare_cached(
-                    "SELECT MAX(update_seq) FROM collab_update_log
-                     WHERE space_id = ?1 AND note_id = ?2 AND lease_epoch = ?3",
-                )
-                .and_then(|mut s| s.query_row(params![space_id, note, lease], |r| r.get(0)))
-                .map_err(|err| {
-                    FastItemExecError::PreWrite(internal_not_committed(
-                        "sqlite_collab_wal_last_seq",
-                        err.to_string(),
-                    ))
-                })?;
-            if max_seq.is_some_and(|max| max >= first_seq) {
-                let mut get_stmt = conn
-                    .prepare_cached(
-                        "SELECT update_bytes FROM collab_update_log
-                         WHERE space_id = ?1 AND note_id = ?2 AND lease_epoch = ?3 AND update_seq = ?4",
-                    )
-                    .map_err(|err| {
-                        FastItemExecError::PreWrite(internal_not_committed(
-                            "sqlite_lookup_collab_wal_retry",
-                            err.to_string(),
-                        ))
-                    })?;
-                for entry in &batch.entries {
-                    let found: Option<Vec<u8>> = get_stmt
-                        .query_row(params![space_id, note, lease, entry.seq as i64], |r| {
-                            r.get(0)
-                        })
-                        .optional()
-                        .map_err(|err| {
-                            FastItemExecError::PreWrite(internal_not_committed(
-                                "sqlite_lookup_collab_wal_retry",
-                                err.to_string(),
-                            ))
-                        })?;
-                    if found.as_deref() != Some(entry.bytes.as_slice()) {
-                        return Err(FastItemExecError::PreWrite(
-                            DomainError::validation(ValidationReason::DuplicateKey).into(),
-                        ));
-                    }
-                }
-                let encoded = CanonicalStore::encode_command_outcome(&self.last_seq)
-                    .map_err(FastItemExecError::PreWrite)?;
-                return Ok(ItemCommitArtifacts::unsequenced(encoded));
-            }
-
-            if item_ctx.space.lifecycle != notarium_core::auth::SpaceLifecycle::Active {
-                return Err(FastItemExecError::PreWrite(
-                    DomainError::ResourceNotFound.into(),
-                ));
-            }
-            let head = load_note_head_row_rusqlite(conn, &batch.scope.space_id, &batch.note)
-                .map_err(FastItemExecError::PreWrite)?;
-            if head.lifecycle != Lifecycle::Active || head.doc_class != DocClass::UserDoc {
-                return Err(FastItemExecError::PreWrite(
-                    DomainError::ResourceNotFound.into(),
-                ));
-            }
-            let (facts, _) = build_resource_facts_cached(
-                conn,
-                cache,
-                &item_ctx.space,
-                &head.parent_folder_id,
-                head.doc_class,
-                head.ability_id.clone(),
-                true,
-            )
-            .map_err(FastItemExecError::PreWrite)?;
-            for entry in &batch.entries {
-                let auth = entry.auth.as_ref().ok_or_else(|| {
-                    FastItemExecError::PreWrite(internal_not_committed(
-                        "missing_room_writer",
-                        "new room WAL row lacks an author",
-                    ))
-                })?;
-                auth.authorize_read(&facts)
-                    .map_err(|e| FastItemExecError::PreWrite(e.into()))?;
-                auth.authorize_direct_write(&facts, &facts)
-                    .map_err(|e| FastItemExecError::PreWrite(e.into()))?;
-            }
-        } else {
-            // Non-replay-safe test seam: pre-check duplicates before any write so
-            // DuplicateKey stays a clean PreWrite error without forcing fallback.
-            let mut exists_stmt = conn
-                .prepare_cached(
-                    "SELECT 1 FROM collab_update_log
-                     WHERE space_id = ?1 AND note_id = ?2 AND lease_epoch = ?3 AND update_seq = ?4",
-                )
-                .map_err(|err| {
-                    FastItemExecError::PreWrite(internal_not_committed(
-                        "sqlite_check_collab_wal_dup",
-                        err.to_string(),
-                    ))
-                })?;
-            for entry in &batch.entries {
-                let exists: Option<i64> = exists_stmt
-                    .query_row(params![space_id, note, lease, entry.seq as i64], |r| {
-                        r.get(0)
-                    })
-                    .optional()
-                    .map_err(|err| {
-                        FastItemExecError::PreWrite(internal_not_committed(
-                            "sqlite_check_collab_wal_dup",
-                            err.to_string(),
-                        ))
-                    })?;
-                if exists.is_some() {
-                    return Err(FastItemExecError::PreWrite(
-                        DomainError::validation(ValidationReason::DuplicateKey).into(),
-                    ));
-                }
-            }
-        }
-
-        // --- All validations passed; perform SQLite WAL inserts ---
-        let mut insert_stmt = conn
-            .prepare_cached(
-                "INSERT INTO collab_update_log
-                 (space_id, note_id, lease_epoch, update_seq, update_bytes, created_at_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT DO NOTHING",
-            )
-            .map_err(|err| {
-                FastItemExecError::PostWrite(internal_not_committed(
-                    "sqlite_insert_collab_wal",
-                    err.to_string(),
-                ))
-            })?;
-        for entry in &batch.entries {
-            let inserted = insert_stmt
-                .execute(params![
-                    space_id,
-                    note,
-                    lease,
-                    entry.seq as i64,
-                    entry.bytes.as_slice(),
-                    batch_now_ms
-                ])
-                .map_err(|err| {
-                    FastItemExecError::PostWrite(internal_not_committed(
-                        "sqlite_insert_collab_wal",
-                        err.to_string(),
-                    ))
-                })?;
-            if inserted != 1 {
-                return Err(FastItemExecError::PostWrite(
-                    DomainError::validation(ValidationReason::DuplicateKey).into(),
-                ));
-            }
-        }
-
-        if !coverage.is_some_and(|(_, _, dirty)| dirty != 0) {
-            conn.prepare_cached(
-                "INSERT INTO collab_checkpoints
-                 (space_id, note_id, snapshot_lease_epoch, snapshot_update_seq, carrier_dirty)
-                 VALUES (?1, ?2, 0, 0, 1)
-                 ON CONFLICT(space_id, note_id) DO UPDATE SET carrier_dirty = 1",
-            )
-            .and_then(|mut s| s.execute(params![space_id, note]))
-            .map_err(|err| {
-                FastItemExecError::PostWrite(internal_not_committed(
-                    "sqlite_mark_collab_wal_dirty",
-                    err.to_string(),
-                ))
-            })?;
-        }
-        // Keep lineage binding visible to clippy / invariants.
-        let _ = lineage;
-
-        let encoded = CanonicalStore::encode_command_outcome(&self.last_seq)
-            .map_err(FastItemExecError::PostWrite)?;
-        Ok(ItemCommitArtifacts::unsequenced(encoded))
-    }
 }
 
 fn verify_lease_row(
@@ -527,7 +241,12 @@ async fn append_batch_tx(
                 let rows =
                     super::admission::query_room_facts_pg(conn, &batch.scope.space_id, &batch.note)
                         .await?;
-                let active = super::admission::decode_room_facts_rows(&batch.scope, rows, None)?;
+                let active = super::admission::decode_room_facts_rows(
+                    &batch.scope,
+                    &batch.note,
+                    rows,
+                    None,
+                )?;
                 if active.resource.class != DocClass::UserDoc {
                     return Err(DomainError::ResourceNotFound.into());
                 }
@@ -546,8 +265,10 @@ async fn append_batch_tx(
             let auth = entry.auth.as_ref().ok_or_else(|| {
                 internal_not_committed("missing_room_writer", "new room WAL row lacks an author")
             })?;
-            auth.authorize_read(&facts)?;
+            let mut taint = notarium_core::auth::TaintScope::new(auth);
+            taint.stage(auth.check_read(&facts)?);
             auth.authorize_direct_write(&facts, &facts)?;
+            taint.finish(Ok::<(), DomainError>(()))?;
         }
     }
 
