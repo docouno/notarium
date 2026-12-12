@@ -855,7 +855,17 @@ fn unified_preview_from_plan(
                     if snippet.is_empty() {
                         continue;
                     }
-                    if !notarium_syntax::lines::ends_with_eol(&snippet) {
+                    // Only synthesize a terminator for display fragments.
+                    // At EOF the original and proposed text may differ by
+                    // just the last newline. Keep that distinction visible.
+                    let end_byte = if marker == '-' {
+                        before.as_bytes().last().copied()
+                    } else {
+                        last_byte
+                    };
+                    let at_unterminated_eof = win_end == before.len()
+                        && end_byte.is_some_and(|byte| !matches!(byte, b'\r' | b'\n'));
+                    if !at_unterminated_eof && !notarium_syntax::lines::ends_with_eol(&snippet) {
                         snippet.push('\n');
                     }
                     for (ls, le) in notarium_syntax::lines::with_endings_spans(&snippet) {
@@ -1028,6 +1038,27 @@ fn preview_keeps_changed_lines_and_final_newline_semantics() {
     assert!(preview_same.diff.len() <= 32 * 1024);
     assert!(preview_same.diff.contains("OLD"));
     assert!(preview_same.diff.contains("NEW"));
+
+    // A real EOF is significant even when the start of the line is elided.
+    for (old, new, marker_after) in [("OLD", "OLD\n", '-'), ("OLD\n", "OLD", '+')] {
+        let source = format!("{}{old}", "x".repeat(9000));
+        let plan = plan_for(&source, vec![(9000, source.len(), new)]);
+        let preview = unified_preview_from_plan(&source, &plan).unwrap();
+        assert!(preview.truncated);
+        let previous = preview
+            .diff
+            .lines()
+            .zip(preview.diff.lines().skip(1))
+            .filter_map(|(line, next)| (next == "\\ No newline at end of file").then_some(line))
+            .collect::<Vec<_>>();
+        assert_eq!(previous.len(), 1);
+        assert!(previous[0].starts_with(marker_after));
+    }
+    let interior = format!("{}OLD{}\n", "x".repeat(9000), "y".repeat(9000));
+    let plan = plan_for(&interior, vec![(9000, 9003, "new")]);
+    let preview = unified_preview_from_plan(&interior, &plan).unwrap();
+    assert!(preview.truncated);
+    assert!(!preview.diff.contains("No newline at end of file"));
 
     // Multi-hunk distant edits stay compact with 2 separate hunks.
     let prefix = "\n".repeat(100_000);

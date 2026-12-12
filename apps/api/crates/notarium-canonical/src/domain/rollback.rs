@@ -2722,3 +2722,61 @@ async fn rollback_wait<T>(
         .wait(budget, || operation)
         .await
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::codec::{MAX_MSGPACK_DECODE_BYTES, decode_msgpack_bounded};
+
+    #[test]
+    fn restored_timestamp_keeps_a_large_revision_readable() {
+        let mut source = NoteRevisionMetadata {
+            folder_page: false,
+            note_id: NoteId::from_bytes([1; 16]),
+            parent_folder_id: FolderId::from_bytes([2; 16]),
+            is_root_child: true,
+            slug: "a".into(),
+            slug_fold: "a".into(),
+            title: "x".repeat(MAX_MSGPACK_DECODE_BYTES),
+            doc_class: DocClass::UserDoc,
+            lifecycle: Lifecycle::Active,
+            visibility_mask: 0,
+            byte_size: MAX_MSGPACK_DECODE_BYTES as u64 + 2,
+            content_digest: Some(ContentDigest::from_bytes([3; 32])),
+            schema_revision: None,
+            raw_fields: Some(BTreeMap::new()),
+            evaluated_fields: BTreeMap::new(),
+            diagnostics: Vec::new(),
+            logical_updated_at: None,
+        };
+        let encode = |meta: &NoteRevisionMetadata, at| {
+            encode_rollback_note(
+                meta,
+                None,
+                true,
+                RollbackRevision::Restore {
+                    schema: None,
+                    logical_updated_at: at,
+                },
+            )
+            .unwrap()
+        };
+        // Size the original snapshot to exactly the generic message limit.
+        let overhead = encode(&source, None).len() - source.title.len();
+        source.title.truncate(MAX_MSGPACK_DECODE_BYTES - overhead);
+        source.byte_size = source.title.len() as u64 + 2;
+        let original = encode(&source, None);
+        assert_eq!(original.len(), MAX_MSGPACK_DECODE_BYTES);
+        let source = decode_rollback_note(&original, &source.note_id).unwrap();
+        let at = Some(Timestamp::parse("2026-03-01T07:30:00Z").unwrap());
+        let restored = encode(&source, at);
+        assert!(restored.len() > MAX_MSGPACK_DECODE_BYTES);
+        assert!(
+            decode_msgpack_bounded::<RevisionMetadataEnvelope>(&restored, MAX_MSGPACK_DECODE_BYTES)
+                .is_err()
+        );
+        let decoded = decode_rollback_note(&restored, &source.note_id).unwrap();
+        assert_eq!(decoded.logical_updated_at, at);
+        assert!(decoded.title == source.title);
+    }
+}

@@ -299,6 +299,11 @@ impl EditInput {
         let new_header = &changed[..after.body.start()];
         if old_header != new_header {
             frontmatter::analyze_edit(old_header, new_header, class, false)?;
+            // A prose replacement can introduce a semantically empty but
+            // uneditable YAML root. Use the same probe as the room merger.
+            if carrier.header.is_none() && after.header.is_some() {
+                frontmatter::patch_frontmatter(new_header, class, &[])?;
+            }
         }
         if nota_fences(original, carrier.body)? != nota_fences(&changed, after.body)? {
             return Err(invalid(ValidationReason::InvalidView));
@@ -815,6 +820,9 @@ mod tests {
         for (field, reason) in [
             ("id: forged", ValidationReason::ProtectedField),
             ("class: skill", ValidationReason::ClassMismatch),
+            ("null", ValidationReason::FmNotWritable),
+            ("~", ValidationReason::FmNotWritable),
+            ("!!map {}", ValidationReason::FmNotWritable),
         ] {
             let text = format!("---\n{field}\n---\nBody");
             for original in ["Draft", "\u{feff}Draft"] {
@@ -838,6 +846,18 @@ mod tests {
                 );
             }
         }
+        let unset: EditInput = decode(json!({
+            "ref": route.note, "operation": "replace", "content": "---\nnull\n---\nBody",
+            "fields": { "absent": null },
+        }))
+        .unwrap();
+        assert_eq!(
+            unset
+                .plan("Draft", DocClass::UserDoc, &route, &schema)
+                .unwrap_err(),
+            invalid(ValidationReason::FmNotWritable)
+        );
+
         let editable = "---\ntitle: New\n---\nBody";
         for (original, content, expected) in [
             ("Draft", editable, editable),

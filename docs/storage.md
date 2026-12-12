@@ -241,8 +241,12 @@ rule under their writer savepoints.
   `SpaceSeq` is checked against signed 64-bit bounds without wrapping.
 - **Immutable revisions and command-end cuts:** `revisions` stores complete
   immutable MessagePack metadata snapshots (`RevisionMetadataEnvelope`) for
-  notes, folders, schemas, view rank overlays and chat
-  threads. Every row written by an atomic command shares `visibility_seq` equal
+  notes, folders, schemas, view rank overlays and chat threads.
+  Revision metadata has a 128 MiB limit on both write and read. A heading can
+  span the full 64 MiB document. The remaining budget covers raw and evaluated
+  fields, identity data and the rollback timestamp. Other MessagePack messages
+  keep the 4 MiB default or their own smaller limits.
+  Every row written by an atomic command shares `visibility_seq` equal
   to that command's `CommandSeqRange::end()`. Historical reads select
   `visibility_seq <= cutoff` via `(space_id, entity_type, entity_key, visibility_seq DESC)`
   after verifying that `cutoff` is `0`, `spaces.last_seq` or a committed

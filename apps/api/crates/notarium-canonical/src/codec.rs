@@ -22,6 +22,10 @@ use notarium_syntax::unicode::lookup_key;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 pub const MAX_MSGPACK_DECODE_BYTES: usize = 4 * 1024 * 1024;
+// A revision may include a heading spanning the entire carrier. Allow as
+// much space again for named raw and evaluated fields, identity and clocks.
+// Other MessagePack payloads retain their smaller, independent limits.
+const MAX_REVISION_METADATA_BYTES: usize = 2 * notarium_core::document::MAX_BLOB_BYTES;
 pub const EFFECT_PAYLOAD_BUDGET_BYTES: usize = 64 * 1024;
 pub const EFFECT_MAX_NOTES: usize = 8;
 
@@ -333,11 +337,15 @@ impl RevisionMetadataEnvelope {
     }
 
     pub fn encode(&self) -> Result<Vec<u8>, PortError> {
-        encode_msgpack(self)
+        let bytes = encode_msgpack(self)?;
+        if bytes.len() > MAX_REVISION_METADATA_BYTES {
+            return Err(DomainError::validation(ValidationReason::InvalidRange).into());
+        }
+        Ok(bytes)
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, PortError> {
-        let decoded: Self = decode_msgpack_bounded(bytes, MAX_MSGPACK_DECODE_BYTES)?;
+        let decoded: Self = decode_msgpack_bounded(bytes, MAX_REVISION_METADATA_BYTES)?;
         if decoded.version != Self::VERSION {
             return Err(internal_not_committed(
                 "unsupported_revision_metadata_version",

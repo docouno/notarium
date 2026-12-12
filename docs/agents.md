@@ -97,6 +97,10 @@ Tools return `versionToken` for optimistic-concurrency preconditions on
 subsequent mutations (`edit_note`, `edit_ability`, `remember_*`), while
 read-only provenance records (`start_session` profile)
 report the observed `revision`.
+When a text replacement introduces frontmatter, `edit_note` checks that the
+new header supports structured edits before offering a preview. Explicit
+null and tagged roots fail this check. Body edits under an existing opaque
+header preserve the original header bytes.
 `edit_note.view` accepts nested YAML mappings such as `nota` filter trees.
 It checks the patch before looking up the note. For example, a patch cannot
 remove the required `type`. A partial edit can inherit fields from the
