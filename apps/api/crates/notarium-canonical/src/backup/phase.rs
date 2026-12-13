@@ -54,7 +54,7 @@ where
     result.await.map_err(|_| closed())
 }
 
-fn closed() -> PortError {
+pub(super) fn closed() -> PortError {
     cancelled_not_committed("backup_phase_closed", "backup phase has ended")
 }
 
@@ -352,11 +352,26 @@ impl<T: Send + 'static> Phase<T> {
         cancellation: Cancellation,
         close: fn(Box<T>) -> PortFuture<'static, ()>,
     ) -> Result<Self, PortError> {
+        match Self::try_new(inner, resource, cancellation, close) {
+            Ok(phase) => Ok(phase),
+            Err(resource) => {
+                close(Box::new(resource)).await?;
+                Err(closed())
+            }
+        }
+    }
+
+    fn try_new(
+        inner: &CanonicalInner,
+        resource: T,
+        cancellation: Cancellation,
+        close: fn(Box<T>) -> PortFuture<'static, ()>,
+    ) -> Result<Self, T> {
         let (commands, mut queue) = mpsc::channel::<PhaseCall<T>>(1);
         let (done, finished) = oneshot::channel();
         let shutdown = inner.backup_shutdown.clone();
         let owner_shutdown = shutdown.clone();
-        let owner = spawn_owner(inner, resource, |mut resource| async move {
+        spawn_owner(inner, resource, |mut resource| async move {
             let settled = loop {
                 let command = tokio::select! {
                     biased;
@@ -372,11 +387,7 @@ impl<T: Send + 'static> Phase<T> {
             // Shutdown, explicit close, and a dropped handle all use the
             // same resource owner and await the same database cleanup.
             let _ = done.send(settled.and(close(Box::new(resource)).await));
-        });
-        if let Err(resource) = owner {
-            close(Box::new(resource)).await?;
-            return Err(closed());
-        }
+        })?;
         Ok(Self {
             commands,
             finished,
@@ -457,7 +468,13 @@ impl PreparedBackup for Phase<CanonicalPreparedBackup> {
 
 impl PausedBackup for Phase<super::CanonicalPausedBackup> {
     fn open_cut(&mut self) -> PortFuture<'_, Box<dyn BackupSnapshot>> {
-        self.with(PausedBackup::open_cut, |snapshot| snapshot.close())
+        let cancellation = self.cancellation.clone();
+        self.with(PausedBackup::open_cut, move |snapshot| {
+            // The caller can abandon an already offered snapshot. Wake the
+            // writer watchdog before waiting for that unclaimed cut to close.
+            cancellation.cancel();
+            snapshot.close()
+        })
     }
 
     fn resume(self: Box<Self>) -> PortFuture<'static, ()> {
@@ -471,18 +488,22 @@ pub(super) struct Snapshot {
 }
 
 impl Snapshot {
-    pub(super) async fn new(raw: super::CanonicalBackupSnapshot) -> Result<Self, PortError> {
+    // On shutdown the pause still owns the rejected snapshot. Its resume
+    // must release the writer before waiting for database or file cleanup.
+    pub(super) fn new(
+        raw: super::CanonicalBackupSnapshot,
+    ) -> Result<Self, Box<super::CanonicalBackupSnapshot>> {
         let inner = raw.store.inner.clone();
         let cancellation = raw.caller_cancel.clone();
         Ok(Self {
             witness: raw.witness.clone(),
-            source: Phase::new(
+            source: Phase::try_new(
                 &inner,
                 raw,
                 cancellation,
                 super::CanonicalBackupSnapshot::close,
             )
-            .await?,
+            .map_err(Box::new)?,
         })
     }
 }

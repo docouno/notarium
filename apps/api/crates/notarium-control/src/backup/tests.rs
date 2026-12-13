@@ -524,6 +524,7 @@ async fn reject_unfinished_cut(mut prepared: Box<dyn PreparedBackup>, data: &Dat
             if error.effect() == CommitEffect::NotCommitted
                 && matches!(error.retry(), RetryAdvice::After(delay) if !delay.is_zero())
     ));
+    assert!(matches!(pause.resume().await, Err(PortError::Cancelled(_))));
     hold.release().await.unwrap();
     assert_eq!(incomplete(data), 0);
 }
@@ -648,6 +649,48 @@ async fn sqlite_backup_retries_unfinished_space_operations() {
 async fn postgres_backup_retries_unfinished_space_operations() {
     let _guard = crate::TEST_RESOURCE_LOCK.lock().await;
     unfinished_space_operations(true).await;
+}
+
+async fn rejected_pin_before_cleanup(
+    participant: &ControlBackup,
+    mut pause: Box<dyn PausedBackup>,
+    caller: Cancellation,
+) {
+    // Keep the worker in cleanup after it releases the writer fences and
+    // before it returns the backup permit or acknowledges shutdown.
+    let metrics = participant.metrics.clone();
+    let (locked, ready) = tokio::sync::oneshot::channel();
+    let (release, wait) = tokio::sync::oneshot::channel();
+    let blocker = tokio::task::spawn_blocking(move || {
+        let _metrics = metrics.lock().unwrap();
+        locked.send(()).unwrap();
+        let _ = wait.blocking_recv();
+    });
+    ready.await.unwrap();
+    let mut writer = Box::pin(update(participant.store.clone(), "during-cleanup"));
+    assert!(futures_util::poll!(&mut writer).is_pending());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        assert!(matches!(
+            pause.open_cut().await,
+            Err(PortError::Unavailable(_))
+        ));
+        assert!(pause.open_cut().await.is_err());
+    })
+    .await
+    .expect("pin rejection must precede cleanup acknowledgement");
+    let mut resume = pause.resume();
+    assert!(futures_util::poll!(&mut resume).is_pending());
+    tokio::time::timeout(Duration::from_secs(5), writer)
+        .await
+        .expect("cleanup must not block writers");
+    assert!(futures_util::poll!(&mut resume).is_pending());
+    assert_eq!(participant.admission.available_permits(), 0);
+    assert!(!caller.is_cancelled());
+    release.send(()).unwrap();
+    blocker.await.unwrap();
+    assert!(matches!(resume.await, Err(PortError::Cancelled(_))));
+    assert_eq!(participant.admission.available_permits(), 1);
+    assert!(!caller.is_cancelled());
 }
 
 async fn faults(pg: bool) {
@@ -884,12 +927,10 @@ async fn faults(pg: bool) {
     }
 
     // A keyring change between preparation and pin invalidates the witness.
+    let ctx = context(ServicePurpose::Backup);
+    let caller = ctx.budget.cancellation.clone();
     let mut prepared = participant
-        .prepare(
-            context(ServicePurpose::Backup),
-            BackupId::from_bytes([42; 16]),
-            limits,
-        )
+        .prepare(ctx, BackupId::from_bytes([42; 16]), limits)
         .await
         .unwrap();
     let hold = prepared.acquire_hold().await.unwrap();
@@ -905,10 +946,15 @@ async fn faults(pg: bool) {
     )
     .unwrap();
     tx.commit().await.unwrap();
-    let mut pause = prepared.pause_writes().await.unwrap();
-    assert!(pause.open_cut().await.is_err());
-    assert_eq!(participant.admission.available_permits(), 1);
-    assert!(pause.resume().await.is_err());
+    let pause = prepared.pause_writes().await.unwrap();
+    rejected_pin_before_cleanup(&participant, pause, caller).await;
+    assert_eq!(
+        fixture
+            .observer
+            .text("SELECT display_name FROM users WHERE username='backup'")
+            .await,
+        "during-cleanup"
+    );
     prepared.abort().await.unwrap();
     hold.release().await.unwrap();
     assert_eq!(incomplete(&data), 0);

@@ -2,6 +2,10 @@
 
 //! Canonical storage, content-addressed blob persistence, and atomic write-batch runtime.
 
+// Shared fixtures must use the instrumented library in unit tests.
+#[cfg(test)]
+extern crate self as notarium_canonical;
+
 use std::{future::Future, pin::Pin};
 
 pub mod backup;

@@ -31,11 +31,13 @@ registrations before serving restored state.
    The same snapshot must contain no Space creation or lifecycle operation in
    `pending` or `canonical` state. A paired restore rotates Space histories and
    could invalidate the catalog receipt needed to complete such an operation.
-   In this case Control aborts the cut, releases its writer pause and returns
-   `Unavailable` with `NotCommitted` and `RetryAdvice::After`. The coordinator
-   releases the remaining gates and holds, lets the operation finish and starts
-   a fresh backup attempt.
-5. `resume` releases the writer pause while retaining the source snapshot.
+   In this case Control reports `Unavailable` with `NotCommitted` and
+   `RetryAdvice::After` as it starts releasing the failed cut. The coordinator
+   can resume the peer immediately. Release both pauses and holds before
+   starting a fresh attempt.
+5. Always call `resume` after `open_cut`, including on failure. On a failed
+   cut this waits for resource cleanup. On success it releases the writer
+   pause while retaining the source snapshot.
    PostgreSQL confirms the advisory unlock and releases local writer admission.
    The worker owns the source transaction and the unlocked private socket until
    cleanup. SQLite retains its read transaction on the same native connection.

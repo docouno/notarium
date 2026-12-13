@@ -2680,9 +2680,7 @@ impl crate::CanonicalStore {
                                 .await
                                 .map(|_| ()),
                         }
-                        .map_err(|err| {
-                            internal_not_committed("seal_discarded_publication", err.to_string())
-                        })?;
+                        .map_err(|err| retirement_sql_error("seal_discarded_publication", err))?;
                     } else if !result.1.is_empty() {
                         ensure_no_backup_holds_tx(tx, &scope_in.space_id, result.0).await?;
                     }
@@ -2731,10 +2729,7 @@ impl crate::CanonicalStore {
                                     .fetch_one(&mut **conn)
                                     .await
                                     .map_err(|err| {
-                                        internal_not_committed(
-                                            "sqlite_pending_local_target",
-                                            err.to_string(),
-                                        )
+                                        retirement_sql_error("sqlite_pending_local_target", err)
                                     })?;
                                 if !pending {
                                     return Ok(false);
@@ -2882,7 +2877,7 @@ pub(crate) async fn lock_and_check_space_tx(
                 .bind(scope.space_id.as_str())
                 .fetch_optional(&mut **conn)
                 .await
-                .map_err(|err| internal_not_committed("pg_lock_space_row", err.to_string()))?;
+                .map_err(|err| crate::codec::sql_not_committed("pg_lock_space_row", err))?;
         if locked.is_none() {
             return Err(DomainError::ResourceNotFound.into());
         }
@@ -2919,7 +2914,7 @@ pub(crate) async fn ensure_no_backup_holds_tx(
             .bind(gc)
             .fetch_one(&mut **conn)
             .await
-            .map_err(|err| internal_not_committed("sqlite_check_backup_holds", err.to_string()))?,
+            .map_err(|err| crate::codec::sql_not_committed("sqlite_check_backup_holds", err))?,
         BackendConn::Postgres(conn) => sqlx::query_scalar(SQL)
             .bind(space_id.as_str())
             .bind(gc)
@@ -4283,7 +4278,7 @@ pub(crate) async fn count_reachable_refs_tx(
         .bind(digest.as_bytes().as_slice())
         .fetch_one(&mut **conn)
         .await
-        .map_err(|err| internal_not_committed("sqlite_count_refs", err.to_string())),
+        .map_err(|err| crate::codec::sql_not_committed("sqlite_count_refs", err)),
         BackendConn::Postgres(conn) => sqlx::query_scalar(
             "SELECT COUNT(*)::BIGINT FROM blob_references WHERE space_id = $1 AND content_blake3 = $2",
         )
@@ -5389,6 +5384,16 @@ async fn insert_retirement_target_tx(
     Ok(())
 }
 
+// Only a sealed retirement can safely replay SQL and physical I/O by ID.
+// Keep constraint, schema and decoding failures terminal.
+fn retirement_sql_error(stage: &'static str, err: sqlx::Error) -> PortError {
+    if crate::codec::is_transient_sql_error(&err) {
+        unavailable_retryable(stage, err.to_string(), Duration::from_millis(50))
+    } else {
+        internal_not_committed(stage, err.to_string())
+    }
+}
+
 #[allow(clippy::type_complexity)]
 async fn load_pending_retirement_targets_tx(
     tx: &mut BackendConn<'_>,
@@ -5422,7 +5427,7 @@ async fn load_pending_retirement_targets_tx(
                 .await
         }
     }
-    .map_err(|err| internal_not_committed("adopt_blob_retirement", err.to_string()))?;
+    .map_err(|err| retirement_sql_error("adopt_blob_retirement", err))?;
 
     let Some((reason_str, status_str)) = reason_raw else {
         return Err(DomainError::ResourceNotFound.into());
@@ -5464,7 +5469,7 @@ async fn load_pending_retirement_targets_tx(
             .bind(retirement_id)
             .fetch_all(&mut **conn)
             .await
-            .map_err(|err| internal_not_committed("sqlite_load_ret_targets", err.to_string()))?;
+            .map_err(|err| retirement_sql_error("sqlite_load_ret_targets", err))?;
             rows.into_iter()
                 .map(|r| {
                     (
@@ -5493,7 +5498,7 @@ async fn load_pending_retirement_targets_tx(
             .bind(retirement_id)
             .fetch_all(&mut **conn)
             .await
-            .map_err(|err| internal_not_committed("pg_load_ret_targets", err.to_string()))?;
+            .map_err(|err| retirement_sql_error("pg_load_ret_targets", err))?;
             rows.into_iter()
                 .map(|r| {
                     (
@@ -5570,7 +5575,7 @@ pub(crate) async fn persist_s3_target_version_ids_tx(
             .bind(part_index as i64)
             .execute(&mut **conn)
             .await
-            .map_err(|err| internal_not_committed("sqlite_save_ret_vids", err.to_string()))?;
+            .map_err(|err| retirement_sql_error("sqlite_save_ret_vids", err))?;
         }
         BackendConn::Postgres(conn) => {
             sqlx::query(
@@ -5585,7 +5590,7 @@ pub(crate) async fn persist_s3_target_version_ids_tx(
             .bind(part_index as i32)
             .execute(&mut **conn)
             .await
-            .map_err(|err| internal_not_committed("pg_save_ret_vids", err.to_string()))?;
+            .map_err(|err| retirement_sql_error("pg_save_ret_vids", err))?;
         }
     }
     Ok(())
@@ -5611,7 +5616,7 @@ pub(crate) async fn mark_retirement_target_completed_tx(
             .bind(part_index as i64)
             .execute(&mut **conn)
             .await
-            .map_err(|err| internal_not_committed("sqlite_complete_ret_target", err.to_string()))?;
+            .map_err(|err| retirement_sql_error("sqlite_complete_ret_target", err))?;
         }
         BackendConn::Postgres(conn) => {
             sqlx::query(
@@ -5625,7 +5630,7 @@ pub(crate) async fn mark_retirement_target_completed_tx(
             .bind(part_index as i32)
             .execute(&mut **conn)
             .await
-            .map_err(|err| internal_not_committed("pg_complete_ret_target", err.to_string()))?;
+            .map_err(|err| retirement_sql_error("pg_complete_ret_target", err))?;
         }
     }
     Ok(())
@@ -5653,7 +5658,7 @@ async fn finalize_retirement_tx(
                 .await
         }
     }
-    .map_err(|err| internal_not_committed("check_retirement_status", err.to_string()))?;
+    .map_err(|err| retirement_sql_error("check_retirement_status", err))?;
     if pending.is_none() {
         return Ok(());
     }
@@ -5666,7 +5671,7 @@ async fn finalize_retirement_tx(
         .bind(retirement_id)
         .fetch_one(&mut **conn)
         .await
-        .map_err(|err| internal_not_committed("sqlite_check_ret_done", err.to_string()))?,
+        .map_err(|err| retirement_sql_error("sqlite_check_ret_done", err))?,
         BackendConn::Postgres(conn) => sqlx::query_scalar(
             "SELECT COUNT(*)::BIGINT FROM blob_retirement_targets
              WHERE space_id = $1 AND retirement_id = $2 AND target_completed = 0",
@@ -5675,7 +5680,7 @@ async fn finalize_retirement_tx(
         .bind(retirement_id)
         .fetch_one(&mut **conn)
         .await
-        .map_err(|err| internal_not_committed("pg_check_ret_done", err.to_string()))?,
+        .map_err(|err| retirement_sql_error("pg_check_ret_done", err))?,
     };
     if incomplete != 0 {
         return Err(internal_not_committed(
@@ -5694,7 +5699,7 @@ async fn finalize_retirement_tx(
         .bind(retirement_id)
         .fetch_all(&mut **conn)
         .await
-        .map_err(|err| internal_not_committed("sqlite_ret_digests", err.to_string()))?,
+        .map_err(|err| retirement_sql_error("sqlite_ret_digests", err))?,
         BackendConn::Postgres(conn) => sqlx::query_as(
             "SELECT DISTINCT content_blake3, CASE WHEN publication_id = retirement_id THEN 1 ELSE 0 END FROM blob_retirement_targets
              WHERE space_id = $1 AND retirement_id = $2",
@@ -5703,7 +5708,7 @@ async fn finalize_retirement_tx(
         .bind(retirement_id)
         .fetch_all(&mut **conn)
         .await
-        .map_err(|err| internal_not_committed("pg_ret_digests", err.to_string()))?,
+        .map_err(|err| retirement_sql_error("pg_ret_digests", err))?,
     };
 
     // Keep the immutable publication audit, but a discarded upload cannot leave
@@ -5719,7 +5724,7 @@ async fn finalize_retirement_tx(
                     .bind(retirement_id)
                     .execute(&mut **conn)
                     .await
-                    .map_err(|err| internal_not_committed("sqlite_retire_pubs", err.to_string()))?;
+                    .map_err(|err| retirement_sql_error("sqlite_retire_pubs", err))?;
                 if publication_only != 0 {
                     sqlx::query(RETIRE_UNUSED_DIGEST)
                         .bind(now_ms)
@@ -5727,9 +5732,7 @@ async fn finalize_retirement_tx(
                         .bind(&d_bytes)
                         .execute(&mut **conn)
                         .await
-                        .map_err(|err| {
-                            internal_not_committed("retire_unused_digest", err.to_string())
-                        })?;
+                        .map_err(|err| retirement_sql_error("retire_unused_digest", err))?;
                     continue;
                 }
 
@@ -5743,7 +5746,7 @@ async fn finalize_retirement_tx(
                 .bind(&d_bytes)
                 .execute(&mut **conn)
                 .await
-                .map_err(|err| internal_not_committed("sqlite_reopen_cat", err.to_string()))?;
+                .map_err(|err| retirement_sql_error("sqlite_reopen_cat", err))?;
             }
             BackendConn::Postgres(conn) => {
                 sqlx::query(FINALIZE_PUBLICATIONS)
@@ -5753,7 +5756,7 @@ async fn finalize_retirement_tx(
                     .bind(retirement_id)
                     .execute(&mut **conn)
                     .await
-                    .map_err(|err| internal_not_committed("pg_retire_pubs", err.to_string()))?;
+                    .map_err(|err| retirement_sql_error("pg_retire_pubs", err))?;
                 if publication_only != 0 {
                     sqlx::query(RETIRE_UNUSED_DIGEST)
                         .bind(now_ms)
@@ -5761,9 +5764,7 @@ async fn finalize_retirement_tx(
                         .bind(&d_bytes)
                         .execute(&mut **conn)
                         .await
-                        .map_err(|err| {
-                            internal_not_committed("retire_unused_digest", err.to_string())
-                        })?;
+                        .map_err(|err| retirement_sql_error("retire_unused_digest", err))?;
                     continue;
                 }
 
@@ -5777,7 +5778,7 @@ async fn finalize_retirement_tx(
                 .bind(&d_bytes)
                 .execute(&mut **conn)
                 .await
-                .map_err(|err| internal_not_committed("pg_reopen_cat", err.to_string()))?;
+                .map_err(|err| retirement_sql_error("pg_reopen_cat", err))?;
             }
         }
     }
@@ -5794,7 +5795,7 @@ async fn finalize_retirement_tx(
             .bind(retirement_id)
             .execute(&mut **conn)
             .await
-            .map_err(|err| internal_not_committed("sqlite_complete_ret", err.to_string()))?;
+            .map_err(|err| retirement_sql_error("sqlite_complete_ret", err))?;
         }
         BackendConn::Postgres(conn) => {
             sqlx::query(
@@ -5806,11 +5807,44 @@ async fn finalize_retirement_tx(
             .bind(retirement_id)
             .execute(&mut **conn)
             .await
-            .map_err(|err| internal_not_committed("pg_complete_ret", err.to_string()))?;
+            .map_err(|err| retirement_sql_error("pg_complete_ret", err))?;
         }
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn sqlite_retirement_retries_interrupted_reads_but_stops_on_schema_errors() {
+    use retirement_worker::retry_after;
+    use sqlx::Connection;
+
+    let mut db = sqlx::SqliteConnection::connect("sqlite::memory:")
+        .await
+        .unwrap();
+    let space = SpaceId::from_bytes([6; 16]);
+    let missing = finalize_retirement_tx(&mut BackendConn::Sqlite(&mut db), &space, "r")
+        .await
+        .unwrap_err();
+    assert_eq!(retry_after(&missing), None);
+
+    sqlx::raw_sql(crate::schema::SQLITE_BASELINE_DDL)
+        .execute(&mut db)
+        .await
+        .unwrap();
+    db.lock_handle()
+        .await
+        .unwrap()
+        .set_progress_handler(1, || false);
+    let interrupted = finalize_retirement_tx(&mut BackendConn::Sqlite(&mut db), &space, "r")
+        .await
+        .unwrap_err();
+    assert!(retry_after(&interrupted).is_some());
+    db.lock_handle().await.unwrap().remove_progress_handler();
+    finalize_retirement_tx(&mut BackendConn::Sqlite(&mut db), &space, "r")
+        .await
+        .unwrap();
 }
 
 #[cfg(test)]

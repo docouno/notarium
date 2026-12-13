@@ -233,13 +233,15 @@ resets its quarantine. Canonical retirement
 workers own the physical operation and recover durable work after interruption.
 Each store admits up to four physical sweep attempts at once. When all four
 slots are in use, mature entries stay eligible for the next sweep. A failed
-attempt releases its slot and records the next retry time in SQL. One dispatcher
+attempt releases its slot and records the next retry time in SQL for
+transient failures. One dispatcher
 visits the pending retirements in bounded pages across Spaces. Startup and
 lease recovery resume sealed work. Local files belong to immutable publication
 IDs. Reusing the same content digest after retirement creates a new file.
 An outstanding installation backup can read a retiring publication until the
-hold is released. If the internal read deadline expires during physical
-cleanup, the worker retries the recorded deletion with backoff.
+hold is released. If the internal read deadline expires or a transient SQL
+error interrupts a progress update during physical cleanup, the worker
+retries the recorded deletion with backoff.
 
 ## Backup, verification and restore
 
@@ -247,7 +249,8 @@ cleanup, the worker retries the recorded deletion with backoff.
   paused. The Canonical preparation task coordinates both pins and resumes with
   the Control worker. Both writers acknowledge resume before materialization
   of the database spools and CAS bytes. Each owner confirms resource cleanup on
-  close, including during shutdown. A missing PostgreSQL rollback acknowledgement
+  close, including during shutdown. The PostgreSQL snapshot age limit covers
+  the last flush and source rollback. A missing PostgreSQL rollback acknowledgement
   ends the operation with an error. The ZIP64 archive contains `manifest.json`,
   `db/control`, `db/canonical`,
   `cas/index` and `cas/data`. Keep the external keyring separately. The archive
@@ -269,8 +272,9 @@ cleanup, the worker retries the recorded deletion with backoff.
   against the note ID, carrier digest and uncompressed carrier size.
   Each retained revision must decode as its declared entity and owner within
   the Space's captured history and sequence ceiling. A retained note revision's
-  parent and restore source, when present, must belong to that same note.
-  The verifier checks
+  parent and restore source, when present, must be earlier revisions of
+  that same note. Board placements must match the latest rank revision.
+  A removed rank must have no current placement. The verifier checks
   timestamps and revision pointers for folders, notes and threads, including
   Skill notes. A retained note's title and update sequence must match
   its current revision and visibility cutoff. Title and slug lookup keys
@@ -467,8 +471,10 @@ PostgreSQL data directories. The work directory in this command uses the
 bind-mounted Cargo target volume.
 
 Set `NOTARIUM_CLOUD_ARCHIVE_TAKEOVER=10000`
-to kill the first Cloud worker after 201 durable units, remove its local
-staging directory, and finish the import in a separate process. Pass these
+to kill the first Cloud worker after one folder and 200 notes have committed,
+remove its local staging directory, and finish the import in a separate process.
+The fixture also reads a selected note's ZIP from another node, checking
+both ends of the file, its length, ETag and seven-day lifetime. Pass these
 variables to the pinned container with `env` under the storage fixture wrapper.
 Run the maintenance test with `-- --test-threads=1 --nocapture` for isolated
 samples. `NOTARIUM_SQLITE_FSCK_LARGE=1` verifies SQLite images larger than

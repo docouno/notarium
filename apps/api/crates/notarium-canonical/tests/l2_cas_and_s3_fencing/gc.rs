@@ -707,6 +707,107 @@ async fn postgres_gc_owns_a_retirement_after_losing_the_commit_acknowledgement()
 }
 
 #[tokio::test]
+async fn postgres_gc_retries_interrupted_target_confirmation_without_restart() {
+    use notarium_core::{ids::BackupId, ports::BackupParticipantPort};
+
+    let fixtures = StorageTestFixtures::load_required();
+    let schema = fixtures.fresh_pg_schema();
+    let config = fixtures
+        .open_pg_s3_config(sample_installation_id(66), &schema)
+        .await;
+    let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
+    let (scope, epoch) = init_test_space(&store, 66).await;
+    let prepared = orphan(&store, &scope, epoch, 66).await;
+    let publication = store
+        .active_blob_publication_id_for_test(&scope.space_id, prepared.digest())
+        .await
+        .unwrap()
+        .unwrap();
+    mature(&store).await;
+
+    // Sequence increments survive rollback. Interrupt only the first confirmation,
+    // after the exact S3 data version has already been deleted.
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "CREATE SEQUENCE {schema}.confirmation_attempts;
+         CREATE FUNCTION {schema}.interrupt_confirmation() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+            IF nextval('{schema}.confirmation_attempts') = 1 THEN
+                RAISE EXCEPTION 'interrupted confirmation' USING ERRCODE = '57014';
+            END IF;
+            RETURN NEW;
+         END; $$;
+         CREATE TRIGGER interrupt_confirmation BEFORE UPDATE OF target_completed
+         ON {schema}.blob_retirement_targets FOR EACH ROW WHEN (NEW.target_completed = 1)
+         EXECUTE FUNCTION {schema}.interrupt_confirmation()"
+    )))
+    .execute(&mut fixtures.open_raw_pg().await)
+    .await
+    .unwrap();
+    let ctx = maintenance_ctx(ServicePurpose::Backup);
+    let page = store
+        .sweep_blob_gc(&ctx.budget, &scope, epoch, None)
+        .await
+        .unwrap();
+    assert!(page.failure.is_none());
+    assert_eq!(page.retirements, 1);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !store.storage_cleanup_idle_for_test() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the same writer must finish GC without another sweep");
+    assert_eq!(
+        store
+            .execute_diagnostic_read_sql_for_test(
+                None,
+                "SELECT last_value FROM confirmation_attempts"
+            )
+            .await
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        store
+            .execute_diagnostic_read_sql_for_test(None, "SELECT count(*) FROM blob_gc_retries")
+            .await
+            .unwrap(),
+        0
+    );
+    assert!(
+        store
+            .blob_publication_physically_removed_for_test(
+                &scope.space_id,
+                &publication,
+                prepared.digest(),
+                prepared.raw_size()
+            )
+            .await
+            .unwrap()
+    );
+    let mut source = store
+        .prepare(
+            ctx,
+            BackupId::from_bytes([66; 16]),
+            store.default_backup_budget(),
+        )
+        .await
+        .unwrap();
+    source
+        .acquire_hold()
+        .await
+        .unwrap()
+        .release()
+        .await
+        .unwrap();
+    source.abort().await.unwrap();
+    let ticket = store.stage_blob(&scope, epoch, &prepared).await.unwrap();
+    bind(&store, &scope, epoch, &NoteId::from_bytes([67; 16]), ticket).await;
+    runtime.shutdown().await.unwrap();
+    fixtures.drop_pg_schema(&schema).await;
+}
+
+#[tokio::test]
 async fn local_gc_retries_sealed_and_immediate_retirements_after_reader_timeout() {
     use notarium_core::{error::RetryAdvice, ids::BackupId, ports::BackupParticipantPort};
 

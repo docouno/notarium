@@ -10,7 +10,7 @@ use notarium_core::{
     DomainError,
     auth::{TAINT_EXTERNAL_SPACE, TAINT_SECRET_CONTENT},
     error::{PortError, ValidationReason},
-    ids::{FolderId, RevisionId},
+    ids::{FolderId, PrincipalId, RevisionId},
     ports::ServicePurpose,
 };
 use notarium_jobs::{ArchiveInput, BackupOptions, FsckInput, RestoreTarget, run_fsck, run_restore};
@@ -184,6 +184,9 @@ enum HistoryCase {
     FolderLifecycle,
     FolderCutoff,
     ThreadCutoff,
+    MissingRank,
+    WrongPlacementActor,
+    RankAfterRemoval,
     ModelBlobFormat,
     PlainBlob(i64),
     NoteCutoff,
@@ -252,6 +255,18 @@ fn with_secret_taint(bytes: &[u8]) -> Vec<u8> {
     envelope.encode().unwrap()
 }
 
+// Keep a matching overlay, revision ID and visibility cut. The removal
+// flag alone makes the overlay invalid.
+fn mark_rank_removed(bytes: &[u8]) -> Vec<u8> {
+    let mut envelope = RevisionMetadataEnvelope::decode(bytes).unwrap();
+    let RevisionMetadataPayload::Rank(rank) = &mut envelope.payload else {
+        panic!("expected a rank revision")
+    };
+    assert!(!rank.removed);
+    rank.removed = true;
+    envelope.encode().unwrap()
+}
+
 // Keep the head, folded key and selected revision in agreement so the
 // only difference at the boundary is the final Markdown filename.
 fn with_note_slug(bytes: &[u8], slug: &str) -> Vec<u8> {
@@ -291,6 +306,21 @@ impl HistoryCase {
     fn sqlite(self, db: &rusqlite::Connection, carrier: &[u8]) {
         use HistoryCase::*;
         match self {
+            MissingRank => assert_eq!(db.execute("DELETE FROM view_rank_overlays", []).unwrap(), 1),
+            WrongPlacementActor => assert_eq!(db.execute(
+                "UPDATE view_rank_overlays SET placement_actor_id=?1 WHERE placement_actor_id<>?1",
+                [PrincipalId::from_bytes([0x9b; 16]).as_str()],
+            ).unwrap(), 1),
+            RankAfterRemoval => {
+                let bytes: Vec<u8> = db.query_row(
+                    "SELECT metadata_msgpack FROM revisions WHERE rev_id=(SELECT rank_rev_id FROM view_rank_overlays)",
+                    [], |row| row.get(0),
+                ).unwrap();
+                assert_eq!(db.execute(
+                    "UPDATE revisions SET metadata_msgpack=?1 WHERE rev_id=(SELECT rank_rev_id FROM view_rank_overlays)",
+                    [mark_rank_removed(&bytes)],
+                ).unwrap(), 1);
+            }
             JobInputMissing | JobInputMalformed => {
                 let wire=(self==JobInputMalformed).then_some(vec![0xc1u8]);
                 assert_eq!(db.execute("UPDATE content_jobs SET payload_msgpack=?1 WHERE job_kind='import' AND payload_erased_by_purge=0",[wire]).unwrap(),1);
@@ -561,6 +591,30 @@ impl HistoryCase {
             change_table(spool, table, |rows| rows[0][index] = value);
         }
         match self {
+            MissingRank => {
+                return change_table(spool, "view_rank_overlays", |rows| {
+                    assert_eq!(rows.len(), 1);
+                    rows.clear();
+                });
+            }
+            WrongPlacementActor => {
+                return set_column(
+                    spool,
+                    "view_rank_overlays",
+                    "placement_actor_id",
+                    Text(PrincipalId::from_bytes([0x9b; 16]).to_string()),
+                );
+            }
+            RankAfterRemoval => {
+                let rank = table_rows(spool, "view_rank_overlays")[0][7].clone();
+                return change_table(spool, "revisions", |rows| {
+                    let row = rows.iter_mut().find(|row| row[2] == rank).unwrap();
+                    let Bytes(bytes) = &mut row[11] else {
+                        panic!("expected rank metadata")
+                    };
+                    *bytes = mark_rank_removed(bytes);
+                });
+            }
             JobInputMissing | JobInputMalformed => {
                 return change_table(spool, "content_jobs", |rows| {
                     let job = rows
@@ -1290,6 +1344,9 @@ pub(super) async fn reject_corrupt_history(path: &Path, scratch: &Path, target: 
         HistoryCase::FolderLifecycle,
         HistoryCase::FolderCutoff,
         HistoryCase::ThreadCutoff,
+        HistoryCase::MissingRank,
+        HistoryCase::WrongPlacementActor,
+        HistoryCase::RankAfterRemoval,
         HistoryCase::ModelBlobFormat,
         HistoryCase::NoteCutoff,
         HistoryCase::NoteTitle,

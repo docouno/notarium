@@ -6,7 +6,7 @@ mod ownership;
 mod phase;
 mod restore;
 #[cfg(test)]
-mod sqlite_wal_tests;
+mod retention_tests;
 use ownership::{ArtifactLease, HoldOwnership, HoldWriteBudget};
 pub use phase::{BackupPreparation, PairedBackupCut, PairedPause};
 
@@ -1329,10 +1329,10 @@ fn run_sqlite_spool_on_owner_thread(
     // The source still pins the WAL during directory sync. The spool limit
     // can be tighter than the one the coordinator registered at the cut.
     #[cfg(test)]
-    sqlite_wal_tests::pause_at(final_path, sqlite_wal_tests::Point::Synced);
+    retention_tests::pause_at(final_path, retention_tests::Point::Synced);
     check_budget(total_bytes)?;
     #[cfg(test)]
-    sqlite_wal_tests::pause_at(final_path, sqlite_wal_tests::Point::Checked);
+    retention_tests::pause_at(final_path, retention_tests::Point::Checked);
     drop(src);
     drop(wal_pin);
 
@@ -2123,7 +2123,17 @@ async fn stream_postgres_spool_v1(
             return Err(error);
         }
     };
+    #[cfg(test)]
+    retention_tests::pause_at(final_path, retention_tests::Point::PostgresFlushed);
+    // The trailer flush still holds the snapshot. Include it and the
+    // rollback acknowledgement, but exclude subsequent file publication.
     pg.abort_cleanly().await?;
+    let age = started.elapsed();
+    budget.check(BackupProgress {
+        elapsed: age,
+        retention: BackupRetentionProgress::PostgresSnapshot { age },
+        spool_bytes: total_bytes,
+    })?;
     if let Err(err) = file.sync_all() {
         drop(file);
         remove_tmp_artifacts_best_effort(&pg.tmp_path);
@@ -2688,7 +2698,7 @@ struct CanonicalPreparedBackup {
     artifact_lease: Option<ArtifactLease>,
     driver: Option<PreparedBackendDriver>,
     held_histories: Option<(HoldProof, Vec<ChangeCursor>)>,
-    cleanup_failure: Option<PortError>,
+    failed_pause: Option<tokio::task::JoinHandle<Result<(), PortError>>>,
 }
 
 impl Drop for CanonicalPreparedBackup {
@@ -2782,7 +2792,8 @@ struct CanonicalPausedBackup {
     watchdog: Option<tokio::task::JoinHandle<Result<(), PortError>>>,
     held_histories: Option<(HoldProof, Vec<ChangeCursor>)>,
     unpinned_driver: Option<PreparedBackendDriver>,
-    cleanup_failure: Option<PortError>,
+    rejected_snapshot: Option<Box<CanonicalBackupSnapshot>>,
+    pin_failed: Cancellation,
 }
 
 impl CanonicalPausedBackup {
@@ -2826,8 +2837,8 @@ impl Drop for CanonicalPausedBackup {
     }
 }
 
-impl PausedBackup for CanonicalPausedBackup {
-    fn open_cut(&mut self) -> PortFuture<'_, Box<dyn BackupSnapshot>> {
+impl CanonicalPausedBackup {
+    fn open_once(&mut self) -> PortFuture<'_, Box<dyn BackupSnapshot>> {
         Box::pin(async move {
             if self.locks.lock().expect("backup pause").is_none() {
                 return Err(internal_not_committed(
@@ -2849,7 +2860,7 @@ impl PausedBackup for CanonicalPausedBackup {
 
             let expected_inst = self.store.inner.config.installation_id.clone();
             let (witness, state) = match drv {
-                PreparedBackendDriver::Sqlite(mut worker) => {
+                PreparedBackendDriver::Sqlite(worker) => {
                     let result = wait_for_phase(
                         remaining,
                         &self.caller_cancel,
@@ -2907,7 +2918,7 @@ impl PausedBackup for CanonicalPausedBackup {
                     let (witness, abort_flag, abort_notify) = match result {
                         Ok(cut) => cut,
                         Err(error) => {
-                            worker.abort_and_join().await;
+                            self.unpinned_driver = Some(PreparedBackendDriver::Sqlite(worker));
                             return Err(error);
                         }
                     };
@@ -2921,15 +2932,10 @@ impl PausedBackup for CanonicalPausedBackup {
                     )
                 }
                 PreparedBackendDriver::Postgres(mut pg) => {
-                    let conn = pg.source.as_mut().ok_or_else(|| {
-                        internal_not_committed(
-                            "pg_backup_conn_missing",
-                            "PostgreSQL backup connection missing",
-                        )
-                    })?;
                     let BackupRetentionBudget::PostgresSnapshot { max_age } =
                         self.prepare_budget.retention
                     else {
+                        self.unpinned_driver = Some(PreparedBackendDriver::Postgres(pg));
                         return Err(DomainError::validation(ValidationReason::ScopeMismatch).into());
                     };
                     let remaining = remaining.min(max_age);
@@ -2939,6 +2945,12 @@ impl PausedBackup for CanonicalPausedBackup {
                         &self.caller_cancel,
                         &self.store.inner.backup_shutdown,
                         async {
+                            let conn = pg.source.as_mut().ok_or_else(|| {
+                                internal_not_committed(
+                                    "pg_backup_conn_missing",
+                                    "PostgreSQL backup connection missing",
+                                )
+                            })?;
                             let hold = &self.held_histories.as_ref().expect("pause owns hold").0;
                             let (witness, ()) = tokio::try_join!(
                                 pin_and_read_pg_witness(&mut *conn, &expected_inst, remaining),
@@ -2951,7 +2963,7 @@ impl PausedBackup for CanonicalPausedBackup {
                     let witness = match pin_res {
                         Ok(w) => w,
                         Err(err) => {
-                            self.cleanup_failure = pg.cancel_and_close().await.err();
+                            self.unpinned_driver = Some(PreparedBackendDriver::Postgres(pg));
                             return Err(err);
                         }
                     };
@@ -2959,10 +2971,6 @@ impl PausedBackup for CanonicalPausedBackup {
                     (witness, PinnedSnapshotDriver::Postgres(pg))
                 }
             };
-            if let Err(error) = self.validate_cut(&witness) {
-                self.cleanup_failure = abort_pinned_driver(state).await.err();
-                return Err(error);
-            }
             let snapshot = CanonicalBackupSnapshot {
                 store: self.store.clone(),
                 backup_id: self.backup_id.clone(),
@@ -2982,7 +2990,32 @@ impl PausedBackup for CanonicalPausedBackup {
                     .clone(),
                 state: Some(state),
             };
-            Ok(Box::new(phase::Snapshot::new(snapshot).await?) as Box<dyn BackupSnapshot>)
+            if let Err(error) = self.validate_cut(&snapshot.witness) {
+                self.rejected_snapshot = Some(Box::new(snapshot));
+                return Err(error);
+            }
+            let snapshot = phase::Snapshot::new(snapshot).map_err(|snapshot| {
+                self.rejected_snapshot = Some(snapshot);
+                phase::closed()
+            })?;
+            Ok(Box::new(snapshot) as Box<dyn BackupSnapshot>)
+        })
+    }
+}
+
+impl PausedBackup for CanonicalPausedBackup {
+    fn open_cut(&mut self) -> PortFuture<'_, Box<dyn BackupSnapshot>> {
+        Box::pin(async move {
+            if self.pin_failed.is_cancelled() || self.unpinned_driver.is_none() {
+                return Err(DomainError::validation(ValidationReason::InvalidState).into());
+            }
+            let result = self.open_once().await;
+            if result.is_err() {
+                // Release even if the caller stops polling. The pause retains
+                // the source so resume can acknowledge its eventual cleanup.
+                self.pin_failed.cancel();
+            }
+            result
         })
     }
 
@@ -2999,20 +3032,21 @@ impl PausedBackup for CanonicalPausedBackup {
                     .await
                     .map_err(|err| internal_not_committed("backup_pause_watchdog", err.to_string()))
                     .flatten()
-                    .and(Err(DomainError::validation(
-                        ValidationReason::BudgetExceeded,
-                    )
-                    .into()))
             };
             let source = match unpinned {
+                Some(PreparedBackendDriver::Postgres(mut pg)) if pg.pinned_at.is_some() => {
+                    pg.cancel_and_close().await
+                }
                 Some(drv) => drv.abort().await,
                 None => Ok(()),
             };
-            self.cleanup_failure
-                .take()
-                .map_or(Ok(()), Err)
-                .and(result)
+            let rejected = match self.rejected_snapshot.take() {
+                Some(snapshot) => snapshot.close().await,
+                None => Ok(()),
+            };
+            result
                 .and(source)
+                .and(rejected)
                 .and(ArtifactLease::discard(self.artifact_lease.take()).await)
         })
     }
@@ -3575,9 +3609,16 @@ impl CanonicalPreparedBackup {
                 Some(driver) => driver.abort().await,
                 None => Ok(()),
             };
-            self.cleanup_failure
-                .take()
-                .map_or(Ok(()), Err)
+            let pause = match self.failed_pause.take() {
+                Some(cleanup) => cleanup
+                    .await
+                    .map_err(|error| {
+                        internal_not_committed("backup_failed_pause_cleanup", error.to_string())
+                    })
+                    .flatten(),
+                None => Ok(()),
+            };
+            pause
                 .and(source)
                 .and(ArtifactLease::discard(self.artifact_lease.take()).await)
         })
@@ -3656,12 +3697,16 @@ impl CanonicalPreparedBackup {
             let safe_point = match result {
                 Ok(value) => value,
                 Err(error) => {
-                    if let PreparedBackendDriver::Postgres(pg) = &drv
-                        && waiting_on_barrier
-                    {
-                        pg.cancel_backend(pg.barrier_pid).await;
-                    }
-                    self.cleanup_failure = drv.abort().await.err();
+                    // Let the coordinator resume Control immediately. The
+                    // preparation must acknowledge this cleanup on abort.
+                    self.failed_pause = Some(self.store.inner.backup_executor.spawn(async move {
+                        if let PreparedBackendDriver::Postgres(pg) = &drv
+                            && waiting_on_barrier
+                        {
+                            pg.cancel_backend(pg.barrier_pid).await;
+                        }
+                        drv.abort().await
+                    }));
                     return Err(error);
                 }
             };
@@ -3681,19 +3726,28 @@ impl CanonicalPreparedBackup {
                 .saturating_sub(self.prepared_at.elapsed());
             let shutdown = self.store.inner.backup_shutdown.clone();
             let cancel = self.caller_cancel.clone();
+            let pin_failed = Cancellation::default();
+            let failed = pin_failed.clone();
             let watchdog = self.store.inner.backup_executor.spawn(async move {
-                tokio::select! {
-                    () = tokio::time::sleep(lifetime) => {},
-                    () = cancel.cancelled() => {},
-                    () = shutdown.cancelled() => {},
-                    () = hold_release.cancelled() => {},
-                }
+                let expired = tokio::select! {
+                    biased;
+                    () = failed.cancelled() => false,
+                    () = tokio::time::sleep(lifetime) => true,
+                    () = cancel.cancelled() => true,
+                    () = shutdown.cancelled() => true,
+                    () = hold_release.cancelled() => true,
+                };
                 let locks = weak
                     .upgrade()
                     .and_then(|locks| locks.lock().expect("backup pause").take());
                 if let Some(mut locks) = locks {
                     drop(locks.local.take());
                     locks.release().await?;
+                    if expired {
+                        return Err(
+                            DomainError::validation(ValidationReason::BudgetExceeded).into()
+                        );
+                    }
                 }
                 Ok(())
             });
@@ -3710,7 +3764,8 @@ impl CanonicalPreparedBackup {
                 watchdog: Some(watchdog),
                 held_histories: self.held_histories.take(),
                 unpinned_driver: Some(drv),
-                cleanup_failure: None,
+                rejected_snapshot: None,
+                pin_failed,
             })
         })
     }
@@ -3924,7 +3979,7 @@ impl CanonicalStore {
             artifact_lease: Some(artifact_lease.into_lease()),
             driver: Some(driver),
             held_histories: None,
-            cleanup_failure: None,
+            failed_pause: None,
         })
     }
 }

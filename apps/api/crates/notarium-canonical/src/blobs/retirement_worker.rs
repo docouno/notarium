@@ -199,21 +199,25 @@ impl Work {
             .await
         {
             Err(PortError::Domain(DomainError::ResourceNotFound)) => Ok(()),
-            // This attempt has its own read deadline. Both worker paths can
-            // resume the sealed targets by ID under their existing backoff.
-            Err(PortError::DeadlineExceeded(failure))
-                if failure.effect() == CommitEffect::NotCommitted
-                    && failure.retry() == RetryAdvice::Never =>
+            // Shared SQL boundaries cannot promise replay of arbitrary
+            // commands. These workers have sealed targets and a durable ID.
+            Err(
+                error @ (PortError::DeadlineExceeded(failure) | PortError::Unavailable(failure)),
+            ) if failure.effect() == CommitEffect::NotCommitted
+                && failure.retry() == RetryAdvice::Never =>
             {
-                Err(PortError::DeadlineExceeded(
-                    OperationalFailure::new(
-                        failure.diagnostic_ref(),
-                        failure.effect(),
-                        RetryAdvice::RetrySameCommand,
-                        true,
-                    )
-                    .expect("retirement retries use a durable ID"),
-                ))
+                let retry = OperationalFailure::new(
+                    failure.diagnostic_ref(),
+                    failure.effect(),
+                    RetryAdvice::RetrySameCommand,
+                    true,
+                )
+                .expect("retirement retries use a durable ID");
+                Err(if matches!(error, PortError::DeadlineExceeded(_)) {
+                    PortError::DeadlineExceeded(retry)
+                } else {
+                    PortError::Unavailable(retry)
+                })
             }
             result => result,
         }

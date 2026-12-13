@@ -34,7 +34,7 @@ impl Drop for Operation {
     }
 }
 impl Client {
-    async fn request<T>(
+    async fn dispatch<T>(
         &self,
         command: impl FnOnce(oneshot::Sender<Result<T, PortError>>) -> Command,
     ) -> Result<T, PortError> {
@@ -42,30 +42,29 @@ impl Client {
             session: self.session.clone(),
             complete: false,
         };
-        let result = async {
-            self.session.check()?;
-            let (tx, rx) = oneshot::channel();
-            self.commands.try_send(command(tx)).map_err(|_| failure())?;
-            self.session
-                .operation
-                .run(
-                    async { rx.await.map_err(|_| failure())? },
-                    notarium_core::error::CommitEffect::NotCommitted,
-                )
-                .await
+        self.session.check()?;
+        let (tx, rx) = oneshot::channel();
+        self.commands.try_send(command(tx)).map_err(|_| failure())?;
+        let value = self
+            .session
+            .operation
+            .run(
+                async { rx.await.map_err(|_| failure())? },
+                notarium_core::error::CommitEffect::NotCommitted,
+            )
+            .await?;
+        operation.complete();
+        Ok(value)
+    }
+    async fn request<T>(
+        &self,
+        command: impl FnOnce(oneshot::Sender<Result<T, PortError>>) -> Command,
+    ) -> Result<T, PortError> {
+        let result = self.dispatch(command).await;
+        if result.is_err() {
+            self.session.closed().await?;
         }
-        .await;
-        match result {
-            Ok(value) => {
-                operation.complete();
-                Ok(value)
-            }
-            Err(error) => {
-                self.session.cancel();
-                self.session.closed().await?;
-                Err(error)
-            }
-        }
+        result
     }
     async fn close(&self) -> Result<(), PortError> {
         self.session.cancel();
@@ -84,7 +83,7 @@ struct Hold {
 struct Paused {
     client: Client,
     owns: bool,
-    opened: bool,
+    pin_attempted: bool,
 }
 struct Snapshot {
     client: Client,
@@ -148,7 +147,7 @@ impl PreparedBackup for Prepared {
             Ok(Box::new(Paused {
                 client: self.client.clone(),
                 owns: true,
-                opened: false,
+                pin_attempted: false,
             }) as Box<dyn PausedBackup>)
         })
     }
@@ -164,11 +163,13 @@ impl BackupHold for Hold {
 impl PausedBackup for Paused {
     fn open_cut(&mut self) -> PortFuture<'_, Box<dyn BackupSnapshot>> {
         Box::pin(async move {
-            if !self.owns || self.opened {
+            if !self.owns || self.pin_attempted {
                 return Err(failure());
             }
-            let witness = self.client.request(Command::Pin).await?;
-            self.opened = true;
+            // A failed pin cancels this session locally. Report it immediately
+            // so the coordinator can resume both participants together.
+            self.pin_attempted = true;
+            let witness = self.client.dispatch(Command::Pin).await?;
             Ok(Box::new(Snapshot {
                 client: self.client.clone(),
                 witness,
@@ -179,8 +180,10 @@ impl PausedBackup for Paused {
     }
     fn resume(mut self: Box<Self>) -> PortFuture<'static, ()> {
         Box::pin(async move {
+            // After a failed pin, request observes local cancellation and
+            // waits for the owner's cleanup before returning the error.
             self.client.request(Command::Resume).await?;
-            if !self.opened {
+            if !self.pin_attempted {
                 // Without a snapshot this is the last owner. The writer ACK
                 // precedes cleanup of staging files and the admission permit.
                 self.client.session.closed().await?;

@@ -124,7 +124,7 @@ pub(crate) fn pg_read_error(stage: &'static str, error: sqlx::Error) -> PortErro
     {
         return deadline_not_committed(stage, "PostgreSQL read statement was canceled");
     }
-    internal_not_committed(stage, error.to_string())
+    crate::codec::sql_not_committed(stage, error)
 }
 
 async fn pg_read_cancelled(budget: Option<&CallBudget>) -> PortError {
@@ -3132,7 +3132,7 @@ pub(crate) async fn load_space_record(
             .bind(space_id.as_str())
             .fetch_optional(&mut **conn)
             .await
-            .map_err(|err| internal_not_committed("sqlite_load_space", err.to_string()))?
+            .map_err(|err| crate::codec::sql_not_committed("sqlite_load_space", err))?
             .ok_or(DomainError::ResourceNotFound)?;
             (
                 row.get("history_incarnation"),

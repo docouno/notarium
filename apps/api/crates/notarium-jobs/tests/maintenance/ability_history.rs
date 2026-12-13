@@ -13,7 +13,7 @@ fn skill_carrier(slug: &str) -> String {
     )
 }
 
-fn mutation<T>(ctx: &SpaceContext, input: T) -> Mutation<T> {
+pub(super) fn mutation<T>(ctx: &SpaceContext, input: T) -> Mutation<T> {
     Mutation {
         identity: CommandIdentity {
             scope: ctx.scope().clone(),
@@ -89,7 +89,7 @@ async fn empty_memory(store: &CanonicalStore, ctx: &SpaceContext) -> ResolvedMem
     slot.resolved
 }
 
-async fn undo_memory(store: &CanonicalStore, ctx: &SpaceContext) -> RollbackResult {
+pub(super) fn agent_context(ctx: &SpaceContext) -> (AgentRunId, SpaceContext) {
     use notarium_core::auth::ChatAudience;
 
     let run = AgentRunId::from_bytes(codec::ordered_id_16().unwrap());
@@ -102,6 +102,14 @@ async fn undo_memory(store: &CanonicalStore, ctx: &SpaceContext) -> RollbackResu
             ctx.auth().spaces().clone(),
         )
         .unwrap();
+    (
+        run,
+        SpaceContext::new(agent, ctx.scope().clone(), budget()).unwrap(),
+    )
+}
+
+async fn undo_memory(store: &CanonicalStore, ctx: &SpaceContext) -> RollbackResult {
+    let (run, agent) = agent_context(ctx);
     let request = AppendMemory {
         target: empty_memory(store, ctx).await,
         text: "Temporary decision".into(),
@@ -109,10 +117,7 @@ async fn undo_memory(store: &CanonicalStore, ctx: &SpaceContext) -> RollbackResu
         mode: MemoryWriteMode::CreateIfMissing,
     };
     let created = store
-        .append_memory(
-            SpaceContext::new(agent, ctx.scope().clone(), budget()).unwrap(),
-            mutation(ctx, request),
-        )
+        .append_memory(agent, mutation(ctx, request))
         .await
         .unwrap();
     assert_eq!(created.value.outcome, MemoryAppendOutcome::Created);
@@ -418,6 +423,7 @@ pub(super) async fn round_trip(
     // Reopening the memory slot then needs both revision links.
     let first = Box::pin(undo_memory(store, &ctx)).await;
     let second = Box::pin(undo_memory(store, &ctx)).await;
+    let board = Box::pin(rank_history::create(store, &ctx)).await;
     let schema = Box::pin(install_schemas(store, &auth(scope, owner))).await;
     let path = scratch.join("ability-history.zip");
     let cleared = scratch.join("cleared.zip");
@@ -463,6 +469,7 @@ pub(super) async fn round_trip(
     let (cold, runtime) = CanonicalRuntime::open(config).await.unwrap();
     let rotated = &restored.histories[0].scope;
     assert_ne!(rotated.incarnation, scope.incarnation);
+    board.check(&cold, &restored.histories[0]).await;
     history.check(&cold, rotated, owner).await;
     empty_memory(&cold, &auth(rotated, owner)).await;
     let snapshot = cold

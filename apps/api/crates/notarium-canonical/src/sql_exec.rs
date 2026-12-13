@@ -57,7 +57,7 @@ impl<'c> WriteTransaction<'c> {
                 .begin_with("BEGIN IMMEDIATE")
                 .await
                 .map(Self::Sqlite)
-                .map_err(|e| internal_not_committed("sqlite_begin_write", e.to_string())),
+                .map_err(|e| crate::codec::sql_not_committed("sqlite_begin_write", e)),
             // Privacy checks after taking a Space lock must see commits made
             // since the initial schema lock query, even on REPEATABLE READ sessions.
             BackendConn::Postgres(conn) => conn
@@ -68,7 +68,7 @@ impl<'c> WriteTransaction<'c> {
                 )
                 .await
                 .map(Self::Postgres)
-                .map_err(|e| internal_not_committed("pg_begin_write", e.to_string())),
+                .map_err(|e| crate::codec::sql_not_committed("pg_begin_write", e)),
         }
     }
 
@@ -111,7 +111,7 @@ impl BackendConn<'_> {
                 sqlx::query("BEGIN DEFERRED")
                     .execute(&mut **conn)
                     .await
-                    .map_err(|err| internal_not_committed("sqlite_begin_read", err.to_string()))?;
+                    .map_err(|err| crate::codec::sql_not_committed("sqlite_begin_read", err))?;
             }
             Self::Postgres(conn) => {
                 let mut stmt =
@@ -123,7 +123,7 @@ impl BackendConn<'_> {
                 sqlx::raw_sql(sqlx::AssertSqlSafe(stmt))
                     .execute(&mut **conn)
                     .await
-                    .map_err(|err| internal_not_committed("pg_begin_read", err.to_string()))?;
+                    .map_err(|err| crate::codec::sql_not_committed("pg_begin_read", err))?;
             }
         }
         Ok(())
@@ -135,13 +135,13 @@ impl BackendConn<'_> {
                 sqlx::query("COMMIT")
                     .execute(&mut **conn)
                     .await
-                    .map_err(|err| internal_not_committed("sqlite_commit_read", err.to_string()))?;
+                    .map_err(|err| crate::codec::sql_not_committed("sqlite_commit_read", err))?;
             }
             Self::Postgres(conn) => {
                 sqlx::raw_sql("COMMIT")
                     .execute(&mut **conn)
                     .await
-                    .map_err(|err| internal_not_committed("pg_commit_read", err.to_string()))?;
+                    .map_err(|err| crate::codec::sql_not_committed("pg_commit_read", err))?;
             }
         }
         Ok(())

@@ -101,7 +101,7 @@ pub(super) async fn remove_tx(
             .await
             .map(|_| ()),
     }
-    .map_err(sql_error)
+    .map_err(|err| retirement_sql_error("gc_retry_schedule", err))
 }
 
 fn sql_error(err: sqlx::Error) -> PortError {

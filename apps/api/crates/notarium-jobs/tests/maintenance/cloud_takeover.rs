@@ -1348,6 +1348,17 @@ pub(super) async fn exercise(
         ..first
     };
     assert!(!second.root.exists());
+    // Only the second process runs an export worker. Bracket publication
+    // with the same database clock on both sides of the process boundary.
+    let database_time = async |db: &mut PgConnection| {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT floor(extract(epoch from clock_timestamp()) * 1000)::BIGINT",
+        )
+        .fetch_one(db)
+        .await
+        .unwrap()
+    };
+    let before_export = database_time(&mut backstop).await;
     let mut b = WorkerProcess::start(&second);
     assert_eq!(
         wait_for(&mut backstop, &space, &job.id, entries as i64 + 1, true).await,
@@ -1381,14 +1392,26 @@ pub(super) async fn exercise(
         "succeeded",
     );
     let export = canonical.get_job(ctx.clone(), export_job.id).await.unwrap();
+    let after_export = database_time(&mut backstop).await;
     b.kill();
     fs::remove_dir_all(&second.root).unwrap();
     let output = jobs
         .open_export(ctx.clone(), &export.artifacts[0])
         .await
         .unwrap();
+    let metadata = output.metadata();
+    let seven_days_ms = 7 * 24 * 60 * 60 * 1_000_i64;
+    assert!((before_export..=after_export).contains(&(metadata.expires_at_ms - seven_days_ms)));
+    let first = output.read_chunk(budget(), 0, 4).await.unwrap();
+    let last = output
+        .read_chunk(budget(), metadata.bytes - 5, 5)
+        .await
+        .unwrap();
     let bytes = output.read_chunk(budget(), 0, 64 * 1024).await.unwrap();
-    assert_eq!(bytes.len() as u64, output.metadata().bytes);
+    assert_eq!(bytes.len() as u64, metadata.bytes);
+    assert_eq!(&first[..], &bytes[..4]);
+    assert_eq!(&last[..], &bytes[bytes.len() - 5..]);
+    assert_eq!(metadata.etag.as_bytes(), blake3::hash(&bytes).as_bytes());
     let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
     let mut read = String::new();
     zip.by_name("cross-node.md")

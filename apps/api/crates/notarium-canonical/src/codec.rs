@@ -48,6 +48,51 @@ pub fn internal_not_committed(tag: &str, detail: impl AsRef<str>) -> PortError {
     PortError::Internal(failure)
 }
 
+pub(crate) fn is_transient_sql_error(err: &sqlx::Error) -> bool {
+    match err {
+        sqlx::Error::Io(_) | sqlx::Error::PoolTimedOut => true,
+        sqlx::Error::Database(db) => {
+            if let Some(pg) = db.try_downcast_ref::<sqlx::postgres::PgDatabaseError>() {
+                matches!(
+                    pg.code(),
+                    "57014" | "55P03" | "40001" | "40P01" // cancellation, lock, serialization, deadlock
+                        | "08000" | "08003" | "08006" | "57P01" | "57P02" | "57P03"
+                )
+            } else {
+                // SQLite extended result codes carry the primary code in the low byte.
+                db.code()
+                    .and_then(|code| code.parse::<i32>().ok())
+                    .is_some_and(|code| {
+                        matches!(
+                            code & 0xff,
+                            libsqlite3_sys::SQLITE_BUSY
+                                | libsqlite3_sys::SQLITE_LOCKED
+                                | libsqlite3_sys::SQLITE_INTERRUPT
+                        )
+                    })
+            }
+        }
+        _ => false,
+    }
+}
+
+// Losing the connection before COMMIT is a dependency failure. Only the
+// owner of an idempotent operation may opt in to a retry.
+pub(crate) fn sql_not_committed(stage: &'static str, err: sqlx::Error) -> PortError {
+    if !is_transient_sql_error(&err) {
+        return internal_not_committed(stage, err.to_string());
+    }
+    PortError::Unavailable(
+        OperationalFailure::new(
+            diagnostic_digest(stage, &err.to_string()),
+            CommitEffect::NotCommitted,
+            RetryAdvice::Never,
+            false,
+        )
+        .expect("the SQL boundary does not promise a retry"),
+    )
+}
+
 pub fn unavailable_retryable(tag: &str, detail: impl AsRef<str>, after: Duration) -> PortError {
     let failure = OperationalFailure::new(
         diagnostic_digest(tag, detail.as_ref()),

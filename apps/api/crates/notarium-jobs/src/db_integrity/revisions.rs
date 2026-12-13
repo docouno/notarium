@@ -1,5 +1,6 @@
 //! The immutable revision selected by the reader must belong to the retained head.
 mod changes;
+mod ranks;
 mod shape;
 
 use super::*;
@@ -42,6 +43,7 @@ pub(super) fn metadata(
         (Thread(t), "thread") => t.thread_id.as_str() == owner && valid_chat_title(&t.title),
         (Rank(r), "rank") => {
             owner == format!("{}:{}:{}", r.view_note_id, r.view_key, r.target_note_id)
+                && notarium_canonical::domain::board::decode_rank_u128(&r.sort_rank_lexo).is_ok()
         }
         (AgentRun(r), "agent_run") => r.run_id.as_str() == owner,
         _ => false,
@@ -130,9 +132,13 @@ impl FolderFields<'_> {
 
 // Reader-visible paths and authorization fields must describe the
 // selected revision. Thread taint has a separate monotonicity check.
-fn head_witness(rev: &str, visibility_seq: i64, value: &RevisionMetadataPayload) -> Key {
+fn head_witness(
+    rev: &str,
+    visibility_seq: i64,
+    value: &RevisionMetadataPayload,
+) -> Result<Option<Key>, PortError> {
     let parent = head_link(value).unwrap_or("");
-    match value {
+    Ok(Some(match value {
         RevisionMetadataPayload::Folder(f) => {
             FolderFields::from(f).witness(rev, parent, visibility_seq)
         }
@@ -157,8 +163,9 @@ fn head_witness(rev: &str, visibility_seq: i64, value: &RevisionMetadataPayload)
             &t.title,
             &visibility_seq.to_string(),
         ]),
-        _ => key(&[rev, parent, &visibility_seq.to_string()]),
-    }
+        RevisionMetadataPayload::Rank(r) => return ranks::expected(rev, visibility_seq, r),
+        RevisionMetadataPayload::AgentRun(_) => key(&[rev, parent, &visibility_seq.to_string()]),
+    }))
 }
 
 fn check_taint(live: i64, required: u32, tainted: bool) -> Result<(), PortError> {
@@ -596,6 +603,7 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<u64
             _ => {}
         }
     }
+    ranks::sqlite(db, cancellation)?;
     let mut heads = db.prepare(
         "SELECT space_id,'folder',folder_id,head_rev_id,parent_folder_id,cover_note_id,f.lifecycle_state,display_name,project_slug,f.slug,f.slug_fold,
                 created_seq,updated_seq,last_seq,project_slug_fold,description,write_lock_json,
@@ -605,8 +613,6 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<u64
          UNION ALL SELECT space_id,'thread',thread_id,head_rev_id,project_folder_id,kind,t.owner_id,head_leaf_seq,active_run_id,t.title,NULL,
                 created_seq,updated_seq,last_seq,active_run_epoch,active_run_generation,active_epoch,
                 t.updated_at_sec,t.updated_at_nsec,t.created_at_sec,t.created_at_nsec FROM chat_threads t JOIN spaces USING(space_id)
-         UNION ALL SELECT space_id,'rank',view_note_id||':'||view_key||':'||target_note_id,rank_rev_id,NULL,NULL,NULL,NULL,NULL,NULL,NULL,
-                NULL,updated_seq,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL FROM view_rank_overlays
          UNION ALL SELECT space_id,'agent_run',run_id,run_revision,NULL,NULL,NULL,NULL,NULL,NULL,NULL,
                 NULL,last_seq,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL FROM agent_run_heads",
     ).map_err(sql_error)?;
@@ -764,14 +770,14 @@ pub(super) fn key(fields: &[&str]) -> Key {
 #[derive(Default)]
 struct Entity {
     head: Option<Key>,
-    latest: Option<((i64, i64), Key)>,
+    // A rollback revision witnesses the absence of a rank overlay.
+    latest: Option<((i64, i64), Option<Key>)>,
     tie: bool,
     at_zero: bool,
     root: bool,
     folder_is_root: Option<bool>,
-    needs_owner: bool,
-    has_owner: bool,
-    has_note_content: bool,
+    purged: bool,
+    requires_note_head: bool,
 }
 
 #[derive(Default)]
@@ -1272,6 +1278,26 @@ impl Partition<'_> {
                 string(&row[3])?,
                 string(&row[4])?,
             );
+            if kind == "rank" {
+                // A purge erases all rank history at either endpoint. Check the
+                // note partitions even when this rank belongs to another one.
+                let mut parts = owner.split(':');
+                let (Some(view), Some(_), Some(target), None) =
+                    (parts.next(), parts.next(), parts.next(), parts.next())
+                else {
+                    return Err(invalid_history());
+                };
+                for note in [view, target] {
+                    let id = key(&[space, "note", note]);
+                    if self.includes(&id) {
+                        self.history
+                            .entities
+                            .entry(id)
+                            .or_default()
+                            .requires_note_head = true;
+                    }
+                }
+            }
             if kind == "note" {
                 // A rollback may restore a tombstone. Use event order within
                 // the command, since multiple events share a visibility cut.
@@ -1370,8 +1396,7 @@ impl Partition<'_> {
                     thread.tainted |= t.tainted;
                 }
                 let state = self.history.entities.entry(id).or_default();
-                state.needs_owner = kind != "rank";
-                state.has_note_content |=
+                state.requires_note_head |=
                     kind == "note" && !matches!(row[10], PostgresSpoolValue::Null);
                 if let RevisionMetadataPayload::Folder(f) = &value
                     && state
@@ -1391,7 +1416,7 @@ impl Partition<'_> {
                     Some((old, _)) if old == order => state.tie = true,
                     Some((old, _)) if old > order => {}
                     _ => {
-                        state.latest = Some((order, head_witness(rev, order.0, &value)));
+                        state.latest = Some((order, head_witness(rev, order.0, &value)?));
                         state.tie = false;
                     }
                 }
@@ -1454,7 +1479,6 @@ impl Partition<'_> {
                 thread.next = int(&row[9])?;
             }
             let state = self.history.entities.entry(id).or_default();
-            state.has_owner = true;
             if table == "note_heads" {
                 note_head(
                     &owner,
@@ -1474,8 +1498,9 @@ impl Partition<'_> {
                     string(&row[6])?,
                     purged,
                 )?;
-                // A purge tombstone owns no carrier, including historical versions.
+                // A purge tombstone can outlive all of its revisions.
                 if purged {
+                    state.purged = true;
                     return Ok(None);
                 }
             }
@@ -1517,7 +1542,7 @@ impl Partition<'_> {
                     string(&row[6])?,
                     &int(&row[13])?.to_string(),
                 ]),
-                "view_rank_overlays" => key(&[rev, parent, &int(&row[11])?.to_string()]),
+                "view_rank_overlays" => ranks::postgres(row)?,
                 "agent_run_heads" => key(&[rev, parent, &int(&row[4])?.to_string()]),
                 _ => return Err(invalid_history()),
             });
@@ -1550,10 +1575,12 @@ impl Partition<'_> {
                 })
             })
             || self.history.entities.values().any(|e| {
-                e.needs_owner && !e.has_owner
-                    || e.has_note_content && e.head.is_none()
-                    || e.head.is_some()
-                        && (e.tie || e.head != e.latest.map(|(_, rev)| rev) || e.root && !e.at_zero)
+                if e.purged {
+                    return e.requires_note_head;
+                }
+                e.tie
+                    || e.latest.is_none_or(|(_, expected)| e.head != expected)
+                    || e.root && !e.at_zero
             })
         {
             return Err(invalid_history());

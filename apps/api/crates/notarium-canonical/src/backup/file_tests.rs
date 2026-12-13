@@ -5,7 +5,10 @@ use notarium_core::{
     auth::SpaceKind,
     error::{PortError, ValidationReason},
     ids::{ArtifactId, BackupId, LeaseEpoch, SpaceSeq},
-    ports::{BackupParticipantPort, Cancellation, ServicePurpose},
+    ports::{
+        BackupHold, BackupParticipantPort, BackupSnapshot, Cancellation, PausedBackup, PortFuture,
+        PreparedBackup, ServicePurpose,
+    },
 };
 use std::{
     fs::{self, File, OpenOptions},
@@ -46,6 +49,7 @@ async fn check_cleanup_waits(
     store: &CanonicalStore,
     dir: &Path,
     seed: u8,
+    resumed: Option<oneshot::Receiver<()>>,
     finish: impl Future<Output = Result<(), PortError>> + Send + 'static,
 ) {
     let marker = fs::read_dir(dir)
@@ -63,6 +67,12 @@ async fn check_cleanup_waits(
     });
     occupied.await.unwrap();
     let mut finishing = tokio::spawn(finish);
+    if let Some(resumed) = resumed {
+        tokio::time::timeout(Duration::from_secs(2), resumed)
+            .await
+            .expect("writers must resume while cleanup is blocked")
+            .unwrap();
+    }
     assert!(
         tokio::time::timeout(Duration::from_millis(25), &mut finishing)
             .await
@@ -114,26 +124,19 @@ fn unpublished_artifacts_wait_for_cleanup_without_blocking_timers_or_writes() {
                 )
             };
             let prepared = prepare(1).await.unwrap();
-            check_cleanup_waits(&store, &dir, 1, prepared.abort()).await;
-
-            let mut prepared = prepare(2).await.unwrap();
-            let hold = prepared.acquire_hold().await.unwrap();
-            write_space(&store, 2).await;
-            let mut pause = prepared.pause_writes().await.unwrap();
-            // The changed Space set rejects the pin and joins the SQLite
-            // worker here. Only artifact cleanup needs a blocking slot at resume.
-            assert!(pause.open_cut().await.is_err());
-            check_cleanup_waits(&store, &dir, 3, pause.resume()).await;
-            hold.release().await.unwrap();
-            prepared.abort().await.unwrap();
+            check_cleanup_waits(&store, &dir, 1, None, prepared.abort()).await;
 
             for (id, end) in [(4, End::Close), (5, End::Cancel), (6, End::InvalidBudget)] {
                 let mut prepared = prepare(id).await.unwrap();
                 let hold = prepared.acquire_hold().await.unwrap();
                 let mut pause = prepared.pause_writes().await.unwrap();
                 let mut snapshot = pause.open_cut().await.unwrap();
+                support::assert_validation_err(
+                    &pause.open_cut().await.map(drop),
+                    ValidationReason::InvalidState,
+                );
                 pause.resume().await.unwrap();
-                check_cleanup_waits(&store, &dir, id, async move {
+                check_cleanup_waits(&store, &dir, id, None, async move {
                     let cancellation = Cancellation::default();
                     match end {
                         End::Close => {}
@@ -157,6 +160,149 @@ fn unpublished_artifacts_wait_for_cleanup_without_blocking_timers_or_writes() {
                 .await;
                 hold.release().await.unwrap();
                 prepared.abort().await.unwrap();
+            }
+            runtime.shutdown().await.unwrap();
+        }
+        fixtures.drop_pg_schema(&schema).await;
+    });
+}
+
+struct ControlPeer {
+    pin: Option<PendingPin>,
+    cancel_on_pause: bool,
+}
+
+struct PendingPin {
+    cancellation: Cancellation,
+    resumed: oneshot::Sender<()>,
+}
+
+impl PreparedBackup for ControlPeer {
+    fn acquire_hold(&mut self) -> PortFuture<'_, Box<dyn BackupHold>> {
+        unreachable!("the peer hold was acquired before capture")
+    }
+
+    fn pause_writes(&mut self) -> PortFuture<'_, Box<dyn PausedBackup>> {
+        Box::pin(async move {
+            let pin = self.pin.take().unwrap();
+            if self.cancel_on_pause {
+                pin.cancellation.cancel();
+            }
+            Ok(Box::new(pin) as Box<dyn PausedBackup>)
+        })
+    }
+
+    fn abort(self: Box<Self>) -> PortFuture<'static, ()> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+impl PausedBackup for PendingPin {
+    fn open_cut(&mut self) -> PortFuture<'_, Box<dyn BackupSnapshot>> {
+        Box::pin(async move {
+            // Wait until Canonical reports its pin failure to the pair.
+            self.cancellation.cancelled().await;
+            Err(super::cancelled_not_committed(
+                "peer_pin",
+                "peer pin cancelled",
+            ))
+        })
+    }
+
+    fn resume(self: Box<Self>) -> PortFuture<'static, ()> {
+        Box::pin(async move {
+            self.resumed.send(()).unwrap();
+            Ok(())
+        })
+    }
+}
+
+#[test]
+fn rejected_pins_release_writers_before_cleanup_on_both_profiles() {
+    executor().block_on(async {
+        let fixtures = StorageTestFixtures::load_required();
+        let schema = fixtures.fresh_pg_schema();
+        let root = TempDataRoot::new("pin-failure");
+        let installation = sample_installation_id(7);
+        for config in [
+            CanonicalConfig::local_default(installation.clone(), root.data_root()),
+            fixtures.open_pg_s3_config(installation, &schema).await,
+        ] {
+            let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
+            let dir = root.path().join("pin-failure");
+            store.set_backup_spool_dir(dir.clone());
+            let budget = store.default_backup_budget();
+            write_space(&store, 1).await;
+            // Reject once during the SQL pin and once after reading a valid
+            // witness whose Space set differs from the original hold.
+            for id in [2, 5] {
+                let context = maintenance_ctx(ServicePurpose::Backup);
+                let external = context.budget.cancellation.clone();
+                let mut prepared = store.prepare(context, BackupId::from_bytes([id; 16]), budget).await.unwrap();
+                let hold = prepared.acquire_hold().await.unwrap();
+                if id == 2 {
+                    store.execute_diagnostic_write_sql_for_test(
+                        "INSERT INTO blob_retirements (space_id, retirement_id, history_incarnation, owner_epoch, reason, status, created_at_ms)
+                         SELECT space_id, 'staging', history_incarnation, active_epoch, 'gc', 'pending', 0 FROM spaces"
+                    ).await.unwrap();
+                } else {
+                    write_space(&store, id).await;
+                }
+                let mut pause = prepared.pause_writes().await.unwrap();
+                let (resumed, observed) = oneshot::channel();
+                let writer = store.clone();
+                check_cleanup_waits(&store, &dir, id + 2, Some(observed), async move {
+                    assert!(matches!(pause.open_cut().await, Err(PortError::Unavailable(_))));
+                    support::assert_validation_err(
+                        &pause.open_cut().await.map(drop),
+                        ValidationReason::InvalidState,
+                    );
+                    write_space(&writer, id + 1).await;
+                    resumed.send(()).unwrap();
+                    pause.resume().await
+                }).await;
+                assert!(!external.is_cancelled());
+                hold.release().await.unwrap();
+                prepared.abort().await.unwrap();
+                if id == 2 {
+                    store.execute_diagnostic_write_sql_for_test(
+                        "UPDATE blob_retirements SET status='completed'"
+                    ).await.unwrap();
+                }
+            }
+
+            // A peer already at its safe point must resume promptly if
+            // Canonical fails either to pause or to validate the pinned cut.
+            for (id, cancel_on_pause) in [(8, true), (10, false)] {
+                let mut context = maintenance_ctx(ServicePurpose::Backup);
+                let external = context.budget.cancellation.clone();
+                context.budget.cancellation = external.child();
+                let mut prepared = store.prepare_paired_backup(
+                    context.clone(), BackupId::from_bytes([id; 16]), budget,
+                ).await.unwrap();
+                let hold = prepared.acquire_hold().await.unwrap();
+                if !cancel_on_pause {
+                    write_space(&store, id).await;
+                }
+                let (resumed, observed) = oneshot::channel();
+                let peer = Box::new(ControlPeer {
+                    pin: Some(PendingPin {
+                        cancellation: context.budget.cancellation.clone(),
+                        resumed,
+                    }),
+                    cancel_on_pause,
+                });
+                check_cleanup_waits(&store, &dir, id + 1, Some(observed), async move {
+                    let result = prepared.capture_paired(peer, context.budget).await;
+                    if cancel_on_pause {
+                        assert!(matches!(result, Err(PortError::Cancelled(_))));
+                    } else {
+                        assert!(matches!(result, Err(PortError::Unavailable(_))));
+                    }
+                    prepared.abort().await
+                }).await;
+                assert!(!external.is_cancelled());
+                hold.release().await.unwrap();
             }
             runtime.shutdown().await.unwrap();
         }
