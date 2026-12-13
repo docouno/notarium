@@ -37,7 +37,7 @@
   flex: none;
   display: flex;
   align-items: stretch;
-  min-block-size: 40px;
+  min-block-size: var(--space-48);
   padding-inline: clamp(0px, (100% - 218px) / 2, var(--space-16));
   border-block-end: 1px solid var(--border-subtle);
 }

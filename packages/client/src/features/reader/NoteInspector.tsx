@@ -183,7 +183,6 @@ export function NoteInspector({ noteId }: { readonly noteId: string }): ReactEle
               <div className={styles.bottomHeader}>
                 <TabsList
                   flush
-                  distribution="equal"
                   aria-label={t('reader.inspector.linksTabsAria')}
                   className={styles.headerTabs}
                 >
