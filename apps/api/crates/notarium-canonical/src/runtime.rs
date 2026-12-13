@@ -50,6 +50,24 @@ use crate::{
 // Ordinary source snapshots are bounded below 250 ms in both storage profiles.
 pub(crate) const PG_READ_SNAPSHOT_LIMIT: Duration = Duration::from_millis(240);
 
+tokio::task_local! {
+    // Scoped to import preparation, never to the writer or ZIP producer.
+    pub(crate) static IMPORT_BLOCKING: Arc<tokio::sync::Semaphore>;
+}
+
+/// Acquire under the preparation deadline and move the permit into the
+/// blocking closure. Interactive callers do not share the archive pool.
+pub(crate) async fn import_blocking_permit()
+-> Result<Option<tokio::sync::OwnedSemaphorePermit>, PortError> {
+    let Ok(pool) = IMPORT_BLOCKING.try_with(Arc::clone) else {
+        return Ok(None);
+    };
+    pool.acquire_owned()
+        .await
+        .map(Some)
+        .map_err(|err| internal_not_committed("archive_blocking_pool_closed", err.to_string()))
+}
+
 // An arbitrarily long caller budget still permits admission. Keep representable
 // instants and leave room for Tokio's millisecond timer rounding.
 pub(crate) fn deadline_after(
@@ -1136,9 +1154,11 @@ impl CanonicalStore {
         T: Send + 'static,
         F: FnOnce() -> T + Send + 'static,
     {
+        let permit = import_blocking_permit().await?;
         let guard =
             crate::blobs::acquire_local_cas_read_gate(&self.inner.local_cas_op_gate).await?;
         tokio::task::spawn_blocking(move || {
+            let _permit = permit;
             let _guard = guard;
             f()
         })
@@ -4340,6 +4360,87 @@ mod seqlock_tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[tokio::test]
+    async fn cancelled_import_presync_keeps_its_slot_until_the_file_operation_exits() {
+        use crate::{
+            blobs::BlobCodecTag,
+            domain::{common::CommandDeadline, notes::analyze_and_prepare_carrier_async},
+        };
+        use notarium_core::{
+            classes::DocClass, epoch::DataRoot, ids::RequestId, ports::Cancellation,
+        };
+        use tokio::sync::{Semaphore, oneshot};
+
+        let dir = TestDir::new("import-slots");
+        let (store, runtime) = CanonicalRuntime::open(CanonicalConfig::local_default(
+            InstallationId::from_bytes([82; 16]),
+            DataRoot::new(&dir.0),
+        ))
+        .await
+        .unwrap();
+        let pool = Arc::new(Semaphore::new(1));
+        let (started, running) = oneshot::channel();
+        let (finish, release) = oneshot::channel();
+        let presync = tokio::spawn(IMPORT_BLOCKING.scope(pool.clone(), async move {
+            store
+                .run_local_cas_blocking("local_presync_join", move || {
+                    started.send(()).unwrap();
+                    release.blocking_recv().unwrap();
+                })
+                .await
+        }));
+        running.await.unwrap();
+        presync.abort();
+        assert!(presync.await.unwrap_err().is_cancelled());
+        assert_eq!(pool.available_permits(), 0);
+
+        let carrier = "x".repeat(64 * 1024 + 1);
+        let prepare = |codec, cancellation| {
+            let carrier = &carrier;
+            async move {
+                let budget = CallBudget {
+                    request: RequestId::from_bytes([1; 16]),
+                    cancellation,
+                    remaining: Duration::from_secs(5),
+                };
+                analyze_and_prepare_carrier_async(
+                    CommandDeadline::start(&budget, "prepare"),
+                    &budget,
+                    carrier,
+                    DocClass::UserDoc,
+                    "note",
+                    codec,
+                    None,
+                )
+                .await
+            }
+        };
+        let cancel = Cancellation::default();
+        let local = IMPORT_BLOCKING.scope(
+            pool.clone(),
+            prepare(BlobCodecTag::LocalZstdV1, cancel.clone()),
+        );
+        let cloud = IMPORT_BLOCKING.scope(
+            pool.clone(),
+            prepare(BlobCodecTag::S3ChunkedV1, Cancellation::default()),
+        );
+        tokio::pin!(local, cloud);
+        tokio::select! {
+            biased;
+            _ = &mut local => panic!("Local preparation bypassed the slot"),
+            _ = &mut cloud => panic!("Cloud preparation bypassed the slot"),
+            result = prepare(BlobCodecTag::LocalZstdV1, Cancellation::default()) => {
+                result.expect("interactive work must remain independent");
+            }
+        }
+        cancel.cancel();
+        assert!(matches!(local.await, Err(PortError::Cancelled(_))));
+        finish.send(()).unwrap();
+        cloud.await.unwrap();
+        assert_eq!(pool.available_permits(), 1);
+        runtime.shutdown().await.unwrap();
     }
 
     #[tokio::test]

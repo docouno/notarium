@@ -967,7 +967,7 @@ async fn slow_multipart_transfer(
     )
     .bind(ctx.scope().space_id.as_str())
     .bind(job.id.as_str())
-    .fetch_one(sql)
+    .fetch_one(&mut *sql)
     .await
     .unwrap();
     assert_eq!(
@@ -976,6 +976,114 @@ async fn slow_multipart_transfer(
     );
     assert_eq!(counts, (1, 1));
     assert_eq!(transport.requests.load(Ordering::Relaxed), 2);
+    if !import {
+        let export = canonical.get_job(ctx.clone(), job.id).await.unwrap();
+        let reader = jobs
+            .open_export(ctx.clone(), &export.artifacts[0])
+            .await
+            .unwrap();
+        check_export_handoff(&reader, &ctx.scope().space_id, sql).await;
+    }
+}
+
+async fn check_export_handoff(
+    reader: &notarium_jobs::ArchiveDownload,
+    space: &SpaceId,
+    db: &mut PgConnection,
+) {
+    use notarium_core::{DomainError, error::PortError};
+    use tokio::time::timeout;
+
+    enum Settlement {
+        Unrelated,
+        Timeout,
+        Revoked,
+    }
+    for event in [
+        Settlement::Unrelated,
+        Settlement::Timeout,
+        Settlement::Revoked,
+    ] {
+        let mut fence = db.begin().await.unwrap();
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(ARCHIVE_REVOCATION_FENCE)
+            .execute(&mut *fence)
+            .await
+            .unwrap();
+        let mut call = budget();
+        if matches!(event, Settlement::Timeout) {
+            call.remaining = Duration::from_secs(1);
+        }
+        let (send, mut received) = tokio::sync::mpsc::channel(1);
+        let chunk = reader.read_chunk_into(call, 0, 4, send.reserve_owned().await.unwrap());
+        tokio::pin!(chunk);
+        tokio::select! {
+            result = &mut chunk => panic!("handoff finished while settlement was pending: {result:?}"),
+            () = wait_for_revocation_fence(&mut fence) => {}
+        }
+        assert!(received.try_recv().is_err());
+        let limit = Duration::from_secs(5);
+        match event {
+            Settlement::Unrelated => {
+                fence.commit().await.unwrap();
+                timeout(limit, chunk).await.unwrap().unwrap();
+                assert_eq!(&received.try_recv().unwrap()[..], b"PK\x03\x04");
+            }
+            Settlement::Timeout => {
+                assert!(matches!(
+                    timeout(limit, chunk).await.unwrap(),
+                    Err(PortError::DeadlineExceeded(_))
+                ));
+                fence.commit().await.unwrap();
+            }
+            Settlement::Revoked => {
+                // This node has no listener. Only a fresh authority read after
+                // settlement can see the change made while it was waiting.
+                change_admission(&mut fence, space).await;
+                fence.commit().await.unwrap();
+                assert!(matches!(
+                    timeout(limit, chunk).await.unwrap(),
+                    Err(PortError::Domain(DomainError::AuthenticationFailed))
+                ));
+            }
+        }
+        assert!(timeout(limit, received.recv()).await.unwrap().is_none());
+    }
+}
+
+async fn change_admission(db: &mut PgConnection, space: &SpaceId) {
+    let changed = sqlx::query(
+        "UPDATE v1_control.space_admission SET admission_epoch=admission_epoch+1 WHERE space_id=$1",
+    )
+    .bind(space.as_str())
+    .execute(db)
+    .await
+    .unwrap();
+    assert_eq!(changed.rows_affected(), 1);
+}
+
+async fn wait_for_revocation_fence(holder: &mut PgConnection) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM pg_locks
+                   WHERE locktype='advisory' AND NOT granted
+                     AND classid=$1::bigint::oid AND objid=$2::bigint::oid
+                     AND pg_backend_pid()=ANY(pg_blocking_pids(pid)))",
+            )
+            .bind(ARCHIVE_REVOCATION_FENCE >> 32)
+            .bind(ARCHIVE_REVOCATION_FENCE & 0xffff_ffff)
+            .fetch_one(&mut *holder)
+            .await
+            .unwrap();
+            if waiting {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("another connection must wait on the archive revocation fence");
 }
 
 async fn enqueue_multipart_export(
@@ -1169,30 +1277,7 @@ pub(super) async fn exercise(
             .drain_revocations(authority(ServicePurpose::Revocation), 1)
             .await
     });
-    let mut observer =
-        PgConnection::connect_with(&notarium_canonical::build_pg_connect_options(source))
-            .await
-            .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let waiting: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM pg_locks
-                   WHERE locktype='advisory' AND NOT granted
-                     AND classid=$1::bigint::oid AND objid=$2::bigint::oid)",
-            )
-            .bind(ARCHIVE_REVOCATION_FENCE >> 32)
-            .bind(ARCHIVE_REVOCATION_FENCE & 0xffff_ffff)
-            .fetch_one(&mut observer)
-            .await
-            .unwrap();
-            if waiting {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("revocation waits for the database effect to settle");
+    wait_for_revocation_fence(&mut effect).await;
     assert!(!delivery.is_finished());
     effect.commit().await.unwrap();
     let settled = tokio::time::timeout(Duration::from_secs(5), &mut delivery)
@@ -1201,7 +1286,6 @@ pub(super) async fn exercise(
         .unwrap()
         .unwrap();
     assert_eq!(settled.delivered, 1);
-    observer.close().await.unwrap();
     let first = Worker {
         root: root.join("archive-worker-a"),
         database: source.database.clone(),
@@ -1329,14 +1413,7 @@ pub(super) async fn exercise(
         .authorize_export_chunk(&publication, readers)
         .await
         .unwrap();
-    let changed = sqlx::query(
-        "UPDATE v1_control.space_admission SET admission_epoch=admission_epoch+1 WHERE space_id=$1",
-    )
-    .bind(space.as_str())
-    .execute(&mut backstop)
-    .await
-    .unwrap();
-    assert_eq!(changed.rows_affected(), 1);
+    change_admission(&mut backstop, &space).await;
     let (send, mut receive) = tokio::sync::oneshot::channel();
     let denied = canonical
         .handoff_export_chunk(&budget(), permit, move || {

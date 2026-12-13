@@ -140,6 +140,10 @@ impl JobExecution {
     pub(crate) fn io(&self) -> BlockingIo<'_> {
         BlockingIo::Pool(&self.blocking, &self.cancellation)
     }
+
+    pub(crate) fn blocking_pool(&self) -> Arc<Semaphore> {
+        self.blocking.clone()
+    }
 }
 
 /// Uploads reserve a slot before reading the first byte. Worker and cleanup

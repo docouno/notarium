@@ -716,11 +716,13 @@ impl S3BlobStore {
         // Full cryptographic verification: compressed length + bounded Zstd + raw length + BLAKE3.
         const ASYNC_DECODE_THRESHOLD_BYTES: u64 = 64 * 1024;
         if part.raw_size > ASYNC_DECODE_THRESHOLD_BYTES {
+            let permit = crate::runtime::import_blocking_permit().await?;
             let body = resp.body;
             let expected_compressed = Some(part.compressed.len() as u64);
             let expected_raw = part.raw_size;
             let expected_digest = part.part_blake3;
             tokio::task::spawn_blocking(move || {
+                let _permit = permit;
                 decode_zstd_verified(&body, expected_compressed, expected_raw, expected_digest)
             })
             .await
@@ -1928,6 +1930,68 @@ mod tests {
             bucket_mode: S3BucketMode::NeverVersioned,
             transport,
         }
+    }
+
+    #[tokio::test]
+    async fn import_reconciliation_uses_a_slot_only_after_the_origin_get() {
+        use crate::{
+            blobs::{BlobCodecTag, PreparedBlobSource},
+            runtime::IMPORT_BLOCKING,
+        };
+
+        #[derive(Debug)]
+        struct Origin(std::sync::Mutex<Option<Bytes>>);
+        impl S3Transport for Origin {
+            fn send<'a>(
+                &'a self,
+                req: S3RawRequest,
+            ) -> BoxFuture<'a, Result<S3RawResponse, PortError>> {
+                Box::pin(async move {
+                    let (status, body) = if req.method == Method::PUT {
+                        (412, Bytes::new())
+                    } else {
+                        assert_eq!(req.method, Method::GET);
+                        (200, self.0.lock().unwrap().take().unwrap())
+                    };
+                    Ok(S3RawResponse {
+                        status,
+                        body,
+                        headers: BTreeMap::new(),
+                    })
+                })
+            }
+        }
+
+        let blob = PreparedBlobSource::prepare(&vec![1; 64 * 1024 + 1], BlobCodecTag::S3ChunkedV1)
+            .unwrap();
+        let part = &blob.s3_parts[0];
+        let origin = Arc::new(Origin(std::sync::Mutex::new(Some(Bytes::copy_from_slice(
+            &part.compressed,
+        )))));
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let mut store = http_store(&listener, 5_000);
+        store.transport = origin.clone();
+        let pool = Arc::new(tokio::sync::Semaphore::new(1));
+        let occupied = pool.try_acquire().unwrap();
+        let reconcile = IMPORT_BLOCKING.scope(
+            pool.clone(),
+            store.put_part_if_absent_or_reconcile("app/spaces/sp_1/cas-v1/pub_1/0", part),
+        );
+        tokio::pin!(reconcile);
+        assert!(futures_util::poll!(&mut reconcile).is_pending());
+        assert!(
+            origin.0.lock().unwrap().is_none(),
+            "GET must not wait for a slot"
+        );
+        drop(occupied);
+        assert!(
+            pool.try_acquire().is_err(),
+            "decode must be queued for the slot"
+        );
+        assert_eq!(reconcile.await.unwrap(), None);
+        assert_eq!(pool.available_permits(), 1);
     }
 
     #[tokio::test]

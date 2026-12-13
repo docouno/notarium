@@ -305,17 +305,20 @@ impl CanonicalStore {
         after: Option<&ArchiveCleanupCursor>,
     ) -> Result<Vec<ExpiredExport>, PortError> {
         use sqlx::Row;
-        let mut cursor = ArchiveCleanupCursor::after(after);
+        let after = after.cloned();
         self.with_read_tx_budget(Some(budget), |tx| {
             Box::pin(async move {
                 let now = job_clock_ms(tx).await?;
+                let mut cursor = after.unwrap_or_else(|| ArchiveCleanupCursor::start(now));
+                // A clock rollback must not expose a live export to retirement.
+                let cutoff = cursor.through_ms.min(now);
                 let sql = "SELECT expires_at_ms,space_id,artifact_id,object_msgpack FROM archive_artifacts
                     WHERE object_namespace=$2 AND expires_at_ms <= $1
                     AND (expires_at_ms,space_id,artifact_id)>($3,$4,$5)
                     ORDER BY expires_at_ms,space_id,artifact_id LIMIT 16 OFFSET $6";
                 macro_rules! get {
                     ($conn:expr) => {{
-                        let rows = sqlx::query(sql).bind(now).bind(namespace.as_bytes().as_slice())
+                        let rows = sqlx::query(sql).bind(cutoff).bind(namespace.as_bytes().as_slice())
                             .bind(cursor.time).bind(&cursor.space).bind(&cursor.artifact).bind(cursor.skipped)
                             .fetch_all(&mut **$conn).await.map_err(sql_error)?;
                         rows.into_iter().map(|row| {
@@ -661,19 +664,31 @@ impl CanonicalStore {
                         // SQLite BEGIN IMMEDIATE owns the database writer. PostgreSQL
                         // privacy triggers take the exclusive half of this Space lock.
                         if let BackendConn::Postgres(conn) = tx {
-                            let admitted: bool = sqlx::query_scalar(
-                                "SELECT pg_try_advisory_xact_lock_shared(
-                             hashtextextended(current_schema() || ':' || $1, 7311231))
-                             AND pg_try_advisory_xact_lock_shared($2)",
+                            // A revocation in another Space can hold the global fence.
+                            // Bound both waits together and take the Space lock first,
+                            // in the same order as privacy writes and settlement.
+                            let millis = deadline
+                                .remaining(&check)?
+                                .as_millis()
+                                .clamp(1, i32::MAX as u128);
+                            sqlx::query("SELECT set_config('statement_timeout', $1, true)")
+                                .bind(format!("{millis}ms"))
+                                .execute(&mut **conn)
+                                .await
+                                .map_err(sql_error)?;
+                            sqlx::query(
+                                "WITH privacy AS MATERIALIZED (
+                                    SELECT pg_advisory_xact_lock_shared(
+                                        hashtextextended(current_schema() || ':' || $1, 7311231))
+                                 )
+                                 SELECT pg_advisory_xact_lock_shared($2) FROM privacy",
                             )
                             .bind(scope.space_id.as_str())
                             .bind(notarium_core::ports::ARCHIVE_REVOCATION_FENCE)
-                            .fetch_one(&mut **conn)
+                            .execute(&mut **conn)
                             .await
                             .map_err(sql_error)?;
-                            if !admitted {
-                                return Err(DomainError::ResourceNotFound.into());
-                            }
+                            deadline.remaining(&check)?;
                         }
                         let live = load_space_record(tx, &scope.space_id).await?;
                         live.scope.check(&scope)?;

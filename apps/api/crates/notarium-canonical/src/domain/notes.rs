@@ -343,11 +343,13 @@ pub(crate) async fn analyze_and_prepare_carrier_async(
     }
     deadline
         .prepare(budget, || async {
+            let permit = crate::runtime::import_blocking_permit().await?;
             let carrier = carrier.to_owned();
             let slug = slug.to_owned();
             // Dropping the wait aborts work still queued in the blocking pool.
             let mut task = tokio::task::JoinSet::new();
             task.spawn_blocking(move || {
+                let _permit = permit;
                 analyze_carrier_metadata(&carrier, class, &slug, preparsed_hdr, || {
                     PreparedBlobSource::prepare(carrier.as_bytes(), codec)
                 })

@@ -417,15 +417,23 @@ fn open_temporary_spool(
     if let (BackupArtifactKind::PostgresSpoolV1, Some(histories)) =
         (receipt.kind, control_histories)
     {
-        // Check Control receipts in the same pass that authenticates the spool.
-        let input = authenticated_payload(BufReader::new(&mut file), expected);
-        let mut reader = SpoolReader::open(input)?;
-        while let Some(row) = reader.next_record()? {
-            check_cancelled(cancellation)?;
-            if matches!(row, TargetRecord::ControlOperations { .. }) {
-                row.verify_backup_operation(histories)?;
+        // Check links in the authenticated stream. Only large sets of
+        // distinct keys need additional passes, after both writers resumed.
+        let mut first = true;
+        crate::db_integrity::Relations::default().verify(cancellation, |partition| {
+            file.rewind().map_err(io_error)?;
+            let input = authenticated_payload(BufReader::new(&mut file), expected);
+            let mut reader = SpoolReader::open(input)?;
+            while let Some(row) = reader.next_record()? {
+                check_cancelled(cancellation)?;
+                partition.control_links(&row)?;
+                if first && matches!(row, TargetRecord::ControlOperations { .. }) {
+                    row.verify_backup_operation(histories)?;
+                }
             }
-        }
+            first = false;
+            Ok(())
+        })?;
     } else {
         if measure_file(&mut file, receipt.bytes, cancellation)? != expected {
             return Err(invalid(ValidationReason::InvalidDigest));

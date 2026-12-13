@@ -11,9 +11,14 @@ pub(super) const WINDOW: usize = 4096;
 pub(super) struct Branches {
     thread: Option<Thread>,
     seq: i64,
-    recent: VecDeque<Edges>,
-    deferred: BTreeMap<(Thread, i64), Vec<Walk>>,
+    recent: VecDeque<(Edges, egress::Anchor)>,
+    deferred: BTreeMap<(Thread, i64), Vec<Deferred>>,
     pending: usize,
+}
+
+enum Deferred {
+    Walk(Walk),
+    Inherit(egress::Anchor, bool),
 }
 
 struct Walk {
@@ -40,6 +45,13 @@ impl Branches {
         self.thread = None;
     }
 
+    fn distance(&self, entry: i64) -> Result<usize, PortError> {
+        self.seq
+            .checked_sub(entry)
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or_else(bad_branch)
+    }
+
     // On each pass the lookup window ends at the deferred entry itself.
     // A further miss therefore moves at least WINDOW positions backwards.
     pub(super) fn replay_limit(&self) -> i64 {
@@ -57,12 +69,8 @@ impl Branches {
         lookup: &mut impl FnMut(i64) -> Result<Option<Edges>, PortError>,
     ) -> Result<(), PortError> {
         while walk.entry > walk.target {
-            let distance = self
-                .seq
-                .checked_sub(walk.entry)
-                .and_then(|n| usize::try_from(n).ok())
-                .ok_or_else(bad_branch)?;
-            let edges = if let Some(edges) = self.recent.get(distance) {
+            let distance = self.distance(walk.entry)?;
+            let edges = if let Some((edges, _)) = self.recent.get(distance) {
                 *edges
             } else if let Some(edges) = lookup(walk.entry)? {
                 edges
@@ -72,7 +80,7 @@ impl Branches {
                 self.deferred
                     .entry((thread, walk.entry))
                     .or_default()
-                    .push(walk);
+                    .push(Deferred::Walk(walk));
                 self.pending += 1;
                 return Ok(());
             };
@@ -99,11 +107,42 @@ impl Branches {
         Ok(())
     }
 
+    // Called after pushing the child in its event partition. An old
+    // parent is resolved on the same revisit as deferred skip pointers.
+    pub(super) fn check_scope(
+        &mut self,
+        space: &str,
+        json: Option<&str>,
+        consume: bool,
+        keeper: bool,
+    ) -> Result<(), PortError> {
+        let &(links, child) = self.recent.front().ok_or_else(bad_branch)?;
+        egress::scope(space, self.seq, json, child.seq, consume)?;
+        if json.is_some() {
+            return Ok(());
+        }
+        let keeper_append = keeper && !consume;
+        let Some(parent) = links[0] else {
+            return child.check(egress::Anchor::default(), keeper_append);
+        };
+        let distance = self.distance(parent)?;
+        if let Some((_, anchor)) = self.recent.get(distance) {
+            child.check(*anchor, keeper_append)
+        } else {
+            self.deferred
+                .entry((self.thread.ok_or_else(bad_branch)?, parent))
+                .or_default()
+                .push(Deferred::Inherit(child, keeper_append));
+            self.pending += 1;
+            Ok(())
+        }
+    }
+
     pub(super) fn push(
         &mut self,
         thread: Thread,
         seq: i64,
-        links: Edges,
+        (links, anchor): (Edges, egress::Anchor),
         through: Option<i64>,
         check: bool,
         mut lookup: impl FnMut(i64) -> Result<Option<Edges>, PortError>,
@@ -120,7 +159,7 @@ impl Branches {
         if self.recent.len() == WINDOW {
             self.recent.pop_back();
         }
-        self.recent.push_front(links);
+        self.recent.push_front((links, anchor));
         if check {
             for (edge, target) in [links[1], links[2]].into_iter().enumerate() {
                 if let Some(target) = target {
@@ -151,8 +190,13 @@ impl Branches {
             }
         } else if let Some(walks) = self.deferred.remove(&(thread, seq)) {
             self.pending -= walks.len();
-            for walk in walks {
-                self.follow(thread, walk, &mut lookup)?;
+            for deferred in walks {
+                match deferred {
+                    Deferred::Walk(walk) => self.follow(thread, walk, &mut lookup)?,
+                    Deferred::Inherit(child, keeper_append) => {
+                        child.check(anchor, keeper_append)?
+                    }
+                }
             }
         }
         Ok(())

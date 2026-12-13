@@ -154,8 +154,10 @@ async fn restore_inner(
         deadline.check(&ctx.budget.cancellation)?;
         publishing.store(true, Ordering::Release);
         let changed = sqlx::query(
-            "UPDATE notarium_restore.readiness SET phase='ready'
-             WHERE singleton=1 AND canonical_loaded AND phase='loading' AND archive_digest=$1",
+            "UPDATE notarium_restore.readiness r SET phase='ready'
+             FROM pg_catalog.pg_class c
+             WHERE c.oid=r.tableoid AND c.relkind='r' AND c.relpersistence='p'
+               AND r.singleton=1 AND r.canonical_loaded AND r.phase='loading' AND r.archive_digest=$1",
         )
         .bind(gate.archive.as_bytes().as_slice())
         .execute(&mut database)
@@ -230,16 +232,19 @@ async fn open_gate(
         return Err(invalid(ValidationReason::InvalidPathComponent));
     }
     let location = namespace_fingerprint(s3)?;
-    let (has_gate, has_owner): (bool, bool) = sqlx::query_as(
-        "SELECT gate IS NOT NULL, EXISTS(SELECT 1 FROM pg_catalog.pg_attribute
-            WHERE attrelid=gate AND attname='namespace_owner' AND NOT attisdropped)
+    let (has_gate, valid_gate): (bool, bool) = sqlx::query_as(
+        "SELECT gate IS NOT NULL, EXISTS(
+            SELECT 1 FROM pg_catalog.pg_class c
+            JOIN pg_catalog.pg_attribute a ON a.attrelid=c.oid
+            WHERE c.oid=gate AND c.relkind='r' AND c.relpersistence='p'
+              AND a.attname='namespace_owner' AND NOT a.attisdropped)
          FROM (SELECT to_regclass('notarium_restore.readiness') AS gate) r",
     )
     .fetch_one(&mut *conn)
     .await
     .map_err(pg_error)?;
     if has_gate {
-        if !has_owner {
+        if !valid_gate {
             return Err(invalid(ValidationReason::InvalidState));
         }
         type GateRow = (String, Vec<u8>, Vec<u8>, String, bool, String, Vec<u8>);

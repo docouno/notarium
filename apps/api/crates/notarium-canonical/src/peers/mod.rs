@@ -317,16 +317,22 @@ pub struct ArchiveCleanupCursor {
     space: String,
     artifact: String,
     skipped: i64,
+    // Keep the first page's expiry cutoff or last upload key across slow
+    // storage operations, including pages made entirely of unreadable rows.
+    through_ms: i64,
+    last_upload: Option<(String, String)>,
 }
 
 impl ArchiveCleanupCursor {
-    fn after(cursor: Option<&Self>) -> Self {
-        cursor.cloned().unwrap_or_else(|| Self {
+    fn start(through_ms: i64) -> Self {
+        Self {
             time: i64::MIN,
             space: String::new(),
             artifact: String::new(),
             skipped: 0,
-        })
+            through_ms,
+            last_upload: None,
+        }
     }
 
     // Both queues sort by the first three columns. Only offset past unreadable
@@ -337,12 +343,10 @@ impl ArchiveCleanupCursor {
         key: Result<(i64, String, String), sqlx::Error>,
     ) -> Result<(), sqlx::Error> {
         let (time, space, artifact) = key.inspect_err(|_| self.skipped += 1)?;
-        *self = Self {
-            time,
-            space,
-            artifact,
-            skipped: 0,
-        };
+        self.time = time;
+        self.space = space;
+        self.artifact = artifact;
+        self.skipped = 0;
         Ok(())
     }
 }

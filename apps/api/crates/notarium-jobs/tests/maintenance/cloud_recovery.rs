@@ -274,22 +274,35 @@ pub(super) async fn exercise(
         .execute(&mut db)
         .await
         .unwrap();
-    // The rows remain readable, but the table would be cleared on crash recovery.
-    sqlx::query("ALTER TABLE v1_control.control_operations SET UNLOGGED")
-        .execute(&mut db)
-        .await
-        .unwrap();
-    assert!(matches!(
-        retry().await,
-        Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
-            if diagnostic.reason == ValidationReason::InvalidState
-    ));
-    assert_eq!(pending(&mut db, true).await, histories);
-    sqlx::query("ALTER TABLE v1_control.control_operations SET LOGGED")
-        .execute(&mut db)
-        .await
-        .unwrap();
-    assert_eq!(retry().await.unwrap().histories, histories);
+    // The rows remain readable, but crash recovery would clear an unlogged
+    // table. Both publication and replay must reject it without rotating again.
+    for phase in ["loading", "ready"] {
+        for (unlog, repair) in [
+            (
+                "ALTER TABLE v1_control.control_operations SET UNLOGGED",
+                "ALTER TABLE v1_control.control_operations SET LOGGED",
+            ),
+            (
+                "ALTER TABLE v1_canonical.revisions SET UNLOGGED",
+                "ALTER TABLE v1_canonical.revisions SET LOGGED",
+            ),
+            (
+                "ALTER TABLE notarium_restore.readiness SET UNLOGGED",
+                "ALTER TABLE notarium_restore.readiness SET LOGGED",
+            ),
+        ] {
+            sqlx::query(unlog).execute(&mut db).await.unwrap();
+            let error = retry().await.unwrap_err();
+            assert!(
+                matches!(&error, PortError::Domain(DomainError::ValidationFailed { diagnostic })
+                    if diagnostic.reason == ValidationReason::InvalidState),
+                "{phase} after {unlog}: {error:?}",
+            );
+            assert_eq!(journal(&mut db, phase, true).await, histories);
+            sqlx::query(repair).execute(&mut db).await.unwrap();
+        }
+        assert_eq!(retry().await.unwrap().histories, histories);
+    }
 
     Box::pin(reject_invalid_receipts(
         &mut db,
@@ -402,7 +415,6 @@ async fn reject_invalid_receipts(
     let mut target = source.clone();
     target.database = empty_database.clone();
     target.object_store.application_prefix = "reject-receipts".into();
-    let target = RestoreTarget::Cloud(Box::new(target));
     let archive = scratch.join("receipts.zip");
     run_backup(
         authority(ServicePurpose::Backup),
@@ -416,17 +428,8 @@ async fn reject_invalid_receipts(
     let mut fresh = PgConnection::connect_with(&build_pg_connect_options(empty_database))
         .await
         .unwrap();
-    let update =
-        "UPDATE v1_control.control_operations SET canonical_receipt=$1 WHERE target_space=$2";
-    for (forged, reason) in invalid_receipts(&original) {
-        let changed = sqlx::query(update)
-            .bind(forged)
-            .bind(space.as_str())
-            .execute(&mut *db)
-            .await
-            .unwrap();
-        assert_eq!(changed.rows_affected(), 1);
-        let path = scratch.join(codec::new_prefixed_hex_id("invalid-receipt-").unwrap());
+    let mut reject = async |reason: ValidationReason| {
+        let path = scratch.join(codec::new_prefixed_hex_id("invalid-control-").unwrap());
         let error = run_backup(
             authority(ServicePurpose::Backup),
             &store,
@@ -439,13 +442,13 @@ async fn reject_invalid_receipts(
         assert!(
             matches!(&error, PortError::Domain(DomainError::ValidationFailed { diagnostic })
                 if diagnostic.reason == reason),
-            "unexpected backup receipt error {error:?}",
+            "unexpected backup validation error {error:?}",
         );
         assert!(!path.exists());
         let error = run_restore(
             authority(ServicePurpose::Restore),
             replace_control_spool(&archive, &backup).await,
-            target.clone(),
+            RestoreTarget::Cloud(Box::new(target.clone())),
             BackupOptions::default(),
         )
         .await
@@ -453,12 +456,24 @@ async fn reject_invalid_receipts(
         assert!(
             matches!(&error, PortError::Domain(DomainError::ValidationFailed { diagnostic })
                 if diagnostic.reason == reason),
-            "unexpected receipt verification error {error:?}",
+            "unexpected restore validation error {error:?}",
         );
         let untouched: bool = sqlx::query_scalar(
             "SELECT NOT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname IN ('notarium_restore','v1_canonical','v1_control'))",
         ).fetch_one(&mut fresh).await.unwrap();
         assert!(untouched);
+    };
+    let update =
+        "UPDATE v1_control.control_operations SET canonical_receipt=$1 WHERE target_space=$2";
+    for (forged, reason) in invalid_receipts(&original) {
+        let changed = sqlx::query(update)
+            .bind(forged)
+            .bind(space.as_str())
+            .execute(&mut *db)
+            .await
+            .unwrap();
+        assert_eq!(changed.rows_affected(), 1);
+        reject(reason).await;
     }
     sqlx::query(update)
         .bind(original)
@@ -466,7 +481,34 @@ async fn reject_invalid_receipts(
         .execute(&mut *db)
         .await
         .unwrap();
+    // Keep the memberless Instance and both valid creation receipts intact.
+    sqlx::query("CREATE TEMP TABLE saved_member (LIKE v1_control.space_members)")
+        .execute(&mut *db)
+        .await
+        .unwrap();
+    let removed = sqlx::query(
+        "WITH removed AS (DELETE FROM v1_control.space_members WHERE space_id=$1 RETURNING *)
+         INSERT INTO saved_member SELECT * FROM removed",
+    )
+    .bind(space.as_str())
+    .execute(&mut *db)
+    .await
+    .unwrap();
+    assert_eq!(removed.rows_affected(), 1);
+    reject(ValidationReason::InvalidArchive).await;
+    sqlx::query("INSERT INTO v1_control.space_members SELECT * FROM saved_member")
+        .execute(&mut *db)
+        .await
+        .unwrap();
+    notarium_canonical::blobs::s3::require_empty_prefix(
+        &ReqwestS3Transport::new(&target.object_store).unwrap(),
+        target.object_store.bucket_mode_policy,
+        &format!("{}/", target.object_store.application_prefix),
+    )
+    .await
+    .unwrap();
     fresh.close().await.unwrap();
+    let target = RestoreTarget::Cloud(Box::new(target));
     let restored = run_restore(
         authority(ServicePurpose::Restore),
         open(&archive),
@@ -485,13 +527,21 @@ async fn reject_invalid_receipts(
 }
 
 async fn pending(db: &mut PgConnection, canonical_loaded: bool) -> Vec<ChangeCursor> {
+    journal(db, "loading", canonical_loaded).await
+}
+
+async fn journal(
+    db: &mut PgConnection,
+    expected_phase: &str,
+    canonical_loaded: bool,
+) -> Vec<ChangeCursor> {
     let (phase, loaded, histories): (String, bool, String) = sqlx::query_as(
         "SELECT phase,canonical_loaded,histories FROM notarium_restore.readiness WHERE singleton=1",
     )
     .fetch_one(db)
     .await
     .unwrap();
-    assert_eq!(phase, "loading");
+    assert_eq!(phase, expected_phase);
     assert_eq!(loaded, canonical_loaded);
     serde_json::from_str(&histories).unwrap()
 }

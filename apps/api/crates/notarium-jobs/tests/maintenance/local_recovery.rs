@@ -101,6 +101,16 @@ async fn creation_receipts_must_match_the_archive_and_unpublished_installation()
             1
         );
     };
+    let remove_member = |db: &rusqlite::Connection| {
+        assert_eq!(
+            db.execute(
+                "DELETE FROM space_members WHERE space_id=?1",
+                [space.as_str()],
+            )
+            .unwrap(),
+            1
+        );
+    };
     let restore = |input, root: &DataRoot, keyring| {
         run_restore(
             authority(ServicePurpose::Restore),
@@ -114,9 +124,7 @@ async fn creation_receipts_must_match_the_archive_and_unpublished_installation()
     };
     let parent = scratch.0.join("empty");
     fs::create_dir(&parent).unwrap();
-    for (forged, reason) in invalid_receipts(&original) {
-        let bytes =
-            change_sqlite_archive(&archive, &scratch.0, "control", |db| update(db, &forged));
+    let reject = async |bytes: Cursor<Vec<u8>>, reason: ValidationReason| {
         assert!(matches!(
             restore(
                 ArchiveInput::new(bytes).unwrap(),
@@ -127,7 +135,15 @@ async fn creation_receipts_must_match_the_archive_and_unpublished_installation()
                 if diagnostic.reason == reason
         ));
         assert_eq!(fs::read_dir(&parent).unwrap().count(), 0);
+    };
+    for (forged, reason) in invalid_receipts(&original) {
+        let bytes =
+            change_sqlite_archive(&archive, &scratch.0, "control", |db| update(db, &forged));
+        reject(bytes, reason).await;
     }
+    // The Instance has no members by design. Only the personal Space loses its owner.
+    let bytes = change_sqlite_archive(&archive, &scratch.0, "control", remove_member);
+    reject(bytes, ValidationReason::InvalidArchive).await;
 
     for existing in [false, true] {
         let root = DataRoot::new(parent.join(if existing { "existing" } else { "absent" }));
@@ -145,22 +161,29 @@ async fn creation_receipts_must_match_the_archive_and_unpublished_installation()
         let (stage, keyring, journal) =
             prepare_install(&root, &source.keyring(), &report, existing);
         let pending = if existing { &root } else { &stage };
+        let reject_pending = async |reason: ValidationReason| {
+            assert!(matches!(
+                restore(open(&archive), &root, keyring.clone()).await,
+                Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+                    if diagnostic.reason == reason
+            ));
+            assert!(journal.exists());
+            assert!(!root.manifest().exists());
+            assert_eq!(root.restore_guard().exists(), existing);
+        };
         update(
             &rusqlite::Connection::open(pending.control()).unwrap(),
             &original,
         );
-        assert!(matches!(
-            restore(open(&archive), &root, keyring.clone()).await,
-            Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
-                if diagnostic.reason == ValidationReason::HistoryIncarnationMismatch
-        ));
-        assert!(journal.exists());
-        assert!(!root.manifest().exists());
-        assert_eq!(root.restore_guard().exists(), existing);
+        reject_pending(ValidationReason::HistoryIncarnationMismatch).await;
         update(
             &rusqlite::Connection::open(pending.control()).unwrap(),
             &rotated,
         );
+        let intact = fs::read(pending.control()).unwrap();
+        remove_member(&rusqlite::Connection::open(pending.control()).unwrap());
+        reject_pending(ValidationReason::InvalidArchive).await;
+        fs::write(pending.control(), intact).unwrap();
         let resumed = restore(open(&archive), &root, keyring).await.unwrap();
         assert_eq!(resumed.histories, report.histories);
         assert_eq!(receipt(&root), rotated);
@@ -177,6 +200,20 @@ async fn creation_receipts_must_match_the_archive_and_unpublished_installation()
             .await;
         }
     }
+    remove_member(&rusqlite::Connection::open(source.control()).unwrap());
+    let invalid = scratch.0.join("missing-member.zip");
+    assert!(matches!(
+        run_backup(
+            authority(ServicePurpose::Backup),
+            &store,
+            &backup,
+            &invalid,
+            sqlite_backup_options(),
+        ).await,
+        Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+            if diagnostic.reason == ValidationReason::InvalidArchive
+    ));
+    assert!(!invalid.exists());
     drop(backup);
     control.close().await;
     runtime.shutdown().await.unwrap();

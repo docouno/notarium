@@ -573,6 +573,7 @@ pub(crate) fn verify_sqlite_operations(
     histories: &[ChangeCursor],
     cancellation: &notarium_core::ports::Cancellation,
 ) -> Result<(), PortError> {
+    crate::db_integrity::control::sqlite(db)?;
     let mut query = db
         .prepare(
             "SELECT operation_id,command_key,kind,target_space,state,payload_hash,payload,

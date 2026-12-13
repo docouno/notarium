@@ -524,6 +524,7 @@ impl ArchiveJobs {
                                 plan.object.digest,
                                 group,
                                 job.commit_authority(),
+                                job.blocking_pool(),
                             )
                             .await
                             .and_then(|outcomes| {

@@ -811,9 +811,9 @@ async fn archive_cleanup_continues_across_unreadable_registry_keys() {
         // Damage the first and last row, the page boundary and a whole page.
         // PostgreSQL guarantees UTF-8 so use an invalid but readable ID there.
         macro_rules! seed {
-            ($db:expr) => {{
+            ($db:expr, $rows:expr) => {{
                 let mut tx = $db.begin().await.unwrap();
-                for n in 1..=35 {
+                for (n, expires, created) in $rows {
                     let key = match n {
                         1 | 16..=32 | 35 if cloud => "'!' || $2",
                         18 => "CAST($2 AS BLOB)",
@@ -842,7 +842,7 @@ async fn archive_cleanup_continues_across_unreadable_registry_keys() {
                     )))
                     .bind(scope.space_id.as_str())
                     .bind(artifact.as_str())
-                    .bind(i64::from(n))
+                    .bind(expires)
                     .bind(namespace.as_bytes().as_slice())
                     .bind(job.id.as_str())
                     .bind(encode_msgpack(&descriptor).unwrap())
@@ -854,7 +854,7 @@ async fn archive_cleanup_continues_across_unreadable_registry_keys() {
                     )))
                     .bind(scope.space_id.as_str())
                     .bind(artifact.as_str())
-                    .bind(i64::from(n))
+                    .bind(created)
                     .bind(namespace.as_bytes().as_slice())
                     .bind(scope.incarnation.as_bytes().as_slice())
                     .bind(owner.as_str())
@@ -863,29 +863,36 @@ async fn archive_cleanup_continues_across_unreadable_registry_keys() {
                 tx.commit().await.unwrap();
             }};
         }
-        if cloud {
-            let mut db = fixtures.open_raw_pg().await;
-            sqlx::query(AssertSqlSafe(format!("SET search_path TO \"{schema}\"")))
-                .execute(&mut db)
-                .await
-                .unwrap();
-            seed!(db);
-        } else {
-            let mut db = local.open_raw_sqlite().await;
-            seed!(db);
-            assert_eq!(
-                sqlx::query_scalar::<_, String>("PRAGMA integrity_check")
-                    .fetch_one(&mut db)
+        let insert = async |rows: Vec<(u8, i64, i64)>| {
+            if cloud {
+                let mut db = fixtures.open_raw_pg().await;
+                sqlx::query(AssertSqlSafe(format!("SET search_path TO \"{schema}\"")))
+                    .execute(&mut db)
                     .await
-                    .unwrap(),
-                "ok"
-            );
-        }
+                    .unwrap();
+                seed!(db, rows);
+            } else {
+                let mut db = local.open_raw_sqlite().await;
+                seed!(db, rows);
+                assert_eq!(
+                    sqlx::query_scalar::<_, String>("PRAGMA integrity_check")
+                        .fetch_one(&mut db)
+                        .await
+                        .unwrap(),
+                    "ok"
+                );
+            }
+        };
+        insert((1..=35).map(|n| (n, i64::from(n), i64::from(n))).collect()).await;
 
-        // A second sweep should encounter all 19 damaged rows, and only those.
-        for pages in [
-            vec![(16, 2..16), (16, 0..0), (3, 33..35)],
-            vec![(16, 0..0), (3, 0..0)],
+        // Append work between pages. Only the next pass should see it, even
+        // when an upload shares the previous tail's millisecond. Eventually
+        // the sweep should encounter all 19 damaged rows, and only those.
+        for (mut append, pages) in [
+            (Some(36), vec![(16, 2..16), (16, 0..0), (3, 33..35)]),
+            (Some(37), vec![(16, 0..0), (4, 36..37)]),
+            (None, vec![(16, 0..0), (4, 37..38)]),
+            (None, vec![(16, 0..0), (3, 0..0)]),
         ] {
             let mut exports = None;
             let mut uploads = None;
@@ -925,6 +932,21 @@ async fn archive_cleanup_continues_across_unreadable_registry_keys() {
                         .unwrap();
                 }
                 assert_eq!(retired, expected);
+                if let Some(n) = append.take() {
+                    // Set expiry on the backend's clock after the first page.
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    let expires = if cloud {
+                        sqlx::query_scalar::<_, i64>(
+                            "SELECT floor(extract(epoch from clock_timestamp())*1000)::bigint",
+                        )
+                        .fetch_one(&mut fixtures.open_raw_pg().await)
+                        .await
+                        .unwrap()
+                    } else {
+                        notarium_canonical::codec::now_unix_ms().unwrap()
+                    };
+                    insert(vec![(n, expires, 36)]).await;
+                }
             }
             assert!(
                 store

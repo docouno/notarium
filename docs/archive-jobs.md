@@ -29,10 +29,13 @@ the queue. The worker revalidates the submitting credential and Space grant at
 claim and during execution. The default runner admits one import and one export
 on its own runtime with a bounded blocking pool. The pool leaves one slot
 available for supporting operations such as DNS while ZIP workers are busy.
+Large-note preparation and blocking blob staging during import share the
+worker limit. A network transfer does not hold a blocking slot.
 Local staging, publication and cleanup run on blocking threads so that file
 operations do not stop the job from renewing its lease. A cancelled upload
 retains its slot and scratch files until the outstanding file operation
-ends. Maintenance reclaims abandoned scratch directories.
+ends. Maintenance reclaims abandoned scratch directories. Cleanup removes
+the owner marker last so it can resume after an interruption.
 Each worker polls its class for Spaces with queued jobs or reclaimable leases.
 After a claim it continues with the next Space and wraps to the beginning before
 applying the idle interval. A single busy Space can therefore drain continuously.
@@ -175,7 +178,8 @@ credentials share one revocation registration. At handoff inside the canonical
 privacy fence, the reader checks that registration, then compares the earliest
 credential expiry with the Control clock.
 PostgreSQL write transactions use explicit `READ COMMITTED` isolation.
-After acquiring the shared Space lock, the reader observes commits that
+The reader waits for the Space and revocation locks within its deadline.
+After acquiring the shared locks, the reader observes commits that
 completed while it was waiting for admission, even on a connection whose
 default isolation is `REPEATABLE READ`.
 The reader checks the ZIP's remaining lifetime against the database clock and
@@ -202,7 +206,10 @@ local scratch directory. No client supplies bucket names or object keys.
 
 The runner reclaims holds, expired exports and uploads and sweeps Spaces
 independently. If a stage fails, it runs the remaining stages unless
-cancelled and returns the first error. Before deleting an expired export,
+cancelled and returns the first error. Each pass fixes the expiry cutoff
+for exports and the end of the upload queue when it reads the first page.
+Cleanup still rechecks the current lease before claiming an upload.
+Before deleting an expired export,
 cleanup matches its descriptor against the registry Space, artifact ID and
 namespace. Both cleanup queues continue past malformed records and leave
 them for inspection. Stopping a worker can interrupt bucket-mode checks as
@@ -268,7 +275,9 @@ cleanup, the worker retries the recorded deletion with backoff.
   Structured model replies and recorded branch scopes must decode within
   their respective limits. Pending inputs can refer to an older branch.
   The verifier checks the base entry number and the stored state of
-  consumed and cancelled inputs.
+  consumed and cancelled inputs. A message added by consuming an input
+  must have exactly one matching consumed row. An entry without a new
+  branch scope inherits its parent's anchor. A new Keeper run can reset it.
   Backup, live verification and recovery use the captured body format
   when checking the CAS bytes. They buffer at most one chat body at a time
   (up to 256 KiB). A PostgreSQL spool with chat bodies uses two bits per
@@ -298,7 +307,9 @@ cleanup, the worker retries the recorded deletion with backoff.
   owner so a later purge can erase its data. Each note in a readable
   export selection also needs a job owner. A purged job input must be NULL.
   The stored visibility mask must include the classes required by the
-  recorded kind of export.
+  recorded kind of export. In Control, every active non-instance Space
+  needs a member. Retained commands that refer to an operation need that
+  operation of the expected kind. A command can expire before its operation.
   Before decoding, both backends limit ordinary revision metadata to 131,072
   MessagePack nodes and 144 nested containers. Map keys and values count
   separately. In a tagged note, generated entries for missing fields and
@@ -389,9 +400,9 @@ leaves those files and the journal in place. If a journal remains after
 the root was published, recovery checks the identities of the installed
 components and the identity, epoch and readiness of both databases. Both
 backends verify the Canonical catalog, schema version and Control migration
-records. Cloud restore checks that all required Control tables exist as
-permanent tables before marking the installation ready and on subsequent
-retries. Before acknowledging recovery, both backends
+records. Cloud restore checks that the required Canonical and Control
+tables and the readiness journal are permanent before publication and
+on subsequent retries. Before acknowledging recovery, both backends
 check the current Control witnesses against the installed or external
 keyring. New files and writes from normal use may remain in place.
 In Cloud, normal schema bootstrap

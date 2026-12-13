@@ -12,6 +12,7 @@ use notarium_core::{
     classes::DocClass,
     ids::{AgentRunId, CommandKey, NoteId, PrincipalId, RevisionId},
     model::Lifecycle,
+    ports::ChatThreadKind,
 };
 use notarium_syntax::unicode::PortableFilename;
 
@@ -508,16 +509,16 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<u64
                                           AND (n.lifecycle_state<>'purged' OR r.content_blake3 IS NULL))
                  WHEN 'agent_run' THEN EXISTS(SELECT 1 FROM agent_run_heads a WHERE a.space_id=r.space_id AND a.run_id=r.entity_key)
                  ELSE 1 END,
-                CASE WHEN r.entity_type='thread' THEN (SELECT t.ext_space_tainted_mask FROM chat_threads t
-                  WHERE t.space_id=r.space_id AND t.thread_id=r.entity_key) END,
+                t.ext_space_tainted_mask,
                 r.created_at_sec,r.created_at_nsec,e.entry_seq,
                 CASE WHEN r.entity_type='thread' AND e.entry_seq IS NULL THEN EXISTS(
                   SELECT 1 FROM change_commands c INDEXED BY uq_change_commands_last_seq
                   WHERE c.space_id=r.space_id AND c.history_incarnation=r.history_incarnation
                     AND c.last_seq=r.space_seq AND c.first_seq=r.space_seq
-                    AND c.command_kind IN ('append_chat','consume_chat_input')) ELSE 0 END
+                    AND c.command_kind IN ('append_chat','consume_chat_input')) ELSE 0 END,t.kind
          FROM revisions r LEFT JOIN spaces s ON s.space_id=r.space_id
          LEFT JOIN blob_catalog c ON r.entity_type='note' AND c.space_id=r.space_id AND c.content_blake3=r.content_blake3
+         LEFT JOIN chat_threads t ON t.space_id=r.space_id AND t.thread_id=CASE WHEN r.entity_type='thread' THEN r.entity_key END
          LEFT JOIN chat_entries e INDEXED BY idx_chat_entries_created_change
            ON e.space_id=r.space_id AND e.created_space_seq=r.space_seq
              AND e.thread_id=CASE WHEN r.entity_type='thread' THEN r.entity_key END",
@@ -561,7 +562,8 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<u64
                 check_taint(row.get(13).map_err(sql_error)?, t.taint_mask, t.tainted)?;
                 // A fork can later select another leaf. At creation the new
                 // entry itself was the leaf, even if it has since been erased.
-                if row.get::<_, bool>(17).map_err(sql_error)?
+                if row.get::<_, String>(18).map_err(sql_error)? != chat_thread_kind_to_db(t.kind)
+                    || row.get::<_, bool>(17).map_err(sql_error)?
                     || row
                         .get::<_, Option<i64>>(16)
                         .map_err(sql_error)?
@@ -762,6 +764,7 @@ pub(super) struct Histories {
     schemas: BTreeMap<Key, SchemaWitness>,
     threads: BTreeMap<Key, ThreadEntries>,
     thread_changes: BTreeMap<Key, ThreadChange>,
+    input_targets: BTreeMap<Key, bool>,
     // Each Space and its room and revision sequence bounds meet in one
     // partition. Room rows have a Space ID but no incarnation of their own.
     cuts: BTreeMap<Key, SpaceCut>,
@@ -785,6 +788,7 @@ fn sequence_key(space: &str, sequence: i64) -> Key {
 
 #[derive(Default)]
 struct ThreadEntries {
+    kind: Option<ChatThreadKind>,
     pending: u8,
     missing_tip: i64,
     next: i64,
@@ -803,6 +807,8 @@ struct ThreadEntries {
 struct ThreadChange {
     revision: Key,
     leaf: i64,
+    keeper: bool,
+    consume: bool,
     event: ChatEvent,
 }
 
@@ -850,6 +856,7 @@ impl Histories {
             + self.schemas.len()
             + self.threads.len()
             + self.thread_changes.len()
+            + self.input_targets.len()
             + self.cuts.len()
             + self.collab.len()
     }
@@ -1000,10 +1007,15 @@ impl Partition<'_> {
             }
         }
         let check = !self.replay && self.includes(&sequence_key(space, int(&row[17])?));
-        self.branches
-            .push(key(&[space, thread]), seq, links, link(22)?, check, |_| {
-                Ok(None)
-            })
+        let anchor = egress::Anchor::new(optional(&row[8])?, link(24)?);
+        self.branches.push(
+            key(&[space, thread]),
+            seq,
+            (links, anchor),
+            link(22)?,
+            check,
+            |_| Ok(None),
+        )
     }
 
     pub(super) fn history_row(
@@ -1052,6 +1064,12 @@ impl Partition<'_> {
             }
             // This witness can belong to a different partition than the thread.
             if let Some(seq) = consumed {
+                // Visit the creation event's partition too. A direct append
+                // cannot satisfy a queued handoff even if its author matches.
+                let target = key(&[space, owner, &seq.to_string()]);
+                if self.history.input_targets.remove(&target) == Some(false) {
+                    return Err(invalid_history());
+                }
                 self.domain_key(
                     "consumed_input",
                     &[space, owner, string(&row[4])?],
@@ -1095,9 +1113,10 @@ impl Partition<'_> {
                         self.history.schemas.remove(&id);
                     }
                 }
-                "append_chat" | "consume_chat_input" => {
+                kind @ ("append_chat" | "consume_chat_input") => {
                     let id = sequence_key(string(&row[0])?, int(&row[4])?);
                     if let Some(change) = self.history.thread_changes.get_mut(&id) {
+                        change.consume = kind == "consume_chat_input";
                         change.event = ChatEvent::AppendCommand(key(&[string(&row[2])?]));
                     }
                 }
@@ -1145,15 +1164,14 @@ impl Partition<'_> {
             let id = key(&[space, "thread", owner]);
             let seq = int(&row[2])?;
             self.chat_branch(row)?;
-            self.chat_egress((space, owner, seq), row, self.includes(&id))?;
             let created = int(&row[17])?;
             // Handoff reads the consumed human entry under the run that
             // processed it, which can differ from the run at enqueue.
             let kind = string(&row[5])?;
-            if matches!(row[8], PostgresSpoolValue::Text(_))
+            let handoff = matches!(row[8], PostgresSpoolValue::Text(_))
                 && (kind == "human"
-                    || (kind == "redacted" && matches!(row[20], PostgresSpoolValue::Int(1))))
-            {
+                    || (kind == "redacted" && matches!(row[20], PostgresSpoolValue::Int(1))));
+            if handoff {
                 self.domain_key(
                     "consumed_input",
                     &[space, owner, string(&row[7])?],
@@ -1171,8 +1189,21 @@ impl Partition<'_> {
                 if !matches!(change.event, ChatEvent::LoggedThread(thread) if thread == id)
                     || change.leaf != seq
                     || change.revision == key(&[owner, rev])
+                    || (change.consume && !handoff)
                 {
                     return Err(invalid_history());
+                }
+                self.branches.check_scope(
+                    space,
+                    optional(&row[23])?,
+                    change.consume,
+                    change.keeper,
+                )?;
+                // The queue follows entries in the spool. Keep the command
+                // requirement in this partition until its input arrives.
+                if handoff {
+                    let target = key(&[space, owner, &seq.to_string()]);
+                    self.history.input_targets.insert(target, change.consume);
                 }
             }
             if self.includes(&id) {
@@ -1245,6 +1276,8 @@ impl Partition<'_> {
                     let change = ThreadChange {
                         revision: key(&[owner, rev]),
                         leaf: t.head_leaf_seq.get() as i64,
+                        keeper: t.kind == ChatThreadKind::KeeperLog,
+                        consume: false,
                         event: ChatEvent::RevisionOnly,
                     };
                     if self
@@ -1273,6 +1306,15 @@ impl Partition<'_> {
                 }
                 if let RevisionMetadataPayload::Thread(t) = &value {
                     let thread = self.history.threads.entry(id).or_default();
+                    // Historical revisions use the same inheritance policy
+                    // as the live thread, whose kind is part of the head key.
+                    if thread
+                        .kind
+                        .replace(t.kind)
+                        .is_some_and(|kind| kind != t.kind)
+                    {
+                        return Err(invalid_history());
+                    }
                     thread.required_mask |= t.taint_mask;
                     thread.tainted |= t.tainted;
                 }
@@ -1435,6 +1477,7 @@ impl Partition<'_> {
             || !self.history.effects.is_empty()
             || !self.history.effect_owners.is_empty()
             || !self.history.schemas.is_empty()
+            || self.history.input_targets.values().any(|&consume| consume)
             || self
                 .history
                 .thread_changes
@@ -1515,7 +1558,7 @@ mod tests {
                     .unwrap();
                 let mut rows = entries.query([]).unwrap();
                 while let Some(entry) = rows.next().unwrap() {
-                    let mut row = vec![Null; 23];
+                    let mut row = vec![Null; 25];
                     row[0] = PostgresSpoolValue::Text("s".into());
                     row[1] = PostgresSpoolValue::Text("t".into());
                     for index in [2, 3, 14, 15, 16, 17, 22] {
@@ -1583,13 +1626,15 @@ mod tests {
         use PostgresSpoolValue::{Int, Null, Text};
         // Link a new entry to an old branch whose last entry has already
         // fallen out of the window. Only one extra pass is needed.
-        for target in [1, 2] {
+        for (target, anchor, valid) in [(1, Some(16), true), (2, Some(16), false), (1, None, false)]
+        {
             let mut passes = 0;
             let result = Relations(BTreeMap::new()).verify(&Cancellation::default(), |keys| {
                 passes += 1;
-                let mut row = vec![Null; 23];
-                row[0] = Text("s".into());
+                let mut row = vec![Null; 25];
+                row[0] = Text("legacySpace1".into());
                 row[1] = Text("t".into());
+                row[8] = Text("legacyRun001".into());
                 let last = branches::WINDOW as i64 + 17;
                 for seq in 1..=last {
                     row[2] = Int(seq);
@@ -1611,12 +1656,24 @@ mod tests {
                     if seq == last {
                         row[15] = Int(target);
                     }
+                    row[24] = if seq == last {
+                        anchor.map_or(Null, Int)
+                    } else if seq == 16 {
+                        Int(16)
+                    } else {
+                        Null
+                    };
                     keys.chat_branch(&row)?;
+                    if !keys.replay {
+                        let scope = (seq == 16).then_some("{}");
+                        keys.branches
+                            .check_scope("legacySpace1", scope, false, true)?;
+                    }
                 }
                 Ok(())
             });
             assert_eq!(passes, 2);
-            assert_eq!(result.is_ok(), target == 1);
+            assert_eq!(result.is_ok(), valid);
         }
     }
 
@@ -1635,7 +1692,7 @@ mod tests {
                     keys.branches.push(
                         [1; 32],
                         seq,
-                        [parent, None, None],
+                        ([parent, None, None], egress::Anchor::default()),
                         (seq == last).then_some(target),
                         !keys.replay,
                         |_| Ok(None),
@@ -1655,6 +1712,8 @@ mod tests {
             let mut change = Some(ThreadChange {
                 revision: [1; 32],
                 leaf: 1,
+                keeper: false,
+                consume: false,
                 event,
             });
             let result = Relations(BTreeMap::new()).verify(&Cancellation::default(), |keys| {

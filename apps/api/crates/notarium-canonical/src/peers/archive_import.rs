@@ -33,7 +33,7 @@ use crate::{
             validate_import_note,
         },
     },
-    runtime::load_space_record,
+    runtime::{IMPORT_BLOCKING, load_space_record},
     sql_exec::BackendConn,
 };
 
@@ -790,6 +790,7 @@ impl CanonicalStore {
         plan: ContentDigest,
         notes: Vec<PlannedImportNote>,
         authority: ArchiveCommitAuthority,
+        blocking: Arc<tokio::sync::Semaphore>,
     ) -> Result<Vec<Result<(), PortError>>, PortError> {
         if notes.len() > self.import_write_group_limit()
             || notes
@@ -823,7 +824,7 @@ impl CanonicalStore {
                 return Err(invalid(ValidationReason::InvalidAuthority));
             }
             let slug_fold = validate_import_note(&note)?;
-            let info = analyze_and_prepare_carrier_async(
+            let prepare = analyze_and_prepare_carrier_async(
                 deadline,
                 &ctx.budget,
                 &note.carrier,
@@ -831,18 +832,19 @@ impl CanonicalStore {
                 &note.slug,
                 self.blob_codec(),
                 None,
-            )
-            .await?;
+            );
+            let info = IMPORT_BLOCKING.scope(blocking.clone(), prepare).await?;
             if info.prepared_blob.compressed_size() > byte_limit {
                 return Err(invalid(ValidationReason::BudgetExceeded));
             }
             let stage = |sql_budget| {
-                self.stage_blob_for_batch_with_sql_budget(
+                let staging = self.stage_blob_for_batch_with_sql_budget(
                     &space.scope,
                     space.active_epoch,
                     &info.prepared_blob,
                     sql_budget,
-                )
+                );
+                IMPORT_BLOCKING.scope(blocking.clone(), staging)
             };
             let ticket = if single && let BlobBackendConfig::S3(config) = &self.inner.config.blobs {
                 // A single note cannot be split again. Allow the bucket check

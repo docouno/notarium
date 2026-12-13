@@ -7,8 +7,9 @@ pub mod manifest;
 use std::collections::{BTreeMap, BTreeSet};
 
 use notarium_core::{
+    DomainError,
     epoch::{DatabaseState, DatabaseWitness, SUPPORTED_V1_EPOCH},
-    error::PortError,
+    error::{PortError, ValidationReason},
     ids::{ContentDigest, InstallationId},
 };
 use sqlx::{PgConnection, Row, SqliteConnection};
@@ -609,21 +610,26 @@ pub async fn verify_sqlite_catalog(conn: &mut SqliteConnection) -> Result<(), Po
     Ok(())
 }
 
-/// Verifies that the live PostgreSQL catalog matches `CANONICAL_TABLES` including `spaces` `fillfactor=70`.
+/// Verifies the permanent PostgreSQL tables, their layout, indexes and fill factors.
 pub async fn verify_postgres_catalog(
     conn: &mut PgConnection,
     schema_name: &str,
 ) -> Result<(), PortError> {
-    let observed_tables_vec: Vec<String> = sqlx::query_scalar(
-        "SELECT table_name FROM information_schema.tables
-         WHERE table_schema = $1 AND table_type = 'BASE TABLE'",
+    // BASE TABLE also includes unlogged tables. Keep them in the inventory so
+    // that an unexpected table cannot disappear from the schema comparison.
+    let tables: Vec<(String, bool)> = sqlx::query_as(
+        "SELECT t.table_name, c.relkind='r' AND c.relpersistence='p'
+         FROM information_schema.tables t
+         JOIN pg_catalog.pg_namespace n ON n.nspname=t.table_schema
+         JOIN pg_catalog.pg_class c ON c.relnamespace=n.oid AND c.relname=t.table_name
+         WHERE t.table_schema=$1 AND t.table_type='BASE TABLE'",
     )
     .bind(schema_name)
     .fetch_all(&mut *conn)
     .await
     .map_err(|err| internal_not_committed("pg_catalog_tables", err.to_string()))?;
 
-    let observed_tables: BTreeSet<&str> = observed_tables_vec.iter().map(String::as_str).collect();
+    let observed_tables: BTreeSet<&str> = tables.iter().map(|(name, _)| name.as_str()).collect();
     let mut expected_tables = expected_table_names();
     expected_tables.insert("projection_space_owners");
     if observed_tables != expected_tables {
@@ -631,6 +637,9 @@ pub async fn verify_postgres_catalog(
             "pg_table_mismatch",
             format!("expected {expected_tables:?}, observed {observed_tables:?}"),
         ));
+    }
+    if tables.iter().any(|(_, permanent)| !permanent) {
+        return Err(DomainError::validation(ValidationReason::InvalidState).into());
     }
 
     for spec in CANONICAL_TABLES {

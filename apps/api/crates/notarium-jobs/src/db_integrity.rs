@@ -3,6 +3,7 @@
 
 mod branches;
 pub(crate) mod chat;
+pub(crate) mod control;
 mod egress;
 mod revisions;
 
@@ -41,6 +42,7 @@ const PRESENT: u8 = 2;
 const EXACT: u8 = 4;
 const UNIQUE: u8 = 8;
 const DUPLICATE: u8 = 16;
+const FORBIDDEN: u8 = 32;
 
 #[derive(Debug, Eq, PartialEq, Ord, PartialOrd)]
 struct ForeignKey {
@@ -533,18 +535,20 @@ fn check_sqlite_chat_entries(
             e.referenced_notes_json,e.kind='redacted' OR e.checkpoint_stale<>0,
             e.revision_id,e.author_id,e.agent_run_id,e.tool_call_id,e.branch_depth,
             e.ext_space_tainted,t.ext_space_tainted_mask,e.inline_text,
-            r.rev_id IS NOT NULL AND EXISTS (
-              SELECT 1 FROM change_commands c INDEXED BY uq_change_commands_last_seq
-              WHERE c.space_id=l.space_id AND c.history_incarnation=l.history_incarnation
-                AND c.command_id=l.command_id AND c.first_seq=l.space_seq AND c.last_seq=l.space_seq
-                AND c.command_kind IN ('append_chat','consume_chat_input'))
+            r.rev_id IS NOT NULL AND c.command_id IS NOT NULL
+              AND (c.command_kind='consume_chat_input')=EXISTS (
+                SELECT 1 FROM chat_pending_inputs q INDEXED BY idx_chat_pending_inputs_consumed
+                WHERE q.space_id=e.space_id AND q.thread_id=e.thread_id
+                  AND q.consumed_entry_seq=e.entry_seq AND q.status='consumed')
               AND e.parent_seq IS p.entry_seq
               AND e.revision_id<>r.rev_id AND e.created_space_seq>t.created_seq
               AND e.created_space_seq<=t.updated_seq AND (e.redacted_at_seq IS NULL OR
                 (typeof(e.redacted_at_seq)='integer' AND e.redacted_at_seq>e.created_space_seq
                  AND e.redacted_at_seq<=t.updated_seq)),
             e.kind,e.body_format,p.branch_depth,e.parent_seq,e.anc_16_seq,e.anc_256_seq,e.compacts_through,
-            e.branch_egress_json,e.egress_anchor_seq,p.egress_anchor_seq,e.human_origin
+            e.branch_egress_json,e.egress_anchor_seq,p.egress_anchor_seq,e.human_origin,
+            c.command_kind='consume_chat_input',
+            t.kind='keeper_log' AND e.agent_run_id IS NOT p.agent_run_id
          FROM chat_entries e
          LEFT JOIN chat_entries p ON p.space_id=e.space_id AND p.thread_id=e.thread_id
            AND p.entry_seq=e.parent_seq
@@ -552,6 +556,10 @@ fn check_sqlite_chat_entries(
          LEFT JOIN change_log l ON l.space_id=e.space_id AND l.space_seq=e.created_space_seq
            AND l.entity_type='thread' AND l.entity_id=e.thread_id AND l.op_kind='edit'
            AND l.command_first_seq=l.command_last_seq
+         LEFT JOIN change_commands c INDEXED BY uq_change_commands_last_seq
+           ON c.space_id=l.space_id AND c.history_incarnation=l.history_incarnation
+           AND c.command_id=l.command_id AND c.first_seq=l.space_seq AND c.last_seq=l.space_seq
+           AND c.command_kind IN ('append_chat','consume_chat_input')
          LEFT JOIN revisions r ON r.space_id=l.space_id AND r.rev_id=l.rev_id
            AND r.entity_type='thread' AND r.entity_key=e.thread_id AND r.space_seq=e.created_space_seq
            AND r.visibility_seq=e.created_space_seq
@@ -616,17 +624,18 @@ fn check_sqlite_chat_entries(
         let space = text(0)?;
         let thread = text(1)?;
         let entry_seq: i64 = entry.get(2).map_err(sql_error)?;
-        egress::sqlite(
-            space,
-            entry_seq,
-            optional(22)?,
-            entry.get(23).map_err(sql_error)?,
-            entry.get(24).map_err(sql_error)?,
-        )?;
+        let json = optional(22)?;
+        let anchor = entry.get(23).map_err(sql_error)?;
+        let consume = entry.get(26).map_err(sql_error)?;
+        egress::scope(space, entry_seq, json, anchor, consume)?;
+        if json.is_none() {
+            let reset = !consume && entry.get::<_, bool>(27).map_err(sql_error)?;
+            egress::inherited(anchor, entry.get(24).map_err(sql_error)?, reset)?;
+        }
         branches.push(
             revisions::key(&[space, thread]),
             entry_seq,
-            links,
+            (links, egress::Anchor::default()),
             entry.get(21).map_err(sql_error)?,
             true,
             |seq| {
@@ -922,6 +931,7 @@ struct ProjectionSet {
     references: Vec<(usize, Vec<String>)>,
 }
 
+#[derive(Default)]
 pub(crate) struct Relations(BTreeMap<String, ProjectionSet>);
 
 impl Relations {
@@ -1012,6 +1022,7 @@ impl Relations {
                 pending.extend([(bits + 1, prefix * 2), (bits + 1, prefix * 2 + 1)]);
             } else if partition.keys.values().any(|flags| {
                 flags & DUPLICATE != 0
+                    || (flags & FORBIDDEN != 0 && flags & PRESENT != 0)
                     || (flags & REQUIRED != 0 && flags & PRESENT == 0)
                     || (flags & EXACT != 0 && flags & REQUIRED == 0)
             }) {
@@ -1591,6 +1602,7 @@ impl Partition<'_> {
     }
 
     pub(crate) fn control(&mut self, row: &TargetRecord) -> Result<(), PortError> {
+        self.control_links(row)?;
         self.record(row.table().name(), |name, digest| {
             Ok(value_key(target_value(row.relational_value(name)?), digest))
         })
@@ -1788,9 +1800,9 @@ mod tests {
     ) -> Result<(), PortError> {
         use PostgresSpoolValue::{Bytes, Int, Null, Text};
 
-        // Replay the same records in canonical spool order across a split.
+        // Force separate partitions for thread, command and queue witnesses.
         Relations(BTreeMap::new()).verify(cancellation, |keys| {
-            if keys.bits == 0 {
+            if keys.bits < 3 {
                 keys.full = true;
                 return Ok(());
             }
@@ -1863,15 +1875,17 @@ mod tests {
         };
         db.execute_batch(
             "INSERT INTO spaces VALUES
-               ('s',zeroblob(16),'root','space','space','personal','legacyActor1','active',3,3,0,'{}',0,0);
+               ('s',zeroblob(16),'root','space','space','personal','legacyActor1','active',3,4,0,'{}',0,0);
              INSERT INTO change_commands VALUES
                ('s',zeroblob(16),'c',1,1,'create_chat',NULL,0),
                ('s',zeroblob(16),'q',2,2,'consume_chat_input',NULL,0),
-               ('s',zeroblob(16),'a',3,3,'append_chat',NULL,0);
+               ('s',zeroblob(16),'a',3,3,'append_chat',NULL,0),
+               ('s',zeroblob(16),'retry',4,4,'consume_chat_input',NULL,0);
              INSERT INTO change_log VALUES
                ('s',1,zeroblob(16),'c',1,1,'thread','legacyThread','create','legacyRev001','active',NULL,NULL,0),
                ('s',2,zeroblob(16),'q',2,2,'thread','legacyThread','edit','legacyRev002','active',NULL,NULL,0),
-               ('s',3,zeroblob(16),'a',3,3,'thread','legacyThread','edit','legacyRev003','active',NULL,NULL,0);
+               ('s',3,zeroblob(16),'a',3,3,'thread','legacyThread','edit','legacyRev003','active',NULL,NULL,0),
+               ('s',4,zeroblob(16),'retry',4,4,'thread','legacyThread','edit','legacyRev004','active',NULL,NULL,0);
              INSERT INTO chat_threads VALUES
                ('s',zeroblob(16),'legacyThread','personal','legacyActor1',NULL,'Chat',2,'legacyRev003',
                 3,'legacyRun002',0,1,3,0,0,0,0,2,'generation');
@@ -1911,7 +1925,7 @@ mod tests {
             let spool = check_chat_spool(&db, &cancellation);
             assert_eq!(spool.is_ok(), valid, "PostgreSQL {change}: {spool:?}");
         };
-        check(true, "old epoch");
+        check(true, "old epoch and a repeated consume without a revision");
         let mutate = |change: &str, valid| {
             db.execute_batch("SAVEPOINT change_queue").unwrap();
             assert_eq!(db.execute(change, []).unwrap(), 1);
@@ -1920,6 +1934,14 @@ mod tests {
                 .unwrap();
         };
         for (change, valid) in [
+            (
+                "DELETE FROM chat_pending_inputs WHERE status='consumed'",
+                false,
+            ),
+            (
+                "UPDATE change_commands SET command_kind='append_chat' WHERE command_id='q'",
+                false,
+            ),
             ("UPDATE chat_threads SET active_run_epoch=3", true),
             ("UPDATE chat_threads SET active_run_epoch=4", false),
             ("UPDATE chat_threads SET active_run_epoch=NULL", false),
@@ -1998,6 +2020,11 @@ mod tests {
                 false,
             ),
             ("status='consumed'", "consumed_entry_seq=NULL", false),
+            (
+                "status='consumed'",
+                "status='cancelled',cancelled_by_run_id='legacyRun001',consumed_entry_seq=NULL",
+                false,
+            ),
             ("status='consumed'", "consumed_entry_seq=2", false),
             ("status='consumed'", "consumed_entry_seq=3", false),
             ("status='consumed'", "queued_base_leaf_seq=1", false),
@@ -2019,6 +2046,15 @@ mod tests {
                 valid,
             );
         }
+        db.execute(
+            "UPDATE chat_entries SET agent_run_id='legacyRun002' WHERE entry_seq=2",
+            [],
+        )
+        .unwrap();
+        mutate(
+            "UPDATE chat_pending_inputs SET status='consumed',consumed_entry_seq=2 WHERE status='cancelled'",
+            false,
+        );
     }
 
     #[test]

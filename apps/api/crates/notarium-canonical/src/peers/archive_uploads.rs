@@ -48,6 +48,56 @@ const UPLOAD_CAN_RETIRE: &str = "a.state='retiring'
 const MAX_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 const SOURCE_TTL_MS: i64 = 7 * 24 * 60 * 60 * 1_000;
 
+// Read the other end of the same index once. The database clock still
+// determines lease and deadline eligibility on every page and at retirement.
+async fn last_upload_key(
+    tx: &mut BackendConn<'_>,
+    namespace: ContentDigest,
+    now: i64,
+) -> Result<Option<(ArchiveCleanupCursor, Option<PortError>)>, PortError> {
+    use sqlx::Row;
+    const LAST: &str = "SELECT created_at_ms,space_id,artifact_id
+        FROM archive_uploads WHERE object_namespace=$1
+        ORDER BY created_at_ms DESC,space_id DESC,artifact_id DESC LIMIT 1";
+    macro_rules! read {
+        ($conn:expr) => {{
+            let Some(row) = sqlx::query(LAST)
+                .bind(namespace.as_bytes().as_slice())
+                .fetch_optional(&mut **$conn)
+                .await
+                .map_err(sql_error)?
+            else {
+                return Ok(None);
+            };
+            // An unreadable SQLite ID still has a time boundary. The forward
+            // scan will report it and advance past it like any other bad key.
+            let time = row.try_get(0);
+            let ids = row
+                .try_get(1)
+                .and_then(|space| row.try_get(2).map(|id| (space, id)));
+            (time, ids)
+        }};
+    }
+    let (time, ids) = match tx {
+        BackendConn::Sqlite(conn) => read!(conn),
+        BackendConn::Postgres(conn) => read!(conn),
+    };
+    let through = match time {
+        Ok(time) => time,
+        // A nonnumeric timestamp can sort outside the fallback range.
+        // Report it even if the forward scan cannot reach it.
+        Err(err) => {
+            return Ok(Some((
+                ArchiveCleanupCursor::start(now),
+                Some(sql_error(err)),
+            )));
+        }
+    };
+    let mut cursor = ArchiveCleanupCursor::start(through);
+    cursor.last_upload = ids.ok();
+    Ok(Some((cursor, None)))
+}
+
 impl AbandonedArchiveUpload {
     fn decode(
         cursor: &ArchiveCleanupCursor,
@@ -220,25 +270,41 @@ impl CanonicalStore {
     ) -> Result<ArchiveUploadCleanupPage, PortError> {
         use sqlx::{AssertSqlSafe, Row};
         let deadline = CommandDeadline::start(budget, "claim_archive_storage_cleanup");
-        let mut cursor = ArchiveCleanupCursor::after(after);
-        let visited = deadline.prepare(budget, || {
+        let after = after.cloned();
+        let (visited, mut failure) = deadline.prepare(budget, || {
             self.with_read_tx_budget(Some(budget), |tx| {
                 Box::pin(async move {
                     let now = job_clock_ms(tx).await?;
+                    let (mut cursor, failure) = match after {
+                        Some(cursor) => (cursor, None),
+                        None => match last_upload_key(tx, namespace, now).await? {
+                            Some(start) => start,
+                            None => return Ok((Vec::new(), None)),
+                        },
+                    };
+                    let upper = if cursor.last_upload.is_some() {
+                        "(created_at_ms,space_id,artifact_id)<=($7,$8,$9)"
+                    } else {
+                        "created_at_ms<=$7"
+                    };
                     let scan = format!(
                         "SELECT created_at_ms,space_id,artifact_id,({UPLOAD_CAN_RETIRE}) IS TRUE,
                                 history_incarnation,object_kind,object_bytes
                          FROM (SELECT * FROM archive_uploads WHERE object_namespace=$2
-                               AND (created_at_ms,space_id,artifact_id)>($3,$4,$5)
+                               AND (created_at_ms,space_id,artifact_id)>($3,$4,$5) AND {upper}
                                ORDER BY created_at_ms,space_id,artifact_id LIMIT {UPLOAD_CLEANUP_PAGE} OFFSET $6) a
                          ORDER BY created_at_ms,space_id,artifact_id"
                     );
                     macro_rules! read {
                         ($conn:expr) => {{
-                            let rows = sqlx::query(AssertSqlSafe(scan))
+                            let mut query = sqlx::query(AssertSqlSafe(scan))
                                 .bind(now).bind(namespace.as_bytes().as_slice())
                                 .bind(cursor.time).bind(&cursor.space).bind(&cursor.artifact).bind(cursor.skipped)
-                                .fetch_all(&mut **$conn).await.map_err(sql_error)?;
+                                .bind(cursor.through_ms);
+                            if let Some((space, artifact)) = &cursor.last_upload {
+                                query = query.bind(space).bind(artifact);
+                            }
+                            let rows = query.fetch_all(&mut **$conn).await.map_err(sql_error)?;
                             rows.into_iter().map(|row| {
                                 let fields = cursor.advance(sqlx::FromRow::from_row(&row)).and_then(|_| {
                                     if !row.try_get::<bool, _>(3)? {
@@ -250,7 +316,8 @@ impl CanonicalStore {
                             }).collect::<Vec<_>>()
                         }};
                     }
-                    Ok(match tx { BackendConn::Sqlite(conn) => read!(conn), BackendConn::Postgres(conn) => read!(conn) })
+                    let rows = match tx { BackendConn::Sqlite(conn) => read!(conn), BackendConn::Postgres(conn) => read!(conn) };
+                    Ok((rows, failure))
                 })
             })
         }).await?;
@@ -258,7 +325,6 @@ impl CanonicalStore {
             .last()
             .filter(|_| visited.len() == UPLOAD_CLEANUP_PAGE)
             .map(|(cursor, _)| cursor.clone());
-        let mut failure = None;
         let mut eligible = Vec::new();
         for (cursor, fields) in visited {
             let Some(fields) = fields else { continue };

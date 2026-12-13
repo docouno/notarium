@@ -1,6 +1,5 @@
-//! A stored scope points to itself. An inherited anchor must match the
-//! immediate parent's anchor, so a sibling cannot supply the scope. A new
-//! Keeper run can start without an anchor even when its parent had one.
+//! Only a direct append to a Keeper log can reset the inherited scope.
+//! Consuming a queued message always copies the parent's anchor.
 
 use super::*;
 use notarium_canonical::chats::verify_chat_egress_scope;
@@ -10,8 +9,14 @@ fn bad_anchor() -> PortError {
     invalid(ValidationReason::InvalidArchive)
 }
 
-fn scope(space: &str, seq: i64, json: Option<&str>, anchor: Option<i64>) -> Result<(), PortError> {
-    if json.is_some() != (anchor == Some(seq)) {
+pub(super) fn scope(
+    space: &str,
+    seq: i64,
+    json: Option<&str>,
+    anchor: Option<i64>,
+    consume: bool,
+) -> Result<(), PortError> {
+    if json.is_some() != (anchor == Some(seq)) || (consume && json.is_some()) {
         return Err(bad_anchor());
     }
     if let Some(raw) = json {
@@ -21,62 +26,40 @@ fn scope(space: &str, seq: i64, json: Option<&str>, anchor: Option<i64>) -> Resu
     Ok(())
 }
 
-pub(super) fn sqlite(
-    space: &str,
-    seq: i64,
-    json: Option<&str>,
+pub(super) fn inherited(
     anchor: Option<i64>,
-    parent_anchor: Option<i64>,
+    parent: Option<i64>,
+    reset: bool,
 ) -> Result<(), PortError> {
-    scope(space, seq, json, anchor)?;
-    if anchor.is_some() && anchor != Some(seq) && anchor != parent_anchor {
+    let expected = if reset { None } else { parent };
+    if anchor != expected {
         return Err(bad_anchor());
     }
     Ok(())
 }
 
-impl Partition<'_> {
-    pub(super) fn chat_egress(
-        &mut self,
-        (space, thread, seq): (&str, &str, i64),
-        row: &[PostgresSpoolValue],
-        check_scope: bool,
-    ) -> Result<(), PortError> {
-        use PostgresSpoolValue::{Int, Null, Text};
+// The spool keeps only the anchor and a fixed-size witness of the run.
+// A check may outlive the window if the child forks from an old entry.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Anchor {
+    run: Option<[u8; 32]>,
+    pub(super) seq: Option<i64>,
+}
 
-        let anchor = match &row[24] {
-            Null => None,
-            Int(n) => Some(*n),
-            _ => return Err(bad_anchor()),
-        };
-        // Decode the JSON only in the thread's partition. The two sides of
-        // each link meet independently in the parent's key partition.
-        if check_scope {
-            let json = match &row[23] {
-                Null => None,
-                Text(raw) => Some(raw.as_str()),
-                _ => return Err(bad_anchor()),
-            };
-            scope(space, seq, json, anchor)?;
+impl Anchor {
+    pub(super) fn new(run: Option<&str>, seq: Option<i64>) -> Self {
+        Self {
+            run: run.map(|id| revisions::key(&[id])),
+            seq,
         }
-        if let Some(anchor) = anchor {
-            let mut record = |entry: i64, flag| {
-                self.domain_key(
-                    "chat_egress",
-                    &[space, thread, &entry.to_string()],
-                    &anchor.to_be_bytes(),
-                    flag,
-                );
-            };
-            record(seq, PRESENT);
-            if anchor != seq {
-                let Int(parent) = &row[3] else {
-                    return Err(bad_anchor());
-                };
-                record(*parent, REQUIRED);
-            }
-        }
-        Ok(())
+    }
+
+    pub(super) fn check(self, parent: Self, keeper_append: bool) -> Result<(), PortError> {
+        inherited(
+            self.seq,
+            parent.seq,
+            keeper_append && self.run != parent.run,
+        )
     }
 }
 
@@ -84,15 +67,15 @@ impl Partition<'_> {
 mod tests {
     use super::*;
     use crate::db_integrity::tests::check_chat_spool;
-    use notarium_canonical::codec::ThreadRevisionMetadata;
+    use notarium_canonical::codec::{ThreadRevisionMetadata, chat_thread_kind_to_db};
     use notarium_core::{
         ids::{ChatThreadId, ThreadEntrySeq},
         ports::{BranchEgressScope, ChatThreadKind, MAX_PROVIDER_SOURCE_SPACES},
     };
 
-    fn keeper_log() -> Connection {
+    fn chat_log(kind: ChatThreadKind) -> Connection {
         let db = trusted(true).unwrap();
-        // A run change resets the anchor at 2. Two children establish new
+        // A Keeper run change resets the anchor at 2. Two children establish new
         // scopes. The selected branch 3 -> 5 -> 6 retains 3 after redaction.
         db.execute_batch(
             r#"INSERT INTO spaces VALUES
@@ -116,11 +99,16 @@ mod tests {
                       CASE WHEN seq<>3 THEN 'message' END,'[]',0,1,depth,seq+1,
                       CASE WHEN seq=3 THEN 8 END,scope,anchor FROM entries;"#,
         ).unwrap();
+        db.execute(
+            "UPDATE chat_threads SET kind=?1",
+            [chat_thread_kind_to_db(kind)],
+        )
+        .unwrap();
         for seq in 1_u32..=8 {
             let metadata = RevisionMetadataEnvelope::v1(RevisionMetadataPayload::Thread(
                 ThreadRevisionMetadata {
                     thread_id: ChatThreadId::parse("legacyThread").unwrap(),
-                    kind: ChatThreadKind::KeeperLog,
+                    kind,
                     owner_id: PrincipalId::parse("legacyActor1").unwrap(),
                     project_folder_id: None,
                     title: "Chat".into(),
@@ -155,7 +143,7 @@ mod tests {
 
     #[test]
     fn sqlite_and_spool_require_readable_anchors_on_the_same_branch() {
-        let db = keeper_log();
+        let db = chat_log(ChatThreadKind::KeeperLog);
         let cancellation = Cancellation::default();
         let check = |valid, case: &str| {
             let local = check_sqlite_chat_entries(&db, &cancellation);
@@ -170,6 +158,8 @@ mod tests {
             r#"branch_egress_json='{"notes":[{"reference":{"space_id":"legacySpace1","note_id":"legacyNote01"},"class":"encrypted-note"}]}' WHERE entry_seq=3"#,
             "branch_egress_json=NULL WHERE entry_seq=4",
             "egress_anchor_seq=NULL WHERE entry_seq=4",
+            "egress_anchor_seq=NULL WHERE entry_seq=6",
+            "egress_anchor_seq=1 WHERE entry_seq=2",
             "egress_anchor_seq=4 WHERE entry_seq=6",
             "egress_anchor_seq=5 WHERE entry_seq=6",
             "egress_anchor_seq=1 WHERE entry_seq=6",
@@ -216,6 +206,49 @@ mod tests {
             )
             .unwrap();
             assert!(check_sqlite_chat_entries(&db, &cancellation).is_err());
+        }
+    }
+
+    #[test]
+    fn only_a_direct_keeper_append_resets_the_scope_on_a_run_change() {
+        for kind in [ChatThreadKind::Personal, ChatThreadKind::KeeperLog] {
+            let db = chat_log(kind);
+            let cancellation = Cancellation::default();
+            let check = |valid, case: &str| {
+                let local = revisions::sqlite(&db, &cancellation)
+                    .and_then(|_| check_sqlite_chat_entries(&db, &cancellation));
+                assert_eq!(local.is_ok(), valid, "SQLite {kind:?} {case}: {local:?}");
+                let spool = check_chat_spool(&db, &cancellation);
+                assert_eq!(
+                    spool.is_ok(),
+                    valid,
+                    "PostgreSQL {kind:?} {case}: {spool:?}"
+                );
+            };
+            check(kind == ChatThreadKind::KeeperLog, "direct reset");
+            db.execute(
+                "UPDATE chat_entries SET egress_anchor_seq=1 WHERE entry_seq=2",
+                [],
+            )
+            .unwrap();
+            check(kind == ChatThreadKind::Personal, "direct inheritance");
+            db.execute_batch(
+                "UPDATE change_commands SET command_kind='consume_chat_input' WHERE first_seq=3;
+                 UPDATE chat_entries SET kind='human',human_origin=1 WHERE entry_seq=2;
+                 INSERT INTO chat_pending_inputs VALUES
+                   ('legacySpace1','legacyThread','legacyInput1',1,'legacyActor1','',NULL,1,
+                    'legacyRun001',0,'consumed',2,2,NULL);",
+            )
+            .unwrap();
+            check(true, "handoff across runs");
+            db.execute(
+                "UPDATE chat_entries SET egress_anchor_seq=NULL WHERE entry_seq=2",
+                [],
+            )
+            .unwrap();
+            check(false, "lost handoff anchor");
+            db.execute("UPDATE chat_entries SET egress_anchor_seq=2,branch_egress_json='{}' WHERE entry_seq=2", []).unwrap();
+            check(false, "handoff cannot introduce a new scope");
         }
     }
 }

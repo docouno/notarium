@@ -164,21 +164,31 @@ impl ScratchDirectory {
                         && metadata.len() == marker.len() as u64
                         && std::io::Read::read_exact(&mut &lock, &mut marker).is_ok()
                         && marker == SCRATCH_MARKER;
-                    // The creator may have exited before it wrote the marker.
-                    let unmarked = !grace.is_zero() && metadata.is_file() && metadata.len() == 0;
-                    if (marked || unmarked) && lock.try_lock().is_ok() {
-                        match dir.remove_open_dir_all() {
-                            Ok(()) => removed += 1,
-                            Err(err) if err.kind() == ErrorKind::NotFound => {}
-                            Err(err) => return Err(storage_io(err)),
-                        }
+                    let unfinished = !grace.is_zero() && metadata.is_file() && metadata.len() == 0;
+                    if (!marked && !unfinished) || lock.try_lock().is_err() {
+                        continue;
+                    }
+                    // A creator that died before writing the marker cannot
+                    // have admitted any payload. Leave other files alone.
+                    if unfinished
+                        && !dir
+                            .entries()
+                            .map_err(storage_io)?
+                            .all(|entry| entry.is_ok_and(|entry| entry.file_name() == SCRATCH_LOCK))
+                    {
+                        continue;
+                    }
+                    match Self::remove_locked(dir, &lock) {
+                        Ok(()) => removed += 1,
+                        Err(err) if err.kind() == ErrorKind::NotFound => {}
+                        Err(err) => return Err(storage_io(err)),
                     }
                 }
                 Err(err)
                     if err.kind() == ErrorKind::NotFound
                         && age.is_some_and(|age| age >= SCRATCH_GRACE) =>
                 {
-                    let _ = work.remove_dir(&name);
+                    let _ = dir.remove_open_dir();
                 }
                 _ => {}
             }
@@ -213,8 +223,25 @@ impl ScratchDirectory {
 
     fn remove(&self) {
         if let Ok(dir) = self.dir.try_clone() {
-            let _ = dir.remove_open_dir_all();
+            let _ = Self::remove_locked(dir, &self.lock);
         }
+    }
+
+    // Scratch files are flat. Keep the locked marker until the last unlink
+    // so an interrupted cleanup is still recognizable to the next reaper.
+    fn remove_locked(dir: Dir, _owner: &fs::File) -> std::io::Result<()> {
+        for entry in dir.entries()? {
+            let name = entry?.file_name();
+            if name != SCRATCH_LOCK {
+                dir.remove_file(name)?;
+                #[cfg(test)]
+                if tests::INTERRUPT_SCRATCH_CLEANUP.replace(false) {
+                    return Err(ErrorKind::Interrupted.into());
+                }
+            }
+        }
+        dir.remove_file(SCRATCH_LOCK)?;
+        dir.remove_open_dir()
     }
 }
 
@@ -1684,6 +1711,61 @@ mod tests {
         }
         retire_unsealed_key(&store, "key", &cancel).await.unwrap();
         assert!(transport.exchanges.lock().unwrap().is_empty());
+    }
+
+    thread_local! {
+        pub(super) static INTERRUPT_SCRATCH_CLEANUP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    #[test]
+    fn interrupted_scratch_cleanup_is_retryable_and_preserves_unmarked_neighbors() {
+        let root = std::env::temp_dir().join(codec::new_prefixed_hex_id("scratch_test_").unwrap());
+        fs::create_dir(&root).unwrap();
+        let work = Dir::open_ambient_dir(&root, ambient_authority()).unwrap();
+        let cancel = Cancellation::default();
+        let reap = |grace| ScratchDirectory::reap(&work, &cancel, grace);
+        let age = |path: &std::path::Path| {
+            fs::File::open(path)
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH)
+                .unwrap();
+        };
+        let foreign = root.join("attempt_00000000000000000000000000000000");
+        fs::create_dir(&foreign).unwrap();
+        fs::write(foreign.join("plan.sqlite"), b"foreign").unwrap();
+        age(&foreign);
+
+        let scratch = ScratchDirectory::create_in(&work, &root).unwrap();
+        let path = scratch.path.clone();
+        let published = root.join("published");
+        fs::write(&published, b"sealed").unwrap();
+        fs::hard_link(&published, scratch.file("plan.sqlite")).unwrap();
+        fs::write(scratch.file("pinned.sqlite"), b"copy").unwrap();
+        fs::write(scratch.file("source.zip"), b"input").unwrap();
+        let check_remaining = |count: usize| {
+            assert_eq!(fs::read(path.join(SCRATCH_LOCK)).unwrap(), SCRATCH_MARKER);
+            assert_eq!(fs::read_dir(&path).unwrap().count(), count + 1);
+        };
+
+        // Interrupt both normal disposal and recovery after one real unlink.
+        INTERRUPT_SCRATCH_CLEANUP.set(true);
+        drop(scratch);
+        check_remaining(2);
+        INTERRUPT_SCRATCH_CLEANUP.set(true);
+        assert!(reap(Duration::ZERO).is_err());
+        check_remaining(1);
+        age(&path);
+        reap(SCRATCH_GRACE).unwrap();
+        assert!(!path.exists());
+        assert_eq!(fs::read(&published).unwrap(), b"sealed");
+        assert_eq!(fs::read(foreign.join("plan.sqlite")).unwrap(), b"foreign");
+
+        fs::write(foreign.join(SCRATCH_LOCK), b"").unwrap();
+        age(&foreign);
+        reap(SCRATCH_GRACE).unwrap();
+        assert_eq!(fs::read(foreign.join("plan.sqlite")).unwrap(), b"foreign");
+        assert!(foreign.join(SCRATCH_LOCK).exists());
+        work.remove_open_dir_all().unwrap();
     }
 
     #[test]
