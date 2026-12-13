@@ -9724,19 +9724,14 @@ async fn oversized_export_jobs_are_rejected_or_failed_before_the_next_claim() {
                 .execute(&mut local.open_raw_sqlite().await).await.unwrap().rows_affected()
         };
         assert_eq!(changed, 1);
-        let queued = store
-            .list_jobs(
-                ctx(),
-                ReadRequest::Open {
-                    query: JobQuery {
-                        states: vec![JobState::Queued],
-                        limit: PageLimit::new(8).unwrap(),
-                    },
-                    causal: CausalBasis::Exact(ReceiptSet::default()),
-                },
-            )
-            .await
-            .unwrap();
+        let queued_jobs = || ReadRequest::Open {
+            query: JobQuery {
+                states: vec![JobState::Queued],
+                limit: PageLimit::new(8).unwrap(),
+            },
+            causal: CausalBasis::Exact(ReceiptSet::default()),
+        };
+        let queued = store.list_jobs(ctx(), queued_jobs()).await.unwrap();
         assert_eq!(
             queued.items.iter().map(|job| &job.id).collect::<Vec<_>>(),
             vec![&healthy.id, &earlier]
@@ -9764,11 +9759,17 @@ async fn oversized_export_jobs_are_rejected_or_failed_before_the_next_claim() {
             )
             .unwrap()
         };
+        for missing in DocClass::all() {
+            let reader = restricted(missing);
+            assert!(matches!(
+                store.get_job(reader.clone(), healthy.id.clone()).await,
+                Err(PortError::Domain(DomainError::ResourceNotFound))
+            ));
+            let queued = store.list_jobs(reader, queued_jobs()).await.unwrap();
+            assert_eq!(queued.items.len(), 1, "missing {missing:?}");
+            assert_eq!(queued.items[0].id, earlier);
+        }
         let reader = restricted(DocClass::EncryptedNote);
-        assert!(matches!(
-            store.get_job(reader.clone(), healthy.id.clone()).await,
-            Err(PortError::Domain(DomainError::ResourceNotFound))
-        ));
         let later = enqueue_reindex().await;
         let first = store
             .list_jobs(

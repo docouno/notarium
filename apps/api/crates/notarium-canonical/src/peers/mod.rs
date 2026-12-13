@@ -1314,6 +1314,17 @@ pub(crate) const fn doc_class_mask_bit(class: DocClass) -> i32 {
     }
 }
 
+// These bits follow from the job itself, independently of any selected notes.
+fn job_kind_mask(kind: &ContentJobKind) -> i32 {
+    match kind {
+        ContentJobKind::ExportSpace { .. } => ALL_DOC_CLASSES_MASK,
+        ContentJobKind::Export {
+            encrypted: true, ..
+        } => doc_class_mask_bit(DocClass::EncryptedNote),
+        _ => 0,
+    }
+}
+
 fn caller_readable_classes_mask(auth: &EngineAuthContext, space_id: &SpaceId) -> i32 {
     let Some(grant) = auth.spaces().get(space_id) else {
         return 0;
@@ -1345,33 +1356,47 @@ fn oversized_export(kind: &str, erased: i64, payload: Option<&[u8]>) -> bool {
         })
 }
 
-/// Check the retained input using the change reader's decoder and return
-/// the selected notes that need purge ownership. The caller checks the
-/// MessagePack shape before deserialization. Only erased rows and blobs
-/// larger than MAX_JOB_WIRE_BYTES may omit the wire bytes.
+/// Check the retained input and visibility mask using the change reader's
+/// decoder. Return the selected notes that need purge ownership. The caller
+/// checks the MessagePack shape before deserialization. Only erased rows and
+/// blobs larger than MAX_JOB_WIRE_BYTES may omit the wire bytes.
 pub fn verify_retained_job_payload(
     kind: &str,
     erased: bool,
+    required_classes_mask: i64,
     payload: Option<&[u8]>,
     check_body: impl FnOnce(&[u8]) -> Result<(), PortError>,
 ) -> Result<Vec<NoteId>, PortError> {
     let invalid = || DomainError::validation(ValidationReason::InvalidArchive);
-    if erased {
+    if !(0..=i64::from(ALL_DOC_CLASSES_MASK)).contains(&required_classes_mask) {
+        return Err(invalid().into());
+    }
+    let input = if erased {
         if payload.is_some() {
             return Err(invalid().into());
         }
-        sanitize_erased_job_kind(kind).map_err(|_| invalid())?;
-    } else if !oversized_export(kind, 0, payload) {
+        sanitize_erased_job_kind(kind).map_err(|_| invalid())?
+    } else if oversized_export(kind, 0, payload) {
+        // Historical oversized selections are hidden from job lists.
+        return Ok(Vec::new());
+    } else {
         let wire = payload.ok_or_else(invalid)?;
         check_body(wire.strip_prefix(DELEGATED_PAYLOAD_TAG).unwrap_or(wire))?;
         let (input, _) = decode_job_payload(wire).map_err(|_| invalid())?;
-        let input = ContentJobKind::from(input);
-        if job_kind_to_db(&input) != kind {
+        ContentJobKind::from(input)
+    };
+    let mandatory = i64::from(job_kind_mask(&input));
+    if job_kind_to_db(&input) != kind || (required_classes_mask & mandatory) != mandatory {
+        return Err(invalid().into());
+    }
+    if let ContentJobKind::Export { notes, .. } = input {
+        // Every selected note contributed a class at enqueue. Current heads
+        // cannot reconstruct that set. Failed oversized jobs keep their mask
+        // even after the worker replaces the selection with an empty one.
+        if !notes.is_empty() && required_classes_mask == 0 {
             return Err(invalid().into());
         }
-        if let ContentJobKind::Export { notes, .. } = input {
-            return Ok(notes);
-        }
+        return Ok(notes);
     }
     Ok(Vec::new())
 }
@@ -1714,9 +1739,9 @@ async fn create_job_impl(
 
                 let mut owner_notes: Vec<NoteId> = Vec::new();
                 let mut total_units: Option<u64> = None;
-                let mut required_classes_mask = 0i32;
+                let mut required_classes_mask = job_kind_mask(&input);
 
-                if let ContentJobKind::Export { notes, encrypted } = &input {
+                if let ContentJobKind::Export { notes, .. } = &input {
                     let (taint, notes_mask) = authorize_export_notes_tx(
                         tx,
                         &live_space.space,
@@ -1730,14 +1755,8 @@ async fn create_job_impl(
                     )
                     .await?;
                     required_classes_mask |= notes_mask;
-                    if *encrypted {
-                        required_classes_mask |= doc_class_mask_bit(DocClass::EncryptedNote);
-                    }
                     item_ctx.record_delivery_taint(auth.clone(), taint);
                     total_units = Some(notes.len() as u64);
-                }
-                if matches!(&input, ContentJobKind::ExportSpace { .. }) {
-                    required_classes_mask = ALL_DOC_CLASSES_MASK;
                 }
 
                 check_admission(admission.as_deref())?;

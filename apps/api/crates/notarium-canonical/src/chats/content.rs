@@ -212,6 +212,29 @@ pub(super) fn decode_egress_scope(raw: Option<&str>) -> Result<BranchEgressScope
     }
 }
 
+pub(super) fn check_egress_spaces(
+    space: &SpaceId,
+    scope: &BranchEgressScope,
+) -> Result<(), PortError> {
+    let mut total_spaces = scope.spaces();
+    total_spaces.insert(space.clone());
+    if total_spaces.len() > notarium_core::ports::MAX_PROVIDER_SOURCE_SPACES {
+        return Err(DomainError::validation(ValidationReason::InvalidLimit).into());
+    }
+    Ok(())
+}
+
+/// Check a persisted anchor with the transcript decoder and storage limits.
+/// The referenced resources and grants may have changed since the append.
+pub fn verify_chat_egress_scope(space: &SpaceId, raw: &str) -> Result<(), PortError> {
+    if raw.len() > BranchEgressScope::MAX_BYTES {
+        return Err(DomainError::validation(ValidationReason::InvalidLimit).into());
+    }
+    let scope = decode_egress_scope(Some(raw))?;
+    scope.validate(BranchEgressScope::MAX_WITNESSES)?;
+    check_egress_spaces(space, &scope)
+}
+
 pub(super) fn authorize_recorded_egress_delta(
     space: &SpaceId,
     auth: &EngineAuthContext,
@@ -221,11 +244,7 @@ pub(super) fn authorize_recorded_egress_delta(
         return Err(DomainError::validation(ValidationReason::InvalidQuery).into());
     }
     delta.validate(BranchEgressScope::MAX_WITNESSES)?;
-    let mut total_spaces = delta.spaces();
-    total_spaces.insert(space.clone());
-    if total_spaces.len() > notarium_core::ports::MAX_PROVIDER_SOURCE_SPACES {
-        return Err(DomainError::validation(ValidationReason::InvalidLimit).into());
-    }
+    check_egress_spaces(space, delta)?;
     for note in &delta.notes {
         if auth.is_instance_space(&note.reference.space_id) && note.class != DocClass::Skill {
             return Err(DomainError::AccessDenied.into());

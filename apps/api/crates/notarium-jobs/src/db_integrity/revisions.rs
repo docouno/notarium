@@ -220,7 +220,17 @@ pub(super) fn chat_entry(
     check_taint(live_mask, 0, tainted)
 }
 
-pub(super) fn chat_body(kind: &str, format: i64, inline: Option<&str>) -> Result<(), PortError> {
+pub(super) fn chat_content(
+    kind: &str,
+    format: i64,
+    inline: Option<&str>,
+    human_origin: Option<i64>,
+) -> Result<(), PortError> {
+    // Queue handoff reads the original author category. Redaction keeps
+    // it, and readers conservatively handle missing historical values.
+    if kind != "redacted" && human_origin.is_some_and(|value| value != i64::from(kind == "human")) {
+        return Err(invalid_history());
+    }
     let format = i32::try_from(format).map_err(|_| invalid_history())?;
     verify_chat_body(format, kind, inline).map_err(|_| invalid_history())
 }
@@ -991,7 +1001,9 @@ impl Partition<'_> {
         }
         let check = !self.replay && self.includes(&sequence_key(space, int(&row[17])?));
         self.branches
-            .push(key(&[space, thread]), seq, links, check, |_| Ok(None))
+            .push(key(&[space, thread]), seq, links, link(22)?, check, |_| {
+                Ok(None)
+            })
     }
 
     pub(super) fn history_row(
@@ -1004,24 +1016,48 @@ impl Partition<'_> {
         }
         self.check_cut(table, row)?;
         self.check_change(table, row)?;
-        if table == "chat_pending_inputs" && string(&row[10])? == "pending" {
-            let id = key(&[string(&row[0])?, "thread", string(&row[1])?]);
+        if table == "chat_pending_inputs" {
+            let space = string(&row[0])?;
+            let owner = string(&row[1])?;
+            let id = key(&[space, "thread", owner]);
+            let consumed = match &row[12] {
+                PostgresSpoolValue::Null => None,
+                value => Some(int(value)?),
+            };
             if self.includes(&id) {
                 let thread = self
                     .history
                     .threads
                     .get_mut(&id)
                     .ok_or_else(invalid_history)?;
-                if thread.pending >= PENDING_CHAT_QUEUE_LIMIT {
-                    return Err(invalid_history());
+                let input = chat::QueuedInput {
+                    id: string(&row[2])?,
+                    ordinal: int(&row[3])?,
+                    author: string(&row[4])?,
+                    inline: optional(&row[5])?,
+                    base: int(&row[7])?,
+                    run: string(&row[8])?,
+                    status: string(&row[10])?,
+                    enqueued: int(&row[11])?,
+                    consumed,
+                    cancelled_by: optional(&row[13])?,
+                };
+                input.check(thread.next)?;
+                if input.status == "pending" {
+                    if thread.pending >= PENDING_CHAT_QUEUE_LIMIT {
+                        return Err(invalid_history());
+                    }
+                    thread.pending += 1;
                 }
-                thread.pending += 1;
-                chat::pending_input(
-                    string(&row[2])?,
-                    string(&row[4])?,
-                    int(&row[7])?,
-                    string(&row[8])?,
-                )?;
+            }
+            // This witness can belong to a different partition than the thread.
+            if let Some(seq) = consumed {
+                self.domain_key(
+                    "consumed_input",
+                    &[space, owner, string(&row[4])?],
+                    &seq.to_be_bytes(),
+                    REQUIRED | UNIQUE,
+                );
             }
             return Ok(None);
         }
@@ -1109,7 +1145,22 @@ impl Partition<'_> {
             let id = key(&[space, "thread", owner]);
             let seq = int(&row[2])?;
             self.chat_branch(row)?;
+            self.chat_egress((space, owner, seq), row, self.includes(&id))?;
             let created = int(&row[17])?;
+            // Handoff reads the consumed human entry under the run that
+            // processed it, which can differ from the run at enqueue.
+            let kind = string(&row[5])?;
+            if matches!(row[8], PostgresSpoolValue::Text(_))
+                && (kind == "human"
+                    || (kind == "redacted" && matches!(row[20], PostgresSpoolValue::Int(1))))
+            {
+                self.domain_key(
+                    "consumed_input",
+                    &[space, owner, string(&row[7])?],
+                    &seq.to_be_bytes(),
+                    PRESENT,
+                );
+            }
             let event = sequence_key(space, created);
             if self.includes(&event) {
                 let change = self
@@ -1138,7 +1189,11 @@ impl Partition<'_> {
                     int(&row[12])? != 0,
                     thread.live_mask,
                 )?;
-                chat_body(string(&row[5])?, int(&row[21])?, optional(&row[9])?)?;
+                let origin = match &row[20] {
+                    PostgresSpoolValue::Null => None,
+                    value => Some(int(value)?),
+                };
+                chat_content(string(&row[5])?, int(&row[21])?, optional(&row[9])?, origin)?;
                 if created <= thread.created
                     || created > thread.updated
                     || matches!(&row[18], PostgresSpoolValue::Int(redacted)
@@ -1460,10 +1515,10 @@ mod tests {
                     .unwrap();
                 let mut rows = entries.query([]).unwrap();
                 while let Some(entry) = rows.next().unwrap() {
-                    let mut row = vec![Null; 18];
+                    let mut row = vec![Null; 23];
                     row[0] = PostgresSpoolValue::Text("s".into());
                     row[1] = PostgresSpoolValue::Text("t".into());
-                    for index in [2, 3, 14, 15, 16, 17] {
+                    for index in [2, 3, 14, 15, 16, 17, 22] {
                         row[index] = entry
                             .get::<_, Option<i64>>(index)
                             .unwrap()
@@ -1476,6 +1531,22 @@ mod tests {
             assert_eq!(spool.is_ok(), valid, "PostgreSQL {case}");
         };
         check(true, "valid branches");
+        db.execute_batch(
+            "SAVEPOINT compact;
+            UPDATE chat_entries SET kind='compaction',compacts_through=259 WHERE entry_seq=515;",
+        )
+        .unwrap();
+        check(true, "checkpoint at the root of this branch");
+        for (cut, valid) in [(514, true), (260, true), (258, false), (1, false)] {
+            db.execute(
+                "UPDATE chat_entries SET compacts_through=?1 WHERE entry_seq=515",
+                [cut],
+            )
+            .unwrap();
+            check(valid, "checkpoint must cover an ancestor");
+        }
+        db.execute_batch("ROLLBACK TO compact; RELEASE compact")
+            .unwrap();
         db.execute_batch("SAVEPOINT lose_fork; DELETE FROM chat_entries WHERE entry_seq=258")
             .unwrap();
         check(false, "missing entry outside the selected branch");
@@ -1516,7 +1587,7 @@ mod tests {
             let mut passes = 0;
             let result = Relations(BTreeMap::new()).verify(&Cancellation::default(), |keys| {
                 passes += 1;
-                let mut row = vec![Null; 18];
+                let mut row = vec![Null; 23];
                 row[0] = Text("s".into());
                 row[1] = Text("t".into());
                 let last = branches::WINDOW as i64 + 17;
@@ -1546,6 +1617,34 @@ mod tests {
             });
             assert_eq!(passes, 2);
             assert_eq!(result.is_ok(), target == 1);
+        }
+    }
+
+    #[test]
+    fn compaction_follows_the_branch_across_distant_spool_windows() {
+        let window = branches::WINDOW as i64;
+        // The branch has four entries. Unrelated roots separate each pair.
+        // A cut on the second root has the right depth but is unreachable.
+        let last = 3 * window + 1;
+        for target in [1, 2] {
+            let mut passes = 0;
+            let checked = Relations(BTreeMap::new()).verify(&Cancellation::default(), |keys| {
+                passes += 1;
+                for seq in 1..=last {
+                    let parent = (seq > 1 && (seq - 1) % window == 0).then_some(seq - window);
+                    keys.branches.push(
+                        [1; 32],
+                        seq,
+                        [parent, None, None],
+                        (seq == last).then_some(target),
+                        !keys.replay,
+                        |_| Ok(None),
+                    )?;
+                }
+                Ok(())
+            });
+            assert_eq!(passes, 3);
+            assert_eq!(checked.is_ok(), target == 1);
         }
     }
 

@@ -1,4 +1,10 @@
-use std::{fs, io::ErrorKind, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    fs,
+    io::{ErrorKind, Read, Seek, Write},
+    path::PathBuf,
+    sync::Arc,
+    time::Duration,
+};
 
 use bytes::Bytes;
 use cap_fs_ext::{DirExt, FollowSymlinks, MetadataExt, OpenOptionsFollowExt};
@@ -30,7 +36,7 @@ use notarium_core::{
     ports::Cancellation,
 };
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncSeekExt},
     sync::Semaphore,
 };
 
@@ -70,7 +76,8 @@ struct LocalArchiveStorage {
 pub(crate) struct ScratchDirectory {
     dir: Dir,
     path: PathBuf,
-    _lock: fs::File,
+    lock: fs::File,
+    remove_on_drop: bool,
 }
 
 pub(crate) struct DownloadSource {
@@ -97,12 +104,24 @@ impl ScratchDirectory {
             .map_err(|_| invalid(ValidationReason::InvalidState))?;
         // A newly created lock is empty until the owner holds it. Recovery
         // may take a marked, unlocked file immediately after process exit.
-        std::io::Write::write_all(&mut &lock, SCRATCH_MARKER).map_err(storage_io)?;
-        Ok(Self {
+        let mut scratch = Self {
             dir,
             path: path.join(name),
-            _lock: lock,
-        })
+            lock,
+            remove_on_drop: true,
+        };
+        scratch.lock.write_all(SCRATCH_MARKER).map_err(storage_io)?;
+        Ok(scratch)
+    }
+
+    /// Keep the owner lock even if a caller stops waiting for a file operation.
+    pub(crate) async fn run<T: Send + 'static>(
+        self: &Arc<Self>,
+        io: BlockingIo<'_>,
+        work: impl FnOnce(&Self, &Cancellation) -> Result<T, PortError> + Send + 'static,
+    ) -> Result<T, PortError> {
+        let scratch = self.clone();
+        io.run(move |cancel| work(&scratch, cancel)).await
     }
 
     pub(crate) fn reap(
@@ -191,12 +210,18 @@ impl ScratchDirectory {
     pub(crate) fn open(&self, name: &'static str) -> Result<fs::File, PortError> {
         open_file(&self.dir, name)
     }
+
+    fn remove(&self) {
+        if let Ok(dir) = self.dir.try_clone() {
+            let _ = dir.remove_open_dir_all();
+        }
+    }
 }
 
 impl Drop for ScratchDirectory {
     fn drop(&mut self) {
-        if let Ok(dir) = self.dir.try_clone() {
-            let _ = dir.remove_open_dir_all();
+        if self.remove_on_drop {
+            self.remove();
         }
     }
 }
@@ -243,7 +268,31 @@ impl ArchiveStorage {
     }
 
     pub(crate) fn scratch(&self) -> Result<Arc<ScratchDirectory>, PortError> {
-        ScratchDirectory::create_in(&self.local.work, &self.local.work_path).map(Arc::new)
+        let mut scratch = ScratchDirectory::create_in(&self.local.work, &self.local.work_path)?;
+        scratch.remove_on_drop = false;
+        Ok(Arc::new(scratch))
+    }
+
+    /// Only blocking code may remove a directory. Cancellation between calls
+    /// leaves it to the reaper once the last in-flight operation releases it.
+    pub(crate) async fn with_scratch<T, F: Future<Output = Result<T, PortError>>>(
+        &self,
+        io: BlockingIo<'_>,
+        work: impl FnOnce(Arc<ScratchDirectory>) -> F,
+    ) -> Result<T, PortError> {
+        let storage = self.clone();
+        let scratch = io.run(move |_| storage.scratch()).await?;
+        let result = work(scratch.clone()).await;
+        // A cleanup failure has the same recovery path as a stopped worker.
+        let _ = io
+            .run(move |_| {
+                if let Some(scratch) = Arc::into_inner(scratch) {
+                    scratch.remove();
+                }
+                Ok(())
+            })
+            .await;
+        result
     }
 
     fn cleanup<'a>(&'a self, cancellation: &'a Cancellation) -> BlockingIo<'a> {
@@ -260,21 +309,31 @@ impl ArchiveStorage {
     pub(crate) async fn stage_source<F: std::future::Future<Output = Result<(), PortError>>>(
         &self,
         scope: &HistoryScope,
-        mut input: impl AsyncRead + Unpin,
+        input: impl AsyncRead + Unpin,
         max_bytes: u64,
         io: BlockingIo<'_>,
         reserve: impl FnOnce(ArtifactId, u64) -> F,
     ) -> Result<ArchiveObject, PortError> {
+        self.with_scratch(io, |scratch| async move {
+            Self::write_source(&scratch, input, max_bytes, io).await?;
+            let layout = self
+                .measure_upload(scratch, "source.zip", max_bytes, io)
+                .await?;
+            reserve(layout.id.clone(), layout.bytes).await?;
+            self.seal(scope, ArchiveObjectKind::Source, layout, io)
+                .await
+        })
+        .await
+    }
+
+    async fn write_source(
+        scratch: &Arc<ScratchDirectory>,
+        mut input: impl AsyncRead + Unpin,
+        max_bytes: u64,
+        io: BlockingIo<'_>,
+    ) -> Result<(), PortError> {
         let cancellation = io.cancellation();
-        let storage = self.clone();
-        let (scratch, file) = io
-            .run(move |_| {
-                let scratch = storage.scratch()?;
-                let file = scratch.open_new("source.zip")?;
-                Ok((scratch, file))
-            })
-            .await?;
-        let mut file = tokio::fs::File::from_std(file);
+        let mut file = scratch.run(io, |dir, _| dir.open_new("source.zip")).await?;
         let mut size = 0_u64;
         let mut bytes = vec![0; 128 * 1024];
         loop {
@@ -292,16 +351,14 @@ impl ArchiveStorage {
             if size > max_bytes {
                 return Err(invalid(ValidationReason::BudgetExceeded));
             }
-            file.write_all(&bytes[..read]).await.map_err(storage_io)?;
+            (file, bytes) = scratch
+                .run(io, move |_, _| {
+                    file.write_all(&bytes[..read]).map_err(storage_io)?;
+                    Ok((file, bytes))
+                })
+                .await?;
         }
-        file.flush().await.map_err(storage_io)?;
-        drop(file);
-        let layout = self
-            .measure_upload(scratch, "source.zip", max_bytes, io)
-            .await?;
-        reserve(layout.id.clone(), layout.bytes).await?;
-        self.seal(scope, ArchiveObjectKind::Source, layout, io)
-            .await
+        Ok(())
     }
 
     pub(crate) async fn seal(
@@ -313,11 +370,7 @@ impl ArchiveStorage {
     ) -> Result<ArchiveObject, PortError> {
         let cancellation = io.cancellation();
         check_cancelled(cancellation)?;
-        let mut file = tokio::fs::File::from_std(layout.file);
-        let bytes = file.metadata().await.map_err(storage_io)?.len();
-        if bytes != layout.bytes {
-            return Err(invalid(ValidationReason::InvalidDigest));
-        }
+        let mut file = layout.file;
         let mut object = ArchiveObject {
             installation: self.installation.clone(),
             namespace: self.namespace,
@@ -325,36 +378,42 @@ impl ArchiveStorage {
             id: layout.id,
             kind,
             digest: ContentDigest::from_bytes([0; 32]),
-            bytes,
+            bytes: layout.bytes,
             segments: Vec::new(),
         };
         let base = base_key(&object);
-        let mut hasher = blake3::Hasher::new();
-        let mut buffer = vec![0; SEGMENT_BYTES];
+        // Move only a handle to the running hash between segment reads.
+        let mut hasher = Box::new(blake3::Hasher::new());
+        let bytes = layout.bytes;
         let mut remaining = bytes;
+        let segmented = self.remote.is_some() || object.kind == ArchiveObjectKind::Export;
         if let Some(remote) = &self.remote {
             await_s3(cancellation, remote.verify_runtime_bucket_mode()).await?;
         }
         while remaining > 0 {
             check_cancelled(cancellation)?;
             let len = remaining.min(SEGMENT_BYTES as u64) as usize;
-            file.read_exact(&mut buffer[..len])
-                .await
-                .map_err(storage_io)?;
-            let data = &buffer[..len];
-            hasher.update(data);
-            if self.remote.is_some() || object.kind == ArchiveObjectKind::Export {
-                let digest = digest(data);
+            let (data, hash);
+            (file, hasher, data, hash) = layout
+                .scratch
+                .run(io, move |_, _| {
+                    if remaining == bytes && file.metadata().map_err(storage_io)?.len() != bytes {
+                        return Err(invalid(ValidationReason::InvalidDigest));
+                    }
+                    let mut buffer = vec![0; len];
+                    file.read_exact(&mut buffer).map_err(storage_io)?;
+                    if remaining == len as u64 && file.read(&mut [0]).map_err(storage_io)? != 0 {
+                        return Err(invalid(ValidationReason::InvalidDigest));
+                    }
+                    hasher.update(&buffer);
+                    let hash = segmented.then(|| digest(&buffer));
+                    Ok((file, hasher, Bytes::from(buffer), hash))
+                })
+                .await?;
+            if let Some(digest) = hash {
                 let version = if let Some(remote) = &self.remote {
                     let key = segment_key(&base, object.segments.len());
-                    put_segment(
-                        remote,
-                        &key,
-                        Bytes::copy_from_slice(data),
-                        digest,
-                        cancellation,
-                    )
-                    .await?
+                    put_segment(remote, &key, data, digest, cancellation).await?
                 } else {
                     None
                 };
@@ -366,11 +425,7 @@ impl ArchiveStorage {
             }
             remaining -= len as u64;
         }
-        match file.read_u8().await {
-            Ok(_) => return Err(invalid(ValidationReason::InvalidDigest)),
-            Err(error) if error.kind() == ErrorKind::UnexpectedEof => {}
-            Err(error) => return Err(storage_io(error)),
-        }
+        drop(file);
         object.digest = ContentDigest::from_bytes(*hasher.finalize().as_bytes());
         if self.remote.is_none() {
             self.publish_local(layout.scratch, layout.name, base, io)
@@ -412,18 +467,18 @@ impl ArchiveStorage {
     pub(crate) async fn materialize(
         &self,
         object: &ArchiveObject,
-        scratch: &ScratchDirectory,
+        scratch: &Arc<ScratchDirectory>,
         name: &'static str,
-        cancellation: &Cancellation,
-    ) -> Result<tokio::fs::File, PortError> {
+        io: BlockingIo<'_>,
+    ) -> Result<fs::File, PortError> {
+        let cancellation = io.cancellation();
         check_cancelled(cancellation)?;
         self.check_object(object)?;
         let base = base_key(object);
-        let mut hasher = blake3::Hasher::new();
-        let mut file;
+        let mut hasher = Box::new(blake3::Hasher::new());
         if let Some(remote) = &self.remote {
             await_s3(cancellation, remote.verify_runtime_bucket_mode()).await?;
-            let mut output = tokio::fs::File::from_std(scratch.open_new(name)?);
+            let mut output = scratch.run(io, move |dir, _| dir.open_new(name)).await?;
             for (index, segment) in object.segments.iter().enumerate() {
                 // A single miss must not fail the job and release its pinned input.
                 let data = verified_segment(remote, &base, index, segment, cancellation)
@@ -432,49 +487,57 @@ impl ArchiveStorage {
                         PortError::Domain(DomainError::ResourceNotFound) => remote_error(),
                         other => other,
                     })?;
-                hasher.update(&data);
-                output.write_all(&data).await.map_err(storage_io)?;
+                (output, hasher) = scratch
+                    .run(io, move |_, _| {
+                        hasher.update(&data);
+                        output.write_all(&data).map_err(storage_io)?;
+                        Ok((output, hasher))
+                    })
+                    .await?;
             }
-            output.flush().await.map_err(storage_io)?;
             drop(output);
-            file = tokio::fs::File::from_std(scratch.open(name)?);
-        } else {
-            file = tokio::fs::File::from_std(open_file(&self.local.objects, &base)?);
-            if file.metadata().await.map_err(storage_io)?.len() != object.bytes {
+            if hasher.finalize().as_bytes() != object.digest.as_bytes() {
                 return Err(invalid(ValidationReason::InvalidDigest));
             }
-            // SQLite needs a private path. Copy the very bytes being hashed,
-            // observing cancellation between chunks even on a large replay.
-            let mut plan = if object.kind == ArchiveObjectKind::ImportPlan {
-                Some(tokio::fs::File::from_std(scratch.open_new(name)?))
-            } else {
-                None
-            };
-            let mut bytes = vec![0; 128 * 1024];
-            loop {
-                check_cancelled(cancellation)?;
-                let read = file.read(&mut bytes).await.map_err(storage_io)?;
-                if read == 0 {
-                    break;
-                }
-                hasher.update(&bytes[..read]);
-                if let Some(output) = &mut plan {
-                    output.write_all(&bytes[..read]).await.map_err(storage_io)?;
-                }
-            }
-            if let Some(mut output) = plan {
-                output.flush().await.map_err(storage_io)?;
-                file = tokio::fs::File::from_std(scratch.open(name)?);
-            } else {
-                file.seek(std::io::SeekFrom::Start(0))
-                    .await
-                    .map_err(storage_io)?;
-            }
+            return scratch.run(io, move |dir, _| dir.open(name)).await;
         }
-        if hasher.finalize().as_bytes() != object.digest.as_bytes() {
-            return Err(invalid(ValidationReason::InvalidDigest));
-        }
-        Ok(file)
+        let local = self.local.clone();
+        let bytes = object.bytes;
+        let digest = object.digest;
+        let copy = object.kind == ArchiveObjectKind::ImportPlan;
+        scratch
+            .run(io, move |dir, cancellation| {
+                let mut file = open_file(&local.objects, &base)?;
+                if file.metadata().map_err(storage_io)?.len() != bytes {
+                    return Err(invalid(ValidationReason::InvalidDigest));
+                }
+                // SQLite needs a private path. Copy the very bytes being hashed,
+                // observing cancellation between chunks even on a large replay.
+                let mut plan = copy.then(|| dir.open_new(name)).transpose()?;
+                let mut bytes = vec![0; 128 * 1024];
+                loop {
+                    check_cancelled(cancellation)?;
+                    let read = file.read(&mut bytes).map_err(storage_io)?;
+                    if read == 0 {
+                        break;
+                    }
+                    hasher.update(&bytes[..read]);
+                    if let Some(output) = &mut plan {
+                        output.write_all(&bytes[..read]).map_err(storage_io)?;
+                    }
+                }
+                if hasher.finalize().as_bytes() != digest.as_bytes() {
+                    return Err(invalid(ValidationReason::InvalidDigest));
+                }
+                if copy {
+                    drop(plan);
+                    dir.open(name)
+                } else {
+                    file.rewind().map_err(storage_io)?;
+                    Ok(file)
+                }
+            })
+            .await
     }
 
     pub(crate) async fn open_download(
@@ -644,7 +707,7 @@ impl ArchiveStorage {
     }
 
     fn fence_local_upload(&self, key: &str, cancellation: &Cancellation) -> Result<(), PortError> {
-        let scratch = self.scratch()?;
+        let scratch = ScratchDirectory::create_in(&self.local.work, &self.local.work_path)?;
         let mut file = scratch.open_new("retired")?;
         std::io::Write::write_all(&mut file, RETIRED_SEGMENT).map_err(storage_io)?;
         file.sync_all().map_err(storage_io)?;
@@ -1392,6 +1455,8 @@ mod tests {
         let (root, storage, mut object) = cloud_export(remote);
         object.segments[0].version = version.map(str::to_owned);
         let cancel = Cancellation::default();
+        let pool = Arc::new(Semaphore::new(1));
+        let io = BlockingIo::Pool(&pool, &cancel);
         for kind in [ArchiveObjectKind::Source, ArchiveObjectKind::ImportPlan] {
             object.kind = kind;
             let key = remote_key(
@@ -1400,9 +1465,7 @@ mod tests {
             );
             let attempt = || async {
                 let scratch = storage.scratch().unwrap();
-                storage
-                    .materialize(&object, &scratch, "copy", &cancel)
-                    .await?;
+                storage.materialize(&object, &scratch, "copy", io).await?;
                 Ok::<_, PortError>(fs::read(scratch.file("copy")).unwrap())
             };
             assert!(matches!(
@@ -1453,7 +1516,13 @@ mod tests {
             .await
             .unwrap();
         assert_cancelled(storage.seal(&object.scope, ArchiveObjectKind::Export, layout, io)).await;
-        assert_cancelled(storage.materialize(&object, &scratch, "copy", &cancel_at_get())).await;
+        assert_cancelled(storage.materialize(
+            &object,
+            &scratch,
+            "copy",
+            BlockingIo::Pool(&pool, &cancel_at_get()),
+        ))
+        .await;
         assert_cancelled(storage.retire_export(&object, &cancel_at_get())).await;
         let upload = AbandonedArchiveUpload {
             scope: object.scope,
@@ -1618,6 +1687,58 @@ mod tests {
     }
 
     #[test]
+    fn scratch_cleanup_yields_to_timers_and_leaves_cancelled_attempts_to_the_reaper() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let root = DataRoot::new(
+            std::env::temp_dir().join(codec::new_prefixed_hex_id("scratch_test_").unwrap()),
+        );
+        fs::create_dir(root.root()).unwrap();
+        let storage = ArchiveStorage::local(&root, InstallationId::from_bytes([1; 16])).unwrap();
+        let cancel = Cancellation::default();
+        let pool = Arc::new(Semaphore::new(1));
+        let io = BlockingIo::Pool(&pool, &cancel);
+        let reap = || ScratchDirectory::reap(&storage.local.work, &cancel, Duration::ZERO).unwrap();
+        runtime.block_on(async {
+            let (release, stalled) = std::sync::mpsc::channel();
+            let (ready, path) = tokio::sync::oneshot::channel();
+            let attempt = storage.with_scratch(io, |scratch| async move {
+                scratch
+                    .run(io, |dir, _| dir.open_new("plan.sqlite"))
+                    .await?;
+                let path = scratch.file("plan.sqlite");
+                Ok(tokio::task::spawn_blocking(move || {
+                    ready.send(path).unwrap();
+                    stalled.recv_timeout(Duration::from_secs(5)).unwrap();
+                }))
+            });
+            let (finished, path) = tokio::join!(biased; attempt, async {
+                let path = path.await.unwrap();
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                assert_eq!(pool.available_permits(), 0);
+                reap();
+                assert!(path.exists());
+                release.send(()).unwrap();
+                path
+            });
+            finished.unwrap().await.unwrap();
+            assert!(!path.exists());
+        });
+        // A dropped request may release the last handle outside any runtime.
+        let abandoned = storage.scratch().unwrap();
+        let path = abandoned.path.clone();
+        drop(abandoned);
+        assert!(path.exists());
+        reap();
+        assert!(!path.exists());
+        drop(storage);
+        fs::remove_dir_all(root.root()).unwrap();
+    }
+
+    #[test]
     fn local_publication_and_cleanup_leave_timers_runnable_and_retain_admission() {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_time()
@@ -1640,14 +1761,34 @@ mod tests {
             scratch
         };
         runtime.block_on(async {
+            let cancel = Cancellation::default();
+            let pool = Arc::new(Semaphore::new(1));
+            let io = BlockingIo::Pool(&pool, &cancel);
+            let layout = storage
+                .measure_upload(staged(), "zip", 7, io)
+                .await
+                .unwrap();
+            let scope = HistoryScope {
+                space_id: SpaceId::from_bytes([2; 16]),
+                incarnation: HistoryIncarnation::from_bytes([3; 16]),
+            };
             // Hold the only blocking thread until the same task that drives
             // publication gets to poll a timer, as it does for lease renewals.
             let (release, wait) = std::sync::mpsc::channel();
             let blocked = tokio::task::spawn_blocking(move || {
                 wait.recv_timeout(Duration::from_secs(5)).unwrap()
             });
-            let cancel = Cancellation::default();
-            let uploads = Arc::new(Semaphore::new(1));
+            let uploads = Arc::new(Semaphore::new(2));
+            {
+                let permit = Arc::new(uploads.clone().try_acquire_owned().unwrap());
+                let io = BlockingIo::Upload(&permit, &cancel);
+                tokio::select! {
+                    biased;
+                    result = storage.seal(&scope, ArchiveObjectKind::Source, layout, io) =>
+                        panic!("seal bypassed the blocking pool: {result:?}"),
+                    () = std::future::ready(()) => {}
+                }
+            }
             let scratch = staged();
             let path = scratch.file("zip");
             {
@@ -1663,13 +1804,10 @@ mod tests {
             // A dropped request cannot free its upload slot or scratch early.
             assert_eq!(uploads.available_permits(), 0);
             assert!(path.exists());
-            let pool = Arc::new(Semaphore::new(1));
-            let io = BlockingIo::Pool(&pool, &cancel);
+            ScratchDirectory::reap(&storage.local.work, &cancel, Duration::ZERO).unwrap();
+            assert_eq!(storage.local.work.entries().unwrap().count(), 2);
             let upload = AbandonedArchiveUpload {
-                scope: HistoryScope {
-                    space_id: SpaceId::from_bytes([2; 16]),
-                    incarnation: HistoryIncarnation::from_bytes([3; 16]),
-                },
+                scope,
                 id: ArtifactId::from_bytes([4; 16]),
                 kind: ArchiveObjectKind::Source,
                 bytes: 1,
@@ -1689,7 +1827,8 @@ mod tests {
             blocked.await.unwrap();
             published.unwrap();
             cleaned.unwrap();
-            assert_eq!(uploads.available_permits(), 1);
+            assert_eq!(uploads.available_permits(), 2);
+            ScratchDirectory::reap(&storage.local.work, &cancel, Duration::ZERO).unwrap();
             assert!(!path.exists());
             assert!(!objects.exists("cancelled"));
             assert_eq!(objects.read("published").unwrap(), b"payload");
@@ -1735,20 +1874,25 @@ mod tests {
         stopped.cancel();
         assert!(matches!(
             storage
-                .materialize(&object, &scratch, "cancelled", &stopped)
+                .materialize(
+                    &object,
+                    &scratch,
+                    "cancelled",
+                    BlockingIo::Pool(&pool, &stopped)
+                )
                 .await,
             Err(PortError::Cancelled(_))
         ));
         assert!(!scratch.file("cancelled").exists());
 
         storage
-            .materialize(&object, &scratch, "copy", &active)
+            .materialize(&object, &scratch, "copy", io)
             .await
             .unwrap();
         assert_eq!(fs::read(scratch.file("copy")).unwrap(), data);
         fs::write(scratch.file("copy"), b"modified").unwrap();
         storage
-            .materialize(&object, &scratch, "retry", &active)
+            .materialize(&object, &scratch, "retry", io)
             .await
             .unwrap();
         assert_eq!(fs::read(scratch.file("retry")).unwrap(), data);

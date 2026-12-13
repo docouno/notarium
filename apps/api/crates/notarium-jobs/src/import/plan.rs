@@ -20,7 +20,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use super::{
     PLAN_VERSION, PreflightError, check_cancelled, invalid, open_plan_writer, plan_error, sync_plan,
 };
-use crate::{ArchiveStorage, JobExecution};
+use crate::{ArchiveStorage, JobExecution, artifacts::ScratchDirectory};
 
 const MAX_BATCH_NOTES: usize = 200;
 const MAX_BATCH_BYTES: usize = 32 * 1024 * 1024;
@@ -47,15 +47,16 @@ pub(crate) enum ImportBatch {
 pub(crate) async fn bind_paths(
     store: &CanonicalStore,
     job: &JobExecution,
+    scratch: &Arc<ScratchDirectory>,
     path: PathBuf,
     root: FolderId,
 ) -> Result<u64, PreflightError> {
     let mut ctx = job.authorize().await?;
     let preflight = Arc::new(store.import_preflight(&ctx).await?);
-    let (mut db, entries) = job
-        .blocking({
+    let (mut db, entries) = scratch
+        .run(job.io(), {
             let path = path.clone();
-            move |_| {
+            move |_, _| {
                 let db = open_plan(&path, true)?;
                 let count: i64 = db
                     .query_row("SELECT count(*) FROM plan_order", [], |row| row.get(0))
@@ -72,11 +73,11 @@ pub(crate) async fn bind_paths(
             ctx = job.authorize().await?;
             refresh_after = MAX_BATCH_NOTES;
         }
-        let (connection, page) = job
-            .blocking({
+        let (connection, page) = scratch
+            .run(job.io(), {
                 let root = root.clone();
                 let preflight = preflight.clone();
-                move |cancellation| {
+                move |_, cancellation| {
                     let mut page = Vec::new();
                     let mut remaining = MAX_BATCH_BYTES;
                     for current in ordinal..=entries.min(ordinal + refresh_after as u64 - 1) {
@@ -119,8 +120,8 @@ pub(crate) async fn bind_paths(
                     .await
                     .map_err(|err| PreflightError::at(err, &placement.entry_path))?;
                 if let Some(id) = existing {
-                    db = job
-                        .blocking(move |_| {
+                    db = scratch
+                        .run(job.io(), move |_, _| {
                             db.execute(
                                 "UPDATE entries SET resolved_folder=?1 WHERE key=?2",
                                 params![id.as_str(), placement.path_key],
@@ -135,11 +136,12 @@ pub(crate) async fn bind_paths(
         }
         tokio::task::yield_now().await;
     }
-    job.blocking(move |_| {
-        db.close().map_err(|(_, error)| plan_error(error))?;
-        sync_plan(&path)
-    })
-    .await?;
+    scratch
+        .run(job.io(), move |_, _| {
+            db.close().map_err(|(_, error)| plan_error(error))?;
+            sync_plan(&path)
+        })
+        .await?;
     Ok(entries)
 }
 

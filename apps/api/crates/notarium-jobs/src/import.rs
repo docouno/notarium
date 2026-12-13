@@ -873,15 +873,14 @@ mod tests {
         let cancel = Cancellation::default();
         let bytes = zip(&[("a.md", "# A"), ("b.md", "# B"), ("c.md", "# C")]);
         let limits = ImportLimits::default();
+        let pool = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        let io = crate::worker::BlockingIo::Pool(&pool, &cancel);
         let source = storage
             .stage_source(
                 &scope,
                 bytes.as_slice(),
                 limits.compressed_bytes,
-                crate::worker::BlockingIo::Pool(
-                    &std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
-                    &cancel,
-                ),
+                io,
                 |_, _| async { Ok(()) },
             )
             .await
@@ -908,11 +907,9 @@ mod tests {
         ] {
             let scratch = storage.scratch().unwrap();
             let file = storage
-                .materialize(&source, &scratch, "source.zip", &cancel)
+                .materialize(&source, &scratch, "source.zip", io)
                 .await
-                .unwrap()
-                .into_std()
-                .await;
+                .unwrap();
             let mut reader = FaultOnce { file, fault };
             let path = scratch.file("plan.sqlite");
             let result = prepare_import(

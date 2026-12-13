@@ -29,9 +29,10 @@ the queue. The worker revalidates the submitting credential and Space grant at
 claim and during execution. The default runner admits one import and one export
 on its own runtime with a bounded blocking pool. The pool leaves one slot
 available for supporting operations such as DNS while ZIP workers are busy.
-Local file publication and cleanup run on blocking threads so that syncing
-a file or directory does not stop the job from renewing its lease. Each
-operation keeps its permit and scratch files until the blocking work ends.
+Local staging, publication and cleanup run on blocking threads so that file
+operations do not stop the job from renewing its lease. A cancelled upload
+retains its slot and scratch files until the outstanding file operation
+ends. Maintenance reclaims abandoned scratch directories.
 Each worker polls its class for Spaces with queued jobs or reclaimable leases.
 After a claim it continues with the next Space and wraps to the beginning before
 applying the idle interval. A single busy Space can therefore drain continuously.
@@ -264,16 +265,21 @@ cleanup, the worker retries the recorded deletion with backoff.
   agree with its revision. Each chat entry must resolve to the thread event
   and revision that supply its timestamp at export. Stored chat bodies
   and pending inputs must fit the message limit and contain valid UTF-8.
-  Structured model replies also have to decode in the selected format.
+  Structured model replies and recorded branch scopes must decode within
+  their respective limits. Pending inputs can refer to an older branch.
+  The verifier checks the base entry number and the stored state of
+  consumed and cancelled inputs.
   Backup, live verification and recovery use the captured body format
   when checking the CAS bytes. They buffer at most one chat body at a time
   (up to 256 KiB). A PostgreSQL spool with chat bodies uses two bits per
   CAS record (up to 5,000,000 bytes) to track the required checks.
   The verifier checks the chat tip, consecutive entry numbers across
-  branches and the exact ancestors at distances 16 and 256. It caches
-  the most recent 4,096 links in the current thread. For older branches,
-  SQLite uses indexed lookups. PostgreSQL can revisit the spool up to
-  15 times per partition to finish pending walks. It also checks
+  branches and the exact ancestors at distances 16 and 256. A compaction
+  must refer to an ancestor on its own branch. The verifier caches the
+  last 4,096 entries of the current thread. For earlier links SQLite uses
+  indexed lookups. PostgreSQL revisits the spool only for unfinished
+  walks in a partition. Each pass finishes a walk or moves it back by at
+  least 4,096 entries. The verifier also checks
   active room carriers and the owners of retained collaboration snapshots.
   An archive must leave room to advance active room leases and privacy
   generations on restore. Backup checks this requirement before publishing
@@ -290,8 +296,9 @@ cleanup, the worker retries the recorded deletion with backoff.
   the change feed. Referenced effects must exist, including the markers
   left by a purge. Each retained note summary must still have a matching
   owner so a later purge can erase its data. Each note in a readable
-  export selection also needs a job owner. A purged job input must be
-  NULL.
+  export selection also needs a job owner. A purged job input must be NULL.
+  The stored visibility mask must include the classes required by the
+  recorded kind of export.
   Before decoding, both backends limit ordinary revision metadata to 131,072
   MessagePack nodes and 144 nested containers. Map keys and values count
   separately. In a tagged note, generated entries for missing fields and
@@ -382,8 +389,9 @@ leaves those files and the journal in place. If a journal remains after
 the root was published, recovery checks the identities of the installed
 components and the identity, epoch and readiness of both databases. Both
 backends verify the Canonical catalog, schema version and Control migration
-records. A Cloud retry also checks that all required Control tables still
-exist as permanent tables. Before acknowledging recovery, both backends
+records. Cloud restore checks that all required Control tables exist as
+permanent tables before marking the installation ready and on subsequent
+retries. Before acknowledging recovery, both backends
 check the current Control witnesses against the installed or external
 keyring. New files and writes from normal use may remain in place.
 In Cloud, normal schema bootstrap

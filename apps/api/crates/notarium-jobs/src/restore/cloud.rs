@@ -172,24 +172,6 @@ async fn restore_inner(
         // A ready replay bypasses runtime bootstrap, including its catalog check.
         notarium_canonical::schema::verify_postgres_catalog(&mut database, CLOUD_CANONICAL_SCHEMA)
             .await?;
-        // A valid migration ledger can survive the loss of a Control table.
-        // On initial installation the Control snapshot reads all these tables.
-        let required = TargetTable::ALL
-            .iter()
-            .map(|t| t.name())
-            .collect::<Vec<_>>();
-        let count: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM pg_catalog.pg_class
-             WHERE relnamespace='v1_control'::regnamespace AND relkind='r' AND relpersistence='p'
-               AND relname::text=ANY($1::text[])",
-        )
-        .bind(&required)
-        .fetch_one(&mut database)
-        .await
-        .map_err(pg_error)?;
-        if count != required.len() as i64 {
-            return Err(invalid(ValidationReason::InvalidState));
-        }
         // Check the live Control witnesses without bootstrapping either store.
         // A concurrent keyring change during file verification requires a retry.
         let before = current_keys(&mut database).await?;
@@ -814,7 +796,25 @@ async fn verify_restored(
     if !matches_restored(&actual, gate, epochs, require_cut) {
         return Err(invalid(ValidationReason::HistoryIncarnationMismatch));
     }
-    verify_witnesses(conn, gate).await
+    verify_witnesses(conn, gate).await?;
+    // The ledger and snapshot can both pass with an unlogged Control table.
+    let required = TargetTable::ALL
+        .iter()
+        .map(|t| t.name())
+        .collect::<Vec<_>>();
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM pg_catalog.pg_class
+         WHERE relnamespace='v1_control'::regnamespace AND relkind='r' AND relpersistence='p'
+           AND relname::text=ANY($1::text[])",
+    )
+    .bind(&required)
+    .fetch_one(conn)
+    .await
+    .map_err(pg_error)?;
+    if count != required.len() as i64 {
+        return Err(invalid(ValidationReason::InvalidState));
+    }
+    Ok(())
 }
 
 async fn verify_witnesses(conn: &mut PgConnection, gate: &Gate) -> Result<(), PortError> {

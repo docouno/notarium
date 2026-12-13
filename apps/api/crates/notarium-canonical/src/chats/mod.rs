@@ -46,7 +46,7 @@ pub(crate) use content::{
     DerivedChatEntryMeta, decode_turn, load_current_chats_for_egress_space_batch_tx,
     verify_confirmed_chat_step_tx,
 };
-pub use content::{ModelTurn, verify_chat_body};
+pub use content::{ModelTurn, verify_chat_body, verify_chat_egress_scope};
 use notarium_core::{
     DomainError,
     auth::{EngineAuthContext, PrincipalKind, Space, SpaceKind, SpaceLifecycle},
@@ -2617,11 +2617,7 @@ async fn compute_entry_egress_tx(
     }
 
     merged.merge_from(delta);
-    let mut total_spaces = merged.spaces();
-    total_spaces.insert(space_id.clone());
-    if total_spaces.len() > notarium_core::ports::MAX_PROVIDER_SOURCE_SPACES {
-        return Err(DomainError::validation(ValidationReason::InvalidLimit).into());
-    }
+    content::check_egress_spaces(space_id, &merged)?;
     let preserve_exact_skills = matches!(auth.kind(), PrincipalKind::Keeper(_));
     let (collapse_notes, collapse_folders) =
         merged.plan_bucket_collapse_with_options(preserve_exact_skills);

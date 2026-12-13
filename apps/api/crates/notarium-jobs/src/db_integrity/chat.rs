@@ -3,7 +3,7 @@
 use notarium_canonical::chats::verify_chat_body;
 use notarium_core::{
     error::{PortError, ValidationReason},
-    ids::{AgentRunId, PendingInputId, PrincipalId, ThreadEntrySeq},
+    ids::{AgentRunId, PendingInputId, PrincipalId},
     ports::ChatInputBody,
 };
 use rusqlite::{Connection, Statement};
@@ -30,17 +30,53 @@ pub(super) fn active_run(
     }
 }
 
-// Handoff can leave inputs from a previous run in the current queue.
-pub(super) fn pending_input(id: &str, author: &str, leaf: i64, run: &str) -> Result<(), PortError> {
-    let malformed = |_| invalid(ValidationReason::InvalidArchive);
-    PendingInputId::parse(id).map_err(malformed)?;
-    PrincipalId::parse(author).map_err(malformed)?;
-    AgentRunId::parse(run).map_err(malformed)?;
-    ThreadEntrySeq::new(
-        u64::try_from(leaf).map_err(|_| invalid(ValidationReason::InvalidArchive))?,
-    )
-    .map_err(malformed)?;
-    Ok(())
+pub(super) struct QueuedInput<'a> {
+    pub id: &'a str,
+    pub ordinal: i64,
+    pub author: &'a str,
+    pub inline: Option<&'a str>,
+    pub base: i64,
+    pub run: &'a str,
+    pub status: &'a str,
+    pub enqueued: i64,
+    pub consumed: Option<i64>,
+    pub cancelled_by: Option<&'a str>,
+}
+
+impl QueuedInput<'_> {
+    pub(super) fn check(&self, next_entry: i64) -> Result<(), PortError> {
+        let malformed = |_| invalid(ValidationReason::InvalidArchive);
+        PendingInputId::parse(self.id).map_err(malformed)?;
+        PrincipalId::parse(self.author).map_err(malformed)?;
+        AgentRunId::parse(self.run).map_err(malformed)?;
+        // Entries are contiguous across forks. Handoff can change both the
+        // current branch and the run. Enqueue allocates max(ordinal) + 1.
+        if !(0..next_entry).contains(&self.base)
+            || !(1..i64::MAX).contains(&self.ordinal)
+            || self.enqueued < 1
+        {
+            return Err(invalid(ValidationReason::InvalidArchive));
+        }
+        // The body constraint makes an empty inline string exclude a CAS
+        // digest. Both terminal transitions clear the body this way.
+        match (self.status, self.consumed, self.cancelled_by) {
+            ("pending", None, None) => Ok(()),
+            ("consumed", Some(seq), None)
+                if self.inline == Some("") && self.base < seq && seq < next_entry =>
+            {
+                Ok(())
+            }
+            ("cancelled", None, by) if self.inline == Some("") => {
+                // A manual dismissal has no run. Finish can replay the IDs
+                // cancelled by a successor to the run recorded at enqueue.
+                if let Some(run) = by {
+                    AgentRunId::parse(run).map_err(malformed)?;
+                }
+                Ok(())
+            }
+            _ => Err(invalid(ValidationReason::InvalidArchive)),
+        }
+    }
 }
 
 // A digest can be shared by ordinary text, a structured reply and non-chat

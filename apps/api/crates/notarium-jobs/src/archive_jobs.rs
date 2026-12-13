@@ -342,6 +342,7 @@ impl ArchiveJobs {
         &self,
         job: &JobExecution,
         source_id: &ArtifactId,
+        scratch: Arc<ScratchDirectory>,
     ) -> Result<JobCompletionOutcome, PortError> {
         let ctx = job.authorize().await?;
         let root = self
@@ -349,12 +350,10 @@ impl ArchiveJobs {
             .read_space_with_budget(&ctx.scope().space_id, &ctx.budget)
             .await?
             .root_folder_id;
-        let artifacts = self.artifacts.clone();
-        let scratch = job.blocking(move |_| artifacts.scratch()).await?;
         let source = self.store.pinned_import_source(&ctx, job.claim()).await?;
         let archive = self
             .artifacts
-            .materialize(&source, &scratch, "source.zip", job.cancellation())
+            .materialize(&source, &scratch, "source.zip", job.io())
             .await?;
         let mut progress = self.store.import_progress(&ctx, job.claim()).await?;
         let plan_path;
@@ -366,15 +365,14 @@ impl ArchiveJobs {
             plan_path = self.read_pinned_plan(job, &scratch, pinned).await?;
         } else {
             let path = scratch.file("plan.sqlite");
-            let archive = archive.into_std().await;
-            let preflight = job
-                .blocking({
+            let preflight = scratch
+                .run(job.io(), {
                     let path = path.clone();
                     let scope = job.scope().clone();
                     let id = job.claim().job.id.clone();
                     let limits = self.import_limits;
                     let digest = source.digest;
-                    move |cancellation| {
+                    move |_, cancellation| {
                         Ok(prepare_import(
                             archive,
                             &path,
@@ -390,10 +388,11 @@ impl ArchiveJobs {
             if let Err(failure) = preflight {
                 return failure.outcome();
             }
-            let entries = match bind_paths(&self.store, job, path.clone(), root.clone()).await {
-                Ok(entries) => entries,
-                Err(failure) => return failure.outcome(),
-            };
+            let entries =
+                match bind_paths(&self.store, job, &scratch, path.clone(), root.clone()).await {
+                    Ok(entries) => entries,
+                    Err(failure) => return failure.outcome(),
+                };
             let object = self
                 .seal_attempt(
                     job,
@@ -432,16 +431,17 @@ impl ArchiveJobs {
         let plan = progress
             .plan
             .ok_or_else(|| invalid(ValidationReason::NotReady))?;
-        job.blocking({
-            let plan_path = plan_path.clone();
-            let scope = job.scope().clone();
-            let id = job.claim().job.id.clone();
-            let digest = plan.source_digest;
-            let count = plan.entries;
-            move |_| validate_plan(&plan_path, &scope, &id, digest, count)
-        })
-        .await?;
-        self.apply_plan(job, root, plan_path, progress.applied, &plan)
+        scratch
+            .run(job.io(), {
+                let plan_path = plan_path.clone();
+                let scope = job.scope().clone();
+                let id = job.claim().job.id.clone();
+                let digest = plan.source_digest;
+                let count = plan.entries;
+                move |_, _| validate_plan(&plan_path, &scope, &id, digest, count)
+            })
+            .await?;
+        self.apply_plan(job, &scratch, root, plan_path, progress.applied, &plan)
             .await?;
         Ok(JobCompletionOutcome::Succeeded {
             completed_units: plan.entries,
@@ -454,11 +454,11 @@ impl ArchiveJobs {
     async fn read_pinned_plan(
         &self,
         job: &JobExecution,
-        scratch: &crate::artifacts::ScratchDirectory,
+        scratch: &Arc<ScratchDirectory>,
         plan: &PinnedImportPlan,
     ) -> Result<PathBuf, PortError> {
         self.artifacts
-            .materialize(&plan.object, scratch, "pinned.sqlite", job.cancellation())
+            .materialize(&plan.object, scratch, "pinned.sqlite", job.io())
             .await?;
         Ok(scratch.file("pinned.sqlite"))
     }
@@ -466,6 +466,7 @@ impl ArchiveJobs {
     async fn apply_plan(
         &self,
         job: &JobExecution,
+        scratch: &Arc<ScratchDirectory>,
         root: FolderId,
         path: PathBuf,
         mut applied: u64,
@@ -485,11 +486,11 @@ impl ArchiveJobs {
         let reclaims = job.claim().attempts.saturating_sub(1);
         group_limit >>= reclaims.min(u64::from(group_limit.ilog2()));
         while applied < plan.entries {
-            let batch = job
-                .blocking({
+            let batch = scratch
+                .run(job.io(), {
                     let path = path.clone();
                     let root = root.clone();
-                    move |cancellation| read_batch(&path, &root, applied + 1, cancellation)
+                    move |_, cancellation| read_batch(&path, &root, applied + 1, cancellation)
                 })
                 .await?
                 .ok_or_else(|| invalid(ValidationReason::InvalidState))?;
@@ -563,7 +564,10 @@ impl ArchiveJobs {
 impl ArchiveOperation for ArchiveJobs {
     fn execute<'a>(&'a self, job: &'a JobExecution) -> PortFuture<'a, JobCompletionOutcome> {
         match &job.claim().job.kind {
-            ContentJobKind::Import { artifact } => Box::pin(self.import(job, artifact)),
+            ContentJobKind::Import { artifact } => Box::pin(
+                self.artifacts
+                    .with_scratch(job.io(), move |scratch| self.import(job, artifact, scratch)),
+            ),
             ContentJobKind::Export { .. } | ContentJobKind::ExportSpace { .. } => {
                 Box::pin(self.export(job))
             }

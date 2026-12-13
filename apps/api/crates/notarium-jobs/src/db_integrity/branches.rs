@@ -4,7 +4,7 @@ use super::*;
 use std::collections::VecDeque;
 
 type Thread = [u8; 32];
-type Edges = [Option<i64>; 2];
+type Edges = [Option<i64>; 3];
 pub(super) const WINDOW: usize = 4096;
 
 #[derive(Default)]
@@ -18,9 +18,13 @@ pub(super) struct Branches {
 
 struct Walk {
     entry: i64,
-    edge: usize,
-    left: u8,
+    kind: WalkKind,
     target: i64,
+}
+
+enum WalkKind {
+    Skip { edge: usize, left: u8 },
+    Compaction,
 }
 
 fn bad_branch() -> PortError {
@@ -36,15 +40,23 @@ impl Branches {
         self.thread = None;
     }
 
-    // Advance a 16-step walk using either parents or verified 16-step
-    // links. Depth and presence checks are independent of this comparison.
+    // On each pass the lookup window ends at the deferred entry itself.
+    // A further miss therefore moves at least WINDOW positions backwards.
+    pub(super) fn replay_limit(&self) -> i64 {
+        self.deferred
+            .keys()
+            .map(|(_, seq)| 1 + (seq - 1) / WINDOW as i64)
+            .max()
+            .unwrap_or(0)
+    }
+
     fn follow(
         &mut self,
         thread: Thread,
         mut walk: Walk,
         lookup: &mut impl FnMut(i64) -> Result<Option<Edges>, PortError>,
     ) -> Result<(), PortError> {
-        while walk.left > 0 {
+        while walk.entry > walk.target {
             let distance = self
                 .seq
                 .checked_sub(walk.entry)
@@ -64,10 +76,24 @@ impl Branches {
                 self.pending += 1;
                 return Ok(());
             };
-            walk.entry = edges[walk.edge].ok_or_else(bad_branch)?;
-            walk.left -= 1;
+            let next = match &mut walk.kind {
+                WalkKind::Skip { edge, left } => {
+                    *left = left.checked_sub(1).ok_or_else(bad_branch)?;
+                    edges[*edge]
+                }
+                // Sequence numbers strictly decrease on a branch. Take
+                // the longest checked jump that cannot cross the cut.
+                WalkKind::Compaction => edges
+                    .into_iter()
+                    .rev()
+                    .flatten()
+                    .find(|&seq| seq >= walk.target),
+            };
+            walk.entry = next
+                .filter(|&seq| seq < walk.entry)
+                .ok_or_else(bad_branch)?;
         }
-        if walk.entry != walk.target {
+        if walk.entry != walk.target || matches!(walk.kind, WalkKind::Skip {left,..} if left != 0) {
             return Err(bad_branch());
         }
         Ok(())
@@ -77,7 +103,8 @@ impl Branches {
         &mut self,
         thread: Thread,
         seq: i64,
-        links: [Option<i64>; 3],
+        links: Edges,
+        through: Option<i64>,
         check: bool,
         mut lookup: impl FnMut(i64) -> Result<Option<Edges>, PortError>,
     ) -> Result<(), PortError> {
@@ -93,7 +120,7 @@ impl Branches {
         if self.recent.len() == WINDOW {
             self.recent.pop_back();
         }
-        self.recent.push_front([links[0], links[1]]);
+        self.recent.push_front(links);
         if check {
             for (edge, target) in [links[1], links[2]].into_iter().enumerate() {
                 if let Some(target) = target {
@@ -101,13 +128,26 @@ impl Branches {
                         thread,
                         Walk {
                             entry: seq,
-                            edge,
-                            left: 16,
+                            kind: WalkKind::Skip { edge, left: 16 },
                             target,
                         },
                         &mut lookup,
                     )?;
                 }
+            }
+            if let Some(target) = through {
+                if target <= 0 || target >= seq {
+                    return Err(bad_branch());
+                }
+                self.follow(
+                    thread,
+                    Walk {
+                        entry: seq,
+                        target,
+                        kind: WalkKind::Compaction,
+                    },
+                    &mut lookup,
+                )?;
             }
         } else if let Some(walks) = self.deferred.remove(&(thread, seq)) {
             self.pending -= walks.len();

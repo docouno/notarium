@@ -200,6 +200,8 @@ enum HistoryCase {
     JobInputMalformed,
     MissingJobOwner,
     ErasedJobWithPayload,
+    IncompleteSpaceExportMask,
+    ErasedExportWithoutEncryptedClass,
     BinaryTitle,
     TitleMismatch,
     RoomEpoch(i64),
@@ -302,6 +304,15 @@ impl HistoryCase {
             }
             ErasedJobWithPayload => assert_eq!(db.execute(
                 "UPDATE content_jobs SET payload_erased_by_purge=1,payload_msgpack=0.1 WHERE job_kind='export'",
+                [],
+            ).unwrap(), 1),
+            IncompleteSpaceExportMask => assert_eq!(db.execute(
+                "UPDATE content_jobs SET required_classes_mask=15 WHERE job_kind='export' AND required_classes_mask=31",
+                [],
+            ).unwrap(), 1),
+            ErasedExportWithoutEncryptedClass => assert_eq!(db.execute(
+                "UPDATE content_jobs SET payload_erased_by_purge=1,payload_msgpack=NULL,required_classes_mask=1
+                 WHERE job_kind='export'",
                 [],
             ).unwrap(), 1),
             MissingTip => db.execute_batch(
@@ -564,7 +575,10 @@ impl HistoryCase {
                     };
                 });
             }
-            MissingJobOwner | ErasedJobWithPayload => {
+            MissingJobOwner
+            | ErasedJobWithPayload
+            | IncompleteSpaceExportMask
+            | ErasedExportWithoutEncryptedClass => {
                 let notes = table_rows(spool, "note_heads");
                 let Text(note) = &notes[0][1] else {
                     unreachable!()
@@ -576,10 +590,17 @@ impl HistoryCase {
                         .unwrap();
                     assert_eq!(job[4], Int(0));
                     assert!(matches!(job[3], Bytes(_)));
-                    if self == MissingJobOwner {
-                        job[3] = Bytes(selected_export(note));
-                    } else {
-                        job[4] = Int(1);
+                    assert_eq!(job[5], Int(31));
+                    match self {
+                        MissingJobOwner => job[3] = Bytes(selected_export(note)),
+                        ErasedJobWithPayload => job[4] = Int(1),
+                        IncompleteSpaceExportMask => job[5] = Int(15),
+                        ErasedExportWithoutEncryptedClass => {
+                            job[3] = Null;
+                            job[4] = Int(1);
+                            job[5] = Int(1);
+                        }
+                        _ => unreachable!(),
                     }
                 });
             }
@@ -1094,6 +1115,8 @@ pub(super) async fn check_chats_and_rooms(
         InvalidRevisionTime("note"),
         MissingJobOwner,
         ErasedJobWithPayload,
+        IncompleteSpaceExportMask,
+        ErasedExportWithoutEncryptedClass,
         FutureSequence("chat_entries", "created_space_seq"),
         MissingAppend,
         WrongAppendKind,

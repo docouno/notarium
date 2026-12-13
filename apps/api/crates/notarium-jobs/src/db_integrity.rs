@@ -3,6 +3,7 @@
 
 mod branches;
 pub(crate) mod chat;
+mod egress;
 mod revisions;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -542,7 +543,8 @@ fn check_sqlite_chat_entries(
               AND e.created_space_seq<=t.updated_seq AND (e.redacted_at_seq IS NULL OR
                 (typeof(e.redacted_at_seq)='integer' AND e.redacted_at_seq>e.created_space_seq
                  AND e.redacted_at_seq<=t.updated_seq)),
-            e.kind,e.body_format,p.branch_depth,e.parent_seq,e.anc_16_seq,e.anc_256_seq
+            e.kind,e.body_format,p.branch_depth,e.parent_seq,e.anc_16_seq,e.anc_256_seq,e.compacts_through,
+            e.branch_egress_json,e.egress_anchor_seq,p.egress_anchor_seq,e.human_origin
          FROM chat_entries e
          LEFT JOIN chat_entries p ON p.space_id=e.space_id AND p.thread_id=e.thread_id
            AND p.entry_seq=e.parent_seq
@@ -566,7 +568,7 @@ fn check_sqlite_chat_entries(
     let mut branches = branches::Branches::default();
     let mut earlier = db
         .prepare(
-            "SELECT parent_seq,anc_16_seq FROM chat_entries
+            "SELECT parent_seq,anc_16_seq,anc_256_seq FROM chat_entries
          WHERE space_id=?1 AND thread_id=?2 AND entry_seq=?3",
         )
         .map_err(sql_error)?;
@@ -605,19 +607,33 @@ fn check_sqlite_chat_entries(
         )?;
         let inline = optional(13)?;
         check_inline_size(inline)?;
-        revisions::chat_body(text(15)?, entry.get(16).map_err(sql_error)?, inline)?;
+        revisions::chat_content(
+            text(15)?,
+            entry.get(16).map_err(sql_error)?,
+            inline,
+            entry.get(25).map_err(sql_error)?,
+        )?;
         let space = text(0)?;
         let thread = text(1)?;
         let entry_seq: i64 = entry.get(2).map_err(sql_error)?;
+        egress::sqlite(
+            space,
+            entry_seq,
+            optional(22)?,
+            entry.get(23).map_err(sql_error)?,
+            entry.get(24).map_err(sql_error)?,
+        )?;
         branches.push(
             revisions::key(&[space, thread]),
             entry_seq,
             links,
+            entry.get(21).map_err(sql_error)?,
             true,
             |seq| {
+                check_cancelled(cancellation)?;
                 earlier
                     .query_row(params![space, thread, seq], |row| {
-                        Ok(Some([row.get(0)?, row.get(1)?]))
+                        Ok(Some([row.get(0)?, row.get(1)?, row.get(2)?]))
                     })
                     .map_err(sql_error)
             },
@@ -644,12 +660,16 @@ fn check_sqlite_chat_entries(
             return Err(invalid(ValidationReason::InvalidArchive));
         }
     }
-    // Recovery reads at most one bounded queue per thread. The partial
-    // index groups only live inputs, regardless of earlier cancellations.
+    // Recovery reads at most one bounded queue per thread. A consumed entry
+    // can supply only one set of handoff metadata. Each scan uses its own
+    // partial index, skipping cancelled inputs.
     if db
         .prepare(
             "SELECT 1 FROM chat_pending_inputs INDEXED BY idx_chat_pending_inputs_active
-         WHERE status='pending' GROUP BY space_id,thread_id HAVING count(*)>?1",
+             WHERE status='pending' GROUP BY space_id,thread_id HAVING count(*)>?1
+             UNION ALL
+             SELECT 1 FROM chat_pending_inputs INDEXED BY idx_chat_pending_inputs_consumed
+             WHERE status='consumed' GROUP BY space_id,thread_id,consumed_entry_seq HAVING count(*)>1",
         )
         .map_err(sql_error)?
         .exists([i64::from(PENDING_CHAT_QUEUE_LIMIT)])
@@ -657,31 +677,49 @@ fn check_sqlite_chat_entries(
     {
         return Err(invalid(ValidationReason::InvalidArchive));
     }
-    // SQLite permits invalid UTF-8 even in a TEXT column. Queued inputs
-    // become ordinary human entries when consumed.
+    // Consuming appends a human entry under the then-active run. Redaction
+    // preserves its author, run and human origin.
     let mut pending = db
         .prepare(
-            "SELECT inline_text,status='pending',payload_blake3 IS NOT NULL,
-                    input_id,author_id,queued_base_leaf_seq,in_flight_run_id
-             FROM chat_pending_inputs",
+            "SELECT p.input_id,p.ordinal,p.author_id,p.inline_text,p.queued_base_leaf_seq,
+                    p.in_flight_run_id,p.status,p.enqueued_seq,p.consumed_entry_seq,p.cancelled_by_run_id,
+                    t.next_entry_seq,
+                    CASE WHEN p.status='consumed' THEN EXISTS (
+                      SELECT 1 FROM chat_entries e WHERE e.space_id=p.space_id
+                        AND e.thread_id=p.thread_id AND e.entry_seq=p.consumed_entry_seq
+                        AND e.author_id=p.author_id AND e.agent_run_id IS NOT NULL
+                        AND (e.kind='human' OR (e.kind='redacted' AND e.human_origin=1))
+                    ) ELSE 1 END
+             FROM chat_pending_inputs p LEFT JOIN chat_threads t
+               ON t.space_id=p.space_id AND t.thread_id=p.thread_id",
         )
         .map_err(sql_error)?;
     let mut rows = pending.query([]).map_err(sql_error)?;
     while let Some(row) = rows.next().map_err(sql_error)? {
         check_cancelled(cancellation)?;
-        let inline = revisions::sqlite_optional_text(row.get_ref(0).map_err(sql_error)?)?;
-        check_inline_size(inline)?;
-        if row.get::<_, bool>(1).map_err(sql_error)? {
-            let text = |index: usize| {
-                row.get_ref(index)
-                    .map_err(sql_error)?
-                    .as_str()
-                    .map_err(|_| invalid(ValidationReason::InvalidArchive))
-            };
-            chat::pending_input(text(3)?, text(4)?, row.get(5).map_err(sql_error)?, text(6)?)?;
-        } else if row.get::<_, bool>(2).map_err(sql_error)? {
+        if !row.get::<_, bool>(11).map_err(sql_error)? {
             return Err(invalid(ValidationReason::InvalidArchive));
         }
+        let text = |index: usize| {
+            row.get_ref(index)
+                .map_err(sql_error)?
+                .as_str()
+                .map_err(|_| invalid(ValidationReason::InvalidArchive))
+        };
+        let input = chat::QueuedInput {
+            id: text(0)?,
+            ordinal: row.get(1).map_err(sql_error)?,
+            author: text(2)?,
+            inline: revisions::sqlite_optional_text(row.get_ref(3).map_err(sql_error)?)?,
+            base: row.get(4).map_err(sql_error)?,
+            run: text(5)?,
+            status: text(6)?,
+            enqueued: row.get(7).map_err(sql_error)?,
+            consumed: row.get(8).map_err(sql_error)?,
+            cancelled_by: revisions::sqlite_optional_text(row.get_ref(9).map_err(sql_error)?)?,
+        };
+        check_inline_size(input.inline)?;
+        input.check(row.get(10).map_err(sql_error)?)?;
     }
     Ok(())
 }
@@ -981,9 +1019,7 @@ impl Relations {
             }
             if !partition.full {
                 partition.check_histories()?;
-                // In the worst case each rescan supplies one earlier link.
-                // The initial row already supplied the first of sixteen.
-                for _ in 1..16 {
+                for _ in 0..partition.branches.replay_limit() {
                     if partition.branches.pending() == 0 {
                         break;
                     }
@@ -1725,10 +1761,13 @@ mod tests {
         let db = trusted(true).unwrap();
         db.pragma_update(None, "foreign_keys", false).unwrap();
         db.execute_batch(
-            "INSERT INTO chat_pending_inputs
+            "INSERT INTO chat_threads VALUES
+               ('s',zeroblob(16),'t','personal','legacyActor1',NULL,'Chat',0,'legacyRev001',
+                1,'legacyRun001',0,1,1,0,0,0,0,2,'generation');
+             INSERT INTO chat_pending_inputs
                (space_id,thread_id,input_id,ordinal,author_id,inline_text,queued_base_leaf_seq,
                 in_flight_run_id,mentions_agent,status,enqueued_seq)
-             VALUES ('s','t','legacyInput1',1,'legacyActor1','queued',1,'legacyRun001',0,'pending',2002);",
+             VALUES ('s','t','legacyInput1',1,'legacyActor1','queued',0,'legacyRun001',0,'pending',2002);",
         )
         .unwrap();
         let check = || check_sqlite_chat_entries(&db, &Cancellation::default());
@@ -1743,9 +1782,64 @@ mod tests {
         }
     }
 
+    pub(super) fn check_chat_spool(
+        db: &Connection,
+        cancellation: &Cancellation,
+    ) -> Result<(), PortError> {
+        use PostgresSpoolValue::{Bytes, Int, Null, Text};
+
+        // Replay the same records in canonical spool order across a split.
+        Relations(BTreeMap::new()).verify(cancellation, |keys| {
+            if keys.bits == 0 {
+                keys.full = true;
+                return Ok(());
+            }
+            for table in [
+                "spaces",
+                "revisions",
+                "change_commands",
+                "change_log",
+                "chat_threads",
+                "chat_entries",
+                "chat_pending_inputs",
+            ] {
+                if keys.replay && table != "chat_entries" {
+                    continue;
+                }
+                let order = match table {
+                    "chat_entries" => " ORDER BY space_id,thread_id,entry_seq",
+                    "change_log" => " ORDER BY space_id,space_seq",
+                    _ => "",
+                };
+                let mut query = db
+                    .prepare(&format!("SELECT * FROM {table}{order}"))
+                    .unwrap();
+                let columns = query.column_count();
+                let mut rows = query.query([]).unwrap();
+                while let Some(row) = rows.next().unwrap() {
+                    let values = (0..columns)
+                        .map(|i| match row.get_ref(i).unwrap() {
+                            ValueRef::Null => Null,
+                            ValueRef::Integer(n) => Int(n),
+                            ValueRef::Text(s) => Text(std::str::from_utf8(s).unwrap().to_owned()),
+                            ValueRef::Blob(b) => Bytes(b.to_vec()),
+                            ValueRef::Real(_) => unreachable!(),
+                        })
+                        .collect::<Vec<_>>();
+                    if keys.replay {
+                        keys.chat_branch(&values)?;
+                    } else {
+                        keys.history_row(table, &values)?;
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        Ok(())
+    }
+
     #[test]
     fn sqlite_and_spooled_chat_queues_require_recoverable_claims_and_inputs() {
-        use PostgresSpoolValue::{Bytes, Int, Null, Text};
         use notarium_canonical::codec::ThreadRevisionMetadata;
         use notarium_core::{
             ids::{ChatThreadId, ThreadEntrySeq},
@@ -1753,88 +1847,78 @@ mod tests {
         };
 
         let db = trusted(true).unwrap();
-        let metadata =
+        let metadata = |leaf| {
             RevisionMetadataEnvelope::v1(RevisionMetadataPayload::Thread(ThreadRevisionMetadata {
                 thread_id: ChatThreadId::parse("legacyThread").unwrap(),
                 kind: ChatThreadKind::Personal,
                 owner_id: PrincipalId::parse("legacyActor1").unwrap(),
                 project_folder_id: None,
                 title: "Chat".into(),
-                head_leaf_seq: ThreadEntrySeq::ZERO,
+                head_leaf_seq: ThreadEntrySeq::new(leaf).unwrap(),
                 tainted: false,
                 taint_mask: 0,
             }))
             .encode()
-            .unwrap();
+            .unwrap()
+        };
         db.execute_batch(
             "INSERT INTO spaces VALUES
-               ('s',zeroblob(16),'root','space','space','personal','legacyActor1','active',3,1,0,'{}',0,0);
-             INSERT INTO change_commands VALUES ('s',zeroblob(16),'c',1,1,'create_chat',NULL,0);
+               ('s',zeroblob(16),'root','space','space','personal','legacyActor1','active',3,3,0,'{}',0,0);
+             INSERT INTO change_commands VALUES
+               ('s',zeroblob(16),'c',1,1,'create_chat',NULL,0),
+               ('s',zeroblob(16),'q',2,2,'consume_chat_input',NULL,0),
+               ('s',zeroblob(16),'a',3,3,'append_chat',NULL,0);
              INSERT INTO change_log VALUES
-               ('s',1,zeroblob(16),'c',1,1,'thread','legacyThread','create','legacyRev001','active',NULL,NULL,0);
+               ('s',1,zeroblob(16),'c',1,1,'thread','legacyThread','create','legacyRev001','active',NULL,NULL,0),
+               ('s',2,zeroblob(16),'q',2,2,'thread','legacyThread','edit','legacyRev002','active',NULL,NULL,0),
+               ('s',3,zeroblob(16),'a',3,3,'thread','legacyThread','edit','legacyRev003','active',NULL,NULL,0);
              INSERT INTO chat_threads VALUES
-               ('s',zeroblob(16),'legacyThread','personal','legacyActor1',NULL,'Chat',0,'legacyRev001',
-                1,'legacyRun002',0,1,1,0,0,0,0,2,'generation');",
+               ('s',zeroblob(16),'legacyThread','personal','legacyActor1',NULL,'Chat',2,'legacyRev003',
+                3,'legacyRun002',0,1,3,0,0,0,0,2,'generation');
+             INSERT INTO chat_entries
+               (space_id,thread_id,entry_seq,revision_id,kind,author_id,agent_run_id,inline_text,
+                referenced_notes_json,ext_space_tainted,is_chain_node,branch_depth,created_space_seq,human_origin)
+             VALUES ('s','legacyThread',1,'legacyMsg001','human','legacyActor1','legacyRun002','reply','[]',0,1,0,2,1),
+                    ('s','legacyThread',2,'legacyMsg002','human','legacyActor1',NULL,'fork','[]',0,1,0,3,1);",
         ).unwrap();
         db.execute(
             "INSERT INTO revisions
                (space_id,history_incarnation,rev_id,entity_type,entity_key,space_seq,visibility_seq,
                 metadata_msgpack,actor_id,created_at_sec,created_at_nsec)
-             VALUES ('s',zeroblob(16),'legacyRev001','thread','legacyThread',1,1,?1,'legacyActor1',0,0)",
-            [metadata],
+             VALUES ('s',zeroblob(16),'legacyRev001','thread','legacyThread',1,1,?1,'legacyActor1',0,0),
+                    ('s',zeroblob(16),'legacyRev002','thread','legacyThread',2,2,?2,'legacyActor1',0,0),
+                    ('s',zeroblob(16),'legacyRev003','thread','legacyThread',3,3,?3,'legacyActor1',0,0)",
+            [metadata(0), metadata(1), metadata(2)],
         ).unwrap();
-        // A full queue from a previous run can coexist with cancelled inputs.
+        // A full queue from a previous run can coexist with a dismissal
+        // and a consumed input on a sibling branch.
         db.execute(
             "WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<=?1)
              INSERT INTO chat_pending_inputs
              SELECT 's','legacyThread',printf('input%07d',i),i,'legacyActor1',
                     CASE WHEN i>?1 THEN '' ELSE 'queued' END,NULL,0,
-                    'legacyRun001',0,CASE WHEN i>?1 THEN 'cancelled' ELSE 'pending' END,1,NULL,NULL FROM seq",
+                    'legacyRun001',0,CASE WHEN i>?1 THEN 'cancelled' ELSE 'pending' END,1,NULL,NULL FROM seq
+             UNION ALL SELECT 's','legacyThread','legacyInput1',?1+2,'legacyActor1','',NULL,0,
+                    'legacyRun001',0,'consumed',1,1,NULL",
             [i64::from(PENDING_CHAT_QUEUE_LIMIT)],
         ).unwrap();
 
         let cancellation = Cancellation::default();
-        let check = |valid, change| {
+        let check = |valid, change: &str| {
             let sqlite = revisions::sqlite(&db, &cancellation)
                 .and_then(|_| check_sqlite_chat_entries(&db, &cancellation));
             assert_eq!(sqlite.is_ok(), valid, "SQLite {change}: {sqlite:?}");
-            // Replay the same records in canonical spool order across a split.
-            let spool = Relations(BTreeMap::new()).verify(&cancellation, |keys| {
-                if keys.bits == 0 {
-                    keys.full = true;
-                    return Ok(());
-                }
-                for table in [
-                    "spaces",
-                    "revisions",
-                    "change_commands",
-                    "change_log",
-                    "chat_threads",
-                    "chat_pending_inputs",
-                ] {
-                    let mut query = db.prepare(&format!("SELECT * FROM {table}")).unwrap();
-                    let columns = query.column_count();
-                    let mut rows = query.query([]).unwrap();
-                    while let Some(row) = rows.next().unwrap() {
-                        let values = (0..columns)
-                            .map(|i| match row.get_ref(i).unwrap() {
-                                ValueRef::Null => Null,
-                                ValueRef::Integer(n) => Int(n),
-                                ValueRef::Text(s) => {
-                                    Text(std::str::from_utf8(s).unwrap().to_owned())
-                                }
-                                ValueRef::Blob(b) => Bytes(b.to_vec()),
-                                ValueRef::Real(_) => unreachable!(),
-                            })
-                            .collect::<Vec<_>>();
-                        keys.history_row(table, &values)?;
-                    }
-                }
-                Ok(())
-            });
-            assert_eq!(spool.is_ok(), valid, "PostgreSQL {change}");
+            let spool = check_chat_spool(&db, &cancellation);
+            assert_eq!(spool.is_ok(), valid, "PostgreSQL {change}: {spool:?}");
         };
         check(true, "old epoch");
+        let mutate = |change: &str, valid| {
+            db.execute_batch("SAVEPOINT change_queue").unwrap();
+            assert_eq!(db.execute(change, []).unwrap(), 1);
+            check(valid, change);
+            db.execute_batch("ROLLBACK TO change_queue; RELEASE change_queue")
+                .unwrap();
+        };
         for (change, valid) in [
             ("UPDATE chat_threads SET active_run_epoch=3", true),
             ("UPDATE chat_threads SET active_run_epoch=4", false),
@@ -1842,27 +1926,98 @@ mod tests {
             ("UPDATE chat_threads SET active_run_generation=NULL", false),
             ("UPDATE chat_threads SET active_run_id=''", false),
             (
-                "UPDATE chat_pending_inputs SET input_id='' WHERE ordinal=1",
+                "UPDATE chat_entries SET agent_run_id='legacyRun002' WHERE entry_seq=2",
+                true,
+            ),
+            (
+                "UPDATE chat_entries SET human_origin=NULL WHERE entry_seq=2",
+                true,
+            ),
+            (
+                "UPDATE chat_entries SET human_origin=0 WHERE entry_seq=2",
                 false,
             ),
             (
-                "UPDATE chat_pending_inputs SET author_id='' WHERE ordinal=1",
+                "UPDATE chat_entries SET kind='model' WHERE entry_seq=2",
                 false,
             ),
             (
-                "UPDATE chat_pending_inputs SET in_flight_run_id='' WHERE ordinal=1",
+                "UPDATE chat_entries SET kind='model',human_origin=0 WHERE entry_seq=1",
                 false,
             ),
             (
-                "UPDATE chat_pending_inputs SET status='pending' WHERE status='cancelled'",
+                "UPDATE chat_entries SET kind='redacted',inline_text=NULL,redacted_at_seq=3 WHERE entry_seq=1",
+                true,
+            ),
+            (
+                "UPDATE chat_entries SET kind='redacted',inline_text=NULL,redacted_at_seq=3,human_origin=0 WHERE entry_seq=1",
                 false,
             ),
         ] {
-            db.execute_batch("SAVEPOINT change_queue").unwrap();
-            assert_eq!(db.execute(change, []).unwrap(), 1);
-            check(valid, change);
-            db.execute_batch("ROLLBACK TO change_queue; RELEASE change_queue")
-                .unwrap();
+            mutate(change, valid);
+        }
+        for (row, fields, valid) in [
+            ("ordinal=1", "input_id=''", false),
+            ("ordinal=1", "author_id=''", false),
+            ("ordinal=1", "in_flight_run_id=''", false),
+            ("status='cancelled'", "status='pending'", false),
+            ("ordinal=1", "queued_base_leaf_seq=1", true),
+            ("ordinal=1", "queued_base_leaf_seq=2", true),
+            ("ordinal=1", "queued_base_leaf_seq=3", false),
+            (
+                "ordinal=1",
+                "queued_base_leaf_seq=3,in_flight_run_id='legacyRun002'",
+                false,
+            ),
+            ("ordinal=1", "ordinal=9223372036854775807", false),
+            ("ordinal=1", "enqueued_seq=x'01'", false),
+            ("ordinal=1", "consumed_entry_seq=2", false),
+            ("ordinal=1", "cancelled_by_run_id='legacyRun002'", false),
+            (
+                "status='cancelled'",
+                "cancelled_by_run_id='legacyRun002'",
+                true,
+            ),
+            (
+                "status='cancelled'",
+                "input_id='',cancelled_by_run_id='legacyRun002'",
+                false,
+            ),
+            ("status='cancelled'", "cancelled_by_run_id=''", false),
+            ("status='cancelled'", "inline_text='retained'", false),
+            (
+                "status='cancelled'",
+                "inline_text=NULL,payload_blake3=zeroblob(32)",
+                false,
+            ),
+            ("status='cancelled'", "queued_base_leaf_seq=3", false),
+            ("status='cancelled'", "consumed_entry_seq=2", false),
+            (
+                "status='cancelled'",
+                "status='consumed',consumed_entry_seq=1",
+                false,
+            ),
+            ("status='consumed'", "consumed_entry_seq=NULL", false),
+            ("status='consumed'", "consumed_entry_seq=2", false),
+            ("status='consumed'", "consumed_entry_seq=3", false),
+            ("status='consumed'", "queued_base_leaf_seq=1", false),
+            ("status='consumed'", "author_id='legacyActor2'", false),
+            ("status='consumed'", "inline_text='retained'", false),
+            (
+                "status='consumed'",
+                "inline_text=NULL,payload_blake3=zeroblob(32)",
+                false,
+            ),
+            (
+                "status='consumed'",
+                "cancelled_by_run_id='legacyRun002'",
+                false,
+            ),
+        ] {
+            mutate(
+                &format!("UPDATE chat_pending_inputs SET {fields} WHERE {row}"),
+                valid,
+            );
         }
     }
 

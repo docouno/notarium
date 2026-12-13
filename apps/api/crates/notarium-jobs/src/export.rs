@@ -27,7 +27,10 @@ use serde::Serialize;
 use tokio::sync::mpsc;
 use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
-use crate::{ArchiveJobs, JobExecution, import::check_cancelled, worker::command_budget};
+use crate::{
+    ArchiveJobs, JobExecution, artifacts::ScratchDirectory, import::check_cancelled,
+    worker::command_budget,
+};
 
 const MAX_EXPORT_BYTES: u64 = 32 * 1024 * 1024 * 1024;
 
@@ -78,7 +81,9 @@ impl ArchiveJobs {
             }
         };
         let result = tokio::select! {
-            object = self.write_export(job, &ctx.budget, &source, entries) => object,
+            object = self.artifacts.with_scratch(job.io(), |scratch| {
+                self.write_export(job, &ctx.budget, &source, entries, scratch)
+            }) => object,
             failed = monitor => failed,
         };
         let seq = cut.seq;
@@ -99,19 +104,17 @@ impl ArchiveJobs {
         budget: &CallBudget,
         source: &ExportSource,
         entries: Vec<ExportEntry>,
+        scratch: Arc<ScratchDirectory>,
     ) -> Result<StoredExport, PortError> {
-        let artifacts = self.artifacts.clone();
         // Start CAS transfers only once the ZIP worker can drain the channel.
         // All files share one slot. The writer and the next slot each hold
         // at most 256 KiB of raw chat payload, regardless of JSON escaping.
         let (ready, started) = tokio::sync::oneshot::channel();
-        let writer = job.blocking(move |cancel| {
-            let scratch = artifacts.scratch()?;
-            let file = scratch.open_new("export.zip")?;
+        let writer = scratch.run(job.io(), move |dir, cancel| {
+            let file = dir.open_new("export.zip")?;
             let (commands, receiver) = mpsc::channel(1);
             ready.send(commands).map_err(|_| cancelled())?;
-            write_zip(file, receiver, cancel)?;
-            Ok(scratch)
+            write_zip(file, receiver, cancel)
         });
         let producer = async {
             let commands = started.await.map_err(|_| cancelled())?;
@@ -123,7 +126,7 @@ impl ArchiveJobs {
             }
         };
         let (produced, written) = tokio::join!(producer, writer);
-        let scratch = written?;
+        written?;
         let chat_taint_mask = produced?;
         let object = self
             .seal_attempt(

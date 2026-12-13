@@ -570,8 +570,8 @@ async fn exercise_local_archive_worker(entries: usize) {
             Err(PortError::Domain(DomainError::AccessDenied))
         ));
         assert_eq!(input.position(), 0);
+        Box::pin(source_upload_admission_precedes_read(&jobs, &ctx, root)).await;
         stage_import_shares_the_upload_deadline(&jobs, &ctx, &clock, root).await;
-        Box::pin(source_upload_admission_precedes_read(&jobs, &ctx)).await;
         Box::pin(check_pinned_source_cleanup(&jobs, &store, &ctx, root)).await;
     }
     let stop = Cancellation::default();
@@ -1900,28 +1900,72 @@ async fn check_imported_lifecycle_boundary(
     }
 }
 
-async fn source_upload_admission_precedes_read(jobs: &ArchiveJobs, ctx: &SpaceContext) {
+async fn source_upload_admission_precedes_read(
+    jobs: &Arc<ArchiveJobs>,
+    ctx: &SpaceContext,
+    root: &DataRoot,
+) {
     use tokio::io::AsyncWriteExt;
 
-    let (mut first, first_input) = tokio::io::duplex(1);
-    let (mut second, second_input) = tokio::io::duplex(1);
-    tokio::select! {
-        result = jobs.stage_import(ctx.clone(), first_input) => panic!("first ended early: {result:?}"),
-        result = jobs.stage_import(ctx.clone(), second_input) => panic!("second ended early: {result:?}"),
-        () = async {
-            // Writing two bytes to each one-byte pipe proves both readers
-            // hold admission. Keep both pipes open until the third returns.
-            first.write_all(b"ab").await.unwrap();
-            second.write_all(b"ab").await.unwrap();
-            let mut third = Cursor::new(b"private".as_slice());
-            assert!(matches!(
-                jobs.stage_import(ctx.clone(), &mut third).await,
-                Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
-                    if diagnostic.reason == ValidationReason::BudgetExceeded
-            ));
-            assert_eq!(third.position(), 0);
-        } => {}
+    let work = root.root().join("staging/archives/work");
+    // The completed exports must already have released their scratch files.
+    assert_eq!(std::fs::read_dir(&work).unwrap().count(), 0);
+    let (dropped, cancelled) = tokio::sync::oneshot::channel();
+    let (release, stalled) = std::sync::mpsc::channel();
+    let uploads = tokio::task::spawn_blocking({
+        let jobs = jobs.clone();
+        let ctx = ctx.clone();
+        let work = work.clone();
+        move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .max_blocking_threads(1)
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let (mut first, first_input) = tokio::io::duplex(1);
+                let (mut second, second_input) = tokio::io::duplex(1);
+                let mut blocking = tokio::task::JoinSet::new();
+                tokio::select! {
+                    result = jobs.stage_import(ctx.clone(), first_input) => panic!("first ended early: {result:?}"),
+                    result = jobs.stage_import(ctx.clone(), second_input) => panic!("second ended early: {result:?}"),
+                    () = async {
+                        while std::fs::read_dir(&work).unwrap()
+                            .filter(|entry| entry.as_ref().unwrap().path().join("source.zip").exists())
+                            .count() < 2 {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                        blocking.spawn_blocking(move || {
+                            stalled.recv_timeout(Duration::from_secs(15)).unwrap()
+                        });
+                        // The second byte fits only after the first read has queued a write.
+                        first.write_all(b"ab").await.unwrap();
+                        second.write_all(b"ab").await.unwrap();
+                    } => (),
+                };
+                dropped.send(()).unwrap();
+                blocking.join_all().await;
+            });
+        }
+    });
+    cancelled.await.unwrap();
+    let mut third = Cursor::new(b"private".as_slice());
+    assert!(matches!(
+        jobs.stage_import(ctx.clone(), &mut third).await,
+        Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+            if diagnostic.reason == ValidationReason::BudgetExceeded
+    ));
+    assert_eq!(third.position(), 0);
+    assert_eq!(std::fs::read_dir(&work).unwrap().count(), 2);
+    for entry in std::fs::read_dir(&work).unwrap() {
+        let lock = std::fs::File::open(entry.unwrap().path().join(".owner")).unwrap();
+        assert!(matches!(
+            lock.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
     }
+    release.send(()).unwrap();
+    uploads.await.unwrap();
 }
 
 async fn stage_import_shares_the_upload_deadline(

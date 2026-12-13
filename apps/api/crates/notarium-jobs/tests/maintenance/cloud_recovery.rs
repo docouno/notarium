@@ -274,6 +274,21 @@ pub(super) async fn exercise(
         .execute(&mut db)
         .await
         .unwrap();
+    // The rows remain readable, but the table would be cleared on crash recovery.
+    sqlx::query("ALTER TABLE v1_control.control_operations SET UNLOGGED")
+        .execute(&mut db)
+        .await
+        .unwrap();
+    assert!(matches!(
+        retry().await,
+        Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+            if diagnostic.reason == ValidationReason::InvalidState
+    ));
+    assert_eq!(pending(&mut db, true).await, histories);
+    sqlx::query("ALTER TABLE v1_control.control_operations SET LOGGED")
+        .execute(&mut db)
+        .await
+        .unwrap();
     assert_eq!(retry().await.unwrap().histories, histories);
 
     Box::pin(reject_invalid_receipts(
