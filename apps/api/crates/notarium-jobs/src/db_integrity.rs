@@ -3,7 +3,8 @@
 
 mod branches;
 pub(crate) mod chat;
-pub(crate) mod control;
+mod control;
+mod control_agents;
 mod egress;
 mod revisions;
 
@@ -1008,6 +1009,7 @@ impl Relations {
                 references: BTreeMap::new(),
                 retained: 0,
                 history: revisions::Histories::default(),
+                agents: control_agents::AgentLinks::default(),
                 branches: branches::Branches::default(),
                 replay: false,
                 full: false,
@@ -1067,6 +1069,7 @@ pub(crate) struct Partition<'a> {
     references: BTreeMap<[u8; 32], BlobReferences>,
     retained: usize,
     history: revisions::Histories,
+    agents: control_agents::AgentLinks,
     branches: branches::Branches,
     replay: bool,
     full: bool,
@@ -1106,7 +1109,11 @@ struct PublicationParts {
 
 impl Partition<'_> {
     fn key_count(&self) -> usize {
-        self.keys.len() + self.references.len() + self.history.len() + self.branches.pending()
+        self.keys.len()
+            + self.references.len()
+            + self.history.len()
+            + self.branches.pending()
+            + self.agents.len()
     }
 
     fn note_unique(&mut self, index: &IndexRule, values: &[ValueRef<'_>]) {
@@ -1602,7 +1609,6 @@ impl Partition<'_> {
     }
 
     pub(crate) fn control(&mut self, row: &TargetRecord) -> Result<(), PortError> {
-        self.control_links(row)?;
         self.record(row.table().name(), |name, digest| {
             Ok(value_key(target_value(row.relational_value(name)?), digest))
         })

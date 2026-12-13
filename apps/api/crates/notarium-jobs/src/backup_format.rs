@@ -2,7 +2,6 @@ use std::{
     fs::{self, File},
     io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
-    sync::Arc,
 };
 
 use cap_std::{ambient_authority, fs::Dir};
@@ -111,8 +110,10 @@ impl CasRecord {
     }
 }
 
-#[derive(Clone)]
-pub(crate) struct WorkDirectory(Arc<ScratchDirectory>);
+pub(crate) struct WorkDirectory {
+    scratch: ScratchDirectory,
+    destination: PathBuf,
+}
 
 impl WorkDirectory {
     pub(crate) fn sibling(
@@ -120,6 +121,10 @@ impl WorkDirectory {
         installation: &InstallationId,
         cancellation: &Cancellation,
     ) -> Result<Self, PortError> {
+        check_cancelled(cancellation)?;
+        if destination.file_name().is_none() || fs::symlink_metadata(destination).is_ok() {
+            return Err(invalid(ValidationReason::InvalidPathComponent));
+        }
         let parent = destination
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -128,22 +133,23 @@ impl WorkDirectory {
         let parent_dir = Dir::open_ambient_dir(parent, ambient_authority()).map_err(io_error)?;
         let work = child_dir(&parent_dir, &name, true)?;
         ScratchDirectory::reap(&work, cancellation, std::time::Duration::ZERO)?;
-        Ok(Self(Arc::new(ScratchDirectory::create_in(
-            &work,
-            &parent.join(name),
-        )?)))
+        Ok(Self {
+            scratch: ScratchDirectory::create_in(&work, &parent.join(name))?,
+            destination: destination.to_owned(),
+        })
     }
 
     pub(crate) fn path(&self, name: &'static str) -> PathBuf {
-        self.0.file(name)
+        self.scratch.file(name)
     }
 
-    pub(crate) fn publish(&self, name: &'static str, destination: &Path) -> Result<(), PortError> {
-        let parent = destination
+    pub(crate) fn publish(&self) -> Result<(), PortError> {
+        let parent = self
+            .destination
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
-        fs::hard_link(self.path(name), destination).map_err(io_error)?;
+        fs::hard_link(self.path("backup.zip"), &self.destination).map_err(io_error)?;
         File::open(parent)
             .and_then(|dir| dir.sync_all())
             .map_err(|err| {

@@ -279,7 +279,17 @@ fn check_s3_frame_bounds(compressed_len: usize) -> Result<(), PortError> {
     Ok(())
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static BEFORE_ZSTD_ENCODE: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+}
+
 pub fn encode_zstd_level3(raw: &[u8]) -> Result<Vec<u8>, PortError> {
+    #[cfg(test)]
+    if let Some(pause) = BEFORE_ZSTD_ENCODE.take() {
+        pause();
+    }
     thread_local! {
         static ZSTD_ENC: std::cell::RefCell<Option<zstd::bulk::Compressor<'static>>> =
             const { std::cell::RefCell::new(None) };
@@ -2020,12 +2030,15 @@ impl crate::CanonicalStore {
                     internal_not_committed("missing_local_frame", "local frame not prepared")
                 })?);
                 let pub_id = new_prefixed_hex_id("pub_")?;
+                // Import can drop a whole group before admission. Keep those
+                // tickets in memory so only the writer owns temporary files.
                 let presync_in_phase1 = comp_size <= 64 * 1024
                     && self
                         .inner
                         .writer_coord
                         .get()
-                        .is_some_and(|w| w.active_sqlite_ops_count() >= 32);
+                        .is_some_and(|w| w.active_sqlite_ops_count() >= 32)
+                    && crate::runtime::IMPORT_BLOCKING.try_with(|_| ()).is_err();
 
                 let deferred = if presync_in_phase1 {
                     let local_cl = Arc::clone(local);

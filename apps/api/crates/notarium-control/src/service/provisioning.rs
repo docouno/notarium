@@ -1,7 +1,7 @@
 use super::{
     AuthenticationMode, ControlService,
     authority::*,
-    commands::{Command, SavedResult},
+    commands::{Command, CommandBinding, SavedResult},
     passwords::normalize_account,
     spaces::valid_space_name,
 };
@@ -90,13 +90,9 @@ pub(super) struct PendingSpace {
 }
 impl ControlOperationsRow {
     pub(crate) fn validate_operation(&self) -> Result<(), PortError> {
-        self.operation_receipt().map(|_| ())
-    }
-
-    fn operation_receipt(&self) -> Result<Option<SpaceReceipt>, PortError> {
         match self.kind.as_str() {
-            "create-space" => self.decode_creation().map(|(_, receipt)| receipt),
-            "lifecycle" => self.decode_lifecycle().map(|(_, receipt)| receipt),
+            "create-space" => self.decode_creation().map(|_| ()),
+            "lifecycle" => self.decode_lifecycle().map(|_| ()),
             _ => Err(invalid(ValidationReason::InvalidState)),
         }
     }
@@ -209,10 +205,22 @@ impl ControlOperationsRow {
     }
 }
 
+/// Immutable facts from a verified operation. Only a Personal Space binds
+/// the historical owner to the current account. A command may have expired.
+#[derive(Debug)]
+pub struct BackupOperationLinks {
+    pub kind: SpaceKind,
+    pub owner: PrincipalId,
+    pub command: Option<ContentDigest>,
+}
+
 impl TargetRecord {
     /// Validate one retained Control operation against the paired Canonical
     /// cut, ordered by Space ID. Backup cannot pin unfinished operations.
-    pub fn verify_backup_operation(self, histories: &[ChangeCursor]) -> Result<(), PortError> {
+    pub fn verify_backup_operation(
+        self,
+        histories: &[ChangeCursor],
+    ) -> Result<BackupOperationLinks, PortError> {
         let Self::ControlOperations {
             operation_id,
             command_key,
@@ -243,9 +251,20 @@ impl TargetRecord {
         if row.state != "committed" {
             return Err(invalid(ValidationReason::InvalidState));
         }
-        let receipt = row
-            .operation_receipt()?
-            .ok_or_else(|| invalid(ValidationReason::InvalidState))?;
+        let (receipt, owner, binding) = match row.kind.as_str() {
+            "create-space" => {
+                let (pending, receipt) = row.decode_creation()?;
+                let binding = pending.command_binding()?;
+                (receipt, pending.owner, binding)
+            }
+            "lifecycle" => {
+                let (pending, receipt) = row.decode_lifecycle()?;
+                let binding = pending.command_binding()?;
+                (receipt, pending.owner, Some(binding))
+            }
+            _ => return Err(invalid(ValidationReason::InvalidState)),
+        };
+        let receipt = receipt.ok_or_else(|| invalid(ValidationReason::InvalidState))?;
         let index = histories
             .binary_search_by(|cursor| cursor.scope.space_id.cmp(&receipt.1.space_id))
             .map_err(|_| invalid(ValidationReason::InvalidCutoff))?;
@@ -255,7 +274,14 @@ impl TargetRecord {
         if row.kind == "create-space" {
             cursor.scope.check(&receipt.1)?;
         }
-        receipt.check_cut(cursor)
+        receipt.check_cut(cursor)?;
+        Ok(BackupOperationLinks {
+            kind: receipt.0.kind,
+            owner,
+            command: binding
+                .map(|value| value.digest(&row.operation_id))
+                .transpose()?,
+        })
     }
 }
 
@@ -301,26 +327,30 @@ impl PendingSpace {
         }
     }
 
-    pub(super) fn check_command(
-        &self,
-        row: &ControlCommandsRow,
-        space: &SpaceId,
-        account: Option<&PrincipalId>,
-    ) -> Result<(), PortError> {
-        let matches = match (self.kind, account) {
-            (SpaceKind::Personal, Some(owner)) => self.identity() == identity(owner, space),
-            (SpaceKind::Shared, None) => Command::new(
-                self.identity(),
-                "create-space",
-                (&self.space, self.kind, &self.name),
-            )?
-            .matches(row),
-            _ => false,
-        };
-        if !matches || self.space != *space {
-            return Err(invalid(ValidationReason::InvalidState));
+    pub(super) fn command_binding(&self) -> Result<Option<CommandBinding>, PortError> {
+        match self.kind {
+            SpaceKind::Personal => {
+                if self.identity() != identity(&self.owner, &self.space) {
+                    return Err(invalid(ValidationReason::InvalidState));
+                }
+                Ok(Some(CommandBinding::Personal(
+                    self.owner.clone(),
+                    self.space.clone(),
+                )))
+            }
+            SpaceKind::Shared => {
+                let command = Command::new(
+                    self.identity(),
+                    "create-space",
+                    (&self.space, self.kind, &self.name),
+                )?;
+                Ok(Some(CommandBinding::Shared(
+                    command.into(),
+                    self.space.clone(),
+                )))
+            }
+            SpaceKind::Instance => Ok(None),
         }
-        Ok(())
     }
 }
 

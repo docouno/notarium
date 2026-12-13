@@ -22,6 +22,7 @@ use sqlx::{
     postgres::{PgConnectOptions, PgPoolOptions},
     sqlite::{SqliteConnectOptions, SqlitePoolOptions, SqliteSynchronous},
 };
+pub use state_validation::ScheduleRunGuard;
 use std::{path::PathBuf, sync::Arc, time::Duration};
 pub use target::{
     TARGET_SCHEMA_VERSION, TargetPage, TargetPosition, TargetRecord, TargetTable, TargetValue,

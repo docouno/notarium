@@ -75,6 +75,162 @@ async fn archive_space(store: &CanonicalStore, seed: u8) -> (PrincipalId, Histor
 }
 
 #[tokio::test]
+async fn pg_note_save_survives_concurrent_export_hold_release() {
+    use sqlx::Connection;
+
+    async fn waiter(conn: &mut sqlx::PgConnection, blocker: i32) -> i32 {
+        loop {
+            if let Some(pid) = sqlx::query_scalar(
+                "SELECT pid FROM pg_locks WHERE NOT granted AND $1=ANY(pg_blocking_pids(pid))",
+            )
+            .bind(blocker)
+            .fetch_optional(&mut *conn)
+            .await
+            .unwrap()
+            {
+                return pid;
+            }
+            tokio::task::yield_now().await;
+        }
+    }
+
+    let fixtures = StorageTestFixtures::load_required();
+    let schema = fixtures.fresh_pg_schema();
+    let config = fixtures
+        .open_pg_s3_config(sample_installation_id(242), &schema)
+        .await;
+    let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
+    let (owner, scope) = archive_space(&store, 242).await;
+    let ctx = || owner_ctx(&scope, owner.clone());
+    let first = sample_note_id(1);
+    let second = sample_note_id(2);
+    let before = "# Before\n";
+    for (note, slug) in [(&first, "first"), (&second, "second")] {
+        store
+            .create_note(
+                ctx(),
+                next_mutation(
+                    &scope,
+                    &owner,
+                    CreateNote {
+                        folder_page: false,
+                        note: note.clone(),
+                        parent: None,
+                        slug: slug.into(),
+                        class: DocClass::UserDoc,
+                        carrier: before.into(),
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+    }
+    store
+        .create_job(
+            ctx(),
+            next_mutation(
+                &scope,
+                &owner,
+                ContentJobKind::ExportSpace { encrypted: false },
+            ),
+        )
+        .await
+        .unwrap();
+    let claim = store
+        .claim_next_job(&make_budget(), &scope, "export", Duration::from_secs(30))
+        .await
+        .unwrap()
+        .unwrap();
+    let cut = store
+        .capture_archive_export_paged(&ctx(), &claim, async { Ok(()) })
+        .await
+        .unwrap();
+    let plan = patch::plan(
+        before,
+        frontmatter::analyze(before, DocClass::UserDoc)
+            .unwrap()
+            .carrier
+            .body,
+        vec![(
+            CarrierEditOrigin::Body,
+            ByteSpan::new(before.len(), before.len()).unwrap(),
+            "Saved.\n".into(),
+        )],
+    )
+    .unwrap();
+    let edit = |note| {
+        store.edit_note(
+            ctx(),
+            next_mutation(
+                &scope,
+                &owner,
+                EditNote {
+                    note,
+                    plan: plan.clone(),
+                },
+            ),
+        )
+    };
+    edit(first.clone()).await.unwrap();
+
+    // Lock the first shadow so the real release stalls in ON DELETE CASCADE
+    // after deleting the cut. The second note has no shadow yet.
+    let mut observer = fixtures.open_raw_pg().await;
+    let mut barrier = observer.begin().await.unwrap();
+    let blocker = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT pg_backend_pid() FROM {schema}.archive_export_shadows
+         WHERE backup_id=$1 AND entity_kind='note' AND entity_id=$2 FOR UPDATE"
+    )))
+    .bind(cut.hold_id.as_str())
+    .bind(first.as_str())
+    .fetch_one(&mut *barrier)
+    .await
+    .unwrap();
+    let release = cut.release();
+    tokio::pin!(release);
+    let releasing = tokio::select! {
+        result = &mut release => panic!("release bypassed the locked shadow: {result:?}"),
+        pid = waiter(&mut barrier, blocker) => pid,
+    };
+    let mut save = edit(second.clone());
+    tokio::select! {
+        result = &mut release => panic!("release ended before the save: {result:?}"),
+        _ = &mut save => panic!("save did not wait for the pending release"),
+        _ = waiter(&mut barrier, releasing) => {},
+    }
+    barrier.rollback().await.unwrap();
+    release.await.unwrap();
+    save.await.unwrap();
+
+    let saved = store
+        .get_note(
+            ctx(),
+            GetNote {
+                note: second,
+                revision: None,
+                causal: CausalBasis::Exact(ReceiptSet::default()),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        saved.document.explicit_read(ctx().auth()).unwrap(),
+        "# Before\nSaved.\n"
+    );
+    let retained: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT EXISTS(SELECT FROM {schema}.backup_holds)
+             OR EXISTS(SELECT FROM {schema}.archive_export_cuts)
+             OR EXISTS(SELECT FROM {schema}.archive_export_shadows)"
+    )))
+    .fetch_one(&mut observer)
+    .await
+    .unwrap();
+    assert!(!retained);
+    runtime.shutdown().await.unwrap();
+    fixtures.drop_pg_schema(&schema).await;
+}
+
+#[tokio::test]
 async fn unsealed_source_deadline_includes_the_writer_wait() {
     use tokio::time::Instant;
 

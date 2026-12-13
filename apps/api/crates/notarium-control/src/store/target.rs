@@ -237,6 +237,31 @@ macro_rules! target_tables {
                     $(Self::$variant => $table_str,)+
                 }
             }
+
+            /// Visit a verified SQLite snapshot using the same typed columns
+            /// and per-record rules as the logical Control backup stream.
+            pub fn visit_sqlite_snapshot(
+                self,
+                db: &rusqlite::Connection,
+                mut visit: impl FnMut(TargetRecord) -> Result<(), PortError>,
+            ) -> Result<(), PortError> {
+                let bad_row = |_: rusqlite::Error| invalid(ValidationReason::InvalidArchive);
+                let sql = match self {
+                    $(Self::$variant => concat!("SELECT ", $cols_sql, " FROM ", $table_str),)+
+                };
+                let mut statement = db.prepare(sql).map_err(bad_row)?;
+                let mut rows = statement.query([]).map_err(bad_row)?;
+                while let Some(row) = rows.next().map_err(bad_row)? {
+                    let record = match self {
+                        $(Self::$variant => TargetRecord::$variant {
+                            $($col: row.get(stringify!($col)).map_err(bad_row)?,)+
+                        },)+
+                    };
+                    record.validate()?;
+                    visit(record)?;
+                }
+                Ok(())
+            }
         }
 
         #[derive(Clone, Serialize, Deserialize)]

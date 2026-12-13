@@ -146,8 +146,7 @@ impl CanonicalStore {
         output: &mpsc::Sender<Bytes>,
         parent: &Cancellation,
     ) -> Result<u64, PortError> {
-        // A dropped request must also release a blocking sender waiting on a
-        // full channel, including its local CAS shutdown gate.
+        // A dropped request must also stop a decode already running on the executor.
         let cancellation = parent.child();
         let _cancel = crate::backup::CancelOnDrop(cancellation.clone());
         let HeldPublication {
@@ -160,12 +159,9 @@ impl CanonicalStore {
             BlobBackendDriver::Local(store) => {
                 let store = Arc::clone(store);
                 let space = scope.space_id.clone();
-                let output = output.clone();
                 let guard = super::acquire_local_cas_read_gate(&store.op_gate()).await?;
-                self.inner
-                    .backup_executor
-                    .spawn_blocking(move || {
-                        let _guard = guard;
+                self.send_frame(
+                    move || {
                         let LocalBlobOpenOutcome::Opened(file, len) =
                             store.open_compressed(&space, &publication)?
                         else {
@@ -174,15 +170,19 @@ impl CanonicalStore {
                         if len != compressed {
                             return Err(invalid_digest());
                         }
-                        let mut full = blake3::Hasher::new();
-                        send_frame(file, raw, digest, &mut full, &output, &cancellation)?;
-                        Ok(raw)
-                    })
-                    .await
-                    .map_err(copy_join_error)?
+                        Ok((file, guard))
+                    },
+                    raw,
+                    digest,
+                    Box::new(blake3::Hasher::new()),
+                    output,
+                    &cancellation,
+                )
+                .await?;
+                Ok(raw)
             }
             BlobBackendDriver::S3(store) => {
-                let mut full = blake3::Hasher::new();
+                let mut full = Box::new(blake3::Hasher::new());
                 let mut sizes = (0_u64, 0_u64);
                 for (part, version) in parts {
                     let bounds = zstd::zstd_safe::compress_bound(S3_MAX_RAW_CHUNK_BYTES) as u64;
@@ -235,30 +235,62 @@ impl CanonicalStore {
                         return Err(invalid_digest());
                     }
                     full = self
-                        .inner
-                        .backup_executor
-                        .spawn_blocking({
-                            let output = output.clone();
-                            let cancellation = cancellation.clone();
-                            move || {
-                                send_frame(
-                                    Cursor::new(response.body),
-                                    part.raw_size,
-                                    part.part_blake3,
-                                    &mut full,
-                                    &output,
-                                    &cancellation,
-                                )?;
-                                Ok::<_, PortError>(full)
-                            }
-                        })
-                        .await
-                        .map_err(copy_join_error)??;
+                        .send_frame(
+                            move || Ok((Cursor::new(response.body), ())),
+                            part.raw_size,
+                            part.part_blake3,
+                            full,
+                            output,
+                            &cancellation,
+                        )
+                        .await?;
                 }
                 if sizes != (raw, compressed) || full.finalize().as_bytes() != digest.as_bytes() {
                     return Err(invalid_digest());
                 }
                 Ok(raw)
+            }
+        }
+    }
+
+    async fn send_frame<R: Read + Send + 'static, G: Send + 'static>(
+        &self,
+        open: impl FnOnce() -> Result<(R, G), PortError> + Send + 'static,
+        raw_size: u64,
+        digest: ContentDigest,
+        full: Box<blake3::Hasher>,
+        output: &mpsc::Sender<Bytes>,
+        cancellation: &Cancellation,
+    ) -> Result<Box<blake3::Hasher>, PortError> {
+        let executor = &self.inner.backup_executor;
+        let output = output.clone();
+        let cancellation = cancellation.clone();
+        let mut task = executor.spawn_blocking(move || {
+            let (compressed, guard) = open()?;
+            let mut decoder = zstd::stream::read::Decoder::new(compressed).map_err(stream_io)?;
+            decoder.window_log_max(23).map_err(stream_io)?;
+            Box::new(Frame {
+                decoder,
+                _guard: guard,
+                raw_size,
+                digest,
+                sent: 0,
+                part: blake3::Hasher::new(),
+                full,
+                output,
+                cancellation,
+            })
+            .send_available()
+        });
+        loop {
+            match task.await.map_err(copy_join_error)?? {
+                FrameProgress::Complete(full) => return Ok(full),
+                FrameProgress::Pending(frame, bytes) => {
+                    // Keep the decoder and local CAS gate across backpressure, but
+                    // leave the blocking executor free for interactive reads and WAL.
+                    frame.output.send(bytes).await.map_err(|_| cancelled())?;
+                    task = executor.spawn_blocking(move || frame.send_available());
+                }
             }
         }
     }
@@ -311,50 +343,56 @@ async fn held_publication(
     ))
 }
 
-fn send_frame(
-    compressed: impl Read,
+struct Frame<R, G> {
+    decoder: R,
+    _guard: G,
     raw_size: u64,
     digest: ContentDigest,
-    full: &mut blake3::Hasher,
-    output: &mpsc::Sender<Bytes>,
-    cancellation: &Cancellation,
-) -> Result<(), PortError> {
-    let mut decoder = zstd::stream::read::Decoder::new(compressed).map_err(stream_io)?;
-    decoder.window_log_max(23).map_err(stream_io)?;
-    let mut part = blake3::Hasher::new();
-    let mut sent = 0_u64;
-    let mut buffer = [0; COPY_BUFFER];
-    loop {
-        if cancellation.is_cancelled() {
-            return Err(cancelled());
-        }
-        let read = decoder.read(&mut buffer).map_err(stream_io)?;
-        if read == 0 {
-            break;
-        }
-        sent = sent
-            .checked_add(read as u64)
-            .filter(|value| *value <= raw_size)
-            .ok_or_else(invalid_digest)?;
-        let bytes = &buffer[..read];
-        part.update(bytes);
-        full.update(bytes);
-        let mut owned = Bytes::copy_from_slice(bytes);
+    sent: u64,
+    part: blake3::Hasher,
+    full: Box<blake3::Hasher>,
+    output: mpsc::Sender<Bytes>,
+    cancellation: Cancellation,
+}
+
+enum FrameProgress<F> {
+    Complete(Box<blake3::Hasher>),
+    Pending(Box<F>, Bytes),
+}
+
+impl<R: Read, G> Frame<R, G> {
+    fn send_available(mut self: Box<Self>) -> Result<FrameProgress<Self>, PortError> {
+        let mut buffer = [0; COPY_BUFFER];
         loop {
-            match output.try_send(owned) {
-                Ok(()) => break,
-                Err(mpsc::error::TrySendError::Full(bytes)) if !cancellation.is_cancelled() => {
-                    owned = bytes;
-                    std::thread::sleep(Duration::from_micros(250));
+            if self.cancellation.is_cancelled() {
+                return Err(cancelled());
+            }
+            let read = self.decoder.read(&mut buffer).map_err(stream_io)?;
+            if read == 0 {
+                if self.sent != self.raw_size
+                    || self.part.finalize().as_bytes() != self.digest.as_bytes()
+                {
+                    return Err(invalid_digest());
                 }
-                Err(_) => return Err(cancelled()),
+                return Ok(FrameProgress::Complete(self.full));
+            }
+            self.sent = self
+                .sent
+                .checked_add(read as u64)
+                .filter(|value| *value <= self.raw_size)
+                .ok_or_else(invalid_digest)?;
+            let bytes = &buffer[..read];
+            self.part.update(bytes);
+            self.full.update(bytes);
+            match self.output.try_send(Bytes::copy_from_slice(bytes)) {
+                Ok(()) => (),
+                Err(mpsc::error::TrySendError::Full(bytes)) => {
+                    return Ok(FrameProgress::Pending(self, bytes));
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => return Err(cancelled()),
             }
         }
     }
-    if sent != raw_size || part.finalize().as_bytes() != digest.as_bytes() {
-        return Err(invalid_digest());
-    }
-    Ok(())
 }
 
 fn copy_join_error(err: tokio::task::JoinError) -> PortError {

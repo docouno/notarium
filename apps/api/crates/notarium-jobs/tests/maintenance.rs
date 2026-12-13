@@ -536,6 +536,7 @@ async fn bootstrap_spaces(canonical: &CanonicalStore, control: &ControlStore) ->
         CancellationRegistry,
         service::{AuthenticationMode, ControlConfig, ControlService, SystemClock},
     };
+    use notarium_core::receipt::AccountCommandIdentity;
     use std::sync::Arc;
 
     let service = ControlService::open(
@@ -555,7 +556,7 @@ async fn bootstrap_spaces(canonical: &CanonicalStore, control: &ControlStore) ->
     )
     .await
     .unwrap();
-    service
+    let account = service
         .bootstrap(
             EmptyRootAuthorization::from_classification(
                 canonical.installation_id().clone(),
@@ -575,10 +576,69 @@ async fn bootstrap_spaces(canonical: &CanonicalStore, control: &ControlStore) ->
         )
         .await
         .unwrap()
-        .account
-        .personal_space
-        .unwrap()
+        .account;
+    let auth = service
+        .trusted_none(
+            PerimeterAttestation::attest_checked().with_human_management(),
+            budget(),
+        )
+        .await
+        .unwrap();
+    service
+        .create_space(
+            AccountContext::new(auth, budget()),
+            AccountMutation {
+                identity: AccountCommandIdentity {
+                    actor: account.id.clone(),
+                    owner: account.id,
+                    key: CommandKey::from_bytes(codec::ordered_id_16().unwrap()),
+                    hash: ContentDigest::from_bytes([0; 32]),
+                    expected: account.revision,
+                },
+                input: CreateSpace {
+                    id: SpaceId::from_bytes(codec::ordered_id_16().unwrap()),
+                    kind: SpaceKind::Shared,
+                    name: "Shared".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    account.personal_space.unwrap()
 }
+
+// Both profiles use the same one-account fixture. Keep each fault independent
+// and restore the exact live rows before testing the next relationship.
+const SAVE_CREATION_ROWS: &str = "
+    CREATE TEMP TABLE saved_owner AS SELECT personal_space_id FROM users;
+    CREATE TEMP TABLE saved_member AS SELECT * FROM space_members
+        WHERE space_id IN (SELECT personal_space_id FROM users);
+    CREATE TEMP TABLE saved_command AS SELECT * FROM control_commands WHERE target='create-space';
+    CREATE TEMP TABLE saved_operation AS SELECT * FROM control_operations
+        WHERE operation_id IN (SELECT operation_id FROM saved_command)";
+const CREATION_FAULTS: [(&str, &str); 4] = [
+    (
+        "DELETE FROM space_members WHERE space_id IN (SELECT personal_space_id FROM users)",
+        "INSERT INTO space_members SELECT * FROM saved_member",
+    ),
+    (
+        "UPDATE users SET personal_space_id=NULL WHERE personal_space_id IS NOT NULL",
+        "UPDATE users SET personal_space_id=(SELECT personal_space_id FROM saved_owner)",
+    ),
+    (
+        // The operation payload digest is valid but does not bind the command request.
+        "UPDATE control_commands SET request_hash=(SELECT payload_hash FROM control_operations
+             WHERE operation_id=control_commands.operation_id) WHERE target='create-space'",
+        "UPDATE control_commands SET request_hash=(SELECT request_hash FROM saved_command)
+             WHERE target='create-space'",
+    ),
+    (
+        "DELETE FROM control_operations WHERE operation_id IN
+             (SELECT operation_id FROM control_commands WHERE target='create-space')",
+        "INSERT INTO control_operations SELECT * FROM saved_operation",
+    ),
+];
+const EXPIRE_CREATION_COMMAND: &str = "DELETE FROM control_commands WHERE target='create-space'";
 
 fn invalid_receipts(original: &str) -> [(String, notarium_core::error::ValidationReason); 2] {
     use notarium_core::error::ValidationReason;

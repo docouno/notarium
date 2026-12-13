@@ -1154,11 +1154,9 @@ impl CanonicalStore {
         T: Send + 'static,
         F: FnOnce() -> T + Send + 'static,
     {
-        let permit = import_blocking_permit().await?;
         let guard =
             crate::blobs::acquire_local_cas_read_gate(&self.inner.local_cas_op_gate).await?;
         tokio::task::spawn_blocking(move || {
-            let _permit = permit;
             let _guard = guard;
             f()
         })
@@ -4362,16 +4360,83 @@ mod seqlock_tests {
         }
     }
 
-    #[tokio::test]
-    async fn cancelled_import_presync_keeps_its_slot_until_the_file_operation_exits() {
-        use crate::{
-            blobs::BlobCodecTag,
-            domain::{common::CommandDeadline, notes::analyze_and_prepare_carrier_async},
+    async fn prepare_large_note(
+        codec: crate::blobs::BlobCodecTag,
+        cancellation: notarium_core::ports::Cancellation,
+    ) -> Result<(), PortError> {
+        use crate::domain::{common::CommandDeadline, notes::analyze_and_prepare_carrier_async};
+        use notarium_core::{classes::DocClass, ids::RequestId};
+
+        let budget = CallBudget {
+            request: RequestId::from_bytes([1; 16]),
+            cancellation,
+            remaining: Duration::from_secs(5),
         };
-        use notarium_core::{
-            classes::DocClass, epoch::DataRoot, ids::RequestId, ports::Cancellation,
-        };
+        analyze_and_prepare_carrier_async(
+            CommandDeadline::start(&budget, "prepare"),
+            &budget,
+            &"x".repeat(64 * 1024 + 1),
+            DocClass::UserDoc,
+            "note",
+            codec,
+            None,
+        )
+        .await
+        .map(drop)
+    }
+
+    #[test]
+    fn cancelled_import_keeps_its_slot_until_the_running_encoder_exits() {
+        use crate::blobs::{BEFORE_ZSTD_ENCODE, BlobCodecTag};
+        use notarium_core::ports::Cancellation;
         use tokio::sync::{Semaphore, oneshot};
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            // Pause only this runtime's blocking thread inside the encoder.
+            let (started, running) = oneshot::channel();
+            let (finish, release) = oneshot::channel();
+            tokio::task::spawn_blocking(move || {
+                BEFORE_ZSTD_ENCODE.set(Some(Box::new(move || {
+                    started.send(()).unwrap();
+                    let _ = release.blocking_recv();
+                })));
+            })
+            .await
+            .unwrap();
+            let pool = Arc::new(Semaphore::new(1));
+            let cancel = Cancellation::default();
+            let prepare = IMPORT_BLOCKING.scope(
+                pool.clone(),
+                prepare_large_note(BlobCodecTag::LocalZstdV1, cancel.clone()),
+            );
+            tokio::pin!(prepare);
+            tokio::select! {
+                result = &mut prepare => panic!("encoder exited before release: {result:?}"),
+                entered = running => entered.unwrap(),
+            }
+            assert_eq!(pool.available_permits(), 0);
+            cancel.cancel();
+            assert!(matches!(prepare.await, Err(PortError::Cancelled(_))));
+            assert_eq!(pool.available_permits(), 0);
+            finish.send(()).unwrap();
+            let _recovered = tokio::time::timeout(Duration::from_secs(5), pool.acquire())
+                .await
+                .unwrap()
+                .unwrap();
+        });
+    }
+
+    #[tokio::test]
+    async fn cancelled_import_before_admission_owns_no_staging_files_at_high_load() {
+        use crate::blobs::BlobCodecTag;
+        use futures_util::FutureExt;
+        use notarium_core::{epoch::DataRoot, ports::Cancellation};
+        use tokio::sync::Semaphore;
 
         let dir = TestDir::new("import-slots");
         let (store, runtime) = CanonicalRuntime::open(CanonicalConfig::local_default(
@@ -4380,66 +4445,63 @@ mod seqlock_tests {
         ))
         .await
         .unwrap();
-        let pool = Arc::new(Semaphore::new(1));
-        let (started, running) = oneshot::channel();
-        let (finish, release) = oneshot::channel();
-        let presync = tokio::spawn(IMPORT_BLOCKING.scope(pool.clone(), async move {
-            store
-                .run_local_cas_blocking("local_presync_join", move || {
-                    started.send(()).unwrap();
-                    release.blocking_recv().unwrap();
-                })
-                .await
-        }));
-        running.await.unwrap();
-        presync.abort();
-        assert!(presync.await.unwrap_err().is_cancelled());
-        assert_eq!(pool.available_permits(), 0);
-
-        let carrier = "x".repeat(64 * 1024 + 1);
-        let prepare = |codec, cancellation| {
-            let carrier = &carrier;
-            async move {
-                let budget = CallBudget {
-                    request: RequestId::from_bytes([1; 16]),
-                    cancellation,
-                    remaining: Duration::from_secs(5),
-                };
-                analyze_and_prepare_carrier_async(
-                    CommandDeadline::start(&budget, "prepare"),
-                    &budget,
-                    carrier,
-                    DocClass::UserDoc,
-                    "note",
-                    codec,
-                    None,
-                )
-                .await
-            }
+        let scope = HistoryScope {
+            space_id: SpaceId::from_bytes([83; 16]),
+            incarnation: HistoryIncarnation::from_bytes([84; 16]),
         };
+        let epoch = LeaseEpoch::new(1).unwrap();
+        let pressure = store
+            .inner
+            .writer()
+            .unwrap()
+            .enter_write_op(&scope.space_id, 32);
+        let first = store.prepare_blob(b"small").unwrap();
+        let stage = || store.stage_blob_for_batch(&scope, epoch, &first);
+        let staging_count = || {
+            std::fs::read_dir(dir.0.join("blobs/.staging"))
+                .unwrap()
+                .count()
+        };
+        let interactive = stage().await.unwrap();
+        assert_eq!(staging_count(), 1, "interactive writes still presync");
+
+        let pool = Arc::new(Semaphore::new(1));
+        let occupied = pool.try_acquire().unwrap();
+        let pending = IMPORT_BLOCKING
+            .scope(pool.clone(), stage())
+            .now_or_never()
+            .expect("local import staging must only retain the compressed frame")
+            .unwrap();
+        assert_eq!(staging_count(), 1);
+
+        // Cancel while preparing the next item, before handing the first to the writer.
         let cancel = Cancellation::default();
-        let local = IMPORT_BLOCKING.scope(
-            pool.clone(),
-            prepare(BlobCodecTag::LocalZstdV1, cancel.clone()),
-        );
+        let local = IMPORT_BLOCKING.scope(pool.clone(), async {
+            let _first = pending;
+            prepare_large_note(BlobCodecTag::LocalZstdV1, cancel.clone()).await
+        });
         let cloud = IMPORT_BLOCKING.scope(
             pool.clone(),
-            prepare(BlobCodecTag::S3ChunkedV1, Cancellation::default()),
+            prepare_large_note(BlobCodecTag::S3ChunkedV1, Cancellation::default()),
         );
         tokio::pin!(local, cloud);
         tokio::select! {
             biased;
             _ = &mut local => panic!("Local preparation bypassed the slot"),
             _ = &mut cloud => panic!("Cloud preparation bypassed the slot"),
-            result = prepare(BlobCodecTag::LocalZstdV1, Cancellation::default()) => {
+            result = prepare_large_note(BlobCodecTag::LocalZstdV1, Cancellation::default()) => {
                 result.expect("interactive work must remain independent");
             }
         }
         cancel.cancel();
         assert!(matches!(local.await, Err(PortError::Cancelled(_))));
-        finish.send(()).unwrap();
+        assert_eq!(staging_count(), 1);
+        drop(occupied);
         cloud.await.unwrap();
         assert_eq!(pool.available_permits(), 1);
+        drop(interactive);
+        assert_eq!(staging_count(), 0);
+        drop(pressure);
         runtime.shutdown().await.unwrap();
     }
 

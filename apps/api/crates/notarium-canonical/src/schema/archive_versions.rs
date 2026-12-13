@@ -50,6 +50,9 @@ pub(crate) const VERSIONED: &[Versioned] = &[
 
 fn capture(spec: &Versioned, pg: bool) -> String {
     let payload = spec.payload("OLD", pg);
+    // At READ COMMITTED, wait for a concurrent hold release and skip any
+    // cut it deleted before attempting the shadow's foreign key check.
+    let lock = if pg { " FOR KEY SHARE OF c" } else { "" };
     let title = if spec.kind == "thread" {
         "OLD.title"
     } else {
@@ -58,7 +61,7 @@ fn capture(spec: &Versioned, pg: bool) -> String {
     format!(
         "INSERT INTO archive_export_shadows(backup_id,space_id,entity_kind,entity_id,payload,thread_title)
          SELECT c.backup_id,OLD.space_id,'{kind}',OLD.{key},{payload},{title}
-         FROM archive_export_cuts c WHERE c.space_id=OLD.space_id AND OLD.created_seq<=c.cutoff_seq
+         FROM archive_export_cuts c WHERE c.space_id=OLD.space_id AND OLD.created_seq<=c.cutoff_seq{lock}
          ON CONFLICT(backup_id,space_id,entity_kind,entity_id) DO NOTHING",
         kind = spec.kind,
         key = spec.key,

@@ -29,8 +29,9 @@ the queue. The worker revalidates the submitting credential and Space grant at
 claim and during execution. The default runner admits one import and one export
 on its own runtime with a bounded blocking pool. The pool leaves one slot
 available for supporting operations such as DNS while ZIP workers are busy.
-Large-note preparation and blocking blob staging during import share the
-worker limit. A network transfer does not hold a blocking slot.
+Large-note preparation and S3 reconciliation during import share the worker
+limit. Network transfers do not hold a blocking slot. For a Local import
+the writer creates the temporary blob file only after admitting the batch.
 Local staging, publication and cleanup run on blocking threads so that file
 operations do not stop the job from renewing its lease. A cancelled upload
 retains its slot and scratch files until the outstanding file operation
@@ -308,8 +309,12 @@ cleanup, the worker retries the recorded deletion with backoff.
   export selection also needs a job owner. A purged job input must be NULL.
   The stored visibility mask must include the classes required by the
   recorded kind of export. In Control, every active non-instance Space
-  needs a member. Retained commands that refer to an operation need that
-  operation of the expected kind. A command can expire before its operation.
+  needs a member. A retained Space operation must agree with the recorded
+  Space kind and personal owner. The verifier matches retained commands
+  to the corresponding operation and checks their replay data. A command
+  can expire before its operation. Both storage profiles use the Control
+  record decoder and check schedule slots, attachment scope and telemetry
+  ownership before installation.
   Before decoding, both backends limit ordinary revision metadata to 131,072
   MessagePack nodes and 144 nested containers. Map keys and values count
   separately. In a tagged note, generated entries for missing fields and
@@ -326,7 +331,10 @@ cleanup, the worker retries the recorded deletion with backoff.
 - `run_restore` verifies the complete archive before it creates a target
   generation. Supply a fresh target of the same backend type and the separately
   saved keyring. Local restore can keep an external keyring or provision the
-  default keyring directory from the separately saved files. Cloud restore
+  default keyring directory from the separately saved files. Local restore
+  relies on atomic rename without replacement. It supports Linux, Android,
+  Apple platforms and Redox. Other targets, including Windows, return
+  `UnsupportedContainer` for Local restore. Cloud restore
   requires a dedicated, empty PostgreSQL database and a fresh S3 prefix. A
   durable marker ties readiness to the database installation and S3 namespace.
   Empty-prefix checks require complete S3 responses. On a versioned bucket,
@@ -362,12 +370,14 @@ prevent backup or verification even when canonical storage accepts it. Both
 profiles require the current schema witness.
 SQLite verifier reports and Local and Cloud restore journals allow up to
 32 MiB of JSON metadata.
-Paired backup reserves capacity before preparing the databases. The spool
+Paired backup reserves capacity before creating its working directory.
+The same reservation covers publication and cleanup. The spool
 digest check, CAS scanning and packing, and live verification use owned native
 workers. The scanner and writer can run together even when the caller's
-blocking pool is occupied. On cancellation the coordinator drops its channels
-before releasing the holds. Each worker retains its capacity and temporary
-files until its work returns. External archive reads use a separate
+blocking pool is occupied. A cancellation before publication leaves the
+destination untouched. Once publication starts, the coordinator waits for
+its outcome. Each worker retains its capacity and temporary files until
+its work returns. External archive reads use a separate
 bounded set of threads. A cancelled call can return while its source is
 blocked. That source keeps its slot until the read exits, leaving the
 runtime's blocking pool available for snapshot cleanup.

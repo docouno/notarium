@@ -21,6 +21,7 @@ mod passwords;
 mod pats;
 pub mod provider;
 mod provisioning;
+pub use provisioning::BackupOperationLinks;
 mod schedules;
 pub(crate) use schedules::{schedule_log_id, validate_stored_calendar};
 #[cfg(test)]

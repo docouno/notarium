@@ -17,10 +17,7 @@ use notarium_canonical::{
     },
     codec,
 };
-use notarium_control::{
-    backup::{ControlBackup, SpoolReader},
-    store::TargetRecord,
-};
+use notarium_control::backup::{ControlBackup, SpoolReader};
 use notarium_core::{
     DomainError,
     error::{BudgetKind, PortError, ValidationReason},
@@ -152,6 +149,92 @@ impl<T> BackupWorker<T> {
     }
 }
 
+// Keep the directory and its lock on the CAS writer thread. If the caller
+// disappears, closing the command channel still runs cleanup on that thread.
+struct ArchiveWriter {
+    commands: mpsc::Sender<ArchiveCommand>,
+    finished: BackupWorker<()>,
+}
+
+type PublishArchive = Box<dyn FnOnce(&WorkDirectory) -> Result<(), PortError> + Send>;
+
+enum ArchiveCommand {
+    Write(Box<dyn FnOnce(&WorkDirectory) + Send>),
+    Publish(PublishArchive),
+}
+
+impl ArchiveWriter {
+    async fn open(
+        workers: &BackupWorkers,
+        cancellation: &Cancellation,
+        deadline: MaintenanceDeadline,
+        prepare: impl FnOnce(&Cancellation) -> Result<WorkDirectory, PortError> + Send + 'static,
+    ) -> Result<Self, PortError> {
+        let (ready, opened) = oneshot::channel();
+        let (commands, mut queue) = mpsc::channel(1);
+        let cancel = cancellation.clone();
+        let finished = workers.spawn(move || {
+            let files = match prepare(&cancel) {
+                Ok(files) => files,
+                Err(error) => {
+                    let _ = ready.send(Err(error));
+                    return Ok(());
+                }
+            };
+            let _ = ready.send(Ok(()));
+            while let Some(command) = queue.blocking_recv() {
+                match command {
+                    ArchiveCommand::Write(write) => write(&files),
+                    ArchiveCommand::Publish(publish) => {
+                        deadline.check(&cancel)?;
+                        return publish(&files);
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        BackupWorker(opened).wait(cancellation).await?;
+        Ok(Self { commands, finished })
+    }
+
+    fn submit(&self, command: ArchiveCommand) -> Result<(), PortError> {
+        // The coordinator awaits each step before submitting the next one.
+        self.commands
+            .try_send(command)
+            .map_err(|error| codec::internal_not_committed("backup_writer", error.to_string()))
+    }
+
+    fn write<T: Send + 'static>(
+        &self,
+        write: impl FnOnce(&WorkDirectory) -> Result<T, PortError> + Send + 'static,
+    ) -> Result<BackupWorker<T>, PortError> {
+        let (reply, result) = oneshot::channel();
+        self.submit(ArchiveCommand::Write(Box::new(move |files| {
+            let _ = reply.send(write(files));
+        })))?;
+        Ok(BackupWorker(result))
+    }
+
+    async fn finish<T>(
+        self,
+        archive: Result<T, PortError>,
+        cancellation: &Cancellation,
+        publish: impl FnOnce(&WorkDirectory) -> Result<(), PortError> + Send + 'static,
+    ) -> Result<T, PortError> {
+        if archive.is_err() {
+            drop(self.commands);
+            let _ = self.finished.wait(cancellation).await;
+            return archive;
+        }
+        self.submit(ArchiveCommand::Publish(Box::new(publish)))?;
+        // Once submitted, a cancelled wait could mask a successful hard link.
+        self.finished.0.await.map_err(|error| {
+            codec::unknown_commit_non_idempotent("backup_archive_publish", error.to_string())
+        })??;
+        archive
+    }
+}
+
 impl Pair {
     fn scan_references(
         &self,
@@ -199,121 +282,142 @@ async fn run_backup_inner(
     options: BackupOptions,
     deadline: MaintenanceDeadline,
 ) -> Result<BackupArchive, PortError> {
-    if destination.file_name().is_none() || std::fs::symlink_metadata(destination).is_ok() {
-        return Err(invalid(ValidationReason::InvalidPathComponent));
-    }
-    let work = WorkDirectory::sibling(
-        destination,
-        canonical.installation_id(),
-        &ctx.budget.cancellation,
-    )?;
-    deadline.check(&ctx.budget.cancellation)?;
-    ctx.budget.remaining = deadline.remaining();
-    let mut pair = capture_pair(ctx.clone(), canonical, control, true).await?;
-    let mut budget = ctx.budget;
-    budget.remaining = deadline.remaining();
+    let workers = BackupWorkers::reserve()?;
+    let cancellation = ctx.budget.cancellation.clone();
+    let writer = ArchiveWriter::open(&workers, &cancellation, deadline, {
+        let destination = destination.to_owned();
+        let installation = canonical.installation_id().clone();
+        move |cancel| WorkDirectory::sibling(&destination, &installation, cancel)
+    })
+    .await?;
     let archive = async {
-        deadline.check(&budget.cancellation)?;
-        let cas = pack_cas(canonical, &budget, &mut pair, &work, options.clone()).await?;
-        let manifest = Manifest {
-            version: 1,
-            installation: pair.canonical_spool.receipt().witness.installation.clone(),
-            backend: pair.canonical_spool.receipt().kind,
-            control: Payload {
-                bytes: pair.control_spool.receipt().bytes,
-                digest: pair.control_spool.receipt().digest,
-            },
-            canonical: Payload {
-                bytes: pair.canonical_spool.receipt().bytes,
-                digest: pair.canonical_spool.receipt().digest,
-            },
-            index: cas.0,
-            cas: cas.1,
-        };
-        let size = [
-            manifest.control,
-            manifest.canonical,
-            manifest.index,
-            manifest.cas,
-        ]
-        .into_iter()
-        .try_fold(0_u64, |bytes, payload| bytes.checked_add(payload.bytes))
-        .filter(|size| *size <= options.max_archive_bytes);
-        if size.is_none() {
-            return Err(invalid(ValidationReason::BudgetExceeded));
-        }
-        let mut control_input = pair.control.try_clone().map_err(io_error)?;
-        let mut canonical_input = pair.canonical.try_clone().map_err(io_error)?;
-        let spools = (pair.control_spool.clone(), pair.canonical_spool.clone());
-        let cancellation = budget.cancellation.clone();
-        let files = work.clone();
-        pair.workers
-            .spawn(move || {
-                let _spools = spools;
-                check_cancelled(&cancellation)?;
-                let mut index = File::open(files.path("cas.index")).map_err(io_error)?;
-                let mut data = File::open(files.path("cas.data")).map_err(io_error)?;
-                let mut archive = new_file(&files.path("backup.zip"))?;
-                let mut zip = ZipWriter::new(LimitedFile::new(
-                    archive.try_clone().map_err(io_error)?,
-                    options.max_archive_bytes,
-                ));
-                let opts = SimpleFileOptions::default()
-                    .compression_method(CompressionMethod::Stored)
-                    .large_file(true);
-                zip.start_file(MANIFEST, opts).map_err(zip_error)?;
-                serde_json::to_writer(&mut zip, &manifest).map_err(|err| {
-                    codec::internal_not_committed("backup_manifest", err.to_string())
-                })?;
-                for (name, payload, source) in [
-                    (CONTROL, manifest.control, &mut control_input),
-                    (CANONICAL, manifest.canonical, &mut canonical_input),
-                    (CAS_INDEX, manifest.index, &mut index),
-                    (CAS_DATA, manifest.cas, &mut data),
-                ] {
-                    source.seek(SeekFrom::Start(0)).map_err(io_error)?;
-                    zip.start_file(name, opts).map_err(zip_error)?;
-                    if copy_hash(source, &mut zip, payload.bytes, &cancellation)? != payload {
-                        return Err(invalid(ValidationReason::InvalidDigest));
-                    }
-                }
-                zip.finish()
-                    .map_err(zip_error)?
-                    .file
-                    .sync_all()
-                    .map_err(io_error)?;
-                measure_file(&mut archive, options.max_archive_bytes, &cancellation)
-            })?
-            .wait(&budget.cancellation)
-            .await
+        deadline.check(&cancellation)?;
+        ctx.budget.remaining = deadline.remaining();
+        let mut pair = capture_pair(ctx.clone(), canonical, control, Some(workers)).await?;
+        ctx.budget.remaining = deadline.remaining();
+        let archive = write_archive(
+            canonical,
+            &ctx.budget,
+            &mut pair,
+            &writer,
+            options,
+            deadline,
+        )
+        .await;
+        let id = pair.id.clone();
+        let pause = pair.pause;
+        // Await both release acknowledgements, including failures during copy.
+        let released = pair.release().await;
+        let digest = archive?;
+        released?;
+        Ok(BackupArchive {
+            id,
+            path: destination.to_owned(),
+            bytes: digest.bytes,
+            digest: digest.digest,
+            pause,
+        })
     }
     .await;
-    let id = pair.id.clone();
-    let pause = pair.pause;
-    // Await both release acknowledgements, including failures during copy.
-    let released = pair.release().await;
-    let digest = archive?;
-    released?;
+    writer
+        .finish(archive, &cancellation, WorkDirectory::publish)
+        .await
+}
+
+async fn write_archive(
+    canonical: &CanonicalStore,
+    budget: &CallBudget,
+    pair: &mut Pair,
+    writer: &ArchiveWriter,
+    options: BackupOptions,
+    deadline: MaintenanceDeadline,
+) -> Result<Payload, PortError> {
     deadline.check(&budget.cancellation)?;
-    work.publish("backup.zip", destination)?;
-    Ok(BackupArchive {
-        id,
-        path: destination.to_owned(),
-        bytes: digest.bytes,
-        digest: digest.digest,
-        pause,
-    })
+    let cas = pack_cas(canonical, budget, pair, writer, options.clone()).await?;
+    let manifest = Manifest {
+        version: 1,
+        installation: pair.canonical_spool.receipt().witness.installation.clone(),
+        backend: pair.canonical_spool.receipt().kind,
+        control: Payload {
+            bytes: pair.control_spool.receipt().bytes,
+            digest: pair.control_spool.receipt().digest,
+        },
+        canonical: Payload {
+            bytes: pair.canonical_spool.receipt().bytes,
+            digest: pair.canonical_spool.receipt().digest,
+        },
+        index: cas.0,
+        cas: cas.1,
+    };
+    let size = [
+        manifest.control,
+        manifest.canonical,
+        manifest.index,
+        manifest.cas,
+    ]
+    .into_iter()
+    .try_fold(0_u64, |bytes, payload| bytes.checked_add(payload.bytes))
+    .filter(|size| *size <= options.max_archive_bytes);
+    if size.is_none() {
+        return Err(invalid(ValidationReason::BudgetExceeded));
+    }
+    let mut control_input = pair.control.try_clone().map_err(io_error)?;
+    let mut canonical_input = pair.canonical.try_clone().map_err(io_error)?;
+    let spools = (pair.control_spool.clone(), pair.canonical_spool.clone());
+    let cancellation = budget.cancellation.clone();
+    writer
+        .write(move |files| {
+            let _spools = spools;
+            check_cancelled(&cancellation)?;
+            let mut index = File::open(files.path("cas.index")).map_err(io_error)?;
+            let mut data = File::open(files.path("cas.data")).map_err(io_error)?;
+            let mut archive = new_file(&files.path("backup.zip"))?;
+            let mut zip = ZipWriter::new(LimitedFile::new(
+                archive.try_clone().map_err(io_error)?,
+                options.max_archive_bytes,
+            ));
+            let opts = SimpleFileOptions::default()
+                .compression_method(CompressionMethod::Stored)
+                .large_file(true);
+            zip.start_file(MANIFEST, opts).map_err(zip_error)?;
+            serde_json::to_writer(&mut zip, &manifest)
+                .map_err(|err| codec::internal_not_committed("backup_manifest", err.to_string()))?;
+            for (name, payload, source) in [
+                (CONTROL, manifest.control, &mut control_input),
+                (CANONICAL, manifest.canonical, &mut canonical_input),
+                (CAS_INDEX, manifest.index, &mut index),
+                (CAS_DATA, manifest.cas, &mut data),
+            ] {
+                source.seek(SeekFrom::Start(0)).map_err(io_error)?;
+                zip.start_file(name, opts).map_err(zip_error)?;
+                if copy_hash(source, &mut zip, payload.bytes, &cancellation)? != payload {
+                    return Err(invalid(ValidationReason::InvalidDigest));
+                }
+            }
+            zip.finish()
+                .map_err(zip_error)?
+                .file
+                .sync_all()
+                .map_err(io_error)?;
+            measure_file(&mut archive, options.max_archive_bytes, &cancellation)
+        })?
+        .wait(&budget.cancellation)
+        .await
 }
 
 pub(crate) async fn capture_pair(
     mut ctx: MaintenanceContext,
     canonical: &CanonicalStore,
     control: &ControlBackup,
-    for_archive: bool,
+    archive_workers: Option<BackupWorkers>,
 ) -> Result<Pair, PortError> {
     let started = Instant::now();
     check_cancelled(&ctx.budget.cancellation)?;
-    let workers = BackupWorkers::reserve()?;
+    let for_archive = archive_workers.is_some();
+    let workers = match archive_workers {
+        Some(workers) => workers,
+        None => BackupWorkers::reserve()?,
+    };
     let id = BackupId::from_bytes(codec::ordered_id_16()?);
     let mut cb = control.default_budget();
     let mut nb = canonical.default_backup_budget();
@@ -419,19 +523,14 @@ fn open_temporary_spool(
     {
         // Check links in the authenticated stream. Only large sets of
         // distinct keys need additional passes, after both writers resumed.
-        let mut first = true;
         crate::db_integrity::Relations::default().verify(cancellation, |partition| {
             file.rewind().map_err(io_error)?;
             let input = authenticated_payload(BufReader::new(&mut file), expected);
             let mut reader = SpoolReader::open(input)?;
             while let Some(row) = reader.next_record()? {
                 check_cancelled(cancellation)?;
-                partition.control_links(&row)?;
-                if first && matches!(row, TargetRecord::ControlOperations { .. }) {
-                    row.verify_backup_operation(histories)?;
-                }
+                partition.control_links(row, histories)?;
             }
-            first = false;
             Ok(())
         })?;
     } else {
@@ -561,21 +660,14 @@ async fn pack_cas(
     canonical: &CanonicalStore,
     budget: &CallBudget,
     pair: &mut Pair,
-    work: &WorkDirectory,
+    writer: &ArchiveWriter,
     options: BackupOptions,
 ) -> Result<(Payload, Payload), PortError> {
-    let (references, mut ref_rx) = mpsc::channel(16);
-    let reader = pair.scan_references(
-        options.clone(),
-        budget.cancellation.clone(),
-        references,
-        true,
-    )?;
     let (cas_tx, cas_rx) = mpsc::channel(1);
-    let writer = pair.workers.spawn({
-        let files = work.clone();
+    let writer = writer.write({
         let cancellation = budget.cancellation.clone();
-        move || {
+        let options = options.clone();
+        move |files| {
             write_cas(
                 &files.path("cas.index"),
                 &files.path("cas.data"),
@@ -585,6 +677,8 @@ async fn pack_cas(
             )
         }
     })?;
+    let (references, mut ref_rx) = mpsc::channel(16);
+    let reader = pair.scan_references(options, budget.cancellation.clone(), references, true)?;
     let histories = &pair.canonical_spool.receipt().witness.histories;
     let produce = async {
         while let Some((space, digest, chat)) = ref_rx.recv().await {
@@ -617,9 +711,13 @@ async fn pack_cas(
     let produce = crate::maintenance::wait_for_io(&budget.cancellation, produce).await;
     drop(cas_tx);
     drop(ref_rx);
+    // Both channels are closed. Even a failed pack must let the scanner
+    // release its spool before reporting the original failure.
+    let packed = writer.wait(&budget.cancellation).await;
+    let scanned = reader.wait(&budget.cancellation).await;
     produce?;
-    let packed = writer.wait(&budget.cancellation).await?;
-    reader.wait(&budget.cancellation).await?;
+    let packed = packed?;
+    scanned?;
     Ok(packed)
 }
 
@@ -671,8 +769,9 @@ pub(crate) async fn verify_live_cas(
     };
     let verify = crate::maintenance::wait_for_io(&budget.cancellation, verify).await;
     drop(rx);
+    let scanned = reader.wait(&budget.cancellation).await;
     let verified = verify?;
-    reader.wait(&budget.cancellation).await?;
+    scanned?;
     Ok(verified)
 }
 
@@ -929,8 +1028,167 @@ fn new_file(path: &Path) -> Result<File, PortError> {
 #[cfg(test)]
 mod phase_tests {
     use super::*;
-    use notarium_core::ports::ChatInputBody;
-    use std::time::Duration;
+    use notarium_core::{
+        ids::{InstallationId, RequestId},
+        ports::{ChatInputBody, ServiceAuthority},
+    };
+    use std::{fs, time::Duration};
+
+    fn backup_context() -> MaintenanceContext {
+        MaintenanceContext {
+            authority: ServiceAuthority::admit(ServicePurpose::Backup),
+            budget: CallBudget {
+                request: RequestId::from_bytes([1; 16]),
+                cancellation: Cancellation::default(),
+                remaining: Duration::from_secs(30),
+            },
+        }
+    }
+
+    fn destination() -> PathBuf {
+        let parent =
+            std::env::temp_dir().join(codec::new_prefixed_hex_id("backup_writer_").unwrap());
+        fs::create_dir(&parent).unwrap();
+        parent.join("archive.zip")
+    }
+
+    #[tokio::test]
+    async fn cancellation_during_setup_retains_the_slot_until_scratch_cleanup() {
+        static CAPACITY: Semaphore = Semaphore::const_new(1);
+        let ctx = backup_context();
+        let caller = ctx.budget.cancellation.clone();
+        let target = destination();
+        let (created, observed) = oneshot::channel();
+        let (release, gate) = std::sync::mpsc::channel();
+        let path = target.clone();
+        let setup = crate::maintenance::bounded(ctx, "backup", |ctx, deadline| async move {
+            let workers = BackupWorkers(Arc::new(CAPACITY.try_acquire().unwrap()));
+            let _writer = ArchiveWriter::open(
+                &workers,
+                &ctx.budget.cancellation,
+                deadline,
+                move |cancel| {
+                    let files = WorkDirectory::sibling(
+                        &path,
+                        &InstallationId::from_bytes([1; 16]),
+                        cancel,
+                    )?;
+                    let data = files.path("cas.data");
+                    fs::write(&data, b"private").map_err(io_error)?;
+                    created.send(data).unwrap();
+                    gate.recv_timeout(Duration::from_secs(5)).unwrap();
+                    Ok(files)
+                },
+            )
+            .await?;
+            Ok(())
+        });
+        let mut setup = std::pin::pin!(setup);
+        let data = tokio::select! {
+            result = &mut setup => panic!("setup finished before release: {result:?}"),
+            data = observed => data.unwrap(),
+        };
+        caller.cancel();
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), setup)
+                .await
+                .unwrap(),
+            Err(PortError::Cancelled(_))
+        ));
+        assert!(data.exists());
+        assert!(CAPACITY.try_acquire().is_err());
+        release.send(()).unwrap();
+        let _slot = tokio::time::timeout(Duration::from_secs(2), CAPACITY.acquire())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!data.parent().unwrap().exists());
+        assert!(!target.exists());
+        fs::remove_dir_all(target.parent().unwrap()).unwrap();
+    }
+
+    async fn ready_writer(
+        path: PathBuf,
+        cancel: &Cancellation,
+        deadline: MaintenanceDeadline,
+    ) -> Result<ArchiveWriter, PortError> {
+        let workers = BackupWorkers::reserve()?;
+        let writer = ArchiveWriter::open(&workers, cancel, deadline, move |cancel| {
+            WorkDirectory::sibling(&path, &InstallationId::from_bytes([2; 16]), cancel)
+        })
+        .await?;
+        writer
+            .write(|files| fs::write(files.path("backup.zip"), b"complete").map_err(io_error))?
+            .wait(cancel)
+            .await?;
+        Ok(writer)
+    }
+
+    #[tokio::test]
+    async fn cancellation_before_publication_leaves_the_destination_absent() {
+        let target = destination();
+        let path = target.clone();
+        let result =
+            crate::maintenance::bounded(backup_context(), "backup", |ctx, deadline| async move {
+                let cancel = &ctx.budget.cancellation;
+                let writer = ready_writer(path, cancel, deadline).await?;
+                cancel.cancel();
+                writer.finish(Ok(()), cancel, WorkDirectory::publish).await
+            })
+            .await;
+        assert!(matches!(result, Err(PortError::Cancelled(_))));
+        assert!(!target.exists());
+        fs::remove_dir_all(target.parent().unwrap()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancellation_after_link_waits_for_the_writer_and_preserves_its_reply() {
+        for expected in [
+            Ok(()),
+            Err(codec::unknown_commit_non_idempotent(
+                "publish",
+                "missing sync",
+            )),
+        ] {
+            let ctx = backup_context();
+            let caller = ctx.budget.cancellation.clone();
+            let target = destination();
+            let (linked, observed) = oneshot::channel();
+            let (release, gate) = std::sync::mpsc::channel();
+            let path = target.clone();
+            let reply = expected.clone();
+            let run = crate::maintenance::bounded(ctx, "backup", |ctx, deadline| async move {
+                let cancel = &ctx.budget.cancellation;
+                let writer = ready_writer(path, cancel, deadline).await?;
+                writer
+                    .finish(Ok(()), cancel, move |files| {
+                        files.publish()?;
+                        linked.send(files.path("backup.zip")).unwrap();
+                        gate.recv_timeout(Duration::from_secs(5)).unwrap();
+                        reply
+                    })
+                    .await
+            });
+            let mut run = std::pin::pin!(run);
+            let scratch = tokio::select! {
+                result = &mut run => panic!("publication finished before acknowledgement: {result:?}"),
+                scratch = observed => scratch.unwrap(),
+            };
+            caller.cancel();
+            // This timer must run on the only runtime thread while the writer is blocked.
+            assert!(
+                tokio::time::timeout(Duration::from_millis(10), &mut run)
+                    .await
+                    .is_err()
+            );
+            assert!(scratch.exists());
+            release.send(()).unwrap();
+            assert_eq!(run.await, expected);
+            assert_eq!(fs::read(&target).unwrap(), b"complete");
+            assert!(!scratch.parent().unwrap().exists());
+            fs::remove_dir_all(target.parent().unwrap()).unwrap();
+        }
+    }
 
     #[test]
     fn packing_checks_complete_chat_bytes_across_chunk_boundaries() {

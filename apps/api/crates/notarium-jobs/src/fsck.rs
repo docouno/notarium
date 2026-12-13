@@ -573,30 +573,16 @@ pub(crate) fn verify_sqlite_operations(
     histories: &[ChangeCursor],
     cancellation: &notarium_core::ports::Cancellation,
 ) -> Result<(), PortError> {
-    crate::db_integrity::control::sqlite(db)?;
-    let mut query = db
-        .prepare(
-            "SELECT operation_id,command_key,kind,target_space,state,payload_hash,payload,
-                canonical_receipt,next_action,updated_at FROM control_operations",
-        )
-        .map_err(sql_error)?;
-    let mut rows = query.query([]).map_err(sql_error)?;
-    while let Some(row) = rows.next().map_err(sql_error)? {
-        check_cancelled(cancellation)?;
-        TargetRecord::ControlOperations {
-            operation_id: row.get(0).map_err(sql_error)?,
-            command_key: row.get(1).map_err(sql_error)?,
-            kind: row.get(2).map_err(sql_error)?,
-            target_space: row.get(3).map_err(sql_error)?,
-            state: row.get(4).map_err(sql_error)?,
-            payload_hash: row.get(5).map_err(sql_error)?,
-            payload: row.get(6).map_err(sql_error)?,
-            canonical_receipt: row.get(7).map_err(sql_error)?,
-            next_action: row.get(8).map_err(sql_error)?,
-            updated_at: row.get(9).map_err(sql_error)?,
+    Relations::default().verify(cancellation, |partition| {
+        for &table in notarium_control::store::TargetTable::ALL {
+            check_cancelled(cancellation)?;
+            table.visit_sqlite_snapshot(db, |record| {
+                check_cancelled(cancellation)?;
+                partition.control_links(record, histories)
+            })?;
         }
-        .verify_backup_operation(histories)?;
-    }
+        Ok(())
+    })?;
     Ok(())
 }
 
@@ -736,7 +722,6 @@ fn verify_control_spool(
         check_cancelled(&budget.cancellation)?;
         checks.check_control(&row, None)?;
         match row {
-            TargetRecord::ControlOperations { .. } => row.verify_backup_operation(histories)?,
             TargetRecord::V1StorageEpoch {
                 installation_id,
                 state,
@@ -797,6 +782,7 @@ fn verify_control_spool(
             check_cancelled(&budget.cancellation)?;
             checks.check_control(&record, Some(keys))?;
             keys.control(&record)?;
+            keys.control_links(record, histories)?;
         }
         Ok(())
     })?;
@@ -1231,7 +1217,7 @@ async fn verify_live(
         },
         canonical,
         control,
-        false,
+        None,
     )
     .await?;
     let installation = pair.canonical_spool.receipt().witness.installation.clone();

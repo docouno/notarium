@@ -101,15 +101,8 @@ async fn creation_receipts_must_match_the_archive_and_unpublished_installation()
             1
         );
     };
-    let remove_member = |db: &rusqlite::Connection| {
-        assert_eq!(
-            db.execute(
-                "DELETE FROM space_members WHERE space_id=?1",
-                [space.as_str()],
-            )
-            .unwrap(),
-            1
-        );
+    let change = |db: &rusqlite::Connection, sql: &str| {
+        assert_eq!(db.execute(sql, []).unwrap(), 1, "{sql}");
     };
     let restore = |input, root: &DataRoot, keyring| {
         run_restore(
@@ -141,9 +134,10 @@ async fn creation_receipts_must_match_the_archive_and_unpublished_installation()
             change_sqlite_archive(&archive, &scratch.0, "control", |db| update(db, &forged));
         reject(bytes, reason).await;
     }
-    // The Instance has no members by design. Only the personal Space loses its owner.
-    let bytes = change_sqlite_archive(&archive, &scratch.0, "control", remove_member);
-    reject(bytes, ValidationReason::InvalidArchive).await;
+    for (fault, _) in CREATION_FAULTS {
+        let bytes = change_sqlite_archive(&archive, &scratch.0, "control", |db| change(db, fault));
+        reject(bytes, ValidationReason::InvalidArchive).await;
+    }
 
     for existing in [false, true] {
         let root = DataRoot::new(parent.join(if existing { "existing" } else { "absent" }));
@@ -181,9 +175,14 @@ async fn creation_receipts_must_match_the_archive_and_unpublished_installation()
             &rotated,
         );
         let intact = fs::read(pending.control()).unwrap();
-        remove_member(&rusqlite::Connection::open(pending.control()).unwrap());
-        reject_pending(ValidationReason::InvalidArchive).await;
-        fs::write(pending.control(), intact).unwrap();
+        for (fault, _) in CREATION_FAULTS {
+            change(
+                &rusqlite::Connection::open(pending.control()).unwrap(),
+                fault,
+            );
+            reject_pending(ValidationReason::InvalidArchive).await;
+            fs::write(pending.control(), &intact).unwrap();
+        }
         let resumed = restore(open(&archive), &root, keyring).await.unwrap();
         assert_eq!(resumed.histories, report.histories);
         assert_eq!(receipt(&root), rotated);
@@ -200,20 +199,40 @@ async fn creation_receipts_must_match_the_archive_and_unpublished_installation()
             .await;
         }
     }
-    remove_member(&rusqlite::Connection::open(source.control()).unwrap());
-    let invalid = scratch.0.join("missing-member.zip");
-    assert!(matches!(
-        run_backup(
-            authority(ServicePurpose::Backup),
-            &store,
-            &backup,
-            &invalid,
-            sqlite_backup_options(),
-        ).await,
-        Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
-            if diagnostic.reason == ValidationReason::InvalidArchive
-    ));
-    assert!(!invalid.exists());
+    let db = rusqlite::Connection::open(source.control()).unwrap();
+    db.execute_batch(SAVE_CREATION_ROWS).unwrap();
+    let invalid = scratch.0.join("invalid-control.zip");
+    for (fault, repair) in CREATION_FAULTS {
+        change(&db, fault);
+        assert!(
+            matches!(
+                run_backup(
+                    authority(ServicePurpose::Backup),
+                    &store,
+                    &backup,
+                    &invalid,
+                    sqlite_backup_options(),
+                ).await,
+                Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+                    if diagnostic.reason == ValidationReason::InvalidArchive
+            ),
+            "{fault}"
+        );
+        assert!(!invalid.exists());
+        change(&db, repair);
+    }
+    change(&db, EXPIRE_CREATION_COMMAND);
+    drop(db);
+    Box::pin(capture_verified_archive(
+        &store,
+        &backup,
+        &scratch.0.join("expired-command.zip"),
+        &RestoreTarget::Local {
+            root: source.clone(),
+            keyring: RestoreKeyring::External(source.keyring()),
+        },
+    ))
+    .await;
     drop(backup);
     control.close().await;
     runtime.shutdown().await.unwrap();

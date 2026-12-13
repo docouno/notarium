@@ -918,6 +918,87 @@ async fn failing_retirements_release_capacity_for_other_spaces_and_recover_after
     runtime.shutdown().await.unwrap();
 }
 
+#[test]
+fn export_backpressure_leaves_the_only_blocking_thread_available_for_reads() {
+    tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let root = TempDataRoot::new("export-backpressure");
+            let local =
+                CanonicalConfig::local_default(sample_installation_id(65), root.data_root());
+            check_export_backpressure(local).await;
+
+            let fixtures = StorageTestFixtures::load_required();
+            let schema = fixtures.fresh_pg_schema();
+            let cloud = fixtures
+                .open_pg_s3_config(sample_installation_id(65), &schema)
+                .await;
+            check_export_backpressure(cloud).await;
+            fixtures.drop_pg_schema(&schema).await;
+        });
+}
+
+async fn check_export_backpressure(config: CanonicalConfig) {
+    use notarium_core::{ids::BackupId, ports::BackupParticipantPort};
+
+    let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
+    let (scope, epoch) = init_test_space(&store, 65).await;
+    let body = deterministic_large_payload(256 * 1024 + 97, 65);
+    let prepared = store.prepare_blob(&body).unwrap();
+    let ticket = store.stage_blob(&scope, epoch, &prepared).await.unwrap();
+    bind(&store, &scope, epoch, &NoteId::from_bytes([65; 16]), ticket).await;
+    let id = BackupId::from_bytes([65; 16]);
+    let ctx = maintenance_ctx(ServicePurpose::Backup);
+    let mut source = store
+        .prepare(ctx.clone(), id.clone(), store.default_backup_budget())
+        .await
+        .unwrap();
+    let hold = source.acquire_hold().await.unwrap();
+
+    let (output, mut chunks) = tokio::sync::mpsc::channel(1);
+    let send = async {
+        let result = store
+            .stream_export_blob(&ctx.budget, &id, &scope, prepared.digest(), &output)
+            .await;
+        drop(output);
+        result
+    };
+    let receive = async {
+        // After the first chunk the remainder cannot fit in the channel.
+        // SQLite's fast reader and the S3 decoder both need the same pool.
+        let mut bytes = chunks.recv().await.unwrap().to_vec();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let space = store
+                .read_space_with_budget(&scope.space_id, &ctx.budget)
+                .await
+                .unwrap();
+            assert_eq!(space.scope, scope);
+            assert_eq!(
+                store
+                    .read_verified_blob(&scope, prepared.digest())
+                    .await
+                    .unwrap(),
+                body
+            );
+        })
+        .await
+        .expect("interactive reads must finish before the export consumer resumes");
+        while let Some(chunk) = chunks.recv().await {
+            bytes.extend_from_slice(&chunk);
+        }
+        bytes
+    };
+    let (sent, received) = tokio::join!(send, receive);
+    assert_eq!(sent.unwrap(), body.len() as u64);
+    assert_eq!(received, body);
+    hold.release().await.unwrap();
+    source.abort().await.unwrap();
+    runtime.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn held_stream_stops_on_deadline_with_full_output_and_releases_shutdown() {
     use notarium_core::{ids::BackupId, ports::BackupParticipantPort};

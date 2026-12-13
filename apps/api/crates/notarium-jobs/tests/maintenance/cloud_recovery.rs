@@ -481,25 +481,26 @@ async fn reject_invalid_receipts(
         .execute(&mut *db)
         .await
         .unwrap();
-    // Keep the memberless Instance and both valid creation receipts intact.
-    sqlx::query("CREATE TEMP TABLE saved_member (LIKE v1_control.space_members)")
-        .execute(&mut *db)
-        .await
-        .unwrap();
-    let removed = sqlx::query(
-        "WITH removed AS (DELETE FROM v1_control.space_members WHERE space_id=$1 RETURNING *)
-         INSERT INTO saved_member SELECT * FROM removed",
-    )
-    .bind(space.as_str())
-    .execute(&mut *db)
-    .await
-    .unwrap();
-    assert_eq!(removed.rows_affected(), 1);
-    reject(ValidationReason::InvalidArchive).await;
-    sqlx::query("INSERT INTO v1_control.space_members SELECT * FROM saved_member")
-        .execute(&mut *db)
-        .await
-        .unwrap();
+    let save = async |conn: &mut PgConnection| {
+        sqlx::query("SET search_path = v1_control")
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        sqlx::raw_sql(SAVE_CREATION_ROWS)
+            .execute(conn)
+            .await
+            .unwrap();
+    };
+    let change = async |conn: &mut PgConnection, sql: &'static str| {
+        let changed = sqlx::query(sql).execute(conn).await.unwrap();
+        assert_eq!(changed.rows_affected(), 1, "{sql}");
+    };
+    save(db).await;
+    for (fault, repair) in CREATION_FAULTS {
+        change(db, fault).await;
+        reject(ValidationReason::InvalidArchive).await;
+        change(db, repair).await;
+    }
     notarium_canonical::blobs::s3::require_empty_prefix(
         &ReqwestS3Transport::new(&target.object_store).unwrap(),
         target.object_store.bucket_mode_policy,
@@ -507,16 +508,48 @@ async fn reject_invalid_receipts(
     )
     .await
     .unwrap();
-    fresh.close().await.unwrap();
     let target = RestoreTarget::Cloud(Box::new(target));
-    let restored = run_restore(
-        authority(ServicePurpose::Restore),
-        open(&archive),
-        target.clone(),
-        BackupOptions::default(),
+    let retry = || {
+        run_restore(
+            authority(ServicePurpose::Restore),
+            open(&archive),
+            target.clone(),
+            BackupOptions::default(),
+        )
+    };
+    let restored = retry().await.unwrap();
+    // Reconstruct the durable state just before publication, after rotation.
+    change(
+        &mut fresh,
+        "UPDATE notarium_restore.readiness SET phase='loading' WHERE phase='ready'",
     )
-    .await
-    .unwrap();
+    .await;
+    save(&mut fresh).await;
+    for (fault, repair) in CREATION_FAULTS {
+        change(&mut fresh, fault).await;
+        let error = retry().await.unwrap_err();
+        assert!(
+            matches!(&error, PortError::Domain(DomainError::ValidationFailed { diagnostic })
+                if diagnostic.reason == ValidationReason::InvalidArchive),
+            "{fault}: {error:?}",
+        );
+        assert_eq!(pending(&mut fresh, true).await, restored.histories);
+        change(&mut fresh, repair).await;
+    }
+    assert_eq!(retry().await.unwrap().histories, restored.histories);
+    fresh.close().await.unwrap();
+    change(db, EXPIRE_CREATION_COMMAND).await;
+    Box::pin(capture_verified_archive(
+        &store,
+        &backup,
+        &scratch.join("expired-command.zip"),
+        &target,
+    ))
+    .await;
+    sqlx::query("RESET search_path")
+        .execute(&mut *db)
+        .await
+        .unwrap();
     Box::pin(check_restored_backup_pair(
         &backup, &restored, target, scratch,
     ))

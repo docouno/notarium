@@ -1,7 +1,7 @@
 use super::{
     ControlService,
     authority::*,
-    commands::{Command, SavedResult},
+    commands::{Command, CommandBinding, SavedResult},
     provisioning::{SpaceReceipt, catalog_identity, save_space_receipt},
     spaces::{admission, expect_space, require_owner_for_lifecycle},
 };
@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 #[serde(deny_unknown_fields)]
 pub(super) struct PendingLifecycle {
     version: u8,
-    owner: PrincipalId,
+    pub(super) owner: PrincipalId,
     key: CommandKey,
     hash: ContentDigest,
     expected: ControlRevision,
@@ -124,23 +124,17 @@ impl PendingLifecycle {
         }
     }
 
-    pub(super) fn check_command(
-        &self,
-        row: &ControlCommandsRow,
-        events: &[RequestId],
-    ) -> Result<(), PortError> {
+    pub(super) fn command_binding(&self) -> Result<CommandBinding, PortError> {
         let command = Command::new(
             self.identity(),
             "change-space-lifecycle",
             (&self.scope, self.lifecycle),
         )?;
-        if !command.matches(row)
-            || row.result_revision != Some(self.revision)
-            || events != std::slice::from_ref(&self.event)
-        {
-            return Err(invalid(ValidationReason::InvalidState));
-        }
-        Ok(())
+        Ok(CommandBinding::Lifecycle(
+            command.into(),
+            self.revision,
+            vec![self.event.clone()],
+        ))
     }
 }
 
