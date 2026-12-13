@@ -20,8 +20,8 @@ use notarium_canonical::{
 };
 use notarium_control::{
     backup::{BackupConfig, ControlBackup, SpoolReader},
-    keyring::{Keyring, KeyringLocation},
-    store::{ControlStore, PostgresConfig, TargetRecord, postgres_migrations_applied},
+    keyring::{BackupKeyRow, Keyring, KeyringLocation, verify_backup_keys},
+    store::{ControlStore, PostgresConfig, TargetRecord, TargetTable, postgres_migrations_applied},
 };
 use notarium_core::{
     DomainError,
@@ -29,7 +29,8 @@ use notarium_core::{
     error::{PortError, ValidationReason},
     ids::{ContentDigest, HistoryIncarnation, InstallationId},
     ports::{
-        BackupParticipantPort, Cancellation, MaintenanceContext, ServiceAuthority, ServicePurpose,
+        BackupParticipantPort, Cancellation, MAX_BACKUP_KEYS, MaintenanceContext, ServiceAuthority,
+        ServicePurpose,
     },
     receipt::ChangeCursor,
 };
@@ -171,12 +172,65 @@ async fn restore_inner(
         // A ready replay bypasses runtime bootstrap, including its catalog check.
         notarium_canonical::schema::verify_postgres_catalog(&mut database, CLOUD_CANONICAL_SCHEMA)
             .await?;
+        // A valid migration ledger can survive the loss of a Control table.
+        // On initial installation the Control snapshot reads all these tables.
+        let required = TargetTable::ALL
+            .iter()
+            .map(|t| t.name())
+            .collect::<Vec<_>>();
+        let count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_catalog.pg_class
+             WHERE relnamespace='v1_control'::regnamespace AND relkind='r' AND relpersistence='p'
+               AND relname::text=ANY($1::text[])",
+        )
+        .bind(&required)
+        .fetch_one(&mut database)
+        .await
+        .map_err(pg_error)?;
+        if count != required.len() as i64 {
+            return Err(invalid(ValidationReason::InvalidState));
+        }
+        // Check the live Control witnesses without bootstrapping either store.
+        // A concurrent keyring change during file verification requires a retry.
+        let before = current_keys(&mut database).await?;
+        let rows = before.clone();
+        let budget = ctx.budget.clone();
+        read_source(&ctx.budget.cancellation, move || {
+            verify_backup_keys(&target.external_keyring, rows, budget).map(|_| ())
+        })
+        .await?;
+        if current_keys(&mut database).await? != before {
+            return Err(invalid(ValidationReason::InvalidState));
+        }
     }
     Ok(RestoreReport {
         installation: gate.installation,
         archive_digest: gate.archive,
         histories: gate.histories,
     })
+}
+
+async fn current_keys(conn: &mut PgConnection) -> Result<Vec<BackupKeyRow>, PortError> {
+    let rows = sqlx::query_as::<_, (String, String, i64, String, String)>(
+        "SELECT key_id,key_hash,generation,state,canary FROM v1_control.secret_keyring
+         WHERE retired_at IS NULL ORDER BY generation LIMIT $1",
+    )
+    .bind(MAX_BACKUP_KEYS as i64 + 1)
+    .fetch_all(conn)
+    .await
+    .map_err(pg_error)?;
+    Ok(rows
+        .into_iter()
+        .map(
+            |(key_id, key_hash, generation, state, canary)| BackupKeyRow {
+                key_id,
+                key_hash,
+                generation,
+                state,
+                canary,
+            },
+        )
+        .collect())
 }
 
 async fn open_gate(

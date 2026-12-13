@@ -10216,6 +10216,18 @@ async fn paged_archive_export_keeps_chat_appends_out_of_the_cut() {
         .await
         .expect("timed-out export cut leaked");
 
+        let rename = |note, slug: &str| {
+            next_mutation(
+                &scope,
+                &owner,
+                notarium_core::ports::RenameNote {
+                    plan: None,
+                    note,
+                    slug: slug.into(),
+                    title: None,
+                },
+            )
+        };
         let mut latest_leaf = None;
         let cut = store
             .capture_archive_export_paged(
@@ -10248,21 +10260,7 @@ async fn paged_archive_export_keeps_chat_appends_out_of_the_cut() {
                             .value
                             .seq,
                     );
-                    store
-                        .rename_note(
-                            ctx(),
-                            next_mutation(
-                                &scope,
-                                &owner,
-                                notarium_core::ports::RenameNote {
-                                    plan: None,
-                                    note: first,
-                                    slug: "after".into(),
-                                    title: None,
-                                },
-                            ),
-                        )
-                        .await?;
+                    store.rename_note(ctx(), rename(first, "after")).await?;
                     store
                         .create_note(
                             ctx(),
@@ -10414,46 +10412,24 @@ async fn paged_archive_export_keeps_chat_appends_out_of_the_cut() {
             .map(drop);
         assert_validation_err(&too_many, ValidationReason::BudgetExceeded);
 
-        // Editing the carrier does not replace the installed schema. Keep
-        // both versions at their respective paths only when they differ.
+        // A rename advances the note revision even when the bytes stay the
+        // same. A rename after registration must only affect the next cut.
         let schema_body = "# After the cut\n";
-        let edited = "A newer note body.\n";
+        let installed = notarium_syntax::content_digest(schema_body);
         let schema_id = sample_note_id(0xbd);
-        for changed in [false, true] {
-            if changed {
-                let end = schema_body.len();
-                let plan = patch::plan(
-                    schema_body,
-                    frontmatter::analyze(schema_body, DocClass::UserDoc)
-                        .unwrap()
-                        .carrier
-                        .body,
-                    vec![(
-                        CarrierEditOrigin::Body,
-                        ByteSpan::new(end, end).unwrap(),
-                        edited.into(),
-                    )],
-                )
-                .unwrap();
-                store
-                    .edit_note(
-                        ctx(),
-                        next_mutation(
-                            &scope,
-                            &owner,
-                            EditNote {
-                                note: schema_id.clone(),
-                                plan,
-                            },
-                        ),
-                    )
-                    .await
-                    .unwrap();
-            }
+        let check_carrier = async |public: Option<(&str, ContentDigest)>,
+                                   rename_to: Option<&str>| {
             for paged in [false, true] {
                 let snapshot = if paged {
                     store
-                        .capture_archive_export_paged(&ctx(), &claim, async { Ok(()) })
+                        .capture_archive_export_paged(&ctx(), &claim, async {
+                            if let Some(slug) = rename_to {
+                                store
+                                    .rename_note(ctx(), rename(schema_id.clone(), slug))
+                                    .await?;
+                            }
+                            Ok(())
+                        })
                         .await
                 } else {
                     store.capture_archive_export(&ctx(), &claim).await
@@ -10465,19 +10441,50 @@ async fn paged_archive_export_keeps_chat_appends_out_of_the_cut() {
                         _ => None,
                     })
                 };
-                assert_eq!(
-                    blob(".notarium/fields/schema.yaml"),
-                    Some(notarium_syntax::content_digest(schema_body))
-                );
-                assert_eq!(
-                    blob("new-schema.md"),
-                    changed.then(|| notarium_syntax::content_digest(&format!(
-                        "{schema_body}{edited}"
-                    )))
-                );
+                assert_eq!(blob(".notarium/fields/schema.yaml"), Some(installed));
+                assert_eq!(snapshot.entries.len(), 4 + usize::from(public.is_some()));
+                if let Some((path, digest)) = public {
+                    assert_eq!(blob(path), Some(digest));
+                }
                 snapshot.release().await.unwrap();
             }
-        }
+        };
+        check_carrier(None, Some("renamed-schema")).await;
+        check_carrier(Some(("renamed-schema.md", installed)), Some("new-schema")).await;
+        // Returning to the installed slug still leaves a distinct revision.
+        check_carrier(Some(("new-schema.md", installed)), None).await;
+
+        let edited = "A newer note body.\n";
+        let end = schema_body.len();
+        let plan = patch::plan(
+            schema_body,
+            frontmatter::analyze(schema_body, DocClass::UserDoc)
+                .unwrap()
+                .carrier
+                .body,
+            vec![(
+                CarrierEditOrigin::Body,
+                ByteSpan::new(end, end).unwrap(),
+                edited.into(),
+            )],
+        )
+        .unwrap();
+        store
+            .edit_note(
+                ctx(),
+                next_mutation(
+                    &scope,
+                    &owner,
+                    EditNote {
+                        note: schema_id.clone(),
+                        plan,
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+        let edited_digest = notarium_syntax::content_digest(&format!("{schema_body}{edited}"));
+        check_carrier(Some(("new-schema.md", edited_digest)), None).await;
 
         let delete_schema = async |disposition| {
             store

@@ -195,9 +195,12 @@ fn timestamp(sec: i64, nsec: i64) -> Result<(), PortError> {
 
 // The parent and the two skip pointers exist exactly when the branch
 // reaches their distance. A fork can start another root at any entry seq.
-pub(super) fn ancestor_depths(depth: i64) -> Result<[Option<i64>; 3], PortError> {
+pub(super) fn parent_depth(depth: i64, links: [Option<i64>; 3]) -> Result<Option<i64>, PortError> {
     let depth = u32::try_from(depth).map_err(|_| invalid_history())?;
-    Ok([1, 16, 256].map(|distance| depth.checked_sub(distance).map(i64::from)))
+    if links.map(|link| link.is_some()) != [depth >= 1, depth >= 16, depth >= 256] {
+        return Err(invalid_history());
+    }
+    Ok(depth.checked_sub(1).map(i64::from))
 }
 
 // The projection reads the entry's own revision. The branch reader also
@@ -497,7 +500,12 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<u64
                  ELSE 1 END,
                 CASE WHEN r.entity_type='thread' THEN (SELECT t.ext_space_tainted_mask FROM chat_threads t
                   WHERE t.space_id=r.space_id AND t.thread_id=r.entity_key) END,
-                r.created_at_sec,r.created_at_nsec,e.entry_seq
+                r.created_at_sec,r.created_at_nsec,e.entry_seq,
+                CASE WHEN r.entity_type='thread' AND e.entry_seq IS NULL THEN EXISTS(
+                  SELECT 1 FROM change_commands c INDEXED BY uq_change_commands_last_seq
+                  WHERE c.space_id=r.space_id AND c.history_incarnation=r.history_incarnation
+                    AND c.last_seq=r.space_seq AND c.first_seq=r.space_seq
+                    AND c.command_kind IN ('append_chat','consume_chat_input')) ELSE 0 END
          FROM revisions r LEFT JOIN spaces s ON s.space_id=r.space_id
          LEFT JOIN blob_catalog c ON r.entity_type='note' AND c.space_id=r.space_id AND c.content_blake3=r.content_blake3
          LEFT JOIN chat_entries e INDEXED BY idx_chat_entries_created_change
@@ -543,8 +551,11 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<u64
                 check_taint(row.get(13).map_err(sql_error)?, t.taint_mask, t.tainted)?;
                 // A fork can later select another leaf. At creation the new
                 // entry itself was the leaf, even if it has since been erased.
-                if let Some(seq) = row.get::<_, Option<i64>>(16).map_err(sql_error)?
-                    && u64::try_from(seq).ok() != Some(t.head_leaf_seq.get())
+                if row.get::<_, bool>(17).map_err(sql_error)?
+                    || row
+                        .get::<_, Option<i64>>(16)
+                        .map_err(sql_error)?
+                        .is_some_and(|seq| u64::try_from(seq).ok() != Some(t.head_leaf_seq.get()))
                 {
                     return Err(invalid_history());
                 }
@@ -951,33 +962,36 @@ impl Partition<'_> {
         Ok(())
     }
 
-    // Match each edge in its target's partition. Any number of forks can
-    // share one parent without retaining the thread's tree in memory.
-    fn chat_branch(
-        &mut self,
-        space: &str,
-        thread: &str,
-        seq: i64,
-        row: &[PostgresSpoolValue],
-    ) -> Result<(), PortError> {
-        let depth = int(&row[14])?;
-        let mut record = |entry: i64, depth: i64, flag| {
-            self.domain_key(
-                "chat_depth",
-                &[space, thread, &entry.to_string()],
-                &depth.to_be_bytes(),
-                flag,
-            );
+    pub(super) fn chat_branch(&mut self, row: &[PostgresSpoolValue]) -> Result<(), PortError> {
+        let space = string(&row[0])?;
+        let thread = string(&row[1])?;
+        let seq = int(&row[2])?;
+        let link = |index: usize| match &row[index] {
+            PostgresSpoolValue::Null => Ok(None),
+            value => int(value).map(Some),
         };
-        record(seq, depth, PRESENT);
-        for (index, expected) in [3, 15, 16].into_iter().zip(ancestor_depths(depth)?) {
-            match (&row[index], expected) {
-                (PostgresSpoolValue::Int(entry), Some(depth)) => record(*entry, depth, REQUIRED),
-                (PostgresSpoolValue::Null, None) => {}
-                _ => return Err(invalid_history()),
+        let links = [link(3)?, link(15)?, link(16)?];
+        let depth = int(&row[14])?;
+        let parent_depth = parent_depth(depth, links)?;
+        // Compare depths in the parent's partition. Check each longer
+        // jump exactly once, in the partition of the originating entry.
+        if !self.replay {
+            let mut record = |entry: i64, depth: i64, flag| {
+                self.domain_key(
+                    "chat_depth",
+                    &[space, thread, &entry.to_string()],
+                    &depth.to_be_bytes(),
+                    flag,
+                );
+            };
+            record(seq, depth, PRESENT);
+            if let (Some(parent), Some(depth)) = (links[0], parent_depth) {
+                record(parent, depth, REQUIRED);
             }
         }
-        Ok(())
+        let check = !self.replay && self.includes(&sequence_key(space, int(&row[17])?));
+        self.branches
+            .push(key(&[space, thread]), seq, links, check, |_| Ok(None))
     }
 
     pub(super) fn history_row(
@@ -1094,7 +1108,7 @@ impl Partition<'_> {
             let rev = string(&row[4])?;
             let id = key(&[space, "thread", owner]);
             let seq = int(&row[2])?;
-            self.chat_branch(space, owner, seq, row)?;
+            self.chat_branch(row)?;
             let created = int(&row[17])?;
             let event = sequence_key(space, created);
             if self.includes(&event) {
@@ -1366,6 +1380,11 @@ impl Partition<'_> {
             || !self.history.effects.is_empty()
             || !self.history.effect_owners.is_empty()
             || !self.history.schemas.is_empty()
+            || self
+                .history
+                .thread_changes
+                .values()
+                .any(|change| !matches!(change.event, ChatEvent::RevisionOnly))
             || self.history.threads.values().any(|thread| {
                 thread.missing_tip != 0 || thread.largest.checked_add(1) != Some(thread.next)
             })
@@ -1397,13 +1416,13 @@ mod tests {
 
         let db = trusted(true).unwrap();
         db.pragma_update(None, "foreign_keys", false).unwrap();
-        // A chain through depth 256, a fork at depth 15 and another root.
+        // Two branches of depth 256, and a fork at depth 15.
         db.execute_batch(
             "INSERT INTO chat_threads
                 (space_id,history_incarnation,thread_id,kind,owner_id,title,head_leaf_seq,
                  head_rev_id,next_entry_seq,ext_space_tainted_mask,created_seq,updated_seq,
                  created_at_sec,created_at_nsec,updated_at_sec,updated_at_nsec)
-             VALUES ('s',zeroblob(16),'t','personal','a','Chat',259,'r259',260,0,1,260,0,0,0,0);
+             VALUES ('s',zeroblob(16),'t','personal','a','Chat',515,'r515',516,0,1,516,0,0,0,0);
              WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<257)
              INSERT INTO chat_entries
                 (space_id,thread_id,entry_seq,parent_seq,revision_id,kind,author_id,inline_text,
@@ -1412,7 +1431,8 @@ mod tests {
              SELECT 's','t',i,nullif(i-1,0),'legacyEntry1','human','legacyActor1','text','[]',0,1,
                     i-1,CASE WHEN i>16 THEN i-16 END,CASE WHEN i>256 THEN i-256 END,i+1 FROM seq
              UNION ALL SELECT 's','t',258,16,'legacyEntry1','human','legacyActor1','text','[]',0,1,16,1,NULL,259
-             UNION ALL SELECT 's','t',259,NULL,'legacyEntry1','human','legacyActor1','text','[]',0,1,0,NULL,NULL,260;
+             UNION ALL SELECT 's','t',258+i,nullif(257+i,258),'legacyEntry1','human','legacyActor1','text','[]',0,1,
+                    i-1,CASE WHEN i>16 THEN 258+i-16 END,CASE WHEN i>256 THEN 258+i-256 END,259+i FROM seq;
              INSERT INTO revisions
                 (space_id,history_incarnation,rev_id,entity_type,entity_key,space_seq,visibility_seq,
                  metadata_msgpack,actor_id,created_at_sec,created_at_nsec)
@@ -1434,27 +1454,36 @@ mod tests {
                     keys.full = true;
                     return Ok(());
                 }
-                // Feed the same links in reverse order to the logical spool check.
+                // The spool reader requires strictly increasing primary keys.
                 let mut entries = db
-                    .prepare("SELECT * FROM chat_entries ORDER BY entry_seq DESC")
+                    .prepare("SELECT * FROM chat_entries ORDER BY entry_seq")
                     .unwrap();
                 let mut rows = entries.query([]).unwrap();
                 while let Some(entry) = rows.next().unwrap() {
-                    let mut row = vec![Null; 17];
-                    for index in [3, 14, 15, 16] {
+                    let mut row = vec![Null; 18];
+                    row[0] = PostgresSpoolValue::Text("s".into());
+                    row[1] = PostgresSpoolValue::Text("t".into());
+                    for index in [2, 3, 14, 15, 16, 17] {
                         row[index] = entry
                             .get::<_, Option<i64>>(index)
                             .unwrap()
                             .map_or(Null, Int);
                     }
-                    keys.chat_branch("s", "t", entry.get(2).unwrap(), &row)?;
+                    keys.chat_branch(&row)?;
                 }
                 Ok(())
             });
             assert_eq!(spool.is_ok(), valid, "PostgreSQL {case}");
         };
         check(true, "valid branches");
+        db.execute_batch("SAVEPOINT lose_fork; DELETE FROM chat_entries WHERE entry_seq=258")
+            .unwrap();
+        check(false, "missing entry outside the selected branch");
+        db.execute_batch("ROLLBACK TO lose_fork; RELEASE lose_fork")
+            .unwrap();
         for change in [
+            "anc_16_seq=1 WHERE entry_seq=275",
+            "anc_256_seq=1 WHERE entry_seq=515",
             "branch_depth=15 WHERE entry_seq=1",
             "branch_depth=15 WHERE entry_seq=259",
             "parent_seq=1 WHERE entry_seq=259",
@@ -1475,6 +1504,67 @@ mod tests {
             check(false, change);
             db.execute_batch("ROLLBACK TO change_link; RELEASE change_link")
                 .unwrap();
+        }
+    }
+
+    #[test]
+    fn chat_spool_resumes_forks_older_than_the_recent_window() {
+        use PostgresSpoolValue::{Int, Null, Text};
+        // Link a new entry to an old branch whose last entry has already
+        // fallen out of the window. Only one extra pass is needed.
+        for target in [1, 2] {
+            let mut passes = 0;
+            let result = Relations(BTreeMap::new()).verify(&Cancellation::default(), |keys| {
+                passes += 1;
+                let mut row = vec![Null; 18];
+                row[0] = Text("s".into());
+                row[1] = Text("t".into());
+                let last = branches::WINDOW as i64 + 17;
+                for seq in 1..=last {
+                    row[2] = Int(seq);
+                    row[17] = Int(seq + 1);
+                    row[3] = if seq == last {
+                        Int(16)
+                    } else if seq > 1 && seq <= 16 {
+                        Int(seq - 1)
+                    } else {
+                        Null
+                    };
+                    row[14] = Int(if seq == last {
+                        16
+                    } else if seq <= 16 {
+                        seq - 1
+                    } else {
+                        0
+                    });
+                    if seq == last {
+                        row[15] = Int(target);
+                    }
+                    keys.chat_branch(&row)?;
+                }
+                Ok(())
+            });
+            assert_eq!(passes, 2);
+            assert_eq!(result.is_ok(), target == 1);
+        }
+    }
+
+    #[test]
+    fn a_recorded_append_requires_its_entry_even_after_a_fork() {
+        for event in [ChatEvent::RevisionOnly, ChatEvent::LoggedThread([3; 32])] {
+            let expected = matches!(event, ChatEvent::RevisionOnly);
+            let mut change = Some(ThreadChange {
+                revision: [1; 32],
+                leaf: 1,
+                event,
+            });
+            let result = Relations(BTreeMap::new()).verify(&Cancellation::default(), |keys| {
+                keys.history
+                    .thread_changes
+                    .insert([2; 32], change.take().unwrap());
+                Ok(())
+            });
+            assert_eq!(result.is_ok(), expected);
         }
     }
 

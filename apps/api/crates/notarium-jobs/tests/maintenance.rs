@@ -774,6 +774,83 @@ async fn paired_archive_completes_with_a_single_caller_blocking_thread() {
     runtime.shutdown().await.unwrap();
 }
 
+async fn reject_invalid_sqlite_snapshots(
+    canonical: &CanonicalStore,
+    control: &ControlBackup,
+    root: &DataRoot,
+    destination: &Path,
+) {
+    use notarium_core::{
+        DomainError,
+        error::{PortError, ValidationReason},
+    };
+
+    for (path, change, undo) in [
+        (
+            root.control(),
+            "CREATE INDEX unexpected ON users(display_name)",
+            "DROP INDEX unexpected",
+        ),
+        (
+            root.canonical(),
+            "CREATE INDEX unexpected ON spaces(last_seq)",
+            "DROP INDEX unexpected",
+        ),
+        (
+            root.control(),
+            "INSERT INTO user_oidc_identities(issuer,subject,user_id,created_at)
+             VALUES ('issuer','subject','missing',0)",
+            "DELETE FROM user_oidc_identities WHERE user_id='missing'",
+        ),
+        (
+            root.canonical(),
+            "INSERT INTO blob_gc_retries(space_id,retirement_id,retry_at_ms)
+             SELECT space_id,'missing',9223372036854775807 FROM spaces",
+            "DELETE FROM blob_gc_retries WHERE retirement_id='missing'",
+        ),
+        (
+            root.canonical(),
+            "UPDATE schema_meta SET updated_at_nsec=updated_at_nsec+0.5",
+            "UPDATE schema_meta SET updated_at_nsec=CAST(updated_at_nsec AS INTEGER)",
+        ),
+    ] {
+        let db = rusqlite::Connection::open(path).unwrap();
+        db.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+        db.execute_batch(change).unwrap();
+        assert_eq!(
+            db.query_row("PRAGMA integrity_check(1)", [], |row| row
+                .get::<_, String>(0))
+                .unwrap(),
+            "ok"
+        );
+        let error = run_backup(
+            authority(ServicePurpose::Backup),
+            canonical,
+            control,
+            destination,
+            sqlite_backup_options(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&error, PortError::Domain(DomainError::ValidationFailed { diagnostic })
+                if diagnostic.reason == ValidationReason::InvalidArchive),
+            "{change}: {error:?}"
+        );
+        assert!(!destination.exists());
+        assert!(paired_load::artifact_files(&root.staging().join("control")).is_empty());
+        assert!(paired_load::artifact_files(&root.staging().join("backups")).is_empty());
+        assert_eq!(
+            canonical
+                .execute_diagnostic_read_sql_for_test(None, "SELECT count(*) FROM backup_holds")
+                .await
+                .unwrap(),
+            0
+        );
+        db.execute_batch(undo).unwrap();
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sqlite_archive_verification_restore_and_rejection() {
     let scratch = Scratch::new();
@@ -861,6 +938,16 @@ async fn sqlite_archive_verification_restore_and_rejection() {
     .await;
     backup_completes_with_caller_blocking_pool_occupied(&canonical, &binding, &root, &scratch.0)
         .await;
+    // Retry at the same destination after repairing each source and verify the
+    // resulting archive through both fsck and restore below.
+    let destination = scratch.0.join("backup.zip");
+    Box::pin(reject_invalid_sqlite_snapshots(
+        &canonical,
+        &binding,
+        &root,
+        &destination,
+    ))
+    .await;
     let export = held_export(&canonical, &scope, &owner).await;
     rusqlite::Connection::open(root.canonical())
         .unwrap()
@@ -888,7 +975,6 @@ async fn sqlite_archive_verification_restore_and_rejection() {
     assert_eq!((live.spaces, live.blobs, live.readable_keys), (1, 1, 1));
     assert!(paired_load::artifact_files(&root.staging().join("control")).is_empty());
     assert!(paired_load::artifact_files(&root.staging().join("backups")).is_empty());
-    let destination = scratch.0.join("backup.zip");
     let (backup, concurrent_write) = Box::pin(capture_with_a_live_write(
         &canonical,
         &binding,
@@ -1733,11 +1819,39 @@ async fn replay_published_local(
     assert_eq!(fs::read(&foreign).unwrap(), b"keep too");
     assert!(pending.exists());
     fs::remove_file(foreign).unwrap();
+    // The catalog on this target is independent of the separately saved one.
+    // Even after the manifest identity is journaled, require a consistent
+    // pointer and Control witness while allowing both to advance together.
+    let published = fs::read(&pending).unwrap();
+    let pointer = restored.keyring().join("active.json");
+    let original = fs::read(&pointer).unwrap();
+    let mut next: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    let generation = next["generation"].as_i64().unwrap();
+    next["generation"] = (generation + 1).into();
+    fs::write(&pointer, serde_json::to_vec(&next).unwrap()).unwrap();
+    assert!(retry().await.is_err());
+    assert_eq!(fs::read(&pending).unwrap(), published);
+    let set_generation = |value| {
+        assert_eq!(
+            rusqlite::Connection::open(restored.control())
+                .unwrap()
+                .execute(
+                    "UPDATE secret_keyring SET generation=?1 WHERE state='active'",
+                    [value]
+                )
+                .unwrap(),
+            1
+        );
+    };
+    set_generation(generation + 1);
     let recovered = retry().await.unwrap();
     assert_eq!(recovered.histories, report.histories);
     assert_eq!(fs::read(live_file).unwrap(), b"keep");
     assert!(!stage.root().exists());
     assert!(!pending.exists());
+    // Subsequent backup tests use the original separately saved keyring.
+    set_generation(generation);
+    fs::write(pointer, original).unwrap();
 }
 
 #[derive(serde::Deserialize)]
@@ -2417,6 +2531,31 @@ async fn check_ready_cloud_witnesses(
             BackupOptions::default(),
         )
     };
+    let readiness =
+        "SELECT row_to_json(r)::text FROM notarium_restore.readiness r WHERE singleton=1";
+    let published: String = sqlx::query_scalar(readiness)
+        .fetch_one(&mut *db)
+        .await
+        .unwrap();
+    let advance =
+        "UPDATE v1_control.secret_keyring SET generation=generation+$1 WHERE state='active'";
+    let changed = sqlx::query(advance)
+        .bind(1_i64)
+        .execute(&mut *db)
+        .await
+        .unwrap();
+    assert_eq!(changed.rows_affected(), 1);
+    assert!(matches!(retry().await, Err(PortError::Unavailable(_))));
+    let preserved: String = sqlx::query_scalar(readiness)
+        .fetch_one(&mut *db)
+        .await
+        .unwrap();
+    assert_eq!(preserved, published);
+    sqlx::query(advance)
+        .bind(-1_i64)
+        .execute(&mut *db)
+        .await
+        .unwrap();
     sqlx::raw_sql(
         "CREATE TEMP TABLE saved_schema AS
            SELECT schema_version,manifest_checksum FROM v1_canonical.schema_meta;
@@ -2452,6 +2591,19 @@ async fn check_ready_cloud_witnesses(
         .await
         .unwrap();
     }
+    sqlx::query("ALTER TABLE v1_control.control_operations RENAME TO displaced_operations")
+        .execute(&mut *db)
+        .await
+        .unwrap();
+    assert!(matches!(
+        retry().await,
+        Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+            if diagnostic.reason == ValidationReason::InvalidState
+    ));
+    sqlx::query("ALTER TABLE v1_control.displaced_operations RENAME TO control_operations")
+        .execute(&mut *db)
+        .await
+        .unwrap();
     // Schema metadata can be intact when a required physical index is missing.
     sqlx::query(
         "ALTER INDEX v1_canonical.idx_folder_heads_parent_lifecycle RENAME TO displaced_index",

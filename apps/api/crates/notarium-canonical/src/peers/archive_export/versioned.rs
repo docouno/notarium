@@ -19,7 +19,10 @@ const PAGE_BUDGET: Duration = Duration::from_millis(45);
 const TITLE_PAGE_BYTES: usize = 1024 * 1024;
 const MAX_EXPORT_FOLDERS: usize = 200_000;
 
-type SchemaCarrier = (String, ContentDigest);
+struct SchemaCarrier {
+    duplicate_note_id: Option<String>,
+    digest: ContentDigest,
+}
 
 #[derive(Clone)]
 struct VersionedCut {
@@ -542,16 +545,18 @@ async fn read_schema(
                 .await
         };
     }
-    let row: Option<(String, Option<Vec<u8>>)> = match tx {
+    let row: Option<(Option<String>, Option<Vec<u8>>)> = match tx {
         BackendConn::Sqlite(conn) => read!(conn),
         BackendConn::Postgres(conn) => read!(conn),
     }
     .map_err(sql_error)?;
-    let Some((note, bytes)) = row else {
+    let Some((duplicate_note_id, bytes)) = row else {
         return Ok(None);
     };
-    let hash = digest(bytes.ok_or_else(|| invalid(ValidationReason::InvalidDigest))?)?;
-    Ok(Some((note, hash)))
+    Ok(Some(SchemaCarrier {
+        duplicate_note_id,
+        digest: digest(bytes.ok_or_else(|| invalid(ValidationReason::InvalidDigest))?)?,
+    }))
 }
 
 type NoteRow = (String, String, String, Option<String>, String);
@@ -566,13 +571,14 @@ async fn read_notes(
     remaining: &mut usize,
 ) -> Result<Vec<ExportEntry>, PortError> {
     let mut result = Vec::new();
-    if let Some((_, digest)) = schema {
+    if let Some(schema) = schema {
         charge_path(remaining, SCHEMA_PATH)?;
         result.push(ExportEntry {
             path: SCHEMA_PATH.into(),
-            data: ExportData::Blob(*digest),
+            data: ExportData::Blob(schema.digest),
         });
     }
+    let duplicate_note_id = schema.and_then(|s| s.duplicate_note_id.as_ref());
     let mut cached_paths = HashMap::new();
     let mut cached_bytes = MAX_EXPORT_METADATA_BYTES;
     visit_pages::<NoteRow>(
@@ -603,9 +609,7 @@ async fn read_notes(
             let hash = hex::decode(hash.ok_or_else(|| invalid(ValidationReason::InvalidDigest))?)
                 .map_err(|_| invalid(ValidationReason::InvalidDigest))?;
             let hash = digest(hash)?;
-            // An ordinary note edit can advance the active head independently
-            // of the revision installed as the Space schema.
-            if schema.is_some_and(|(note, carrier)| *note == id && *carrier == hash) {
+            if duplicate_note_id == Some(&id) {
                 return Ok(());
             }
             if result.len() >= budget.max_files as usize {

@@ -520,6 +520,10 @@ pub(super) async fn interrupted_install(
             &control,
             "UPDATE _sqlx_migrations SET checksum=zeroblob(48) WHERE version=1".into(),
         ),
+        (
+            &control,
+            "UPDATE secret_keyring SET generation=generation+1 WHERE state='active'".into(),
+        ),
     ] {
         let pristine = fs::read(database).unwrap();
         assert_eq!(

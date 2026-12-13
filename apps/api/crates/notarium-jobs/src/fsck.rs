@@ -446,6 +446,27 @@ pub(crate) fn verify_sqlite_canonical_epoch(
     })
 }
 
+// The participants already check the physical copies while spooling. Share
+// the catalog, epoch and foreign key checks with the archive reader, which
+// must also run its own integrity_check on the supplied bytes.
+pub(crate) fn verify_sqlite_canonical_snapshot(
+    db: &Connection,
+    installation: &InstallationId,
+) -> Result<(), PortError> {
+    check_sqlite_canonical(db)?;
+    verify_sqlite_canonical_epoch(db, installation)?;
+    check_foreign_keys(db)
+}
+
+pub(crate) fn verify_sqlite_control_snapshot(
+    db: &Connection,
+    installation: &InstallationId,
+) -> Result<(), PortError> {
+    check_sqlite_control(db)?;
+    verify_sqlite_control_epoch(db, installation)?;
+    check_foreign_keys(db)
+}
+
 pub(crate) fn inspect_sqlite(
     control: ArchiveRange,
     canonical: ArchiveRange,
@@ -455,9 +476,7 @@ pub(crate) fn inspect_sqlite(
 ) -> Result<SqliteFacts, PortError> {
     let (cuts, revisions) =
         with_database(canonical, manifest.canonical.bytes, cancellation, |db| {
-            // Reject replacement views before querying any archive-owned object.
-            check_sqlite_canonical(db)?;
-            verify_sqlite_canonical_epoch(db, &manifest.installation)?;
+            verify_sqlite_canonical_snapshot(db, &manifest.installation)?;
             check_integrity(db)?;
             let archive = index.is_some();
             let revisions = verify_sqlite_references(db, index, archive, cancellation)?;
@@ -466,40 +485,45 @@ pub(crate) fn inspect_sqlite(
             Ok((cuts, revisions))
         })?;
     let keys = with_database(control, manifest.control.bytes, cancellation, |db| {
-        check_sqlite_control(db)?;
+        verify_sqlite_control_snapshot(db, &manifest.installation)?;
         check_integrity(db)?;
         verify_sqlite_operations(db, &cuts.histories, cancellation)?;
-        verify_sqlite_control_epoch(db, &manifest.installation)?;
-        let mut controls = db
-            .prepare(
-                "SELECT key_id,key_hash,generation,state,canary FROM secret_keyring
-             WHERE retired_at IS NULL ORDER BY generation LIMIT 4097",
-            )
-            .map_err(sql_error)?;
-        let mut rows = controls.query([]).map_err(sql_error)?;
-        let mut keys = Vec::new();
-        let mut bytes = 0;
-        while let Some(row) = rows.next().map_err(sql_error)? {
-            let key = BackupKeyRow {
-                key_id: row.get(0).map_err(sql_error)?,
-                key_hash: row.get(1).map_err(sql_error)?,
-                generation: row.get(2).map_err(sql_error)?,
-                state: row.get(3).map_err(sql_error)?,
-                canary: row.get(4).map_err(sql_error)?,
-            };
-            bytes += key.key_id.len() + key.key_hash.len() + key.state.len() + key.canary.len();
-            if keys.len() >= MAX_BACKUP_KEYS || bytes > MAX_BACKUP_KEY_FIELDS_BYTES {
-                return Err(invalid(ValidationReason::BudgetExceeded));
-            }
-            keys.push(key);
-        }
-        Ok(keys)
+        sqlite_backup_keys(db)
     })?;
     Ok(SqliteFacts {
         keys,
         cuts,
         revisions,
     })
+}
+
+pub(crate) fn sqlite_backup_keys(db: &Connection) -> Result<Vec<BackupKeyRow>, PortError> {
+    let mut controls = db
+        .prepare(
+            "SELECT key_id,key_hash,generation,state,canary FROM secret_keyring
+             WHERE retired_at IS NULL ORDER BY generation LIMIT ?1",
+        )
+        .map_err(sql_error)?;
+    let mut rows = controls
+        .query([MAX_BACKUP_KEYS as i64 + 1])
+        .map_err(sql_error)?;
+    let mut keys = Vec::new();
+    let mut bytes = 0;
+    while let Some(row) = rows.next().map_err(sql_error)? {
+        let key = BackupKeyRow {
+            key_id: row.get(0).map_err(sql_error)?,
+            key_hash: row.get(1).map_err(sql_error)?,
+            generation: row.get(2).map_err(sql_error)?,
+            state: row.get(3).map_err(sql_error)?,
+            canary: row.get(4).map_err(sql_error)?,
+        };
+        bytes += key.key_id.len() + key.key_hash.len() + key.state.len() + key.canary.len();
+        if keys.len() >= MAX_BACKUP_KEYS || bytes > MAX_BACKUP_KEY_FIELDS_BYTES {
+            return Err(invalid(ValidationReason::BudgetExceeded));
+        }
+        keys.push(key);
+    }
+    Ok(keys)
 }
 
 pub(crate) fn verify_sqlite_spaces(
@@ -589,6 +613,10 @@ fn check_integrity(db: &Connection) -> Result<(), PortError> {
     {
         return Err(invalid(ValidationReason::InvalidArchive));
     }
+    Ok(())
+}
+
+fn check_foreign_keys(db: &Connection) -> Result<(), PortError> {
     let mut foreign_keys = db.prepare("PRAGMA foreign_key_check").map_err(sql_error)?;
     if foreign_keys.column_count() != 4
         || foreign_keys
@@ -922,8 +950,7 @@ fn verify_canonical_spool(
                     let record = index.find(space, hash)?;
                     note_archived_parts(keys, &index.data, record, publication, budget)?;
                 }
-                checks.check(table, row, Some(keys))?;
-                keys.canonical(table, row)
+                keys.canonical(&mut checks, table, row)
             },
             |_, _| check_cancelled(&budget.cancellation),
         )?;

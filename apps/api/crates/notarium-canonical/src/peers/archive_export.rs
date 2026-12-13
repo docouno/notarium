@@ -1468,12 +1468,15 @@ async fn note_entries(
 }
 
 // Both cuts seek the one current installation and its immutable revision.
+// Decide which note to omit at the cut. A rename changes the head revision
+// without changing the digest, and the head can advance again before page one.
 // Keep a missing revision visible so it fails digest validation.
 macro_rules! schema_carrier {
     () => {
-        "SELECT s.schema_note_id, r.content_blake3 FROM space_field_schemas s
+        "SELECT n.note_id AS duplicate_note_id, r.content_blake3 FROM space_field_schemas s
        LEFT JOIN revisions r ON r.space_id=$1 AND r.entity_type='note'
          AND r.entity_key=s.schema_note_id AND r.space_seq=s.created_seq AND r.history_incarnation=$2
+       LEFT JOIN note_heads n ON n.space_id=$1 AND n.note_id=s.schema_note_id AND n.head_rev_id=r.rev_id
        WHERE s.space_id=$1 AND s.is_current=1"
     };
 }
@@ -1501,8 +1504,7 @@ macro_rules! space_notes {
             $note_index,
             "
      WHERE n.space_id=$1 AND n.parent_folder_id=p.folder_id AND n.lifecycle_state='active'
-       AND NOT EXISTS(SELECT 1 FROM schema_note s WHERE s.schema_note_id=n.note_id
-         AND s.content_blake3=n.content_blake3)
+       AND NOT EXISTS(SELECT 1 FROM schema_note s WHERE s.duplicate_note_id=n.note_id)
      UNION ALL
      SELECT '.notarium/fields/schema.yaml', 'user-doc', content_blake3 FROM schema_note
      LIMIT $3"
@@ -2029,7 +2031,7 @@ mod tests {
              VALUES('space','root',1,'','','',0,'active',0,'rev',0,0,0,0);
              INSERT INTO note_heads(space_id,note_id,parent_folder_id,slug,slug_fold,title,title_fold,doc_class,head_rev_id,
                  content_blake3,byte_size,lifecycle_state,created_seq,updated_seq,created_at_sec,created_at_nsec,updated_at_sec,updated_at_nsec,last_actor_id)
-             VALUES('space','carrier','root','s','s','','','user-doc','r4000',randomblob(32),1,'active',1,4000,0,0,0,0,'actor');
+             VALUES('space','carrier','root','s','s','','','user-doc','r4000',zeroblob(32),1,'active',1,4000,0,0,0,0,'actor');
              WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM seq WHERE i<2000)
              INSERT INTO space_field_schemas
              SELECT 'space',printf('s%d',i),'carrier',i=2000,x'00',zeroblob(32),i,i,0,0 FROM seq;
@@ -2037,7 +2039,7 @@ mod tests {
              INSERT INTO revisions(space_id,history_incarnation,rev_id,entity_type,entity_key,space_seq,visibility_seq,content_blake3,
                  metadata_msgpack,actor_id,created_at_sec,created_at_nsec)
              SELECT 'space',zeroblob(16),printf('r%d',i),'note','carrier',i,i,
-                 CASE WHEN i=2000 THEN zeroblob(32) ELSE randomblob(32) END,x'00','actor',0,0 FROM seq;"
+                 CASE WHEN i IN (2000,4000) THEN zeroblob(32) ELSE randomblob(32) END,x'00','actor',0,0 FROM seq;"
         ).unwrap();
         let history = &[0_u8; 16][..];
         for analyzed in [false, true] {
@@ -2054,11 +2056,14 @@ mod tests {
                 .unwrap();
             assert_eq!(files.len(), 2);
             assert!(files.contains(&(super::SCHEMA_PATH.to_string(), vec![0; 32])));
+            assert!(files.contains(&("s.md".to_string(), vec![0; 32])));
             let mut page = db.prepare(super::SCHEMA_CARRIER).unwrap();
-            let data: Vec<u8> = page
-                .query_row(params!["space", history], |row| row.get(1))
+            let carrier: (Option<String>, Vec<u8>) = page
+                .query_row(params!["space", history], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })
                 .unwrap();
-            assert_eq!(data, vec![0; 32]);
+            assert_eq!(carrier, (None, vec![0; 32]));
             for query in [compact, page] {
                 let steps = query.get_status(rusqlite::StatementStatus::VmStep);
                 assert!(steps < 2_000, "{steps} steps with analyzed={analyzed}");

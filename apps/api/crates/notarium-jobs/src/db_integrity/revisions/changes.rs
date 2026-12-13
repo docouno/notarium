@@ -48,20 +48,31 @@ fn sqlite_text<'r>(row: &'r rusqlite::Row<'_>, column: usize) -> Result<&'r str,
 
 // Job visibility resolves the retained input even for terminal jobs. Restore
 // clears artifact pointers, results and claim ownership before publication.
-fn check_job(id: &str, kind: &str, erased: bool, wire: Option<&[u8]>) -> Result<(), PortError> {
+fn check_job(
+    id: &str,
+    kind: &str,
+    erased: bool,
+    wire: Option<&[u8]>,
+) -> Result<Vec<NoteId>, PortError> {
     JobId::parse(id).map_err(|_| invalid_history())?;
     verify_retained_job_payload(kind, erased, wire, |body| shape::check("content_job", body))
 }
 
 fn sqlite_jobs(db: &Connection, cancellation: &Cancellation) -> Result<(), PortError> {
-    // Keep a missing blob distinct from an old export omitted by the size
-    // projection. SQLite CHECK constraints alone do not ensure integer storage.
+    let mut owner = db
+        .prepare(
+            "SELECT 1 FROM payload_owners WHERE space_id=?1 AND payload_kind='content_job'
+             AND payload_id=?2 AND note_id=?3",
+        )
+        .map_err(sql_error)?;
+    // typeof reads only the record header, even for an oversized export.
+    // Check erasure before the size projection can hide a non-NULL payload.
     let mut jobs = db
         .prepare(
-            "SELECT job_id,job_kind,payload_erased_by_purge,
+            "SELECT space_id,job_id,job_kind,payload_erased_by_purge,
            CASE WHEN payload_erased_by_purge=0 AND typeof(payload_msgpack)='blob'
              AND length(payload_msgpack)<=?1 THEN payload_msgpack END,
-           (payload_erased_by_purge=0 AND typeof(payload_msgpack)<>'blob')
+           typeof(payload_msgpack)<>CASE payload_erased_by_purge WHEN 0 THEN 'blob' ELSE 'null' END
            OR typeof(required_classes_mask)<>'integer' OR typeof(lease_epoch)<>'integer'
            OR typeof(attempts)<>'integer' OR typeof(completed_units)<>'integer'
            OR typeof(total_units) NOT IN ('integer','null') OR typeof(created_seq)<>'integer'
@@ -71,20 +82,35 @@ fn sqlite_jobs(db: &Connection, cancellation: &Cancellation) -> Result<(), PortE
     let mut rows = jobs.query([MAX_JOB_WIRE_BYTES as i64]).map_err(sql_error)?;
     while let Some(row) = rows.next().map_err(sql_error)? {
         check_cancelled(cancellation)?;
-        if row.get::<_, bool>(4).map_err(sql_error)? {
+        if row.get::<_, bool>(5).map_err(sql_error)? {
             return Err(invalid_history());
         }
-        let wire = match row.get_ref(3).map_err(sql_error)? {
+        let wire = match row.get_ref(4).map_err(sql_error)? {
             ValueRef::Null => None,
             ValueRef::Blob(bytes) => Some(bytes),
             _ => return Err(invalid_history()),
         };
-        check_job(
-            sqlite_text(row, 0)?,
-            sqlite_text(row, 1)?,
-            row.get::<_, i64>(2).map_err(sql_error)? != 0,
+        let space = sqlite_text(row, 0)?;
+        let id = sqlite_text(row, 1)?;
+        let mut notes = check_job(
+            id,
+            sqlite_text(row, 2)?,
+            row.get::<_, i64>(3).map_err(sql_error)? != 0,
             wire,
         )?;
+        // The writer stores one owner per distinct selection. Reuse the
+        // decoder's bounded vector for ordered point lookups.
+        notes.sort_unstable();
+        notes.dedup();
+        for note in notes {
+            check_cancelled(cancellation)?;
+            if !owner
+                .exists([space, id, note.as_str()])
+                .map_err(sql_error)?
+            {
+                return Err(invalid_history());
+            }
+        }
     }
     Ok(())
 }
@@ -250,10 +276,22 @@ impl Partition<'_> {
             "change_log" => (3, 4, 5, 12, REQUIRED),
             "content_jobs" => {
                 let id = string(&row[1])?;
-                if self.includes(&key(&[string(&row[0])?, id])) {
-                    let erased = int(&row[4])? != 0;
-                    let wire = if erased { None } else { Some(bytes(&row[3])?) };
-                    check_job(id, string(&row[2])?, erased, wire)?;
+                let job = key(&[string(&row[0])?, id]);
+                let kind = string(&row[2])?;
+                let erased = int(&row[4])? != 0;
+                // Owners precede jobs in the spool. Partition by individual
+                // links because one selection can exceed the key budget.
+                if self.includes(&job) || (kind == "export" && !erased) {
+                    let wire = match &row[3] {
+                        PostgresSpoolValue::Null if erased => None,
+                        value => Some(bytes(value)?),
+                    };
+                    for note in check_job(id, kind, erased, wire)? {
+                        self.domain_key("job_owner", &[note.as_str()], &job, REQUIRED);
+                        if self.full {
+                            break;
+                        }
+                    }
                 }
                 return Ok(());
             }
@@ -272,9 +310,7 @@ impl Partition<'_> {
                             self.history
                                 .effect_owners
                                 .insert((id, key(&[note.as_str()])));
-                            if self.keys.len() + self.references.len() + self.history.len()
-                                > MAX_KEYS_PER_PARTITION
-                            {
+                            if self.key_count() > MAX_KEYS_PER_PARTITION {
                                 self.full = true;
                                 break;
                             }
@@ -286,9 +322,14 @@ impl Partition<'_> {
                 return Ok(());
             }
             "payload_owners" => {
+                let kind = string(&row[1])?;
+                if kind == "content_job" {
+                    let job = key(&[string(&row[0])?, string(&row[2])?]);
+                    self.domain_key("job_owner", &[string(&row[3])?], &job, PRESENT);
+                }
                 // Owners follow payloads in the spool. Keep requirements in
                 // the payload partition even if the note hashes elsewhere.
-                if !self.history.effect_owners.is_empty() && string(&row[1])? == "change_payload" {
+                if !self.history.effect_owners.is_empty() && kind == "change_payload" {
                     let id = key(&[string(&row[0])?, string(&row[2])?]);
                     if self.includes(&id) {
                         self.history
@@ -451,45 +492,61 @@ mod tests {
              INSERT INTO change_log SELECT space_id,1,history_incarnation,'a',1,1,'job','legacyItem01',
                'create','legacyRev001','active',NULL,NULL,0 FROM spaces;",
         ).unwrap();
-        let verify = |kind: &str, erased: bool, wire: Option<&[u8]>, valid: bool| {
-            // Neither invalid result bytes nor stale artifact pointers survive restore.
-            db.execute(
-                "INSERT OR REPLACE INTO content_jobs
+        let with_owners =
+            |kind: &str, erased: bool, wire: Option<&[u8]>, owners: &[[&str; 4]], valid: bool| {
+                db.execute("DELETE FROM payload_owners", []).unwrap();
+                for &owner in owners {
+                    db.execute("INSERT INTO payload_owners VALUES (?1,?2,?3,?4)", owner)
+                        .unwrap();
+                }
+                // Neither invalid result bytes nor stale artifact pointers survive restore.
+                db.execute(
+                    "INSERT OR REPLACE INTO content_jobs
                  (space_id,job_id,job_kind,payload_msgpack,payload_erased_by_purge,state,
                   lease_epoch,artifacts_json,result_msgpack,created_seq,updated_seq)
                  VALUES ('legacySp0001','legacyItem01',?1,?2,?3,'succeeded',1,'stale',x'C1',1,1)",
-                params![kind, wire, erased],
-            )
-            .unwrap();
-            let cancellation = Cancellation::default();
-            db.pragma_update(None, "query_only", true).unwrap();
-            assert_eq!(sqlite(&db, &cancellation).is_ok(), valid, "SQLite {kind}");
-            db.pragma_update(None, "query_only", false).unwrap();
-            let row = [
-                Text("legacySp0001".into()),
-                Text("legacyItem01".into()),
-                Text(kind.into()),
-                wire.map_or(Null, |v| Bytes(v.to_vec())),
-                Int(i64::from(erased)),
-                Int(0),
-                Text("succeeded".into()),
-                Null,
-                Int(1),
-                Null,
-                Int(1),
-                Int(0),
-                Null,
-                Text("stale".into()),
-                Bytes(vec![0xc1]),
-                Null,
-                Int(1),
-                Int(1),
-                Null,
-            ];
-            let checked = Relations(BTreeMap::new()).verify(&cancellation, |keys| {
-                keys.check_change("content_jobs", &row)
-            });
-            assert_eq!(checked.is_ok(), valid, "spool {kind}");
+                    params![kind, wire, erased],
+                )
+                .unwrap();
+                let cancellation = Cancellation::default();
+                db.pragma_update(None, "query_only", true).unwrap();
+                assert_eq!(sqlite(&db, &cancellation).is_ok(), valid, "SQLite {kind}");
+                db.pragma_update(None, "query_only", false).unwrap();
+                let row = [
+                    Text("legacySp0001".into()),
+                    Text("legacyItem01".into()),
+                    Text(kind.into()),
+                    wire.map_or(Null, |v| Bytes(v.to_vec())),
+                    Int(i64::from(erased)),
+                    Int(0),
+                    Text("succeeded".into()),
+                    Null,
+                    Int(1),
+                    Null,
+                    Int(1),
+                    Int(0),
+                    Null,
+                    Text("stale".into()),
+                    Bytes(vec![0xc1]),
+                    Null,
+                    Int(1),
+                    Int(1),
+                    Null,
+                ];
+                let checked = Relations(BTreeMap::new()).verify(&cancellation, |keys| {
+                    if owners.len() > 1 && keys.bits < 2 {
+                        keys.full = true;
+                        return Ok(());
+                    }
+                    for &owner in owners {
+                        keys.check_change("payload_owners", &owner.map(|s| Text(s.into())))?;
+                    }
+                    keys.check_change("content_jobs", &row)
+                });
+                assert_eq!(checked.is_ok(), valid, "spool {kind}");
+            };
+        let verify = |kind: &str, erased: bool, wire: Option<&[u8]>, valid: bool| {
+            with_owners(kind, erased, wire, &[], valid)
         };
         let input = json!({"kind":"import","data":{"artifact":"legacyUpload"}});
         let plain = encode_msgpack(&input).unwrap();
@@ -502,19 +559,62 @@ mod tests {
         verify("export", false, Some(&plain), false);
         verify("export", false, None, false);
         verify("export", true, None, true);
+        db.execute("UPDATE content_jobs SET payload_msgpack=0.1", [])
+            .unwrap();
+        assert!(sqlite(&db, &Cancellation::default()).is_err());
+        verify("export", true, Some(&[]), false);
 
-        let mut delegated = b"NJ2\0".to_vec();
-        delegated.extend(encode_msgpack(&json!({
-            "input": input,
-            "delegation": {
-                "scope": {"space_id":"legacySp0001","incarnation":HistoryIncarnation::from_bytes([0;16])},
-                "principal":"legacyUser01","grant":"legacyGrnt01","role":"Owner",
-                "credential":{"kind":"trusted_none"},"read_classes":[],"write_classes":[]
-            }
-        })).unwrap());
+        let delegate = |input: serde_json::Value| {
+            let mut delegated = b"NJ2\0".to_vec();
+            delegated.extend(encode_msgpack(&json!({
+                "input": input,
+                "delegation": {
+                    "scope": {"space_id":"legacySp0001","incarnation":HistoryIncarnation::from_bytes([0;16])},
+                    "principal":"legacyUser01","grant":"legacyGrnt01","role":"Owner",
+                    "credential":{"kind":"trusted_none"},"read_classes":[],"write_classes":[]
+                }
+            })).unwrap());
+            delegated
+        };
+        let mut delegated = delegate(input);
         verify("import", false, Some(&delegated), true);
         delegated.pop();
         verify("import", false, Some(&delegated), false);
+
+        let whole = delegate(json!({"kind":"export_space","data":{"encrypted":false}}));
+        verify("export", false, Some(&whole), true);
+        let selected = json!({"kind":"export","data":{
+            "notes":["legacyNote01","legacyNote02","legacyNote01"], "encrypted":false
+        }});
+        let plain = encode_msgpack(&selected).unwrap();
+        let delegated = delegate(selected);
+        let first = [
+            "legacySp0001",
+            "content_job",
+            "legacyItem01",
+            "legacyNote01",
+        ];
+        let second = [
+            "legacySp0001",
+            "content_job",
+            "legacyItem01",
+            "legacyNote02",
+        ];
+        for wire in [&plain, &delegated] {
+            with_owners("export", false, Some(wire), &[first, second], true);
+            with_owners("export", false, Some(wire), &[first], false);
+            for (index, wrong) in [
+                (0, "legacySp0002"),
+                (1, "change_payload"),
+                (2, "legacyItem02"),
+            ] {
+                let mut other = second;
+                other[index] = wrong;
+                with_owners("export", false, Some(wire), &[first, other], false);
+            }
+        }
+        // A purge removes the triggering owner. Other links can remain.
+        with_owners("export", true, None, &[first], true);
 
         // A valid historical selection can contain more nodes than a revision.
         #[derive(serde::Serialize)]
@@ -535,10 +635,11 @@ mod tests {
         let count = MAX_MSGPACK_DECODE_BYTES / 13;
         let large = selection(count - 10);
         assert!(large.len() <= MAX_MSGPACK_DECODE_BYTES);
-        verify("export", false, Some(&large), true);
+        with_owners("export", false, Some(&large), &[first], true);
         let oversized = selection(count);
         assert!(oversized.len() > MAX_JOB_WIRE_BYTES);
         verify("export", false, Some(&oversized), true);
+        verify("export", true, Some(&oversized), false);
         verify("import", false, Some(&oversized), false);
     }
 

@@ -198,6 +198,8 @@ enum HistoryCase {
     EventRevision,
     JobInputMissing,
     JobInputMalformed,
+    MissingJobOwner,
+    ErasedJobWithPayload,
     BinaryTitle,
     TitleMismatch,
     RoomEpoch(i64),
@@ -219,6 +221,15 @@ enum HistoryCase {
     WrongResource,
     WrongDigest,
     WrongRevision,
+}
+
+// Turn the whole-Space export into a readable selection without adding
+// the corresponding purge owner.
+fn selected_export(note: &str) -> Vec<u8> {
+    notarium_canonical::codec::encode_msgpack(&serde_json::json!({
+        "kind": "export", "data": {"notes": [note], "encrypted": false}
+    }))
+    .unwrap()
 }
 
 fn effect_note(data: &[u8]) -> Option<String> {
@@ -282,6 +293,17 @@ impl HistoryCase {
                 let wire=(self==JobInputMalformed).then_some(vec![0xc1u8]);
                 assert_eq!(db.execute("UPDATE content_jobs SET payload_msgpack=?1 WHERE job_kind='import' AND payload_erased_by_purge=0",[wire]).unwrap(),1);
             }
+            MissingJobOwner => {
+                let note: String = db.query_row("SELECT note_id FROM note_heads LIMIT 1", [], |row| row.get(0)).unwrap();
+                assert_eq!(db.execute(
+                    "UPDATE content_jobs SET payload_msgpack=?1 WHERE job_kind='export' AND payload_erased_by_purge=0",
+                    [selected_export(&note)],
+                ).unwrap(), 1);
+            }
+            ErasedJobWithPayload => assert_eq!(db.execute(
+                "UPDATE content_jobs SET payload_erased_by_purge=1,payload_msgpack=0.1 WHERE job_kind='export'",
+                [],
+            ).unwrap(), 1),
             MissingTip => db.execute_batch(
                 "DELETE FROM chat_entry_note_refs; DELETE FROM chat_entries;
                  UPDATE chat_threads SET next_entry_seq=1;",
@@ -540,6 +562,25 @@ impl HistoryCase {
                     } else {
                         Bytes(vec![0xc1])
                     };
+                });
+            }
+            MissingJobOwner | ErasedJobWithPayload => {
+                let notes = table_rows(spool, "note_heads");
+                let Text(note) = &notes[0][1] else {
+                    unreachable!()
+                };
+                return change_table(spool, "content_jobs", |rows| {
+                    let job = rows
+                        .iter_mut()
+                        .find(|r| matches!(&r[2], Text(kind) if kind=="export"))
+                        .unwrap();
+                    assert_eq!(job[4], Int(0));
+                    assert!(matches!(job[3], Bytes(_)));
+                    if self == MissingJobOwner {
+                        job[3] = Bytes(selected_export(note));
+                    } else {
+                        job[4] = Int(1);
+                    }
                 });
             }
             MissingTip | OccupiedNext => {
@@ -1051,6 +1092,8 @@ pub(super) async fn check_chats_and_rooms(
         InvalidRevisionTime("folder"),
         InvalidRevisionTime("thread"),
         InvalidRevisionTime("note"),
+        MissingJobOwner,
+        ErasedJobWithPayload,
         FutureSequence("chat_entries", "created_space_seq"),
         MissingAppend,
         WrongAppendKind,

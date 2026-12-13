@@ -1345,27 +1345,35 @@ fn oversized_export(kind: &str, erased: i64, payload: Option<&[u8]>) -> bool {
         })
 }
 
-/// Check the retained input using the change reader's decoder. The caller
-/// checks the MessagePack shape before deserialization. An unerased row may
-/// omit the wire bytes only if the stored blob exceeds MAX_JOB_WIRE_BYTES.
+/// Check the retained input using the change reader's decoder and return
+/// the selected notes that need purge ownership. The caller checks the
+/// MessagePack shape before deserialization. Only erased rows and blobs
+/// larger than MAX_JOB_WIRE_BYTES may omit the wire bytes.
 pub fn verify_retained_job_payload(
     kind: &str,
     erased: bool,
     payload: Option<&[u8]>,
     check_body: impl FnOnce(&[u8]) -> Result<(), PortError>,
-) -> Result<(), PortError> {
+) -> Result<Vec<NoteId>, PortError> {
     let invalid = || DomainError::validation(ValidationReason::InvalidArchive);
     if erased {
+        if payload.is_some() {
+            return Err(invalid().into());
+        }
         sanitize_erased_job_kind(kind).map_err(|_| invalid())?;
     } else if !oversized_export(kind, 0, payload) {
         let wire = payload.ok_or_else(invalid)?;
         check_body(wire.strip_prefix(DELEGATED_PAYLOAD_TAG).unwrap_or(wire))?;
         let (input, _) = decode_job_payload(wire).map_err(|_| invalid())?;
-        if job_kind_to_db(&input.into()) != kind {
+        let input = ContentJobKind::from(input);
+        if job_kind_to_db(&input) != kind {
             return Err(invalid().into());
         }
+        if let ContentJobKind::Export { notes, .. } = input {
+            return Ok(notes);
+        }
     }
-    Ok(())
+    Ok(Vec::new())
 }
 
 async fn load_job_row_opt_tx(

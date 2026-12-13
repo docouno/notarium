@@ -17,7 +17,11 @@ use notarium_core::{
     model::HistoryScope,
     ports::{CallBudget, Cancellation, PageLimit, PortFuture, SpaceContext},
 };
-use tokio::{sync::Semaphore, task::JoinSet, time::Instant};
+use tokio::{
+    sync::{OwnedSemaphorePermit, Semaphore},
+    task::JoinSet,
+    time::Instant,
+};
 
 const SCOPE_PAGE_SIZE: u16 = 64;
 const COMMAND_BUDGET: Duration = Duration::from_secs(3);
@@ -130,14 +134,44 @@ impl JobExecution {
         &self,
         work: impl FnOnce(&Cancellation) -> Result<T, PortError> + Send + 'static,
     ) -> Result<T, PortError> {
-        let permit = tokio::select! {
-            biased;
-            () = self.cancellation.cancelled() => return Err(cancelled()),
-            result = self.blocking.clone().acquire_owned() => {
-                result.map_err(|_| failure("archive_blocking_pool_closed"))?
-            }
+        self.io().run(work).await
+    }
+
+    pub(crate) fn io(&self) -> BlockingIo<'_> {
+        BlockingIo::Pool(&self.blocking, &self.cancellation)
+    }
+}
+
+/// Uploads reserve a slot before reading the first byte. Worker and cleanup
+/// operations acquire one per call, without holding it across async I/O.
+#[derive(Clone, Copy)]
+pub(crate) enum BlockingIo<'a> {
+    Pool(&'a Arc<Semaphore>, &'a Cancellation),
+    Upload(&'a Arc<OwnedSemaphorePermit>, &'a Cancellation),
+}
+
+impl<'a> BlockingIo<'a> {
+    pub(crate) fn cancellation(self) -> &'a Cancellation {
+        match self {
+            Self::Pool(_, cancel) | Self::Upload(_, cancel) => cancel,
+        }
+    }
+
+    pub(crate) async fn run<T: Send + 'static>(
+        self,
+        work: impl FnOnce(&Cancellation) -> Result<T, PortError> + Send + 'static,
+    ) -> Result<T, PortError> {
+        let permit = match self {
+            Self::Upload(permit, _) => permit.clone(),
+            Self::Pool(pool, cancel) => tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(cancelled()),
+                result = pool.clone().acquire_owned() => {
+                    Arc::new(result.map_err(|_| failure("archive_blocking_pool_closed"))?)
+                }
+            },
         };
-        let cancellation = self.cancellation.clone();
+        let cancellation = self.cancellation().clone();
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
             if cancellation.is_cancelled() {
@@ -200,10 +234,10 @@ impl ArchiveRunner {
                 let result = tokio::runtime::Builder::new_multi_thread()
                     .enable_all()
                     .worker_threads(2)
-                    // ZIP writers can hold every archive permit waiting for
-                    // their producers. Leave room for Tokio work such as DNS
-                    // resolution on a cold S3 connection.
-                    .max_blocking_threads(self.config.blocking_threads + 1)
+                    // ZIP writers can hold every worker permit waiting for
+                    // their producers. Keep one slot each for maintenance
+                    // and Tokio services such as DNS on a cold S3 connection.
+                    .max_blocking_threads(self.config.blocking_threads + 2)
                     .thread_name("notarium-archive")
                     .build()
                     .map_err(|_| failure("archive_runtime_build"))
@@ -453,7 +487,7 @@ impl ArchiveRunner {
     }
 }
 
-struct StopOnDrop(Cancellation);
+pub(crate) struct StopOnDrop(pub(crate) Cancellation);
 
 impl Drop for StopOnDrop {
     fn drop(&mut self) {

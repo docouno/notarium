@@ -1,6 +1,7 @@
 //! Check the schema and references using trusted storage definitions. Logical
 //! spools cannot prove a foreign key by presenting only a self-authored header.
 
+mod branches;
 pub(crate) mod chat;
 mod revisions;
 
@@ -536,27 +537,23 @@ fn check_sqlite_chat_entries(
               WHERE c.space_id=l.space_id AND c.history_incarnation=l.history_incarnation
                 AND c.command_id=l.command_id AND c.first_seq=l.space_seq AND c.last_seq=l.space_seq
                 AND c.command_kind IN ('append_chat','consume_chat_input'))
-              AND e.parent_seq IS p.entry_seq AND e.anc_16_seq IS a16.entry_seq
-              AND e.anc_256_seq IS a256.entry_seq
+              AND e.parent_seq IS p.entry_seq
               AND e.revision_id<>r.rev_id AND e.created_space_seq>t.created_seq
               AND e.created_space_seq<=t.updated_seq AND (e.redacted_at_seq IS NULL OR
                 (typeof(e.redacted_at_seq)='integer' AND e.redacted_at_seq>e.created_space_seq
                  AND e.redacted_at_seq<=t.updated_seq)),
-            e.kind,e.body_format,p.branch_depth,a16.branch_depth,a256.branch_depth
+            e.kind,e.body_format,p.branch_depth,e.parent_seq,e.anc_16_seq,e.anc_256_seq
          FROM chat_entries e
          LEFT JOIN chat_entries p ON p.space_id=e.space_id AND p.thread_id=e.thread_id
            AND p.entry_seq=e.parent_seq
-         LEFT JOIN chat_entries a16 ON a16.space_id=e.space_id AND a16.thread_id=e.thread_id
-           AND a16.entry_seq=e.anc_16_seq
-         LEFT JOIN chat_entries a256 ON a256.space_id=e.space_id AND a256.thread_id=e.thread_id
-           AND a256.entry_seq=e.anc_256_seq
          LEFT JOIN chat_threads t ON t.space_id=e.space_id AND t.thread_id=e.thread_id
          LEFT JOIN change_log l ON l.space_id=e.space_id AND l.space_seq=e.created_space_seq
            AND l.entity_type='thread' AND l.entity_id=e.thread_id AND l.op_kind='edit'
            AND l.command_first_seq=l.command_last_seq
          LEFT JOIN revisions r ON r.space_id=l.space_id AND r.rev_id=l.rev_id
            AND r.entity_type='thread' AND r.entity_key=e.thread_id AND r.space_seq=e.created_space_seq
-           AND r.visibility_seq=e.created_space_seq",
+           AND r.visibility_seq=e.created_space_seq
+         ORDER BY e.space_id,e.thread_id,e.entry_seq",
         )
         .map_err(sql_error)?;
     let mut occurrences = db
@@ -564,6 +561,13 @@ fn check_sqlite_chat_entries(
             "SELECT ref_ordinal,target_space_id,target_note_id,created_space_seq
              FROM chat_entry_note_refs WHERE space_id=?1 AND thread_id=?2 AND entry_seq=?3
              ORDER BY ref_ordinal",
+        )
+        .map_err(sql_error)?;
+    let mut branches = branches::Branches::default();
+    let mut earlier = db
+        .prepare(
+            "SELECT parent_seq,anc_16_seq FROM chat_entries
+         WHERE space_id=?1 AND thread_id=?2 AND entry_seq=?3",
         )
         .map_err(sql_error)?;
     let mut entries = entries.query([]).map_err(sql_error)?;
@@ -582,12 +586,14 @@ fn check_sqlite_chat_entries(
         let optional = |index: usize| {
             revisions::sqlite_optional_text(entry.get_ref(index).map_err(sql_error)?)
         };
-        // The joins above distinguish missing targets from null pointers.
-        let depths = revisions::ancestor_depths(entry.get(10).map_err(sql_error)?)?;
-        for (index, expected) in (17..=19).zip(depths) {
-            if entry.get::<_, Option<i64>>(index).map_err(sql_error)? != expected {
-                return Err(invalid(ValidationReason::InvalidArchive));
-            }
+        let links = [
+            entry.get(18).map_err(sql_error)?,
+            entry.get(19).map_err(sql_error)?,
+            entry.get(20).map_err(sql_error)?,
+        ];
+        let parent_depth = revisions::parent_depth(entry.get(10).map_err(sql_error)?, links)?;
+        if entry.get::<_, Option<i64>>(17).map_err(sql_error)? != parent_depth {
+            return Err(invalid(ValidationReason::InvalidArchive));
         }
         revisions::chat_entry(
             text(6)?,
@@ -603,6 +609,19 @@ fn check_sqlite_chat_entries(
         let space = text(0)?;
         let thread = text(1)?;
         let entry_seq: i64 = entry.get(2).map_err(sql_error)?;
+        branches.push(
+            revisions::key(&[space, thread]),
+            entry_seq,
+            links,
+            true,
+            |seq| {
+                earlier
+                    .query_row(params![space, thread, seq], |row| {
+                        Ok(Some([row.get(0)?, row.get(1)?]))
+                    })
+                    .map_err(sql_error)
+            },
+        )?;
         let created: i64 = entry.get(3).map_err(sql_error)?;
         let refs = parse_chat_note_refs(text(4)?, entry.get(5).map_err(sql_error)?)?;
         let mut rows = occurrences
@@ -941,6 +960,8 @@ impl Relations {
                 references: BTreeMap::new(),
                 retained: 0,
                 history: revisions::Histories::default(),
+                branches: branches::Branches::default(),
+                replay: false,
                 full: false,
                 parts: None,
             };
@@ -960,6 +981,20 @@ impl Relations {
             }
             if !partition.full {
                 partition.check_histories()?;
+                // In the worst case each rescan supplies one earlier link.
+                // The initial row already supplied the first of sixteen.
+                for _ in 1..16 {
+                    if partition.branches.pending() == 0 {
+                        break;
+                    }
+                    check_cancelled(cancellation)?;
+                    partition.replay = true;
+                    partition.branches.rewind();
+                    scan(&mut partition)?;
+                }
+                if partition.branches.pending() != 0 {
+                    return Err(invalid(ValidationReason::InvalidArchive));
+                }
                 for blob in partition.references.values() {
                     if blob.count != 0 {
                         return Err(invalid(ValidationReason::InvalidArchive));
@@ -985,6 +1020,8 @@ pub(crate) struct Partition<'a> {
     references: BTreeMap<[u8; 32], BlobReferences>,
     retained: usize,
     history: revisions::Histories,
+    branches: branches::Branches,
+    replay: bool,
     full: bool,
     parts: Option<PublicationParts>,
 }
@@ -1021,6 +1058,10 @@ struct PublicationParts {
 }
 
 impl Partition<'_> {
+    fn key_count(&self) -> usize {
+        self.keys.len() + self.references.len() + self.history.len() + self.branches.pending()
+    }
+
     fn note_unique(&mut self, index: &IndexRule, values: &[ValueRef<'_>]) {
         if self.full {
             return;
@@ -1038,18 +1079,24 @@ impl Partition<'_> {
             self.prefix,
             *hasher.finalize().as_bytes(),
             UNIQUE,
-        ) || self.keys.len() + self.references.len() + self.history.len()
-            > MAX_KEYS_PER_PARTITION;
+        ) || self.key_count() > MAX_KEYS_PER_PARTITION;
     }
 
     pub(crate) fn canonical(
         &mut self,
+        checks: &mut PgRowChecks,
         table: TableSpec,
         row: &[PostgresSpoolValue],
     ) -> Result<(), PortError> {
+        if self.replay {
+            if table.name == "chat_entries" {
+                self.chat_branch(row)?;
+            }
+            return Ok(());
+        }
+        checks.check(table, row, Some(self))?;
         let metadata = self.history_row(table.name, row)?;
-        self.full |=
-            self.keys.len() + self.references.len() + self.history.len() > MAX_KEYS_PER_PARTITION;
+        self.full |= self.key_count() > MAX_KEYS_PER_PARTITION;
         self.record(table.name, |name, digest| {
             let index = table
                 .columns
@@ -1405,15 +1452,14 @@ impl Partition<'_> {
         if self.bits != 0 && top >> (16 - self.bits) != self.prefix {
             return None;
         }
-        let at_capacity =
-            self.keys.len() + self.references.len() + self.history.len() >= MAX_KEYS_PER_PARTITION;
+        let at_capacity = self.key_count() >= MAX_KEYS_PER_PARTITION;
         let entry = self.references.entry(key);
         self.full = at_capacity && matches!(entry, std::collections::btree_map::Entry::Vacant(_));
         Some(entry.or_default())
     }
 
     pub(crate) fn includes_publication(&self, space: &str, publication: &str) -> bool {
-        if self.full {
+        if self.full || self.replay {
             return false;
         }
         let mut key = blake3::Hasher::new();
@@ -1448,8 +1494,7 @@ impl Partition<'_> {
             0,
             *key.finalize().as_bytes(),
             if required { REQUIRED } else { PRESENT },
-        ) || self.keys.len() + self.references.len() + self.history.len()
-            > MAX_KEYS_PER_PARTITION;
+        ) || self.key_count() > MAX_KEYS_PER_PARTITION;
     }
 
     fn finish_parts(&mut self) {
@@ -1506,8 +1551,7 @@ impl Partition<'_> {
             self.prefix,
             *hasher.finalize().as_bytes(),
             flag,
-        ) || self.keys.len() + self.references.len() + self.history.len()
-            > MAX_KEYS_PER_PARTITION;
+        ) || self.key_count() > MAX_KEYS_PER_PARTITION;
     }
 
     pub(crate) fn control(&mut self, row: &TargetRecord) -> Result<(), PortError> {
@@ -1547,8 +1591,7 @@ impl Partition<'_> {
                     self.prefix,
                     *hasher.finalize().as_bytes(),
                     flag,
-                ) || self.keys.len() + self.references.len() + self.history.len()
-                    > MAX_KEYS_PER_PARTITION;
+                ) || self.key_count() > MAX_KEYS_PER_PARTITION;
             }
         }
         Ok(())

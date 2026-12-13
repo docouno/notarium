@@ -100,16 +100,18 @@ impl ArchiveJobs {
         source: &ExportSource,
         entries: Vec<ExportEntry>,
     ) -> Result<StoredExport, PortError> {
-        let scratch = self.artifacts.scratch()?;
-        let file = scratch.open_new("export.zip")?;
+        let artifacts = self.artifacts.clone();
         // Start CAS transfers only once the ZIP worker can drain the channel.
         // All files share one slot. The writer and the next slot each hold
         // at most 256 KiB of raw chat payload, regardless of JSON escaping.
         let (ready, started) = tokio::sync::oneshot::channel();
         let writer = job.blocking(move |cancel| {
+            let scratch = artifacts.scratch()?;
+            let file = scratch.open_new("export.zip")?;
             let (commands, receiver) = mpsc::channel(1);
             ready.send(commands).map_err(|_| cancelled())?;
-            write_zip(file, receiver, cancel)
+            write_zip(file, receiver, cancel)?;
+            Ok(scratch)
         });
         let producer = async {
             let commands = started.await.map_err(|_| cancelled())?;
@@ -121,12 +123,12 @@ impl ArchiveJobs {
             }
         };
         let (produced, written) = tokio::join!(producer, writer);
-        written?;
+        let scratch = written?;
         let chat_taint_mask = produced?;
         let object = self
             .seal_attempt(
                 job,
-                &scratch,
+                scratch,
                 "export.zip",
                 ArchiveObjectKind::Export,
                 MAX_EXPORT_BYTES,

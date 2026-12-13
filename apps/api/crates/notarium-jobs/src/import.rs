@@ -878,7 +878,10 @@ mod tests {
                 &scope,
                 bytes.as_slice(),
                 limits.compressed_bytes,
-                &cancel,
+                crate::worker::BlockingIo::Pool(
+                    &std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
+                    &cancel,
+                ),
                 |_, _| async { Ok(()) },
             )
             .await

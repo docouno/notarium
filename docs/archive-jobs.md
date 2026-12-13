@@ -29,6 +29,9 @@ the queue. The worker revalidates the submitting credential and Space grant at
 claim and during execution. The default runner admits one import and one export
 on its own runtime with a bounded blocking pool. The pool leaves one slot
 available for supporting operations such as DNS while ZIP workers are busy.
+Local file publication and cleanup run on blocking threads so that syncing
+a file or directory does not stop the job from renewing its lease. Each
+operation keeps its permit and scratch files until the blocking work ends.
 Each worker polls its class for Spaces with queued jobs or reclaimable leases.
 After a claim it continues with the next Space and wraps to the beginning before
 applying the idle interval. A single busy Space can therefore drain continuously.
@@ -131,8 +134,9 @@ for up to 1 MiB of title bytes or one larger title before loading the rows.
 The ZIP writer escapes titles and messages as it writes each JSONL record.
 It caps individual writes at 64 KiB and never queues expanded JSON lines.
 The writer reads large chat threads one page at a time. When the current
-schema note differs from the installed revision, the ZIP preserves both the
-installed schema and the live note at its public path. Trashing the current
+schema note has a different revision, the ZIP preserves both the installed
+schema and the live note at its public path. This includes renames that
+leave the file contents unchanged. Trashing the current
 schema carrier preserves the installed schema. Purging the carrier clears its
 descriptor and invalidates exports that captured it.
 An encrypted note requires explicit ciphertext opt-in. Exports use an owned CAS
@@ -237,7 +241,9 @@ cleanup, the worker retries the recorded deletion with backoff.
   `cas/index` and `cas/data`. Keep the external keyring separately. The archive
   contains encrypted canary witnesses and credential envelopes. Before publishing,
   backup checks Control creation receipts against the captured canonical
-histories. It verifies that retained CAS counts match actual owners and that the decoded
+  histories. After writers resume, backup checks the SQLite catalogs,
+  epochs and foreign keys on both copies. It verifies that retained CAS
+  counts match actual owners and that the decoded
   CAS fits the verifier's total size budget. Control snapshots preserve the
   Control schema's index-key budget. Canonical snapshots verify logical
   constraints, and PostgreSQL enforces physical index limits on the hidden
@@ -263,7 +269,11 @@ histories. It verifies that retained CAS counts match actual owners and that the
   when checking the CAS bytes. They buffer at most one chat body at a time
   (up to 256 KiB). A PostgreSQL spool with chat bodies uses two bits per
   CAS record (up to 5,000,000 bytes) to track the required checks.
-  It checks the current chat tip and allocation sequence across branches,
+  The verifier checks the chat tip, consecutive entry numbers across
+  branches and the exact ancestors at distances 16 and 256. It caches
+  the most recent 4,096 links in the current thread. For older branches,
+  SQLite uses indexed lookups. PostgreSQL can revisit the spool up to
+  15 times per partition to finish pending walks. It also checks
   active room carriers and the owners of retained collaboration snapshots.
   An archive must leave room to advance active room leases and privacy
   generations on restore. Backup checks this requirement before publishing
@@ -279,7 +289,9 @@ histories. It verifies that retained CAS counts match actual owners and that the
   the command ranges. Event identifiers must decode using the same rules as
   the change feed. Referenced effects must exist, including the markers
   left by a purge. Each retained note summary must still have a matching
-  owner so a later purge can erase its data.
+  owner so a later purge can erase its data. Each note in a readable
+  export selection also needs a job owner. A purged job input must be
+  NULL.
   Before decoding, both backends limit ordinary revision metadata to 131,072
   MessagePack nodes and 144 nested containers. Map keys and values count
   separately. In a tagged note, generated entries for missing fields and
@@ -369,8 +381,11 @@ Unexpected files inside the pending generation stop publication. Recovery
 leaves those files and the journal in place. If a journal remains after
 the root was published, recovery checks the identities of the installed
 components and the identity, epoch and readiness of both databases. Both
-backends verify the Canonical catalog, schema version and Control migration records. New
-files and writes from normal use may remain in place.
+backends verify the Canonical catalog, schema version and Control migration
+records. A Cloud retry also checks that all required Control tables still
+exist as permanent tables. Before acknowledging recovery, both backends
+check the current Control witnesses against the installed or external
+keyring. New files and writes from normal use may remain in place.
 In Cloud, normal schema bootstrap
 and restore coordinate through a PostgreSQL advisory lock. Opening a restored
 database requires both schemas to belong to the ready installation.

@@ -323,6 +323,8 @@ async fn export_with_busy_blocking_slot(
         JobWorkerConfig {
             imports: 0,
             blocking_threads: 1,
+            // The first lease must renew while the only slot is busy for 4 s.
+            lease: Duration::from_secs(3),
             heartbeat: Duration::from_millis(500),
             ..Default::default()
         },

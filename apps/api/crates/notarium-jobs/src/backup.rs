@@ -435,7 +435,10 @@ fn open_temporary_spool(
                 file.try_clone().map_err(io_error)?,
                 receipt.bytes,
                 cancellation,
-                |db| crate::fsck::verify_sqlite_operations(db, histories, cancellation),
+                |db| {
+                    crate::fsck::verify_sqlite_control_snapshot(db, &receipt.witness.installation)?;
+                    crate::fsck::verify_sqlite_operations(db, histories, cancellation)
+                },
             )?;
         }
     }
@@ -705,6 +708,10 @@ fn snapshot_references(
             cancellation,
             |db| {
                 if require_rotation {
+                    crate::fsck::verify_sqlite_canonical_snapshot(
+                        db,
+                        &receipt.witness.installation,
+                    )?;
                     crate::fsck::verify_sqlite_spaces(db, true, &mut check_cut)?;
                 }
                 let verified =
@@ -743,8 +750,7 @@ fn snapshot_references(
                         options.max_pg_row_bytes,
                         |table, row| {
                             check_cancelled(cancellation)?;
-                            checks.check(table, row, Some(keys))?;
-                            keys.canonical(table, row)
+                            keys.canonical(&mut checks, table, row)
                         },
                         |_, _| check_cancelled(cancellation),
                     )?;

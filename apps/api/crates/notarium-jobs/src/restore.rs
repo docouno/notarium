@@ -35,7 +35,7 @@ use crate::{
     backup_format::{CasRecord, MAX_BACKUP_METADATA_JSON_BYTES, copy_hash, invalid, io_error},
     db_integrity::chat::{ChatCheck, SqliteChatChecks},
     fsck::{
-        ArchiveRange, VerifiedArchive, canary_identity, verify_archive,
+        ArchiveRange, VerifiedArchive, canary_identity, sqlite_backup_keys, verify_archive,
         verify_sqlite_canonical_epoch, verify_sqlite_control_epoch, verify_sqlite_operations,
     },
     import::check_cancelled,
@@ -65,6 +65,13 @@ impl RestoreKeyring {
 
     fn is_provisioned(&self) -> bool {
         matches!(self, Self::ProvisionDefault { .. })
+    }
+
+    fn installed_path(&self, root: &DataRoot) -> PathBuf {
+        match self {
+            Self::External(path) => path.clone(),
+            Self::ProvisionDefault { .. } => root.keyring(),
+        }
     }
 }
 
@@ -328,6 +335,7 @@ async fn restore_local(
         Some(verified)
     };
     deadline.check(&ctx.budget.cancellation)?;
+    let installed_keys = keyring.installed_path(&root);
     if journal.published_manifest.is_none() {
         let recheck = async |pending: DataRoot| {
             let worker_lock = lock.try_clone().map_err(io_error)?;
@@ -341,10 +349,7 @@ async fn restore_local(
                     || layout::check_files(&dir, provisioned_keys.as_deref(), &budget);
                 check_files()?;
                 let fresh = if let Some(archive) = recovery {
-                    let keys = match keyring {
-                        RestoreKeyring::External(path) => path,
-                        RestoreKeyring::ProvisionDefault { .. } => pending.keyring(),
-                    };
+                    let keys = keyring.installed_path(&pending);
                     verify_pending(
                         &pending, &dir, &archive, &histories, &keys, &verifier, &budget,
                     )?;
@@ -380,7 +385,16 @@ async fn restore_local(
         })
         .await?;
     }
-    let manifest = verify_published(&root, &journal, &epochs).map_err(after_local_publication)?;
+    // Keep the lock through file verification and journal cleanup, even if
+    // cancellation leaves a worker finishing a read on its own.
+    let budget = ctx.budget.clone();
+    let (mut journal, manifest, _lock) =
+        crate::maintenance::read_source(&ctx.budget.cancellation, move || {
+            let manifest = verify_published(&root, &journal, &epochs, &installed_keys, budget)?;
+            Ok((journal, manifest, lock))
+        })
+        .await
+        .map_err(after_local_publication)?;
     if journal.existing.is_some() {
         if journal.published_manifest.is_none() {
             journal.published_manifest = Some(manifest);
@@ -982,6 +996,8 @@ fn verify_published(
     root: &DataRoot,
     journal: &Journal,
     epochs: &[i64],
+    keys: &Path,
+    budget: CallBudget,
 ) -> Result<Identity, PortError> {
     require_installed_components(root, journal)?;
     let manifest = regular_identity(&root.manifest())?
@@ -990,7 +1006,14 @@ fn verify_published(
     {
         return Err(invalid(ValidationReason::InvalidState));
     }
-    verify_installed(root, journal, epochs, false)?;
+    let control = verify_installed(root, journal, epochs, false)?;
+    // The local keyring may have advanced since the archive was made.
+    // As on normal open, recheck the SQL witnesses after filesystem I/O.
+    let before = sqlite_backup_keys(&control)?;
+    verify_backup_keys(keys, before.clone(), budget)?;
+    if sqlite_backup_keys(&control)? != before {
+        return Err(invalid(ValidationReason::InvalidState));
+    }
     Ok(manifest)
 }
 
@@ -1159,7 +1182,7 @@ fn verify_installed(
     journal: &Journal,
     epochs: &[i64],
     require_cut: bool,
-) -> Result<(), PortError> {
+) -> Result<Connection, PortError> {
     verify_manifest(root, &journal.installation)?;
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW;
     let canonical = Connection::open_with_flags(root.canonical(), flags).map_err(sql_error)?;
@@ -1192,7 +1215,7 @@ fn verify_installed(
             return Err(invalid(ValidationReason::HistoryIncarnationMismatch));
         }
     }
-    Ok(())
+    Ok(control)
 }
 
 // Rotation advances every writer exactly once. After publication another

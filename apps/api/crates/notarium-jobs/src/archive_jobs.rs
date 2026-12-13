@@ -22,7 +22,7 @@ use crate::{
     artifacts::ScratchDirectory,
     import::{ImportBatch, bind_paths, prepare_import, read_batch, validate_plan},
     request_deadline::RequestDeadline,
-    worker::command_budget,
+    worker::{BlockingIo, command_budget},
 };
 
 const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(60);
@@ -40,7 +40,7 @@ pub struct ArchiveJobs {
     pub(crate) control: Arc<ControlService>,
     pub(crate) artifacts: ArchiveStorage,
     import_limits: ImportLimits,
-    source_uploads: Semaphore,
+    source_uploads: Arc<Semaphore>,
 }
 
 impl ArchiveJobs {
@@ -59,7 +59,7 @@ impl ArchiveJobs {
             control,
             artifacts,
             import_limits,
-            source_uploads: Semaphore::new(CONCURRENT_SOURCE_UPLOADS),
+            source_uploads: Arc::new(Semaphore::new(CONCURRENT_SOURCE_UPLOADS)),
         })
     }
 
@@ -75,12 +75,7 @@ impl ArchiveJobs {
     pub async fn sweep_maintenance(&self, shutdown: &Cancellation) -> Result<(), PortError> {
         // Every stage observes shutdown before new work. Run the independent
         // stages in order even on failure, reporting the first error.
-        let artifacts = self.artifacts.clone();
-        let cancel = shutdown.clone();
-        let scratch = tokio::task::spawn_blocking(move || artifacts.reap_scratch(&cancel))
-            .await
-            .map_err(|err| codec::internal_not_committed("reap_archive_scratch", err.to_string()))
-            .flatten();
+        let scratch = self.artifacts.reap_scratch(shutdown).await;
         scratch
             .and(self.reap_holds(shutdown).await)
             .and(self.reap_exports(shutdown).await)
@@ -225,16 +220,18 @@ impl ArchiveJobs {
     ) -> Result<ArtifactId, PortError> {
         let request = Self::archive_request(&ctx)?;
         let (mut ctx, registration) = self.fresh_writer(&ctx, &request).await?;
-        let _upload = self
+        let upload = self
             .source_uploads
-            .try_acquire()
+            .clone()
+            .try_acquire_owned()
+            .map(Arc::new)
             .map_err(|_| invalid(ValidationReason::BudgetExceeded))?;
         let artifact = request
             .wait(self.artifacts.stage_source(
                 ctx.scope(),
                 input,
                 self.import_limits.compressed_bytes,
-                &request.budget.cancellation,
+                BlockingIo::Upload(&upload, &request.budget.cancellation),
                 |id, bytes| {
                     let mut ctx = ctx.clone();
                     let request = &request;
@@ -316,12 +313,15 @@ impl ArchiveJobs {
     pub(crate) async fn seal_attempt(
         &self,
         job: &JobExecution,
-        scratch: &ScratchDirectory,
+        scratch: Arc<ScratchDirectory>,
         name: &'static str,
         kind: ArchiveObjectKind,
         limit: u64,
     ) -> Result<ArchiveObject, PortError> {
-        let layout = self.artifacts.measure_upload(scratch, name, limit)?;
+        let layout = self
+            .artifacts
+            .measure_upload(scratch, name, limit, job.io())
+            .await?;
         let ctx = job.authorize().await?;
         self.store
             .reserve_archive_upload(
@@ -334,7 +334,7 @@ impl ArchiveJobs {
             )
             .await?;
         self.artifacts
-            .seal(scratch, name, job.scope(), kind, layout, job.cancellation())
+            .seal(job.scope(), kind, layout, job.io())
             .await
     }
 
@@ -349,7 +349,8 @@ impl ArchiveJobs {
             .read_space_with_budget(&ctx.scope().space_id, &ctx.budget)
             .await?
             .root_folder_id;
-        let scratch = self.artifacts.scratch()?;
+        let artifacts = self.artifacts.clone();
+        let scratch = job.blocking(move |_| artifacts.scratch()).await?;
         let source = self.store.pinned_import_source(&ctx, job.claim()).await?;
         let archive = self
             .artifacts
@@ -396,7 +397,7 @@ impl ArchiveJobs {
             let object = self
                 .seal_attempt(
                     job,
-                    &scratch,
+                    scratch.clone(),
                     "plan.sqlite",
                     ArchiveObjectKind::ImportPlan,
                     ArchiveStorage::plan_limit(),
