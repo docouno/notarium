@@ -404,12 +404,30 @@ pub(super) struct ArtifactLease {
     publishing: bool,
 }
 
+// Only the preparation worker may clean up synchronously on early return.
+// Handing the lease to a phase disarms this guard.
+pub(super) struct PreparingArtifact(Option<ArtifactLease>);
+
+impl PreparingArtifact {
+    pub(super) fn into_lease(mut self) -> ArtifactLease {
+        self.0.take().expect("preparation owns its artifact")
+    }
+}
+
+impl Drop for PreparingArtifact {
+    fn drop(&mut self) {
+        if let Some(lease) = self.0.take() {
+            let _ = lease.remove_unpublished();
+        }
+    }
+}
+
 impl ArtifactLease {
     pub(super) fn create(
         store: &CanonicalStore,
         dir: &Path,
         id: &ArtifactId,
-    ) -> Result<Self, PortError> {
+    ) -> Result<PreparingArtifact, PortError> {
         let namespace = namespace(dir)?;
         let marker = dir.join(format!("{}.pending", id.as_str()));
         let mut lock = create_private_tmp_file(&marker)?;
@@ -444,14 +462,14 @@ impl ArtifactLease {
             .map_err(fs_error)?;
         lock.sync_all().map_err(fs_error)?;
         fsync_parent_dir(&marker)?;
-        Ok(Self {
+        Ok(PreparingArtifact(Some(Self {
             store: store.clone(),
             directory: dir.to_owned(),
             id: id.clone(),
             namespace,
             lock: Some(lock),
             publishing: false,
-        })
+        })))
     }
 
     pub(super) fn key(&self, filename: &str) -> String {
@@ -461,6 +479,29 @@ impl ArtifactLease {
     pub(super) fn begin_publication(&mut self) {
         self.publishing = true;
     }
+
+    // The phase has already released its database source and writer barrier.
+    // Even on shutdown it must await file cleanup before acknowledging release.
+    pub(super) async fn discard(lease: Option<Self>) -> Result<(), PortError> {
+        let Some(lease) = lease else {
+            return Ok(());
+        };
+        if lease.publishing {
+            return lease.reconcile_pending().await;
+        }
+        tokio::task::spawn_blocking(move || lease.remove_unpublished())
+            .await
+            .map_err(|error| internal_not_committed("discard_backup_stage", error.to_string()))?
+    }
+
+    fn remove_unpublished(self) -> Result<(), PortError> {
+        let marker = self.directory.join(format!("{}.pending", self.id.as_str()));
+        remove_tmp_artifacts(&self.directory.join(format!("{}.tmp", self.id.as_str())))?;
+        fsync_parent_dir(&marker)?;
+        remove_if_present(&marker)?;
+        fsync_parent_dir(&marker)
+    }
+
     pub(super) fn offer_durable(&self) -> Result<(), PortError> {
         let offer = self
             .directory
@@ -521,14 +562,11 @@ pub(super) fn remove_if_present(path: &Path) -> Result<(), PortError> {
 
 impl Drop for ArtifactLease {
     fn drop(&mut self) {
-        let marker = self.directory.join(format!("{}.pending", self.id.as_str()));
         if !self.publishing {
-            let tmp = self.directory.join(format!("{}.tmp", self.id.as_str()));
-            if remove_tmp_artifacts(&tmp).is_ok() && fsync_parent_dir(&marker).is_ok() {
-                let _ = remove_if_present(&marker);
-            }
+            // An interrupted cleanup leaves the marker for directory recovery.
             return;
         }
+        let marker = self.directory.join(format!("{}.pending", self.id.as_str()));
         if !marker.exists() {
             return;
         }

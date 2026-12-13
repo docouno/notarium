@@ -5,6 +5,8 @@ pub use materialize::{import_postgres_spool, read_archive_source};
 mod ownership;
 mod phase;
 mod restore;
+#[cfg(test)]
+mod sqlite_wal_tests;
 use ownership::{ArtifactLease, HoldOwnership, HoldWriteBudget};
 pub use phase::{BackupPreparation, PairedBackupCut, PairedPause};
 
@@ -632,7 +634,6 @@ struct SqliteBackupWorkerHandle {
     cancel_flag: Arc<AtomicBool>,
     interrupt_handle: Arc<rusqlite::InterruptHandle>,
     join_handle: Option<std::thread::JoinHandle<()>>,
-    tmp_path: PathBuf,
 }
 
 struct AbortBackupWatcher(tokio::task::AbortHandle);
@@ -666,7 +667,6 @@ impl SqliteBackupWorkerHandle {
         let (cmd_tx, cmd_rx) = mpsc::sync_channel::<SqliteWorkerCmd>(2);
         let cancel_flag = Arc::new(AtomicBool::new(false));
         let cancel_cl = Arc::clone(&cancel_flag);
-        let tmp_cl = tmp_path.clone();
 
         let join_handle = std::thread::Builder::new()
             .name("notarium-sqlite-backup".to_owned())
@@ -674,17 +674,14 @@ impl SqliteBackupWorkerHandle {
                 let _finished = finished;
                 sqlite_backup_worker_loop(
                     src_path,
-                    tmp_cl,
+                    tmp_path,
                     cancel_cl,
                     backup_shutdown,
                     init_tx,
                     cmd_rx,
                 );
             })
-            .map_err(|err| {
-                remove_tmp_artifacts_best_effort(&tmp_path);
-                internal_not_committed("spawn_sqlite_backup_thread", err.to_string())
-            })?;
+            .map_err(|err| internal_not_committed("spawn_sqlite_backup_thread", err.to_string()))?;
 
         match init_rx.recv() {
             Ok(Ok(interrupt_handle)) => Ok(Self {
@@ -692,16 +689,13 @@ impl SqliteBackupWorkerHandle {
                 cancel_flag,
                 interrupt_handle: Arc::new(interrupt_handle),
                 join_handle: Some(join_handle),
-                tmp_path,
             }),
             Ok(Err(err)) => {
                 let _ = join_handle.join();
-                remove_tmp_artifacts_best_effort(&tmp_path);
                 Err(err)
             }
             Err(err) => {
                 let _ = join_handle.join();
-                remove_tmp_artifacts_best_effort(&tmp_path);
                 Err(internal_not_committed(
                     "sqlite_backup_worker_init_eof",
                     err.to_string(),
@@ -727,7 +721,6 @@ impl SqliteBackupWorkerHandle {
             })
             .await;
         }
-        remove_tmp_artifacts_best_effort(&self.tmp_path);
     }
 
     fn detach_abort_cleanup(&mut self, inner: &CanonicalInner) {
@@ -737,11 +730,9 @@ impl SqliteBackupWorkerHandle {
             let _ = tx.try_send(SqliteWorkerCmd::Abort { reply: None });
             drop(tx);
         }
-        let tmp = self.tmp_path.clone();
         if let Some(jh) = self.join_handle.take() {
             let handle = inner.backup_executor.spawn_blocking(move || {
                 let _ = jh.join();
-                remove_tmp_artifacts_best_effort(&tmp);
             });
             register_cleanup_task(inner, handle);
         }
@@ -853,15 +844,12 @@ fn sqlite_backup_worker_loop(
         Ok(pair) => {
             let handle = pair.0.get_interrupt_handle();
             if init_tx.send(Ok(handle)).is_err() {
-                drop(pair);
-                remove_tmp_artifacts_best_effort(&tmp_path);
                 return;
             }
             pair
         }
         Err(err) => {
             let _ = init_tx.send(Err(err));
-            remove_tmp_artifacts_best_effort(&tmp_path);
             return;
         }
     };
@@ -869,7 +857,6 @@ fn sqlite_backup_worker_loop(
     let mut src_opt = Some(src);
     let mut dst_opt = Some(dst);
     let mut pinned = false;
-    let mut published = false;
 
     let mut pin: Option<(BackupWalPinGuard, Instant, Duration, Cancellation)> = None;
     loop {
@@ -961,10 +948,7 @@ fn sqlite_backup_worker_loop(
                     &final_path,
                     step_delay_us,
                 );
-                if res.is_ok() {
-                    published = true;
-                }
-                if reply.send(res).is_err() && published {
+                if matches!(reply.send(res), Err(Ok(_))) {
                     let _ = fs::remove_file(&final_path);
                 }
                 break;
@@ -979,7 +963,6 @@ fn sqlite_backup_worker_loop(
                 if let Some(dst_conn) = dst_opt.take() {
                     let _ = dst_conn.close();
                 }
-                remove_tmp_artifacts_best_effort(&tmp_path);
                 if let Some(r) = reply {
                     let _ = r.send(());
                 }
@@ -996,9 +979,6 @@ fn sqlite_backup_worker_loop(
     }
     if let Some(dst_conn) = dst_opt.take() {
         let _ = dst_conn.close();
-    }
-    if !published {
-        remove_tmp_artifacts_best_effort(&tmp_path);
     }
 }
 
@@ -1121,6 +1101,15 @@ fn run_sqlite_spool_on_owner_thread(
     let started = Instant::now();
     let mut step_count = 0u64;
     let mut src_page_size = 4096u64;
+    let check_budget = |spool_bytes| -> Result<(), PortError> {
+        let pinned_bytes = wal_pin.current_pinned_wal_bytes(observer)?;
+        budget.check(BackupProgress {
+            elapsed: started.elapsed(),
+            retention: BackupRetentionProgress::SqliteWal { pinned_bytes },
+            spool_bytes,
+        })?;
+        Ok(())
+    };
 
     let src = src_opt.take().ok_or_else(|| {
         internal_not_committed("sqlite_backup_missing_src", "missing source connection")
@@ -1157,13 +1146,7 @@ fn run_sqlite_spool_on_owner_thread(
             let progress_info = backup.progress();
             let copied_pages = (progress_info.pagecount - progress_info.remaining).max(0) as u64;
             let est_bytes = disk_bytes.max(copied_pages.saturating_mul(src_page_size));
-            budget.check(BackupProgress {
-                elapsed: started.elapsed(),
-                retention: BackupRetentionProgress::SqliteWal {
-                    pinned_bytes: wal_pin.current_pinned_wal_bytes(observer)?,
-                },
-                spool_bytes: est_bytes,
-            })?;
+            check_budget(est_bytes)?;
 
             if step_delay_us > 0 {
                 sleep_interruptible(
@@ -1318,13 +1301,7 @@ fn run_sqlite_spool_on_owner_thread(
     let final_meta = fs::metadata(tmp_path)
         .map_err(|err| internal_not_committed("sqlite_backup_stat_tmp", err.to_string()))?;
     let total_bytes = final_meta.len();
-    budget.check(BackupProgress {
-        elapsed: started.elapsed(),
-        retention: BackupRetentionProgress::SqliteWal {
-            pinned_bytes: wal_pin.current_pinned_wal_bytes(observer)?,
-        },
-        spool_bytes: total_bytes,
-    })?;
+    check_budget(total_bytes)?;
 
     let digest = match stream_file_blake3_and_sync(
         tmp_path,
@@ -1340,13 +1317,7 @@ fn run_sqlite_spool_on_owner_thread(
         }
     };
 
-    budget.check(BackupProgress {
-        elapsed: started.elapsed(),
-        retention: BackupRetentionProgress::SqliteWal {
-            pinned_bytes: wal_pin.current_pinned_wal_bytes(observer)?,
-        },
-        spool_bytes: total_bytes,
-    })?;
+    check_budget(total_bytes)?;
     if let Err(err) = fs::rename(tmp_path, final_path) {
         remove_tmp_artifacts_best_effort(tmp_path);
         return Err(internal_not_committed(
@@ -1355,7 +1326,13 @@ fn run_sqlite_spool_on_owner_thread(
         ));
     }
     fsync_parent_dir(final_path)?;
-    // Release the source after the verified destination and its directory are durable.
+    // The source still pins the WAL during directory sync. The spool limit
+    // can be tighter than the one the coordinator registered at the cut.
+    #[cfg(test)]
+    sqlite_wal_tests::pause_at(final_path, sqlite_wal_tests::Point::Synced);
+    check_budget(total_bytes)?;
+    #[cfg(test)]
+    sqlite_wal_tests::pause_at(final_path, sqlite_wal_tests::Point::Checked);
     drop(src);
     drop(wal_pin);
 
@@ -1483,13 +1460,6 @@ struct PgPreparedSource {
     pinned_at: Option<Instant>,
     tmp_path: PathBuf,
     rollback_failure: Option<PortError>,
-}
-
-impl Drop for PgPreparedSource {
-    fn drop(&mut self) {
-        // Dedicated sockets never return a cancelled transaction to a caller's pool.
-        remove_tmp_artifacts_best_effort(&self.tmp_path);
-    }
 }
 
 impl PgPreparedSource {
@@ -2880,55 +2850,62 @@ impl PausedBackup for CanonicalPausedBackup {
             let expected_inst = self.store.inner.config.installation_id.clone();
             let (witness, state) = match drv {
                 PreparedBackendDriver::Sqlite(mut worker) => {
-                    let wal = self.store.inner.wal_coord.get().ok_or_else(|| {
-                        internal_not_committed(
-                            "sqlite_wal_coord_missing",
-                            "SqliteWalCoordinator missing on SQLite store",
-                        )
-                    })?;
-                    let BackupRetentionBudget::SqliteWal { max_pinned_bytes } =
-                        self.prepare_budget.retention
-                    else {
-                        return Err(DomainError::validation(ValidationReason::ScopeMismatch).into());
-                    };
-                    let wal_pin = wal.register_backup_pin(max_pinned_bytes);
-
-                    let tx = worker.cmd_tx.as_ref().ok_or_else(|| {
-                        internal_not_committed(
-                            "sqlite_backup_channel_closed",
-                            "SQLite backup worker channel closed",
-                        )
-                    })?;
-                    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-                    let abort_flag = Arc::clone(&wal_pin.abort_flag);
-                    let abort_notify = Arc::clone(&wal_pin.abort_notify);
-                    tx.send(SqliteWorkerCmd::OpenCut {
-                        wal_pin,
-                        remaining,
-                        shutdown: self.store.inner.backup_shutdown.clone(),
-                        expected_installation: expected_inst,
-                        reply: reply_tx,
-                    })
-                    .map_err(|err| {
-                        internal_not_committed("sqlite_backup_send_open_cut", err.to_string())
-                    })?;
-
                     let result = wait_for_phase(
                         remaining,
                         &self.caller_cancel,
                         &self.store.inner.backup_shutdown,
                         async {
-                            reply_rx.await.map_err(|err| {
+                            let wal = self.store.inner.wal_coord.get().ok_or_else(|| {
+                                internal_not_committed(
+                                    "sqlite_wal_coord_missing",
+                                    "SqliteWalCoordinator missing on SQLite store",
+                                )
+                            })?;
+                            let BackupRetentionBudget::SqliteWal { max_pinned_bytes } =
+                                self.prepare_budget.retention
+                            else {
+                                return Err(DomainError::validation(
+                                    ValidationReason::ScopeMismatch,
+                                )
+                                .into());
+                            };
+                            let wal_pin = wal.register_backup_pin(max_pinned_bytes);
+
+                            let tx = worker.cmd_tx.as_ref().ok_or_else(|| {
+                                internal_not_committed(
+                                    "sqlite_backup_channel_closed",
+                                    "SQLite backup worker channel closed",
+                                )
+                            })?;
+                            let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+                            let abort_flag = Arc::clone(&wal_pin.abort_flag);
+                            let abort_notify = Arc::clone(&wal_pin.abort_notify);
+                            tx.send(SqliteWorkerCmd::OpenCut {
+                                wal_pin,
+                                remaining,
+                                shutdown: self.store.inner.backup_shutdown.clone(),
+                                expected_installation: expected_inst,
+                                reply: reply_tx,
+                            })
+                            .map_err(|err| {
+                                internal_not_committed(
+                                    "sqlite_backup_send_open_cut",
+                                    err.to_string(),
+                                )
+                            })?;
+
+                            let witness = reply_rx.await.map_err(|err| {
                                 internal_not_committed(
                                     "sqlite_backup_open_cut_eof",
                                     err.to_string(),
                                 )
-                            })?
+                            })??;
+                            Ok((witness, abort_flag, abort_notify))
                         },
                     )
                     .await;
-                    let witness = match result {
-                        Ok(witness) => witness,
+                    let (witness, abort_flag, abort_notify) = match result {
+                        Ok(cut) => cut,
                         Err(error) => {
                             worker.abort_and_join().await;
                             return Err(error);
@@ -3036,6 +3013,7 @@ impl PausedBackup for CanonicalPausedBackup {
                 .map_or(Ok(()), Err)
                 .and(result)
                 .and(source)
+                .and(ArtifactLease::discard(self.artifact_lease.take()).await)
         })
     }
 }
@@ -3236,7 +3214,7 @@ impl CanonicalBackupSnapshot {
                             tx.send(SqliteWorkerCmd::Spool {
                                 budget: eff_budget,
                                 expected_witness: self.witness.clone(),
-                                final_path: final_path.clone(),
+                                final_path,
                                 step_delay_us,
                                 reply: reply_tx,
                             })
@@ -3270,26 +3248,24 @@ impl CanonicalBackupSnapshot {
                         .await;
                     }
 
-                    match outcome {
-                        Ok(Ok(ok)) => (
-                            BackupArtifactEncoding::SqliteSnapshotV1,
-                            rel_name,
-                            ok.bytes,
-                            ok.digest,
-                            ok.stats,
-                        ),
-                        Ok(Err(err)) => {
-                            let _ = fs::remove_file(&final_path);
-                            return Err(err);
-                        }
-                        Err(err) => {
-                            let _ = fs::remove_file(&final_path);
-                            return Err(internal_not_committed(
-                                "sqlite_backup_spool_eof",
-                                err.to_string(),
-                            ));
-                        }
+                    // Preserve worker errors. A successful copy can still have
+                    // raced a coordinator abort before the pin was released.
+                    // The artifact lease removes any unaccepted file.
+                    let ok = outcome.map_err(|err| {
+                        internal_not_committed("sqlite_backup_spool_eof", err.to_string())
+                    })??;
+                    if abort_flag.load(Ordering::Acquire) {
+                        return Err(
+                            DomainError::validation(ValidationReason::BudgetExceeded).into()
+                        );
                     }
+                    (
+                        BackupArtifactEncoding::SqliteSnapshotV1,
+                        rel_name,
+                        ok.bytes,
+                        ok.digest,
+                        ok.stats,
+                    )
                 }
                 PinnedSnapshotDriver::Postgres(pg) => {
                     let encoding = BackupArtifactEncoding::PostgresSpoolV1;
@@ -3418,7 +3394,7 @@ impl CanonicalBackupSnapshot {
             hold.release.link_child(&owner_cancel);
             self.caller_cancel.link_child(&owner_cancel);
             self.store.inner.backup_shutdown.link_child(&owner_cancel);
-            let _copy_guard = hold.copying.read().await;
+            let copy_guard = hold.copying.read().await;
             let verified = tokio::select! {
                 biased;
                 () = owner_cancel.cancelled() => Err(cancelled_not_committed(
@@ -3427,16 +3403,16 @@ impl CanonicalBackupSnapshot {
                 )),
                 result = hold.verify() => result,
             };
-            if let Err(error) = verified {
+            let result = if let Err(error) = verified {
                 if let Some(source) = self.state.take() {
                     self.cleanup_failure = abort_pinned_driver(source).await.err();
                 }
-                drop(self.artifact_lease.take());
-                return Err(error);
-            }
-            // The phase owner drives cancellation and waits for this spool to
-            // finish, preserving its native and database cleanup acknowledgements.
-            let result = self.run_spool(budget, owner_cancel, retention).await;
+                Err(error)
+            } else {
+                // Settle native and database work even if the caller cancelled.
+                self.run_spool(budget, owner_cancel, retention).await
+            };
+            drop(copy_guard);
             let lease = self.artifact_lease.take();
             match result {
                 Ok((receipt, path)) => Ok(CapturedSpool {
@@ -3445,9 +3421,7 @@ impl CanonicalBackupSnapshot {
                     lease: lease.expect("finished copy owns a spool lease"),
                 }),
                 Err(error) => {
-                    if let Some(lease) = lease
-                        && let Err(cleanup) = lease.reconcile_pending().await
-                    {
+                    if let Err(cleanup) = ArtifactLease::discard(lease).await {
                         self.cleanup_failure.get_or_insert(cleanup);
                     }
                     Err(error)
@@ -3462,7 +3436,11 @@ impl CanonicalBackupSnapshot {
                 Some(st) => abort_pinned_driver(st).await,
                 None => Ok(()),
             };
-            self.cleanup_failure.take().map_or(Ok(()), Err).and(source)
+            self.cleanup_failure
+                .take()
+                .map_or(Ok(()), Err)
+                .and(source)
+                .and(ArtifactLease::discard(self.artifact_lease.take()).await)
         })
     }
 }
@@ -3597,7 +3575,11 @@ impl CanonicalPreparedBackup {
                 Some(driver) => driver.abort().await,
                 None => Ok(()),
             };
-            self.cleanup_failure.take().map_or(Ok(()), Err).and(source)
+            self.cleanup_failure
+                .take()
+                .map_or(Ok(()), Err)
+                .and(source)
+                .and(ArtifactLease::discard(self.artifact_lease.take()).await)
         })
     }
 
@@ -3924,7 +3906,6 @@ impl CanonicalStore {
                 )
             }
             _ => {
-                remove_tmp_artifacts_best_effort(&tmp_path);
                 return Err(internal_not_committed(
                     "backup_driver_mismatch",
                     "SQL config and runtime state mismatch",
@@ -3940,7 +3921,7 @@ impl CanonicalStore {
             prepare_budget: budget,
             caller_cancel: ctx.budget.cancellation,
             spool_dir,
-            artifact_lease: Some(artifact_lease),
+            artifact_lease: Some(artifact_lease.into_lease()),
             driver: Some(driver),
             held_histories: None,
             cleanup_failure: None,

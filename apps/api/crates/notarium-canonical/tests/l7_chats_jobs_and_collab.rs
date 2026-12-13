@@ -10217,6 +10217,29 @@ async fn paged_archive_export_keeps_chat_appends_out_of_the_cut() {
         .await
         .expect("timed-out export cut leaked");
 
+        // The first registration commits, but the writer loses the ACK.
+        // Only the fresh cut may be visible when page reads begin.
+        let faults = store.writer_faults().unwrap();
+        let lose_ack = &faults.drop_auxiliary_commit_response_once;
+        lose_ack.store(true, std::sync::atomic::Ordering::SeqCst);
+        let recovered = store
+            .capture_archive_export_paged(&ctx(), &claim, async {
+                assert!(!lose_ack.load(std::sync::atomic::Ordering::SeqCst));
+                assert_eq!(store.execute_diagnostic_write_sql_for_test(&cuts).await?, 1);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        check_schema(&recovered.entries);
+        recovered.release().await.unwrap();
+        assert_eq!(
+            store
+                .execute_diagnostic_write_sql_for_test(&cuts)
+                .await
+                .unwrap(),
+            0
+        );
+
         let rename = |note, slug: &str| {
             next_mutation(
                 &scope,

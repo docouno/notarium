@@ -509,10 +509,10 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<u64
                                           AND (n.lifecycle_state<>'purged' OR r.content_blake3 IS NULL))
                    AND (r.parent_rev_id IS NULL OR EXISTS(
                      SELECT 1 FROM revisions p WHERE p.space_id=r.space_id AND p.rev_id=r.parent_rev_id
-                       AND p.entity_type='note' AND p.entity_key=r.entity_key))
+                       AND p.entity_type='note' AND p.entity_key=r.entity_key AND p.space_seq<r.space_seq))
                    AND (r.restored_from_rev_id IS NULL OR EXISTS(
                      SELECT 1 FROM revisions p WHERE p.space_id=r.space_id AND p.rev_id=r.restored_from_rev_id
-                       AND p.entity_type='note' AND p.entity_key=r.entity_key))
+                       AND p.entity_type='note' AND p.entity_key=r.entity_key AND p.space_seq<r.space_seq))
                  WHEN 'agent_run' THEN EXISTS(SELECT 1 FROM agent_run_heads a WHERE a.space_id=r.space_id AND a.run_id=r.entity_key)
                  ELSE 1 END,
                 t.ext_space_tainted_mask,
@@ -775,8 +775,15 @@ struct Entity {
 }
 
 #[derive(Default)]
+struct NoteRevision {
+    sequence: Option<i64>,
+    first_reference: Option<i64>,
+}
+
+#[derive(Default)]
 pub(super) struct Histories {
     entities: BTreeMap<Key, Entity>,
+    note_revisions: BTreeMap<Key, NoteRevision>,
     effects: BTreeMap<Key, changes::EffectSource>,
     effect_owners: BTreeSet<(Key, Key)>,
     schemas: BTreeMap<Key, SchemaWitness>,
@@ -869,6 +876,7 @@ struct CollabBounds {
 impl Histories {
     pub(super) fn len(&self) -> usize {
         self.entities.len()
+            + self.note_revisions.len()
             + self.effects.len()
             + self.effect_owners.len()
             + self.schemas.len()
@@ -1265,20 +1273,28 @@ impl Partition<'_> {
                 string(&row[4])?,
             );
             if kind == "note" {
-                // Rollbacks can restore a previous tombstone. Resolve each
-                // retained link in the target revision's partition, even
-                // when the note itself belongs to a different partition.
-                self.domain_key("retained_note_revision", &[space, owner, rev], &[], PRESENT);
+                // A rollback may restore a tombstone. Use event order within
+                // the command, since multiple events share a visibility cut.
+                // The earliest incoming link suffices regardless of spool order.
+                let seq = int(&row[5])?;
+                let source = key(&[space, owner, rev]);
+                if self.includes(&source) {
+                    self.history
+                        .note_revisions
+                        .entry(source)
+                        .or_default()
+                        .sequence = Some(seq);
+                }
                 for target in [optional(&row[7])?, optional(&row[9])?]
                     .into_iter()
                     .flatten()
                 {
-                    self.domain_key(
-                        "retained_note_revision",
-                        &[space, owner, target],
-                        &[],
-                        REQUIRED,
-                    );
+                    let id = key(&[space, owner, target]);
+                    if self.includes(&id) {
+                        let revision = self.history.note_revisions.entry(id).or_default();
+                        revision.first_reference =
+                            Some(revision.first_reference.unwrap_or(seq).min(seq));
+                    }
                 }
             }
             let id = key(&[space, kind, owner]);
@@ -1512,6 +1528,10 @@ impl Partition<'_> {
 
     pub(super) fn check_histories(&self) -> Result<(), PortError> {
         if self.history.cuts.values().any(|cut| !cut.valid())
+            || self.history.note_revisions.values().any(|r| {
+                r.sequence
+                    .is_none_or(|seq| r.first_reference.is_some_and(|first| seq >= first))
+            })
             || !self.history.effects.is_empty()
             || !self.history.effect_owners.is_empty()
             || !self.history.schemas.is_empty()

@@ -1219,13 +1219,16 @@ pub(super) async fn reject_broken_links(
     use PostgresSpoolValue::Text;
 
     // Keep every revision, carrier and cut intact. A well-formed ID
-    // from another note must fail just like a missing revision.
+    // from another note, the same event or a later event must fail.
     let missing = RevisionId::from_bytes([0x93; 16]);
     for (revision, column, replacement) in [
         (tombstone, "parent_rev_id", &missing),
         (rollback, "restored_from_rev_id", &missing),
         (rollback, "restored_from_rev_id", skill),
         (skill, "parent_rev_id", tombstone),
+        (tombstone, "parent_rev_id", tombstone),
+        (rollback, "restored_from_rev_id", rollback),
+        (tombstone, "parent_rev_id", rollback),
     ] {
         let archive = match target {
             RestoreTarget::Local { .. } => {

@@ -1322,6 +1322,45 @@ mod tests {
     }
 
     #[test]
+    fn import_keeps_yaml_bytes_and_only_indexes_nul_free_link_keys() {
+        let scratch = Scratch::new();
+        let plan = scratch.0.join("plan.sqlite");
+        let target =
+            "---\nslug: \"Bad\\0Slug\"\naliases: [First, \"Bad\\u0000Alias\", Last]\n---\n";
+        prepare(
+            zip(&[
+                ("Source.md", "[[first]] [[LAST]] [[BadSlug]] [[BadAlias]]"),
+                ("Target.md", target),
+            ]),
+            &plan,
+        )
+        .unwrap();
+        let db = Connection::open_with_flags(plan, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let (id, carrier, slug, aliases): (String, String, Option<String>, i64) = db
+            .query_row(
+                "SELECT id, carrier, slug_key, (SELECT count(*) FROM aliases)
+                 FROM entries WHERE path='Target.md'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(carrier, target);
+        assert_eq!(slug, None);
+        assert_eq!(aliases, 2);
+        let source: String = db
+            .query_row(
+                "SELECT carrier FROM entries WHERE path='Source.md'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            source,
+            format!("[[{id}]] [[{id}]] [[BadSlug]] [[BadAlias]]")
+        );
+    }
+
+    #[test]
     fn resolves_colons_in_titles_and_preserves_external_targets() {
         let scratch = Scratch::new();
         let plan = scratch.0.join("plan.sqlite");

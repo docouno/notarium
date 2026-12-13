@@ -126,8 +126,11 @@ selected heads and their authorized ancestors. A selection that exceeds the
 compact cut budget finishes with a budget error.
 Larger whole-Space exports register a cut, record the installed schema and
 read keyset pages. The runner allows five minutes for the entire manifest,
-including the compact attempt and fallback. Individual transactions remain
-short. The export can contain up to 200,000 files. Its folder map has a
+including the compact attempt and fallback. Before any page reads, if
+registration times out or loses its commit acknowledgement, the reader
+releases the hold and its cut. It can register once more with a new hold,
+checking the current lease and permissions within the original time limit.
+The export can contain up to 200,000 files. Its folder map has a
 separate limit of 200,000 records. Superseded schemas and deleted notes do
 not consume file slots. Each page limits live and historical keys before
 choosing the row at the cut. If a

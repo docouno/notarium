@@ -710,9 +710,12 @@ async fn rebind_local(
     sync_database_files(stage)
 }
 
+// The verified catalog identifies the one publication shared by all live
+// references. Probing those references would rescan every owner per old copy.
 const PRUNE_PUBLICATIONS: &str = "DELETE FROM blob_publications AS p WHERE NOT EXISTS(
-    SELECT 1 FROM blob_references r WHERE r.space_id=p.space_id
-      AND r.content_blake3=p.content_blake3 AND r.publication_id=p.publication_id
+    SELECT 1 FROM blob_catalog c WHERE c.space_id=p.space_id
+      AND c.content_blake3=p.content_blake3 AND c.current_publication_id=p.publication_id
+      AND c.ref_count>0
 )";
 
 fn clear_operational_rows(
@@ -1548,7 +1551,7 @@ mod journal_tests {
     }
 
     #[test]
-    fn publication_cleanup_probes_references_by_space_and_digest() {
+    fn publication_cleanup_probes_catalog_by_space_and_digest() {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(notarium_canonical::schema::SQLITE_BASELINE_DDL)
             .unwrap();
@@ -1593,6 +1596,34 @@ mod journal_tests {
         let mut cleanup = db.prepare(PRUNE_PUBLICATIONS).unwrap();
         assert_eq!(cleanup.execute([]).unwrap(), 1);
         assert!(cleanup.get_status(rusqlite::StatementStatus::VmStep) < 200_000);
+
+        // Repeated retirements and many owners of identical content must
+        // not multiply one another's cost, even after planner statistics.
+        db.execute_batch(
+            "UPDATE blob_catalog SET ref_count=4000 WHERE content_blake3=zeroblob(32);
+             WITH RECURSIVE n(i) AS (VALUES(2) UNION ALL SELECT i+1 FROM n WHERE i<4000)
+             INSERT INTO blob_references
+             SELECT space_id,'note_revision',printf('shared%d',i),'rev','body',
+                    content_blake3,current_publication_id,1
+             FROM blob_catalog CROSS JOIN n WHERE content_blake3=zeroblob(32);
+             WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<4000)
+             INSERT INTO blob_publications
+             SELECT space_id,printf('old%d',i),content_blake3,1,'local_zstd_v1','retired',1,1,1,1,0,0
+             FROM blob_catalog CROSS JOIN n WHERE content_blake3=zeroblob(32);",
+        ).unwrap();
+        for stats in ["", "ANALYZE"] {
+            db.execute_batch(stats).unwrap();
+            db.execute_batch("SAVEPOINT pruning").unwrap();
+            let mut prune = db.prepare(PRUNE_PUBLICATIONS).unwrap();
+            assert_eq!(prune.execute([]).unwrap(), 4000);
+            assert!(prune.get_status(rusqlite::StatementStatus::VmStep) < 500_000);
+            assert_eq!(
+                current_publication(&mut lookup, &record).unwrap(),
+                publication
+            );
+            db.execute_batch("ROLLBACK TO pruning; RELEASE pruning")
+                .unwrap();
+        }
     }
 
     #[test]

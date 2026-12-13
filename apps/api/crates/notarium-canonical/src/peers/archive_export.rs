@@ -74,6 +74,26 @@ const SCHEMA_PATH: &str = ".notarium/fields/schema.yaml";
 
 type ExportManifest = (SpaceSeq, u64, Vec<ExportEntry>, Duration);
 
+struct ExportHold {
+    id: BackupId,
+    guard: Box<dyn BackupHold>,
+}
+
+impl ExportHold {
+    async fn acquire(
+        store: &CanonicalStore,
+        scope: &HistoryScope,
+        budget: ExportBudget<'_>,
+    ) -> Result<Self, PortError> {
+        let id = BackupId::from_bytes(ordered_id_16()?);
+        let remaining = budget.limited(budget.call.remaining)?;
+        let guard = store
+            .export_cas_hold(scope.clone(), &remaining, id.clone())
+            .await?;
+        Ok(Self { id, guard })
+    }
+}
+
 #[derive(Clone, Copy)]
 struct ExportBudget<'a> {
     call: &'a CallBudget,
@@ -397,10 +417,10 @@ impl CanonicalStore {
         ctx: &SpaceContext,
         claim: &ClaimedContentJob,
     ) -> Result<ExportCut, PortError> {
-        self.capture_with(ctx, |hold_id, budget| async move {
+        self.capture_with(ctx, |hold, budget| async move {
             let compact = budget.limited(CUT_LIMIT)?;
             let err = match self.capture_compact(ctx, claim, &compact).await {
-                Ok(result) => return Ok(result),
+                Ok(result) => return Ok((hold, result)),
                 Err(err) => err,
             };
             let size_limited = matches!(err, PortError::DeadlineExceeded(_))
@@ -416,7 +436,7 @@ impl CanonicalStore {
                         self,
                         ctx,
                         claim,
-                        hold_id,
+                        hold,
                         *encrypted,
                         budget,
                         std::future::ready(Ok(())),
@@ -462,13 +482,13 @@ impl CanonicalStore {
         let ContentJobKind::ExportSpace { encrypted } = claim.job.kind else {
             return Err(invalid(ValidationReason::InvalidAuthority));
         };
-        self.capture_with(ctx, |hold_id, mut budget| async move {
+        self.capture_with(ctx, |hold, mut budget| async move {
             budget.max_files = max_files;
             versioned::capture(
                 self,
                 ctx,
                 claim,
-                hold_id,
+                hold,
                 encrypted,
                 budget,
                 after_registration,
@@ -478,10 +498,13 @@ impl CanonicalStore {
         .await
     }
 
-    async fn capture_with<'a, F: Future<Output = Result<ExportManifest, PortError>>>(
+    async fn capture_with<
+        'a,
+        F: Future<Output = Result<(ExportHold, ExportManifest), PortError>>,
+    >(
         &self,
         ctx: &'a SpaceContext,
-        collect: impl FnOnce(BackupId, ExportBudget<'a>) -> F,
+        collect: impl FnOnce(ExportHold, ExportBudget<'a>) -> F,
     ) -> Result<ExportCut, PortError> {
         // The hold, compact attempt, all as-of pages and path validation share
         // one caller deadline. The returned cut outlives that operation.
@@ -489,12 +512,9 @@ impl CanonicalStore {
         budget
             .deadline
             .prepare(budget.call, || async {
-                let hold_id = BackupId::from_bytes(ordered_id_16()?);
-                let hold = self
-                    .export_cas_hold(ctx.scope().clone(), budget.call, hold_id.clone())
-                    .await?;
-                let (seq, generation, entries, snapshot_elapsed) =
-                    collect(hold_id.clone(), budget).await?;
+                let hold = ExportHold::acquire(self, ctx.scope(), budget).await?;
+                let (hold, (seq, generation, entries, snapshot_elapsed)) =
+                    collect(hold, budget).await?;
                 tracing::debug!(
                     snapshot_micros = snapshot_elapsed.as_micros() as u64,
                     files = entries.len(),
@@ -516,13 +536,13 @@ impl CanonicalStore {
                     })
                     .collect();
                 Ok(ExportCut {
-                    hold_id,
+                    hold_id: hold.id,
                     scope: ctx.scope().clone(),
                     seq,
                     generation,
                     entries,
                     snapshot_elapsed,
-                    hold,
+                    hold: hold.guard,
                 })
             })
             .await

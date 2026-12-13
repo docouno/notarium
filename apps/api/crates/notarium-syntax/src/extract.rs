@@ -387,12 +387,16 @@ pub const MAX_AUTHORED_ALIASES_PER_NOTE: usize = 64;
 
 /// Extracts normalized wikilink candidate keys from parsed YAML frontmatter
 /// (`slug` and up to `MAX_AUTHORED_ALIASES_PER_NOTE` string `aliases`),
-/// filtering empty and dot-only keys (`""`, `"."`, `".."`).
+/// skipping empty and dot-only keys (`""`, `"."`, `".."`) and keys containing NUL.
 pub fn authored_frontmatter_link_keys(
     fields: &std::collections::BTreeMap<String, notarium_core::value::YamlValue>,
 ) -> (Option<String>, Vec<String>) {
     let normalize = |raw: &str| {
-        let key = crate::unicode::lookup_key(raw);
+        // YAML escapes can decode to NUL, which PostgreSQL text cannot store.
+        if raw.contains('\0') {
+            return None;
+        }
+        let key = lookup_key(raw);
         (!matches!(key.as_str(), "" | "." | "..")).then_some(key)
     };
     let slug = fields.get("slug").and_then(|value| match value {
@@ -473,6 +477,23 @@ pub fn format_link_line(
 #[cfg(test)]
 mod round_trip_tests {
     use super::*;
+
+    #[test]
+    fn authored_keys_skip_decoded_nul_without_changing_yaml_values() {
+        for escaped in [r"\0", r"\x00", r"\u0000", r"\U00000000"] {
+            let source = format!(
+                "---\nslug: \"A{escaped}B\"\naliases: [First, \"C{escaped}D\", Last, 'A\\0B']\n---\n"
+            );
+            let fields = frontmatter::analyze(&source, DocClass::UserDoc)
+                .unwrap()
+                .fields
+                .unwrap();
+            let (slug, aliases) = authored_frontmatter_link_keys(&fields);
+            assert_eq!(slug, None);
+            assert_eq!(aliases, ["first", "last", r"a\0b"]);
+            assert_eq!(fields["slug"], YamlValue::String("A\0B".into()));
+        }
+    }
 
     #[test]
     fn external_wikilinks_leave_the_internal_link_budget_intact() {

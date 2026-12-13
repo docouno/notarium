@@ -37,33 +37,53 @@ pub(super) async fn capture(
     store: &CanonicalStore,
     ctx: &SpaceContext,
     claim: &ClaimedContentJob,
-    hold: BackupId,
+    mut hold: ExportHold,
     encrypted: bool,
     budget: ExportBudget<'_>,
     after_registration: impl std::future::Future<Output = Result<(), PortError>>,
-) -> Result<ExportManifest, PortError> {
-    let scope = ctx.scope().clone();
-    let epoch = store
-        .read_space_fast_or_pool(&scope.space_id, Some(&budget.limited(PAGE_BUDGET)?))
-        .await?
-        .active_epoch;
-    store.inner.check_writer_epoch(&scope.space_id, epoch)?;
-    let registration = budget.limited(PAGE_BUDGET)?;
-    let deadline = CommandDeadline::start(&registration, "register_versioned_export");
-    let auth = ctx.auth().clone();
-    let claimant = claim.clone();
-    let started = Instant::now();
-    let (cut, space, current_schema) = store
-        .with_standalone_command(
-            scope.space_id.clone(),
-            Some((&registration, deadline)),
-            Ok,
-            move |tx| {
-                Box::pin(async move { register(tx, scope, epoch, &auth, &claimant, hold).await })
-            },
-        )
-        .await?;
-    let elapsed = started.elapsed();
+) -> Result<(ExportHold, ExportManifest), PortError> {
+    let acquire = async |id| {
+        let scope = ctx.scope().clone();
+        let epoch = store
+            .read_space_fast_or_pool(&scope.space_id, Some(&budget.limited(PAGE_BUDGET)?))
+            .await?
+            .active_epoch;
+        store.inner.check_writer_epoch(&scope.space_id, epoch)?;
+        let registration = budget.limited(PAGE_BUDGET)?;
+        let deadline = CommandDeadline::start(&registration, "register_versioned_export");
+        let auth = ctx.auth().clone();
+        let claimant = claim.clone();
+        let started = Instant::now();
+        let (cut, space, current_schema) = store
+            .with_standalone_command(
+                scope.space_id.clone(),
+                Some((&registration, deadline)),
+                Ok,
+                move |tx| {
+                    Box::pin(async move { register(tx, scope, epoch, &auth, &claimant, id).await })
+                },
+            )
+            .await?;
+        let elapsed = started.elapsed();
+        Ok::<_, PortError>((cut, space, current_schema, elapsed))
+    };
+
+    // Nothing has escaped to the reader. A timeout can race COMMIT, so
+    // release the entire generation (including any shadows) before one
+    // fresh registration. Never replay a command with an unknown outcome.
+    let result = acquire(hold.id.clone()).await;
+    let retry = matches!(&result, Ok((_, _, _, elapsed)) if *elapsed >= CUT_LIMIT)
+        || matches!(result, Err(PortError::DeadlineExceeded(_)))
+        || matches!(&result, Err(PortError::Internal(f)) if f.effect() == notarium_core::error::CommitEffect::Unknown);
+    let (cut, space, current_schema, elapsed) = if retry {
+        drop(result);
+        budget.deadline.remaining(budget.call)?;
+        hold.guard.release().await?;
+        hold = ExportHold::acquire(store, ctx.scope(), budget).await?;
+        acquire(hold.id.clone()).await?
+    } else {
+        result?
+    };
     if elapsed >= CUT_LIMIT {
         return Err(invalid(ValidationReason::BudgetExceeded));
     }
@@ -90,7 +110,7 @@ pub(super) async fn capture(
         &mut remaining,
     )
     .await?;
-    Ok((cut.seq, cut.generation, files, elapsed))
+    Ok((hold, (cut.seq, cut.generation, files, elapsed)))
 }
 
 async fn register(

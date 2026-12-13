@@ -725,12 +725,13 @@ recoverable.
   and chat entries through temporary tables so foreign keys resolve parents
   that appear later in the archive. Opening the target with the original
   installation ID validates the schema witness before serving.
-  For installation recovery use the [paired backup and restore API](archive-jobs.md).
-  Before serving the restored database, call `restore_cursors` with each
-  original cutoff and a fresh history incarnation. The same transaction
-  rotates the writer epoch and fences active rooms, retaining their snapshots,
+  For installation recovery use [`run_restore`](archive-jobs.md). It rotates
+  the history incarnation and writer epoch as part of recovery. Only callers
+  applying `import_rows` directly need to call `restore_cursors` before serving
+  the target. Supply each original cutoff and a fresh history incarnation.
+  The transaction rotates the writer epoch and fences active rooms, retaining their snapshots,
   lineages and unapplied updates for explicit recovery. An interruption before
-  COMMIT has effect `NotCommitted`. During COMMIT it has effect `Unknown`;
+  COMMIT has effect `NotCommitted`. During COMMIT it has effect `Unknown`. Always
   inspect the persisted incarnation before deciding whether to retry. The
   runtime publishes its new writer grants and room fences after the database
   acknowledges the commit, including when the requesting future was dropped.

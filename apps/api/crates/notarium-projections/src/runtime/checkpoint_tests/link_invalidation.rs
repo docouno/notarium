@@ -196,12 +196,24 @@ async fn long_link_keys(canonical: &CanonicalStore, derived: &DerivedStore, root
         )
         .await
         .unwrap();
-    let active = create(canonical, &ctx, "active", format!("# {live}\n")).await;
-    let body = format!("[[{old}]] [[{live}]] [[{prefix}c]] [[{prefix}/active]]\n");
+    // Both cold and incremental candidates come from decoded YAML. Only the
+    // individual names containing NUL are ineligible for the SQL lookup index.
+    let header = |alias: &str| {
+        format!("---\nslug: \"Bad\\0Slug\"\naliases: [\"Bad\\u0000Alias\", {alias}]\n---\n")
+    };
+    let active = create(
+        canonical,
+        &ctx,
+        "active",
+        format!("{}# {live}\n", header("Early")),
+    )
+    .await;
+    let body =
+        format!("[[{old}]] [[{live}]] [[{prefix}c]] [[{prefix}/active]] [[early]] [[late]]\n");
     let cold = create(canonical, &ctx, "cold", body.clone()).await;
     let runtime = start(canonical, derived, root).await;
     let engine = runtime.engine();
-    let check = async |source: Committed<NoteRevision>| {
+    let check = async |source: Committed<NoteRevision>, late: Option<NoteId>| {
         let seq = source.receipt.seq();
         engine
             .wait_for_projected(ctx.scope(), seq, &budget())
@@ -218,17 +230,24 @@ async fn long_link_keys(canonical: &CanonicalStore, derived: &DerivedStore, root
             .await
             .unwrap();
         assert_eq!(page.cut.projected_seq, seq);
-        assert_eq!(page.links.len(), 4);
+        assert_eq!(page.links.len(), 6);
         assert_eq!(page.links[0].raw_target, old);
         assert_eq!(page.links[0].target.as_ref(), Some(&renamed.value.note));
         assert_eq!(page.links[1].raw_target, live);
         assert_eq!(page.links[1].target.as_ref(), Some(&active.value.note));
         assert_eq!(page.links[2].target, None);
         assert_eq!(page.links[3].target, None);
+        assert_eq!(page.links[4].target.as_ref(), Some(&active.value.note));
+        assert_eq!(page.links[5].target, late);
     };
-    check(cold).await;
+    check(cold, None).await;
+    let added = create(canonical, &ctx, "added", header("Late")).await;
     // Resolve the same targets against persisted candidates and historical aliases.
-    check(create(canonical, &ctx, "incremental", body).await).await;
+    check(
+        create(canonical, &ctx, "incremental", body).await,
+        Some(added.value.note),
+    )
+    .await;
     runtime.shutdown().await.unwrap();
 }
 
