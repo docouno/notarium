@@ -210,7 +210,7 @@ enum HistoryCase {
     ExcessiveDepth,
     InvalidRevisionTime(&'static str),
     EmptyId(&'static str, &'static str),
-    InvalidHeadTime(&'static str),
+    InvalidHeadTime(&'static str, &'static str),
     FutureSequence(&'static str, &'static str),
     EmptyCover,
     WrongCover,
@@ -463,8 +463,8 @@ impl HistoryCase {
                 rusqlite::params![i64::MAX, kind],
             ).unwrap(), 1),
             EmptyId(table, column) => db.execute_batch(&format!("UPDATE {table} SET {column}=''")).unwrap(),
-            InvalidHeadTime(column) => assert!(db.execute(
-                &format!("UPDATE note_heads SET {column}=?1"), [i64::MAX],
+            InvalidHeadTime(table, column) => assert!(db.execute(
+                &format!("UPDATE {table} SET {column}=?1"), [i64::MAX],
             ).unwrap() > 0),
             FutureSequence(table, column) => assert!(db.execute(
                 &format!("UPDATE {table} SET {column}=(SELECT last_seq+1 FROM spaces)"),
@@ -882,8 +882,8 @@ impl HistoryCase {
             EmptyId(table, column) => {
                 return set_column(spool, table, column, Text(String::new()));
             }
-            InvalidHeadTime(column) => {
-                return set_column(spool, "note_heads", column, Int(i64::MAX));
+            InvalidHeadTime(table, column) => {
+                return set_column(spool, table, column, Int(i64::MAX));
             }
             FutureSequence(table, column) => {
                 let Int(last) = table_rows(spool, "spaces")[0][9] else {
@@ -1039,8 +1039,11 @@ pub(super) async fn check_chats_and_rooms(
         EmptyId("note_heads", "settlement_successor_id"),
         EmptyId("chat_threads", "active_run_id"),
         NoteSlug(252),
-        InvalidHeadTime("created_at_sec"),
-        InvalidHeadTime("updated_at_sec"),
+        InvalidHeadTime("note_heads", "created_at_sec"),
+        InvalidHeadTime("note_heads", "updated_at_sec"),
+        InvalidHeadTime("folder_heads", "updated_at_sec"),
+        InvalidHeadTime("chat_threads", "created_at_sec"),
+        InvalidHeadTime("chat_threads", "updated_at_sec"),
         FutureSequence("note_heads", "created_seq"),
         FutureSequence("note_heads", "updated_seq"),
         FutureSequence("folder_heads", "created_seq"),
@@ -1203,6 +1206,52 @@ async fn assert_uninstalled(target: &RestoreTarget) {
             assert!(empty);
         }
     }
+}
+
+pub(super) async fn reject_broken_links(
+    path: &Path,
+    scratch: &Path,
+    target: &RestoreTarget,
+    tombstone: &RevisionId,
+    rollback: &RevisionId,
+    skill: &RevisionId,
+) {
+    use PostgresSpoolValue::Text;
+
+    // Keep every revision, carrier and cut intact. A well-formed ID
+    // from another note must fail just like a missing revision.
+    let missing = RevisionId::from_bytes([0x93; 16]);
+    for (revision, column, replacement) in [
+        (tombstone, "parent_rev_id", &missing),
+        (rollback, "restored_from_rev_id", &missing),
+        (rollback, "restored_from_rev_id", skill),
+        (skill, "parent_rev_id", tombstone),
+    ] {
+        let archive = match target {
+            RestoreTarget::Local { .. } => {
+                change_sqlite_archive(path, scratch, "canonical", |db| {
+                    assert_eq!(
+                    db.execute(
+                        &format!("UPDATE revisions SET {column}=?1 WHERE rev_id=?2 AND {column} IS NOT NULL"),
+                        [replacement.as_str(), revision.as_str()],
+                    ).unwrap(),
+                    1,
+                );
+                })
+            }
+            RestoreTarget::Cloud(_) => change_postgres_revisions(path, |rows| {
+                let row = rows
+                    .iter_mut()
+                    .find(|r| matches!(&r[2], Text(id) if id == revision.as_str()))
+                    .unwrap();
+                let index = if column == "parent_rev_id" { 7 } else { 9 };
+                assert!(matches!(row[index], Text(_)));
+                row[index] = Text(replacement.to_string());
+            }),
+        };
+        reject_archive(target, archive, (revision, column, replacement)).await;
+    }
+    assert_uninstalled(target).await;
 }
 
 pub(super) async fn reject_corrupt_history(path: &Path, scratch: &Path, target: &RestoreTarget) {

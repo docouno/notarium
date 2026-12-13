@@ -109,6 +109,38 @@ pub(crate) enum RetirementSelection {
     GcOnly,
 }
 
+// Pin SQLite to the unfinished work. Without current statistics it can prefer
+// the covering phase index or the retirement primary key, including all history.
+const SQLITE_RECOVERY_SPACES: &str =
+    "SELECT space_id FROM pending_purges INDEXED BY idx_pending_purges_incomplete
+     WHERE space_id>$1 AND phase <> 'completed'
+     UNION SELECT space_id FROM blob_retirements INDEXED BY idx_blob_retirements_recovery
+     WHERE space_id>$1 AND status='pending'
+     ORDER BY space_id LIMIT 128";
+
+// The retirement owner can change when a recovery adopts it. The publication's
+// creation epoch stays immutable, including across unsuccessful recovery attempts.
+macro_rules! retirement_page {
+    ($index:literal) => {
+        concat!(
+            "SELECT r.retirement_id, EXISTS(SELECT 1 FROM blob_gc_retries q
+                WHERE q.space_id=r.space_id AND q.retirement_id=r.retirement_id)
+             FROM blob_retirements r ", $index,
+            " WHERE r.space_id=$1 AND r.history_incarnation=$2 AND r.status='pending' AND r.retirement_id>$3
+               AND (NOT $5 OR r.reason='gc')
+               AND (CAST($4 AS BIGINT) IS NULL OR NOT EXISTS (
+                 SELECT 1 FROM blob_publications p WHERE p.space_id=r.space_id AND p.publication_id=r.retirement_id
+                   AND p.owner_epoch >= $4))
+             ORDER BY r.retirement_id LIMIT 128"
+        )
+    };
+}
+
+const SQLITE_RETIREMENT_PAGE: &str = retirement_page!("INDEXED BY idx_blob_retirements_recovery");
+sql_plan_const! {
+    PG_RETIREMENT_PAGE = retirement_page!("");
+}
+
 pub(crate) async fn resume_pending_purges_on_startup(
     store: &CanonicalStore,
 ) -> Result<(), PortError> {
@@ -119,10 +151,6 @@ pub(crate) async fn resume_pending_purges_on_startup(
     ) {
         return Ok(());
     }
-    const SQL: &str =
-        "SELECT space_id FROM pending_purges WHERE space_id>$1 AND phase <> 'completed'
-        UNION SELECT space_id FROM blob_retirements WHERE space_id>$1 AND status='pending'
-        ORDER BY space_id LIMIT 128";
     let mut after = String::new();
     loop {
         let spaces: Vec<String> = store
@@ -131,7 +159,7 @@ pub(crate) async fn resume_pending_purges_on_startup(
                     let BackendConn::Sqlite(conn) = tx else {
                         unreachable!()
                     };
-                    sqlx::query_scalar(SQL)
+                    sqlx::query_scalar(SQLITE_RECOVERY_SPACES)
                         .bind(after)
                         .fetch_all(&mut **conn)
                         .await
@@ -272,17 +300,6 @@ impl CanonicalStore {
         let mut sweep_retries_woken = false;
         let gc_only = selection == RetirementSelection::GcOnly;
         let online_epoch = (recovery == RetirementRecovery::Online).then_some(epoch.get() as i64);
-        // The retirement owner can change when a recovery adopts it. The publication's
-        // creation epoch stays immutable, including across unsuccessful recovery attempts.
-        const PAGE: &str = "SELECT r.retirement_id, EXISTS(SELECT 1 FROM blob_gc_retries q
-                WHERE q.space_id=r.space_id AND q.retirement_id=r.retirement_id)
-            FROM blob_retirements r
-            WHERE r.space_id=$1 AND r.history_incarnation=$2 AND r.status='pending' AND r.retirement_id>$3
-              AND (NOT $5 OR r.reason='gc')
-              AND (CAST($4 AS BIGINT) IS NULL OR NOT EXISTS (
-                SELECT 1 FROM blob_publications p WHERE p.space_id=r.space_id AND p.publication_id=r.retirement_id
-                  AND p.owner_epoch >= $4))
-            ORDER BY r.retirement_id LIMIT 128";
         loop {
             self.inner.check_writer_epoch(&scope.space_id, epoch)?;
             let current = scope.clone();
@@ -294,7 +311,7 @@ impl CanonicalStore {
                         let inc = current.incarnation.as_bytes().as_slice();
                         match tx {
                             BackendConn::Sqlite(conn) => {
-                                sqlx::query_as(PAGE)
+                                sqlx::query_as(SQLITE_RETIREMENT_PAGE)
                                     .bind(sid)
                                     .bind(inc)
                                     .bind(page_after)
@@ -304,7 +321,7 @@ impl CanonicalStore {
                                     .await
                             }
                             BackendConn::Postgres(conn) => {
-                                sqlx::query_as(PAGE)
+                                sqlx::query_as(PG_RETIREMENT_PAGE)
                                     .bind(sid)
                                     .bind(inc)
                                     .bind(page_after)
@@ -2821,5 +2838,68 @@ pub(crate) async fn has_incomplete_pending_purges_tx(
             .fetch_one(&mut **conn)
             .await
             .map_err(|err| internal_not_committed("pg_check_incomplete_purges", err.to_string())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rusqlite::{Connection, StatementStatus, named_params};
+
+    use super::{SQLITE_RECOVERY_SPACES, SQLITE_RETIREMENT_PAGE};
+
+    #[test]
+    fn recovery_seeks_sparse_work_past_completed_history() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(crate::schema::SQLITE_BASELINE_DDL)
+            .unwrap();
+        db.execute_batch(
+            "INSERT INTO spaces VALUES
+                ('p',zeroblob(16),'root','p','p','shared','owner','active',1,1,0,'{}',0,0),
+                ('s',zeroblob(16),'root','s','s','shared','owner','active',1,1,0,'{}',0,0);
+             WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<10000)
+             INSERT INTO pending_purges SELECT 'p','purge_'||i,zeroblob(16),'owner','key',
+                zeroblob(32),'old',NULL,NULL,1,'completed','[]',X'',NULL,0,0 FROM n;
+             INSERT INTO blob_retirements SELECT 's','ret_'||purge_id,zeroblob(16),
+                1,'gc',NULL,'completed',0,1 FROM pending_purges;
+             INSERT INTO pending_purges VALUES ('p','purge_z',zeroblob(16),'owner','key',
+                zeroblob(32),'old',NULL,NULL,1,'sql_erased','[]',X'',NULL,0,0);
+             INSERT INTO blob_retirements VALUES ('s','ret_z',zeroblob(16),1,'gc',NULL,'pending',0,NULL);",
+        ).unwrap();
+        for analyzed in [false, true] {
+            if analyzed {
+                db.execute_batch("ANALYZE").unwrap();
+            }
+            let mut spaces = db.prepare(SQLITE_RECOVERY_SPACES).unwrap();
+            let found = spaces
+                .query_map([""], |row| row.get::<_, String>(0))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            assert_eq!(found, ["p", "s"]);
+            let steps = spaces.get_status(StatementStatus::VmStep);
+            assert!(steps < 300, "{steps} steps for Spaces, analyzed={analyzed}");
+
+            for epoch in [None, Some(1_i64)] {
+                let mut page = db.prepare(SQLITE_RETIREMENT_PAGE).unwrap();
+                let found = page
+                    .query_map(
+                        named_params! {
+                            "$1": "s", "$2": [0_u8; 16].as_slice(), "$3": "",
+                            "$4": epoch, "$5": epoch.is_some()
+                        },
+                        |row| row.get::<_, String>(0),
+                    )
+                    .unwrap()
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .unwrap();
+                assert_eq!(found, ["ret_z"]);
+                assert_eq!(page.get_status(StatementStatus::Sort), 0);
+                let steps = page.get_status(StatementStatus::VmStep);
+                assert!(
+                    steps < 300,
+                    "{steps} steps for retirements, analyzed={analyzed}"
+                );
+            }
+        }
     }
 }

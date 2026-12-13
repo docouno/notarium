@@ -404,7 +404,17 @@ async fn reject_invalid_receipts(
     )
     .unwrap();
     let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
-    let space = bootstrap_spaces(&store, &control).await;
+    let (space, owner) = bootstrap_spaces(&store, &control).await;
+    let change_space = async |conn: &mut PgConnection, sql: &'static str, old: &str, new: &str| {
+        let changed = sqlx::query(sql)
+            .bind(new)
+            .bind(space.as_str())
+            .bind(old)
+            .execute(conn)
+            .await
+            .unwrap();
+        assert_eq!(changed.rows_affected(), 1, "{sql}");
+    };
     let original: String = sqlx::query_scalar(
         "SELECT canonical_receipt FROM v1_control.control_operations WHERE target_space=$1",
     )
@@ -482,7 +492,7 @@ async fn reject_invalid_receipts(
         .await
         .unwrap();
     let save = async |conn: &mut PgConnection| {
-        sqlx::query("SET search_path = v1_control")
+        sqlx::query("SET search_path = v1_control, v1_canonical")
             .execute(&mut *conn)
             .await
             .unwrap();
@@ -500,6 +510,19 @@ async fn reject_invalid_receipts(
         change(db, fault).await;
         reject(ValidationReason::InvalidArchive).await;
         change(db, repair).await;
+    }
+    let invalid = scratch.join("invalid-space.zip");
+    for (sql, original, changed) in personal_space_faults(&owner) {
+        change_space(db, sql, &original, &changed).await;
+        Box::pin(reject_mismatched_space(
+            &store,
+            &backup,
+            &invalid,
+            &source.external_keyring,
+            BackupOptions::default(),
+        ))
+        .await;
+        change_space(db, sql, &changed, &original).await;
     }
     notarium_canonical::blobs::s3::require_empty_prefix(
         &ReqwestS3Transport::new(&target.object_store).unwrap(),
@@ -525,16 +548,24 @@ async fn reject_invalid_receipts(
     )
     .await;
     save(&mut fresh).await;
-    for (fault, repair) in CREATION_FAULTS {
-        change(&mut fresh, fault).await;
+    let reject_pending = async |conn: &mut PgConnection, fault: &str| {
         let error = retry().await.unwrap_err();
         assert!(
             matches!(&error, PortError::Domain(DomainError::ValidationFailed { diagnostic })
                 if diagnostic.reason == ValidationReason::InvalidArchive),
             "{fault}: {error:?}",
         );
-        assert_eq!(pending(&mut fresh, true).await, restored.histories);
+        assert_eq!(pending(conn, true).await, restored.histories);
+    };
+    for (fault, repair) in CREATION_FAULTS {
+        change(&mut fresh, fault).await;
+        reject_pending(&mut fresh, fault).await;
         change(&mut fresh, repair).await;
+    }
+    for (sql, original, changed) in personal_space_faults(&owner) {
+        change_space(&mut fresh, sql, &original, &changed).await;
+        reject_pending(&mut fresh, sql).await;
+        change_space(&mut fresh, sql, &changed, &original).await;
     }
     assert_eq!(retry().await.unwrap().histories, restored.histories);
     fresh.close().await.unwrap();

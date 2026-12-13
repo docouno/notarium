@@ -1523,7 +1523,13 @@ async fn wide_subtree_probes_children_by_parent_before_analyze() {
     .join("\n");
     assert!(
         pg_pending_ret.contains("idx_blob_retirement_targets_digest")
-            && pg_pending_ret.contains("blob_retirements_pkey")
+            && (pg_pending_ret.contains("blob_retirements_pkey")
+                || pg_pending_ret.contains("idx_blob_retirements_recovery"))
+            && pg_pending_ret.lines().any(|line| {
+                line.contains("Index Cond:")
+                    && line.contains("space_id")
+                    && line.contains("retirement_id")
+            })
             && !pg_pending_ret.contains("never executed")
             && !pg_pending_ret.contains("Seq Scan"),
         "PG16 expected digest and retirement key seeks, got:\n{pg_pending_ret}"
@@ -1586,6 +1592,44 @@ async fn wide_subtree_probes_children_by_parent_before_analyze() {
             && !pg_retire_unused.contains("Seq Scan"),
         "PG16 RETIRE_UNUSED_DIGEST must use both partial blob_publications indexes without Seq Scan, got:\n{pg_retire_unused}"
     );
+
+    // Keep just the last retirement pending. Probe the generic plan with
+    // the previous distribution's statistics and again after ANALYZE.
+    sqlx::query(
+        "UPDATE blob_retirements SET status='completed', completed_at_ms=5000
+         WHERE status='pending' AND retirement_id <> 'ret_1500'",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    for analyzed in [false, true] {
+        if analyzed {
+            sqlx::query("ANALYZE blob_retirements")
+                .execute(&mut conn)
+                .await
+                .unwrap();
+        }
+        let plan = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) {}",
+            notarium_canonical::domain::purge::PG_RETIREMENT_PAGE
+        )))
+        .bind(scope.space_id.as_str())
+        .bind(scope.incarnation.as_bytes().as_slice())
+        .bind("")
+        .bind(2_i64)
+        .bind(false)
+        .fetch_all(&mut conn)
+        .await
+        .unwrap()
+        .join("\n");
+        assert!(
+            plan.contains("idx_blob_retirements_recovery")
+                && plan.lines().any(|line| line.contains("Index Cond:")
+                    && line.contains("space_id =")
+                    && line.contains("retirement_id >")),
+            "PG16 retirement recovery, analyzed={analyzed}:\n{plan}"
+        );
+    }
 
     runtime.shutdown().await.unwrap();
     fixtures.drop_pg_schema(&schema).await;

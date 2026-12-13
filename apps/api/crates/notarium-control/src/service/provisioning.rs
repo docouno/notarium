@@ -209,6 +209,8 @@ impl ControlOperationsRow {
 /// the historical owner to the current account. A command may have expired.
 #[derive(Debug)]
 pub struct BackupOperationLinks {
+    /// Position of the matching Canonical Space in the verified cut.
+    pub history_index: usize,
     pub kind: SpaceKind,
     pub owner: PrincipalId,
     pub command: Option<ContentDigest>,
@@ -276,6 +278,7 @@ impl TargetRecord {
         }
         receipt.check_cut(cursor)?;
         Ok(BackupOperationLinks {
+            history_index: index,
             kind: receipt.0.kind,
             owner,
             command: binding

@@ -4,6 +4,7 @@
 mod branches;
 pub(crate) mod chat;
 mod control;
+pub(crate) use control::{SpaceIdentities, SpaceIdentity};
 mod control_agents;
 mod egress;
 mod revisions;

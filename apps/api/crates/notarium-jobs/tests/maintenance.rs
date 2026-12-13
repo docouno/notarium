@@ -531,7 +531,10 @@ async fn held_export(
     store.capture_archive_export(&ctx, &claim).await.unwrap()
 }
 
-async fn bootstrap_spaces(canonical: &CanonicalStore, control: &ControlStore) -> SpaceId {
+async fn bootstrap_spaces(
+    canonical: &CanonicalStore,
+    control: &ControlStore,
+) -> (SpaceId, PrincipalId) {
     use notarium_control::{
         CancellationRegistry,
         service::{AuthenticationMode, ControlConfig, ControlService, SystemClock},
@@ -590,7 +593,7 @@ async fn bootstrap_spaces(canonical: &CanonicalStore, control: &ControlStore) ->
             AccountMutation {
                 identity: AccountCommandIdentity {
                     actor: account.id.clone(),
-                    owner: account.id,
+                    owner: account.id.clone(),
                     key: CommandKey::from_bytes(codec::ordered_id_16().unwrap()),
                     hash: ContentDigest::from_bytes([0; 32]),
                     expected: account.revision,
@@ -604,7 +607,7 @@ async fn bootstrap_spaces(canonical: &CanonicalStore, control: &ControlStore) ->
         )
         .await
         .unwrap();
-    account.personal_space.unwrap()
+    (account.personal_space.unwrap(), account.id)
 }
 
 // Both profiles use the same one-account fixture. Keep each fault independent
@@ -639,6 +642,62 @@ const CREATION_FAULTS: [(&str, &str); 4] = [
     ),
 ];
 const EXPIRE_CREATION_COMMAND: &str = "DELETE FROM control_commands WHERE target='create-space'";
+
+// Change only the personal Space provisioned by Control. The cloud fixture
+// also contains a personal Space without a retained creation operation.
+fn personal_space_faults(owner: &PrincipalId) -> [(&'static str, String, String); 2] {
+    [
+        (
+            "UPDATE spaces SET space_kind=$1 WHERE space_id=$2 AND space_kind=$3",
+            "personal".into(),
+            "shared".into(),
+        ),
+        (
+            "UPDATE spaces SET owner_id=$1 WHERE space_id=$2 AND owner_id=$3",
+            owner.to_string(),
+            PrincipalId::from_bytes([94; 16]).to_string(),
+        ),
+    ]
+}
+
+async fn reject_mismatched_space(
+    canonical: &CanonicalStore,
+    control: &ControlBackup,
+    archive: &Path,
+    keys: &Path,
+    options: BackupOptions,
+) {
+    use notarium_core::{
+        DomainError,
+        error::{PortError, ValidationReason},
+    };
+
+    let checked = run_fsck(
+        authority(ServicePurpose::Fsck),
+        FsckInput::Live { canonical, control },
+        keys,
+        options.clone(),
+    )
+    .await
+    .unwrap_err();
+    let backup = run_backup(
+        authority(ServicePurpose::Backup),
+        canonical,
+        control,
+        archive,
+        options,
+    )
+    .await
+    .unwrap_err();
+    for (operation, error) in [("live fsck", checked), ("backup", backup)] {
+        assert!(
+            matches!(&error, PortError::Domain(DomainError::ValidationFailed { diagnostic })
+                if diagnostic.reason == ValidationReason::InvalidArchive),
+            "{operation}: {error:?}"
+        );
+    }
+    assert!(!archive.try_exists().unwrap());
+}
 
 fn invalid_receipts(original: &str) -> [(String, notarium_core::error::ValidationReason); 2] {
     use notarium_core::error::ValidationReason;

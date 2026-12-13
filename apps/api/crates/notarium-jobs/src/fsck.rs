@@ -36,7 +36,7 @@ use crate::{
         io_error,
     },
     db_integrity::{
-        Partition, PgRowChecks, Relations,
+        Partition, PgRowChecks, Relations, SpaceIdentities, SpaceIdentity,
         chat::{ChatCheck, SqliteChatChecks},
         check_rotation_counter, check_space_record, check_sqlite_blob_owners,
         check_sqlite_canonical, check_sqlite_control,
@@ -349,9 +349,17 @@ fn verify_databases(
             )
         }
         BackupArtifactKind::PostgresSpoolV1 => {
+            let mut identities = SpaceIdentities::default();
             let (cuts, revisions) =
-                verify_canonical_spool(canonical, manifest, budget, options, cas)?;
-            let keys = verify_control_spool(control, manifest, keyring, budget, &cuts.histories)?;
+                verify_canonical_spool(canonical, manifest, budget, options, cas, &mut identities)?;
+            let keys = verify_control_spool(
+                control,
+                manifest,
+                keyring,
+                budget,
+                &cuts.histories,
+                &mut identities,
+            )?;
             (keys, cuts, revisions)
         }
     };
@@ -474,6 +482,7 @@ pub(crate) fn inspect_sqlite(
     cancellation: &notarium_core::ports::Cancellation,
     index: Option<&mut CasIndex>,
 ) -> Result<SqliteFacts, PortError> {
+    let mut identities = SpaceIdentities::default();
     let (cuts, revisions) =
         with_database(canonical, manifest.canonical.bytes, cancellation, |db| {
             verify_sqlite_canonical_snapshot(db, &manifest.installation)?;
@@ -481,13 +490,16 @@ pub(crate) fn inspect_sqlite(
             let archive = index.is_some();
             let revisions = verify_sqlite_references(db, index, archive, cancellation)?;
             let mut cuts = SpaceCuts::default();
-            verify_sqlite_spaces(db, archive, |cut, epoch| cuts.push(cut, epoch))?;
+            verify_sqlite_spaces(db, archive, |cut, epoch, identity| {
+                identities.observe(cuts.histories.len(), identity)?;
+                cuts.push(cut, epoch)
+            })?;
             Ok((cuts, revisions))
         })?;
     let keys = with_database(control, manifest.control.bytes, cancellation, |db| {
         verify_sqlite_control_snapshot(db, &manifest.installation)?;
         check_integrity(db)?;
-        verify_sqlite_operations(db, &cuts.histories, cancellation)?;
+        verify_sqlite_operations(db, &cuts.histories, &mut identities, cancellation)?;
         sqlite_backup_keys(db)
     })?;
     Ok(SqliteFacts {
@@ -529,12 +541,12 @@ pub(crate) fn sqlite_backup_keys(db: &Connection) -> Result<Vec<BackupKeyRow>, P
 pub(crate) fn verify_sqlite_spaces(
     db: &Connection,
     require_rotation: bool,
-    mut observe: impl FnMut(ChangeCursor, i64) -> Result<(), PortError>,
+    mut observe: impl FnMut(ChangeCursor, i64, SpaceIdentity) -> Result<(), PortError>,
 ) -> Result<(), PortError> {
     let mut query = db
         .prepare(
             "SELECT s.space_id,s.history_incarnation,s.last_seq,s.root_folder_id,s.owner_id,
-                    s.active_epoch,s.created_at_sec,s.created_at_nsec,s.slug,p.generation
+                    s.active_epoch,s.created_at_sec,s.created_at_nsec,s.slug,p.generation,s.space_kind
              FROM spaces s LEFT JOIN archive_privacy p ON p.space_id=s.space_id
              ORDER BY s.space_id",
         )
@@ -563,7 +575,11 @@ pub(crate) fn verify_sqlite_spaces(
         )?;
         let incarnation: Vec<u8> = row.get(1).map_err(sql_error)?;
         let seq: i64 = row.get(2).map_err(sql_error)?;
-        observe(cursor(text(0)?, &incarnation, seq)?, epoch)?;
+        observe(
+            cursor(text(0)?, &incarnation, seq)?,
+            epoch,
+            SpaceIdentity::canonical(text(10)?, text(4)?)?,
+        )?;
     }
     Ok(())
 }
@@ -571,6 +587,7 @@ pub(crate) fn verify_sqlite_spaces(
 pub(crate) fn verify_sqlite_operations(
     db: &Connection,
     histories: &[ChangeCursor],
+    identities: &mut SpaceIdentities,
     cancellation: &notarium_core::ports::Cancellation,
 ) -> Result<(), PortError> {
     Relations::default().verify(cancellation, |partition| {
@@ -578,7 +595,7 @@ pub(crate) fn verify_sqlite_operations(
             check_cancelled(cancellation)?;
             table.visit_sqlite_snapshot(db, |record| {
                 check_cancelled(cancellation)?;
-                partition.control_links(record, histories)
+                partition.control_links(record, histories, identities)
             })?;
         }
         Ok(())
@@ -706,6 +723,7 @@ fn verify_control_spool(
     keyring: &Path,
     budget: &CallBudget,
     histories: &[ChangeCursor],
+    identities: &mut SpaceIdentities,
 ) -> Result<Vec<KeyCanary>, PortError> {
     let mut reader = SpoolReader::open(input.clone())?;
     let witness = reader.witness().clone();
@@ -782,7 +800,7 @@ fn verify_control_spool(
             check_cancelled(&budget.cancellation)?;
             checks.check_control(&record, Some(keys))?;
             keys.control(&record)?;
-            keys.control_links(record, histories)?;
+            keys.control_links(record, histories, identities)?;
         }
         Ok(())
     })?;
@@ -803,7 +821,7 @@ pub(crate) fn verify_postgres_space_row(
     table: &str,
     row: &[PostgresSpoolValue],
     require_rotation: bool,
-    observe: impl FnOnce(ChangeCursor, i64) -> Result<(), PortError>,
+    observe: impl FnOnce(ChangeCursor, i64, SpaceIdentity) -> Result<(), PortError>,
 ) -> Result<(), PortError> {
     use PostgresSpoolValue::{Bytes, Int, Text};
     match (table, row) {
@@ -815,7 +833,7 @@ pub(crate) fn verify_postgres_space_row(
                 Text(root),
                 _,
                 _,
-                _,
+                Text(kind),
                 Text(owner),
                 _,
                 Int(epoch),
@@ -827,7 +845,11 @@ pub(crate) fn verify_postgres_space_row(
             ],
         ) => {
             check_space_record(root, owner, *epoch, *sec, *nsec, require_rotation)?;
-            observe(cursor(id, history, *seq)?, *epoch)
+            observe(
+                cursor(id, history, *seq)?,
+                *epoch,
+                SpaceIdentity::canonical(kind, owner)?,
+            )
         }
         ("archive_privacy", [_, Int(generation)]) => {
             check_rotation_counter(*generation, require_rotation)
@@ -845,6 +867,7 @@ fn verify_canonical_spool(
     budget: &CallBudget,
     options: &BackupOptions,
     mut index: Option<&mut CasIndex>,
+    identities: &mut SpaceIdentities,
 ) -> Result<(SpaceCuts, u64), PortError> {
     use PostgresSpoolValue::{Bytes, Int, Text};
     let mut cuts = SpaceCuts::default();
@@ -893,9 +916,15 @@ fn verify_canonical_spool(
                         ordinal += 1;
                     }
                 }
-                _ => verify_postgres_space_row(table.name, row, index.is_some(), |cut, epoch| {
-                    cuts.push(cut, epoch)
-                })?,
+                _ => verify_postgres_space_row(
+                    table.name,
+                    row,
+                    index.is_some(),
+                    |cut, epoch, identity| {
+                        identities.observe(cuts.histories.len(), identity)?;
+                        cuts.push(cut, epoch)
+                    },
+                )?,
             }
             Ok(())
         },
@@ -1229,8 +1258,8 @@ async fn verify_live(
         let verify_options = options.clone();
         let spools = (pair.control_spool.clone(), pair.canonical_spool.clone());
         let databases = pair
-            .workers
-            .spawn(move || {
+            .spool_io
+            .run(move || {
                 let _spools = spools;
                 check_cancelled(&database_budget.cancellation)?;
                 verify_databases(
@@ -1260,7 +1289,7 @@ async fn verify_live(
         })
     }
     .await;
-    let released = pair.release().await;
+    let released = pair.release(&budget.cancellation).await;
     let report = verified?;
     released?;
     Ok(report)

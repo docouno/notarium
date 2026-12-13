@@ -1027,17 +1027,20 @@ pub(crate) async fn validate_import_parent_tx(
     Ok(())
 }
 
+// The active sibling index covers non-root folders only.
+const FOLDER_AT_SQL: &str = "SELECT folder_id FROM folder_heads
+    WHERE space_id=$1 AND parent_folder_id=$2 AND slug_fold=$3
+      AND lifecycle_state='active' AND is_root=0";
+
 pub(crate) async fn folder_at_tx(
     tx: &mut BackendConn<'_>,
     scope: &HistoryScope,
     parent: &FolderId,
     slug_fold: &str,
 ) -> Result<Option<FolderId>, PortError> {
-    let sql = "SELECT folder_id FROM folder_heads
-        WHERE space_id=$1 AND parent_folder_id=$2 AND slug_fold=$3 AND lifecycle_state='active'";
     let result: Option<String> = match tx {
         BackendConn::Sqlite(conn) => {
-            sqlx::query_scalar(sql)
+            sqlx::query_scalar(FOLDER_AT_SQL)
                 .bind(scope.space_id.as_str())
                 .bind(parent.as_str())
                 .bind(slug_fold)
@@ -1045,7 +1048,7 @@ pub(crate) async fn folder_at_tx(
                 .await
         }
         BackendConn::Postgres(conn) => {
-            sqlx::query_scalar(sql)
+            sqlx::query_scalar(FOLDER_AT_SQL)
                 .bind(scope.space_id.as_str())
                 .bind(parent.as_str())
                 .bind(slug_fold)
@@ -1168,6 +1171,43 @@ async fn import_source_tx(
     .map_err(|err| internal_not_committed("archive_import_source_read", err.to_string()))?
     .ok_or(DomainError::ResourceNotFound)?;
     decode_msgpack_bounded(&payload, MAX_MSGPACK_DECODE_BYTES)
+}
+
+#[test]
+fn import_folder_lookup_seeks_hits_and_misses_in_a_wide_parent() {
+    use rusqlite::{Connection, OptionalExtension, StatementStatus, named_params};
+
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(crate::schema::SQLITE_BASELINE_DDL)
+        .unwrap();
+    db.execute_batch(
+        "INSERT INTO spaces VALUES('s',zeroblob(16),'f0','s','s','shared','owner','active',1,10000,0,'{}',0,0);
+         WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i<10000)
+         INSERT INTO folder_heads(space_id,folder_id,parent_folder_id,is_root,slug,slug_fold,display_name,
+             is_project,lifecycle_state,rev_seq,head_rev_id,created_seq,updated_seq,updated_at_sec,updated_at_nsec)
+         SELECT 's','f'||i,CASE WHEN i>0 THEN 'f0' END,i=0,'Folder'||i,'folder'||i,'Folder'||i,
+             0,'active',1,'rev'||i,i,i,0,0 FROM n;",
+    )
+    .unwrap();
+    for analyzed in [false, true] {
+        if analyzed {
+            db.execute_batch("ANALYZE").unwrap();
+        }
+        for (slug, expected) in [("folder9999", Some("f9999")), ("missing.md", None)] {
+            let mut query = db.prepare(FOLDER_AT_SQL).unwrap();
+            let args = named_params! {"$1": "s", "$2": "f0", "$3": slug};
+            let found = query
+                .query_row(args, |row| row.get::<_, String>(0))
+                .optional()
+                .unwrap();
+            assert_eq!(found.as_deref(), expected);
+            let steps = query.get_status(StatementStatus::VmStep);
+            assert!(
+                steps < 100,
+                "{slug} took {steps} steps with analyzed={analyzed}"
+            );
+        }
+    }
 }
 
 #[cfg(test)]

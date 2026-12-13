@@ -69,7 +69,17 @@ async fn creation_receipts_must_match_the_archive_and_unpublished_installation()
     let scratch = Scratch::new();
     let source = DataRoot::new(scratch.0.join("source"));
     let (_, control, backup, store, runtime) = local_backup_fixture(&source).await;
-    let space = bootstrap_spaces(&store, &control).await;
+    let (space, owner) = bootstrap_spaces(&store, &control).await;
+    let change_space = |root: &DataRoot, sql: &str, old: &str, new: &str| {
+        let db = rusqlite::Connection::open(root.canonical()).unwrap();
+        let changed = db
+            .execute(
+                sql,
+                rusqlite::named_params! { "$1": new, "$2": space.as_str(), "$3": old },
+            )
+            .unwrap();
+        assert_eq!(changed, 1, "{sql}");
+    };
     let archive = scratch.0.join("receipts.zip");
     run_backup(
         authority(ServicePurpose::Backup),
@@ -183,6 +193,11 @@ async fn creation_receipts_must_match_the_archive_and_unpublished_installation()
             reject_pending(ValidationReason::InvalidArchive).await;
             fs::write(pending.control(), &intact).unwrap();
         }
+        for (sql, original, changed) in personal_space_faults(&owner) {
+            change_space(pending, sql, &original, &changed);
+            reject_pending(ValidationReason::InvalidArchive).await;
+            change_space(pending, sql, &changed, &original);
+        }
         let resumed = restore(open(&archive), &root, keyring).await.unwrap();
         assert_eq!(resumed.histories, report.histories);
         assert_eq!(receipt(&root), rotated);
@@ -198,6 +213,19 @@ async fn creation_receipts_must_match_the_archive_and_unpublished_installation()
             ))
             .await;
         }
+    }
+    let invalid = scratch.0.join("invalid-space.zip");
+    for (sql, original, changed) in personal_space_faults(&owner) {
+        change_space(&source, sql, &original, &changed);
+        Box::pin(reject_mismatched_space(
+            &store,
+            &backup,
+            &invalid,
+            &source.keyring(),
+            sqlite_backup_options(),
+        ))
+        .await;
+        change_space(&source, sql, &changed, &original);
     }
     let db = rusqlite::Connection::open(source.control()).unwrap();
     db.execute_batch(SAVE_CREATION_ROWS).unwrap();

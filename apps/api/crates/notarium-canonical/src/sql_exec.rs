@@ -223,10 +223,6 @@ impl BackendConn<'_> {
 }
 
 #[cfg(test)]
-#[path = "../tests/support/mod.rs"]
-mod support;
-
-#[cfg(test)]
 #[tokio::test]
 async fn postgres_transactions_override_isolation_without_changing_session_defaults() {
     async fn check(conn: &mut BackendConn<'_>, isolation: &str, read_only: bool) {
@@ -243,7 +239,7 @@ async fn postgres_transactions_override_isolation_without_changing_session_defau
         assert_eq!((level.as_str(), ro), (isolation, read_only));
     }
 
-    let mut pg = support::StorageTestFixtures::load_required()
+    let mut pg = crate::support::StorageTestFixtures::load_required()
         .open_raw_pg()
         .await;
     for default in ["read committed", "repeatable read"] {

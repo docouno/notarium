@@ -37,6 +37,7 @@ use crate::{
     fsck::{
         ArchiveRange, VerifiedArchive, canary_identity, sqlite_backup_keys, verify_archive,
         verify_sqlite_canonical_epoch, verify_sqlite_control_epoch, verify_sqlite_operations,
+        verify_sqlite_spaces,
     },
     import::check_cancelled,
     maintenance::MaintenanceDeadline,
@@ -362,12 +363,31 @@ async fn restore_local(
                         OpenFlags::SQLITE_OPEN_READ_ONLY,
                     )
                     .map_err(sql_error)?;
-                    verify_sqlite_operations(&control, &histories, &budget.cancellation)?;
                     let db = Connection::open_with_flags(
                         pending.canonical(),
                         OpenFlags::SQLITE_OPEN_READ_ONLY,
                     )
                     .map_err(sql_error)?;
+                    let mut identities = crate::db_integrity::SpaceIdentities::default();
+                    let mut expected = histories.iter().enumerate();
+                    verify_sqlite_spaces(&db, false, |cut, _, identity| {
+                        let Some((index, cursor)) = expected.next() else {
+                            return Err(invalid(ValidationReason::InvalidCutoff));
+                        };
+                        if cursor != &cut {
+                            return Err(invalid(ValidationReason::InvalidCutoff));
+                        }
+                        identities.observe(index, identity)
+                    })?;
+                    if expected.next().is_some() {
+                        return Err(invalid(ValidationReason::InvalidCutoff));
+                    }
+                    verify_sqlite_operations(
+                        &control,
+                        &histories,
+                        &mut identities,
+                        &budget.cancellation,
+                    )?;
                     let count = db
                         .query_row("SELECT count(*) FROM revisions", [], |row| row.get(0))
                         .map_err(sql_error)?;

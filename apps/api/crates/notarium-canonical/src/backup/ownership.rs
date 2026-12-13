@@ -548,7 +548,7 @@ async fn reconcile(
     store: &CanonicalStore,
     dir: &Path,
     id: &ArtifactId,
-    _lock: File,
+    lock: File,
 ) -> Result<(), PortError> {
     let lookup = id.clone();
     let ready: Option<String> = store.with_read_tx_during_shutdown(|tx| Box::pin(async move {
@@ -597,7 +597,14 @@ async fn reconcile(
             }
         }
     }
-    finish_recovery(dir, id, keep)
+    let dir = dir.to_owned();
+    let id = id.clone();
+    tokio::task::spawn_blocking(move || {
+        let _lock = lock;
+        finish_recovery(&dir, &id, keep)
+    })
+    .await
+    .map_err(|error| internal_not_committed("finish_backup_recovery", error.to_string()))?
 }
 
 async fn forget_unclaimed_artifact(

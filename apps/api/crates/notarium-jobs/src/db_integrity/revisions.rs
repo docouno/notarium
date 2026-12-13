@@ -507,6 +507,12 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<u64
                  WHEN 'folder' THEN EXISTS(SELECT 1 FROM folder_heads f WHERE f.space_id=r.space_id AND f.folder_id=r.entity_key)
                  WHEN 'note' THEN EXISTS(SELECT 1 FROM note_heads n WHERE n.space_id=r.space_id AND n.note_id=r.entity_key
                                           AND (n.lifecycle_state<>'purged' OR r.content_blake3 IS NULL))
+                   AND (r.parent_rev_id IS NULL OR EXISTS(
+                     SELECT 1 FROM revisions p WHERE p.space_id=r.space_id AND p.rev_id=r.parent_rev_id
+                       AND p.entity_type='note' AND p.entity_key=r.entity_key))
+                   AND (r.restored_from_rev_id IS NULL OR EXISTS(
+                     SELECT 1 FROM revisions p WHERE p.space_id=r.space_id AND p.rev_id=r.restored_from_rev_id
+                       AND p.entity_type='note' AND p.entity_key=r.entity_key))
                  WHEN 'agent_run' THEN EXISTS(SELECT 1 FROM agent_run_heads a WHERE a.space_id=r.space_id AND a.run_id=r.entity_key)
                  ELSE 1 END,
                 t.ext_space_tainted_mask,
@@ -592,15 +598,17 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<u64
     }
     let mut heads = db.prepare(
         "SELECT space_id,'folder',folder_id,head_rev_id,parent_folder_id,cover_note_id,f.lifecycle_state,display_name,project_slug,f.slug,f.slug_fold,
-                created_seq,updated_seq,last_seq,project_slug_fold,description,write_lock_json FROM folder_heads f JOIN spaces USING(space_id)
+                created_seq,updated_seq,last_seq,project_slug_fold,description,write_lock_json,
+                f.updated_at_sec,f.updated_at_nsec,NULL,NULL FROM folder_heads f JOIN spaces USING(space_id)
          UNION ALL SELECT space_id,'note',note_id,head_rev_id,parent_folder_id,doc_class,n.lifecycle_state,byte_size,visibility_mask,n.slug,n.slug_fold,
-                created_seq,updated_seq,last_seq,n.title,NULL,NULL FROM note_heads n JOIN spaces USING(space_id)
+                created_seq,updated_seq,last_seq,n.title,NULL,NULL,NULL,NULL,NULL,NULL FROM note_heads n JOIN spaces USING(space_id)
          UNION ALL SELECT space_id,'thread',thread_id,head_rev_id,project_folder_id,kind,t.owner_id,head_leaf_seq,active_run_id,t.title,NULL,
-                created_seq,updated_seq,last_seq,active_run_epoch,active_run_generation,active_epoch FROM chat_threads t JOIN spaces USING(space_id)
+                created_seq,updated_seq,last_seq,active_run_epoch,active_run_generation,active_epoch,
+                t.updated_at_sec,t.updated_at_nsec,t.created_at_sec,t.created_at_nsec FROM chat_threads t JOIN spaces USING(space_id)
          UNION ALL SELECT space_id,'rank',view_note_id||':'||view_key||':'||target_note_id,rank_rev_id,NULL,NULL,NULL,NULL,NULL,NULL,NULL,
-                NULL,updated_seq,NULL,NULL,NULL,NULL FROM view_rank_overlays
+                NULL,updated_seq,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL FROM view_rank_overlays
          UNION ALL SELECT space_id,'agent_run',run_id,run_revision,NULL,NULL,NULL,NULL,NULL,NULL,NULL,
-                NULL,last_seq,NULL,NULL,NULL,NULL FROM agent_run_heads",
+                NULL,last_seq,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL FROM agent_run_heads",
     ).map_err(sql_error)?;
     let mut latest = db
         .prepare(
@@ -637,7 +645,17 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<u64
         let owner: String = row.get(2).map_err(sql_error)?;
         let expected: String = row.get(3).map_err(sql_error)?;
         let optional = |index: usize| sqlite_optional_text(row.get_ref(index).map_err(sql_error)?);
+        if matches!(kind.as_str(), "folder" | "thread") {
+            timestamp(
+                row.get(17).map_err(sql_error)?,
+                row.get(18).map_err(sql_error)?,
+            )?;
+        }
         if kind == "thread" {
+            timestamp(
+                row.get(19).map_err(sql_error)?,
+                row.get(20).map_err(sql_error)?,
+            )?;
             stored_ids(&expected, text(6)?, None, None)?;
             chat::active_run(
                 optional(8)?,
@@ -1246,6 +1264,23 @@ impl Partition<'_> {
                 string(&row[3])?,
                 string(&row[4])?,
             );
+            if kind == "note" {
+                // Rollbacks can restore a previous tombstone. Resolve each
+                // retained link in the target revision's partition, even
+                // when the note itself belongs to a different partition.
+                self.domain_key("retained_note_revision", &[space, owner, rev], &[], PRESENT);
+                for target in [optional(&row[7])?, optional(&row[9])?]
+                    .into_iter()
+                    .flatten()
+                {
+                    self.domain_key(
+                        "retained_note_revision",
+                        &[space, owner, target],
+                        &[],
+                        REQUIRED,
+                    );
+                }
+            }
             let id = key(&[space, kind, owner]);
             let included = self.includes(&id);
             let change = if kind == "thread" && row[5] == row[6] {
@@ -1387,6 +1422,8 @@ impl Partition<'_> {
         let id = key(&[space, kind, &owner]);
         if self.includes(&id) {
             if table == "chat_threads" {
+                timestamp(int(&row[14])?, int(&row[15])?)?;
+                timestamp(int(&row[16])?, int(&row[17])?)?;
                 stored_ids(rev, string(&row[4])?, None, None)?;
                 let thread = self
                     .history
@@ -1429,6 +1466,7 @@ impl Partition<'_> {
             let parent = link.unwrap_or("");
             state.head = Some(match table {
                 "folder_heads" => {
+                    timestamp(int(&row[18])?, int(&row[19])?)?;
                     let fields = FolderFields {
                         lifecycle: string(&row[13])?,
                         slug: string(&row[4])?,

@@ -24,8 +24,8 @@ use notarium_core::{
     ids::{BackupId, ContentDigest, SpaceId},
     model::HistoryScope,
     ports::{
-        BackupArtifactKind, BackupHold, BackupParticipantPort, CallBudget, Cancellation,
-        MaintenanceContext, PreparedBackup, ServicePurpose, TemporaryBackupSpool,
+        BackupArtifactKind, BackupBudget, BackupHold, BackupParticipantPort, CallBudget,
+        Cancellation, MaintenanceContext, PreparedBackup, ServicePurpose, TemporaryBackupSpool,
     },
     receipt::ChangeCursor,
 };
@@ -38,7 +38,10 @@ use crate::{
         Payload, WorkDirectory, authenticated_payload, check_history_count, copy_hash, invalid,
         io_error, measure_file,
     },
-    db_integrity::chat::{ChatCheck, SqliteChatChecks},
+    db_integrity::{
+        SpaceIdentities,
+        chat::{ChatCheck, SqliteChatChecks},
+    },
     export::{LimitedFile, zip_error},
     import::check_cancelled,
     maintenance::MaintenanceDeadline,
@@ -91,12 +94,14 @@ pub struct BackupArchive {
 
 pub(crate) struct Pair {
     pub(crate) id: BackupId,
-    pub(crate) control: File,
-    pub(crate) canonical: File,
-    pub(crate) control_spool: TemporaryBackupSpool,
-    pub(crate) canonical_spool: TemporaryBackupSpool,
+    pub(crate) control: SpoolResource<File>,
+    pub(crate) canonical: SpoolResource<File>,
+    pub(crate) control_spool: SpoolResource<TemporaryBackupSpool>,
+    pub(crate) canonical_spool: SpoolResource<TemporaryBackupSpool>,
     pub(crate) pause: PairedPause,
-    pub(crate) workers: BackupWorkers,
+    pub(crate) spool_io: SpoolIo,
+    identities: SpaceIdentities,
+    cleanup: BackupWorker<()>,
     control_hold: Box<dyn BackupHold>,
     canonical_hold: Box<dyn BackupHold>,
 }
@@ -139,13 +144,109 @@ impl BackupWorkers {
 }
 
 impl<T> BackupWorker<T> {
+    async fn settle(self) -> Result<T, PortError> {
+        self.0
+            .await
+            .map_err(|err| codec::internal_not_committed("backup_io_worker", err.to_string()))?
+    }
+
     pub(crate) async fn wait(self, cancellation: &Cancellation) -> Result<T, PortError> {
-        crate::maintenance::wait_for_io(cancellation, async {
-            self.0
-                .await
-                .map_err(|err| codec::internal_not_committed("backup_io_worker", err.to_string()))?
-        })
+        crate::maintenance::wait_for_io(cancellation, self.settle()).await
+    }
+}
+
+// Reuse the scanner thread for opening the snapshots and reclaiming them.
+// Each lease keeps its queue open, even if a participant fails or a waiter
+// disappears before taking a reply. The worker exits after the last drop.
+#[derive(Clone)]
+pub(crate) struct SpoolIo(std::sync::mpsc::Sender<SpoolTask>);
+
+type SpoolTask = Box<dyn FnOnce() + Send>;
+type SpoolLease = SpoolResource<TemporaryBackupSpool>;
+
+impl SpoolIo {
+    fn start(workers: &BackupWorkers) -> Result<(Self, BackupWorker<()>), PortError> {
+        let (send, queue) = std::sync::mpsc::channel::<SpoolTask>();
+        let finished = workers.spawn(move || {
+            let mut result = Ok(());
+            for task in queue {
+                // A failed reader must still drain the outstanding leases.
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(task)).is_err() {
+                    result = Err(codec::internal_not_committed(
+                        "backup_io_worker",
+                        "spool worker panicked",
+                    ));
+                }
+            }
+            result
+        })?;
+        Ok((Self(send), finished))
+    }
+
+    pub(crate) fn run<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> Result<T, PortError> + Send + 'static,
+    ) -> Result<BackupWorker<T>, PortError> {
+        let (reply, result) = oneshot::channel();
+        self.0
+            .send(Box::new(move || {
+                let _ = reply.send(work());
+            }))
+            .map_err(|error| {
+                codec::internal_not_committed("backup_io_worker", error.to_string())
+            })?;
+        Ok(BackupWorker(result))
+    }
+
+    fn own<T: Send + 'static>(&self, value: T) -> SpoolResource<T> {
+        SpoolResource {
+            value: Some(value),
+            io: self.clone(),
+        }
+    }
+
+    async fn spool(
+        &self,
+        phase: impl Future<Output = Result<TemporaryBackupSpool, PortError>>,
+    ) -> Result<SpoolLease, PortError> {
+        Ok(self.own(phase.await?))
+    }
+
+    async fn capture(
+        &self,
+        cancellation: &Cancellation,
+        control: impl Future<Output = Result<TemporaryBackupSpool, PortError>>,
+        canonical: impl Future<Output = Result<TemporaryBackupSpool, PortError>>,
+    ) -> Result<(SpoolLease, SpoolLease), PortError> {
+        let spools = join_phases(cancellation, self.spool(control), self.spool(canonical)).await;
+        acknowledge_pair(
+            spools,
+            |_| std::future::ready(Ok(())),
+            |_| std::future::ready(Ok(())),
+        )
         .await
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct SpoolResource<T: Send + 'static> {
+    value: Option<T>,
+    io: SpoolIo,
+}
+
+impl<T: Send + 'static> std::ops::Deref for SpoolResource<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        self.value.as_ref().expect("only taken during drop")
+    }
+}
+
+impl<T: Send + 'static> Drop for SpoolResource<T> {
+    fn drop(&mut self) {
+        if let Some(value) = self.value.take() {
+            let _ = self.io.0.send(Box::new(move || drop(value)));
+        }
     }
 }
 
@@ -237,23 +338,42 @@ impl ArchiveWriter {
 
 impl Pair {
     fn scan_references(
-        &self,
+        &mut self,
         options: BackupOptions,
         cancellation: Cancellation,
         references: mpsc::Sender<(SpaceId, ContentDigest, ChatCheck)>,
         require_rotation: bool,
     ) -> Result<BackupWorker<()>, PortError> {
         let spool = self.canonical_spool.clone();
-        self.workers.spawn(move || {
-            snapshot_references(&spool, options, references, &cancellation, require_rotation)
+        let identities = std::mem::take(&mut self.identities);
+        self.spool_io.run(move || {
+            snapshot_references(
+                &spool,
+                options,
+                references,
+                &cancellation,
+                require_rotation,
+                identities,
+            )
         })
     }
 
-    pub(crate) async fn release(self) -> Result<(), PortError> {
-        let (control, canonical) =
-            tokio::join!(self.control_hold.release(), self.canonical_hold.release());
+    pub(crate) async fn release(self, cancellation: &Cancellation) -> Result<(), PortError> {
+        drop((
+            self.control,
+            self.canonical,
+            self.control_spool,
+            self.canonical_spool,
+            self.spool_io,
+        ));
+        let (control, canonical, cleanup) = tokio::join!(
+            self.control_hold.release(),
+            self.canonical_hold.release(),
+            self.cleanup.wait(cancellation),
+        );
         control?;
-        canonical
+        canonical?;
+        cleanup
     }
 }
 
@@ -307,7 +427,7 @@ async fn run_backup_inner(
         let id = pair.id.clone();
         let pause = pair.pause;
         // Await both release acknowledgements, including failures during copy.
-        let released = pair.release().await;
+        let released = pair.release(&cancellation).await;
         let digest = archive?;
         released?;
         Ok(BackupArchive {
@@ -423,7 +543,12 @@ pub(crate) async fn capture_pair(
     let mut nb = canonical.default_backup_budget();
     cb.deadline = cb.deadline.min(ctx.budget.remaining);
     nb.deadline = nb.deadline.min(ctx.budget.remaining);
-    let cancel = ctx.budget.cancellation.clone();
+    let (spool_io, cleanup) = SpoolIo::start(&workers)?;
+    // A participant failure stops its peer. Only an external cancellation
+    // or the maintenance deadline may interrupt cleanup of either worker.
+    let external = ctx.budget.cancellation.clone();
+    let cancel = external.child();
+    ctx.budget.cancellation = cancel.clone();
     let preparations = join_phases(
         &cancel,
         control.prepare(ctx.clone(), id.clone(), cb),
@@ -447,8 +572,16 @@ pub(crate) async fn capture_pair(
         .min(nb.deadline)
         .saturating_sub(started.elapsed());
     let captured = async {
-        let (control_spool, canonical_spool, pause) =
-            capture_spools(&ctx, canonical, ctrl, &mut canon, held_histories, cb, nb).await?;
+        let (control_spool, canonical_spool, pause) = capture_spools(
+            &ctx,
+            canonical,
+            ctrl,
+            &mut canon,
+            held_histories,
+            (cb, nb),
+            &spool_io,
+        )
+        .await?;
         if control_spool.receipt().kind != canonical_spool.receipt().kind
             || control_spool.receipt().witness.installation
                 != canonical_spool.receipt().witness.installation
@@ -456,18 +589,23 @@ pub(crate) async fn capture_pair(
             return Err(invalid(ValidationReason::ScopeMismatch));
         }
         let cancellation = ctx.budget.cancellation.clone();
-        workers
-            .spawn(move || {
+        let io = spool_io.clone();
+        spool_io
+            .run(move || {
                 // Live fsck checks operations against the decoded databases itself.
-                let histories =
-                    for_archive.then_some(canonical_spool.receipt().witness.histories.as_slice());
+                let mut identities = SpaceIdentities::default();
+                let histories = for_archive.then_some((
+                    canonical_spool.receipt().witness.histories.as_slice(),
+                    &mut identities,
+                ));
                 let control_file = open_temporary_spool(&control_spool, histories, &cancellation)?;
                 let canonical_file = open_temporary_spool(&canonical_spool, None, &cancellation)?;
                 Ok((
-                    control_file,
-                    canonical_file,
+                    io.own(control_file),
+                    io.own(canonical_file),
                     control_spool,
                     canonical_spool,
+                    identities,
                     pause,
                 ))
             })?
@@ -475,25 +613,30 @@ pub(crate) async fn capture_pair(
             .await
     }
     .await;
-    let (control_file, canonical_file, control_spool, canonical_spool, pause) = match captured {
-        Ok(pair) => pair,
-        Err(error) => {
-            let _ = tokio::join!(
-                canon.abort(),
-                control_hold.release(),
-                canonical_hold.release(),
-            );
-            return Err(error);
-        }
-    };
+    let (control_file, canonical_file, control_spool, canonical_spool, identities, pause) =
+        match captured {
+            Ok(pair) => pair,
+            Err(error) => {
+                drop(spool_io);
+                let _ = tokio::join!(
+                    canon.abort(),
+                    control_hold.release(),
+                    canonical_hold.release(),
+                    cleanup.wait(&external),
+                );
+                return Err(error);
+            }
+        };
     Ok(Pair {
         id,
         control: control_file,
         canonical: canonical_file,
         control_spool,
         canonical_spool,
+        identities,
         pause,
-        workers,
+        spool_io,
+        cleanup,
         control_hold,
         canonical_hold,
     })
@@ -501,7 +644,7 @@ pub(crate) async fn capture_pair(
 
 fn open_temporary_spool(
     spool: &TemporaryBackupSpool,
-    control_histories: Option<&[ChangeCursor]>,
+    control_histories: Option<(&[ChangeCursor], &mut SpaceIdentities)>,
     cancellation: &Cancellation,
 ) -> Result<File, PortError> {
     check_cancelled(cancellation)?;
@@ -518,8 +661,8 @@ fn open_temporary_spool(
     if !metadata.is_file() || metadata.len() != receipt.bytes {
         return Err(invalid(ValidationReason::InvalidDigest));
     }
-    if let (BackupArtifactKind::PostgresSpoolV1, Some(histories)) =
-        (receipt.kind, control_histories)
+    if receipt.kind == BackupArtifactKind::PostgresSpoolV1
+        && let Some((histories, identities)) = control_histories
     {
         // Check links in the authenticated stream. Only large sets of
         // distinct keys need additional passes, after both writers resumed.
@@ -529,7 +672,7 @@ fn open_temporary_spool(
             let mut reader = SpoolReader::open(input)?;
             while let Some(row) = reader.next_record()? {
                 check_cancelled(cancellation)?;
-                partition.control_links(row, histories)?;
+                partition.control_links(row, histories, identities)?;
             }
             Ok(())
         })?;
@@ -537,14 +680,14 @@ fn open_temporary_spool(
         if measure_file(&mut file, receipt.bytes, cancellation)? != expected {
             return Err(invalid(ValidationReason::InvalidDigest));
         }
-        if let Some(histories) = control_histories {
+        if let Some((histories, identities)) = control_histories {
             with_database(
                 file.try_clone().map_err(io_error)?,
                 receipt.bytes,
                 cancellation,
                 |db| {
                     crate::fsck::verify_sqlite_control_snapshot(db, &receipt.witness.installation)?;
-                    crate::fsck::verify_sqlite_operations(db, histories, cancellation)
+                    crate::fsck::verify_sqlite_operations(db, histories, identities, cancellation)
                 },
             )?;
         }
@@ -600,16 +743,15 @@ async fn capture_spools(
     ctrl: Box<dyn PreparedBackup>,
     canon: &mut BackupPreparation,
     held_histories: &[ChangeCursor],
-    cb: notarium_core::ports::BackupBudget,
-    nb: notarium_core::ports::BackupBudget,
-) -> Result<(TemporaryBackupSpool, TemporaryBackupSpool, PairedPause), PortError> {
+    (cb, nb): (BackupBudget, BackupBudget),
+    io: &SpoolIo,
+) -> Result<(SpoolLease, SpoolLease, PairedPause), PortError> {
     let PairedBackupCut {
         control: mut control_cut,
         canonical: mut canonical_cut,
         pause,
     } = canon.capture_paired(ctrl, ctx.budget.clone()).await?;
-    let result = async {
-        check_history_count(canonical_cut.witness().histories.len())?;
+    let validation = check_history_count(canonical_cut.witness().histories.len()).and_then(|()| {
         if control_cut.witness().installation != *canonical.installation_id()
             || canonical_cut.witness().installation != *canonical.installation_id()
             || !control_cut.witness().histories.is_empty()
@@ -627,26 +769,37 @@ async fn capture_spools(
         {
             return Err(invalid(ValidationReason::InvalidAuthority));
         }
-        let spools = join_phases(
-            &ctx.budget.cancellation,
-            control_cut.spool_temporary(cb, ctx.budget.cancellation.clone()),
-            canonical_cut.spool_temporary(nb, ctx.budget.cancellation.clone()),
-        )
-        .await;
-        let (control_spool, canonical_spool) = acknowledge_pair(
-            spools,
-            |_| std::future::ready(Ok(())),
-            |_| std::future::ready(Ok(())),
-        )
-        .await?;
-        Ok::<_, PortError>((control_spool, canonical_spool, pause))
-    }
-    .await;
-    let (control_close, canonical_close) = tokio::join!(control_cut.close(), canonical_cut.close());
-    let spools = result?;
-    control_close?;
-    canonical_close?;
-    Ok(spools)
+        Ok(())
+    });
+    // A participant can send a temporary file immediately before the
+    // receiver times out. Even an unread reply must be dropped off-runtime.
+    let runtime = tokio::runtime::Handle::current();
+    let cancellation = ctx.budget.cancellation.clone();
+    let scanner = io.clone();
+    io.run(move || {
+        runtime.block_on(async move {
+            let result = match validation {
+                Ok(()) => {
+                    scanner
+                        .capture(
+                            &cancellation,
+                            control_cut.spool_temporary(cb, cancellation.clone()),
+                            canonical_cut.spool_temporary(nb, cancellation.clone()),
+                        )
+                        .await
+                }
+                Err(error) => Err(error),
+            };
+            let (control_close, canonical_close) =
+                tokio::join!(control_cut.close(), canonical_cut.close());
+            let (control, canonical) = result?;
+            control_close?;
+            canonical_close?;
+            Ok((control, canonical, pause))
+        })
+    })?
+    .settle()
+    .await
 }
 
 struct CasInput {
@@ -781,6 +934,7 @@ fn snapshot_references(
     output: mpsc::Sender<(SpaceId, ContentDigest, ChatCheck)>,
     cancellation: &Cancellation,
     require_rotation: bool,
+    mut identities: SpaceIdentities,
 ) -> Result<(), PortError> {
     check_cancelled(cancellation)?;
     let path = spool.path();
@@ -788,12 +942,15 @@ fn snapshot_references(
     let bytes = receipt.bytes;
     // Live fsck has already checked these rows. For a new archive, check
     // restore's increments and compare each Space to the pinned cut in order.
-    let mut expected = receipt.witness.histories.iter();
-    let mut check_cut = |cut: ChangeCursor, _epoch: i64| {
-        if expected.next() != Some(&cut) {
+    let mut expected = receipt.witness.histories.iter().enumerate();
+    let mut check_cut = |cut: ChangeCursor, _epoch: i64, identity| {
+        let Some((index, cursor)) = expected.next() else {
+            return Err(invalid(ValidationReason::InvalidState));
+        };
+        if cursor != &cut {
             return Err(invalid(ValidationReason::InvalidState));
         }
-        Ok(())
+        identities.observe(index, identity)
     };
     let push = |space: &str, digest: &[u8], raw: i64, chat: ChatCheck| -> Result<(), PortError> {
         check_cancelled(cancellation)?;
@@ -1029,8 +1186,8 @@ fn new_file(path: &Path) -> Result<File, PortError> {
 mod phase_tests {
     use super::*;
     use notarium_core::{
-        ids::{InstallationId, RequestId},
-        ports::{ChatInputBody, ServiceAuthority},
+        ids::{ArtifactId, InstallationId, RequestId},
+        ports::{BackupSpool, BackupWitness, ChatInputBody, PortFuture, ServiceAuthority},
     };
     use std::{fs, time::Duration};
 
@@ -1050,6 +1207,276 @@ mod phase_tests {
             std::env::temp_dir().join(codec::new_prefixed_hex_id("backup_writer_").unwrap());
         fs::create_dir(&parent).unwrap();
         parent.join("archive.zip")
+    }
+
+    type CleanupGate = mpsc::UnboundedSender<(PathBuf, std::sync::mpsc::Sender<()>)>;
+
+    struct SlowSpool(PathBuf, CleanupGate);
+
+    impl Drop for SlowSpool {
+        fn drop(&mut self) {
+            let (resume, gate) = std::sync::mpsc::channel();
+            if self.1.send((self.0.clone(), resume)).is_ok() {
+                let _ = gate.recv_timeout(Duration::from_secs(5));
+            }
+            fs::remove_file(&self.0).unwrap();
+            File::open(self.0.parent().unwrap())
+                .unwrap()
+                .sync_all()
+                .unwrap();
+        }
+    }
+
+    fn temporary(
+        path: PathBuf,
+        kind: BackupArtifactKind,
+        events: &CleanupGate,
+    ) -> TemporaryBackupSpool {
+        fs::write(&path, []).unwrap();
+        let receipt = BackupSpool {
+            artifact: ArtifactId::from_bytes([1; 16]),
+            kind,
+            bytes: 0,
+            digest: ContentDigest::from_bytes(*blake3::hash(&[]).as_bytes()),
+            witness: BackupWitness {
+                installation: InstallationId::from_bytes([1; 16]),
+                schema_version: 1,
+                histories: Vec::new(),
+                canaries: Vec::new(),
+            },
+        };
+        TemporaryBackupSpool::new(receipt, path.clone(), SlowSpool(path, events.clone()))
+    }
+
+    struct Hold(BackupWitness, Arc<Semaphore>);
+
+    impl BackupHold for Hold {
+        fn witness(&self) -> &BackupWitness {
+            &self.0
+        }
+
+        fn release(self: Box<Self>) -> PortFuture<'static, ()> {
+            Box::pin(async move {
+                self.1.acquire().await.unwrap().forget();
+                Ok(())
+            })
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn pair_cleanup_yields_to_timers_and_keeps_admission_through_the_last_sync() {
+        static CAPACITY: Semaphore = Semaphore::const_new(1);
+        for kind in [
+            BackupArtifactKind::SqliteSnapshotV1,
+            BackupArtifactKind::PostgresSpoolV1,
+        ] {
+            for (fail_pack, cancel) in [(false, false), (true, false), (false, true)] {
+                let target = destination();
+                let ctx = backup_context();
+                let caller = ctx.budget.cancellation.clone();
+                let (events, mut paused) = mpsc::unbounded_channel();
+                let holds = Arc::new(Semaphore::new(0));
+                let acks = holds.clone();
+                let path = target.clone();
+                let run = crate::maintenance::bounded(ctx, "backup", |ctx, deadline| async move {
+                    let stop = &ctx.budget.cancellation;
+                    let workers = BackupWorkers(Arc::new(CAPACITY.try_acquire().unwrap()));
+                    let (spool_io, cleanup) = SpoolIo::start(&workers)?;
+                    let (control_spool, canonical_spool) = spool_io
+                        .capture(
+                            &stop.child(),
+                            async { Ok(temporary(path.with_extension("control"), kind, &events)) },
+                            async {
+                                Ok(temporary(path.with_extension("canonical"), kind, &events))
+                            },
+                        )
+                        .await?;
+                    let pair = Pair {
+                        id: BackupId::from_bytes([1; 16]),
+                        control: spool_io.own(File::open(control_spool.path()).unwrap()),
+                        canonical: spool_io.own(File::open(canonical_spool.path()).unwrap()),
+                        control_hold: Box::new(Hold(
+                            control_spool.receipt().witness.clone(),
+                            acks.clone(),
+                        )),
+                        canonical_hold: Box::new(Hold(
+                            canonical_spool.receipt().witness.clone(),
+                            acks,
+                        )),
+                        control_spool,
+                        canonical_spool,
+                        spool_io,
+                        cleanup,
+                        identities: Default::default(),
+                        pause: PairedPause {
+                            confirmed: Duration::ZERO,
+                            including_drain: Duration::ZERO,
+                            writer_wait: Duration::ZERO,
+                        },
+                    };
+                    let writer = ArchiveWriter::open(&workers, stop, deadline, move |cancel| {
+                        WorkDirectory::sibling(&path, &InstallationId::from_bytes([1; 16]), cancel)
+                    })
+                    .await?;
+                    let mut options = BackupOptions::default();
+                    if fail_pack {
+                        options.max_archive_bytes = 1;
+                    }
+                    let token = stop.clone();
+                    let packed = writer
+                        .write(move |files| {
+                            let (tx, rx) = mpsc::channel(1);
+                            drop(tx);
+                            write_cas(
+                                &files.path("cas.index"),
+                                &files.path("cas.data"),
+                                rx,
+                                options,
+                                &token,
+                            )?;
+                            fs::write(files.path("backup.zip"), b"complete").map_err(io_error)
+                        })?
+                        .wait(stop)
+                        .await;
+                    let released = pair.release(stop).await;
+                    writer
+                        .finish(packed.and(released), stop, WorkDirectory::publish)
+                        .await
+                });
+                let mut run = std::pin::pin!(run);
+                let (control, resume) = tokio::select! {
+                    result = &mut run => panic!("cleanup skipped: {result:?}"),
+                    event = paused.recv() => event.unwrap(),
+                };
+                assert!(control.exists());
+                if cancel {
+                    caller.cancel();
+                }
+                holds.add_permits(1);
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(10), &mut run)
+                        .await
+                        .is_err()
+                );
+                holds.add_permits(1);
+                if cancel {
+                    assert!(matches!(
+                        tokio::time::timeout(Duration::from_secs(2), &mut run)
+                            .await
+                            .unwrap(),
+                        Err(PortError::Cancelled(_))
+                    ));
+                }
+                assert!(CAPACITY.try_acquire().is_err());
+                resume.send(()).unwrap();
+                let (canonical, resume) = paused.recv().await.unwrap();
+                assert!(!control.exists());
+                assert!(canonical.exists());
+                if !cancel {
+                    assert!(
+                        tokio::time::timeout(Duration::from_millis(10), &mut run)
+                            .await
+                            .is_err()
+                    );
+                }
+                assert!(!target.exists());
+                assert!(CAPACITY.try_acquire().is_err());
+                resume.send(()).unwrap();
+                if !cancel {
+                    let expected = if fail_pack {
+                        Err(invalid(ValidationReason::BudgetExceeded))
+                    } else {
+                        Ok(())
+                    };
+                    assert_eq!(run.await, expected);
+                    assert!(!canonical.exists());
+                }
+                let _slot = tokio::time::timeout(Duration::from_secs(2), CAPACITY.acquire())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(!canonical.exists());
+                assert_eq!(target.exists(), !fail_pack && !cancel);
+                fs::remove_dir_all(target.parent().unwrap()).unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_peer_waits_for_the_single_spool_and_the_archive_directory() {
+        for control_failed in [true, false] {
+            let target = destination();
+            let path = target.clone();
+            let (events, mut paused) = mpsc::unbounded_channel();
+            let failure = invalid(ValidationReason::InvalidState);
+            let expected = failure.clone();
+            let run = crate::maintenance::bounded(
+                backup_context(),
+                "backup",
+                |ctx, deadline| async move {
+                    let stop = &ctx.budget.cancellation;
+                    let phase = stop.child();
+                    let workers = BackupWorkers::reserve()?;
+                    let (spool_io, cleanup) = SpoolIo::start(&workers)?;
+                    let output = path.clone();
+                    let writer = ArchiveWriter::open(&workers, stop, deadline, move |cancel| {
+                        WorkDirectory::sibling(
+                            &output,
+                            &InstallationId::from_bytes([1; 16]),
+                            cancel,
+                        )
+                    })
+                    .await?;
+                    let participant = async |control| {
+                        if control == control_failed {
+                            Err(failure.clone())
+                        } else {
+                            Ok(temporary(
+                                path.with_extension("spool"),
+                                BackupArtifactKind::SqliteSnapshotV1,
+                                &events,
+                            ))
+                        }
+                    };
+                    let archive = spool_io
+                        .capture(&phase, participant(true), participant(false))
+                        .await
+                        .map(drop);
+                    assert!(phase.is_cancelled());
+                    drop(spool_io);
+                    cleanup.wait(stop).await?;
+                    // Leave an outstanding write so finish must await its cleanup.
+                    let _pending = writer.write(move |files| {
+                        let scratch = files.path("cas.data");
+                        fs::write(&scratch, b"private").map_err(io_error)?;
+                        drop(SlowSpool(scratch, events));
+                        Ok(())
+                    })?;
+                    writer.finish(archive, stop, WorkDirectory::publish).await
+                },
+            );
+            let mut run = std::pin::pin!(run);
+            let mut files = Vec::new();
+            for _ in 0..2 {
+                let (file, resume) = tokio::select! {
+                    result = &mut run => panic!("cleanup skipped: {result:?}"),
+                    event = paused.recv() => event.unwrap(),
+                };
+                assert!(file.exists());
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(10), &mut run)
+                        .await
+                        .is_err()
+                );
+                resume.send(()).unwrap();
+                files.push(file);
+            }
+            assert_eq!(run.await, Err(expected));
+            assert!(!files[0].exists());
+            assert!(!files[1].parent().unwrap().exists());
+            assert!(!target.exists());
+            fs::remove_dir_all(target.parent().unwrap()).unwrap();
+        }
     }
 
     #[tokio::test]

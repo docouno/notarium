@@ -1,3 +1,5 @@
+#[cfg(all(test, target_os = "linux"))]
+mod file_tests;
 mod materialize;
 pub use materialize::{import_postgres_spool, read_archive_source};
 mod ownership;
@@ -3289,38 +3291,64 @@ impl CanonicalBackupSnapshot {
                         }
                     }
                 }
-                PinnedSnapshotDriver::Postgres(mut pg) => {
-                    let rel_name = format!(
-                        "{}.{}",
-                        self.artifact_id.as_str(),
-                        BackupArtifactEncoding::PostgresSpoolV1.extension()
-                    );
+                PinnedSnapshotDriver::Postgres(pg) => {
+                    let encoding = BackupArtifactEncoding::PostgresSpoolV1;
+                    let rel_name =
+                        format!("{}.{}", self.artifact_id.as_str(), encoding.extension());
                     let final_path = self.spool_dir.join(&rel_name);
-                    let streamed = stream_postgres_spool_v1(
-                        &mut pg,
-                        &self.witness,
-                        eff_budget,
+                    let witness = self.witness.clone();
+                    let cancel = cancellation.clone();
+                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    let admission = match (pg.pinned_at, eff_budget.retention) {
+                        (Some(pin), BackupRetentionBudget::PostgresSnapshot { max_age }) => {
+                            remaining.min(max_age.saturating_sub(pin.elapsed()))
+                        }
+                        _ => remaining,
+                    };
+                    let mut pending = Some(pg);
+                    let streamed = phase::on_file_worker(
+                        admission,
                         &cancellation,
-                        &final_path,
-                        step_delay_us,
+                        &self.store.inner.backup_shutdown,
+                        || {
+                            let mut pg = pending.take().expect("pinned PostgreSQL source");
+                            async move {
+                                let mut budget = eff_budget;
+                                budget.deadline =
+                                    deadline.saturating_duration_since(tokio::time::Instant::now());
+                                let result = stream_postgres_spool_v1(
+                                    &mut pg,
+                                    &witness,
+                                    budget,
+                                    &cancel,
+                                    &final_path,
+                                    step_delay_us,
+                                )
+                                .await;
+                                // Early setup failures can precede the stream's rollback.
+                                let closed = pg.abort_cleanly().await;
+                                if result.is_err() || closed.is_err() {
+                                    let _ = fs::remove_file(&final_path);
+                                }
+                                (result, closed)
+                            }
+                        },
                     )
                     .await;
-                    // Early setup failures can precede the stream's rollback.
-                    let closed = pg.abort_cleanly().await;
-                    self.cleanup_failure = closed.as_ref().err().cloned();
-                    match streamed.and_then(|value| closed.map(|()| value)) {
-                        Ok((bytes, digest, stats)) => (
-                            BackupArtifactEncoding::PostgresSpoolV1,
-                            rel_name,
-                            bytes,
-                            digest,
-                            stats,
-                        ),
-                        Err(err) => {
-                            let _ = fs::remove_file(&final_path);
-                            return Err(err);
+                    let (result, closed) = match streamed {
+                        Ok(outcome) => outcome,
+                        Err(error) => {
+                            self.cleanup_failure = match pending {
+                                Some(mut pg) => pg.abort_cleanly().await.err(),
+                                None => Some(error.clone()),
+                            };
+                            return Err(error);
                         }
-                    }
+                    };
+                    self.cleanup_failure = closed.as_ref().err().cloned();
+                    let (bytes, digest, stats) = result?;
+                    closed?;
+                    (encoding, rel_name, bytes, digest, stats)
                 }
             };
 
@@ -3738,9 +3766,28 @@ impl CanonicalStore {
         }
         store.ensure_open()?;
 
+        let cancellation = ctx.budget.cancellation.clone();
+        let shutdown = store.inner.backup_shutdown.clone();
+        phase::on_file_worker(
+            budget.deadline.saturating_sub(prepared_at.elapsed()),
+            &cancellation,
+            &shutdown,
+            || async move { store.prepare_driver(ctx, backup, budget, prepared_at).await },
+        )
+        .await?
+    }
+
+    async fn prepare_driver(
+        self,
+        ctx: MaintenanceContext,
+        backup: BackupId,
+        budget: BackupBudget,
+        prepared_at: Instant,
+    ) -> Result<CanonicalPreparedBackup, PortError> {
+        let store = self;
         let spool_dir = resolve_spool_dir(&store.inner)?;
         wait_for_phase(
-            budget.deadline,
+            budget.deadline.saturating_sub(prepared_at.elapsed()),
             &ctx.budget.cancellation,
             &store.inner.backup_shutdown,
             ownership::recover_directory(&store, &spool_dir),

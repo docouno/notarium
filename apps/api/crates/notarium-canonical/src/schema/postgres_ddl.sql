@@ -425,8 +425,9 @@ CREATE TABLE IF NOT EXISTS blob_retirements (
     FOREIGN KEY (space_id) REFERENCES spaces (space_id)
 );
 
-CREATE INDEX IF NOT EXISTS idx_blob_retirements_status
-    ON blob_retirements (status, space_id);
+CREATE INDEX IF NOT EXISTS idx_blob_retirements_recovery
+    ON blob_retirements (space_id, retirement_id)
+    WHERE status = 'pending';
 
 CREATE INDEX IF NOT EXISTS idx_blob_retirements_pending_live
     ON blob_retirements (space_id)
@@ -1010,6 +1011,10 @@ CREATE TABLE IF NOT EXISTS pending_purges (
 
 CREATE INDEX IF NOT EXISTS idx_pending_purges_phase
     ON pending_purges (space_id, phase);
+
+CREATE INDEX IF NOT EXISTS idx_pending_purges_incomplete
+    ON pending_purges (space_id)
+    WHERE phase <> 'completed';
 
 CREATE INDEX IF NOT EXISTS idx_pending_purges_successor
     ON pending_purges (space_id, new_note_id COLLATE "C")

@@ -265,7 +265,9 @@ cleanup, the worker retries the recorded deletion with backoff.
   readability. For retained note revisions it matches the reader's metadata
   against the note ID, carrier digest and uncompressed carrier size.
   Each retained revision must decode as its declared entity and owner within
-  the Space's captured history and sequence ceiling. The verifier checks
+  the Space's captured history and sequence ceiling. A retained note revision's
+  parent and restore source, when present, must belong to that same note.
+  The verifier checks
   timestamps and revision pointers for folders, notes and threads, including
   Skill notes. A retained note's title and update sequence must match
   its current revision and visibility cutoff. Title and slug lookup keys
@@ -309,8 +311,9 @@ cleanup, the worker retries the recorded deletion with backoff.
   export selection also needs a job owner. A purged job input must be NULL.
   The stored visibility mask must include the classes required by the
   recorded kind of export. In Control, every active non-instance Space
-  needs a member. A retained Space operation must agree with the recorded
-  Space kind and personal owner. The verifier matches retained commands
+  needs a member. A retained Space operation must agree with the Space kind
+  and personal owner in both databases. The Instance Space can have at most
+  one retained creation receipt. The verifier matches retained commands
   to the corresponding operation and checks their replay data. A command
   can expire before its operation. Both storage profiles use the Control
   record decoder and check schedule slots, attachment scope and telemetry
@@ -371,9 +374,11 @@ profiles require the current schema witness.
 SQLite verifier reports and Local and Cloud restore journals allow up to
 32 MiB of JSON metadata.
 Paired backup reserves capacity before creating its working directory.
-The same reservation covers publication and cleanup. The spool
-digest check, CAS scanning and packing, and live verification use owned native
-workers. The scanner and writer can run together even when the caller's
+The same reservation covers publication and cleanup. The scanner checks
+the spool digests and reclaims the two database files after their last use.
+Canonical prepares its directory and writes PostgreSQL snapshots on a
+bounded set of file workers. CAS scanning, packing and live verification use
+native workers. The scanner and writer can run together even when the caller's
 blocking pool is occupied. A cancellation before publication leaves the
 destination untouched. Once publication starts, the coordinator waits for
 its outcome. Each worker retains its capacity and temporary files until

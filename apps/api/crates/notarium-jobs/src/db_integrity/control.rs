@@ -5,11 +5,57 @@
 use super::*;
 use notarium_core::{auth::SpaceKind, ids::ContentDigest, receipt::ChangeCursor};
 
+// Backup checks Control first, whereas fsck reads Canonical first. Compare
+// the same immutable facts in either order. Commands can expire and some
+// Spaces have no retained operation. Ownership of a Shared Space can change.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SpaceIdentity {
+    Instance,
+    Personal(blake3::Hash),
+    Shared,
+}
+
+impl SpaceIdentity {
+    pub(crate) fn canonical(kind: &str, owner: &str) -> Result<Self, PortError> {
+        match kind {
+            "instance" => Ok(Self::Instance),
+            "personal" => Ok(Self::Personal(blake3::hash(owner.as_bytes()))),
+            "shared" => Ok(Self::Shared),
+            _ => Err(invalid(ValidationReason::InvalidArchive)),
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct SpaceIdentities(Vec<Option<SpaceIdentity>>);
+
+impl SpaceIdentities {
+    /// Both readers use the ordered Canonical cut, bounded by MAX_BACKUP_SPACES.
+    pub(crate) fn observe(
+        &mut self,
+        index: usize,
+        identity: SpaceIdentity,
+    ) -> Result<(), PortError> {
+        if index >= self.0.len() {
+            crate::backup_format::check_history_count(index + 1)?;
+            self.0.resize(index + 1, None);
+        }
+        if self.0[index]
+            .replace(identity)
+            .is_some_and(|previous| previous != identity)
+        {
+            return Err(invalid(ValidationReason::InvalidArchive));
+        }
+        Ok(())
+    }
+}
+
 impl Partition<'_> {
     pub(crate) fn control_links(
         &mut self,
         row: TargetRecord,
         histories: &[ChangeCursor],
+        identities: &mut SpaceIdentities,
     ) -> Result<(), PortError> {
         use TargetRecord::*;
         if self.full {
@@ -77,16 +123,8 @@ impl Partition<'_> {
             } => {
                 let (id, kind, space) = (operation_id.clone(), kind.clone(), target_space.clone());
                 let links = row.verify_backup_operation(histories)?;
-                self.domain_key("admission", &[&space], &[], REQUIRED);
-                match links.kind {
-                    SpaceKind::Instance => self.domain_key("instance", &[&space], &[], REQUIRED),
-                    SpaceKind::Personal => {
-                        self.domain_key("personal", &[&space, links.owner.as_str()], &[], REQUIRED)
-                    }
-                    SpaceKind::Shared => {
-                        self.domain_key("special_space", &[&space], &[], FORBIDDEN)
-                    }
-                }
+                let identity = self.operation_space(&space, links.kind, &links.owner);
+                identities.observe(links.history_index, identity)?;
                 if let Some(binding) = links.command {
                     self.operation(&id, &kind, binding, PRESENT);
                 }
@@ -97,6 +135,29 @@ impl Partition<'_> {
         Ok(())
     }
 
+    fn operation_space(
+        &mut self,
+        space: &str,
+        kind: SpaceKind,
+        owner: &PrincipalId,
+    ) -> SpaceIdentity {
+        self.domain_key("admission", &[space], &[], REQUIRED);
+        match kind {
+            SpaceKind::Instance => {
+                self.domain_key("instance", &[space], &[], REQUIRED | UNIQUE);
+                SpaceIdentity::Instance
+            }
+            SpaceKind::Personal => {
+                self.domain_key("personal", &[space, owner.as_str()], &[], REQUIRED);
+                SpaceIdentity::Personal(blake3::hash(owner.as_str().as_bytes()))
+            }
+            SpaceKind::Shared => {
+                self.domain_key("special_space", &[space], &[], FORBIDDEN);
+                SpaceIdentity::Shared
+            }
+        }
+    }
+
     fn operation(&mut self, id: &str, kind: &str, binding: ContentDigest, flag: u8) {
         self.domain_key("operation", &[id, kind], binding.as_bytes(), flag);
     }
@@ -105,6 +166,49 @@ impl Partition<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_one_retained_instance_creation_per_space() {
+        let space = notarium_core::ids::SpaceId::from_bytes([17; 16]);
+        for split in [false, true] {
+            for count in 0..=2 {
+                let checked = Relations::default().verify(&Cancellation::default(), |keys| {
+                    if split && keys.bits == 0 {
+                        keys.full = true;
+                        return Ok(());
+                    }
+                    let mut identities = SpaceIdentities::default();
+                    keys.control_links(
+                        TargetRecord::SpaceAdmission {
+                            space_id: space.to_string(),
+                            state: "active".into(),
+                            revision: 0,
+                            admission_epoch: 0,
+                        },
+                        &[],
+                        &mut identities,
+                    )?;
+                    keys.control_links(
+                        TargetRecord::InstanceSpace {
+                            singleton: 1,
+                            space_id: space.to_string(),
+                        },
+                        &[],
+                        &mut identities,
+                    )?;
+                    for owner in 0..count {
+                        keys.operation_space(
+                            space.as_str(),
+                            SpaceKind::Instance,
+                            &PrincipalId::from_bytes([owner; 16]),
+                        );
+                    }
+                    Ok(())
+                });
+                assert_eq!(checked.is_ok(), count <= 1, "split={split} count={count}");
+            }
+        }
+    }
 
     #[test]
     fn retained_commands_require_their_operation_but_may_expire_first() {

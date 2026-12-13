@@ -115,7 +115,12 @@ mod tests {
         for &(change, valid) in changes {
             db.execute_batch("SAVEPOINT change").unwrap();
             db.execute_batch(change).unwrap();
-            let local = crate::fsck::verify_sqlite_operations(db, &[], &cancellation);
+            let local = crate::fsck::verify_sqlite_operations(
+                db,
+                &[],
+                &mut SpaceIdentities::default(),
+                &cancellation,
+            );
             assert_eq!(local.is_ok(), valid, "SQLite {change}: {local:?}");
 
             // Every row must pass on its own. Replay the logical records through
@@ -139,7 +144,7 @@ mod tests {
                     let row = serde_json::from_slice(bytes).unwrap();
                     checks.check_control(&row, Some(keys))?;
                     keys.control(&row)?;
-                    keys.control_links(row, &[])?;
+                    keys.control_links(row, &[], &mut SpaceIdentities::default())?;
                 }
                 Ok(())
             });
