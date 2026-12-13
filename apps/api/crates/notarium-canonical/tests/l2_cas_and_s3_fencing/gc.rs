@@ -1174,3 +1174,308 @@ async fn young_quarantine_skips_the_writer_but_advances_the_page() {
     assert!(second.next.is_none());
     runtime.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn local_lease_and_restore_recovery_retry_initial_page_read_after_reader_timeout() {
+    use notarium_core::{
+        ids::{BackupId, HistoryIncarnation},
+        ports::BackupParticipantPort,
+        receipt::ChangeCursor,
+    };
+
+    let root = TempDataRoot::new("gc-recovery-reader-timeout");
+    let mut config = CanonicalConfig::local_default(sample_installation_id(68), root.data_root());
+    let notarium_canonical::SqlBackendConfig::Sqlite { read_pool_size, .. } = &mut config.sql
+    else {
+        unreachable!();
+    };
+    *read_pool_size = 1;
+    let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
+    let (lease_scope, lease_epoch) = init_test_space(&store, 68).await;
+    let (restore_scope, restore_epoch) = init_test_space(&store, 69).await;
+
+    // Seed a pending unscheduled retirement in lease_scope by sealing under a
+    // hold and then releasing the hold before lease turnover.
+    let lease_digest = orphan(&store, &lease_scope, lease_epoch, 68).await.digest();
+    let lease_path = publication_path(&root, &store, &lease_scope, lease_digest).await;
+    let mut prepared = store
+        .prepare(
+            maintenance_ctx(ServicePurpose::Backup),
+            BackupId::from_bytes([68; 16]),
+            store.default_backup_budget(),
+        )
+        .await
+        .unwrap();
+    let hold = prepared.acquire_hold().await.unwrap();
+    assert!(
+        store
+            .retire_zero_ref_digests(
+                &lease_scope,
+                lease_epoch,
+                &[lease_digest],
+                RetirementReason::Gc,
+                None,
+            )
+            .await
+            .is_err()
+    );
+    hold.release().await.unwrap();
+    prepared.abort().await.unwrap();
+    assert_eq!(
+        store
+            .execute_diagnostic_read_sql_for_test(
+                None,
+                "SELECT COUNT(*) FROM blob_retirements WHERE status='pending'"
+            )
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(lease_path.is_file());
+
+    // Hold the sole SQLite reader while advancing the lease so recovery hits a
+    // reader timeout on its initial pending-retirement page scan.
+    let reader = store.hold_sqlite_reader_for_test().await;
+    let before = store.wal_telemetry().unwrap().timed_out_reads;
+    let next_epoch = LeaseEpoch::new(lease_epoch.get() + 1).unwrap();
+    let mut lease_ctx = maintenance_ctx(ServicePurpose::Revocation);
+    lease_ctx.budget.remaining = Duration::from_secs(15);
+    let lease_store = store.clone();
+    let lease_target = lease_scope.clone();
+    let advance = tokio::spawn(async move {
+        lease_store
+            .advance_space_lease(&lease_ctx, &lease_target, next_epoch)
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while store.wal_telemetry().unwrap().timed_out_reads <= before {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("lease recovery must hit the reader timeout on the initial page scan");
+    drop(reader);
+    assert_eq!(advance.await.unwrap().unwrap(), next_epoch);
+    assert!(!lease_path.exists());
+
+    // Repeat for restore_cursors -> recover_restored_gc with a pending GC row
+    // outside blob_gc_retries.
+    let restore_digest = orphan(&store, &restore_scope, restore_epoch, 69)
+        .await
+        .digest();
+    let restore_path = publication_path(&root, &store, &restore_scope, restore_digest).await;
+    let blocked_dir = block_cleanup(restore_path.clone());
+    assert!(
+        store
+            .retire_zero_ref_digests(
+                &restore_scope,
+                restore_epoch,
+                &[restore_digest],
+                RetirementReason::Gc,
+                None,
+            )
+            .await
+            .is_err()
+    );
+    let lease_last = store
+        .get_space(&lease_scope.space_id)
+        .await
+        .unwrap()
+        .last_seq;
+    let restore_last = store
+        .get_space(&restore_scope.space_id)
+        .await
+        .unwrap()
+        .last_seq;
+    let reader = store.hold_sqlite_reader_for_test().await;
+    let before = store.wal_telemetry().unwrap().timed_out_reads;
+    let rotated_lease = HistoryScope {
+        space_id: lease_scope.space_id.clone(),
+        incarnation: HistoryIncarnation::from_bytes([0x68; 16]),
+    };
+    let rotated_restore = HistoryScope {
+        space_id: restore_scope.space_id.clone(),
+        incarnation: HistoryIncarnation::from_bytes([0x69; 16]),
+    };
+    store
+        .restore_cursors(
+            maintenance_ctx(ServicePurpose::Restore),
+            vec![
+                ChangeCursor {
+                    scope: rotated_lease,
+                    after: lease_last,
+                },
+                ChangeCursor {
+                    scope: rotated_restore,
+                    after: restore_last,
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    std::fs::remove_dir(&blocked_dir).unwrap();
+    std::fs::write(&restore_path, b"orphan").unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while store.wal_telemetry().unwrap().timed_out_reads <= before {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("restore recovery must hit the reader timeout on the initial page scan");
+    drop(reader);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while restore_path.exists() || !store.storage_cleanup_idle_for_test() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("restore GC recovery must complete after the reader is released");
+
+    let mut check = store
+        .prepare(
+            maintenance_ctx(ServicePurpose::Backup),
+            BackupId::from_bytes([69; 16]),
+            store.default_backup_budget(),
+        )
+        .await
+        .unwrap();
+    check.acquire_hold().await.unwrap().release().await.unwrap();
+    check.abort().await.unwrap();
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn cloud_gc_quarantine_cutoff_and_two_holds_require_full_release() {
+    use notarium_canonical::blobs::s3::S3BlobStore;
+    use notarium_core::{ids::BackupId, ports::BackupParticipantPort};
+
+    const EXPECTED_QUARANTINE_MS: i64 = 86_700_000;
+    let fixtures = StorageTestFixtures::load_required();
+    let schema = fixtures.fresh_pg_schema();
+    let s3 = fixtures.s3_config(
+        fixtures.fresh_s3_bucket("gc-holds"),
+        S3BucketModePolicy::DetectFromBucket,
+    );
+    admin_ensure_bucket(&s3, Some("Enabled")).await.unwrap();
+    let origin = S3BlobStore::open(s3.clone(), None).await.unwrap();
+    let config = fixtures.pg_s3_config(sample_installation_id(70), &schema, s3);
+    let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
+    let (scope, epoch) = init_test_space(&store, 70).await;
+    let prepared = orphan(&store, &scope, epoch, 70).await;
+    let publication = store
+        .active_blob_publication_id_for_test(&scope.space_id, prepared.digest())
+        .await
+        .unwrap()
+        .unwrap();
+    let key = format!("spaces/{}/cas-v1/{publication}/0", scope.space_id);
+    let initial = origin.list_exact_key_versions(&key).await.unwrap();
+    assert_eq!(initial.len(), 1);
+    let data_version = initial[0].version_id.clone();
+    let budget = maintenance_ctx(ServicePurpose::Backup).budget;
+    assert_eq!(
+        store
+            .sweep_blob_gc(&budget, &scope, epoch, None)
+            .await
+            .unwrap()
+            .quarantined,
+        1
+    );
+
+    // At 24h without any hold, the blob is still within the 5-minute safety margin.
+    store
+        .execute_diagnostic_write_sql_for_test(
+            "UPDATE blob_catalog
+             SET quarantined_at_ms = (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT - 86400000
+             WHERE ref_count = 0",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .sweep_blob_gc(&budget, &scope, epoch, None)
+            .await
+            .unwrap()
+            .retirements,
+        0
+    );
+    assert_eq!(origin.list_exact_key_versions(&key).await.unwrap().len(), 1);
+
+    // Mature the candidate past 86_700_000 ms while two independent holds protect it.
+    let mut source_a = store
+        .prepare(
+            maintenance_ctx(ServicePurpose::Backup),
+            BackupId::from_bytes([70; 16]),
+            store.default_backup_budget(),
+        )
+        .await
+        .unwrap();
+    let hold_a = source_a.acquire_hold().await.unwrap();
+    let mut source_b = store
+        .prepare(
+            maintenance_ctx(ServicePurpose::Backup),
+            BackupId::from_bytes([71; 16]),
+            store.default_backup_budget(),
+        )
+        .await
+        .unwrap();
+    let hold_b = source_b.acquire_hold().await.unwrap();
+    store
+        .execute_diagnostic_write_sql_for_test(&format!(
+            "UPDATE blob_catalog
+             SET quarantined_at_ms = (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT - {EXPECTED_QUARANTINE_MS}
+             WHERE ref_count = 0"
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .sweep_blob_gc(&budget, &scope, epoch, None)
+            .await
+            .unwrap()
+            .retirements,
+        0
+    );
+    hold_a.release().await.unwrap();
+    source_a.abort().await.unwrap();
+    assert_eq!(
+        store
+            .sweep_blob_gc(&budget, &scope, epoch, None)
+            .await
+            .unwrap()
+            .retirements,
+        0
+    );
+    assert_eq!(origin.list_exact_key_versions(&key).await.unwrap().len(), 1);
+
+    hold_b.release().await.unwrap();
+    source_b.abort().await.unwrap();
+    assert_eq!(
+        store
+            .sweep_blob_gc(&budget, &scope, epoch, None)
+            .await
+            .unwrap()
+            .retirements,
+        1
+    );
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !store.storage_cleanup_idle_for_test() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("cloud retirement must finish once both holds are released");
+    let remaining = origin.list_exact_key_versions(&key).await.unwrap();
+    assert!(
+        remaining.iter().all(|v| v.version_id != data_version),
+        "retired data version {data_version} must be deleted from S3"
+    );
+    assert!(
+        store
+            .active_blob_publication_id_for_test(&scope.space_id, prepared.digest())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    runtime.shutdown().await.unwrap();
+    fixtures.drop_pg_schema(&schema).await;
+}

@@ -1259,7 +1259,6 @@ async fn l2_s3_minio_ce_modes_negative_controls_and_fencing_races() {
 
 #[tokio::test]
 async fn local_gc_quarantine_survives_restart_and_reacquisition() {
-    use notarium_canonical::blobs::gc::GC_QUARANTINE;
     use notarium_core::{ids::BackupId, ports::BackupParticipantPort};
 
     let fixture = TempDataRoot::new("quarantine");
@@ -1344,7 +1343,19 @@ async fn local_gc_quarantine_survives_restart_and_reacquisition() {
         .unwrap();
     assert_eq!(sweep(store.clone()).await.quarantined, 1);
 
-    let mut prepared = store
+    // An old stamp is seeded explicitly so the wait stays deterministic. First
+    // confirm 24h stays inside the 5-minute safety margin without any hold.
+    const EXPECTED_QUARANTINE_MS: i64 = 86_700_000;
+    let age = |millis| {
+        observer.execute("UPDATE blob_catalog SET quarantined_at_ms=CAST(unixepoch('subsec')*1000 AS INTEGER)-?1 WHERE space_id=?2 AND content_blake3=?3",
+            rusqlite::params![millis, scope.space_id.as_str(), digest.as_bytes().as_slice()]).unwrap();
+    };
+    age(86_400_000);
+    assert_eq!(sweep(store.clone()).await.retirements, 0);
+    assert_eq!(physical(), raw);
+
+    // Take two independent holds on the mature candidate and release them one by one.
+    let mut prepared_a = store
         .prepare(
             maintenance_ctx(ServicePurpose::Backup),
             BackupId::from_bytes([4; 16]),
@@ -1352,19 +1363,25 @@ async fn local_gc_quarantine_survives_restart_and_reacquisition() {
         )
         .await
         .unwrap();
-    let hold = prepared.acquire_hold().await.unwrap();
-    // An old stamp is seeded explicitly so the wait stays deterministic. The
-    // first check is within the 5-minute safety margin of the real cutoff.
-    let age = |millis| {
-        observer.execute("UPDATE blob_catalog SET quarantined_at_ms=CAST(unixepoch('subsec')*1000 AS INTEGER)-?1 WHERE space_id=?2 AND content_blake3=?3",
-            rusqlite::params![millis, scope.space_id.as_str(), digest.as_bytes().as_slice()]).unwrap();
-    };
-    age(24_i64 * 60 * 60 * 1000);
-    assert_eq!(sweep(store.clone()).await.retirements, 0);
-    age(GC_QUARANTINE.as_millis() as i64 + 1);
+    let hold_a = prepared_a.acquire_hold().await.unwrap();
+    let mut prepared_b = store
+        .prepare(
+            maintenance_ctx(ServicePurpose::Backup),
+            BackupId::from_bytes([5; 16]),
+            store.default_backup_budget(),
+        )
+        .await
+        .unwrap();
+    let hold_b = prepared_b.acquire_hold().await.unwrap();
+    age(EXPECTED_QUARANTINE_MS);
     assert_eq!(sweep(store.clone()).await.retirements, 0);
     assert_eq!(physical(), raw);
-    hold.release().await.unwrap();
+    hold_a.release().await.unwrap();
+    prepared_a.abort().await.unwrap();
+    assert_eq!(sweep(store.clone()).await.retirements, 0);
+    assert_eq!(physical(), raw);
+    hold_b.release().await.unwrap();
+    prepared_b.abort().await.unwrap();
     assert_eq!(sweep(store.clone()).await.retirements, 1);
     tokio::time::timeout(std::time::Duration::from_secs(3), async {
         while path.exists() {

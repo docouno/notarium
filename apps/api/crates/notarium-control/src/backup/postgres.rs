@@ -282,6 +282,35 @@ impl PostgresCut {
         session.check()?;
         Ok(writer)
     }
+    pub(crate) async fn release_barrier(&mut self) -> Result<(), PortError> {
+        let outcome = tokio::time::timeout(CLEANUP_GRACE, self.release_lock_connection())
+            .await
+            .unwrap_or_else(|_| Err(failure()));
+        drop(self.lock.take());
+        outcome
+    }
+    async fn release_lock_connection(&mut self) -> Result<(), PortError> {
+        let Some(mut lock) = self.lock.take() else {
+            return Ok(());
+        };
+        let mut outcome = Ok(());
+        if self.locked {
+            let unlock = sqlx::query(UNLOCK_SQL)
+                .bind(BACKUP_LOCK)
+                .execute(&mut *lock)
+                .await
+                .map_err(database);
+            match unlock {
+                Ok(_) => self.locked = false,
+                Err(err) => outcome = Err(err),
+            }
+        }
+        let closed = lock.close().await.map_err(database);
+        if outcome.is_ok() && closed.is_err() {
+            outcome = closed;
+        }
+        outcome
+    }
     pub(crate) async fn close(mut self) -> Result<(), PortError> {
         let outcome = tokio::time::timeout(CLEANUP_GRACE, self.release())
             .await
@@ -289,42 +318,26 @@ impl PostgresCut {
         // Timeout drops owned query/rollback futures. Any remaining handles are
         // close-on-drop and stay accounted in the private pool until SQLx closes
         // their sockets (its pinned close-on-drop grace is also five seconds).
-        drop(self.tx.take());
         drop(self.lock.take());
+        drop(self.tx.take());
         drop(self.source.take());
         self.pool.close().await;
         outcome
     }
     async fn release(&mut self) -> Result<(), PortError> {
-        let mut outcome = Ok(());
+        let mut outcome = self.release_lock_connection().await;
         if let Some(tx) = self.tx.take() {
             let rollback = match tx {
                 Transaction::Postgres(tx) => tx.rollback().await.map_err(database),
                 Transaction::Sqlite(_) => Err(failure()),
             };
-            if rollback.is_err() {
+            if outcome.is_ok() && rollback.is_err() {
                 outcome = rollback;
-            }
-        }
-        if let Some(mut lock) = self.lock.take() {
-            if self.locked {
-                let unlock = sqlx::query(UNLOCK_SQL)
-                    .bind(BACKUP_LOCK)
-                    .execute(&mut *lock)
-                    .await
-                    .map_err(database);
-                if unlock.is_err() {
-                    outcome = unlock.map(|_| ());
-                }
-            }
-            let closed = lock.close().await.map_err(database);
-            if closed.is_err() {
-                outcome = closed;
             }
         }
         if let Some(source) = self.source.take() {
             let closed = source.close().await.map_err(database);
-            if closed.is_err() {
+            if outcome.is_ok() && closed.is_err() {
                 outcome = closed;
             }
         }

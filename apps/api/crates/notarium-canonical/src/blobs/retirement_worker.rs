@@ -54,6 +54,23 @@ pub(crate) fn retry_after(error: &PortError) -> Option<Duration> {
     }
 }
 
+fn is_transient_not_committed(error: &PortError) -> bool {
+    matches!(
+        error,
+        PortError::DeadlineExceeded(failure) | PortError::Unavailable(failure)
+            if failure.effect() == CommitEffect::NotCommitted
+                && failure.retry() == RetryAdvice::Never
+    )
+}
+
+/// Retry delay for fixed-epoch background recovery loops. Shared SQL reads and
+/// writes report `RetryAdvice::Never` to external callers, whereas idempotent
+/// recovery scans over a fixed epoch can safely back off and retry transient
+/// non-committed failures.
+pub(crate) fn recovery_retry_after(error: &PortError) -> Option<Duration> {
+    retry_after(error).or_else(|| is_transient_not_committed(error).then_some(Duration::ZERO))
+}
+
 pub(crate) async fn outcome(attempt: &mut Attempt) -> Result<(), PortError> {
     attempt
         .wait_for(Option::is_some)
@@ -201,11 +218,13 @@ impl Work {
             Err(PortError::Domain(DomainError::ResourceNotFound)) => Ok(()),
             // Shared SQL boundaries cannot promise replay of arbitrary
             // commands. These workers have sealed targets and a durable ID.
-            Err(
-                error @ (PortError::DeadlineExceeded(failure) | PortError::Unavailable(failure)),
-            ) if failure.effect() == CommitEffect::NotCommitted
-                && failure.retry() == RetryAdvice::Never =>
-            {
+            Err(error) if is_transient_not_committed(&error) => {
+                let failure = match &error {
+                    PortError::DeadlineExceeded(failure) | PortError::Unavailable(failure) => {
+                        failure
+                    }
+                    _ => unreachable!(),
+                };
                 let retry = OperationalFailure::new(
                     failure.diagnostic_ref(),
                     failure.effect(),

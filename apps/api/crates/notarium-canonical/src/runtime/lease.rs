@@ -219,7 +219,8 @@ impl CanonicalStore {
             else {
                 return Ok(());
             };
-            let Some(minimum) = crate::blobs::retirement_worker::retry_after(&error) else {
+            let Some(minimum) = crate::blobs::retirement_worker::recovery_retry_after(&error)
+            else {
                 tracing::error!(
                     ?error,
                     "storage recovery stopped after confirmed lease turnover"

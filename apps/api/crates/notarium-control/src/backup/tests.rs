@@ -1269,3 +1269,82 @@ async fn sqlite_pinned_cut_close_survives_concurrent_interrupts() {
     drop(participant);
     fixture.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn postgres_failed_pin_releases_write_barriers_before_source_close() {
+    let _guard = crate::TEST_RESOURCE_LOCK.lock().await;
+    let (mut fixture, participant, data) = fixture(true, "backup_pin_barrier").await;
+    let ctx = context(ServicePurpose::Backup);
+    let cancellation = ctx.budget.cancellation.clone();
+    let mut prepared = participant
+        .prepare(
+            ctx,
+            BackupId::from_bytes([53; 16]),
+            participant.default_budget(),
+        )
+        .await
+        .unwrap();
+    let hold = prepared.acquire_hold().await.unwrap();
+    let mut pause = prepared.pause_writes().await.unwrap();
+
+    // Block only the keyring catalog read so independent Control table writes
+    // remain unblocked once backup write barriers are released.
+    fixture.observer.execute("BEGIN").await;
+    fixture
+        .observer
+        .execute("LOCK TABLE secret_keyring IN ACCESS EXCLUSIVE MODE")
+        .await;
+    let pin = tokio::spawn(async move {
+        let outcome = pause.open_cut().await;
+        (pause, outcome)
+    });
+    let until = Instant::now() + Duration::from_secs(2);
+    let Backend::Postgres { pool, .. } = &fixture.store.backend else {
+        unreachable!()
+    };
+    while sqlx::query_scalar::<_, i64>(
+        "SELECT count(*) FROM pg_stat_activity
+         WHERE datname=current_database() AND wait_event_type='Lock'
+           AND query LIKE '%secret_keyring%'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap()
+        == 0
+    {
+        assert!(Instant::now() < until, "pin did not reach secret_keyring");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+
+    cancellation.cancel();
+    let (pause, pin_outcome) = pin.await.unwrap();
+    assert!(matches!(pin_outcome, Err(PortError::Cancelled(_))));
+
+    // While secret_keyring is still locked and source rollback cannot finish,
+    // an ordinary Control write to users must succeed immediately.
+    let write_ok = tokio::time::timeout(
+        Duration::from_secs(1),
+        update(fixture.store.clone(), "after-pin-cancel"),
+    )
+    .await;
+    let still_closing = participant.admission.available_permits() == 0;
+    fixture.observer.execute("ROLLBACK").await;
+    write_ok.expect("write barriers stayed held while waiting for failed PG pin source close");
+    assert!(
+        still_closing,
+        "source cleanup should still be unwinding until the catalog lock releases"
+    );
+    drop(pause);
+    hold.release().await.unwrap();
+    idle(&participant).await;
+    assert_eq!(
+        fixture
+            .observer
+            .text("SELECT display_name FROM users WHERE username='backup'")
+            .await,
+        "after-pin-cancel"
+    );
+    drop(participant);
+    fixture.close().await;
+    fs::remove_dir_all(data.root()).unwrap();
+}

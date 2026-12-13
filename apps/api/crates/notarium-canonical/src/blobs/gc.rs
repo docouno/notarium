@@ -20,6 +20,10 @@ use super::{
 
 pub const GC_QUARANTINE: Duration = Duration::from_secs(24 * 3600 + 5 * 60);
 const PAGE: i64 = 128;
+
+fn is_quarantine_mature(stamp: i64, now: i64) -> bool {
+    now >= stamp.saturating_add(GC_QUARANTINE.as_millis() as i64)
+}
 /// Maximum number of sweep retirements admitted across all Spaces of a store.
 pub const MAX_GC_RETIREMENTS: usize = 4;
 
@@ -250,12 +254,10 @@ async fn candidates(
     // Limit the index scan first. Filtering a long run of young entries
     // inside WHERE would otherwise make one page scan the entire catalog.
     // These entries need neither writer admission nor an S3 probe.
-    let mature_before = if rows.iter().any(|row| row.3.is_some()) {
-        job_clock_ms(tx)
-            .await?
-            .saturating_sub(GC_QUARANTINE.as_millis() as i64)
+    let now = if rows.iter().any(|row| row.3.is_some()) {
+        Some(job_clock_ms(tx).await?)
     } else {
-        i64::MIN
+        None
     };
     let mut next = None;
     let mut eligible = Vec::with_capacity(rows.len());
@@ -268,7 +270,7 @@ async fn candidates(
         if index + 1 == PAGE as usize {
             next = Some(cursor.clone());
         }
-        if stamp.is_none_or(|stamp| stamp <= mature_before) {
+        if stamp.is_none_or(|stamp| now.is_some_and(|now| is_quarantine_mature(stamp, now))) {
             eligible.push(Candidate {
                 cursor,
                 publication,
@@ -351,7 +353,7 @@ async fn plan_candidate_tx(
         .map_err(gc_sql)?;
         return Ok(Decision::Quarantine);
     };
-    if now < stamp.saturating_add(GC_QUARANTINE.as_millis() as i64) {
+    if !is_quarantine_mature(stamp, now) {
         return Ok(Decision::Skip);
     }
     // A full physical queue leaves this mature publication durably eligible.
@@ -378,6 +380,23 @@ fn gc_sql(err: sqlx::Error) -> PortError {
 #[cfg(test)]
 mod tests {
     use rusqlite::{Connection, StatementStatus, params};
+
+    #[test]
+    fn quarantine_cutoff_requires_full_24h_plus_5m_grace() {
+        const EXPECTED_GRACE_MS: i64 = 86_700_000;
+        let stamp = 1_700_000_000_000_i64;
+        assert!(!super::is_quarantine_mature(stamp, stamp));
+        assert!(!super::is_quarantine_mature(stamp, stamp - 1));
+        assert!(!super::is_quarantine_mature(stamp, stamp + 86_400_000));
+        assert!(!super::is_quarantine_mature(
+            stamp,
+            stamp + EXPECTED_GRACE_MS - 1
+        ));
+        assert!(super::is_quarantine_mature(
+            stamp,
+            stamp + EXPECTED_GRACE_MS
+        ));
+    }
 
     #[test]
     fn candidate_recheck_skips_historical_publications_and_completed_purges() {

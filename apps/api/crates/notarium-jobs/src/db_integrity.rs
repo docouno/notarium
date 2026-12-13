@@ -25,7 +25,7 @@ use notarium_control::store::{
 };
 use notarium_core::{
     error::{PortError, ValidationReason},
-    ids::{FolderId, LeaseEpoch, PrincipalId},
+    ids::{FolderId, LeaseEpoch, PrincipalId, RevisionId},
     model::NoteRef,
     ports::{AppendChat, Cancellation, ChatInputBody},
 };
@@ -847,7 +847,7 @@ pub(crate) fn check_sqlite_blob_owners(
     // SQLite's per-value limit for otherwise valid large room checkpoints.
     let mut snapshots = db
         .prepare(
-            "SELECT rowid,yrs_snapshot_blake3,typeof(yrs_snapshot_blob),lease_epoch,room_state='active'
+            "SELECT rowid,yrs_snapshot_blake3,typeof(yrs_snapshot_blob),lease_epoch,room_state='active',carrier_rev_id
              FROM collab_sessions",
         )
         .map_err(sql_error)?;
@@ -858,6 +858,12 @@ pub(crate) fn check_sqlite_blob_owners(
             row.get(3).map_err(sql_error)?,
             require_rotation && row.get(4).map_err(sql_error)?,
         )?;
+        let carrier_rev = row
+            .get_ref(5)
+            .map_err(sql_error)?
+            .as_str()
+            .map_err(|_| invalid(ValidationReason::InvalidArchive))?;
+        RevisionId::parse(carrier_rev).map_err(|_| invalid(ValidationReason::InvalidArchive))?;
         let hash: Option<Vec<u8>> = row.get(1).map_err(sql_error)?;
         let kind: String = row.get(2).map_err(sql_error)?;
         let expected = match (hash, kind.as_str()) {
@@ -1262,6 +1268,7 @@ impl Partition<'_> {
                     ..,
                 ],
             ) => {
+                RevisionId::parse(rev).map_err(|_| invalid(ValidationReason::InvalidArchive))?;
                 if state == "fenced" && !matches!(owner, Null) {
                     return Err(invalid(ValidationReason::InvalidArchive));
                 }

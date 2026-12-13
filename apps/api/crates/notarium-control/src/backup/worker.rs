@@ -341,13 +341,19 @@ impl Worker {
         }
     }
     async fn cleanup(&mut self) -> Result<(), PortError> {
-        let source = self.close_source().await;
+        // Release local and PostgreSQL write barriers before waiting for the
+        // independent read-only snapshot connection to unwind or close.
         let fence = if let Some(fence) = self.file_pause.take() {
             fence.release()
         } else {
             Ok(())
         };
         self.local_pause.take();
+        let barrier = match &mut self.source {
+            Some(Source::Postgres(source)) => source.release_barrier().await,
+            _ => Ok(()),
+        };
+        let source = self.close_source().await;
         let tracking = self.session.finish_tracking();
         let accepted =
             self.session
@@ -367,6 +373,7 @@ impl Worker {
         if let Ok(mut metrics) = self.metrics_sink.lock() {
             *metrics = Some(self.metrics.clone());
         }
+        barrier?;
         source?;
         fence?;
         tracking?;

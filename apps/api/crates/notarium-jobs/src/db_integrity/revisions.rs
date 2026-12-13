@@ -39,7 +39,13 @@ pub(super) fn metadata(
                 && (!f.is_root || f.lifecycle == Lifecycle::Active)
                 && f.parent_folder_id.as_ref() != Some(&f.folder_id)
         }
-        (Note(n), "note") => n.note_id.as_str() == owner,
+        (Note(n), "note") => {
+            n.note_id.as_str() == owner
+                && (!n.folder_page
+                    || (n.doc_class == DocClass::UserDoc
+                        && n.slug == "index"
+                        && n.slug_fold == "index"))
+        }
         (Thread(t), "thread") => t.thread_id.as_str() == owner && valid_chat_title(&t.title),
         (Rank(r), "rank") => {
             owner == format!("{}:{}:{}", r.view_note_id, r.view_key, r.target_note_id)

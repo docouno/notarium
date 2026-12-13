@@ -4074,7 +4074,9 @@ async fn recover_restored_gc(store: CanonicalStore, spaces: Vec<(HistoryScope, L
                     {
                         Ok(()) => return,
                         Err(error) => {
-                            let Some(minimum) = crate::blobs::retirement_worker::retry_after(&error) else {
+                            let Some(minimum) =
+                                crate::blobs::retirement_worker::recovery_retry_after(&error)
+                            else {
                                 tracing::warn!(?error, space = %scope.space_id.as_str(), "restored Space GC stopped");
                                 return;
                             };

@@ -1200,6 +1200,105 @@ pub(super) async fn check_chats_and_rooms(
         reject_archive(target, forged, case).await;
     }
     assert_uninstalled(target).await;
+
+    // A closed room keeps a valid historical carrier revision ID, whereas an
+    // unreadable carrier_rev_id must fail both fsck and restore before target writes.
+    let older = RevisionId::from_bytes([0x77; 16]);
+    let valid_closed = match target {
+        RestoreTarget::Local { .. } => change_sqlite_archive(&inline, scratch, "canonical", |db| {
+            assert_eq!(
+                db.execute(
+                    "UPDATE collab_sessions SET room_state='closed',owner_id=NULL,carrier_rev_id=?1",
+                    [older.as_str()],
+                )
+                .unwrap(),
+                1
+            );
+            db.execute_batch(
+                "DELETE FROM collab_update_log; UPDATE collab_checkpoints SET carrier_dirty=0;",
+            )
+            .unwrap();
+        }),
+        RestoreTarget::Cloud(_) => {
+            repackage_database(&inline, "canonical", |spool| {
+                let head = table_rows(spool, "note_heads")
+                .into_iter()
+                .find(|row| matches!(&row[7], PostgresSpoolValue::Text(class) if class == "user-doc"))
+                .unwrap();
+                change_table(spool, "collab_sessions", |rows| {
+                    rows.push(vec![
+                        head[0].clone(),
+                        head[1].clone(),
+                        PostgresSpoolValue::Int(1),
+                        PostgresSpoolValue::Int(1),
+                        PostgresSpoolValue::Text(older.to_string()),
+                        PostgresSpoolValue::Null,
+                        PostgresSpoolValue::Text("closed".into()),
+                        PostgresSpoolValue::Null,
+                        head[15].clone(),
+                        PostgresSpoolValue::Null,
+                    ]);
+                });
+            })
+        }
+    };
+    let (options, keyring) = super::backup_parameters(target);
+    run_fsck(
+        authority(ServicePurpose::Fsck),
+        FsckInput::Archive(ArchiveInput::new(valid_closed).unwrap()),
+        keyring,
+        options,
+    )
+    .await
+    .expect("closed room with valid older carrier_rev_id must pass fsck");
+
+    for bad_carrier in ["", "bad rev id!"] {
+        let broken_closed = match target {
+            RestoreTarget::Local { .. } => {
+                change_sqlite_archive(&inline, scratch, "canonical", |db| {
+                    assert_eq!(
+                        db.execute(
+                            "UPDATE collab_sessions SET room_state='closed',owner_id=NULL,carrier_rev_id=?1",
+                            [bad_carrier],
+                        )
+                        .unwrap(),
+                        1
+                    );
+                    db.execute_batch(
+                        "DELETE FROM collab_update_log; UPDATE collab_checkpoints SET carrier_dirty=0;",
+                    )
+                    .unwrap();
+                })
+            }
+            RestoreTarget::Cloud(_) => repackage_database(&inline, "canonical", |spool| {
+                let head = table_rows(spool, "note_heads")
+                    .into_iter()
+                    .find(|row| matches!(&row[7], PostgresSpoolValue::Text(class) if class == "user-doc"))
+                    .unwrap();
+                change_table(spool, "collab_sessions", |rows| {
+                    rows.push(vec![
+                        head[0].clone(),
+                        head[1].clone(),
+                        PostgresSpoolValue::Int(1),
+                        PostgresSpoolValue::Int(1),
+                        PostgresSpoolValue::Text(bad_carrier.into()),
+                        PostgresSpoolValue::Null,
+                        PostgresSpoolValue::Text("closed".into()),
+                        PostgresSpoolValue::Null,
+                        head[15].clone(),
+                        PostgresSpoolValue::Null,
+                    ]);
+                });
+            }),
+        };
+        reject_archive(
+            target,
+            broken_closed,
+            ("closed room bad carrier", bad_carrier),
+        )
+        .await;
+    }
+    assert_uninstalled(target).await;
 }
 
 pub(super) async fn reject_archive(
@@ -1481,5 +1580,55 @@ pub(super) async fn reject_corrupt_history(path: &Path, scratch: &Path, target: 
         };
         reject_archive(target, archive, ("schema descriptor", current, fingerprint)).await;
     }
+    assert_uninstalled(target).await;
+
+    // A regular UserDoc revision with slug != "index" must never pass with
+    // folder_page=true, while the archive's valid trashed cover replacement stays accepted.
+    let false_cover = match target {
+        RestoreTarget::Local { .. } => change_sqlite_archive(path, scratch, "canonical", |db| {
+            let (rev_id, raw): (String, Vec<u8>) = db
+                .query_row(
+                    "SELECT r.rev_id, r.metadata_msgpack
+                     FROM revisions r
+                     JOIN note_heads h ON h.space_id=r.space_id AND h.head_rev_id=r.rev_id
+                     WHERE h.slug='renamed-schema'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            let forged = change_note_metadata(&raw, |note| {
+                assert_eq!(note.slug, "renamed-schema");
+                assert!(!note.folder_page);
+                note.folder_page = true;
+            });
+            assert_eq!(
+                db.execute(
+                    "UPDATE revisions SET metadata_msgpack=?1 WHERE rev_id=?2",
+                    rusqlite::params![forged, rev_id],
+                )
+                .unwrap(),
+                1
+            );
+        }),
+        RestoreTarget::Cloud(_) => repackage_database(path, "canonical", |spool| {
+            let note_rev = table_rows(spool, "note_heads")
+                .into_iter()
+                .find(|row| matches!(&row[3], Text(slug) if slug == "renamed-schema"))
+                .unwrap()[8]
+                .clone();
+            change_table(spool, "revisions", |rows| {
+                let row = rows.iter_mut().find(|row| row[2] == note_rev).unwrap();
+                let Bytes(raw) = &row[11] else {
+                    panic!("expected note metadata bytes");
+                };
+                row[11] = Bytes(change_note_metadata(raw, |note| {
+                    assert_eq!(note.slug, "renamed-schema");
+                    assert!(!note.folder_page);
+                    note.folder_page = true;
+                }));
+            });
+        }),
+    };
+    reject_archive(target, false_cover, "false folder_page on non-index note").await;
     assert_uninstalled(target).await;
 }
