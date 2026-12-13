@@ -32,7 +32,7 @@
 }
 
 .itemButton:hover:not(:disabled) {
-  background: var(--bg-surface-subtle);
+  background: var(--neutral-hover-bg);
 }
 
 .itemButton:focus-visible {

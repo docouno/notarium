@@ -1,294 +1,225 @@
-import { useState, type ReactElement } from 'react';
-import { Link } from 'react-router';
+import { ActivityRow } from './ActivityRow.js';
+import styles from './Activity.module.css';
+import { CodeBlockFrame } from '../../markdown/MarkdownBody.js';
 import {
   Badge,
   Code,
-  Collapsible,
-  CollapsibleContent,
-  CollapsibleTrigger,
   Icon,
+  Link as InlineLink,
+  List,
+  ListItem,
+  ListItemContent,
+  ListItemMedia,
+  ListItemTitle,
+  VisuallyHidden,
   Text,
 } from '@docouno/unica';
-import {
-  AlertCircle,
-  BookOpen,
-  Brain,
-  ChevronRight,
-  FileEdit,
-  Search,
-  Terminal,
-} from 'lucide-react';
+import type { ReactElement } from 'react';
+import { Link } from 'react-router';
+import { BookOpen, Brain, FileEdit, FileText, Search } from 'lucide-react';
 import { activityEpisodeRoute, memoryNoteRoute, noteRoute } from '../../app/routePaths.js';
 import { useDataPort } from '../../data/ports.js';
 import type { AgentActivityEvent } from '../../data/types.js';
 import { formatTimeAgo, useI18n } from '../../i18n/index.js';
-import styles from './Activity.module.css';
 
 export function ActivityEventRow({
   event,
   sessionName,
+  parentAgent,
   showSessionLink = true,
-  nested = false,
 }: {
   readonly event: AgentActivityEvent;
   readonly sessionName?: string | undefined;
+  readonly parentAgent?: string;
   readonly showSessionLink?: boolean;
-  readonly nested?: boolean;
 }): ReactElement {
   const port = useDataPort();
   const { bcp47, t } = useI18n();
-  const [open, setOpen] = useState(false);
 
-  const relativeTime = formatTimeAgo(event.timestamp, bcp47, t, port.nowMs());
-
+  const source = !showSessionLink ? null : event.sessionId ? (
+    <InlineLink asChild tone="inherit">
+      <Link className={styles.sessionLink} to={activityEpisodeRoute(event.sessionId)}>
+        <bdi>{sessionName ?? event.sessionId}</bdi>
+      </Link>
+    </InlineLink>
+  ) : (
+    <Badge size="s">{t('agents.activity.noSession')}</Badge>
+  );
+  const agent = event.agentName !== parentAgent ? <bdi>{event.agentName}</bdi> : null;
+  const supporting =
+    agent || source ? (
+      <span className={styles.context}>
+        {agent}
+        {source}
+      </span>
+    ) : undefined;
+  const error = event.outcome === 'error';
+  const failure = error ? (
+    <Badge size="s" status="danger">
+      {t('agents.activity.badgeFailed')}
+    </Badge>
+  ) : undefined;
+  const row = {
+    'data-testid': `activity-event-${event.id}`,
+    meta: <bdi dir="auto">{formatTimeAgo(event.timestamp, bcp47, t, port.nowMs())}</bdi>,
+    supporting,
+    signal: failure,
+  };
+  const title = (action: string, target?: string, href?: string) => (
+    <span dir={href ? undefined : 'auto'} className={styles.eventLabel}>
+      <bdi className={styles.verb}>{action}</bdi>
+      {target && (
+        <>
+          {' '}
+          {href ? (
+            <InlineLink asChild tone="inherit">
+              <Link className={styles.target} to={href}>
+                <bdi>{target}</bdi>
+              </Link>
+            </InlineLink>
+          ) : (
+            <bdi className={styles.target}>{target}</bdi>
+          )}
+        </>
+      )}
+    </span>
+  );
   if (event.kind === 'call') {
-    const isError = event.outcome === 'error';
-
+    const action =
+      (
+        {
+          edit_note: t('agents.activity.editRequest'),
+          get_note: t('agents.activity.noteRequest'),
+          list_notes: t('agents.activity.listNotes'),
+        } as Record<string, string>
+      )[event.tool ?? ''] ?? [t('agents.activity.call'), event.tool].filter(Boolean).join(' ');
+    const blocks = [
+      [t('agents.activity.traceError'), event.errorMessage],
+      [t('agents.activity.traceArgs'), event.argsJson],
+      [t('agents.activity.traceResult'), event.resultJson],
+    ] as const;
     return (
-      <div
-        className={nested ? styles.nestedEventRow : styles.streamRow}
-        data-error={isError ? 'true' : undefined}
-        data-testid={`activity-event-${event.id}`}
+      <ActivityRow
+        {...row}
+        data-error={error ? 'true' : undefined}
+        label={title(action, event.target)}
       >
-        <Collapsible open={open} onOpenChange={setOpen}>
-          <div className={styles.eventHead}>
-            <CollapsibleTrigger asChild>
-              <button type="button" className={styles.eventToggle}>
-                <Icon
-                  icon={ChevronRight}
-                  size="s"
-                  usage="slot"
-                  className={open ? styles.chevronOpen : styles.chevron}
-                />
-                <Icon
-                  icon={isError ? AlertCircle : Terminal}
-                  size="s"
-                  color={isError ? 'danger' : 'muted'}
-                  usage="slot"
-                />
-                <Code className={styles.toolCode}>{event.tool ?? 'tool'}</Code>
-                {event.target && (
-                  <Text as="span" size="body-s" color="secondary" truncate>
-                    {event.target}
-                  </Text>
-                )}
-              </button>
-            </CollapsibleTrigger>
-
-            <div className={styles.eventMeta}>
-              {isError && (
-                <Badge size="s" status="danger">
-                  {t('agents.activity.badgeFailed')}
-                </Badge>
-              )}
-              <Text as="span" size="caption-l" color="muted">
-                {event.agentName}
-              </Text>
-              {showSessionLink && event.sessionId && (
-                <Link to={activityEpisodeRoute(event.sessionId)} className={styles.sessionLink}>
-                  {sessionName ?? event.sessionId}
-                </Link>
-              )}
-              {event.durationMs !== undefined && (
-                <Text as="span" size="caption-l" color="subtle" className={styles.tabular}>
-                  {event.durationMs} ms · {event.transport ?? 'mcp'}
-                </Text>
-              )}
-              <Text as="span" size="caption-l" color="subtle" className={styles.tabular}>
-                {relativeTime}
-              </Text>
-            </div>
+        <div className={styles.payload}>
+          <div className={styles.context}>
+            {event.tool && <Code>{event.tool}</Code>}
+            {event.durationMs !== null && event.durationMs !== undefined && (
+              <span>
+                <bdi dir="auto">{t('agents.activity.duration', { value: event.durationMs })}</bdi>
+              </span>
+            )}
+            {event.transport && <span>{event.transport === 'mcp' ? 'MCP' : event.transport}</span>}
           </div>
-
-          <CollapsibleContent>
-            <div className={styles.traceBody}>
-              {event.errorMessage && (
-                <div className={styles.traceSection}>
-                  <Text as="span" size="caption-l" weight="semibold" color="danger">
-                    {t('agents.activity.traceError')}
-                  </Text>
-                  <pre
-                    className={`${styles.tracePre} unica-scrollbar unica-scrollbar--compact`}
-                    tabIndex={0}
-                  >
-                    {event.errorMessage}
-                  </pre>
-                </div>
-              )}
-              {event.argsJson && (
-                <div className={styles.traceSection}>
-                  <Text as="span" size="caption-l" weight="semibold" color="muted">
-                    {t('agents.activity.traceArgs')}
-                  </Text>
-                  <pre
-                    className={`${styles.tracePre} unica-scrollbar unica-scrollbar--compact`}
-                    tabIndex={0}
-                  >
-                    {event.argsJson}
-                  </pre>
-                </div>
-              )}
-              {event.resultJson && (
-                <div className={styles.traceSection}>
-                  <Text as="span" size="caption-l" weight="semibold" color="muted">
-                    {t('agents.activity.traceResult')}
-                  </Text>
-                  <pre
-                    className={`${styles.tracePre} unica-scrollbar unica-scrollbar--compact`}
-                    tabIndex={0}
-                  >
-                    {event.resultJson}
-                  </pre>
-                </div>
-              )}
-            </div>
-          </CollapsibleContent>
-        </Collapsible>
-      </div>
+          {blocks.map(
+            ([label, value]) =>
+              value !== null &&
+              value !== undefined && <CodeBlockFrame key={label} language={label} code={value} />,
+          )}
+          {blocks.every(([, value]) => value === null || value === undefined) && (
+            <Text as="span" size="body-xs" color="muted">
+              {t('agents.activity.noDetails')}
+            </Text>
+          )}
+        </div>
+      </ActivityRow>
     );
   }
-
   if (event.kind === 'audit') {
-    const hits = event.hits ?? [];
-    const noHits = hits.length === 0;
-    const AuditIcon =
-      event.auditKind === 'recall' ? Brain : event.auditKind === 'open' ? BookOpen : Search;
-    const auditLabel =
-      event.auditKind === 'recall'
-        ? t('agents.activity.auditRecall')
-        : event.auditKind === 'open'
-          ? t('agents.activity.auditOpen')
-          : t('agents.activity.auditSearch');
-
+    const hits = event.hits;
+    const opened = event.auditKind === 'open';
+    const recall = event.auditKind === 'recall';
+    const action = opened
+      ? t('agents.activity.auditOpen')
+      : recall
+        ? t('agents.activity.memorySearch')
+        : t('agents.activity.auditSearch');
+    const media = (
+      <Icon
+        icon={opened ? BookOpen : recall ? Brain : Search}
+        size="s"
+        color="muted"
+        usage="slot"
+      />
+    );
+    const label = title(action, event.query);
+    const count =
+      opened || hits === null || hits === undefined
+        ? undefined
+        : hits.length
+          ? t('agents.activity.matches', { count: hits.length })
+          : t('agents.activity.noResults');
+    const signal =
+      failure ??
+      (count && (
+        <Badge size="s" status="neutral">
+          <bdi dir="auto">{count}</bdi>
+        </Badge>
+      ));
+    if (!hits?.length && !event.errorMessage) {
+      return <ActivityRow {...row} media={media} label={label} signal={signal} />;
+    }
     return (
-      <div
-        className={nested ? styles.nestedEventRow : styles.streamRow}
-        data-testid={`activity-event-${event.id}`}
-      >
-        <Collapsible open={open} onOpenChange={setOpen}>
-          <div className={styles.eventHead}>
-            <CollapsibleTrigger asChild>
-              <button type="button" className={styles.eventToggle}>
-                <Icon
-                  icon={ChevronRight}
-                  size="s"
-                  usage="slot"
-                  className={open ? styles.chevronOpen : styles.chevron}
-                />
-                <Icon icon={AuditIcon} size="s" color="muted" usage="slot" />
-                <Text as="span" size="caption-l" color="muted" className={styles.actionVerb}>
-                  {auditLabel}
-                </Text>
-                <Text as="span" size="body-s" weight="medium" truncate>
-                  {event.query ?? ''}
-                </Text>
-              </button>
-            </CollapsibleTrigger>
-
-            <div className={styles.eventMeta}>
-              {noHits ? (
-                <Badge size="s" status="warning">
-                  {t('agents.activity.noResults')}
-                </Badge>
-              ) : (
-                <Text as="span" size="caption-l" color="muted" className={styles.tabular}>
-                  {t('agents.activity.hitsCount', { count: hits.length })}
-                </Text>
-              )}
-              <Text as="span" size="caption-l" color="muted">
-                {event.agentName}
-              </Text>
-              {showSessionLink && event.sessionId && (
-                <Link to={activityEpisodeRoute(event.sessionId)} className={styles.sessionLink}>
-                  {sessionName ?? event.sessionId}
-                </Link>
-              )}
-              <Text as="span" size="caption-l" color="subtle" className={styles.tabular}>
-                {relativeTime}
-              </Text>
-            </div>
-          </div>
-
-          <CollapsibleContent>
-            <div className={styles.hitList}>
-              {noHits ? (
-                <Text as="span" size="caption-l" color="subtle">
-                  {t('agents.activity.noResults')}
-                </Text>
-              ) : (
-                hits.map((hit) => (
-                  <div key={hit.noteId} className={styles.hitRow}>
-                    <Link
-                      to={hit.isMemory ? memoryNoteRoute(hit.noteId) : noteRoute(hit.noteId)}
-                      className={styles.hitLink}
-                    >
-                      {hit.title}
-                    </Link>
-                    <span className={styles.hitScore}>{hit.score.toFixed(2)}</span>
-                  </div>
-                ))
-              )}
-            </div>
-          </CollapsibleContent>
-        </Collapsible>
-      </div>
+      <ActivityRow {...row} label={label} signal={signal}>
+        {event.errorMessage && (
+          <Text as="p" size="body-xs">
+            {event.errorMessage}
+          </Text>
+        )}
+        {hits && hits.length > 0 && (
+          <List size="s" markers={false} aria-label={action} className={styles.hits}>
+            {hits.map((hit) => (
+              <ListItem key={hit.noteId}>
+                <ListItemContent asChild disclosure={false}>
+                  <Link to={hit.isMemory ? memoryNoteRoute(hit.noteId) : noteRoute(hit.noteId)}>
+                    <ListItemMedia>
+                      <Icon
+                        icon={hit.isMemory ? Brain : FileText}
+                        size="s"
+                        usage="slot"
+                        color="muted"
+                      />
+                    </ListItemMedia>
+                    <ListItemTitle className={styles.hitTitle}>
+                      <VisuallyHidden>
+                        {hit.isMemory
+                          ? t('agents.activity.memoryHit')
+                          : t('agents.activity.noteHit')}{' '}
+                      </VisuallyHidden>
+                      <bdi>{hit.title}</bdi>
+                    </ListItemTitle>
+                  </Link>
+                </ListItemContent>
+              </ListItem>
+            ))}
+          </List>
+        )}
+      </ActivityRow>
     );
   }
-
-  const actionLabel =
+  const action =
     event.writeAction === 'deleted'
       ? t('agents.activity.writeDeleted')
       : event.writeAction === 'restored'
         ? t('agents.activity.writeRestored')
-        : event.writeAction === 'changed'
-          ? t('agents.activity.writeChanged')
-          : event.isMemory
-            ? t('agents.activity.writeWroteMemory')
+        : event.isMemory
+          ? t('agents.activity.writeWroteMemory')
+          : event.writeAction === 'changed'
+            ? t('agents.activity.writeChanged')
             : t('agents.activity.writeWrote');
-
-  const writeHref = event.noteId
+  const href = event.noteId
     ? event.isMemory
       ? memoryNoteRoute(event.noteId)
       : noteRoute(event.noteId)
-    : null;
-
+    : undefined;
   return (
-    <div
-      className={nested ? styles.nestedEventRow : styles.streamRow}
-      data-testid={`activity-event-${event.id}`}
-    >
-      <div className={styles.eventHead}>
-        <div className={styles.writeMain}>
-          <span className={styles.chevronSpacer} aria-hidden="true" />
-          <Icon icon={event.isMemory ? Brain : FileEdit} size="s" color="muted" usage="slot" />
-          <Text as="span" size="caption-l" color="muted" className={styles.actionVerb}>
-            {actionLabel}
-          </Text>
-          {writeHref && event.noteTitle ? (
-            <Link to={writeHref} className={styles.hitLink}>
-              {event.noteTitle}
-            </Link>
-          ) : (
-            <Text as="span" size="body-s" color="secondary" truncate>
-              {event.noteTitle ?? '—'}
-            </Text>
-          )}
-        </div>
-
-        <div className={styles.eventMeta}>
-          <Text as="span" size="caption-l" color="muted">
-            {event.agentName}
-          </Text>
-          {showSessionLink && event.sessionId && (
-            <Link to={activityEpisodeRoute(event.sessionId)} className={styles.sessionLink}>
-              {sessionName ?? event.sessionId}
-            </Link>
-          )}
-          <Text as="span" size="caption-l" color="subtle" className={styles.tabular}>
-            {relativeTime}
-          </Text>
-        </div>
-      </div>
-    </div>
+    <ActivityRow
+      {...row}
+      media={<Icon icon={event.isMemory ? Brain : FileEdit} size="s" color="muted" usage="slot" />}
+      label={title(action, event.noteTitle ?? event.noteId, href)}
+    />
   );
 }

@@ -811,7 +811,7 @@ function WorkspaceStage({
         defaultNavigationWidth={248}
         navigationMinWidth={180}
         navigationMaxWidth={420}
-        onNavigationResize={navPanel.onResize}
+        onNavigationWidthChange={navPanel.onResize}
         onNavigationResizeEnd={navPanel.onResizeEnd}
         inspectorCollapsed={inspectorCollapsed}
         onInspectorCollapsedChange={setInspectorCollapsed}
@@ -820,7 +820,7 @@ function WorkspaceStage({
         defaultInspectorWidth={296}
         inspectorMinWidth={220}
         inspectorMaxWidth={480}
-        onInspectorResize={inspectorPanel.onResize}
+        onInspectorWidthChange={inspectorPanel.onResize}
         onInspectorResizeEnd={inspectorPanel.onResizeEnd}
         floatingHeader
         compactPanel={compactPanel === 'inspector' && !inspectorAside ? null : compactPanel}

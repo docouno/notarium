@@ -48,7 +48,7 @@ export function NotariumThemeProvider({
   }, []);
 
   useEffect(() => {
-    const attrs = getUnicaRootProps({ theme: { preset, scrollbars: 'auto-hide' } });
+    const attrs = getUnicaRootProps({ theme: preset, scrollbars: 'auto-hide' });
     const root = document.documentElement;
     for (const [key, value] of Object.entries(attrs)) {
       if (typeof value === 'string') {
@@ -62,7 +62,8 @@ export function NotariumThemeProvider({
   return (
     <ThemeContext value={value}>
       <UnicaProvider
-        theme={{ preset, scrollbars: 'auto-hide' }}
+        theme={preset}
+        scrollbars="auto-hide"
         locale={bcp47}
         messages={unicaMessages}
         iconAdapter="lucide"

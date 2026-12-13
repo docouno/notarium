@@ -86,6 +86,7 @@ beforeEach(() => {
   configure({ asyncUtilTimeout: 5000 });
   window.localStorage.clear();
   document.documentElement.removeAttribute('data-theme');
+  document.documentElement.removeAttribute('data-unica-scrollbars');
   // jsdom lacks ResizeObserver (used by ActivityHeatmap), scrollIntoView, and native dialog showModal.
   class MockResizeObserver {
     observe() {}
@@ -109,6 +110,7 @@ it('renders the Space Dashboard on frost-dark by default with zero network reque
 
   expect(document.documentElement.getAttribute('data-theme')).toBe('frost-dark');
   expect(screen.getByTestId('home-dashboard')).toBeDefined();
+  expect(document.documentElement.getAttribute('data-unica-scrollbars')).toBe('auto-hide');
   expect(screen.getByTestId('dash-surface-activity')).toBeDefined();
   expect(screen.getByTestId('activity-heatmap')).toBeDefined();
   expect(screen.getByTestId('activity-timeline')).toBeDefined();
@@ -176,6 +178,7 @@ it('renders User Settings without outer aside, switches tabs via SectionLayout, 
 
   fireEvent.click(screen.getByRole('radio', { name: 'Light' }));
   expect(document.documentElement.getAttribute('data-theme')).toBe('soft-light');
+  expect(document.documentElement.getAttribute('data-unica-scrollbars')).toBe('auto-hide');
 
   // Verify all 4 reading size options (S / M / L / XL) are available and selectable.
   const xlSize = screen.getByRole('radio', { name: 'XL' });
@@ -272,7 +275,7 @@ it('renders Feed grid and timeline with inspector filters, URL tag deep-link, an
   expect(filteredCards.length).toBeLessThan(17);
 
   // Reset filters restores all notes in the space.
-  fireEvent.click(screen.getByTestId('feed-reset-all'));
+  fireEvent.click(screen.getByRole('button', { name: 'Clear filters' }));
   expect(screen.getAllByTestId('feed-item').length).toBe(17);
 
   // Switch to Timeline layout and group by Month.
@@ -291,8 +294,8 @@ it('renders Feed grid and timeline with inspector filters, URL tag deep-link, an
   // Clicking anywhere on a folder row toggles the folder filter.
   fireEvent.click(screen.getByTestId('feed-folder-row-runbooks'));
   expect(screen.getAllByTestId('feed-item').length).toBeLessThan(17);
-  expect(screen.getByTestId('feed-folder-filter-reset')).toBeDefined();
-  expect(screen.queryByTestId('feed-date-filter-reset')).toBeNull();
+  expect(screen.getByRole('button', { name: 'Clear folder filter' })).toBeDefined();
+  expect(screen.queryByRole('button', { name: 'Clear date filter' })).toBeNull();
   fireEvent.click(screen.getByTestId('feed-folder-row-runbooks'));
   expect(screen.getAllByTestId('feed-item').length).toBe(17);
 
@@ -349,6 +352,53 @@ it('resolves authored folder cover notes, durable /folder/:id links, lazy overvi
   expect(screen.getByTestId('folder-children-summary')).toBeDefined();
 });
 
+it('keeps the original modification time when a trimmed owner edit changes nothing', () => {
+  const dataPort = createMockDataPort();
+  const update = vi.spyOn(dataPort, 'updateNoteField');
+  renderApp(['/n/n-canon-cas'], { dataPort });
+  const owner = within(screen.getByTestId('meta-field-owner'));
+  for (const exit of ['enter', 'blur']) {
+    fireEvent.click(owner.getByRole('button'));
+    const input = owner.getByRole('textbox');
+    fireEvent.change(input, { target: { value: '@alex ' } });
+    if (exit === 'enter') {
+      fireEvent.keyDown(input, { key: 'Enter' });
+    } else {
+      fireEvent.blur(input);
+    }
+    expect(owner.getByRole('button').textContent).toBe('@alex');
+    expect(update).not.toHaveBeenCalled();
+  }
+});
+
+it('discards an unfinished owner edit when a linked note has the same owner', async () => {
+  const dataPort = createMockDataPort();
+  const update = vi.spyOn(dataPort, 'updateNoteField');
+  renderApp(['/n/n-canon-cas'], { dataPort });
+  const panel = await screen.findByTestId('meta-panel');
+  const owner = within(panel).getByTestId('meta-field-owner');
+  fireEvent.click(within(owner).getByRole('button'));
+  fireEvent.change(within(owner).getByRole('textbox'), { target: { value: 'draft' } });
+  // Navigate without moving focus first, as browser history does.
+  fireEvent.click(within(screen.getByTestId('links-list')).getByText(/Hybrid search/));
+  await within(screen.getByTestId('note-reader')).findByRole('heading', { name: /Hybrid search/ });
+  const target = within(screen.getByTestId('meta-field-owner'));
+  expect(target.queryByRole('textbox')).toBeNull();
+  expect(target.getByRole('button').textContent).toBe('@alex');
+  expect(update).not.toHaveBeenCalled();
+});
+
+it('clears incompatible episode search filters when switching to writes and allows a full reset', async () => {
+  renderApp(['/agents/activity/ses-active-storage?show=reads&retrieval=search&q=foo']);
+  const page = within(await screen.findByTestId('activity-episode-page'));
+  const aside = within(await screen.findByTestId('activity-aside'));
+  fireEvent.click(page.getByRole('radio', { name: 'Writes' }));
+  expect(aside.getByRole<HTMLInputElement>('checkbox', { name: 'Search' }).checked).toBe(false);
+  expect(aside.getByPlaceholderText<HTMLInputElement>('Filter query text...').value).toBe('');
+  fireEvent.click(aside.getByTestId('activity-aside-reset'));
+  expect(aside.queryByTestId('activity-aside-reset')).toBeNull();
+});
+
 it('renders full Note Reader, Right Inspector (Graph/Meta/History + Links/Backlinks), Revision Diff, and Restore', () => {
   renderApp(['/n/n-backup-restore/restore-from-snapshot-backup']);
 
@@ -359,8 +409,10 @@ it('renders full Note Reader, Right Inspector (Graph/Meta/History + Links/Backli
   expect(screen.getAllByTestId('markdown-table').length).toBeGreaterThanOrEqual(1);
   expect(screen.getAllByTestId('markdown-checklist').length).toBeGreaterThanOrEqual(1);
   expect(screen.getByTestId('note-inspector')).toBeDefined();
+  expect(screen.getByTestId('meta-panel')).toBeDefined();
+  fireEvent.click(screen.getByTestId('inspector-tab-graph'));
   expect(screen.getByTestId('localgraph-placeholder')).toBeDefined();
-  expect(screen.getByTestId('inspector-splitter')).toBeDefined();
+  expect(screen.getByRole('separator', { name: 'Resize inspector panes' })).toBeDefined();
   expect(screen.getByTestId('links-list')).toBeDefined();
 
   // Switch bottom tab to Backlinks.
@@ -370,12 +422,14 @@ it('renders full Note Reader, Right Inspector (Graph/Meta/History + Links/Backli
   // Switch top tab to Meta: splitter remains mounted, inline text field expands on click and commits on Enter, tags support 1-click remove & + popover trigger.
   fireEvent.click(screen.getByTestId('inspector-tab-meta'));
   expect(screen.getByTestId('meta-panel')).toBeDefined();
-  expect(screen.getByTestId('inspector-splitter')).toBeDefined();
-  fireEvent.click(screen.getByTestId('meta-field-owner'));
-  const ownerInput = screen.getByTestId('meta-field-owner-input');
+  expect(screen.getByRole('separator', { name: 'Resize inspector panes' })).toBeDefined();
+  fireEvent.click(within(screen.getByTestId('meta-field-owner')).getByRole('button'));
+  const ownerInput = within(screen.getByTestId('meta-field-owner')).getByRole('textbox');
   fireEvent.change(ownerInput, { target: { value: '@sre-oncall' } });
   fireEvent.keyDown(ownerInput, { key: 'Enter' });
-  expect(screen.getByTestId('meta-field-owner').textContent).toBe('@sre-oncall');
+  expect(within(screen.getByTestId('meta-field-owner')).getByRole('button').textContent).toBe(
+    '@sre-oncall',
+  );
   expect(screen.getByTestId('meta-tags-add').getAttribute('aria-haspopup')).toBe('dialog');
   const initialTagCount = screen.getAllByTestId('meta-tag-pill').length;
   expect(initialTagCount).toBeGreaterThan(0);
@@ -505,11 +559,22 @@ it('renders Agents Context constructor (with keyboard tablist) and Activity with
   fireEvent.click(screen.getByTestId('agents-pill-activity'));
   expect(await screen.findByTestId('activity-page')).toBeDefined();
   expect(screen.getByTestId('activity-flat-timeline')).toBeDefined();
-  expect(await screen.findByTestId('activity-aside')).toBeDefined();
+  const activityAside = within(await screen.findByTestId('activity-aside'));
+  const query = activityAside.getByPlaceholderText('Filter query text...');
+  const search = activityAside.getByRole('checkbox', { name: 'Search' });
+  expect(query.compareDocumentPosition(search) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
 
   fireEvent.click(screen.getByRole('radio', { name: 'Sessions' }));
   expect(screen.getByTestId('activity-sessions-list')).toBeDefined();
-  expect(screen.getByTestId('activity-outside-row')).toBeDefined();
+  const firstSession = within(screen.getByTestId('activity-sessions-list'))
+    .getAllByRole('button', { expanded: false })
+    .find((button) => !button.hasAttribute('aria-haspopup'));
+  expect(firstSession).toBeDefined();
+  fireEvent.click(firstSession!);
+  expect(firstSession!.getAttribute('aria-expanded')).toBe('true');
+  fireEvent.click(screen.getByRole('radio', { name: 'No session' }));
+  expect(screen.getByTestId('activity-outside-timeline')).toBeDefined();
+  expect(screen.queryByTestId('activity-sessions-list')).toBeNull();
 
   // Switch right aside to Diagnostics tab and click a recurring problem to filter flat stream.
   fireEvent.click(screen.getByTestId('activity-aside-tab-diagnostics'));
@@ -517,9 +582,9 @@ it('renders Agents Context constructor (with keyboard tablist) and Activity with
   fireEvent.click(screen.getByTestId('diag-problem-item'));
   expect(screen.getByTestId('activity-flat-timeline')).toBeDefined();
   expect(screen.getByTestId('activity-active-filters')).toBeDefined();
-  expect(screen.getByTestId('activity-filter-pill-outcome')).toBeDefined();
-  fireEvent.click(screen.getByTestId('activity-filter-pill-outcome'));
-  expect(screen.queryByTestId('activity-filter-pill-outcome')).toBeNull();
+  const filters = within(screen.getByTestId('activity-active-filters'));
+  fireEvent.click(filters.getByRole('button', { name: 'Reset filters Failed' }));
+  expect(filters.queryByRole('button', { name: 'Reset filters Failed' })).toBeNull();
 });
 
 it('renders Trash with recovery statuses, archived spaces, partial confirm on single/bulk, and honest deleted note views', async () => {

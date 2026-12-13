@@ -10,6 +10,7 @@ import { useNavigate } from 'react-router';
 import {
   Badge,
   CommandPalette,
+  type CommandPaletteSelectDetail,
   CommandPaletteEmpty,
   CommandPaletteFooter,
   CommandPaletteGroup,
@@ -56,7 +57,7 @@ interface SpotlightRow {
   readonly meta: ReactNode;
   readonly snippet?: ReactNode;
   readonly trailing?: ReactNode;
-  readonly onSelect: (detail: { readonly newTab: boolean }) => void;
+  readonly onSelect: (detail: CommandPaletteSelectDetail) => void;
 }
 
 interface SpotlightSection {
@@ -131,10 +132,10 @@ export function SpotlightProvider({
 
     const makeOpenHandler =
       (id: string, slug: string, title: string) =>
-      ({ newTab }: { readonly newTab: boolean }) => {
+      ({ modifiers }: CommandPaletteSelectDetail) => {
         const href = noteRoute(id, effectiveSlug(slug, title));
         setOpen(false);
-        if (newTab) {
+        if (modifiers.meta || modifiers.ctrl) {
           window.open(href, '_blank', 'noopener,noreferrer');
           return;
         }

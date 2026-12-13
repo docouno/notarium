@@ -17,7 +17,7 @@ export function NoteViewProvider({
   const [trackedNoteId, setTrackedNoteId] = useState<string | null>(noteId);
   const [selectedRevision, setSelectedRevision] = useState<HistorySelection | null>(null);
   const [revisionViewMode, setRevisionViewMode] = useState<'diff' | 'content'>('diff');
-  const [inspectorTopTab, setInspectorTopTab] = useState<InspectorTopTab>('graph');
+  const [inspectorTopTab, setInspectorTopTab] = useState<InspectorTopTab>('meta');
   const [inspectorBottomTab, setInspectorBottomTab] = useState<InspectorBottomTab>('links');
   const [trashModalOpen, setTrashModalOpen] = useState(false);
   const [restoreModalOpen, setRestoreModalOpen] = useState(false);

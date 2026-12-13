@@ -1,6 +1,7 @@
 import {
   forwardRef,
   useEffect,
+  useLayoutEffect,
   useId,
   useImperativeHandle,
   useMemo,
@@ -41,6 +42,7 @@ import {
   type MarkdownEditorHandle,
   type MarkdownEditorProps,
 } from './types.js';
+import { positionCommands } from './slashPosition.js';
 import styles from './MarkdownEditor.module.css';
 
 function buildDefaultSlashItems(messages: EditorMessages): readonly EditorSlashItem[] {
@@ -270,9 +272,24 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
       );
     }, [commands, slashDismissedAt, slashQuery, slashTriggerPos]);
 
-    const slashOpen = focused && !preview && filteredSlash.length > 0;
+    const slashOpen =
+      focused &&
+      !preview &&
+      slashTriggerPos !== null &&
+      slashDismissedAt !== slashTriggerPos &&
+      commands.length > 0;
     const safeSlashIdx = slashIndex < filteredSlash.length ? slashIndex : 0;
     const activeSlashItem = slashOpen ? filteredSlash[safeSlashIdx] : undefined;
+
+    useLayoutEffect(() => {
+      const field = textareaRef.current;
+      const menu = slashPopoverRef.current;
+      if (slashOpen && slashTriggerPos !== null && menu && field) {
+        return positionCommands(field, menu, slashTriggerPos, () =>
+          setSlashDismissedAt(slashTriggerPos),
+        );
+      }
+    }, [slashOpen, slashTriggerPos, filteredSlash.length]);
 
     // Keep the keyboard-selected slash item scrolled into view.
     useEffect(() => {
@@ -280,7 +297,16 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
         return;
       }
       const optionEl = slashOptionRefs.current[safeSlashIdx];
-      optionEl?.scrollIntoView?.({ block: 'nearest' });
+      const menu = slashPopoverRef.current;
+      if (!optionEl || !menu) {
+        return;
+      }
+      const top = optionEl.getBoundingClientRect().top - menu.getBoundingClientRect().top;
+      if (top < 0) {
+        menu.scrollTop += top;
+      } else if (top + optionEl.offsetHeight > menu.clientHeight) {
+        menu.scrollTop += top + optionEl.offsetHeight - menu.clientHeight;
+      }
     }, [safeSlashIdx, slashOpen]);
 
     const onSaveRef = useRef(onSave);
@@ -296,7 +322,12 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
     // and use event.code so Russian/non-Latin layouts work identically.
     useEffect(() => {
       const handleWindowKeyDown = (event: globalThis.KeyboardEvent): void => {
-        if (event.defaultPrevented || isOpenModalPresent()) {
+        if (
+          event.defaultPrevented ||
+          event.isComposing ||
+          event.keyCode === 229 ||
+          isOpenModalPresent()
+        ) {
           return;
         }
         const mod = event.metaKey || event.ctrlKey;
@@ -373,22 +404,23 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
     };
 
     const handleTextareaKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>): void => {
+      if (event.nativeEvent.isComposing || event.keyCode === 229) {
+        return;
+      }
       if (slashOpen) {
-        if (event.key === 'ArrowDown') {
+        if (activeSlashItem && event.key === 'ArrowDown') {
           event.preventDefault();
           setSlashIndex((prev) => (prev + 1) % filteredSlash.length);
           return;
         }
-        if (event.key === 'ArrowUp') {
+        if (activeSlashItem && event.key === 'ArrowUp') {
           event.preventDefault();
           setSlashIndex((prev) => (prev - 1 + filteredSlash.length) % filteredSlash.length);
           return;
         }
-        if (event.key === 'Enter' || event.key === 'Tab') {
+        if (activeSlashItem && (event.key === 'Enter' || event.key === 'Tab')) {
           event.preventDefault();
-          if (activeSlashItem) {
-            commitSlashItem(activeSlashItem);
-          }
+          commitSlashItem(activeSlashItem);
           return;
         }
         if (event.key === 'Escape') {
@@ -618,8 +650,11 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
 
               {slashOpen && (
                 <div
+                  popover="manual"
+                  data-surface="overlay"
                   ref={slashPopoverRef}
-                  className={`${styles.slashPopover} unica-scrollbar unica-scrollbar--compact`}
+                  className={`${styles.slashPopover} unica-overlay-surface unica-scrollbar unica-scrollbar--compact`}
+                  data-unica-scrollbar="always"
                   data-testid="editor-slash-menu"
                 >
                   <div id={slashHeadingId} className={styles.slashHeading}>
@@ -656,6 +691,11 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
                       </button>
                     ))}
                   </div>
+                  {!activeSlashItem && (
+                    <div role="status" className={styles.slashHeading}>
+                      {msg.slashEmpty}
+                    </div>
+                  )}
                 </div>
               )}
             </>

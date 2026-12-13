@@ -81,6 +81,7 @@ export function NoteEditorBody(): ReactElement | null {
       formatBullet: t('editor.formatBullet'),
       formatQuote: t('editor.formatQuote'),
       slashTitle: t('editor.slashTitle'),
+      slashEmpty: t('editor.slashEmpty'),
       slashHeading2: t('editor.slashHeading2'),
       slashHeading3: t('editor.slashHeading3'),
       slashBullet: t('editor.slashBullet'),

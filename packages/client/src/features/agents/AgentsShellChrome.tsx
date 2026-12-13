@@ -378,7 +378,7 @@ export function AgentsInspectorAside({
     return <ContextAside scope={sub.scope} />;
   }
   if (sub.section === 'activity') {
-    return <ActivityAside />;
+    return <ActivityAside episode={Boolean(sub.sessionId)} />;
   }
   if (sub.mode === 'list') {
     return <AbilityLibraryAside kind={sub.kind} />;

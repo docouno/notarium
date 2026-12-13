@@ -160,8 +160,8 @@ importers:
   packages/client:
     dependencies:
       '@docouno/unica':
-        specifier: file:vendor/docouno-unica-0.1.0-dev.3fb07b1.tgz
-        version: file:packages/client/vendor/docouno-unica-0.1.0-dev.3fb07b1.tgz(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
+        specifier: file:vendor/docouno-unica-0.1.0-dev.336d4957abfb.tgz
+        version: file:packages/client/vendor/docouno-unica-0.1.0-dev.336d4957abfb.tgz(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
       '@fontsource-variable/inter':
         specifier: ^5.3.0
         version: 5.3.0
@@ -233,8 +233,8 @@ importers:
         specifier: 0.5.1
         version: 0.5.1(eslint@10.13.0(jiti@2.7.0)(supports-color@7.2.0))(supports-color@7.2.0)(typescript@6.0.3)(vitest@5.0.5(@types/node@24.19.2)(jsdom@30.1.3(@noble/hashes@2.4.0))(vite@8.3.5(@types/node@24.19.2)(jiti@2.7.0)))
       '@docouno/unica':
-        specifier: file:../client/vendor/docouno-unica-0.1.0-dev.3fb07b1.tgz
-        version: file:packages/client/vendor/docouno-unica-0.1.0-dev.3fb07b1.tgz(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
+        specifier: file:../client/vendor/docouno-unica-0.1.0-dev.336d4957abfb.tgz
+        version: file:packages/client/vendor/docouno-unica-0.1.0-dev.336d4957abfb.tgz(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
       '@testing-library/dom':
         specifier: 10.4.2
         version: 10.4.2
@@ -479,8 +479,8 @@ packages:
       vitest:
         optional: true
 
-  '@docouno/unica@file:packages/client/vendor/docouno-unica-0.1.0-dev.3fb07b1.tgz':
-    resolution: {integrity: sha512-WI56Ie+1jCaBh/RE/9m2Bxcq6ScqdyBmYT8P9pYFbBxJY5tgEGXw2Ew0BwgrXjhK1xoSxqilbF+UgQDPu/PDHg==, tarball: file:packages/client/vendor/docouno-unica-0.1.0-dev.3fb07b1.tgz}
+  '@docouno/unica@file:packages/client/vendor/docouno-unica-0.1.0-dev.336d4957abfb.tgz':
+    resolution: {integrity: sha512-B+WuuHfvI1LD11fnQ4ofrOWNchhVaIHKXWNgqMvzX1B0Z3QuHvZ1zwGKuvnoKKfcyaIph76JXzUPstOodE7XqQ==, tarball: file:packages/client/vendor/docouno-unica-0.1.0-dev.336d4957abfb.tgz}
     version: 0.1.0
     engines: {node: ^24.22.1}
     peerDependencies:
@@ -1436,6 +1436,7 @@ packages:
   dts-resolver@3.0.0:
     resolution: {integrity: sha512-1T1f+z+4tl9XD+m+0HBgWoL/nm0bOIffyWaUuUSBlFg/86IWvfx+wjNaO/ybU0AJzG9/Mi5hBUgGV6zCmWEN7Q==}
     engines: {node: ^22.18.0 || >=24.0.0}
+    deprecated: 'Deprecated: oxc-resolver now has a built-in .d.ts resolver. Use ResolverFactory#resolveDtsSync from oxc-resolver >= 11.25.0 instead. See https://github.com/sxzz/dts-resolver#migration'
     peerDependencies:
       oxc-resolver: '>=11.0.0'
     peerDependenciesMeta:
@@ -3121,7 +3122,7 @@ snapshots:
     transitivePeerDependencies:
       - supports-color
 
-  '@docouno/unica@file:packages/client/vendor/docouno-unica-0.1.0-dev.3fb07b1.tgz(react-dom@19.3.1(react@19.3.1))(react@19.3.1)':
+  '@docouno/unica@file:packages/client/vendor/docouno-unica-0.1.0-dev.336d4957abfb.tgz(react-dom@19.3.1(react@19.3.1))(react@19.3.1)':
     dependencies:
       '@floating-ui/dom': 1.8.0
       react: 19.3.1

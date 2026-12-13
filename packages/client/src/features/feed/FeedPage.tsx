@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState, type ReactElement } from 'react';
 import {
+  ActiveFilterBar,
   Button,
   Empty,
-  EmptyActions,
   EmptyDescription,
   EmptyMedia,
   EmptyTitle,
@@ -71,6 +71,53 @@ export function FeedPage(): ReactElement {
   } = useFeedState();
   const { t } = useI18n();
 
+  const {
+    selectedTags,
+    toggleTag,
+    selectedFolders,
+    toggleFolder,
+    selectedFields,
+    toggleField,
+    q,
+    setQ,
+    favorite,
+    setFavorite,
+    dateFrom,
+    dateTo,
+    clearDateRange,
+  } = useFeedState();
+  const chips = [
+    ...[...selectedFolders].map((path) => ({
+      id: 'folder:' + path,
+      label: path,
+      remove: () => toggleFolder(path),
+    })),
+    ...[...selectedTags].map((tag) => ({
+      id: 'tag:' + tag,
+      label: '#' + tag,
+      remove: () => toggleTag(tag),
+    })),
+    ...Object.entries(selectedFields).flatMap(([key, values]) =>
+      values.map((v) => ({
+        id: 'field:' + key + ':' + v,
+        label: (declarations.find((d) => d.key === key)?.label ?? key) + ' ' + v,
+        remove: () => toggleField(key, v),
+      })),
+    ),
+    ...(q.trim() ? [{ id: 'q', label: '“' + q.trim() + '”', remove: () => setQ('') }] : []),
+    ...(favorite
+      ? [{ id: 'favorite', label: t('feed.filters.favorites'), remove: () => setFavorite(false) }]
+      : []),
+    ...(dateFrom || dateTo
+      ? [
+          {
+            id: 'date',
+            label: [dateFrom || '…', dateTo || '…'].join(' – '),
+            remove: clearDateRange,
+          },
+        ]
+      : []),
+  ];
   const headerRef = useRef<HTMLElement>(null);
   const headerWidth = useContainerWidth(headerRef);
   const compact = headerWidth > 0 && headerWidth < 720;
@@ -213,6 +260,18 @@ export function FeedPage(): ReactElement {
         actions={headerControls}
       />
 
+      <ActiveFilterBar
+        groupLabel={t('feed.filters.heading')}
+        items={chips.map(({ id, label }) => ({
+          id,
+          label,
+          removeLabel: t('agents.abilities.resetFilters') + ' ' + label,
+        }))}
+        onRemove={(id) => chips.find((c) => c.id === id)?.remove()}
+        emptyFocusRef={headerRef}
+        clearLabel={t('agents.abilities.clearFilters')}
+        onClear={clearAllFilters}
+      />
       {result.total === 0 ? (
         <div className={styles.emptyWrap} data-testid="feed-empty">
           <Empty size="m">
@@ -225,13 +284,6 @@ export function FeedPage(): ReactElement {
             <EmptyDescription>
               {hasActiveFilters ? t('feed.empty.filteredBody') : t('feed.empty.spaceBody')}
             </EmptyDescription>
-            {hasActiveFilters && (
-              <EmptyActions>
-                <Button size="s" variant="secondary" onClick={clearAllFilters}>
-                  {t('feed.filters.resetAll')}
-                </Button>
-              </EmptyActions>
-            )}
           </Empty>
         </div>
       ) : showTimeline ? (

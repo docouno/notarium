@@ -25,7 +25,7 @@ export function PageHeader({
   headerRef,
 }: PageHeaderProps): ReactElement {
   return (
-    <header ref={headerRef} className={styles.header}>
+    <header tabIndex={-1} ref={headerRef} className={styles.header}>
       <div className={styles.row}>
         <div className={styles.headingGroup}>
           <Icon icon={icon} usage="slot" size="l" color="muted" />

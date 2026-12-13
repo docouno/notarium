@@ -194,75 +194,10 @@
   color: var(--fg-muted);
 }
 
-.facetList {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-2);
-}
-
 .chipCloud {
   display: flex;
   flex-wrap: wrap;
   gap: var(--space-4);
-}
-
-.chipContent {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-4);
-}
-
-.chipCount {
-  color: var(--fg-subtle);
-  font-variant-numeric: tabular-nums;
-}
-
-.facetRow {
-  appearance: none;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-8);
-  min-block-size: 28px;
-  padding: var(--space-4) var(--space-8);
-  border: 0;
-  border-radius: var(--radius-xs);
-  background: transparent;
-  color: var(--fg-secondary);
-  font-family: var(--font-family-base);
-  font-size: var(--text-size-body-s);
-  text-align: start;
-  cursor: pointer;
-}
-
-.facetRow:hover {
-  background: var(--bg-surface-subtle);
-  color: var(--fg-primary);
-}
-
-.facetRow:focus-visible {
-  outline: 2px solid var(--focus-ring-color);
-  outline-offset: -2px;
-}
-
-.facetRow[data-active='true'] {
-  background: var(--neutral-soft-bg);
-  color: var(--fg-primary);
-  font-weight: 500;
-}
-
-.facetName {
-  min-inline-size: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.facetCount {
-  flex: none;
-  color: var(--fg-subtle);
-  font-size: var(--text-size-caption-l);
-  font-variant-numeric: tabular-nums;
 }
 
 .propList {

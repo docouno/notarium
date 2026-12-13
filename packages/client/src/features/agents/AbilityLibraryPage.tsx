@@ -1,4 +1,4 @@
-import { useMemo, type ReactElement } from 'react';
+import { useRef, useMemo, type ReactElement } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router';
 import {
   Badge,
@@ -204,6 +204,7 @@ export function AbilityLibraryPage({ kind }: { readonly kind: AbilityKind }): Re
     projectFilter,
   );
 
+  const resultRef = useRef<HTMLHeadingElement>(null);
   const clearFilters = (): void => {
     setSearchParams({}, { replace: true });
   };
@@ -213,7 +214,7 @@ export function AbilityLibraryPage({ kind }: { readonly kind: AbilityKind }): Re
       <div className={styles.page} data-testid={`ability-library-${kind}`}>
         <div className={styles.pageHead}>
           <div className={styles.pageHeadCopy}>
-            <Title as="h1" size="heading-l">
+            <Title as="h1" ref={resultRef} tabIndex={-1} size="heading-l">
               {kind === 'role'
                 ? t('agents.abilities.rolesTitle')
                 : t('agents.abilities.skillsTitle')}
@@ -246,7 +247,16 @@ export function AbilityLibraryPage({ kind }: { readonly kind: AbilityKind }): Re
             <EmptyDescription>{t('agents.abilities.emptyFilteredBody')}</EmptyDescription>
             {hasFilters && (
               <EmptyActions>
-                <Button size="s" variant="secondary" onClick={clearFilters}>
+                <Button
+                  size="s"
+                  variant="secondary"
+                  onClick={(event) => {
+                    if (!event.detail) {
+                      resultRef.current?.focus();
+                    }
+                    clearFilters();
+                  }}
+                >
                   {t('agents.abilities.clearFilters')}
                 </Button>
               </EmptyActions>

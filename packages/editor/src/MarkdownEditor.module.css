@@ -47,23 +47,24 @@
 }
 
 .slashPopover {
-  position: sticky;
-  inset-block-end: 48px;
-  z-index: 6;
-  align-self: flex-start;
+  position: fixed;
+  inset: auto;
+  margin: 0;
+  box-sizing: border-box;
+  color: var(--fg-primary);
   display: flex;
   flex-direction: column;
   gap: var(--space-2);
-  inline-size: min(320px, 100%);
+  inline-size: 320px;
   max-block-size: 320px;
-  overflow-y: auto;
+  overflow: auto;
+  overscroll-behavior: contain;
   padding: var(--space-4);
-  border: 1px solid var(--border-default);
   border-radius: var(--surface-s-radius);
-  background: var(--bg-overlay, var(--bg-surface));
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
-  box-shadow: var(--surface-shadow);
+}
+
+.slashPopover > * {
+  flex: none;
 }
 
 .slashList {

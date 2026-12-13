@@ -1,7 +1,11 @@
-import { useMemo, useState, type ReactElement } from 'react';
+import { useRef, useMemo, useState, type ReactElement } from 'react';
 import { useNavigate, useSearchParams } from 'react-router';
 import {
+  FilterSection,
+  FacetList,
+  FacetItem,
   AppShellAside,
+  type AppShellPresentation,
   Badge,
   Chip,
   Divider,
@@ -16,7 +20,7 @@ import {
   Text,
   Tooltip,
 } from '@docouno/unica';
-import { RotateCcw, Search, X } from 'lucide-react';
+import { RotateCcw, Search } from 'lucide-react';
 import { activityRoute } from '../../app/routePaths.js';
 import { useDataPort } from '../../data/ports.js';
 import { useI18n } from '../../i18n/index.js';
@@ -25,7 +29,9 @@ import styles from './Activity.module.css';
 
 const ALL_TOOLS = '__all__';
 
-export function ActivityAside(): ReactElement {
+export function ActivityAside({ episode }: { readonly episode: boolean }): ReactElement {
+  const filtersTab = useRef<HTMLButtonElement>(null);
+  const [mode, setMode] = useState<AppShellPresentation | null>(null);
   const { dataVersion } = useWorkspace();
   const port = useDataPort();
   const { t } = useI18n();
@@ -87,12 +93,8 @@ export function ActivityAside(): ReactElement {
           next.delete('q');
           next.delete('retrieval');
         }
-        if (key === 'outcome' && val !== 'all') {
-          next.delete('group');
-        }
         if ((key === 'q' || key === 'retrieval') && val && val !== 'all') {
           next.set('show', 'reads');
-          next.delete('group');
         } else if (
           (key === 'q' || key === 'retrieval') &&
           !next.get('q') &&
@@ -100,9 +102,6 @@ export function ActivityAside(): ReactElement {
           next.get('show') === 'reads'
         ) {
           next.delete('show');
-        }
-        if ((key === 'tool' || key === 'agent') && val) {
-          next.delete('group');
         }
         return next;
       },
@@ -114,8 +113,9 @@ export function ActivityAside(): ReactElement {
     setSearchParams(
       (prev) => {
         const next = new URLSearchParams();
-        if (prev.get('group') === 'session') {
-          next.set('group', 'session');
+        const group = prev.get('group');
+        if (group === 'session' || group === 'outside') {
+          next.set('group', group);
         }
         return next;
       },
@@ -130,7 +130,7 @@ export function ActivityAside(): ReactElement {
 
   const headerTabs = (
     <TabsList flush aria-label={t('agents.activity.title')} className={styles.headerTabs}>
-      <TabsTrigger value="filters" data-testid="activity-aside-tab-filters">
+      <TabsTrigger ref={filtersTab} value="filters" data-testid="activity-aside-tab-filters">
         {t('agents.activity.tabFilters')}
       </TabsTrigger>
       <TabsTrigger
@@ -151,17 +151,23 @@ export function ActivityAside(): ReactElement {
       className={styles.tabsRoot}
     >
       <AppShellAside
+        onPresentationChange={setMode}
         bodyLayout="panes"
         title={headerTabs}
         actions={
-          tab === 'filters' && hasFilters ? (
+          (episode || mode === 'drawer-open') && tab === 'filters' && hasFilters ? (
             <Tooltip label={t('agents.abilities.resetFilters')}>
               <IconButton
                 size="s"
                 variant="ghost"
                 icon={RotateCcw}
                 aria-label={t('agents.abilities.resetFilters')}
-                onClick={resetAllFilters}
+                onClick={(event) => {
+                  if (!event.detail) {
+                    filtersTab.current?.focus();
+                  }
+                  resetAllFilters();
+                }}
                 data-testid="activity-aside-reset"
               />
             </Tooltip>
@@ -172,24 +178,14 @@ export function ActivityAside(): ReactElement {
         <div className={`${styles.asideScroll} unica-scrollbar unica-scrollbar--compact`}>
           <TabsPanel value="filters">
             <div className={styles.asideStack}>
-              <section className={styles.asideSection}>
-                <div className={styles.asideSectionHead}>
-                  <span className={styles.asideSectionLabel}>
-                    {t('agents.activity.outcomeLabel')}
-                  </span>
-                  {outcome !== 'all' && (
-                    <IconButton
-                      size="s"
-                      variant="ghost"
-                      icon={X}
-                      aria-label={`${t('agents.abilities.resetFilters')}: ${t('agents.activity.outcomeLabel')}`}
-                      onClick={() => setParam('outcome', 'all', 'all')}
-                    />
-                  )}
-                </div>
+              <FilterSection
+                title={t('agents.activity.outcomeLabel')}
+                clearLabel={`${t('agents.abilities.resetFilters')}: ${t('agents.activity.outcomeLabel')}`}
+                onClear={outcome !== 'all' ? () => setParam('outcome', 'all', 'all') : undefined}
+              >
                 <SegmentedControl
                   size="s"
-                  width="full"
+                  width="auto"
                   aria-label={t('agents.activity.outcomeLabel')}
                   value={outcome}
                   onValueChange={(next) => setParam('outcome', next, 'all')}
@@ -199,21 +195,13 @@ export function ActivityAside(): ReactElement {
                     { value: 'errors', label: t('agents.activity.outcomeErrors') },
                   ]}
                 />
-              </section>
+              </FilterSection>
 
-              <section className={styles.asideSection}>
-                <div className={styles.asideSectionHead}>
-                  <span className={styles.asideSectionLabel}>{t('agents.activity.showLabel')}</span>
-                  {show !== 'all' && (
-                    <IconButton
-                      size="s"
-                      variant="ghost"
-                      icon={X}
-                      aria-label={`${t('agents.abilities.resetFilters')}: ${t('agents.activity.showLabel')}`}
-                      onClick={() => setParam('show', 'all', 'all')}
-                    />
-                  )}
-                </div>
+              <FilterSection
+                title={t('agents.activity.showLabel')}
+                clearLabel={`${t('agents.abilities.resetFilters')}: ${t('agents.activity.showLabel')}`}
+                onClear={show !== 'all' ? () => setParam('show', 'all', 'all') : undefined}
+              >
                 <SegmentedControl
                   size="s"
                   width="full"
@@ -226,25 +214,15 @@ export function ActivityAside(): ReactElement {
                     { value: 'mutations', label: t('agents.activity.showMutations') },
                   ]}
                 />
-              </section>
+              </FilterSection>
 
               <Divider />
 
-              <section className={styles.asideSection}>
-                <div className={styles.asideSectionHead}>
-                  <span className={styles.asideSectionLabel}>
-                    {t('agents.activity.filterTool')}
-                  </span>
-                  {tool && (
-                    <IconButton
-                      size="s"
-                      variant="ghost"
-                      icon={X}
-                      aria-label={`${t('agents.abilities.resetFilters')}: ${t('agents.activity.filterTool')}`}
-                      onClick={() => setParam('tool', '')}
-                    />
-                  )}
-                </div>
+              <FilterSection
+                title={t('agents.activity.filterTool')}
+                clearLabel={`${t('agents.abilities.resetFilters')}: ${t('agents.activity.filterTool')}`}
+                onClear={tool ? () => setParam('tool', '') : undefined}
+              >
                 <Select
                   size="s"
                   aria-label={t('agents.activity.filterTool')}
@@ -257,22 +235,16 @@ export function ActivityAside(): ReactElement {
                     ...tools.map((name) => ({ value: name, label: name })),
                   ]}
                 />
-              </section>
+              </FilterSection>
 
               <Divider />
 
-              <section className={styles.asideSection}>
-                <div className={styles.asideSectionHead}>
-                  <span className={styles.asideSectionLabel}>
-                    {t('agents.activity.filterRetrieval')}
-                  </span>
-                  {(retrieval !== 'all' || q) && (
-                    <IconButton
-                      size="s"
-                      variant="ghost"
-                      icon={X}
-                      aria-label={`${t('agents.abilities.resetFilters')}: ${t('agents.activity.filterRetrieval')}`}
-                      onClick={() => {
+              <FilterSection
+                title={t('agents.activity.filterRetrieval')}
+                clearLabel={`${t('agents.abilities.resetFilters')}: ${t('agents.activity.filterRetrieval')}`}
+                onClear={
+                  retrieval !== 'all' || q
+                    ? () => {
                         setSearchParams(
                           (prev) => {
                             const next = new URLSearchParams(prev);
@@ -285,10 +257,20 @@ export function ActivityAside(): ReactElement {
                           },
                           { replace: true },
                         );
-                      }}
-                    />
-                  )}
-                </div>
+                      }
+                    : undefined
+                }
+              >
+                <Input
+                  size="s"
+                  iconLeft={Search}
+                  clearable
+                  value={q}
+                  onChange={(event) => setParam('q', event.currentTarget.value)}
+                  onClear={() => setParam('q', '')}
+                  placeholder={t('agents.activity.retrievalSearchPlaceholder')}
+                  aria-label={t('agents.activity.retrievalSearchPlaceholder')}
+                />
                 <div className={styles.chipCloud}>
                   {(
                     [
@@ -310,67 +292,35 @@ export function ActivityAside(): ReactElement {
                     </Chip>
                   ))}
                 </div>
-                <Input
-                  size="s"
-                  iconLeft={Search}
-                  clearable
-                  value={q}
-                  onChange={(event) => setParam('q', event.currentTarget.value)}
-                  onClear={() => setParam('q', '')}
-                  placeholder={t('agents.activity.retrievalSearchPlaceholder')}
-                  aria-label={t('agents.activity.retrievalSearchPlaceholder')}
-                />
-              </section>
+              </FilterSection>
 
               <Divider />
 
-              <section className={styles.asideSection}>
-                <div className={styles.asideSectionHead}>
-                  <span className={styles.asideSectionLabel}>
-                    {t('agents.activity.filterAgent')}
-                  </span>
-                  {agent && (
-                    <IconButton
-                      size="s"
-                      variant="ghost"
-                      icon={X}
-                      aria-label={`${t('agents.abilities.resetFilters')}: ${t('agents.activity.filterAgent')}`}
-                      onClick={() => setParam('agent', '')}
-                    />
-                  )}
-                </div>
-                <div className={styles.facetList}>
-                  {agentCounts.map(([name, count]) => {
-                    const active = agent === name;
-                    return (
-                      <button
-                        key={name}
-                        type="button"
-                        className={styles.facetRow}
-                        aria-pressed={active}
-                        data-active={active ? 'true' : undefined}
-                        onClick={() => setParam('agent', active ? '' : name)}
-                        data-testid={`activity-filter-agent-${name}`}
-                      >
-                        <span className={styles.facetName}>{name}</span>
-                        <span className={styles.facetCount}>{count}</span>
-                      </button>
-                    );
-                  })}
-                </div>
-              </section>
+              <FilterSection
+                title={t('agents.activity.filterAgent')}
+                clearLabel={`${t('agents.abilities.resetFilters')}: ${t('agents.activity.filterAgent')}`}
+                onClear={agent ? () => setParam('agent', '') : undefined}
+              >
+                <FacetList>
+                  {agentCounts.map(([name, count]) => (
+                    <FacetItem
+                      key={name}
+                      count={count}
+                      pressed={agent === name}
+                      onClick={() => setParam('agent', agent === name ? '' : name)}
+                    >
+                      {name}
+                    </FacetItem>
+                  ))}
+                </FacetList>
+              </FilterSection>
             </div>
           </TabsPanel>
 
           <TabsPanel value="diagnostics">
             <div className={styles.asideStack} data-testid="activity-diagnostics-panel">
               {diagnostics.recurringProblems.length > 0 && (
-                <section className={styles.asideSection}>
-                  <div className={styles.asideSectionHead}>
-                    <span className={styles.asideSectionLabel}>
-                      {t('agents.activity.diagProblems')}
-                    </span>
-                  </div>
+                <FilterSection title={t('agents.activity.diagProblems')}>
                   <div className={styles.diagList}>
                     {diagnostics.recurringProblems.map((prob) => (
                       <button
@@ -399,16 +349,11 @@ export function ActivityAside(): ReactElement {
                       </button>
                     ))}
                   </div>
-                </section>
+                </FilterSection>
               )}
 
               {diagnostics.blindSpots.length > 0 && (
-                <section className={styles.asideSection}>
-                  <div className={styles.asideSectionHead}>
-                    <span className={styles.asideSectionLabel}>
-                      {t('agents.activity.diagBlindSpots')}
-                    </span>
-                  </div>
+                <FilterSection title={t('agents.activity.diagBlindSpots')}>
                   <div className={styles.diagList}>
                     {diagnostics.blindSpots.map((spot) => (
                       <button
@@ -431,16 +376,11 @@ export function ActivityAside(): ReactElement {
                       </button>
                     ))}
                   </div>
-                </section>
+                </FilterSection>
               )}
 
               {diagnostics.frequentQueries.length > 0 && (
-                <section className={styles.asideSection}>
-                  <div className={styles.asideSectionHead}>
-                    <span className={styles.asideSectionLabel}>
-                      {t('agents.activity.diagFrequent')}
-                    </span>
-                  </div>
+                <FilterSection title={t('agents.activity.diagFrequent')}>
                   <div className={styles.facetList}>
                     {diagnostics.frequentQueries.map((fq) => (
                       <button
@@ -456,7 +396,7 @@ export function ActivityAside(): ReactElement {
                       </button>
                     ))}
                   </div>
-                </section>
+                </FilterSection>
               )}
 
               {diagnostics.recurringProblems.length === 0 &&

@@ -112,7 +112,7 @@ export function WorkspaceLeftRail(): ReactElement {
             <AppShellRailItem
               asChild
               mode={mode}
-              icon={Settings}
+              leading={<Icon usage="slot" size="m" icon={Settings} />}
               label={t('shell.leftRail.settings')}
               active={onSettings}
               data-testid="rail-settings"
@@ -178,7 +178,7 @@ export function WorkspaceLeftRail(): ReactElement {
           <AppShellRailItem
             asChild
             mode={mode}
-            icon={LayoutGrid}
+            leading={<Icon usage="slot" size="m" icon={LayoutGrid} />}
             label={t('shell.leftRail.dashboard')}
             active={onHome}
             data-testid="rail-dashboard"
@@ -188,7 +188,7 @@ export function WorkspaceLeftRail(): ReactElement {
           <AppShellRailItem
             asChild
             mode={mode}
-            icon={Layers}
+            leading={<Icon usage="slot" size="m" icon={Layers} />}
             label={t('shell.leftRail.files')}
             active={onFiles}
             data-testid="rail-files"
@@ -198,7 +198,7 @@ export function WorkspaceLeftRail(): ReactElement {
           <AppShellRailItem
             asChild
             mode={mode}
-            icon={Star}
+            leading={<Icon usage="slot" size="m" icon={Star} />}
             label={t('shell.leftRail.favorites')}
             active={onFavorites}
             data-testid="rail-favorites"
@@ -208,7 +208,7 @@ export function WorkspaceLeftRail(): ReactElement {
           <AppShellRailItem
             asChild
             mode={mode}
-            icon={Bot}
+            leading={<Icon usage="slot" size="m" icon={Bot} />}
             label={t('shell.leftRail.agents')}
             active={onAgents}
             data-testid="rail-agents"
@@ -218,7 +218,7 @@ export function WorkspaceLeftRail(): ReactElement {
           <AppShellRailItem
             asChild
             mode={mode}
-            icon={Network}
+            leading={<Icon usage="slot" size="m" icon={Network} />}
             label={t('shell.leftRail.graph')}
             active={onGraph}
             data-testid="rail-graph"
@@ -227,7 +227,7 @@ export function WorkspaceLeftRail(): ReactElement {
           </AppShellRailItem>
           <AppShellRailItem
             mode={mode}
-            icon={Search}
+            leading={<Icon usage="slot" size="m" icon={Search} />}
             label={t('shell.leftRail.search')}
             shortcut="⌘P"
             onClick={openSpotlight}
@@ -236,7 +236,7 @@ export function WorkspaceLeftRail(): ReactElement {
           <AppShellRailItem
             asChild
             mode={mode}
-            icon={Trash2}
+            leading={<Icon usage="slot" size="m" icon={Trash2} />}
             label={t('shell.leftRail.trash')}
             active={onTrash}
             data-testid="rail-trash"

@@ -36,7 +36,7 @@
 }
 
 .item:hover {
-  background: var(--bg-surface-subtle);
+  background: var(--neutral-hover-bg);
 }
 
 .item[data-active] {

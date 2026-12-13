@@ -45,7 +45,7 @@ function resolveWikiNote(target: string, notes: readonly NoteSummary[]): NoteSum
   );
 }
 
-function CodeBlockFrame({
+export function CodeBlockFrame({
   language,
   code,
 }: {

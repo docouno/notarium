@@ -24,6 +24,7 @@
   "formatHeading": "Heading",
   "formatBullet": "Bullet list",
   "formatQuote": "Quote",
+  "slashEmpty": "No commands found",
   "slashTitle": "Insert block",
   "slashHeading2": "Heading 2",
   "slashHeading3": "Heading 3",

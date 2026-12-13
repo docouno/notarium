@@ -1,15 +1,17 @@
-import { useMemo, type ReactElement } from 'react';
+import { useRef, useMemo, type ReactElement } from 'react';
 import { useSearchParams } from 'react-router';
 import {
+  FilterSection,
+  FacetList,
+  FacetItem,
   AppShellAside,
   Button,
   Chip,
   Divider,
-  IconButton,
   Input,
   SegmentedControl,
 } from '@docouno/unica';
-import { Search, X } from 'lucide-react';
+import { Search } from 'lucide-react';
 import { useDataPort } from '../../data/ports.js';
 import type { AbilityKind } from '../../data/types.js';
 import { useI18n } from '../../i18n/index.js';
@@ -17,6 +19,7 @@ import { useWorkspace } from '../../shell/WorkspaceContext.js';
 import styles from './Abilities.module.css';
 
 export function AbilityLibraryAside({ kind }: { readonly kind: AbilityKind }): ReactElement {
+  const query = useRef<HTMLInputElement>(null);
   const { space, dataVersion } = useWorkspace();
   const port = useDataPort();
   const { t } = useI18n();
@@ -31,7 +34,9 @@ export function AbilityLibraryAside({ kind }: { readonly kind: AbilityKind }): R
   const projects = useMemo(() => {
     void dataVersion;
     const tree = port.getSpaceTree(space);
-    return (tree?.folders ?? []).filter((f) => f.isProject && f.projectSlug);
+    return (tree?.folders ?? []).flatMap(({ isProject, projectSlug, name }) =>
+      isProject && projectSlug ? [{ projectSlug, name }] : [],
+    );
   }, [dataVersion, port, space]);
 
   const allOfKind = useMemo(() => {
@@ -51,7 +56,7 @@ export function AbilityLibraryAside({ kind }: { readonly kind: AbilityKind }): R
   const projectCounts = useMemo(() => {
     const map = new Map<string, number>();
     for (const p of projects) {
-      const slug = p.projectSlug!;
+      const slug = p.projectSlug;
       const count = allOfKind.filter(
         (item) =>
           item.source === 'system' ||
@@ -92,7 +97,12 @@ export function AbilityLibraryAside({ kind }: { readonly kind: AbilityKind }): R
           <Button
             size="s"
             variant="ghost"
-            onClick={() => setSearchParams({}, { replace: true })}
+            onClick={(event) => {
+              if (!event.detail) {
+                query.current?.focus();
+              }
+              setSearchParams({}, { replace: true });
+            }}
             data-testid="ability-filters-reset"
           >
             {t('agents.abilities.resetFilters')}
@@ -103,6 +113,7 @@ export function AbilityLibraryAside({ kind }: { readonly kind: AbilityKind }): R
     >
       <div className={styles.asideStack}>
         <Input
+          ref={query}
           size="s"
           iconLeft={Search}
           clearable
@@ -116,19 +127,11 @@ export function AbilityLibraryAside({ kind }: { readonly kind: AbilityKind }): R
 
         <Divider />
 
-        <section className={styles.asideSection}>
-          <div className={styles.asideSectionHead}>
-            <span className={styles.asideSectionLabel}>{t('agents.abilities.filterSource')}</span>
-            {source !== 'all' && (
-              <IconButton
-                size="s"
-                variant="ghost"
-                icon={X}
-                aria-label={`${t('agents.abilities.resetFilters')}: ${t('agents.abilities.filterSource')}`}
-                onClick={() => setParam('source', 'all', 'all')}
-              />
-            )}
-          </div>
+        <FilterSection
+          title={t('agents.abilities.filterSource')}
+          clearLabel={`${t('agents.abilities.resetFilters')}: ${t('agents.abilities.filterSource')}`}
+          onClear={source !== 'all' ? () => setParam('source', 'all', 'all') : undefined}
+        >
           <div className={styles.chipCloud}>
             {(
               [
@@ -143,32 +146,22 @@ export function AbilityLibraryAside({ kind }: { readonly kind: AbilityKind }): R
                 checked={source === val}
                 onCheckedChange={(checked) => setParam('source', checked ? val : 'all', 'all')}
                 textValue={label}
+                count={count}
               >
-                <span className={styles.chipContent}>
-                  <span>{label}</span>
-                  <span className={styles.chipCount}>{count}</span>
-                </span>
+                {label}
               </Chip>
             ))}
           </div>
-        </section>
+        </FilterSection>
 
-        <section className={styles.asideSection}>
-          <div className={styles.asideSectionHead}>
-            <span className={styles.asideSectionLabel}>{t('agents.abilities.filterHome')}</span>
-            {home !== 'all' && (
-              <IconButton
-                size="s"
-                variant="ghost"
-                icon={X}
-                aria-label={`${t('agents.abilities.resetFilters')}: ${t('agents.abilities.filterHome')}`}
-                onClick={() => setParam('home', 'all', 'all')}
-              />
-            )}
-          </div>
+        <FilterSection
+          title={t('agents.abilities.filterHome')}
+          clearLabel={`${t('agents.abilities.resetFilters')}: ${t('agents.abilities.filterHome')}`}
+          onClear={home !== 'all' ? () => setParam('home', 'all', 'all') : undefined}
+        >
           <SegmentedControl
             size="s"
-            width="full"
+            width="auto"
             aria-label={t('agents.abilities.filterHome')}
             value={home}
             onValueChange={(next) => setParam('home', next, 'all')}
@@ -178,23 +171,15 @@ export function AbilityLibraryAside({ kind }: { readonly kind: AbilityKind }): R
               { value: 'space', label: t('agents.abilities.homeSpace') },
             ]}
           />
-        </section>
+        </FilterSection>
 
-        <section className={styles.asideSection}>
-          <div className={styles.asideSectionHead}>
-            <span className={styles.asideSectionLabel}>
-              {t('agents.abilities.filterAvailability')}
-            </span>
-            {availability !== 'any' && (
-              <IconButton
-                size="s"
-                variant="ghost"
-                icon={X}
-                aria-label={`${t('agents.abilities.resetFilters')}: ${t('agents.abilities.filterAvailability')}`}
-                onClick={() => setParam('availability', 'any', 'any')}
-              />
-            )}
-          </div>
+        <FilterSection
+          title={t('agents.abilities.filterAvailability')}
+          clearLabel={`${t('agents.abilities.resetFilters')}: ${t('agents.abilities.filterAvailability')}`}
+          onClear={
+            availability !== 'any' ? () => setParam('availability', 'any', 'any') : undefined
+          }
+        >
           <div className={styles.chipCloud}>
             {(
               [
@@ -215,47 +200,29 @@ export function AbilityLibraryAside({ kind }: { readonly kind: AbilityKind }): R
               </Chip>
             ))}
           </div>
-        </section>
+        </FilterSection>
 
         {projects.length > 0 && (
           <>
             <Divider />
-            <section className={styles.asideSection}>
-              <div className={styles.asideSectionHead}>
-                <span className={styles.asideSectionLabel}>
-                  {t('agents.abilities.filterProject')}
-                </span>
-                {project && (
-                  <IconButton
-                    size="s"
-                    variant="ghost"
-                    icon={X}
-                    aria-label={`${t('agents.abilities.resetFilters')}: ${t('agents.abilities.filterProject')}`}
-                    onClick={() => setParam('project', '')}
-                  />
-                )}
-              </div>
-              <div className={styles.facetList}>
-                {projects.map((p) => {
-                  const slug = p.projectSlug!;
-                  const active = project === slug;
-                  return (
-                    <button
-                      key={slug}
-                      type="button"
-                      className={styles.facetRow}
-                      aria-pressed={active}
-                      data-active={active ? 'true' : undefined}
-                      onClick={() => setParam('project', active ? '' : slug)}
-                      data-testid={`ability-filter-project-${slug}`}
-                    >
-                      <span className={styles.facetName}>{p.name}</span>
-                      <span className={styles.facetCount}>{projectCounts.get(slug) ?? 0}</span>
-                    </button>
-                  );
-                })}
-              </div>
-            </section>
+            <FilterSection
+              title={t('agents.abilities.filterProject')}
+              clearLabel={`${t('agents.abilities.resetFilters')}: ${t('agents.abilities.filterProject')}`}
+              onClear={project ? () => setParam('project', '') : undefined}
+            >
+              <FacetList>
+                {projects.map(({ name, projectSlug }) => (
+                  <FacetItem
+                    key={projectSlug}
+                    count={projectCounts.get(projectSlug) ?? 0}
+                    pressed={project === projectSlug}
+                    onClick={() => setParam('project', project === projectSlug ? '' : projectSlug)}
+                  >
+                    {name}
+                  </FacetItem>
+                ))}
+              </FacetList>
+            </FilterSection>
           </>
         )}
       </div>

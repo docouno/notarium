@@ -28,6 +28,7 @@
   "formatHeading": "Заголовок",
   "formatBullet": "Список",
   "formatQuote": "Цитата",
+  "slashEmpty": "Команды не найдены",
   "slashTitle": "Вставить блок",
   "slashHeading2": "Заголовок 2",
   "slashHeading3": "Заголовок 3",

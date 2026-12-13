@@ -18,7 +18,7 @@
   },
   "devDependencies": {
     "@docouno/env": "0.5.1",
-    "@docouno/unica": "file:../client/vendor/docouno-unica-0.1.0-dev.3fb07b1.tgz",
+    "@docouno/unica": "file:../client/vendor/docouno-unica-0.1.0-dev.336d4957abfb.tgz",
     "@testing-library/dom": "10.4.2",
     "@testing-library/react": "16.3.3",
     "@types/node": "24.19.2",

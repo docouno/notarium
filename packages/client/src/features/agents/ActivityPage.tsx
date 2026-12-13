@@ -1,18 +1,15 @@
-import { useMemo, useState, type ReactElement } from 'react';
-import { Link, useNavigate, useParams, useSearchParams } from 'react-router';
+import { ActivityRow } from './ActivityRow.js';
+import { useRef, useMemo, useState, type ReactElement } from 'react';
+import { Link, Navigate, useNavigate, useParams, useSearchParams } from 'react-router';
 import {
+  ActiveFilterBar,
   Badge,
   Button,
-  Card,
-  Collapsible,
-  CollapsibleContent,
-  CollapsibleTrigger,
   Empty,
   EmptyActions,
   EmptyDescription,
   EmptyMedia,
   EmptyTitle,
-  Icon,
   IconButton,
   Menu,
   MenuContent,
@@ -31,18 +28,7 @@ import {
   Title,
   useToast,
 } from '@docouno/unica';
-import {
-  Archive,
-  ChevronRight,
-  Clock,
-  Copy,
-  Download,
-  ExternalLink,
-  History,
-  MoreVertical,
-  Trash2,
-  X,
-} from 'lucide-react';
+import { Copy, Download, ExternalLink, History, MoreVertical, Trash2 } from 'lucide-react';
 import { activityEpisodeRoute, activityRoute } from '../../app/routePaths.js';
 import { useDataPort } from '../../data/ports.js';
 import type { AgentActivityEvent, AgentSessionRecord } from '../../data/types.js';
@@ -102,6 +88,11 @@ function filterEvents(
   });
 }
 
+function CountOfEvents({ count }: { count: number }) {
+  const { t } = useI18n();
+  return <bdi dir="auto">{t('agents.activity.eventCount', { count })}</bdi>;
+}
+
 function SessionEpisodeRow({
   session,
   events,
@@ -130,114 +121,99 @@ function SessionEpisodeRow({
   readonly onRequestDelete: (session: AgentSessionRecord) => void;
 }): ReactElement {
   const { bcp47, t } = useI18n();
-  const [open, setOpen] = useState(session.status === 'active');
 
-  const SessionIcon = session.status === 'archived' ? Archive : Clock;
-
+  const active = session.status === 'active';
+  const state = active
+    ? t('agents.activity.badgeActive')
+    : session.status === 'archived'
+      ? t('agents.activity.badgeArchived')
+      : t('agents.activity.recentSession');
+  const errors = events.filter((event) => event.outcome === 'error').length;
+  const recent = filtered
+    ? events.reduce(
+        (max, event) => (Date.parse(event.timestamp) > Date.parse(max) ? event.timestamp : max),
+        events[0]?.timestamp ?? session.updatedAt,
+      )
+    : session.updatedAt;
   return (
-    <Card
-      variant="outline"
-      size="s"
-      className={styles.episodeCard}
+    <ActivityRow
+      session
       data-testid={`activity-session-${session.id}`}
+      media={
+        <span
+          role="img"
+          className={styles.sessionState}
+          aria-hidden={session.status === 'archived' || undefined}
+          aria-label={state}
+          title={state}
+          data-active={active}
+        />
+      }
+      label={<bdi>{session.name}</bdi>}
+      supporting={
+        <span className={styles.context}>
+          <bdi>{session.agentName}</bdi>
+          {session.status === 'archived' && (
+            <Badge size="s">{t('agents.activity.badgeArchived')}</Badge>
+          )}
+          {session.automatic && <Badge size="s">{t('agents.activity.badgeAutomatic')}</Badge>}
+          {session.forkedFromId && <Badge size="s">{t('agents.activity.badgeFork')}</Badge>}
+        </span>
+      }
+      signal={
+        errors ? (
+          <Badge size="s" status="danger">
+            <bdi dir="auto">{t('agents.activity.errorCount', { count: errors })}</bdi>
+          </Badge>
+        ) : undefined
+      }
+      meta={<bdi dir="auto">{formatTimeAgo(recent, bcp47, t, nowMs)}</bdi>}
+      actions={
+        <Menu>
+          <MenuTrigger asChild>
+            <IconButton
+              size="s"
+              variant="ghost"
+              icon={MoreVertical}
+              tone="neutral"
+              aria-label={t('agents.activity.sessionActions', { name: session.name })}
+            />
+          </MenuTrigger>
+          <MenuContent align="end">
+            <MenuItem icon={ExternalLink} onClick={() => onOpenEpisode(session.id)}>
+              {t('agents.activity.actionOpenEpisode')}
+            </MenuItem>
+            <MenuItem icon={Copy} onClick={() => onCopyTrace(session, allSessionEvents)}>
+              {t('agents.activity.actionCopyTrace')}
+            </MenuItem>
+            <MenuItem icon={Download} onClick={() => onDownloadTrace(session, allSessionEvents)}>
+              {t('agents.activity.actionDownloadTrace')}
+            </MenuItem>
+            <MenuSeparator />
+            <MenuItem icon={Trash2} tone="danger" onClick={() => onRequestDelete(session)}>
+              {t('agents.activity.actionDeleteSession')}
+            </MenuItem>
+          </MenuContent>
+        </Menu>
+      }
     >
-      <Collapsible open={open} onOpenChange={setOpen}>
-        <div className={styles.episodeHead}>
-          <CollapsibleTrigger asChild>
-            <button type="button" className={styles.eventToggle}>
-              <Icon
-                icon={ChevronRight}
-                size="s"
-                usage="slot"
-                className={open ? styles.chevronOpen : styles.chevron}
-              />
-              {session.status === 'active' ? (
-                <span
-                  className={styles.activeDot}
-                  aria-label={t('agents.activity.badgeActive')}
-                  title={t('agents.activity.badgeActive')}
-                />
-              ) : (
-                <Icon icon={SessionIcon} size="s" color="muted" usage="slot" />
-              )}
-              <Text as="span" size="body-s" weight="semibold" truncate>
-                {session.name}
-              </Text>
-            </button>
-          </CollapsibleTrigger>
-
-          <div className={styles.eventMeta}>
-            {session.automatic && (
-              <Badge size="s" status="neutral">
-                {t('agents.activity.badgeAutomatic')}
-              </Badge>
-            )}
-            {session.forkedFromId && (
-              <Badge size="s" status="neutral">
-                {t('agents.activity.badgeFork')}
-              </Badge>
-            )}
-            {session.status === 'archived' && (
-              <Badge size="s" status="neutral">
-                {t('agents.activity.badgeArchived')}
-              </Badge>
-            )}
-            <Text as="span" size="caption-l" color="muted">
-              {t('agents.activity.episodeCounts', {
-                calls: filtered
-                  ? events.filter((e) => e.kind === 'call').length
-                  : session.callCount,
-                reads: filtered
-                  ? events.filter((e) => e.kind === 'audit').length
-                  : session.readCount,
-                writes: filtered
-                  ? events.filter((e) => e.kind === 'write').length
-                  : session.writeCount,
-              })}
-            </Text>
-            <Text as="span" size="caption-l" color="subtle" className={styles.tabular}>
-              {formatTimeAgo(session.updatedAt, bcp47, t, nowMs)}
-            </Text>
-            <Menu>
-              <MenuTrigger asChild>
-                <IconButton
-                  size="s"
-                  variant="ghost"
-                  icon={MoreVertical}
-                  aria-label={session.name}
-                />
-              </MenuTrigger>
-              <MenuContent align="end">
-                <MenuItem icon={ExternalLink} onClick={() => onOpenEpisode(session.id)}>
-                  {t('agents.activity.actionOpenEpisode')}
-                </MenuItem>
-                <MenuItem icon={Copy} onClick={() => onCopyTrace(session, allSessionEvents)}>
-                  {t('agents.activity.actionCopyTrace')}
-                </MenuItem>
-                <MenuItem
-                  icon={Download}
-                  onClick={() => onDownloadTrace(session, allSessionEvents)}
-                >
-                  {t('agents.activity.actionDownloadTrace')}
-                </MenuItem>
-                <MenuSeparator />
-                <MenuItem icon={Trash2} tone="danger" onClick={() => onRequestDelete(session)}>
-                  {t('agents.activity.actionDeleteSession')}
-                </MenuItem>
-              </MenuContent>
-            </Menu>
-          </div>
-        </div>
-
-        <CollapsibleContent>
-          <div className={styles.episodeTimeline}>
-            {events.map((ev) => (
-              <ActivityEventRow key={ev.id} event={ev} showSessionLink={false} nested />
-            ))}
-          </div>
-        </CollapsibleContent>
-      </Collapsible>
-    </Card>
+      {events.length ? (
+        <ul className={styles.branch} role="list" aria-label={session.name}>
+          {events.map((ev) => (
+            <ActivityEventRow
+              key={ev.id}
+              event={ev}
+              showSessionLink={false}
+              parentAgent={session.agentName}
+            />
+          ))}
+        </ul>
+      ) : (
+        <Text as="p" size="body-xs" color="muted">
+          {t('agents.activity.emptyTitle')}
+        </Text>
+      )}
+    </ActivityRow>
   );
 }
 
@@ -255,7 +231,10 @@ export function ActivityPage(): ReactElement {
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
 
-  const group = searchParams.get('group') === 'session' ? 'session' : 'none';
+  const selected = searchParams.get('group');
+  const group = selected === 'session' || selected === 'outside' ? selected : 'none';
+
+  const outsideLabel = t('agents.activity.noSession');
   const outcome = searchParams.get('outcome') ?? 'all';
   const show = searchParams.get('show') ?? 'all';
   const tool = searchParams.get('tool') ?? '';
@@ -306,8 +285,9 @@ export function ActivityPage(): ReactElement {
     setSearchParams(
       (prev) => {
         const next = new URLSearchParams();
-        if (prev.get('group') === 'session') {
-          next.set('group', 'session');
+        const group = prev.get('group');
+        if (group === 'session' || group === 'outside') {
+          next.set('group', group);
         }
         return next;
       },
@@ -315,6 +295,7 @@ export function ActivityPage(): ReactElement {
     );
   };
 
+  const resultRef = useRef<HTMLHeadingElement>(null);
   const activeFilterPills: ActiveFilterPill[] = [];
   if (outcome !== 'all') {
     activeFilterPills.push({
@@ -427,20 +408,48 @@ export function ActivityPage(): ReactElement {
   const hasFilters = activeFilterPills.length > 0;
   const nowMs = port.nowMs();
   const visibleSessions = useMemo(() => {
+    if (group !== 'session') {
+      return [];
+    }
+    function bySession(rows: readonly AgentActivityEvent[]) {
+      const groups = new Map<string, AgentActivityEvent[]>();
+      for (const row of rows) {
+        if (!row.sessionId) {
+          continue;
+        }
+        const batch = groups.get(row.sessionId);
+        if (batch) {
+          batch.push(row);
+        } else {
+          groups.set(row.sessionId, [row]);
+        }
+      }
+      return groups;
+    }
+    const visible = bySession(filteredEvents);
+    const complete = hasFilters ? bySession(allEvents) : visible;
     const entries = sessions.map((session) => ({
       session,
-      events: filteredEvents.filter((ev) => ev.sessionId === session.id),
-      allSessionEvents: allEvents.filter((ev) => ev.sessionId === session.id),
+      events: visible.get(session.id) ?? [],
+      allSessionEvents: complete.get(session.id) ?? [],
     }));
     return hasFilters ? entries.filter((entry) => entry.events.length > 0) : entries;
-  }, [allEvents, filteredEvents, hasFilters, sessions]);
+  }, [allEvents, filteredEvents, hasFilters, sessions, group]);
 
+  const shownEvents = group === 'outside' ? outsideEvents : filteredEvents;
+  const empty = group === 'session' ? visibleSessions.length === 0 : shownEvents.length === 0;
+  const emptyTitle =
+    group === 'session'
+      ? t('agents.activity.noSessionsFound')
+      : group === 'outside'
+        ? t('agents.activity.emptyOutside')
+        : t('agents.activity.emptyTitle');
   return (
     <AgentsLayout>
       <div className={styles.page} data-testid="activity-page">
         <div className={styles.pageHead}>
           <div className={styles.pageHeadCopy}>
-            <Title as="h1" size="heading-l">
+            <Title as="h1" tabIndex={-1} ref={resultRef} size="heading-l">
               {t('agents.activity.title')}
             </Title>
             <Text as="p" size="body-s" color="secondary">
@@ -458,47 +467,56 @@ export function ActivityPage(): ReactElement {
             items={[
               { value: 'none', label: t('agents.activity.groupNone') },
               { value: 'session', label: t('agents.activity.groupSession') },
+              { value: 'outside', label: outsideLabel },
             ]}
           />
 
-          {hasFilters && (
-            <div className={styles.activeFilters} data-testid="activity-active-filters">
-              {activeFilterPills.map((pill) => (
-                <button
-                  key={pill.key}
-                  type="button"
-                  className={styles.filterPill}
-                  aria-label={`${t('agents.abilities.resetFilters')}: ${pill.label}`}
-                  onClick={pill.onRemove}
-                  data-testid={`activity-filter-pill-${pill.key}`}
-                >
-                  <span>{pill.label}</span>
-                  <Icon icon={X} size="s" usage="slot" />
-                </button>
-              ))}
-              <Button size="s" variant="ghost" onClick={clearFiltersOnly}>
-                {t('agents.abilities.clearFilters')}
-              </Button>
-            </div>
-          )}
+          <ActiveFilterBar
+            groupLabel={t('feed.filters.heading')}
+            data-testid="activity-active-filters"
+            emptyFocusRef={resultRef}
+            items={activeFilterPills.map(({ key, label }) => ({
+              id: key,
+              label,
+              removeLabel: t('agents.abilities.resetFilters') + ' ' + label,
+            }))}
+            onRemove={(id) => activeFilterPills.find((p) => p.key === id)?.onRemove()}
+            onClear={clearFiltersOnly}
+            clearLabel={t('agents.abilities.clearFilters')}
+          />
         </div>
 
-        {group === 'session' ? (
-          visibleSessions.length === 0 && outsideEvents.length === 0 ? (
-            <Empty size="m" data-testid="activity-empty">
-              <EmptyMedia icon={History} color="muted" />
-              <EmptyTitle>{t('agents.activity.emptyTitle')}</EmptyTitle>
-              <EmptyDescription>{t('agents.activity.emptyBody')}</EmptyDescription>
-              {hasFilters && (
-                <EmptyActions>
-                  <Button size="s" variant="secondary" onClick={clearFiltersOnly}>
-                    {t('agents.abilities.clearFilters')}
-                  </Button>
-                </EmptyActions>
-              )}
-            </Empty>
-          ) : (
-            <div className={styles.sessionList} data-testid="activity-sessions-list">
+        {empty ? (
+          <Empty size="m" data-testid="activity-empty">
+            <EmptyMedia icon={History} color="muted" />
+            <EmptyTitle>{emptyTitle}</EmptyTitle>
+            {hasFilters && (
+              <EmptyDescription>{t('agents.activity.adjustFilters')}</EmptyDescription>
+            )}
+            {hasFilters && (
+              <EmptyActions>
+                <Button
+                  size="s"
+                  variant="secondary"
+                  onClick={(event) => {
+                    if (!event.detail) {
+                      resultRef.current?.focus();
+                    }
+                    clearFiltersOnly();
+                  }}
+                >
+                  {t('agents.abilities.clearFilters')}
+                </Button>
+              </EmptyActions>
+            )}
+          </Empty>
+        ) : group === 'session' ? (
+          <div className={styles.sessionList} data-testid="activity-sessions-list">
+            <ul
+              aria-label={t('agents.activity.groupSession')}
+              className={styles.records}
+              role="list"
+            >
               {visibleSessions.map(({ session, events, allSessionEvents }) => (
                 <SessionEpisodeRow
                   key={session.id}
@@ -515,49 +533,27 @@ export function ActivityPage(): ReactElement {
                   onRequestDelete={setDeleteTarget}
                 />
               ))}
-
-              {outsideEvents.length > 0 && (
-                <Link
-                  to={activityEpisodeRoute('outside')}
-                  className={styles.outsideRow}
-                  data-testid="activity-outside-row"
-                >
-                  <div className={styles.writeMain}>
-                    <Icon icon={History} size="s" color="muted" usage="slot" />
-                    <Text as="span" size="body-s" color="secondary">
-                      {t('agents.activity.outsideSessions')}
-                    </Text>
-                  </div>
-                  <Text as="span" size="caption-l" color="subtle" className={styles.tabular}>
-                    {outsideEvents.length}
-                  </Text>
-                </Link>
-              )}
-            </div>
-          )
-        ) : filteredEvents.length === 0 ? (
-          <Empty size="m" data-testid="activity-empty">
-            <EmptyMedia icon={History} color="muted" />
-            <EmptyTitle>{t('agents.activity.emptyTitle')}</EmptyTitle>
-            <EmptyDescription>{t('agents.activity.emptyBody')}</EmptyDescription>
-            {hasFilters && (
-              <EmptyActions>
-                <Button size="s" variant="secondary" onClick={clearFiltersOnly}>
-                  {t('agents.abilities.clearFilters')}
-                </Button>
-              </EmptyActions>
-            )}
-          </Empty>
+            </ul>
+          </div>
         ) : (
-          <div className={styles.streamFrame} data-testid="activity-flat-timeline">
-            {filteredEvents.map((ev) => (
+          <ul
+            key={group}
+            aria-label={group === 'outside' ? outsideLabel : t('agents.activity.groupNone')}
+            className={styles.records}
+            role="list"
+            data-testid={
+              group === 'outside' ? 'activity-outside-timeline' : 'activity-flat-timeline'
+            }
+          >
+            {shownEvents.map((ev) => (
               <ActivityEventRow
                 key={ev.id}
                 event={ev}
+                showSessionLink={group !== 'outside'}
                 sessionName={ev.sessionId ? sessionMap.get(ev.sessionId) : undefined}
               />
             ))}
-          </div>
+          </ul>
         )}
       </div>
 
@@ -609,28 +605,37 @@ export function ActivityPage(): ReactElement {
 
 export function ActivityEpisodePage(): ReactElement {
   const { sessionId = '' } = useParams<{ sessionId: string }>();
+  const [params] = useSearchParams();
+  if (sessionId === 'outside') {
+    const next = new URLSearchParams(params);
+    next.set('group', 'outside');
+    return <Navigate replace to={activityRoute() + '?' + next.toString()} />;
+  }
+  return <SessionDetail sessionId={sessionId} />;
+}
+
+function SessionDetail({ sessionId }: { sessionId: string }): ReactElement {
   const { dataVersion } = useWorkspace();
   const port = useDataPort();
   const { t } = useI18n();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
 
-  const isOutside = sessionId === 'outside';
   const show = searchParams.get('show') ?? 'all';
 
   const session = useMemo(() => {
     void dataVersion;
-    return isOutside ? null : port.getAgentSession(sessionId);
-  }, [dataVersion, isOutside, port, sessionId]);
+    return port.getAgentSession(sessionId);
+  }, [dataVersion, port, sessionId]);
 
   const rawEvents = useMemo(() => {
     void dataVersion;
-    return port.listAgentEvents(isOutside ? 'outside' : sessionId);
-  }, [dataVersion, isOutside, port, sessionId]);
+    return port.listAgentEvents(sessionId);
+  }, [dataVersion, port, sessionId]);
 
   const events = useMemo(() => filterEvents(rawEvents, searchParams), [rawEvents, searchParams]);
 
-  if (!isOutside && !session) {
+  if (!session) {
     return (
       <AgentsLayout>
         <Empty size="m" data-testid="activity-episode-not-found">
@@ -658,12 +663,10 @@ export function ActivityEpisodePage(): ReactElement {
       <div className={styles.page} data-testid="activity-episode-page">
         <div className={styles.episodeHeaderBlock}>
           <Text as="span" size="caption-l" color="muted" className={styles.eyebrow}>
-            {isOutside
-              ? t('agents.activity.episodeEyebrowOutside')
-              : t('agents.activity.episodeEyebrowSession')}
+            {t('agents.activity.episodeEyebrowSession')}
           </Text>
           <div className={styles.episodeTitleRow}>
-            {session?.status === 'active' && (
+            {session.status === 'active' && (
               <span
                 className={styles.activeDot}
                 aria-label={t('agents.activity.badgeActive')}
@@ -671,9 +674,9 @@ export function ActivityEpisodePage(): ReactElement {
               />
             )}
             <Title as="h1" size="heading-l">
-              {isOutside ? t('agents.activity.outsideSessions') : session!.name}
+              {session.name}
             </Title>
-            {session?.automatic && (
+            {session.automatic && (
               <Badge size="s" status="neutral">
                 {t('agents.activity.badgeAutomatic')}
               </Badge>
@@ -682,11 +685,7 @@ export function ActivityEpisodePage(): ReactElement {
           {session && (
             <div className={styles.episodeSubRow}>
               <Text as="span" size="caption-l" color="secondary">
-                {t('agents.activity.episodeCounts', {
-                  calls: session.callCount,
-                  reads: session.readCount,
-                  writes: session.writeCount,
-                })}
+                <bdi>{session.agentName}</bdi>
               </Text>
               {session.forkedFromId && session.forkedFromName && (
                 <Link
@@ -713,6 +712,10 @@ export function ActivityEpisodePage(): ReactElement {
                     params.delete('show');
                   } else {
                     params.set('show', next);
+                    if (next === 'mutations') {
+                      params.delete('retrieval');
+                      params.delete('q');
+                    }
                   }
                   return params;
                 },
@@ -726,7 +729,7 @@ export function ActivityEpisodePage(): ReactElement {
             ]}
           />
           <Text as="span" size="caption-l" color="muted" className={styles.tabular}>
-            {events.length}
+            <CountOfEvents count={events.length} />
           </Text>
         </div>
 
@@ -737,11 +740,16 @@ export function ActivityEpisodePage(): ReactElement {
             <EmptyDescription>{t('agents.activity.emptyBody')}</EmptyDescription>
           </Empty>
         ) : (
-          <div className={styles.streamFrame}>
+          <ul aria-label={t('agents.activity.title')} className={styles.records} role="list">
             {events.map((ev) => (
-              <ActivityEventRow key={ev.id} event={ev} showSessionLink={false} />
+              <ActivityEventRow
+                key={ev.id}
+                event={ev}
+                showSessionLink={false}
+                parentAgent={session.agentName}
+              />
             ))}
-          </div>
+          </ul>
         )}
       </div>
     </AgentsLayout>

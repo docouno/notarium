@@ -33,6 +33,7 @@ export interface EditorMessages {
   readonly formatBullet: string;
   readonly formatQuote: string;
   readonly slashTitle: string;
+  readonly slashEmpty: string;
   readonly slashHeading2: string;
   readonly slashHeading3: string;
   readonly slashBullet: string;
@@ -89,6 +90,7 @@ export const DEFAULT_EDITOR_MESSAGES: EditorMessages = {
   formatBullet: 'Bullet list',
   formatQuote: 'Quote',
   slashTitle: 'Insert block',
+  slashEmpty: 'No commands found',
   slashHeading2: 'Heading 2',
   slashHeading3: 'Heading 3',
   slashBullet: 'Bullet list',

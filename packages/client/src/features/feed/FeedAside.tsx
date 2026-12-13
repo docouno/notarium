@@ -1,6 +1,9 @@
-import { useMemo, useState, type ReactElement } from 'react';
+import { useRef, useMemo, useState, type ReactElement } from 'react';
 import {
+  FilterSection,
+  StatTile,
   AppShellAside,
+  type AppShellPresentation,
   Button,
   Checkbox,
   Chip,
@@ -9,7 +12,6 @@ import {
   DateRangePicker,
   Divider,
   Icon,
-  IconButton,
   Input,
   MenuContent,
   MenuItem,
@@ -69,7 +71,7 @@ function buildTagTree(entries: readonly TagFacetEntry[]): readonly TagTreeNode[]
 }
 
 const TAG_SEARCH_THRESHOLD = 12;
-const TAG_DEFAULT_TOP_N = 16;
+const TAG_DEFAULT_TOP_N = 6;
 
 function FolderFacetRows({
   nodes,
@@ -136,7 +138,12 @@ function FolderFacetRows({
                       onCheckedChange={() => toggleFolder(node.path)}
                     />
                   </div>
-                  <span className={styles.folderCount}>{node.count}</span>
+                  <span
+                    className={styles.folderCount}
+                    style={{ fontSize: 'var(--text-size-caption-l)', color: 'var(--fg-muted)' }}
+                  >
+                    {node.count}
+                  </span>
                 </div>
               </ContextMenuTrigger>
               <MenuContent>
@@ -173,6 +180,7 @@ function FolderFacetRows({
 }
 
 export function FeedAside(): ReactElement {
+  const [mode, setMode] = useState<AppShellPresentation | null>(null);
   const {
     sort,
     stats,
@@ -204,7 +212,14 @@ export function FeedAside(): ReactElement {
   const [expandedFolders, setExpandedFolders] = useState<Set<string>>(
     () => new Set(['architecture']),
   );
-  const [expandedTags, setExpandedTags] = useState<Set<string>>(() => new Set());
+  const [expandedTags, setExpandedTags] = useState<Set<string>>(
+    () =>
+      new Set(
+        [...selectedTags].filter((t) => t.includes('/')).map((t) => t.slice(0, t.indexOf('/'))),
+      ),
+  );
+  const query = useRef<HTMLInputElement>(null);
+  const [focusedTag, setFocusedTag] = useState<string | null>(null);
   const [tagQuery, setTagQuery] = useState('');
   const [showAllTags, setShowAllTags] = useState(false);
 
@@ -252,7 +267,14 @@ export function FeedAside(): ReactElement {
       .sort((a, b) => b.count - a.count || a.tag.localeCompare(b.tag));
   }, [tagFacet, trimmedTagQuery]);
 
-  const visibleTagRoots = showAllTags ? tagTree : tagTree.slice(0, TAG_DEFAULT_TOP_N);
+  const visibleTagRoots = showAllTags
+    ? tagTree
+    : tagTree.filter(
+        (node, i) =>
+          i < TAG_DEFAULT_TOP_N ||
+          node.tag === focusedTag ||
+          [...selectedTags].some((t) => t === node.tag || t.startsWith(node.tag + '/')),
+      );
   const dateRangeValue =
     dateFrom && dateTo
       ? ([dateFrom, dateTo] as const)
@@ -269,37 +291,39 @@ export function FeedAside(): ReactElement {
 
   return (
     <AppShellAside
+      onPresentationChange={setMode}
       floatingHeader
       title={t('feed.filters.heading')}
       actions={
-        hasActiveFilters ? (
-          <Button size="s" variant="ghost" onClick={clearAllFilters} data-testid="feed-reset-all">
+        mode === 'drawer-open' && hasActiveFilters ? (
+          <Button
+            size="s"
+            variant="ghost"
+            onClick={(event) => {
+              if (!event.detail) {
+                query.current?.focus();
+              }
+              clearAllFilters();
+            }}
+            data-testid="feed-reset-all"
+          >
             {t('feed.filters.resetAll')}
           </Button>
         ) : undefined
       }
       data-testid="feed-aside"
     >
-      <div className={styles.stack}>
+      <div className={styles.stack} style={{ gap: 12 }}>
         <div className={styles.statsGrid} data-testid="feed-stats">
-          <div className={styles.statTile}>
-            <span className={styles.statNumber}>
-              {shownNotesCount}
-              {hasActiveFilters && shownNotesCount !== stats.total && (
-                <span className={styles.statOf}>/{stats.total}</span>
-              )}
-            </span>
-            <span className={styles.statLabel}>
-              {t('feed.filters.statsNotes', { count: shownNotesCount })}
-            </span>
-          </div>
-          <div className={styles.statTile}>
-            <span className={styles.statNumber}>{stats.week}</span>
-            <span className={styles.statLabel}>{t('feed.filters.statsWeek')}</span>
-          </div>
+          <StatTile
+            value={shownNotesCount}
+            total={shownNotesCount === stats.total ? undefined : stats.total}
+            label={t('feed.filters.statsNotes', { count: shownNotesCount })}
+          />
+          <StatTile value={stats.week} label={t('feed.filters.statsWeek')} />
         </div>
-
         <Input
+          ref={query}
           size="s"
           iconLeft={Search}
           clearable
@@ -313,20 +337,12 @@ export function FeedAside(): ReactElement {
 
         <Divider />
 
-        <section className={styles.section} data-testid="feed-folder-filter">
-          <div className={styles.sectionHead}>
-            <span className={styles.sectionLabel}>{t('feed.filters.foldersHeading')}</span>
-            {selectedFolders.size > 0 && (
-              <IconButton
-                size="s"
-                variant="ghost"
-                icon={X}
-                aria-label={t('feed.filters.foldersClear')}
-                onClick={resetFolders}
-                data-testid="feed-folder-filter-reset"
-              />
-            )}
-          </div>
+        <FilterSection
+          data-testid="feed-folder-filter"
+          title={t('feed.filters.foldersHeading')}
+          clearLabel={t('feed.filters.foldersClear')}
+          onClear={selectedFolders.size > 0 ? resetFolders : undefined}
+        >
           <div className={styles.folderList}>
             <FolderFacetRows
               nodes={folderTree}
@@ -335,26 +351,17 @@ export function FeedAside(): ReactElement {
               onToggleExpand={toggleFolderExpand}
             />
           </div>
-        </section>
+        </FilterSection>
 
         {tagTree.length > 0 && (
           <>
             <Divider />
-            <section className={styles.section} data-testid="feed-tag-filter">
-              <div className={styles.sectionHead}>
-                <span className={styles.sectionLabel}>{t('feed.filters.tagsHeading')}</span>
-                {selectedTags.size > 0 && (
-                  <IconButton
-                    size="s"
-                    variant="ghost"
-                    icon={X}
-                    aria-label={t('feed.filters.tagsClear')}
-                    onClick={clearTags}
-                    data-testid="feed-tag-filter-reset"
-                  />
-                )}
-              </div>
-
+            <FilterSection
+              data-testid="feed-tag-filter"
+              title={t('feed.filters.tagsHeading')}
+              clearLabel={t('feed.filters.tagsClear')}
+              onClear={selectedTags.size > 0 ? clearTags : undefined}
+            >
               {tagFacet.length > TAG_SEARCH_THRESHOLD && (
                 <Input
                   size="s"
@@ -368,7 +375,7 @@ export function FeedAside(): ReactElement {
                 />
               )}
 
-              <div className={styles.chipCloud}>
+              <div className={styles.chipCloud} style={{ columnGap: 8 }}>
                 {trimmedTagQuery
                   ? matchingTags.map((entry) => (
                       <Chip
@@ -377,22 +384,23 @@ export function FeedAside(): ReactElement {
                         checked={selectedTags.has(entry.tag)}
                         onCheckedChange={() => toggleTag(entry.tag)}
                         textValue={entry.tag}
+                        count={entry.count}
                       >
-                        <span className={styles.chipContent}>
-                          <span>#{entry.tag}</span>
-                          <span className={styles.chipCount}>{entry.count}</span>
-                        </span>
+                        #{entry.tag}
                       </Chip>
                     ))
                   : visibleTagRoots.map((node) => {
                       const hasKids = node.children.length > 0;
-                      const isOpen =
-                        expandedTags.has(node.tag) ||
-                        [...selectedTags].some((sel) => sel.startsWith(`${node.tag}/`));
-
+                      const isOpen = expandedTags.has(node.tag);
                       return (
                         <div
                           key={node.tag}
+                          onFocus={() => setFocusedTag(node.tag)}
+                          onBlur={(event) => {
+                            if (!event.currentTarget.contains(event.relatedTarget)) {
+                              setFocusedTag(null);
+                            }
+                          }}
                           className={hasKids && isOpen ? undefined : styles.tagChipWrap}
                           style={hasKids && isOpen ? { inlineSize: '100%' } : undefined}
                         >
@@ -401,32 +409,22 @@ export function FeedAside(): ReactElement {
                               size="s"
                               checked={selectedTags.has(node.tag)}
                               onCheckedChange={() => toggleTag(node.tag)}
+                              disclosure={
+                                hasKids
+                                  ? {
+                                      label: isOpen
+                                        ? t('feed.filters.tagsCollapse', { tag: node.label })
+                                        : t('feed.filters.tagsExpand', { tag: node.label }),
+                                      expanded: isOpen,
+                                      onExpandedChange: () => toggleTagExpand(node.tag),
+                                    }
+                                  : undefined
+                              }
                               textValue={node.label}
+                              count={node.count}
                             >
-                              <span className={styles.chipContent}>
-                                <span>#{node.label}</span>
-                                <span className={styles.chipCount}>{node.count}</span>
-                              </span>
+                              #{node.label}
                             </Chip>
-                            {hasKids && (
-                              <button
-                                type="button"
-                                className={styles.tagExpandBtn}
-                                aria-expanded={isOpen}
-                                aria-label={
-                                  isOpen
-                                    ? t('feed.filters.tagsCollapse', { tag: node.label })
-                                    : t('feed.filters.tagsExpand', { tag: node.label })
-                                }
-                                onClick={() => toggleTagExpand(node.tag)}
-                              >
-                                <Icon
-                                  icon={isOpen ? ChevronDown : ChevronRight}
-                                  size="s"
-                                  usage="slot"
-                                />
-                              </button>
-                            )}
                           </span>
 
                           {hasKids && isOpen && (
@@ -438,11 +436,9 @@ export function FeedAside(): ReactElement {
                                   checked={selectedTags.has(child.tag)}
                                   onCheckedChange={() => toggleTag(child.tag)}
                                   textValue={child.label}
+                                  count={child.count}
                                 >
-                                  <span className={styles.chipContent}>
-                                    <span>#{child.label}</span>
-                                    <span className={styles.chipCount}>{child.count}</span>
-                                  </span>
+                                  #{child.label}
                                 </Chip>
                               ))}
                             </div>
@@ -453,45 +449,42 @@ export function FeedAside(): ReactElement {
               </div>
 
               {!trimmedTagQuery && tagTree.length > TAG_DEFAULT_TOP_N && (
-                <Button size="s" variant="ghost" onClick={() => setShowAllTags((open) => !open)}>
+                <Button
+                  style={{ justifySelf: 'start' }}
+                  size="s"
+                  variant="ghost"
+                  onClick={() => setShowAllTags((open) => !open)}
+                >
                   {showAllTags
                     ? t('feed.filters.tagsShowLess')
                     : t('feed.filters.tagsShowMore', { count: tagTree.length })}
                 </Button>
               )}
-            </section>
+            </FilterSection>
           </>
         )}
 
         {fieldFacet.length > 0 && (
           <>
             <Divider />
-            <div className={styles.stack} data-testid="feed-field-filter">
+            <div className={styles.stack} style={{ gap: 12 }} data-testid="feed-field-filter">
               {fieldFacet.map((facet) => {
                 const declaration = declarationMap.get(facet.key);
                 const label = declaration?.label ?? facet.key;
                 const active = isFieldActive(facet.key);
                 return (
-                  <section key={facet.key} className={styles.section}>
-                    <div className={styles.sectionHead}>
-                      <span className={styles.sectionLabel}>{label}</span>
-                      {active && (
-                        <IconButton
-                          size="s"
-                          variant="ghost"
-                          icon={X}
-                          aria-label={t('feed.filters.fieldClear', { field: label })}
-                          onClick={() => clearField(facet.key)}
-                          data-testid={`feed-field-filter-${facet.key}-reset`}
-                        />
-                      )}
-                    </div>
+                  <FilterSection
+                    key={facet.key}
+                    title={label}
+                    clearLabel={t('feed.filters.fieldClear', { field: label })}
+                    onClear={active ? () => clearField(facet.key) : undefined}
+                  >
                     {facet.values.length === 0 ? (
                       <Text size="caption-l" color="muted">
                         {t('feed.filters.fieldEmpty')}
                       </Text>
                     ) : (
-                      <div className={styles.chipCloud}>
+                      <div className={styles.chipCloud} style={{ columnGap: 8 }}>
                         {facet.values.map((entry) => (
                           <Chip
                             key={entry.value}
@@ -499,16 +492,14 @@ export function FeedAside(): ReactElement {
                             checked={isFieldSelected(facet.key, entry.value)}
                             onCheckedChange={() => toggleField(facet.key, entry.value)}
                             textValue={entry.value}
+                            count={entry.count}
                           >
-                            <span className={styles.chipContent}>
-                              <span>{entry.value}</span>
-                              <span className={styles.chipCount}>{entry.count}</span>
-                            </span>
+                            {entry.value}
                           </Chip>
                         ))}
                       </div>
                     )}
-                  </section>
+                  </FilterSection>
                 );
               })}
             </div>
@@ -517,10 +508,12 @@ export function FeedAside(): ReactElement {
 
         <Divider />
 
-        <section className={styles.section} data-testid="feed-date-filter">
-          <div className={styles.sectionHead}>
-            <span className={styles.sectionLabel}>{dateTitle}</span>
-          </div>
+        <FilterSection
+          data-testid="feed-date-filter"
+          title={dateTitle}
+          onClear={dateFrom || dateTo ? clearDateRange : undefined}
+          clearLabel={t('feed.filters.dateClear')}
+        >
           <DateRangePicker
             size="s"
             clearable
@@ -536,7 +529,7 @@ export function FeedAside(): ReactElement {
             }}
             data-testid="feed-date-range"
           />
-        </section>
+        </FilterSection>
       </div>
     </AppShellAside>
   );

@@ -79,6 +79,20 @@ describe('markdownText utilities', () => {
 });
 
 describe('MarkdownEditor', () => {
+  it('dismisses an empty command search before cancelling the editor', () => {
+    const onCancel = vi.fn();
+    render(<ControlledHarness initialValue="" onCancel={onCancel} />);
+    const field = screen.getByTestId('note-editor-textarea');
+    fireEvent.change(field, { target: { value: '/xyz', selectionStart: 4, selectionEnd: 4 } });
+    expect(screen.getByText('No commands found')).toBeTruthy();
+    expect(field.hasAttribute('aria-activedescendant')).toBe(false);
+    fireEvent.keyDown(field, { key: 'Escape' });
+    expect(screen.queryByTestId('editor-slash-menu')).toBeNull();
+    expect(onCancel).not.toHaveBeenCalled();
+    fireEvent.keyDown(field, { key: 'Escape' });
+    expect(onCancel).toHaveBeenCalledTimes(1);
+  });
+
   it('supports slash menu via keyboard and click with valid ARIA listbox semantics', () => {
     render(<ControlledHarness initialValue="" />);
     const textarea = screen.getByTestId<HTMLTextAreaElement>('note-editor-textarea');
@@ -86,7 +100,9 @@ describe('MarkdownEditor', () => {
 
     fireEvent.change(textarea, { target: { value: '/cal', selectionStart: 4, selectionEnd: 4 } });
     const menu = screen.getByTestId('editor-slash-menu');
-    expect(menu).toBeTruthy();
+    expect(menu.getAttribute('popover')).toBe('manual');
+    expect(menu.getAttribute('data-surface')).toBe('overlay');
+    expect(menu.getAttribute('data-unica-scrollbar')).toBe('always');
     expect(textarea.hasAttribute('aria-expanded')).toBe(false);
     const listboxId = textarea.getAttribute('aria-controls');
     expect(listboxId).toBeTruthy();
