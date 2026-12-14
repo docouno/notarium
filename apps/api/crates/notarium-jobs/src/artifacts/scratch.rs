@@ -280,6 +280,16 @@ pub(super) fn archive_dir_builder() -> DirBuilder {
     builder
 }
 
+#[cfg(unix)]
+pub(super) fn sync_dir(dir: &Dir) -> std::io::Result<()> {
+    dir.open(".")?.sync_all()
+}
+
+#[cfg(not(unix))]
+pub(super) fn sync_dir(_dir: &Dir) -> std::io::Result<()> {
+    Ok(())
+}
+
 pub(crate) fn child_dir(parent: &Dir, name: &str, private: bool) -> Result<Dir, PortError> {
     let builder = if private {
         archive_dir_builder()
@@ -288,10 +298,7 @@ pub(crate) fn child_dir(parent: &Dir, name: &str, private: bool) -> Result<Dir, 
     };
     match parent.create_dir_with(name, &builder) {
         Ok(()) => {
-            parent
-                .open(".")
-                .and_then(|dir| dir.sync_all())
-                .map_err(storage_io)?;
+            sync_dir(parent).map_err(storage_io)?;
         }
         Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
         Err(error) => return Err(storage_io(error)),

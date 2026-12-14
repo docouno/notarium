@@ -3377,3 +3377,224 @@ async fn resumed_import_skips_source_zip_materialization_when_plan_is_pinned() {
     control.close().await;
     runtime.shutdown().await.unwrap();
 }
+
+#[test]
+fn single_blocking_thread_export_completes_with_notes_and_out_of_line_chat_blobs() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let root = FixtureRoot(DataRoot::new(std::env::temp_dir().join(format!(
+            "notarium-export-1thread-{}",
+            codec::new_prefixed_hex_id("jobs-").unwrap()
+        ))));
+        std::fs::create_dir_all(root.0.root().join("v1")).unwrap();
+        let installation = InstallationId::from_bytes([0x66; 16]);
+        let control = ControlStore::sqlite(&root.0).await.unwrap();
+        rusqlite::Connection::open(root.0.control())
+            .unwrap()
+            .execute(
+                "INSERT INTO v1_storage_epoch(singleton, epoch_version, state, installation_id) VALUES(1,1,'ready',?1)",
+                [installation.as_str()],
+            )
+            .unwrap();
+        let (store, runtime) = CanonicalRuntime::open(CanonicalConfig::local_default(
+            installation.clone(),
+            root.0.clone(),
+        ))
+        .await
+        .unwrap();
+        let owner = PrincipalId::from_bytes([0x67; 16]);
+        let clock = Arc::new(TestClock {
+            now: AtomicI64::new(SystemClock.now_ms().unwrap()),
+            delay_once_ms: AtomicU64::new(0),
+        });
+        let registry = Arc::new(TestRegistry {
+            clock: clock.clone(),
+            handoff_probe: Mutex::new(None),
+        });
+        let control_service = Arc::new(
+            ControlService::open(
+                control.clone(),
+                Arc::new(store.clone()),
+                registry,
+                clock,
+                ControlConfig {
+                    authentication: AuthenticationMode::TrustedNone { owner },
+                    resource_uri: "https://notarium.example/".into(),
+                    max_auth_spaces: 10,
+                    schedule_limits: notarium_core::ports::control::RunLimits::HARD_CEILING,
+                },
+                budget(),
+            )
+            .await
+            .unwrap(),
+        );
+        let bootstrap = control_service
+            .bootstrap(
+                EmptyRootAuthorization::from_classification(
+                    installation.clone(),
+                    EpochClassification {
+                        state: StorageEpochState::EmptyRoot,
+                        reason: EpochReason::ConfirmedEmpty,
+                    },
+                )
+                .unwrap(),
+                budget(),
+                BootstrapAccount {
+                    username: "single-thread-owner".into(),
+                    email: None,
+                    display_name: "Single Thread Owner".into(),
+                    password: None,
+                },
+            )
+            .await
+            .unwrap();
+        let scope = store
+            .read_space(bootstrap.account.personal_space.as_ref().unwrap())
+            .await
+            .unwrap()
+            .scope;
+        let auth = control_service
+            .trusted_none(PerimeterAttestation::attest_checked(), budget())
+            .await
+            .unwrap();
+        let ctx = SpaceContext::new(auth, scope.clone(), budget()).unwrap();
+        let storage = ArchiveStorage::local(&root.0, installation).unwrap();
+        let jobs = Arc::new(
+            ArchiveJobs::new(
+                store.clone(),
+                control_service.clone(),
+                storage,
+                ImportLimits::default(),
+            )
+            .unwrap(),
+        );
+
+        // Seed both a Markdown note and a chat thread containing an out-of-line
+        // CAS chat body (> INLINE_MAX_BYTES) so export exercises both Blob and
+        // Chat CAS streaming while competing for the sole Tokio blocking thread.
+        let folder = store.read_space(&scope.space_id).await.unwrap().root_folder_id;
+        store
+            .create_note(
+                ctx.clone(),
+                mutation(
+                    &ctx,
+                    CreateNote {
+                        note: NoteId::from_bytes(codec::ordered_id_16().unwrap()),
+                        parent: Some(folder),
+                        slug: "single-thread-note".into(),
+                        class: notarium_core::classes::DocClass::UserDoc,
+                        carrier: "# Single Thread Note\n\nBody text.\n".into(),
+                        folder_page: false,
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+        let thread = ChatThreadId::from_bytes(codec::ordered_id_16().unwrap());
+        let owner = ctx.auth().principal().clone();
+        store
+            .create_chat(
+                ctx.clone(),
+                mutation(
+                    &ctx,
+                    CreateChat {
+                        thread: thread.clone(),
+                        kind: ChatThreadKind::Personal,
+                        owner,
+                        project_folder: None,
+                        title: "Single Thread Chat".into(),
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+        let out_of_line = "Out-of-line chat payload line.\n".repeat(1200);
+        assert!(out_of_line.len() as u64 > ChatInputBody::INLINE_MAX_BYTES);
+        store
+            .append_chat(
+                ctx.clone(),
+                mutation(
+                    &ctx,
+                    AppendChat {
+                        thread: thread.clone(),
+                        parent: ThreadEntrySeq::ZERO,
+                        kind: ChatEntryKind::Human,
+                        body: ChatInputBody::Text(out_of_line.clone()),
+                        tool_calls: Vec::new(),
+                        compacts_through: None,
+                        egress_delta: None,
+                        interruption: None,
+                        proposed_diff: None,
+                        proposed_effect: None,
+                        referenced_notes: Vec::new(),
+                        tainted: false,
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+
+        let stop = Cancellation::default();
+        let runner = tokio::spawn(
+            jobs.runner(JobWorkerConfig {
+                imports: 0,
+                exports: 1,
+                blocking_threads: 1,
+                idle_poll: Duration::from_millis(10),
+                ..Default::default()
+            })
+            .unwrap()
+            .run(stop.clone()),
+        );
+        let queued = jobs
+            .enqueue(
+                ctx.clone(),
+                mutation(&ctx, ContentJobKind::ExportSpace { encrypted: false }),
+            )
+            .await
+            .unwrap()
+            .value;
+        let finished = tokio::time::timeout(Duration::from_secs(10), terminal(&store, &ctx, &queued))
+            .await
+            .expect("export must complete without deadlocking on max_blocking_threads(1)");
+        stop.cancel();
+        runner.await.unwrap().unwrap();
+        assert_eq!(finished.state, JobState::Succeeded);
+        let artifact = &finished.artifacts[0];
+        let download = jobs.open_export(ctx.clone(), artifact).await.unwrap();
+        let total = download.metadata().bytes;
+        let mut bytes = Vec::with_capacity(total as usize);
+        let mut offset = 0_u64;
+        while offset < total {
+            let chunk = download
+                .read_chunk(budget(), offset, (total - offset).min(64 * 1024) as usize)
+                .await
+                .unwrap();
+            assert!(!chunk.is_empty());
+            offset += chunk.len() as u64;
+            bytes.extend_from_slice(&chunk);
+        }
+        let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
+        let mut chat_entry = archive
+            .by_name(&format!("chats/{thread}.jsonl"))
+            .expect("exported chat jsonl");
+        let mut chat_text = String::new();
+        chat_entry.read_to_string(&mut chat_text).unwrap();
+        assert!(chat_text.contains("Out-of-line chat payload line."));
+        drop(chat_entry);
+        let mut note_entry = archive
+            .by_name("single-thread-note.md")
+            .expect("exported note");
+        let mut note_text = String::new();
+        note_entry.read_to_string(&mut note_text).unwrap();
+        assert!(note_text.contains("Body text."));
+
+        drop(jobs);
+        control.close().await;
+        runtime.shutdown().await.unwrap();
+    });
+}

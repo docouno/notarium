@@ -122,10 +122,16 @@ impl Drop for TemporaryArtifact {
         }
     }
 }
+#[cfg(unix)]
 fn sync(root: &Dir) -> Result<(), PortError> {
     root.open(".")
         .and_then(|f| f.sync_all())
         .map_err(|_| failure())
+}
+
+#[cfg(not(unix))]
+fn sync(_root: &Dir) -> Result<(), PortError> {
+    Ok(())
 }
 fn create_file(root: &Dir, name: &str) -> Result<cap_std::fs::File, PortError> {
     let mut options = OpenOptions::new();

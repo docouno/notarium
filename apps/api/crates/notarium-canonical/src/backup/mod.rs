@@ -356,6 +356,7 @@ fn create_private_tmp_file(path: &Path) -> Result<File, PortError> {
         .map_err(|err| internal_not_committed("create_backup_tmp_file", err.to_string()))
 }
 
+#[cfg(unix)]
 fn fsync_parent_dir(path: &Path) -> Result<(), PortError> {
     if let Some(parent) = path.parent() {
         let dir_file = File::open(parent)
@@ -364,6 +365,11 @@ fn fsync_parent_dir(path: &Path) -> Result<(), PortError> {
             .sync_all()
             .map_err(|err| internal_not_committed("fsync_backup_parent_dir", err.to_string()))?;
     }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn fsync_parent_dir(_path: &Path) -> Result<(), PortError> {
     Ok(())
 }
 

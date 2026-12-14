@@ -746,24 +746,29 @@ impl CanonicalRuntime {
         config: CanonicalConfig,
         custom_s3_transport: Option<Arc<dyn S3Transport>>,
     ) -> Result<(CanonicalStore, Self), PortError> {
-        Self::open_internal(config, custom_s3_transport, false).await
+        Self::open_internal(config, custom_s3_transport, None).await
     }
 
     pub async fn open_for_restore(
         config: CanonicalConfig,
         authority: &notarium_core::ports::ServiceAuthority,
+        budget: &CallBudget,
     ) -> Result<(CanonicalStore, Self), PortError> {
         authority.require(notarium_core::ports::ServicePurpose::Restore)?;
-        Self::open_internal(config, None, true).await
+        Self::open_internal(config, None, Some(budget)).await
     }
 
     async fn open_internal(
         config: CanonicalConfig,
         custom_s3_transport: Option<Arc<dyn S3Transport>>,
-        restoring: bool,
+        restore_budget: Option<&CallBudget>,
     ) -> Result<(CanonicalStore, Self), PortError> {
         config.validate_storage_profile()?;
         config.validate_timer_intervals()?;
+        let restore_ends = restore_budget.map(|b| tokio::time::Instant::now() + b.remaining);
+        let restore_ctx = restore_budget
+            .zip(restore_ends)
+            .map(|(b, ends)| (&b.cancellation, ends));
         let mut locks = Vec::new();
         match (&config.sql, &config.blobs) {
             (
@@ -824,8 +829,57 @@ impl CanonicalRuntime {
             }
         }
 
-        let blobs =
-            BlobBackendDriver::open_deferred_staging(&config.blobs, custom_s3_transport).await?;
+        let blobs = match restore_ctx {
+            Some((cancel, ends)) => {
+                if cancel.is_cancelled() {
+                    return Err(crate::codec::cancelled_not_committed(
+                        "restore_open_blobs",
+                        "restore bootstrap cancelled",
+                    ));
+                }
+                let remaining = ends.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err(crate::codec::deadline_not_committed(
+                        "restore_open_blobs",
+                        "restore bootstrap deadline exceeded",
+                    ));
+                }
+                let bounded_blobs = match &config.blobs {
+                    BlobBackendConfig::S3(s3) => {
+                        let mut s3 = (**s3).clone();
+                        s3.request_timeout = s3
+                            .request_timeout
+                            .min(remaining.max(Duration::from_millis(1)));
+                        BlobBackendConfig::S3(Box::new(s3))
+                    }
+                    BlobBackendConfig::Local { data_root } => BlobBackendConfig::Local {
+                        data_root: data_root.clone(),
+                    },
+                };
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => {
+                        return Err(crate::codec::cancelled_not_committed(
+                            "restore_open_blobs",
+                            "restore bootstrap cancelled",
+                        ));
+                    }
+                    () = tokio::time::sleep_until(ends) => {
+                        return Err(crate::codec::deadline_not_committed(
+                            "restore_open_blobs",
+                            "restore bootstrap deadline exceeded",
+                        ));
+                    }
+                    result = BlobBackendDriver::open_deferred_staging(
+                        &bounded_blobs,
+                        custom_s3_transport,
+                    ) => result?,
+                }
+            }
+            None => {
+                BlobBackendDriver::open_deferred_staging(&config.blobs, custom_s3_transport).await?
+            }
+        };
 
         let (sql, witness, sqlite_pairing) = match &config.sql {
             SqlBackendConfig::Sqlite {
@@ -870,7 +924,7 @@ impl CanonicalRuntime {
                         BlobBackendConfig::Local { .. } => None,
                     },
                     *pool_size,
-                    restoring,
+                    restore_ctx,
                 )
                 .await?;
                 (
@@ -981,28 +1035,61 @@ impl CanonicalRuntime {
         let store = CanonicalStore {
             inner: Arc::clone(&inner),
         };
-        let recovered = async {
-            if let Some((pairing, freshly)) = sqlite_pairing {
-                store
-                    .verify_or_bind_local_cas_pairing(&pairing, freshly)
-                    .await?;
+        let recovered = {
+            let recovery_work = async {
+                if let Some((pairing, freshly)) = sqlite_pairing {
+                    store
+                        .verify_or_bind_local_cas_pairing(&pairing, freshly)
+                        .await?;
+                }
+                crate::backup::recover_backup_state(&store).await?;
+                crate::peers::reconcile_collab_fences_on_startup(&store).await?;
+                crate::domain::purge::resume_pending_purges_on_startup(&store).await?;
+                let _ = store.sweep_local_cas_orphans_on_startup().await?;
+                if let BlobBackendDriver::Local(local) = &store.inner.blobs {
+                    let local = Arc::clone(local);
+                    store
+                        .run_local_cas_blocking("local_cas_clean_staging_join", move || {
+                            local.clean_staging_orphans()
+                        })
+                        .await??;
+                }
+                store.rotate_local_open_session_id().await?;
+                Ok::<(), PortError>(())
+            };
+            match restore_ctx {
+                Some((cancel, ends)) => {
+                    if cancel.is_cancelled() {
+                        Err(crate::codec::cancelled_not_committed(
+                            "restore_runtime_recovery",
+                            "restore bootstrap cancelled",
+                        ))
+                    } else if ends
+                        .saturating_duration_since(tokio::time::Instant::now())
+                        .is_zero()
+                    {
+                        Err(crate::codec::deadline_not_committed(
+                            "restore_runtime_recovery",
+                            "restore bootstrap deadline exceeded",
+                        ))
+                    } else {
+                        tokio::select! {
+                            biased;
+                            () = cancel.cancelled() => Err(crate::codec::cancelled_not_committed(
+                                "restore_runtime_recovery",
+                                "restore bootstrap cancelled",
+                            )),
+                            () = tokio::time::sleep_until(ends) => Err(crate::codec::deadline_not_committed(
+                                "restore_runtime_recovery",
+                                "restore bootstrap deadline exceeded",
+                            )),
+                            res = recovery_work => res,
+                        }
+                    }
+                }
+                None => recovery_work.await,
             }
-            crate::backup::recover_backup_state(&store).await?;
-            crate::peers::reconcile_collab_fences_on_startup(&store).await?;
-            crate::domain::purge::resume_pending_purges_on_startup(&store).await?;
-            let _ = store.sweep_local_cas_orphans_on_startup().await?;
-            if let BlobBackendDriver::Local(local) = &store.inner.blobs {
-                let local = Arc::clone(local);
-                store
-                    .run_local_cas_blocking("local_cas_clean_staging_join", move || {
-                        local.clean_staging_orphans()
-                    })
-                    .await??;
-            }
-            store.rotate_local_open_session_id().await?;
-            Ok::<(), PortError>(())
-        }
-        .await;
+        };
         if let Err(error) = recovered {
             let cleanup = opening.stop().expect("opening runtime owns shutdown");
             if let result @ (Err(_) | Ok(Err(_))) = cleanup.await {

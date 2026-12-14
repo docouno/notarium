@@ -14,7 +14,7 @@ use tokio::{
 
 use super::{
     invalid,
-    scratch::{ScratchDirectory, child_dir, clear_readonly_for_unlink},
+    scratch::{ScratchDirectory, child_dir, clear_readonly_for_unlink, sync_dir},
     storage_io,
 };
 use crate::{
@@ -62,26 +62,38 @@ pub(super) async fn publish_local(
     io.run(move |_| {
         check_cancelled(&stop)?;
         let file = scratch.open(name)?;
-        let mut permissions = file.metadata().map_err(storage_io)?.permissions();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
+            let mut permissions = file.metadata().map_err(storage_io)?.permissions();
             permissions.set_mode(0o400);
+            file.set_permissions(permissions).map_err(storage_io)?;
         }
-        #[cfg(not(unix))]
-        permissions.set_readonly(true);
-        file.set_permissions(permissions).map_err(storage_io)?;
         file.sync_all().map_err(storage_io)?;
+        drop(file);
         check_cancelled(&stop)?;
         scratch
             .dir()?
             .hard_link(name, &local.objects, &key)
             .map_err(storage_io)?;
-        local
-            .objects
-            .open(".")
-            .and_then(|dir| dir.sync_all())
-            .map_err(storage_io)
+        #[cfg(not(unix))]
+        {
+            // On NTFS, `FILE_ATTRIBUTE_READONLY` is shared across hard links,
+            // so unlink the scratch entry before marking the published object
+            // read-only so scratch cleanup never strips its immutability bit.
+            scratch.dir()?.remove_file(name).map_err(storage_io)?;
+            let mut permissions = local
+                .objects
+                .symlink_metadata(&key)
+                .map_err(storage_io)?
+                .permissions();
+            permissions.set_readonly(true);
+            local
+                .objects
+                .set_permissions(&key, permissions)
+                .map_err(storage_io)?;
+        }
+        sync_dir(&local.objects).map_err(storage_io)
     })
     .await
 }
@@ -93,11 +105,7 @@ pub(super) fn retire_local(local: &LocalArchiveStorage, key: &str) -> Result<(),
         Err(err) if err.kind() == ErrorKind::NotFound => {}
         Err(err) => return Err(storage_io(err)),
     }
-    local
-        .objects
-        .open(".")
-        .and_then(|dir| dir.sync_all())
-        .map_err(storage_io)
+    sync_dir(&local.objects).map_err(storage_io)
 }
 
 pub(super) async fn read_local_range(

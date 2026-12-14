@@ -557,6 +557,20 @@ fn write_json_line(
     result.map(|_| ()).map_err(zip_io)
 }
 
+type ExportZip = Box<ZipWriter<std::io::BufWriter<LimitedFile>>>;
+
+const ZIP_SLICE_BYTES: usize = 256 * 1024;
+const ZIP_SLICE_ITEMS: usize = 64;
+
+enum ZipStep {
+    Continue {
+        zip: ExportZip,
+        commands: mpsc::Receiver<ZipCommand>,
+        active_body: Option<mpsc::Receiver<Bytes>>,
+    },
+    Done,
+}
+
 async fn run_export_pipeline<F>(
     scratch: &Arc<ScratchDirectory>,
     export_io: BlockingIo<'_>,
@@ -567,22 +581,82 @@ async fn run_export_pipeline<F>(
 where
     F: AsyncFnOnce(&mpsc::Sender<ZipCommand>) -> Result<u32, PortError>,
 {
-    // Start CAS transfers only once the ZIP worker can drain the channel.
-    // All files share one slot. The writer and the next slot each hold
-    // at most 256 KiB of raw chat payload, regardless of JSON escaping.
-    let (ready, started) = tokio::sync::oneshot::channel();
-    let writer = scratch.run(export_io, move |dir, cancel| {
-        let file = dir.open_new("export.zip")?;
-        let (commands, receiver) = mpsc::channel(1);
-        ready.send(commands).map_err(|_| cancelled())?;
-        write_zip_with_limit(file, max_bytes, receiver, cancel)
-    });
+    // Open `export.zip` before starting CAS transfers so open failures return
+    // without touching blob storage.
+    let mut zip = scratch
+        .run(export_io, move |dir, cancel| {
+            check_cancelled(cancel)?;
+            let file = dir.open_new("export.zip")?;
+            Ok(Box::new(ZipWriter::new(std::io::BufWriter::with_capacity(
+                256 * 1024,
+                LimitedFile::new(file, max_bytes),
+            ))))
+        })
+        .await?;
+    // All files share one command slot. The writer awaits channel receives on
+    // the async task and runs only bounded non-blocking write slices on the
+    // blocking pool so it never deadlocks with `stream_export_blob` on a
+    // single-blocking-thread runtime or hoards permits across S3 latency.
+    let (commands, mut receiver) = mpsc::channel(1);
+    let writer = async {
+        let mut active_body: Option<mpsc::Receiver<Bytes>> = None;
+        loop {
+            check_cancelled(export_cancel)?;
+            let mut first_command = None;
+            let mut first_chunk = None;
+            if let Some(body) = active_body.as_mut() {
+                match tokio::select! {
+                    biased;
+                    () = export_cancel.cancelled() => return Err(cancelled()),
+                    chunk = body.recv() => chunk,
+                } {
+                    Some(data) => first_chunk = Some(data),
+                    None => {
+                        active_body = None;
+                        continue;
+                    }
+                }
+            } else {
+                match tokio::select! {
+                    biased;
+                    () = export_cancel.cancelled() => return Err(cancelled()),
+                    command = receiver.recv() => command,
+                } {
+                    Some(command) => first_command = Some(command),
+                    None => {
+                        return scratch
+                            .run(export_io, move |_, cancel| finish_zip(zip, cancel))
+                            .await;
+                    }
+                }
+            }
+            match scratch
+                .run(export_io, move |_, cancel| {
+                    write_zip_slice(
+                        zip,
+                        receiver,
+                        active_body,
+                        first_command,
+                        first_chunk,
+                        cancel,
+                    )
+                })
+                .await?
+            {
+                ZipStep::Continue {
+                    zip: next_zip,
+                    commands: next_commands,
+                    active_body: next_body,
+                } => {
+                    zip = next_zip;
+                    receiver = next_commands;
+                    active_body = next_body;
+                }
+                ZipStep::Done => return Ok(()),
+            }
+        }
+    };
     let producer = async {
-        let commands = tokio::select! {
-            biased;
-            () = export_cancel.cancelled() => return Err(cancelled()),
-            result = started => result.map_err(|_| cancelled())?,
-        };
         let result = tokio::select! {
             biased;
             () = export_cancel.cancelled() => Err(cancelled()),
@@ -592,6 +666,7 @@ where
         if result.is_err() {
             export_cancel.cancel();
         }
+        drop(commands);
         result
     };
     // Unconditionally join the writer before exiting `with_scratch` so its
@@ -606,39 +681,85 @@ where
     }
 }
 
-fn write_zip_with_limit(
-    file: File,
-    max_bytes: u64,
+fn write_zip_slice(
+    mut zip: ExportZip,
     mut commands: mpsc::Receiver<ZipCommand>,
+    mut active_body: Option<mpsc::Receiver<Bytes>>,
+    mut first_command: Option<ZipCommand>,
+    mut first_chunk: Option<Bytes>,
     cancellation: &Cancellation,
-) -> Result<(), PortError> {
-    let mut zip = ZipWriter::new(std::io::BufWriter::with_capacity(
-        256 * 1024,
-        LimitedFile::new(file, max_bytes),
-    ));
+) -> Result<ZipStep, PortError> {
     let options = SimpleFileOptions::default()
         .compression_method(CompressionMethod::Deflated)
         .last_modified_time(zip::DateTime::default())
         .large_file(true);
-    while let Some(command) = commands.blocking_recv() {
+    let mut written_bytes = 0usize;
+    let mut items = 0usize;
+    while written_bytes < ZIP_SLICE_BYTES && items < ZIP_SLICE_ITEMS {
         check_cancelled(cancellation)?;
-        match command {
-            ZipCommand::Blob(path, mut body) => {
-                zip.start_file(path, options).map_err(zip_error)?;
-                while let Some(data) = body.blocking_recv() {
-                    check_cancelled(cancellation)?;
+        if let Some(mut body) = active_body.take() {
+            let chunk = match first_chunk.take() {
+                Some(data) => Ok(data),
+                None => body.try_recv(),
+            };
+            match chunk {
+                Ok(data) => {
                     zip.write_all(&data).map_err(zip_io)?;
+                    written_bytes += data.len();
+                    items += 1;
+                    active_body = Some(body);
                 }
+                Err(mpsc::error::TryRecvError::Empty) => {
+                    return Ok(ZipStep::Continue {
+                        zip,
+                        commands,
+                        active_body: Some(body),
+                    });
+                }
+                Err(mpsc::error::TryRecvError::Disconnected) => {}
             }
-            ZipCommand::Chat(path, header) => {
+            continue;
+        }
+        let command = match first_command.take() {
+            Some(cmd) => Ok(cmd),
+            None => commands.try_recv(),
+        };
+        match command {
+            Ok(ZipCommand::Blob(path, body)) => {
                 zip.start_file(path, options).map_err(zip_error)?;
-                write_chat_header(&mut zip, &header, cancellation)?;
+                items += 1;
+                active_body = Some(body);
             }
-            ZipCommand::Entry(entry) => {
-                write_chat_entry(&mut zip, entry, cancellation)?;
+            Ok(ZipCommand::Chat(path, header)) => {
+                zip.start_file(path, options).map_err(zip_error)?;
+                write_chat_header(zip.as_mut(), &header, cancellation)?;
+                items += 1;
+            }
+            Ok(ZipCommand::Entry(entry)) => {
+                write_chat_entry(zip.as_mut(), entry, cancellation)?;
+                items += 1;
+            }
+            Err(mpsc::error::TryRecvError::Empty) => {
+                return Ok(ZipStep::Continue {
+                    zip,
+                    commands,
+                    active_body: None,
+                });
+            }
+            Err(mpsc::error::TryRecvError::Disconnected) => {
+                finish_zip(zip, cancellation)?;
+                return Ok(ZipStep::Done);
             }
         }
     }
+    Ok(ZipStep::Continue {
+        zip,
+        commands,
+        active_body,
+    })
+}
+
+fn finish_zip(zip: ExportZip, cancellation: &Cancellation) -> Result<(), PortError> {
     check_cancelled(cancellation)?;
     zip.finish()
         .map_err(zip_error)?

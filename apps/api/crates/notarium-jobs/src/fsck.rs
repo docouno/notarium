@@ -1317,17 +1317,36 @@ fn note_archived_parts(
     let compressed = data
         .view(record.offset, record.compressed)
         .map_err(|_| invalid(ValidationReason::InvalidDigest))?;
-    let mut decoder = zstd::stream::read::Decoder::new(compressed).map_err(io_error)?;
+    let tracked = TrackedRead::new(compressed);
+    let mut decoder =
+        zstd::stream::read::Decoder::with_buffer(BufReader::with_capacity(64 * 1024, tracked))
+            .map_err(io_error)?
+            .single_frame();
     decoder.window_log_max(23).map_err(io_error)?;
+    let classify_decode_err = |io_err: Option<io::ErrorKind>| -> Result<(), PortError> {
+        check_cancelled(&budget.cancellation)?;
+        if let Some(kind) = io_err {
+            Err(io_error(kind.into()))
+        } else {
+            Err(invalid(ValidationReason::InvalidDigest))
+        }
+    };
     let mut left = record.raw;
     for part in 0..record.raw.div_ceil(CHUNK) {
         let size = left.min(CHUNK);
-        let actual = copy_hash(
+        let actual = match copy_hash(
             &mut (&mut decoder).take(size),
             &mut io::sink(),
             size,
             &budget.cancellation,
-        )?;
+        ) {
+            Ok(actual) => actual,
+            Err(PortError::Internal(_)) => {
+                classify_decode_err(decoder.get_ref().get_ref().io_err())?;
+                unreachable!("classify_decode_err always returns Err");
+            }
+            Err(err) => return Err(err),
+        };
         if actual.bytes != size {
             return Err(invalid(ValidationReason::InvalidDigest));
         }
@@ -1340,6 +1359,15 @@ fn note_archived_parts(
             true,
         );
         left -= size;
+    }
+    match decoder.read(&mut [0]) {
+        Ok(0) => {}
+        Ok(_) => return Err(invalid(ValidationReason::InvalidDigest)),
+        Err(_) => classify_decode_err(decoder.get_ref().get_ref().io_err())?,
+    }
+    let mut buffered = decoder.finish();
+    if buffered.stream_position().map_err(io_error)? != record.compressed {
+        return Err(invalid(ValidationReason::InvalidDigest));
     }
     Ok(())
 }
@@ -2124,5 +2152,75 @@ mod tests {
             matches!(io_err, PortError::Internal(_)),
             "expected operational I/O error, got {io_err:?}"
         );
+    }
+
+    #[test]
+    fn note_archived_parts_classifies_post_verification_zstd_corruption_as_invalid_digest() {
+        let raw_len = notarium_canonical::blobs::S3_MAX_RAW_CHUNK_BYTES + 16;
+        let raw = vec![b'A'; raw_len];
+        let digest = ContentDigest::from_bytes(*blake3::hash(&raw).as_bytes());
+        let mut valid_frame = zstd::bulk::compress(&raw, 1).unwrap();
+        let space = SpaceId::from_bytes([7; 16]);
+        let budget = CallBudget {
+            request: notarium_core::ids::RequestId::from_bytes([1; 16]),
+            cancellation: Cancellation::default(),
+            remaining: std::time::Duration::from_secs(30),
+        };
+
+        // 1. Corrupt the Zstd frame bytes after Pass 1: must return InvalidDigest.
+        let mut corrupt = valid_frame.clone();
+        let mid = corrupt.len() / 2;
+        corrupt[mid] ^= 0xff;
+        let corrupt_record = CasRecord {
+            space: space.clone(),
+            digest,
+            offset: 0,
+            compressed: corrupt.len() as u64,
+            raw: raw_len as u64,
+        };
+        let corrupt_range = ArchiveRange::with_length(
+            Box::new(std::io::Cursor::new(corrupt)),
+            corrupt_record.compressed,
+        );
+        let err = Relations::default()
+            .verify(&budget.cancellation, |keys| {
+                note_archived_parts(
+                    keys,
+                    &corrupt_range,
+                    corrupt_record.clone(),
+                    "pub_corrupt",
+                    &budget,
+                )
+            })
+            .err()
+            .unwrap();
+        assert_eq!(err, invalid(ValidationReason::InvalidDigest));
+
+        // 2. Append trailing bytes after a valid single Zstd frame: must return InvalidDigest.
+        valid_frame.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+        let trailing_record = CasRecord {
+            space,
+            digest,
+            offset: 0,
+            compressed: valid_frame.len() as u64,
+            raw: raw_len as u64,
+        };
+        let trailing_range = ArchiveRange::with_length(
+            Box::new(std::io::Cursor::new(valid_frame)),
+            trailing_record.compressed,
+        );
+        let err = Relations::default()
+            .verify(&budget.cancellation, |keys| {
+                note_archived_parts(
+                    keys,
+                    &trailing_range,
+                    trailing_record.clone(),
+                    "pub_trailing",
+                    &budget,
+                )
+            })
+            .err()
+            .unwrap();
+        assert_eq!(err, invalid(ValidationReason::InvalidDigest));
     }
 }

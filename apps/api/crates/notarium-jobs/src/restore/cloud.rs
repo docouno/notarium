@@ -29,8 +29,8 @@ use notarium_core::{
     error::{PortError, ValidationReason},
     ids::{ContentDigest, HistoryIncarnation, InstallationId},
     ports::{
-        BackupParticipantPort, Cancellation, MAX_BACKUP_KEYS, MaintenanceContext, ServiceAuthority,
-        ServicePurpose,
+        BackupParticipantPort, CallBudget, Cancellation, MAX_BACKUP_KEYS, MaintenanceContext,
+        ServiceAuthority, ServicePurpose,
     },
     receipt::ChangeCursor,
 };
@@ -69,6 +69,14 @@ struct Gate {
 
 fn restore_cancelled() -> PortError {
     codec::cancelled_not_committed("cloud_restore", "restore stopped before publication")
+}
+
+fn remaining_budget(ctx: &MaintenanceContext, deadline: MaintenanceDeadline) -> CallBudget {
+    CallBudget {
+        request: ctx.budget.request.clone(),
+        cancellation: ctx.budget.cancellation.clone(),
+        remaining: deadline.remaining(),
+    }
 }
 
 async fn cancellable<T, F: std::future::Future<Output = Result<T, PortError>>>(
@@ -160,12 +168,15 @@ async fn restore_locked(
             // Both schemas had committed. A missing one must not be bootstrapped anew.
             cancellable(&cancellation, verify_witnesses(database, &gate)).await?;
         }
-        check_cancelled(&cancellation)?;
-        // Await bootstrap to completion under `CLOUD_RESTORE_LOCK` so its owned
-        // pool/migration worker is never detached while releasing the lock.
+        deadline.check(&cancellation)?;
+        // Await bootstrap to completion under `CLOUD_RESTORE_LOCK` with the
+        // remaining wall-clock budget so its owned pool/migration worker is
+        // never detached while releasing the lock and never outlives the deadline.
+        let control_budget = remaining_budget(&ctx, deadline);
         let control = ControlStore::postgres_for_restore(
             PostgresConfig::from_connect_options(options_pg),
             &ctx.authority,
+            &control_budget,
         )
         .await?;
         let recover = async {
@@ -190,7 +201,10 @@ async fn restore_locked(
                 )
                 .await?;
             }
-            rotate(database, &control, &ctx, &target, &archive, &gate, options).await
+            rotate(
+                database, &control, &ctx, &target, &archive, &gate, options, deadline,
+            )
+            .await
         }
         .await;
         control.close().await;
@@ -1129,6 +1143,7 @@ async fn restore_canonical_rows(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn rotate(
     conn: &mut PgConnection,
     control: &ControlStore,
@@ -1137,6 +1152,7 @@ async fn rotate(
     archive: &VerifiedArchive,
     gate: &Gate,
     options: BackupOptions,
+    deadline: MaintenanceDeadline,
 ) -> Result<(), PortError> {
     let config = CanonicalConfig {
         installation_id: gate.installation.clone(),
@@ -1147,10 +1163,12 @@ async fn rotate(
         default_backup_budget: notarium_canonical::config::default_postgres_backup_budget(),
     };
     let cancellation = &ctx.budget.cancellation;
-    check_cancelled(cancellation)?;
-    // Await runtime bootstrap to completion under `CLOUD_RESTORE_LOCK` so
-    // background shutdown never outlives lock release on cancellation.
-    let (store, runtime) = CanonicalRuntime::open_for_restore(config, &ctx.authority).await?;
+    deadline.check(cancellation)?;
+    // Await runtime bootstrap to completion under `CLOUD_RESTORE_LOCK` with the
+    // remaining budget so background shutdown never outlives lock release or the deadline.
+    let open_budget = remaining_budget(ctx, deadline);
+    let (store, runtime) =
+        CanonicalRuntime::open_for_restore(config, &ctx.authority, &open_budget).await?;
     let result = async {
         check_cancelled(cancellation)?;
         let current = cancellable(cancellation, read_histories(conn, None)).await?;

@@ -107,8 +107,10 @@ fail without taking ownership of existing files.
 
 `TemporaryBackupSpool` carries typed metadata (`BackupSpool`: ID, kind, byte
 count, witness and complete-file digest) alongside a private lease on the file
-after the database worker finishes. Readers open descriptors strictly through
-the handle without supplying arbitrary paths. Dropping or calling `close`
+after the database worker finishes. Readers open the participant-owned spool
+file via `TemporaryBackupSpool::path()` while holding a handle clone, without
+supplying arbitrary paths to the participant, and raw host paths are omitted
+from `Debug` output. Dropping or calling `close`
 releases the file once the last reader exits, and the `.pending` marker lets
 recovery remove abandoned spools after an unclean process exit.
 

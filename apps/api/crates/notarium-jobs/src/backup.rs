@@ -39,7 +39,7 @@ use crate::{
         io_error, measure_file,
     },
     db_integrity::chat::{ChatCheck, SpoolChatChecks, SqliteChatChecks},
-    export::{LimitedFile, zip_error},
+    export::{LimitedFile, zip_error, zip_io},
     import::check_cancelled,
     maintenance::MaintenanceDeadline,
     sqlite_range::{sql_error, with_database},
@@ -414,9 +414,10 @@ async fn write_archive(
                 .compression_method(CompressionMethod::Stored)
                 .last_modified_time(DateTime::default())
                 .large_file(true);
-            zip.start_file(MANIFEST, opts).map_err(zip_error)?;
-            serde_json::to_writer(&mut zip, &manifest)
+            let manifest_bytes = serde_json::to_vec(&manifest)
                 .map_err(|err| codec::internal_not_committed("backup_manifest", err.to_string()))?;
+            zip.start_file(MANIFEST, opts).map_err(zip_error)?;
+            zip.write_all(&manifest_bytes).map_err(zip_io)?;
             for (name, payload, source) in [
                 (CONTROL, manifest.control, &mut control_input),
                 (CANONICAL, manifest.canonical, &mut canonical_input),
@@ -432,7 +433,7 @@ async fn write_archive(
             let buffered = zip.finish().map_err(zip_error)?;
             buffered
                 .into_inner()
-                .map_err(|err| io_error(err.into_error()))?
+                .map_err(|err| zip_io(err.into_error()))?
                 .file
                 .sync_all()
                 .map_err(io_error)?;
@@ -1237,7 +1238,7 @@ fn write_cas(
         .map_err(io_error)?;
     index.write_all(&entries.to_be_bytes()).map_err(io_error)?;
     index.flush().map_err(io_error)?;
-    data.flush().map_err(io_error)?;
+    data.flush().map_err(zip_io)?;
     let mut index = index
         .into_inner()
         .map_err(|err| io_error(err.into_error()))?;
@@ -1378,7 +1379,7 @@ fn compress_blob(
         let written = compressor
             .compress_to_buffer(&[], zstd_buf)
             .map_err(io_error)?;
-        output.write_all(&zstd_buf[..written]).map_err(io_error)?;
+        output.write_all(&zstd_buf[..written]).map_err(zip_io)?;
         return Ok((0, ContentDigest::from_bytes(*blake3::hash(&[]).as_bytes())));
     };
     let first_len = first.len() as u64;
@@ -1397,14 +1398,14 @@ fn compress_blob(
         let written = compressor
             .compress_to_buffer(&first, zstd_buf)
             .map_err(io_error)?;
-        output.write_all(&zstd_buf[..written]).map_err(io_error)?;
+        output.write_all(&zstd_buf[..written]).map_err(zip_io)?;
         return Ok((first_len, hash));
     };
     let mut writer = zstd::stream::write::Encoder::new(output, 3).map_err(io_error)?;
     let mut hash = blake3::Hasher::new();
     let mut raw = first_len;
     hash.update(&first);
-    writer.write_all(&first).map_err(io_error)?;
+    writer.write_all(&first).map_err(zip_io)?;
 
     let mut next = Some(second);
     while let Some(chunk) = next {
@@ -1414,10 +1415,10 @@ fn compress_blob(
             .filter(|size| *size <= limit)
             .ok_or_else(|| invalid(ValidationReason::BudgetExceeded))?;
         hash.update(&chunk);
-        writer.write_all(&chunk).map_err(io_error)?;
+        writer.write_all(&chunk).map_err(zip_io)?;
         next = bytes.blocking_recv();
     }
-    writer.finish().map_err(io_error)?;
+    writer.finish().map_err(zip_io)?;
     Ok((raw, ContentDigest::from_bytes(*hash.finalize().as_bytes())))
 }
 
@@ -2000,5 +2001,77 @@ mod phase_tests {
             opts.validate(),
             Err(invalid(ValidationReason::InvalidLimit))
         );
+    }
+
+    #[test]
+    fn limited_file_overflow_in_write_cas_and_zip_copy_maps_to_budget_exceeded() {
+        let dir = std::env::temp_dir().join(format!(
+            "notarium-backup-limit-{}",
+            codec::new_prefixed_hex_id("t").unwrap()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cancel = Cancellation::default();
+
+        // 1. `write_cas` hits `LimitedFile::max` on incompressible bytes while
+        // raw size stays well below `raw_cas_limit(max_archive_bytes)`.
+        let mut incompressible = vec![0_u8; 16_384];
+        blake3::Hasher::new()
+            .update(b"incompressible-backup-limit")
+            .finalize_xof()
+            .fill(&mut incompressible);
+        let digest = ContentDigest::from_bytes(*blake3::hash(&incompressible).as_bytes());
+        let (tx, rx) = mpsc::channel(1);
+        let (chunk_tx, chunk_rx) = mpsc::channel(1);
+        chunk_tx
+            .try_send(Bytes::from(incompressible.clone()))
+            .unwrap();
+        drop(chunk_tx);
+        tx.try_send(CasInput {
+            scope: HistoryScope {
+                space_id: notarium_core::ids::SpaceId::from_bytes([1; 16]),
+                incarnation: notarium_core::ids::HistoryIncarnation::from_bytes([2; 16]),
+            },
+            digest,
+            bytes: chunk_rx,
+        })
+        .unwrap();
+        drop(tx);
+        let opts = BackupOptions {
+            max_archive_bytes: 4_096,
+            ..Default::default()
+        };
+        let cas_err = write_cas(
+            &dir.join("cas.index"),
+            &dir.join("cas.data"),
+            rx,
+            opts,
+            &cancel,
+        )
+        .unwrap_err();
+        assert_eq!(cas_err, invalid(ValidationReason::BudgetExceeded));
+
+        // 2. `copy_hash` writing into a `LimitedFile`-backed `ZipWriter` maps
+        // `ErrorKind::FileTooLarge` to `ValidationReason::BudgetExceeded`.
+        let archive = new_file(&dir.join("backup.zip")).unwrap();
+        let buffered = BufWriter::with_capacity(64 * 1024, LimitedFile::new(archive, 4_096));
+        let mut zip = ZipWriter::new(buffered);
+        let zip_opts = SimpleFileOptions::default()
+            .compression_method(CompressionMethod::Stored)
+            .last_modified_time(DateTime::default())
+            .large_file(true);
+        zip.start_file(CAS_DATA, zip_opts).unwrap();
+        let mut src = std::io::Cursor::new(incompressible);
+        let copy_err = copy_hash(&mut src, &mut zip, 16_384, &cancel)
+            .and_then(|_| {
+                zip.finish()
+                    .map_err(zip_error)?
+                    .into_inner()
+                    .map(|_| ())
+                    .map_err(|err| zip_io(err.into_error()))
+            })
+            .unwrap_err();
+        assert_eq!(copy_err, invalid(ValidationReason::BudgetExceeded));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

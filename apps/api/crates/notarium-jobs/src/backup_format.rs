@@ -247,7 +247,9 @@ pub(crate) fn copy_hash(
             .filter(|&len| len <= limit)
             .ok_or_else(|| invalid(ValidationReason::BudgetExceeded))?;
         hasher.update(&buffer[..size]);
-        output.write_all(&buffer[..size]).map_err(io_error)?;
+        output
+            .write_all(&buffer[..size])
+            .map_err(crate::export::zip_io)?;
     }
     Ok(Payload {
         bytes,

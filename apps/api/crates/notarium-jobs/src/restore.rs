@@ -51,6 +51,7 @@ use crate::{
 
 const LOCAL_MANIFEST: &str = "v1-epoch.json";
 const GUARD_LENGTH: usize = 64;
+const IN_MEMORY_VERIFY_LIMIT: u64 = 4 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
 pub enum RestoreKeyring {
@@ -511,7 +512,6 @@ fn materialize_local(
     // primary key. Local files are complete frames and need no part rows.
     tx.execute("DELETE FROM blob_parts", [])
         .map_err(sql_error)?;
-    const IN_MEMORY_VERIFY_LIMIT: u64 = 4 * 1024 * 1024;
     // `cas/index` is sorted by `(space_id, digest)`, so tracking created shard
     // directories per active Space stays O(1) (256 bools) regardless of how
     // many Spaces exist in the archive.
@@ -961,18 +961,49 @@ fn verify_pending(
         }
         let mut publications = publication_by_digest(&db)?;
         let mut chats = SqliteChatChecks::new(&db)?;
+        let mut frame_buf = Vec::new();
+        let mut zstd_dctx = zstd::stream::raw::Decoder::new().map_err(io_error)?;
+        let mut zstd_out = vec![0_u8; 64 * 1024];
+        let mut active_space: Option<(SpaceId, Dir)> = None;
         for _ in 0..records {
             check_cancelled(&budget.cancellation)?;
             let record = CasRecord::read(&mut index)?;
             check_cas_record_bounds(&record)?;
             let publication = current_publication(&mut publications, &record)?;
-            let shard = blobs
-                .open_dir_nofollow(record.space.as_str())
-                .and_then(|space| space.open_dir_nofollow(local_blob_shard(&publication)))
+            if active_space
+                .as_ref()
+                .is_none_or(|(space, _)| space != &record.space)
+            {
+                let dir = blobs
+                    .open_dir_nofollow(record.space.as_str())
+                    .map_err(io_error)?;
+                active_space = Some((record.space.clone(), dir));
+            }
+            let space_dir = &active_space.as_ref().expect("active space opened").1;
+            let shard = space_dir
+                .open_dir_nofollow(local_blob_shard(&publication))
                 .map_err(io_error)?;
-            let file = pending_file(&shard, &format!("{publication}.zst"))?;
+            let mut file = pending_file(&shard, &format!("{publication}.zst"))?;
             let chat = chats.get(record.space.as_str(), record.digest.as_bytes())?;
-            verify_local_blob(file, &record, chat, budget)?;
+            if chat == ChatCheck::Skip && record.compressed <= IN_MEMORY_VERIFY_LIMIT {
+                if file.metadata().map_err(io_error)?.len() != record.compressed {
+                    return Err(invalid(ValidationReason::InvalidDigest));
+                }
+                frame_buf.resize(record.compressed as usize, 0);
+                file.read_exact(&mut frame_buf).map_err(io_error)?;
+                if file.read(&mut [0]).map_err(io_error)? != 0 {
+                    return Err(invalid(ValidationReason::InvalidDigest));
+                }
+                crate::fsck::verify_frame_slice(
+                    &mut zstd_dctx,
+                    &mut zstd_out,
+                    &frame_buf,
+                    &record,
+                    &budget.cancellation,
+                )?;
+            } else {
+                verify_local_blob(file, &record, chat, budget)?;
+            }
         }
         Ok(())
     })();
@@ -1526,10 +1557,16 @@ fn private_dir(path: &Path) -> Result<(), PortError> {
     builder.create(path).map_err(io_error)
 }
 
+#[cfg(unix)]
 fn sync_dir(path: &Path) -> Result<(), PortError> {
     File::open(path)
         .and_then(|dir| dir.sync_all())
         .map_err(io_error)
+}
+
+#[cfg(not(unix))]
+fn sync_dir(_path: &Path) -> Result<(), PortError> {
+    Ok(())
 }
 
 mod cloud;

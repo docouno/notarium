@@ -538,6 +538,8 @@ impl CanonicalBackupSnapshot {
 
                     let cancel_bridge_stop = Arc::new(AtomicBool::new(false));
                     let cancel_bridge_stop_cl = Arc::clone(&cancel_bridge_stop);
+                    let stop_notify = Arc::new(tokio::sync::Notify::new());
+                    let stop_notify_cl = Arc::clone(&stop_notify);
                     let worker_cancel_cl = Arc::clone(&worker.cancel_flag);
                     let interrupt_cl = Arc::clone(&worker.interrupt_handle);
                     if abort_flag.load(Ordering::Acquire) {
@@ -551,28 +553,32 @@ impl CanonicalBackupSnapshot {
                     let caller_cancel_cl = cancellation.clone();
 
                     let watcher = tokio::spawn(async move {
-                        loop {
-                            let abort_notified = abort_notify_cl.notified();
-                            tokio::pin!(abort_notified);
-                            abort_notified.as_mut().enable();
-                            if cancel_bridge_stop_cl.load(Ordering::SeqCst) {
-                                break;
-                            }
-                            if abort_flag_cl.load(Ordering::Acquire) {
+                        let abort_notified = abort_notify_cl.notified();
+                        let stop_notified = stop_notify_cl.notified();
+                        tokio::pin!(abort_notified, stop_notified);
+                        abort_notified.as_mut().enable();
+                        stop_notified.as_mut().enable();
+                        if cancel_bridge_stop_cl.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        if abort_flag_cl.load(Ordering::Acquire) {
+                            interrupt_cl.interrupt();
+                            return;
+                        }
+                        if caller_cancel_cl.is_cancelled() {
+                            worker_cancel_cl.store(true, Ordering::SeqCst);
+                            interrupt_cl.interrupt();
+                            return;
+                        }
+                        tokio::select! {
+                            biased;
+                            _ = stop_notified => {}
+                            _ = abort_notified => {
                                 interrupt_cl.interrupt();
-                                break;
                             }
-                            if caller_cancel_cl.is_cancelled() {
+                            () = caller_cancel_cl.cancelled() => {
                                 worker_cancel_cl.store(true, Ordering::SeqCst);
                                 interrupt_cl.interrupt();
-                                break;
-                            }
-                            tokio::select! {
-                                _ = abort_notified => {
-                                    interrupt_cl.interrupt();
-                                    break;
-                                }
-                                _ = tokio::time::sleep(Duration::from_millis(5)) => {}
                             }
                         }
                     });
@@ -603,6 +609,7 @@ impl CanonicalBackupSnapshot {
 
                     if let Err(err) = send_res {
                         cancel_bridge_stop.store(true, Ordering::SeqCst);
+                        stop_notify.notify_one();
                         let _ = watcher.await;
                         worker.abort_and_join().await;
                         if abort_flag.load(Ordering::Acquire) {
@@ -615,6 +622,7 @@ impl CanonicalBackupSnapshot {
 
                     let outcome = reply_rx.await;
                     cancel_bridge_stop.store(true, Ordering::SeqCst);
+                    stop_notify.notify_one();
                     let _ = watcher.await;
 
                     // Wait for worker exit so all SQLite handles are guaranteed closed before return.

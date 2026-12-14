@@ -9,13 +9,16 @@ pub(crate) mod target;
 pub(crate) mod values;
 #[cfg(test)]
 mod writer_tests;
-use crate::error::{database, database_not_committed, invalid, unavailable};
+use crate::error::{
+    cancelled, database, database_not_committed, deadline_exceeded, invalid, unavailable,
+};
 pub use export::TargetExport;
 pub use import::TargetImport;
 use notarium_core::{
     epoch::{CLOUD_RESTORE_LOCK, DataRoot, SUPPORTED_V1_EPOCH},
     error::{CommitEffect, PortError, ValidationReason},
     ids::InstallationId,
+    ports::{CallBudget, Cancellation},
 };
 use sqlx::{
     ConnectOptions, PgPool, SqlitePool,
@@ -377,79 +380,133 @@ impl ControlStore {
     }
 
     pub async fn postgres(config: PostgresConfig) -> Result<Self, PortError> {
-        Self::open_postgres(config, false).await
+        Self::open_postgres(config, None).await
     }
 
     pub async fn postgres_for_restore(
         config: PostgresConfig,
         authority: &notarium_core::ports::ServiceAuthority,
+        budget: &CallBudget,
     ) -> Result<Self, PortError> {
         authority.require(notarium_core::ports::ServicePurpose::Restore)?;
-        Self::open_postgres(config, true).await
+        Self::open_postgres(config, Some(budget.clone())).await
     }
 
-    async fn open_postgres(config: PostgresConfig, restoring: bool) -> Result<Self, PortError> {
-        tokio::spawn(Self::postgres_owned(config, restoring))
+    async fn open_postgres(
+        config: PostgresConfig,
+        restore_budget: Option<CallBudget>,
+    ) -> Result<Self, PortError> {
+        tokio::spawn(Self::postgres_owned(config, restore_budget))
             .await
             .map_err(|_| {
                 unavailable("control PostgreSQL bootstrap worker", CommitEffect::Unknown)
             })?
     }
 
-    async fn postgres_owned(config: PostgresConfig, restoring: bool) -> Result<Self, PortError> {
+    async fn postgres_owned(
+        config: PostgresConfig,
+        restore_budget: Option<CallBudget>,
+    ) -> Result<Self, PortError> {
+        let restore_ends = restore_budget
+            .as_ref()
+            .map(|budget| tokio::time::Instant::now() + budget.remaining);
+        let restore_ctx = restore_budget
+            .as_ref()
+            .zip(restore_ends)
+            .map(|(budget, ends)| (&budget.cancellation, ends));
         let options = config.options.disable_statement_logging();
-        let pool = PgPoolOptions::new()
-            .max_connections((POSTGRES_MAX_ACTIVE_WRITERS + 2) as u32)
-            .acquire_timeout(Duration::from_secs(2))
-            .after_connect(|connection, _| {
-                Box::pin(async move {
-                    sqlx::raw_sql(
-                        "SET synchronous_commit TO on; SET search_path TO v1_control, pg_catalog",
-                    )
-                    .execute(&mut *connection)
-                    .await?;
-                    sqlx::query("SET statement_timeout TO '250ms'")
-                        .execute(&mut *connection)
-                        .await?;
-                    sqlx::query("SET idle_in_transaction_session_timeout TO '500ms'")
-                        .execute(connection)
-                        .await?;
-                    Ok(())
-                })
-            })
-            .connect_with(options.clone())
-            .await
-            .map_err(database)?;
-        if let Err(error) = Self::postgres_migrate(&pool, restoring).await {
-            pool.close().await;
+        let acquire_timeout = match restore_ctx {
+            Some(ctx) => {
+                restore_remaining(ctx, "control_postgres_connect")?.min(Duration::from_secs(2))
+            }
+            None => Duration::from_secs(2),
+        };
+        let pool = bounded_restore_step(
+            restore_ctx,
+            "control_postgres_connect",
+            CommitEffect::NotCommitted,
+            async {
+                PgPoolOptions::new()
+                    .max_connections((POSTGRES_MAX_ACTIVE_WRITERS + 2) as u32)
+                    .acquire_timeout(acquire_timeout)
+                    .after_connect(|connection, _| {
+                        Box::pin(async move {
+                            sqlx::raw_sql(
+                                "SET synchronous_commit TO on; SET search_path TO v1_control, pg_catalog",
+                            )
+                            .execute(&mut *connection)
+                            .await?;
+                            sqlx::query("SET statement_timeout TO '250ms'")
+                                .execute(&mut *connection)
+                                .await?;
+                            sqlx::query("SET idle_in_transaction_session_timeout TO '500ms'")
+                                .execute(connection)
+                                .await?;
+                            Ok(())
+                        })
+                    })
+                    .connect_with(options.clone())
+                    .await
+                    .map_err(database)
+            },
+        )
+        .await?;
+        if let Err(error) = Self::postgres_migrate(&pool, restore_ctx).await {
+            close_pg_pool(&pool, restore_ctx.is_some()).await;
             return Err(error);
         }
-        let read_pool = match PgPoolOptions::new()
-            .max_connections((MAX_ACTIVE_READERS + 4) as u32)
-            .acquire_timeout(Duration::from_secs(2))
-            .after_connect(|connection, _| {
-                Box::pin(async move {
-                    sqlx::query("SET search_path TO v1_control, pg_catalog")
-                        .execute(&mut *connection)
-                        .await?;
-                    sqlx::query("SET statement_timeout TO '250ms'")
-                        .execute(&mut *connection)
-                        .await?;
-                    sqlx::query("SET idle_in_transaction_session_timeout TO '500ms'")
-                        .execute(connection)
-                        .await?;
-                    Ok(())
-                })
-            })
-            .connect_with(options)
-            .await
+        let read_acquire = match restore_ctx {
+            Some(ctx) => match restore_remaining(ctx, "control_postgres_read_connect") {
+                Ok(remaining) => remaining.min(Duration::from_secs(2)),
+                Err(error) => {
+                    close_pg_pool(&pool, true).await;
+                    return Err(error);
+                }
+            },
+            None => Duration::from_secs(2),
+        };
+        let read_pool = match bounded_restore_step(
+            restore_ctx,
+            "control_postgres_read_connect",
+            CommitEffect::NotCommitted,
+            async {
+                PgPoolOptions::new()
+                    .max_connections((MAX_ACTIVE_READERS + 4) as u32)
+                    .acquire_timeout(read_acquire)
+                    .after_connect(|connection, _| {
+                        Box::pin(async move {
+                            sqlx::query("SET search_path TO v1_control, pg_catalog")
+                                .execute(&mut *connection)
+                                .await?;
+                            sqlx::query("SET statement_timeout TO '250ms'")
+                                .execute(&mut *connection)
+                                .await?;
+                            sqlx::query("SET idle_in_transaction_session_timeout TO '500ms'")
+                                .execute(connection)
+                                .await?;
+                            Ok(())
+                        })
+                    })
+                    .connect_with(options)
+                    .await
+                    .map_err(database)
+            },
+        )
+        .await
         {
             Ok(read_pool) => read_pool,
             Err(err) => {
-                pool.close().await;
-                return Err(database(err));
+                close_pg_pool(&pool, restore_ctx.is_some()).await;
+                return Err(err);
             }
         };
+        if let Some(ctx) = restore_ctx
+            && let Err(error) = restore_remaining(ctx, "control_postgres_open")
+        {
+            close_pg_pool(&pool, true).await;
+            close_pg_pool(&read_pool, true).await;
+            return Err(error);
+        }
         Ok(Self {
             backend: Backend::Postgres { pool, read_pool },
             writes: Arc::new(RwLock::new(())),
@@ -461,92 +518,183 @@ impl ControlStore {
         })
     }
 
-    async fn postgres_migrate(pool: &PgPool, restoring: bool) -> Result<(), PortError> {
-        let mut fence = pool.acquire().await.map_err(database)?;
+    async fn postgres_migrate(
+        pool: &PgPool,
+        restore_ctx: Option<(&Cancellation, tokio::time::Instant)>,
+    ) -> Result<(), PortError> {
+        let restoring = restore_ctx.is_some();
+        let mut fence = bounded_restore_step(
+            restore_ctx,
+            "control_postgres_migrate",
+            CommitEffect::NotCommitted,
+            async { pool.acquire().await.map_err(database) },
+        )
+        .await?;
         fence.close_on_drop();
         let mut locked = false;
         let migrated = async {
-            sqlx::query("SET statement_timeout TO '5s'")
-                .execute(&mut *fence)
-                .await
-                .map_err(database)?;
-            sqlx::query("SET idle_session_timeout TO '30s'")
-                .execute(&mut *fence)
-                .await
-                .map_err(database)?;
-            sqlx::query("SELECT pg_advisory_lock_shared($1)")
-                .bind(BACKUP_LOCK)
-                .execute(&mut *fence)
-                .await
-                .map_err(database)?;
+            let fence_timeout_ms = match restore_ctx {
+                Some(ctx) => restore_remaining(ctx, "control_postgres_migrate")?
+                    .min(Duration::from_secs(5))
+                    .as_millis()
+                    .clamp(1, i32::MAX as u128),
+                None => 5_000,
+            };
+            bounded_restore_step(
+                restore_ctx,
+                "control_postgres_migrate",
+                CommitEffect::NotCommitted,
+                async {
+                    sqlx::query("SELECT set_config('statement_timeout', $1, false)")
+                        .bind(format!("{fence_timeout_ms}ms"))
+                        .execute(&mut *fence)
+                        .await
+                        .map_err(database)?;
+                    sqlx::query("SET idle_session_timeout TO '30s'")
+                        .execute(&mut *fence)
+                        .await
+                        .map_err(database)?;
+                    sqlx::query("SELECT pg_advisory_lock_shared($1)")
+                        .bind(BACKUP_LOCK)
+                        .execute(&mut *fence)
+                        .await
+                        .map_err(database)?;
+                    Ok(())
+                },
+            )
+            .await?;
             locked = true;
             // The migration connection is separate from the session-level
             // fence and is explicitly closed before the fence is released.
-            let mut connection = pool.acquire().await.map_err(database)?;
+            let mut connection = bounded_restore_step(
+                restore_ctx,
+                "control_postgres_migrate",
+                CommitEffect::NotCommitted,
+                async { pool.acquire().await.map_err(database) },
+            )
+            .await?;
             connection.close_on_drop();
             let migration = async {
-                sqlx::query("SET statement_timeout TO '15s'")
-                    .execute(&mut *connection)
-                    .await
-                    .map_err(database)?;
-                sqlx::query("SET idle_in_transaction_session_timeout TO '15s'")
-                    .execute(&mut *connection)
-                    .await
-                    .map_err(database)?;
-                // Check the server and this writer before the first persistent change.
-                let durable: bool = sqlx::query_scalar(
-                    "SELECT pg_catalog.current_setting('fsync') = 'on'
-                        AND pg_catalog.current_setting('synchronous_commit') = 'on'",
+                let mig_timeout_ms = match restore_ctx {
+                    Some(ctx) => restore_remaining(ctx, "control_postgres_migrate")?
+                        .min(Duration::from_secs(15))
+                        .as_millis()
+                        .clamp(1, i32::MAX as u128),
+                    None => 15_000,
+                };
+                bounded_restore_step(
+                    restore_ctx,
+                    "control_postgres_migrate",
+                    CommitEffect::NotCommitted,
+                    async {
+                        sqlx::query(
+                            "SELECT set_config('statement_timeout', $1, false),
+                                    set_config('idle_in_transaction_session_timeout', $1, false)",
+                        )
+                        .bind(format!("{mig_timeout_ms}ms"))
+                        .execute(&mut *connection)
+                        .await
+                        .map_err(database)?;
+                        // Check the server and this writer before the first persistent change.
+                        let durable: bool = sqlx::query_scalar(
+                            "SELECT pg_catalog.current_setting('fsync') = 'on'
+                                AND pg_catalog.current_setting('synchronous_commit') = 'on'",
+                        )
+                        .fetch_one(&mut *connection)
+                        .await
+                        .map_err(|_| {
+                            unavailable("control PostgreSQL durability", CommitEffect::NotCommitted)
+                        })?;
+                        if !durable {
+                            return Err(unavailable(
+                                "control PostgreSQL durability",
+                                CommitEffect::NotCommitted,
+                            ));
+                        }
+                        if !restoring {
+                            check_postgres_restore(&mut connection).await?;
+                        }
+                        Ok(())
+                    },
                 )
-                .fetch_one(&mut *connection)
+                .await?;
+                bounded_restore_step(
+                    restore_ctx,
+                    "control_postgres_schema",
+                    CommitEffect::Unknown,
+                    async {
+                        sqlx::query("CREATE SCHEMA IF NOT EXISTS v1_control")
+                            .execute(&mut *connection)
+                            .await
+                            .map_err(database)?;
+                        POSTGRES_MIGRATIONS
+                            .run_direct(None, &mut *connection, false)
+                            .await
+                            .map_err(|_| {
+                                unavailable("control PostgreSQL schema", CommitEffect::Unknown)
+                            })
+                    },
+                )
                 .await
-                .map_err(|_| {
-                    unavailable("control PostgreSQL durability", CommitEffect::NotCommitted)
-                })?;
-                if !durable {
-                    return Err(unavailable(
-                        "control PostgreSQL durability",
-                        CommitEffect::NotCommitted,
-                    ));
-                }
-                if !restoring {
-                    check_postgres_restore(&mut connection).await?;
-                }
-                sqlx::query("CREATE SCHEMA IF NOT EXISTS v1_control")
-                    .execute(&mut *connection)
-                    .await
-                    .map_err(database)?;
-                POSTGRES_MIGRATIONS
-                    .run_direct(None, &mut *connection, false)
-                    .await
-                    .map_err(|_| unavailable("control PostgreSQL schema", CommitEffect::Unknown))
             }
             .await;
-            let closed = connection.close().await.map_err(database);
+            let closed = if restoring {
+                tokio::time::timeout(Duration::from_millis(250), connection.close())
+                    .await
+                    .map_err(|_| {
+                        unavailable("control PostgreSQL migration close", CommitEffect::Unknown)
+                    })
+                    .and_then(|res| res.map_err(database))
+            } else {
+                connection.close().await.map_err(database)
+            };
             migration?;
             closed
         }
         .await;
         let unlocked = if locked {
-            sqlx::query_scalar::<_, bool>("SELECT pg_advisory_unlock_shared($1)")
-                .bind(BACKUP_LOCK)
-                .fetch_one(&mut *fence)
-                .await
-                .map_err(database)
-                .and_then(|unlocked| {
-                    if unlocked {
-                        Ok(())
-                    } else {
+            let unlock = async {
+                sqlx::query_scalar::<_, bool>("SELECT pg_advisory_unlock_shared($1)")
+                    .bind(BACKUP_LOCK)
+                    .fetch_one(&mut *fence)
+                    .await
+                    .map_err(database)
+                    .and_then(|unlocked| {
+                        if unlocked {
+                            Ok(())
+                        } else {
+                            Err(unavailable(
+                                "control PostgreSQL bootstrap fence",
+                                CommitEffect::Unknown,
+                            ))
+                        }
+                    })
+            };
+            if restoring {
+                tokio::time::timeout(Duration::from_millis(250), unlock)
+                    .await
+                    .unwrap_or_else(|_| {
                         Err(unavailable(
                             "control PostgreSQL bootstrap fence",
                             CommitEffect::Unknown,
                         ))
-                    }
-                })
+                    })
+            } else {
+                unlock.await
+            }
         } else {
             Ok(())
         };
-        let closed = fence.close().await.map_err(database);
+        let closed = if restoring {
+            tokio::time::timeout(Duration::from_millis(250), fence.close())
+                .await
+                .map_err(|_| {
+                    unavailable("control PostgreSQL bootstrap close", CommitEffect::Unknown)
+                })
+                .and_then(|res| res.map_err(database))
+        } else {
+            fence.close().await.map_err(database)
+        };
         migrated?;
         unlocked?;
         closed
@@ -1164,5 +1312,46 @@ impl WriteTransaction {
     pub(crate) async fn commit(mut self) -> Result<(), PortError> {
         let resources = self.resources.take().expect("live write transaction");
         Box::pin(resources.commit()).await
+    }
+}
+
+fn restore_remaining(
+    ctx: (&Cancellation, tokio::time::Instant),
+    label: &'static str,
+) -> Result<Duration, PortError> {
+    let (cancel, ends) = ctx;
+    if cancel.is_cancelled() {
+        return Err(cancelled(label, CommitEffect::NotCommitted));
+    }
+    let remaining = ends.saturating_duration_since(tokio::time::Instant::now());
+    if remaining.is_zero() {
+        return Err(deadline_exceeded(label, CommitEffect::NotCommitted));
+    }
+    Ok(remaining)
+}
+
+async fn bounded_restore_step<T, F: std::future::Future<Output = Result<T, PortError>>>(
+    restore_ctx: Option<(&Cancellation, tokio::time::Instant)>,
+    label: &'static str,
+    effect: CommitEffect,
+    fut: F,
+) -> Result<T, PortError> {
+    let Some((cancel, ends)) = restore_ctx else {
+        return fut.await;
+    };
+    restore_remaining((cancel, ends), label)?;
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(cancelled(label, effect)),
+        () = tokio::time::sleep_until(ends) => Err(deadline_exceeded(label, effect)),
+        res = fut => res,
+    }
+}
+
+async fn close_pg_pool(pool: &PgPool, bounded: bool) {
+    if bounded {
+        let _ = tokio::time::timeout(Duration::from_millis(250), pool.close()).await;
+    } else {
+        pool.close().await;
     }
 }

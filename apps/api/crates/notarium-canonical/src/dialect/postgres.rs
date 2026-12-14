@@ -1,10 +1,14 @@
-use std::sync::{Arc, Mutex};
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use notarium_core::{
     DomainError,
     epoch::{CLOUD_CANONICAL_SCHEMA, CLOUD_RESTORE_LOCK, DatabaseWitness, SUPPORTED_V1_EPOCH},
     error::PortError,
     ids::InstallationId,
+    ports::Cancellation,
 };
 use sqlx::{
     Connection, PgConnection, PgPool,
@@ -12,7 +16,7 @@ use sqlx::{
 };
 
 use crate::{
-    codec::internal_not_committed,
+    codec::{cancelled_not_committed, deadline_not_committed, internal_not_committed},
     config::{PgConnectConfig, PgTransport, validate_pg_schema_name},
     schema::bootstrap_postgres_schema,
 };
@@ -186,20 +190,73 @@ impl Drop for StorePgConnection {
     }
 }
 
+fn check_restore_remaining(
+    budget: (&Cancellation, tokio::time::Instant),
+    op: &'static str,
+) -> Result<Duration, PortError> {
+    let (cancel, ends) = budget;
+    if cancel.is_cancelled() {
+        return Err(cancelled_not_committed(op, "restore bootstrap cancelled"));
+    }
+    let remaining = ends.saturating_duration_since(tokio::time::Instant::now());
+    if remaining.is_zero() {
+        return Err(deadline_not_committed(
+            op,
+            "restore bootstrap deadline exceeded",
+        ));
+    }
+    Ok(remaining)
+}
+
+async fn bounded_pg_restore_step<T, F: std::future::Future<Output = Result<T, PortError>>>(
+    restore_budget: Option<(&Cancellation, tokio::time::Instant)>,
+    op: &'static str,
+    fut: F,
+) -> Result<T, PortError> {
+    let Some((cancel, ends)) = restore_budget else {
+        return fut.await;
+    };
+    check_restore_remaining((cancel, ends), op)?;
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(cancelled_not_committed(op, "restore bootstrap cancelled")),
+        () = tokio::time::sleep_until(ends) => Err(deadline_not_committed(op, "restore bootstrap deadline exceeded")),
+        res = fut => res,
+    }
+}
+
 pub(crate) async fn open_and_bootstrap_postgres(
     connect: &PgConnectConfig,
     schema: &str,
     installation_id: &InstallationId,
     object_namespace: Option<notarium_core::ids::ContentDigest>,
     pool_size: u32,
-    restoring: bool,
+    restore_budget: Option<(&Cancellation, tokio::time::Instant)>,
 ) -> Result<(StorePgPool, DatabaseWitness, String), PortError> {
+    let restoring = restore_budget.is_some();
     let validated_schema = validate_pg_schema_name(schema)?.to_owned();
     let options = build_pg_connect_options(connect);
+    let bootstrap_options = match restore_budget {
+        Some(budget) => {
+            let remaining = check_restore_remaining(budget, "pg_bootstrap_connect")?;
+            let timeout_ms = remaining.as_millis().clamp(1, i32::MAX as u128) as i32;
+            options.clone().options([
+                ("statement_timeout", timeout_ms),
+                ("lock_timeout", timeout_ms),
+                ("idle_in_transaction_session_timeout", timeout_ms),
+                ("client_connection_check_interval", 1000),
+            ])
+        }
+        None => options.clone(),
+    };
 
-    let mut bootstrap_conn = PgConnection::connect_with(&options)
-        .await
-        .map_err(|err| internal_not_committed("pg_bootstrap_connect", err.to_string()))?;
+    let mut bootstrap_conn =
+        bounded_pg_restore_step(restore_budget, "pg_bootstrap_connect", async {
+            PgConnection::connect_with(&bootstrap_options)
+                .await
+                .map_err(|err| internal_not_committed("pg_bootstrap_connect", err.to_string()))
+        })
+        .await?;
 
     if !restoring {
         // The journal can still be invisible while restore owns the empty database.
@@ -250,36 +307,37 @@ pub(crate) async fn open_and_bootstrap_postgres(
         }
     }
 
-    sqlx::query("SET synchronous_commit = on")
-        .execute(&mut bootstrap_conn)
-        .await
-        .map_err(|err| internal_not_committed("pg_set_sync_commit", err.to_string()))?;
-
-    let (sync_commit, fsync): (String, String) =
-        sqlx::query_as("SELECT current_setting('synchronous_commit'), current_setting('fsync')")
-            .fetch_one(&mut bootstrap_conn)
+    let witness = bounded_pg_restore_step(restore_budget, "pg_bootstrap_schema", async {
+        sqlx::query("SET synchronous_commit = on")
+            .execute(&mut bootstrap_conn)
             .await
-            .map_err(|err| {
-                internal_not_committed("pg_read_durability_settings", err.to_string())
-            })?;
-    if !sync_commit.eq_ignore_ascii_case("on") {
-        return Err(internal_not_committed(
-            "pg_sync_commit_disabled",
-            format!("SHOW synchronous_commit={sync_commit}, expected on"),
-        ));
-    }
+            .map_err(|err| internal_not_committed("pg_set_sync_commit", err.to_string()))?;
 
-    if !fsync.eq_ignore_ascii_case("on") {
-        return Err(internal_not_committed(
-            "pg_fsync_disabled",
-            format!("PostgreSQL fsync={fsync}, expected on"),
-        ));
-    }
+        let (sync_commit, fsync): (String, String) = sqlx::query_as(
+            "SELECT current_setting('synchronous_commit'), current_setting('fsync')",
+        )
+        .fetch_one(&mut bootstrap_conn)
+        .await
+        .map_err(|err| internal_not_committed("pg_read_durability_settings", err.to_string()))?;
+        if !sync_commit.eq_ignore_ascii_case("on") {
+            return Err(internal_not_committed(
+                "pg_sync_commit_disabled",
+                format!("SHOW synchronous_commit={sync_commit}, expected on"),
+            ));
+        }
 
-    let witness =
-        bootstrap_postgres_schema(&mut bootstrap_conn, &validated_schema, installation_id).await?;
+        if !fsync.eq_ignore_ascii_case("on") {
+            return Err(internal_not_committed(
+                "pg_fsync_disabled",
+                format!("PostgreSQL fsync={fsync}, expected on"),
+            ));
+        }
 
-    let _ = bootstrap_conn.close().await;
+        bootstrap_postgres_schema(&mut bootstrap_conn, &validated_schema, installation_id).await
+    })
+    .await?;
+
+    let _ = tokio::time::timeout(Duration::from_millis(250), bootstrap_conn.close()).await;
 
     let init_session_sql = Arc::new(format!(
         "SET search_path TO \"{validated_schema}\"; \
@@ -290,21 +348,35 @@ pub(crate) async fn open_and_bootstrap_postgres(
          SET random_page_cost = 0.2; \
          SET client_connection_check_interval = '20ms';"
     ));
-    let pool = PgPoolOptions::new()
+    let mut pool_options = PgPoolOptions::new()
         .max_connections(pool_size.max(1))
-        .test_before_acquire(false)
-        .after_connect(move |conn, _meta| {
-            let init_session_sql = Arc::clone(&init_session_sql);
-            Box::pin(async move {
-                sqlx::raw_sql(sqlx::AssertSqlSafe(init_session_sql.as_str()))
-                    .execute(&mut *conn)
-                    .await?;
-                Ok(())
+        .test_before_acquire(false);
+    if let Some(budget) = restore_budget {
+        let remaining = check_restore_remaining(budget, "pg_pool_connect")?;
+        pool_options = pool_options.acquire_timeout(remaining.min(Duration::from_secs(30)));
+    }
+    let pool = bounded_pg_restore_step(restore_budget, "pg_pool_connect", async {
+        pool_options
+            .after_connect(move |conn, _meta| {
+                let init_session_sql = Arc::clone(&init_session_sql);
+                Box::pin(async move {
+                    sqlx::raw_sql(sqlx::AssertSqlSafe(init_session_sql.as_str()))
+                        .execute(&mut *conn)
+                        .await?;
+                    Ok(())
+                })
             })
-        })
-        .connect_with(options)
-        .await
-        .map_err(|err| internal_not_committed("pg_pool_connect", err.to_string()))?;
+            .connect_with(options)
+            .await
+            .map_err(|err| internal_not_committed("pg_pool_connect", err.to_string()))
+    })
+    .await?;
+    if let Some(budget) = restore_budget
+        && let Err(error) = check_restore_remaining(budget, "pg_pool_connect")
+    {
+        let _ = tokio::time::timeout(Duration::from_millis(250), pool.close()).await;
+        return Err(error);
+    }
 
     let pool = StorePgPool {
         pool,
