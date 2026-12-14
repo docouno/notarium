@@ -1,20 +1,34 @@
 //! Versioned bounded PostgreSQL backup stream.
 use crate::{
-    error::invalid,
+    error::{invalid, unavailable},
     store::target::{TARGET_SCHEMA_VERSION, TargetPosition, TargetRecord, TargetTable},
 };
 use notarium_core::{
-    error::{PortError, ValidationReason},
+    error::{CommitEffect, PortError, ValidationReason},
     ids::ContentDigest,
     ports::{BackupWitness, MAX_BACKUP_KEYS},
 };
 use serde::{Deserialize, Serialize};
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 const MAGIC: &[u8; 16] = b"NOTARIUMCTRL\0\0\0\x01";
 // Target rows are at most 8 MiB; the framing envelope has a fixed small overhead.
 const MAX_FRAME: usize = 8 * 1024 * 1024 + 128;
+// Omitted `Option` fields shrink wire JSON relative to `serde_json::to_writer`
+// (worst-case < 200 B across all tables), so trigger exact `encoded_size()`
+// checks well below `EXPORT_PAGE_BYTES` while keeping normal rows zero-cost.
+const ROW_SIZE_CHECK_THRESHOLD: usize = crate::store::EXPORT_PAGE_BYTES - 4096;
 fn invalid_stream() -> PortError {
     invalid(ValidationReason::InvalidState)
+}
+fn spool_read_error(error: std::io::Error, eof_is_truncation: bool) -> PortError {
+    match error.kind() {
+        ErrorKind::UnexpectedEof if eof_is_truncation => invalid_stream(),
+        ErrorKind::InvalidData => invalid(ValidationReason::InvalidDigest),
+        _ => unavailable("control spool read", CommitEffect::NotCommitted),
+    }
+}
+fn spool_write_error(_: std::io::Error) -> PortError {
+    unavailable("control spool write", CommitEffect::NotCommitted)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -57,7 +71,7 @@ impl<R: Read> SpoolReader<R> {
         let mut magic = [0; 16];
         reader
             .read_exact(&mut magic)
-            .map_err(|_| invalid_stream())?;
+            .map_err(|err| spool_read_error(err, true))?;
         if &magic != MAGIC {
             return Err(invalid_stream());
         }
@@ -126,7 +140,7 @@ impl<R: Read> SpoolReader<R> {
                     // `EXPORT_PAGE_BYTES` during spool verification (parity with
                     // `TargetImport::append` and Cloud restore) without extra
                     // serialization cost on normal rows.
-                    if frame_len > crate::store::EXPORT_PAGE_BYTES - 64 {
+                    if frame_len > ROW_SIZE_CHECK_THRESHOLD {
                         record.encoded_size()?;
                     }
                     let key = record.position();
@@ -154,7 +168,7 @@ impl<R: Read> SpoolReader<R> {
                     if self
                         .reader
                         .read(&mut trailing)
-                        .map_err(|_| invalid_stream())?
+                        .map_err(|err| spool_read_error(err, false))?
                         != 0
                     {
                         return Err(invalid_stream());
@@ -175,7 +189,7 @@ fn read_frame(
     let mut length = [0; 4];
     reader
         .read_exact(&mut length)
-        .map_err(|_| invalid_stream())?;
+        .map_err(|err| spool_read_error(err, true))?;
     let len = u32::from_be_bytes(length) as usize;
     if len == 0 || len > MAX_FRAME {
         return Err(invalid(ValidationReason::InvalidLimit));
@@ -183,7 +197,7 @@ fn read_frame(
     let mut bytes = vec![0; len];
     reader
         .read_exact(&mut bytes)
-        .map_err(|_| invalid_stream())?;
+        .map_err(|err| spool_read_error(err, true))?;
     let source = std::str::from_utf8(&bytes).map_err(|_| invalid_stream())?;
     // Frame and row DTOs are closed; nested persisted JSON is revalidated by
     // TargetRecord::validate instead of normalizing or discarding fields.
@@ -206,7 +220,7 @@ pub(crate) struct SpoolWriter<W> {
 }
 impl<W: Write> SpoolWriter<W> {
     pub(crate) fn new(mut writer: W, witness: BackupWitness) -> Result<Self, PortError> {
-        writer.write_all(MAGIC).map_err(|_| invalid_stream())?;
+        writer.write_all(MAGIC).map_err(spool_write_error)?;
         let mut digest = blake3::Hasher::new();
         digest.update(MAGIC);
         let mut value = Self {
@@ -233,7 +247,7 @@ impl<W: Write> SpoolWriter<W> {
         self.writer
             .write_all(&length)
             .and_then(|()| self.writer.write_all(&bytes))
-            .map_err(|_| invalid_stream())?;
+            .map_err(spool_write_error)?;
         self.digest.update(&length);
         self.digest.update(&bytes);
         self.bytes = self
@@ -292,7 +306,7 @@ impl<W: Write> SpoolWriter<W> {
             counts: self.counts.clone(),
             digest,
         })?;
-        self.writer.flush().map_err(|_| invalid_stream())?;
+        self.writer.flush().map_err(spool_write_error)?;
         Ok((self.writer, self.bytes))
     }
 }
@@ -496,37 +510,174 @@ mod tests {
             frame_bytes.len()
         );
 
-        let mut frames = decode_frames(&fixture());
-        let tbl_idx = frames
-            .iter()
-            .position(|f| f["frame"] == "table" && f["table"] == "provider_call_log")
-            .unwrap();
-        frames.insert(
-            tbl_idx + 1,
-            serde_json::to_value(Frame::Row {
-                record: Box::new(record),
-            })
-            .unwrap(),
-        );
-        frames[tbl_idx + 2]["count"] = json!(1);
-        let table_pos = TargetTable::ALL
-            .iter()
-            .position(|t| *t == TargetTable::ProviderCallLog)
-            .unwrap();
-        frames.last_mut().unwrap()["counts"][table_pos] = json!(1);
-        let bytes = encode_frames(frames);
+        let build_stream = |row_frame: Value| {
+            let mut frames = decode_frames(&fixture());
+            let tbl_idx = frames
+                .iter()
+                .position(|f| f["frame"] == "table" && f["table"] == "provider_call_log")
+                .unwrap();
+            frames.insert(tbl_idx + 1, row_frame);
+            frames[tbl_idx + 2]["count"] = json!(1);
+            let table_pos = TargetTable::ALL
+                .iter()
+                .position(|t| *t == TargetTable::ProviderCallLog)
+                .unwrap();
+            frames.last_mut().unwrap()["counts"][table_pos] = json!(1);
+            encode_frames(frames)
+        };
 
-        let mut reader = SpoolReader::open(bytes.as_slice()).unwrap();
-        // Skip the fixture user row, then observe InvalidLimit on the oversized row.
-        assert!(reader.next_record().unwrap().is_some());
-        let err = reader.next_record().unwrap_err();
+        let full_frame = serde_json::to_value(Frame::Row {
+            record: Box::new(record),
+        })
+        .unwrap();
+        // Also strip all `null` Option fields from the wire frame so its length
+        // drops well below `EXPORT_PAGE_BYTES - 64` while `encoded_size()` stays
+        // above `EXPORT_PAGE_BYTES`.
+        let mut sparse_frame = full_frame.clone();
+        sparse_frame["record"]["row"]
+            .as_object_mut()
+            .unwrap()
+            .retain(|_, value| !value.is_null());
+        let sparse_len = serde_json::to_vec(&sparse_frame).unwrap().len();
         assert!(
-            matches!(
-                &err,
-                PortError::Domain(DomainError::ValidationFailed { diagnostic })
-                    if diagnostic.reason == ValidationReason::InvalidLimit
-            ),
-            "expected InvalidLimit, got {err:?}"
+            sparse_len < crate::store::EXPORT_PAGE_BYTES - 64,
+            "sparse wire frame ({sparse_len}) must exercise the omitted-Option path"
         );
+
+        for row_frame in [full_frame, sparse_frame] {
+            let bytes = build_stream(row_frame);
+            let mut reader = SpoolReader::open(bytes.as_slice()).unwrap();
+            // Skip the fixture user row, then observe InvalidLimit on the oversized row.
+            assert!(reader.next_record().unwrap().is_some());
+            let err = reader.next_record().unwrap_err();
+            assert!(
+                matches!(
+                    &err,
+                    PortError::Domain(DomainError::ValidationFailed { diagnostic })
+                        if diagnostic.reason == ValidationReason::InvalidLimit
+                ),
+                "expected InvalidLimit, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn spool_reader_and_writer_preserve_operational_io_and_digest_errors() {
+        use notarium_core::DomainError;
+
+        struct FaultReader {
+            data: Vec<u8>,
+            pos: usize,
+            fail_at: usize,
+            kind: ErrorKind,
+        }
+        impl Read for FaultReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.pos >= self.fail_at {
+                    return Err(std::io::Error::new(self.kind, "injected"));
+                }
+                let max = (self.fail_at - self.pos).min(buf.len());
+                let avail = (self.data.len() - self.pos).min(max);
+                buf[..avail].copy_from_slice(&self.data[self.pos..self.pos + avail]);
+                self.pos += avail;
+                Ok(avail)
+            }
+        }
+        struct FaultWriter(ErrorKind);
+        impl Write for FaultWriter {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(self.0, "injected"))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::Error::new(self.0, "injected"))
+            }
+        }
+
+        let valid = fixture();
+        // Operational I/O error at open, mid-frame, and trailing EOF check.
+        let open_err = SpoolReader::open(FaultReader {
+            data: valid.clone(),
+            pos: 0,
+            fail_at: 0,
+            kind: ErrorKind::TimedOut,
+        })
+        .err()
+        .unwrap();
+        assert!(matches!(
+            open_err,
+            PortError::Unavailable(ref f) if f.effect() == CommitEffect::NotCommitted
+        ));
+
+        let mut mid = SpoolReader::open(FaultReader {
+            data: valid.clone(),
+            pos: 0,
+            fail_at: valid.len() - 8,
+            kind: ErrorKind::ConnectionReset,
+        })
+        .unwrap();
+        let mid_err = loop {
+            match mid.next_record() {
+                Ok(Some(_)) => {}
+                Ok(None) => panic!("expected operational I/O error"),
+                Err(err) => break err,
+            }
+        };
+        assert!(matches!(
+            mid_err,
+            PortError::Unavailable(ref f) if f.effect() == CommitEffect::NotCommitted
+        ));
+
+        let mut trailing = SpoolReader::open(FaultReader {
+            data: valid.clone(),
+            pos: 0,
+            fail_at: valid.len(),
+            kind: ErrorKind::TimedOut,
+        })
+        .unwrap();
+        let trail_err = loop {
+            match trailing.next_record() {
+                Ok(Some(_)) => {}
+                Ok(None) => panic!("expected trailing I/O error"),
+                Err(err) => break err,
+            }
+        };
+        assert!(matches!(
+            trail_err,
+            PortError::Unavailable(ref f) if f.effect() == CommitEffect::NotCommitted
+        ));
+
+        // Tampered payload (`InvalidData` from authenticated_payload) maps to InvalidDigest.
+        let mut tampered = SpoolReader::open(FaultReader {
+            data: valid.clone(),
+            pos: 0,
+            fail_at: valid.len(),
+            kind: ErrorKind::InvalidData,
+        })
+        .unwrap();
+        let tamper_err = loop {
+            match tampered.next_record() {
+                Ok(Some(_)) => {}
+                Ok(None) => panic!("expected digest error"),
+                Err(err) => break err,
+            }
+        };
+        assert!(matches!(
+            tamper_err,
+            PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
+                if diagnostic.reason == ValidationReason::InvalidDigest
+        ));
+
+        // Writer I/O failure maps to Unavailable(NotCommitted), never InvalidState.
+        let witness = SpoolReader::open(valid.as_slice())
+            .unwrap()
+            .witness()
+            .clone();
+        let write_err = SpoolWriter::new(FaultWriter(ErrorKind::WriteZero), witness)
+            .err()
+            .unwrap();
+        assert!(matches!(
+            write_err,
+            PortError::Unavailable(ref f) if f.effect() == CommitEffect::NotCommitted
+        ));
     }
 }

@@ -19,7 +19,7 @@ use notarium_core::{
 use super::{invalid, storage_io};
 use crate::{import::check_cancelled, worker::BlockingIo};
 
-const SCRATCH_GRACE: Duration = Duration::from_secs(3600);
+pub(super) const SCRATCH_GRACE: Duration = Duration::from_secs(3600);
 const SCRATCH_LOCK: &str = ".owner";
 const SCRATCH_MARKER: &[u8] = b"notarium-archive-scratch-v1\n";
 
@@ -110,6 +110,13 @@ impl ScratchDirectory {
                     if (!marked && !unfinished) || lock.try_lock().is_err() {
                         continue;
                     }
+                    struct LockGuard<'a>(&'a fs::File);
+                    impl Drop for LockGuard<'_> {
+                        fn drop(&mut self) {
+                            let _ = self.0.unlock();
+                        }
+                    }
+                    let _guard = LockGuard(&lock);
                     // A creator that died before writing the marker cannot
                     // have admitted any payload. Leave other files alone.
                     if unfinished

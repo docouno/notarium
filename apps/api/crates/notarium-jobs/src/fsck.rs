@@ -105,7 +105,7 @@ pub(crate) struct VerifiedArchive {
 }
 
 impl VerifiedArchive {
-    pub(crate) fn control(&self) -> Result<impl Read + Seek + Send + 'static, PortError> {
+    pub(crate) fn control(&self) -> Result<ArchiveRange, PortError> {
         self.view(1)
     }
 
@@ -185,19 +185,28 @@ pub(crate) fn verify_archive(
 ) -> Result<VerifiedArchive, PortError> {
     check_cancelled(&budget.cancellation)?;
     let source = input.source.with_cancellation(budget.cancellation.clone());
-    let opened = open_zip(
+    let result = verify_archive_inner(source.clone(), keyring, budget, options);
+    check_cancelled(&budget.cancellation)?;
+    if let Some(kind) = source.source_error() {
+        return Err(io_error(kind.into()));
+    }
+    result
+}
+
+fn verify_archive_inner(
+    source: ArchiveRange,
+    keyring: &Path,
+    budget: &CallBudget,
+    options: BackupOptions,
+) -> Result<VerifiedArchive, PortError> {
+    let (mut zip, spans) = open_zip(
         source.clone(),
         ZipLimits {
             bytes: options.max_archive_bytes,
             metadata_bytes: MANIFEST_LIMIT as u64,
             entries: ZIP_NAMES.len(),
         },
-    );
-    check_cancelled(&budget.cancellation)?;
-    if let Some(kind) = source.source_error() {
-        return Err(io_error(kind.into()));
-    }
-    let (mut zip, spans) = opened?;
+    )?;
     if zip.len() != ZIP_NAMES.len() || !zip.comment().is_empty() {
         return Err(invalid(ValidationReason::InvalidArchive));
     }
@@ -226,7 +235,9 @@ pub(crate) fn verify_archive(
         return Err(invalid(ValidationReason::BudgetExceeded));
     }
     let mut bytes = Vec::new();
-    manifest_file.read_to_end(&mut bytes).map_err(io_error)?;
+    manifest_file
+        .read_to_end(&mut bytes)
+        .map_err(|_| invalid(ValidationReason::InvalidArchive))?;
     let manifest: Manifest =
         serde_json::from_slice(&bytes).map_err(|_| invalid(ValidationReason::InvalidArchive))?;
     if manifest.version != 1 {
@@ -883,7 +894,50 @@ pub(crate) fn verify_sqlite_references(
     Ok(revisions)
 }
 
+pub(crate) fn verify_control_epoch_record(
+    seen: &mut bool,
+    singleton: i64,
+    epoch_version: i64,
+    installation_id: &str,
+    state: &str,
+    expected_installation: &InstallationId,
+) -> Result<(), PortError> {
+    if *seen
+        || singleton != 1
+        || epoch_version != i64::from(SUPPORTED_V1_EPOCH)
+        || installation_id != expected_installation.as_str()
+        || state != "ready"
+    {
+        return Err(invalid(ValidationReason::InvalidState));
+    }
+    *seen = true;
+    Ok(())
+}
+
 fn verify_control_spool(
+    input: ArchiveRange,
+    manifest: &Manifest,
+    keyring: &Path,
+    budget: &CallBudget,
+    histories: &[ChangeCursor],
+    identities: &mut SpaceIdentities,
+) -> Result<Vec<KeyCanary>, PortError> {
+    let result = verify_control_spool_inner(
+        input.clone(),
+        manifest,
+        keyring,
+        budget,
+        histories,
+        identities,
+    );
+    check_cancelled(&budget.cancellation)?;
+    if let Some(kind) = input.source_error() {
+        return Err(io_error(kind.into()));
+    }
+    result
+}
+
+fn verify_control_spool_inner(
     input: ArchiveRange,
     manifest: &Manifest,
     keyring: &Path,
@@ -907,19 +961,20 @@ fn verify_control_spool(
         checks.check_control(&row, None)?;
         match row {
             TargetRecord::V1StorageEpoch {
+                singleton,
                 installation_id,
                 state,
                 epoch_version,
                 ..
             } => {
-                if found_installation
-                    || installation_id != manifest.installation.as_str()
-                    || state != "ready"
-                    || epoch_version != i64::from(SUPPORTED_V1_EPOCH)
-                {
-                    return Err(invalid(ValidationReason::InvalidState));
-                }
-                found_installation = true;
+                verify_control_epoch_record(
+                    &mut found_installation,
+                    singleton,
+                    epoch_version,
+                    &installation_id,
+                    &state,
+                    &manifest.installation,
+                )?;
             }
             TargetRecord::SecretKeyring {
                 key_id,
@@ -1314,6 +1369,9 @@ impl CasIndex {
 }
 
 fn read_index_header(input: &mut impl Read, bytes: u64) -> Result<u64, PortError> {
+    if bytes < CAS_HEADER_BYTES {
+        return Err(invalid(ValidationReason::InvalidArchive));
+    }
     let mut head = [0; CAS_HEADER_BYTES as usize];
     input.read_exact(&mut head).map_err(io_error)?;
     let count = u64::from_be_bytes(head[8..].try_into().unwrap());
@@ -1366,6 +1424,13 @@ fn check_index_and_data(
             .checked_add(record.raw)
             .filter(|size| *size <= crate::backup_format::raw_cas_limit(options.max_archive_bytes))
             .ok_or_else(|| invalid(ValidationReason::BudgetExceeded))?;
+        if record
+            .offset
+            .checked_add(record.compressed)
+            .is_none_or(|end| end > index.data.len())
+        {
+            return Err(invalid(ValidationReason::InvalidArchive));
+        }
         if record.compressed <= MAX_BUFFERED_FRAME_BYTES {
             frame_buf.resize(record.compressed as usize, 0);
             data_reader.read_exact(&mut frame_buf).map_err(io_error)?;
@@ -1419,7 +1484,11 @@ pub(crate) fn verify_frame_slice(
         check_cancelled(cancellation)?;
         let mut out_buf = OutBuffer::around(out_scratch);
         let before_in = in_buf.pos();
-        let status = dctx.run(&mut in_buf, &mut out_buf).map_err(io_error)?;
+        // `frame` is already buffered in memory, so decoder errors represent
+        // corrupt frames or `WindowLogMax(23)` violations rather than I/O faults.
+        let status = dctx
+            .run(&mut in_buf, &mut out_buf)
+            .map_err(|_| invalid(ValidationReason::InvalidDigest))?;
         let produced = out_buf.as_slice();
         if !produced.is_empty() {
             raw_bytes = raw_bytes
@@ -1446,6 +1515,31 @@ pub(crate) fn verify_frame_slice(
     Ok(())
 }
 
+struct TrackedRead<R> {
+    inner: R,
+    io_err: Option<io::ErrorKind>,
+}
+
+impl<R: Read> Read for TrackedRead<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self.inner.read(buf) {
+            Ok(n) => Ok(n),
+            Err(err) => {
+                if self.io_err.is_none() {
+                    self.io_err = Some(err.kind());
+                }
+                Err(err)
+            }
+        }
+    }
+}
+
+impl<R: Seek> Seek for TrackedRead<R> {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        self.inner.seek(pos)
+    }
+}
+
 pub(crate) fn verify_frame(
     input: impl Read + Seek,
     record: &CasRecord,
@@ -1453,8 +1547,12 @@ pub(crate) fn verify_frame(
     cancellation: &Cancellation,
 ) -> Result<(), PortError> {
     chat.check_size(record.raw)?;
+    let tracked = TrackedRead {
+        inner: input,
+        io_err: None,
+    };
     let mut decoder =
-        zstd::stream::read::Decoder::with_buffer(BufReader::with_capacity(64 * 1024, input))
+        zstd::stream::read::Decoder::with_buffer(BufReader::with_capacity(64 * 1024, tracked))
             .map_err(io_error)?
             .single_frame();
     decoder.window_log_max(23).map_err(io_error)?;
@@ -1463,15 +1561,26 @@ pub(crate) fn verify_frame(
     } else {
         record.raw as usize
     });
-    let raw = if chat == ChatCheck::Skip {
-        copy_hash(&mut decoder, &mut io::sink(), record.raw, cancellation)?
+    let decode = if chat == ChatCheck::Skip {
+        copy_hash(&mut decoder, &mut io::sink(), record.raw, cancellation)
     } else {
-        copy_hash(&mut decoder, &mut body, record.raw, cancellation)?
+        copy_hash(&mut decoder, &mut body, record.raw, cancellation)
     };
-    let mut source = decoder.finish();
+    let mut buffered = decoder.finish();
+    let raw = match decode {
+        Ok(raw) => raw,
+        Err(PortError::Internal(_)) => {
+            check_cancelled(cancellation)?;
+            if let Some(kind) = buffered.get_ref().io_err {
+                return Err(io_error(kind.into()));
+            }
+            return Err(invalid(ValidationReason::InvalidDigest));
+        }
+        Err(err) => return Err(err),
+    };
     if raw.bytes != record.raw
         || raw.digest != record.digest
-        || source.stream_position().map_err(io_error)? != record.compressed
+        || buffered.stream_position().map_err(io_error)? != record.compressed
     {
         return Err(invalid(ValidationReason::InvalidDigest));
     }
@@ -1553,7 +1662,7 @@ async fn verify_live(
         })
     }
     .await;
-    let released = pair.release(&budget.cancellation).await;
+    let released = pair.release().await;
     let report = verified?;
     released?;
     Ok(report)
@@ -1746,5 +1855,186 @@ mod tests {
             0,
         );
         assert!(verify_sqlite_references(&db, None, false, &Default::default()).is_err());
+    }
+
+    #[test]
+    fn corrupt_cas_index_and_zstd_frames_return_validation_errors_while_source_io_is_preserved() {
+        use std::io::Write;
+        let budget = CallBudget {
+            request: notarium_core::ids::RequestId::from_bytes([1; 16]),
+            remaining: std::time::Duration::from_secs(10),
+            cancellation: Default::default(),
+        };
+
+        // 1. Short cas/index (< 16 B) fails as InvalidArchive rather than I/O error.
+        let short_source = ArchiveInput::new(io::Cursor::new(vec![0_u8; 7]))
+            .unwrap()
+            .source;
+        let empty_data = ArchiveInput::new(io::Cursor::new(Vec::<u8>::new()))
+            .unwrap()
+            .source;
+        assert_eq!(
+            CasIndex::open(short_source, 7, empty_data).err(),
+            Some(invalid(ValidationReason::InvalidArchive))
+        );
+
+        // 2. Out-of-bounds CasRecord in cas/index fails as InvalidArchive.
+        let mut idx = CAS_INDEX_MAGIC.to_vec();
+        idx.extend_from_slice(&1_u64.to_be_bytes());
+        CasRecord {
+            space: SpaceId::from_bytes([1; 16]),
+            digest: ContentDigest::from_bytes([2; 32]),
+            offset: 0,
+            compressed: 32,
+            raw: 32,
+        }
+        .write(&mut idx)
+        .unwrap();
+        let idx_source = ArchiveInput::new(io::Cursor::new(idx)).unwrap().source;
+        let short_data = ArchiveInput::new(io::Cursor::new(vec![0_u8; 8]))
+            .unwrap()
+            .source;
+        let mut oob =
+            CasIndex::open(idx_source, CAS_HEADER_BYTES + CAS_RECORD_BYTES, short_data).unwrap();
+        assert_eq!(
+            check_index_and_data(&mut oob, &budget, &BackupOptions::default()),
+            Err(invalid(ValidationReason::InvalidArchive))
+        );
+
+        // 3. Corrupt Zstd frame fails with InvalidDigest in both slice and streaming paths.
+        let corrupt = b"not-a-valid-zstd-frame".to_vec();
+        let bad_record = CasRecord {
+            space: SpaceId::from_bytes([1; 16]),
+            digest: ContentDigest::from_bytes([3; 32]),
+            offset: 0,
+            compressed: corrupt.len() as u64,
+            raw: 16,
+        };
+        let mut dctx = zstd::stream::raw::Decoder::new().unwrap();
+        let mut scratch = vec![0_u8; 4096];
+        assert_eq!(
+            verify_frame_slice(
+                &mut dctx,
+                &mut scratch,
+                &corrupt,
+                &bad_record,
+                &budget.cancellation,
+            ),
+            Err(invalid(ValidationReason::InvalidDigest))
+        );
+        assert_eq!(
+            verify_frame(
+                io::Cursor::new(corrupt.clone()),
+                &bad_record,
+                ChatCheck::Skip,
+                &budget.cancellation,
+            ),
+            Err(invalid(ValidationReason::InvalidDigest))
+        );
+
+        // 4. Genuine underlying Read I/O failure in verify_frame stays an I/O error.
+        struct FailingSource;
+        impl Read for FailingSource {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::new(io::ErrorKind::TimedOut, "source timeout"))
+            }
+        }
+        impl Seek for FailingSource {
+            fn seek(&mut self, _: SeekFrom) -> io::Result<u64> {
+                Ok(0)
+            }
+        }
+        assert!(matches!(
+            verify_frame(
+                FailingSource,
+                &bad_record,
+                ChatCheck::Skip,
+                &budget.cancellation,
+            ),
+            Err(PortError::Internal(_))
+        ));
+
+        // 5. Bad manifest.json CRC-32 returns InvalidArchive; transient I/O during
+        //    manifest read returns Internal I/O error rather than InvalidArchive.
+        let mut zip_buf = io::Cursor::new(Vec::new());
+        {
+            let mut writer = zip::ZipWriter::new(&mut zip_buf);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(CompressionMethod::Stored);
+            for name in ZIP_NAMES {
+                writer.start_file(name, opts).unwrap();
+                writer.write_all(b"{}").unwrap();
+            }
+            writer.finish().unwrap();
+        }
+        let zip_bytes = zip_buf.into_inner();
+        let mut bad_crc = zip_bytes.clone();
+        // Flip a byte inside entry 0's payload ("{}" right after its local header).
+        let payload_pos = bad_crc
+            .windows(b"manifest.json{}".len())
+            .position(|w| w == b"manifest.json{}")
+            .unwrap()
+            + b"manifest.json".len();
+        bad_crc[payload_pos] ^= 0x01;
+        let err = verify_archive(
+            ArchiveInput::new(io::Cursor::new(bad_crc)).unwrap(),
+            Path::new("/nonexistent"),
+            &budget,
+            BackupOptions::default(),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(err, invalid(ValidationReason::InvalidArchive));
+
+        // Fail reads of entry 0's local header only on the second visit (`zip.by_index(0)`),
+        // after `open_zip` finishes its central-directory and local-header validation pass.
+        struct FailAfterOpenZip {
+            bytes: Vec<u8>,
+            pos: u64,
+            local0_reads: usize,
+        }
+        impl Seek for FailAfterOpenZip {
+            fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+                let next = match pos {
+                    SeekFrom::Start(p) => p,
+                    SeekFrom::End(off) => (self.bytes.len() as i64 + off) as u64,
+                    SeekFrom::Current(off) => (self.pos as i64 + off) as u64,
+                };
+                self.pos = next;
+                Ok(next)
+            }
+        }
+        impl Read for FailAfterOpenZip {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.pos == 0 {
+                    self.local0_reads += 1;
+                    if self.local0_reads >= 2 {
+                        return Err(io::Error::new(io::ErrorKind::ConnectionReset, "reset"));
+                    }
+                }
+                let start = self.pos as usize;
+                let n = (self.bytes.len().saturating_sub(start)).min(buf.len());
+                buf[..n].copy_from_slice(&self.bytes[start..start + n]);
+                self.pos += n as u64;
+                Ok(n)
+            }
+        }
+        let faulty = FailAfterOpenZip {
+            bytes: zip_bytes,
+            pos: 0,
+            local0_reads: 0,
+        };
+        let io_err = verify_archive(
+            ArchiveInput::new(faulty).unwrap(),
+            Path::new("/nonexistent"),
+            &budget,
+            BackupOptions::default(),
+        )
+        .err()
+        .unwrap();
+        assert!(
+            matches!(io_err, PortError::Internal(_)),
+            "expected operational I/O error, got {io_err:?}"
+        );
     }
 }

@@ -39,6 +39,14 @@ pub(crate) fn raw_cas_limit(max_archive_bytes: u64) -> u64 {
     max_archive_bytes.saturating_mul(8)
 }
 
+pub(crate) fn cas_s3_part_suffix(
+    space: &str,
+    publication: &str,
+    index: impl std::fmt::Display,
+) -> String {
+    format!("spaces/{space}/cas-v1/{publication}/{index}")
+}
+
 pub(crate) fn check_history_count(count: usize) -> Result<(), PortError> {
     if count > notarium_core::ports::MAX_BACKUP_SPACES {
         return Err(invalid(ValidationReason::BudgetExceeded));

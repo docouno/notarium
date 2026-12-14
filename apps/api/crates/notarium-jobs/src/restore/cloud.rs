@@ -410,56 +410,67 @@ async fn restore_control_rows(
         const CONTROL_IMPORT_MAX_BATCH_ROWS: usize = 64;
         const CONTROL_IMPORT_CHANNEL_BATCHES: usize = 2;
         let max_batch_bytes = notarium_control::store::TargetImport::MAX_BATCH_BYTES;
-        let input = authenticated_payload(archive.control()?, archive.manifest.control);
+        let control_range = archive.control()?;
+        let source = control_range.clone();
+        let input = authenticated_payload(control_range, archive.manifest.control);
         let (send, mut batches) =
             mpsc::channel::<Vec<TargetRecord>>(CONTROL_IMPORT_CHANNEL_BATCHES);
         let cancellation = &ctx.budget.cancellation;
         let parser_cancel = cancellation.clone();
         let parsing = read_source(cancellation, move || {
-            let mut decoder =
-                SpoolReader::open(std::io::BufReader::with_capacity(128 * 1024, input))?;
-            let send_batch = |batch: Vec<TargetRecord>| {
-                send.blocking_send(batch).map_err(|_| {
-                    codec::cancelled_not_committed(
-                        "cloud_restore_control",
-                        "restore receiver closed",
-                    )
-                })
-            };
-            let mut batch = Vec::with_capacity(CONTROL_IMPORT_MAX_BATCH_ROWS);
-            let mut batch_bytes = 0usize;
-            while let Some(mut record) = decoder.next_record()? {
-                check_cancelled(&parser_cancel)?;
-                if let TargetRecord::V1StorageEpoch {
-                    state,
-                    receipt_json,
-                    receipt_sha256,
-                    ..
-                } = &mut record
-                {
-                    "migrating".clone_into(state);
-                    *receipt_json = None;
-                    *receipt_sha256 = None;
+            let result = (|| -> Result<(), PortError> {
+                let mut decoder =
+                    SpoolReader::open(std::io::BufReader::with_capacity(128 * 1024, input))?;
+                let send_batch = |batch: Vec<TargetRecord>| {
+                    send.blocking_send(batch).map_err(|_| {
+                        codec::cancelled_not_committed(
+                            "cloud_restore_control",
+                            "restore receiver closed",
+                        )
+                    })
+                };
+                let mut batch = Vec::with_capacity(CONTROL_IMPORT_MAX_BATCH_ROWS);
+                let mut batch_bytes = 0usize;
+                while let Some(mut record) = decoder.next_record()? {
+                    check_cancelled(&parser_cancel)?;
+                    if let TargetRecord::V1StorageEpoch {
+                        state,
+                        receipt_json,
+                        receipt_sha256,
+                        ..
+                    } = &mut record
+                    {
+                        "migrating".clone_into(state);
+                        *receipt_json = None;
+                        *receipt_sha256 = None;
+                    }
+                    let encoded_bytes = record.encoded_size()?;
+                    if !batch.is_empty()
+                        && (batch.len() >= CONTROL_IMPORT_MAX_BATCH_ROWS
+                            || batch_bytes.saturating_add(encoded_bytes) > max_batch_bytes)
+                    {
+                        send_batch(std::mem::take(&mut batch))?;
+                        batch_bytes = 0;
+                    }
+                    batch_bytes = batch_bytes.saturating_add(encoded_bytes);
+                    batch.push(record);
+                    if batch.len() >= CONTROL_IMPORT_MAX_BATCH_ROWS
+                        || batch_bytes >= max_batch_bytes
+                    {
+                        send_batch(std::mem::take(&mut batch))?;
+                        batch_bytes = 0;
+                    }
                 }
-                let encoded_bytes = record.encoded_size()?;
-                if !batch.is_empty()
-                    && (batch.len() >= CONTROL_IMPORT_MAX_BATCH_ROWS
-                        || batch_bytes.saturating_add(encoded_bytes) > max_batch_bytes)
-                {
-                    send_batch(std::mem::take(&mut batch))?;
-                    batch_bytes = 0;
+                if !batch.is_empty() {
+                    send_batch(batch)?;
                 }
-                batch_bytes = batch_bytes.saturating_add(encoded_bytes);
-                batch.push(record);
-                if batch.len() >= CONTROL_IMPORT_MAX_BATCH_ROWS || batch_bytes >= max_batch_bytes {
-                    send_batch(std::mem::take(&mut batch))?;
-                    batch_bytes = 0;
-                }
+                Ok(())
+            })();
+            check_cancelled(&parser_cancel)?;
+            if let Some(kind) = source.source_error() {
+                return Err(io_error(kind.into()));
             }
-            if !batch.is_empty() {
-                send_batch(batch)?;
-            }
-            Ok(())
+            result
         });
         let mut transaction = control.begin_target_import(ctx.clone()).await?;
         let writing = async {
@@ -792,11 +803,13 @@ async fn upload_staged_part(
     item: StagedPartUpload,
 ) -> Result<StagedPartRow, PortError> {
     let key = format!(
-        "{}spaces/{}/cas-v1/{}/{}",
+        "{}{}",
         store.application_prefix(),
-        item.space_id,
-        item.publication_id,
-        item.part.part_index
+        crate::backup_format::cas_s3_part_suffix(
+            &item.space_id,
+            &item.publication_id,
+            item.part.part_index,
+        )
     );
     let observed = store
         .put_part_if_absent_or_reconcile(&key, &item.part)

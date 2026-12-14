@@ -261,7 +261,7 @@ impl Pair {
         })
     }
 
-    pub(crate) async fn release(self, _cancellation: &Cancellation) -> Result<(), PortError> {
+    pub(crate) async fn release(self) -> Result<(), PortError> {
         let Pair {
             control,
             canonical,
@@ -337,7 +337,7 @@ async fn run_backup_inner(
         let id = pair.id.clone();
         let pause = pair.pause;
         // Await both release acknowledgements, including failures during copy.
-        let released = pair.release(&cancellation).await;
+        let released = pair.release().await;
         let digest = archive?;
         released?;
         Ok(BackupArchive {
@@ -601,15 +601,14 @@ fn open_temporary_spool(
                     state,
                     ..
                 } => {
-                    if saw_epoch
-                        || *singleton != 1
-                        || *epoch_version != 1
-                        || installation_id != receipt.witness.installation.as_str()
-                        || state != "ready"
-                    {
-                        return Err(invalid(ValidationReason::InvalidState));
-                    }
-                    saw_epoch = true;
+                    crate::fsck::verify_control_epoch_record(
+                        &mut saw_epoch,
+                        *singleton,
+                        *epoch_version,
+                        installation_id,
+                        state,
+                        &receipt.witness.installation,
+                    )?;
                 }
                 notarium_control::store::TargetRecord::ControlOperations { .. } => {
                     let links = record.verify_backup_operation(histories)?;
@@ -1621,7 +1620,7 @@ mod phase_tests {
                         })?
                         .wait(stop)
                         .await;
-                    let released = pair.release(stop).await;
+                    let released = pair.release().await;
                     writer
                         .finish(packed.and(released), stop, WorkDirectory::publish)
                         .await

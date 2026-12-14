@@ -1816,7 +1816,11 @@ impl Partition<'_> {
                 });
                 group.invalid |= index != group.count
                     || confirmed != 1
-                    || !key.ends_with(&format!("spaces/{space}/cas-v1/{publication}/{index}"));
+                    || !key.ends_with(&crate::backup_format::cas_s3_part_suffix(
+                        space,
+                        publication,
+                        index,
+                    ));
                 group.count += 1;
                 group.raw = group
                     .raw

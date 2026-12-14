@@ -2,7 +2,6 @@ use std::{
     fs,
     io::{ErrorKind, Read, Write},
     sync::Arc,
-    time::Duration,
 };
 
 use bytes::Bytes;
@@ -39,12 +38,12 @@ use local::{LocalArchiveStorage, open_local, publish_local, read_local_range, re
 use s3::{
     await_s3, delete_abandoned_segment, delete_segment, put_segment, remote_error, verified_segment,
 };
+use scratch::SCRATCH_GRACE;
 pub(crate) use scratch::{ScratchDirectory, child_dir};
 
 pub(super) const SEGMENT_BYTES: usize = 4 * 1024 * 1024;
 pub(super) const MAX_SEGMENTS: usize = 16_384;
 pub(super) const MAX_OBJECT_BYTES: u64 = (MAX_SEGMENTS * SEGMENT_BYTES) as u64;
-const SCRATCH_GRACE: Duration = Duration::from_secs(3600);
 static LOCAL_DOWNLOAD_OPENS: Semaphore = Semaphore::const_new(16);
 
 /// Private operational artifacts bound to an installation. Cloud staging and

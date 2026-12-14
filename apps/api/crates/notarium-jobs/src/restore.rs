@@ -2,6 +2,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Write},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use cap_fs_ext::{DirExt, FollowSymlinks, MetadataExt, OpenOptionsFollowExt};
@@ -21,7 +22,7 @@ use notarium_core::{
     DomainError,
     epoch::{DataRoot, EpochManifestV1, ReadyState, SUPPORTED_V1_EPOCH, local_blob_shard},
     error::{PortError, ValidationReason},
-    ids::{ContentDigest, HistoryIncarnation, InstallationId},
+    ids::{ContentDigest, HistoryIncarnation, InstallationId, SpaceId},
     ports::{
         BackupArtifactKind, BackupParticipantPort, CallBudget, MaintenanceContext, ServicePurpose,
     },
@@ -303,7 +304,7 @@ async fn restore_local(
         let generation = journal.stage.clone();
         let keys = keyring.clone();
         let budget = ctx.budget.clone();
-        let worker_lock = lock.try_clone().map_err(io_error)?;
+        let worker_lock = Arc::clone(&lock);
         crate::maintenance::read_source(&ctx.budget.cancellation, move || {
             let _lock = worker_lock;
             materialize_local(&verified, &work, &generation, &keys, &budget)?;
@@ -338,7 +339,7 @@ async fn restore_local(
     let installed_keys = keyring.installed_path(&root);
     if journal.published_manifest.is_none() {
         let recheck = async |pending: DataRoot| {
-            let worker_lock = lock.try_clone().map_err(io_error)?;
+            let worker_lock = Arc::clone(&lock);
             let budget = ctx.budget.clone();
             let histories = journal.histories.clone();
             crate::maintenance::read_source(&ctx.budget.cancellation, move || {
@@ -507,7 +508,21 @@ fn materialize_local(
     tx.execute("DELETE FROM blob_parts", [])
         .map_err(sql_error)?;
     const IN_MEMORY_VERIFY_LIMIT: u64 = 4 * 1024 * 1024;
-    let mut shard_dirs = std::collections::BTreeSet::new();
+    // `cas/index` is sorted by `(space_id, digest)`, so tracking created shard
+    // directories per active Space stays O(1) (256 bools) regardless of how
+    // many Spaces exist in the archive.
+    let mut active_space: Option<(SpaceId, PathBuf, [bool; 256])> = None;
+    let flush_space = |space: Option<(SpaceId, PathBuf, [bool; 256])>| -> Result<(), PortError> {
+        let Some((_, space_dir, shards)) = space else {
+            return Ok(());
+        };
+        for (byte, created) in shards.into_iter().enumerate() {
+            if created {
+                sync_dir(&space_dir.join(format!("{byte:02x}")))?;
+            }
+        }
+        sync_dir(&space_dir)
+    };
     let mut frame_buf = Vec::new();
     let mut zstd_dctx = zstd::stream::raw::Decoder::new().map_err(io_error)?;
     let mut zstd_out = vec![0_u8; 64 * 1024];
@@ -515,6 +530,14 @@ fn materialize_local(
     for ordinal in 0..records {
         check_cancelled(&budget.cancellation)?;
         let record = CasRecord::read(&mut index)?;
+        if active_space
+            .as_ref()
+            .is_none_or(|(space, _, _)| space != &record.space)
+        {
+            flush_space(active_space.take())?;
+            let space_dir = root.root().join("blobs").join(record.space.as_str());
+            active_space = Some((record.space.clone(), space_dir, [false; 256]));
+        }
         // Give the restored database its own local publication IDs even for identical content.
         let publication = layout::restored_publication(
             generation,
@@ -523,8 +546,18 @@ fn materialize_local(
         );
         let blob = root.blob(&record.space, &publication);
         let parent = blob.parent().expect("generated CAS path has parent");
-        if shard_dirs.insert(parent.to_path_buf()) {
+        let shard_byte = u8::from_str_radix(
+            parent
+                .file_name()
+                .and_then(|name| name.to_str())
+                .expect("two-hex shard dir"),
+            16,
+        )
+        .expect("valid hex shard");
+        let shards = &mut active_space.as_mut().expect("active space initialized").2;
+        if !shards[usize::from(shard_byte)] {
             fs::create_dir_all(parent).map_err(io_error)?;
+            shards[usize::from(shard_byte)] = true;
         }
         let mut file = create_file(&blob)?;
         let mut source = archive.blob(&record)?;
@@ -561,16 +594,10 @@ fn materialize_local(
         }
         rekey_publication(&tx, &record, &publication)?;
     }
+    flush_space(active_space.take())?;
     tx.commit().map_err(sql_error)?;
     canonical.close().map_err(|(_, error)| sql_error(error))?;
     sync_dir(&root.root().join("v1"))?;
-    for shard in &shard_dirs {
-        sync_dir(shard)?;
-    }
-    for space in fs::read_dir(root.root().join("blobs")).map_err(io_error)? {
-        let space = space.map_err(io_error)?;
-        sync_dir(&space.path())?;
-    }
     sync_dir(&root.root().join("blobs"))?;
     if let RestoreKeyring::ProvisionDefault { separately_saved } = keyring {
         provision_keys(separately_saved, &root.keyring(), &archive.keys, budget)?;
@@ -589,28 +616,32 @@ fn rekey_publication(
         i64::try_from(record.compressed).map_err(|_| invalid(ValidationReason::InvalidRange))?;
     let raw = i64::try_from(record.raw).map_err(|_| invalid(ValidationReason::InvalidRange))?;
     let owners: i64 = db
-        .query_row(
+        .prepare_cached(
             "UPDATE blob_catalog SET current_publication_id=?3, compressed_size=?4
              WHERE space_id=?1 AND content_blake3=?2 AND current_publication_id<>?3
                AND ref_count>0 AND blob_state='active' AND raw_size=?5
              RETURNING ref_count",
-            (space, digest, publication, compressed, raw),
-            |row| row.get(0),
         )
+        .map_err(sql_error)?
+        .query_row((space, digest, publication, compressed, raw), |row| {
+            row.get(0)
+        })
         .map_err(sql_error)?;
     let active = db
-        .execute(
+        .prepare_cached(
             "UPDATE blob_publications SET publication_id=?3, compressed_size=?4
              WHERE space_id=?1 AND content_blake3=?2 AND state='active' AND raw_size=?5",
-            (space, digest, publication, compressed, raw),
         )
+        .map_err(sql_error)?
+        .execute((space, digest, publication, compressed, raw))
         .map_err(sql_error)?;
     let rebound = db
-        .execute(
+        .prepare_cached(
             "UPDATE blob_references SET publication_id=?3
              WHERE space_id=?1 AND content_blake3=?2",
-            (space, digest, publication),
         )
+        .map_err(sql_error)?
+        .execute((space, digest, publication))
         .map_err(sql_error)?;
     if active != 1 || usize::try_from(owners).ok() != Some(rebound) {
         return Err(invalid(ValidationReason::InvalidState));
@@ -1335,7 +1366,17 @@ fn exists(path: &Path) -> Result<bool, PortError> {
     }
 }
 
-fn acquire_lock(path: &Path) -> Result<File, PortError> {
+struct RestoreLock(File);
+
+impl Drop for RestoreLock {
+    fn drop(&mut self) {
+        // Explicitly release the BSD flock before closing so a concurrent
+        // fork/exec in another thread cannot pin the lock open until exec.
+        let _ = self.0.unlock();
+    }
+}
+
+fn acquire_lock(path: &Path) -> Result<Arc<RestoreLock>, PortError> {
     let (parent, name) = open_parent(path)?;
     let mut options = CapOpenOptions::new();
     options
@@ -1354,7 +1395,7 @@ fn acquire_lock(path: &Path) -> Result<File, PortError> {
     }
     file.try_lock()
         .map_err(|_| DomainError::MigrationInProgress)?;
-    Ok(file)
+    Ok(Arc::new(RestoreLock(file)))
 }
 
 fn open_parent(path: &Path) -> Result<(Dir, &std::ffi::OsStr), PortError> {
