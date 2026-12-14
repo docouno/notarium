@@ -91,6 +91,7 @@ struct Worker {
     witness: BackupWitness,
     session: Arc<Session>,
     source: Option<Source>,
+    source_close: Result<(), PortError>,
     artifacts: Option<Artifacts>,
     artifact: Option<ArtifactId>,
     local_pause: Option<OwnedRwLockWriteGuard<()>>,
@@ -209,11 +210,15 @@ impl Worker {
         Ok(())
     }
     async fn close_source(&mut self) -> Result<(), PortError> {
-        match self.source.take() {
-            Some(Source::Sqlite(source)) => source.close(&self.session),
-            Some(Source::Postgres(source)) => source.close(&self.session).await,
-            None => Ok(()),
+        // Spooling can consume the source before final cleanup. Its first
+        // close result is also the acknowledgement for snapshot.close().
+        if let Some(source) = self.source.take() {
+            self.source_close = match source {
+                Source::Sqlite(source) => source.close(&self.session),
+                Source::Postgres(source) => source.close(&self.session).await,
+            };
         }
+        self.source_close.clone()
     }
     async fn spool(
         &mut self,
@@ -431,6 +436,7 @@ pub(crate) async fn launch(start: Start) -> Result<Client, PortError> {
                 witness: start.witness,
                 session: owner_session.clone(),
                 source: None,
+                source_close: Ok(()),
                 artifacts: None,
                 artifact: None,
                 local_pause: None,

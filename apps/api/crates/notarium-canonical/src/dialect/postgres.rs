@@ -239,13 +239,13 @@ pub(crate) async fn open_and_bootstrap_postgres(
         if !acquired {
             return Err(DomainError::MigrationInProgress.into());
         }
-        let (reserved, journal, witnesses): (bool, bool, bool) =
+        let (reserved, _, complete): (bool, bool, bool) =
             sqlx::query_as(include_str!("../../../../sql/restore_catalog.sql"))
                 .fetch_one(&mut bootstrap_conn)
                 .await
                 .map_err(|err| internal_not_committed("pg_restore_gate", err.to_string()))?;
         if reserved {
-            if !journal || !witnesses || validated_schema != CLOUD_CANONICAL_SCHEMA {
+            if !complete || validated_schema != CLOUD_CANONICAL_SCHEMA {
                 return Err(DomainError::MigrationInProgress.into());
             }
             let ready: Option<(String, Vec<u8>)> =

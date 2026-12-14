@@ -23,6 +23,8 @@ pub(crate) struct Session {
     spool_cancellation: Mutex<Option<Cancellation>>,
     limits: Mutex<BackupBudget>,
     pinned: Mutex<Option<Instant>>,
+    #[cfg(test)]
+    pub(super) fail_late_rollback: AtomicBool,
     started: Instant,
     remaining: Duration,
     wal: Option<PathBuf>,
@@ -58,6 +60,8 @@ impl Session {
             spool_cancellation: Mutex::new(None),
             limits: Mutex::new(limits),
             pinned: Mutex::new(None),
+            #[cfg(test)]
+            fail_late_rollback: AtomicBool::new(false),
             started,
             remaining,
             wal,
@@ -106,6 +110,18 @@ impl Session {
         if let Ok(mut handles) = self.interrupts.lock() {
             handles.clear();
         }
+    }
+    #[cfg(test)]
+    pub(super) fn rollback_reply(&self, result: Result<(), PortError>) -> Result<(), PortError> {
+        if self.fail_late_rollback.load(Ordering::SeqCst) {
+            // Simulate an expired snapshot and a lost acknowledgement after
+            // the real rollback. Do not leave an open fixture transaction.
+            self.limits.lock().unwrap().retention = BackupRetentionBudget::PostgresSnapshot {
+                max_age: Duration::ZERO,
+            };
+            return Err(failure());
+        }
+        result
     }
     pub(crate) fn unpin(&self) {
         // ROLLBACK and the age timer can wake in the same scheduler turn.

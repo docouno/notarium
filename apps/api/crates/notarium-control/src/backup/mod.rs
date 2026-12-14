@@ -91,6 +91,8 @@ pub struct ControlBackup {
     config: BackupConfig,
     metrics: Arc<Mutex<Option<BackupMetrics>>>,
     pub(crate) admission: Arc<Semaphore>,
+    #[cfg(test)]
+    fail_late_rollback: bool,
 }
 impl ControlBackup {
     pub fn new(
@@ -114,6 +116,8 @@ impl ControlBackup {
             config,
             metrics: Arc::new(Mutex::new(None)),
             admission: Arc::new(Semaphore::new(1)),
+            #[cfg(test)]
+            fail_late_rollback: false,
         })
     }
     pub fn default_budget(&self) -> BackupBudget {
@@ -182,6 +186,12 @@ impl BackupParticipantPort for ControlBackup {
                 Backend::Postgres { .. } => None,
             };
             let session = session::Session::new(ctx.budget.clone(), budget, wal);
+            #[cfg(test)]
+            if self.fail_late_rollback {
+                session
+                    .fail_late_rollback
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
             let mut guard = Preparing {
                 session: session.clone(),
                 complete: false,

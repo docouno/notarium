@@ -390,7 +390,9 @@ retries the recorded deletion with backoff.
   persistent readiness table and require a 16-byte namespace owner before
   opening a restored installation. Both check the names, types and nullability
   of the columns used to verify the epoch, schema, histories, migration ledger,
-  active keys and creation receipts. A missing S3 owner object produces
+  active keys and creation receipts. A retry checks the structure of each
+  initialized store, even if the other has yet to load. Publication requires
+  both stores to pass that check. A missing S3 owner object produces
   `InvalidAuthority`. Use a fresh database and prefix for another restore.
 
 Paired backup and live verification use private temporary database spools. The

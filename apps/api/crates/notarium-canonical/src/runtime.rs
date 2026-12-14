@@ -2353,16 +2353,18 @@ impl CanonicalStore {
         &self,
         spec: CreateFolderSpec,
         budget: &CallBudget,
+        deadline: crate::domain::common::CommandDeadline,
         guard: crate::peers::archive_import::ImportFolderCommit,
     ) -> Result<(FolderRef, RevisionId, SpaceSeq), PortError> {
-        self.create_folder_inner(spec, Some((budget, guard))).await
+        self.create_folder_inner(spec, Some(((budget, deadline), guard)))
+            .await
     }
 
     async fn create_folder_inner(
         &self,
         spec: CreateFolderSpec,
         import: Option<(
-            &CallBudget,
+            (&CallBudget, crate::domain::common::CommandDeadline),
             crate::peers::archive_import::ImportFolderCommit,
         )>,
     ) -> Result<(FolderRef, RevisionId, SpaceSeq), PortError> {
@@ -2599,8 +2601,8 @@ impl CanonicalStore {
                 })
             }),
         };
-        if let Some(budget) = budget {
-            return self.submit_archive_command(budget, intent).await;
+        if let Some((budget, deadline)) = budget {
+            return self.submit_archive_command(budget, deadline, intent).await;
         }
         let budget = crate::writer::internal_unbounded_budget();
         let deadline = deadline_after(tokio::time::Instant::now(), budget.remaining);

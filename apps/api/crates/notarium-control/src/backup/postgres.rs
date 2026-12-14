@@ -345,6 +345,8 @@ impl PostgresCut {
                 Transaction::Postgres(tx) => tx.rollback().await.map_err(database),
                 Transaction::Sqlite(_) => Err(failure()),
             };
+            #[cfg(test)]
+            let rollback = session.rollback_reply(rollback);
             session.unpin();
             if outcome.is_ok() && rollback.is_err() {
                 outcome = rollback;

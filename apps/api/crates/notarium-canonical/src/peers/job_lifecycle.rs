@@ -1163,8 +1163,8 @@ pub(super) async fn complete_job_impl(
 
     // Every completion can lose its lease at commit. A rollback must not
     // abort unrelated commands batched by the writer.
-    let mut budget = budget.clone();
-    budget.remaining = deadline.remaining(&budget)?;
-    let stored: StoredCommittedJobV1 = store.submit_archive_command(&budget, intent).await?;
+    let stored: StoredCommittedJobV1 = store
+        .submit_archive_command(budget, deadline, intent)
+        .await?;
     Ok(stored.into_committed(false))
 }

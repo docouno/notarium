@@ -1759,12 +1759,15 @@ impl crate::CanonicalStore {
     pub(crate) async fn submit_archive_command<R>(
         &self,
         budget: &CallBudget,
+        deadline: crate::domain::common::CommandDeadline,
         intent: PreparedWriteIntent,
     ) -> Result<R, PortError>
     where
         R: Serialize + DeserializeOwned + Send + 'static,
     {
-        self.submit_isolated_command(budget, intent, GroupMode::Isolated)
+        let mut budget = budget.clone();
+        budget.remaining = deadline.remaining(&budget)?;
+        self.submit_isolated_command(&budget, intent, GroupMode::Isolated)
             .await
     }
 
@@ -4906,10 +4909,11 @@ mod tests {
         };
         // Poll all three submissions in order on one runtime thread before the writer runs.
         let budget = internal_unbounded_budget();
+        let deadline = crate::domain::common::CommandDeadline::start(&budget, "archive_command");
         let (first, failed, last) = tokio::join!(
             biased;
             store.submit_write_command::<u8>(&budget, intent(1, None)),
-            store.submit_archive_command::<u8>(&budget, intent(2, Some(ticket.clone()))),
+            store.submit_archive_command::<u8>(&budget, deadline, intent(2, Some(ticket.clone()))),
             store.submit_write_command::<u8>(&budget, intent(3, None)),
         );
         assert_eq!(first.unwrap(), 1);

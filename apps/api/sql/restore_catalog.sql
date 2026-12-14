@@ -1,5 +1,5 @@
 -- Run under the restore advisory lock before naming any witness columns.
--- During a new restore only the journal is required until both stores load.
+-- The journal must exist throughout recovery. Each store bootstraps separately.
 -- Keyring bootstrap and cursor rebinding decode complete Control rows.
 -- Ready replay reads a subset, but the same shape must permit both paths.
 WITH required(relation_name, column_name, type_name, not_null) AS (VALUES
@@ -48,17 +48,25 @@ WITH required(relation_name, column_name, type_name, not_null) AS (VALUES
     ('v1_canonical.spaces', 'last_seq', 'int8', TRUE),
     ('v1_canonical.spaces', 'active_epoch', 'int8', TRUE)
 ), checked AS (
-    SELECT r.relation_name = 'notarium_restore.readiness' AS is_journal,
-           a.attnum IS NOT NULL AS present
+    SELECT split_part(r.relation_name, '.', 1) AS schema_name,
+           r.relation_name = 'v1_control._sqlx_migrations' AS ledger,
+           c.oid IS NOT NULL AS installed,
+           a.attnum IS NOT NULL AS valid
       FROM required r
       LEFT JOIN pg_catalog.pg_class c ON c.oid = to_regclass(r.relation_name)
-           AND c.relkind = 'r' AND c.relpersistence = 'p'
       LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid
+           AND c.relkind = 'r' AND c.relpersistence = 'p'
            AND a.attname = r.column_name::name AND a.atttypid = r.type_name::regtype
-           AND a.attnotnull = r.not_null
-           AND NOT a.attisdropped
+           AND a.attnotnull = r.not_null AND NOT a.attisdropped
+), stores AS (
+    -- SQLx can create its ledger before committing the Control migration.
+    -- Once a store has application tables, all its witnesses must be intact.
+    SELECT schema_name, bool_and(valid) AS complete,
+           bool_and(NOT installed OR (ledger AND valid)) AS uninitialized
+      FROM checked
+     GROUP BY schema_name
 )
 SELECT to_regnamespace('notarium_restore') IS NOT NULL AS reserved,
-       bool_and(present) FILTER (WHERE is_journal) AS journal,
-       bool_and(present) FILTER (WHERE NOT is_journal) AS witnesses
-  FROM checked
+       bool_and(complete OR (schema_name <> 'notarium_restore' AND uninitialized)) AS consistent,
+       bool_and(complete) AS complete
+  FROM stores

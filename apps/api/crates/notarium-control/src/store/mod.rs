@@ -242,13 +242,13 @@ async fn check_postgres_restore(conn: &mut sqlx::PgConnection) -> Result<(), Por
     if !acquired {
         return Err(notarium_core::DomainError::MigrationInProgress.into());
     }
-    let (reserved, journal, witnesses): (bool, bool, bool) =
+    let (reserved, _, complete): (bool, bool, bool) =
         sqlx::query_as(include_str!("../../../../sql/restore_catalog.sql"))
             .fetch_one(&mut *conn)
             .await
             .map_err(database_not_committed)?;
     if reserved {
-        if !journal || !witnesses {
+        if !complete {
             return Err(notarium_core::DomainError::MigrationInProgress.into());
         }
         let ready = sqlx::query(include_str!("../../../../sql/ready_installation.sql"))

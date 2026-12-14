@@ -643,6 +643,7 @@ impl CanonicalStore {
         folder: PlannedImportFolder,
         authority: ArchiveCommitAuthority,
     ) -> Result<(), PortError> {
+        let deadline = CommandDeadline::start(&ctx.budget, "apply_import_folder");
         let scope = ctx.scope().clone();
         let space = self
             .read_space_fast_or_pool(&scope.space_id, Some(&ctx.budget))
@@ -657,7 +658,6 @@ impl CanonicalStore {
             authority,
         };
         if folder.reuse {
-            let deadline = CommandDeadline::start(&ctx.budget, "reuse_import_folder");
             let slug_fold = import_folder_key(&folder.slug, guard.parent.ancestors.is_empty())?;
             let retained = guard.authority.clone();
             return self
@@ -704,6 +704,7 @@ impl CanonicalStore {
                 timestamp: None,
             },
             &ctx.budget,
+            deadline,
             guard,
         )
         .await

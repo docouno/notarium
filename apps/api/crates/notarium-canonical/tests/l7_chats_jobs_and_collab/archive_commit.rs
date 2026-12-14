@@ -1253,7 +1253,7 @@ async fn pinned_import_heartbeat_preserves_monotonic_progress() {
     let pg = fixtures
         .open_pg_s3_config(installation.clone(), &schema)
         .await;
-    for config in [sqlite, pg] {
+    for (config, cloud) in [(sqlite, false), (pg, true)] {
         let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
         let (owner, scope) = archive_space(&store, 241).await;
         let root_folder = sample_folder_id(241);
@@ -1343,25 +1343,92 @@ async fn pinned_import_heartbeat_preserves_monotonic_progress() {
             )
             .await
             .unwrap();
-        store
-            .apply_import_folder(
-                &ctx(),
-                &claim,
-                plan_digest,
-                PlannedImportFolder {
-                    ordinal: 1,
-                    parent: ImportParent {
-                        root: root_folder,
-                        ancestors: Vec::new(),
-                    },
-                    id: sample_folder_id(242),
-                    slug: "pinned-dir".into(),
-                    reuse: false,
-                },
-                ArchiveCommitAuthority::new(Box::new(LiveRegistration)),
-            )
+        let folder = |ordinal, reuse| PlannedImportFolder {
+            ordinal,
+            parent: ImportParent {
+                root: root_folder.clone(),
+                ancestors: Vec::new(),
+            },
+            id: sample_folder_id(242),
+            slug: "pinned-dir".into(),
+            reuse,
+        };
+        let slow_folder = async |ordinal, reuse| {
+            // Each wait fits the budget on its own. Reading the Space and
+            // committing the ordinal must consume the same allowance.
+            let mut reader = fixtures.open_raw_pg().await;
+            sqlx::query("BEGIN").execute(&mut reader).await.unwrap();
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "LOCK TABLE {schema}.spaces IN ACCESS EXCLUSIVE MODE"
+            )))
+            .execute(&mut reader)
             .await
             .unwrap();
+            let entered = Arc::new(AtomicBool::new(false));
+            let mut short = ctx();
+            // The read itself has a separate 240 ms snapshot ceiling.
+            short.budget.remaining = Duration::from_millis(660);
+            let (result, ()) = tokio::join!(
+                store.apply_import_folder(
+                    &short,
+                    &claim,
+                    plan_digest,
+                    folder(ordinal, reuse),
+                    ArchiveCommitAuthority::new(Box::new(SlowRevalidation(entered.clone()))),
+                ),
+                async {
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    sqlx::query("ROLLBACK").execute(&mut reader).await.unwrap();
+                },
+            );
+            assert!(
+                entered.load(Ordering::SeqCst),
+                "ordinal {ordinal}: {result:?}"
+            );
+            if reuse {
+                // A standalone mutation can still revoke commit permission.
+                assert!(
+                    matches!(result, Err(PortError::DeadlineExceeded(_))),
+                    "{result:?}"
+                );
+            } else {
+                // The batch actor owns creation after admission. The caller
+                // times out, then observes the durable ordinal on a fresh read.
+                assert!(
+                    matches!(&result, Err(PortError::Internal(failure))
+                    if failure.effect() == notarium_core::error::CommitEffect::Unknown),
+                    "{result:?}"
+                );
+            }
+        };
+        if cloud {
+            slow_folder(1, false).await;
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while store
+                    .get_job(ctx(), job.id.clone())
+                    .await
+                    .unwrap()
+                    .completed_units
+                    == 0
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            slow_folder(2, true).await;
+        } else {
+            store
+                .apply_import_folder(
+                    &ctx(),
+                    &claim,
+                    plan_digest,
+                    folder(1, false),
+                    ArchiveCommitAuthority::new(Box::new(LiveRegistration)),
+                )
+                .await
+                .unwrap();
+        }
 
         let before = store.get_job(ctx(), job.id.clone()).await.unwrap();
         assert_eq!(before.completed_units, 1);

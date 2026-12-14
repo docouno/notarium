@@ -249,12 +249,12 @@ async fn restore_locked(
         // remaining wall-clock budget for PostgreSQL's actual commit outcome
         // instead of aborting on cooperative cancellation; any timeout or
         // transport error after dispatch leaves the commit outcome Unknown.
-        let update = sqlx::query(
-            "UPDATE notarium_restore.readiness r SET phase='ready'
-             FROM pg_catalog.pg_class c
-             WHERE c.oid=r.tableoid AND c.relkind='r' AND c.relpersistence='p'
+        let update = sqlx::query(concat!(
+            "UPDATE notarium_restore.readiness r SET phase='ready' FROM (",
+            include_str!("../../../../sql/restore_catalog.sql"),
+            ") catalog WHERE catalog.complete
                AND r.singleton=1 AND r.canonical_loaded AND r.phase='loading' AND r.archive_digest=$1",
-        )
+        ))
         .bind(gate.archive.as_bytes().as_slice())
         .execute(&mut *database);
         let changed =
@@ -343,13 +343,13 @@ async fn open_gate(
         return Err(invalid(ValidationReason::InvalidPathComponent));
     }
     let location = namespace_fingerprint(s3)?;
-    let (reserved, journal, witnesses): (bool, bool, bool) =
+    let (reserved, consistent, complete): (bool, bool, bool) =
         sqlx::query_as(include_str!("../../../../sql/restore_catalog.sql"))
             .fetch_one(&mut *conn)
             .await
             .map_err(pg_error)?;
     if reserved {
-        if !journal {
+        if !consistent {
             return Err(invalid(ValidationReason::InvalidState));
         }
         type GateRow = (String, Vec<u8>, Vec<u8>, String, bool, String, Vec<u8>);
@@ -362,7 +362,7 @@ async fn open_gate(
          .ok_or_else(|| invalid(ValidationReason::InvalidState))?;
         // After the load committed, missing witnesses are installation damage.
         // Never bootstrap replacement schemas or query a missing Spaces table.
-        if canonical_loaded && !witnesses {
+        if canonical_loaded && !complete {
             return Err(invalid(ValidationReason::InvalidState));
         }
         let histories: Vec<ChangeCursor> = serde_json::from_str(&histories)
@@ -1067,6 +1067,18 @@ async fn restore_canonical_rows(
         ),
     )
     .await?;
+    // The initial gate can admit an uninitialized store. Both schemas must
+    // now pass the same check as the ordinary openers before importing rows.
+    let (_, _, complete): (bool, bool, bool) = cancellable(cancellation, async {
+        sqlx::query_as(include_str!("../../../../sql/restore_catalog.sql"))
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(pg_error)
+    })
+    .await?;
+    if !complete {
+        return Err(invalid(ValidationReason::InvalidState));
+    }
     let mut tx = cancellable(cancellation, async { conn.begin().await.map_err(pg_error) }).await?;
     cancellable(cancellation, async {
         sqlx::raw_sql("SET LOCAL search_path TO v1_canonical,pg_catalog; DELETE FROM schema_meta")

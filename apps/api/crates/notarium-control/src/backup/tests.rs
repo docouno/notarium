@@ -963,6 +963,39 @@ async fn postgres_stalled_snapshot_reports_the_retention_limit_after_cleanup() {
     fs::remove_dir_all(data.root()).unwrap();
 }
 
+#[tokio::test]
+async fn postgres_late_rollback_failure_survives_the_final_cleanup_ack() {
+    let _guard = crate::TEST_RESOURCE_LOCK.lock().await;
+    let (fixture, mut participant, data) = fixture(true, "backup_rollback_ack").await;
+    participant.fail_late_rollback = true;
+    let limits = participant.default_budget();
+    let mut prepared = participant
+        .prepare(
+            context(ServicePurpose::Backup),
+            BackupId::from_bytes([57; 16]),
+            limits,
+        )
+        .await
+        .unwrap();
+    let hold = prepared.acquire_hold().await.unwrap();
+    let mut pause = prepared.pause_writes().await.unwrap();
+    let mut snapshot = pause.open_cut().await.unwrap();
+    pause.resume().await.unwrap();
+    let error = snapshot
+        .spool(limits, Cancellation::default())
+        .await
+        .unwrap_err();
+    assert_eq!(error, failure());
+    assert_eq!(snapshot.close().await, Err(error));
+    hold.release().await.unwrap();
+    drop(prepared);
+    idle(&participant).await;
+    assert_eq!(incomplete(&data), 0);
+    drop(participant);
+    fixture.close().await;
+    fs::remove_dir_all(data.root()).unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn postgres_stalled_query_has_bounded_cleanup() {
     let _guard = crate::TEST_RESOURCE_LOCK.lock().await;

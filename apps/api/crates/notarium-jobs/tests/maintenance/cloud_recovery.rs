@@ -160,15 +160,47 @@ pub(super) async fn exercise(
         .await
         .unwrap();
 
-    // Only Control committed. Move one table aside without changing the epoch.
     sqlx::raw_sql(
         "DROP EVENT TRIGGER install_interrupt;
-         DROP TRIGGER interrupt_load ON notarium_restore.readiness;
-         ALTER TABLE v1_control.oidc_transactions RENAME TO saved_oidc_transactions;",
+         DROP TRIGGER interrupt_load ON notarium_restore.readiness;",
     )
     .execute(&mut db)
     .await
     .unwrap();
+    // A committed Control schema must be valid even before Canonical loads.
+    // Nullable created_at keeps all values readable, so a row check alone
+    // would allow publication of an installation that neither store opens.
+    for (damage, repair) in [
+        (
+            "ALTER TABLE v1_control.secret_keyring ALTER COLUMN created_at DROP NOT NULL",
+            "ALTER TABLE v1_control.secret_keyring ALTER COLUMN created_at SET NOT NULL",
+        ),
+        (
+            "ALTER TABLE v1_control.v1_storage_epoch RENAME COLUMN state TO missing",
+            "ALTER TABLE v1_control.v1_storage_epoch RENAME COLUMN missing TO state",
+        ),
+        (
+            "ALTER TABLE v1_canonical.spaces RENAME COLUMN active_epoch TO missing",
+            "ALTER TABLE v1_canonical.spaces RENAME COLUMN missing TO active_epoch",
+        ),
+    ] {
+        sqlx::query(damage).execute(&mut db).await.unwrap();
+        assert_openers_blocked(&options, &config).await;
+        let error = retry().await.unwrap_err();
+        assert!(
+            matches!(&error, PortError::Domain(DomainError::ValidationFailed { diagnostic })
+                if diagnostic.reason == ValidationReason::InvalidState),
+            "{damage}: {error:?}",
+        );
+        assert_eq!(pending(&mut db, false).await, histories);
+        sqlx::query(repair).execute(&mut db).await.unwrap();
+    }
+
+    // Only Control committed. Move one table aside without changing the epoch.
+    sqlx::query("ALTER TABLE v1_control.oidc_transactions RENAME TO saved_oidc_transactions")
+        .execute(&mut db)
+        .await
+        .unwrap();
     // Reconcile all three duplicate PUTs with a single blocking worker.
     // The missing table must still prevent publication after Canonical commits.
     let retry_on_one_worker = || {
