@@ -484,6 +484,7 @@ async fn restore_control_rows(
 }
 
 const CLOUD_RESTORE_S3_CONCURRENCY: usize = 8;
+const CLOUD_RESTORE_PART_CHANNEL_CAPACITY: usize = 2;
 const PART_FLUSH_BATCH: usize = 32;
 
 struct StagedPartUpload {
@@ -601,7 +602,7 @@ async fn stage_restored_s3_parts(
     .await
     .map_err(pg_error)?;
 
-    let (tx, mut rx) = mpsc::channel::<StagedPartUpload>(CLOUD_RESTORE_S3_CONCURRENCY);
+    let (tx, mut rx) = mpsc::channel::<StagedPartUpload>(CLOUD_RESTORE_PART_CHANNEL_CAPACITY);
     let producer = read_source(cancellation, {
         let archive = Arc::clone(archive);
         let namespace_owner = gate.namespace_owner.clone();

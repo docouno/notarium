@@ -192,7 +192,7 @@ async fn load_hold_spaces(
     const ALL: &str = "SELECT space_id, history_incarnation, last_seq
                        FROM spaces ORDER BY space_id LIMIT $1";
     const PG_ALL: &str = "SELECT space_id, history_incarnation, last_seq
-                          FROM spaces ORDER BY space_id LIMIT $1 FOR UPDATE";
+                          FROM spaces ORDER BY space_id COLLATE \"C\" LIMIT $1 FOR UPDATE";
     const ONE: &str = include_str!("hold_space.sql");
     const PG_ONE: &str = concat!(include_str!("hold_space.sql"), " FOR UPDATE");
     let limit = MAX_BACKUP_SPACES as i64 + 1;

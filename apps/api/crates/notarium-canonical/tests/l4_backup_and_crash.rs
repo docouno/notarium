@@ -4264,3 +4264,75 @@ async fn sqlite_restore_cursors_rotates_space_schema_clears_incarnation() {
 async fn postgres_restore_cursors_rotates_space_schema_clears_incarnation() {
     verify_restore_cursors_rotates_space_schema_clears(BackendCase::open_pg_s3().await).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn postgres_backup_witness_and_hold_order_legacy_and_v1_spaces_in_c_collation() {
+    let case = BackendCase::open_pg_s3().await;
+    let owner = sample_principal_id(0x88);
+    let legacy_space = notarium_core::ids::SpaceId::parse("ZZ1234567890").unwrap();
+    let v1_space = sample_space_id(0x01);
+    assert!(
+        legacy_space.as_str() < v1_space.as_str(),
+        "Rust / C collation orders uppercase legacy IDs before lowercase sp_ IDs"
+    );
+
+    for (space_id, inc_seed, slug, root_seed) in [
+        (v1_space.clone(), 0x11, "v1-space", 0x12),
+        (legacy_space.clone(), 0x21, "legacy-space", 0x22),
+    ] {
+        case.store
+            .create_space(CreateSpaceSpec {
+                space_id,
+                incarnation: sample_incarnation(inc_seed),
+                root_folder_id: sample_folder_id(root_seed),
+                slug: slug.to_owned(),
+                kind: SpaceKind::Personal,
+                owner: owner.clone(),
+                active_epoch: LeaseEpoch::new(1).unwrap(),
+                initial_last_seq: SpaceSeq::ZERO,
+                created_at: None,
+            })
+            .await
+            .unwrap();
+    }
+
+    let budget = case.store.default_backup_budget();
+    let mut prepared = case
+        .store
+        .prepare(
+            maintenance_ctx(ServicePurpose::Backup),
+            BackupId::from_bytes([0x89; 16]),
+            budget,
+        )
+        .await
+        .unwrap();
+    let hold = prepared.acquire_hold().await.unwrap();
+    let mut paused = prepared.pause_writes().await.unwrap();
+    let mut cut = paused.open_cut().await.unwrap();
+    let cut_witness = cut.witness().clone();
+    paused.resume().await.unwrap();
+
+    let ordered_ids: Vec<&str> = cut_witness
+        .histories
+        .iter()
+        .map(|h| h.scope.space_id.as_str())
+        .collect();
+    assert_eq!(
+        ordered_ids,
+        vec![legacy_space.as_str(), v1_space.as_str()],
+        "PG pin witness must sort SpaceIds in COLLATE \"C\" byte order"
+    );
+
+    let spool = cut.spool(budget, Cancellation::default()).await.unwrap();
+    let decoded = decode_postgres_spool_v1(spool.path()).unwrap();
+    assert_eq!(
+        decoded.witness.histories, cut_witness.histories,
+        "spooled witness histories must match cut witness order exactly"
+    );
+
+    spool.close().await.unwrap();
+    cut.close().await.unwrap();
+    hold.release().await.unwrap();
+    prepared.abort().await.unwrap();
+    case.shutdown().await;
+}

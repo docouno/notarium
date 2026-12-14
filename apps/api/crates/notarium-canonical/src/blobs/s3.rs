@@ -412,7 +412,7 @@ impl S3BlobStore {
         &self.normalized_prefix
     }
 
-    pub fn overlaps_namespace(&self, other: &Self) -> bool {
+    pub(crate) fn overlaps_namespace(&self, other: &Self) -> bool {
         // Compare bucket names independently of endpoint aliases. An empty
         // prefix covers the entire bucket, and prefixes end at a boundary.
         self.config.bucket == other.config.bucket

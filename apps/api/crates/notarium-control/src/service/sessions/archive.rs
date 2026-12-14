@@ -10,6 +10,7 @@ struct ArchiveLease {
     registry: Box<dyn RevocationLease>,
     clock: Arc<dyn super::super::ControlClock>,
     expires_at_ms: Option<i64>,
+    caller_cancel: Cancellation,
     postgres: Option<PgArchiveAuthority>,
 }
 
@@ -20,7 +21,8 @@ struct PgArchiveAuthority {
     space: SpaceId,
     admission_epoch: i64,
     sessions: Vec<String>,
-    cancellation: Cancellation,
+    revocation_cancel: Cancellation,
+    caller_cancel: Cancellation,
 }
 
 impl PgArchiveAuthority {
@@ -50,7 +52,7 @@ impl PgArchiveAuthority {
         .fetch_one(&self.readers);
         let valid = tokio::select! {
             biased;
-            () = self.cancellation.cancelled() => {
+            () = self.revocation_cancel.cancelled() => {
                 // Distinguish transient authority loss (`Unavailable`) from real revocation.
                 if let Err(err) = registry.check()
                     && !matches!(err, PortError::Cancelled(_))
@@ -58,6 +60,12 @@ impl PgArchiveAuthority {
                     return Err(err);
                 }
                 return Err(denied());
+            }
+            () = self.caller_cancel.cancelled() => {
+                return Err(crate::error::cancelled(
+                    "archive authority revalidation",
+                    CommitEffect::NotCommitted,
+                ));
             }
             result = tokio::time::timeout(std::time::Duration::from_millis(100), read) => {
                 result.map_err(|_| crate::error::unavailable(
@@ -75,6 +83,12 @@ impl PgArchiveAuthority {
 impl RevocationLease for ArchiveLease {
     fn check(&self) -> Result<(), PortError> {
         self.registry.check()?;
+        if self.caller_cancel.is_cancelled() {
+            return Err(crate::error::cancelled(
+                "archive authority lease",
+                CommitEffect::NotCommitted,
+            ));
+        }
         if let Some(expires_at_ms) = self.expires_at_ms
             && self.clock.now_ms()? >= expires_at_ms
         {
@@ -92,6 +106,12 @@ impl ArchiveRevocationLease for ArchiveLease {
                     return Err(denied());
                 }
                 return Err(err);
+            }
+            if self.caller_cancel.is_cancelled() {
+                return Err(crate::error::cancelled(
+                    "archive authority revalidation",
+                    CommitEffect::NotCommitted,
+                ));
             }
             if let Some(postgres) = &self.postgres {
                 postgres
@@ -168,6 +188,13 @@ impl ControlService {
                             }
                         }
                     }
+                    // Keep a dedicated registry token linked as a parent of the
+                    // caller's token: real revocation or authority loss still
+                    // cancels the caller synchronously, while caller-initiated
+                    // cancellation never trips `RegistryLease::check()` or turns
+                    // `revalidate_archive()` into `AuthenticationFailed`.
+                    let revocation_cancel = Cancellation::default();
+                    revocation_cancel.link_child(&budget.cancellation);
                     let postgres = match &self.store.backend {
                         crate::store::Backend::Postgres { read_pool, .. } => {
                             Some(PgArchiveAuthority {
@@ -184,7 +211,8 @@ impl ControlService {
                                         _ => None,
                                     })
                                     .collect(),
-                                cancellation: budget.cancellation.clone(),
+                                revocation_cancel: revocation_cancel.clone(),
+                                caller_cancel: budget.cancellation.clone(),
                             })
                         }
                         crate::store::Backend::Sqlite { .. } => None,
@@ -197,13 +225,14 @@ impl ControlService {
                                 budget: operation.context(budget.request.clone()),
                             },
                             selectors,
-                            budget.cancellation.clone(),
+                            revocation_cancel,
                         )
                         .await?;
                     let lease: Box<dyn ArchiveRevocationLease> = Box::new(ArchiveLease {
                         registry,
                         clock: self.clock.clone(),
                         expires_at_ms: expires,
+                        caller_cancel: budget.cancellation.clone(),
                         postgres,
                     });
                     Ok((caller_auth, origin_auth, lease))

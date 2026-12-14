@@ -151,15 +151,15 @@ pub(super) async fn warm_pg_backup_barrier(
 }
 
 const PG_PIN_WITNESS_SQL: &str = pending_live_retirement!(
-    "SELECT 0::int2 AS kind, schema_version::bigint AS num_col, installation_id AS id_col,
+    "SELECT 0::int2 AS kind, schema_version::bigint AS num_col, installation_id COLLATE \"C\" AS id_col,
             manifest_checksum AS bytes_col,
             set_config('statement_timeout', $1, true), set_config('idle_in_transaction_session_timeout', $1, true)
      FROM schema_meta
      WHERE singleton_id = 1 AND epoch_version = 1 AND migration_state = 'ready'
      UNION ALL
-     SELECT 1::int2, last_seq, space_id, history_incarnation, NULL, NULL FROM spaces
+     SELECT 1::int2, last_seq, space_id COLLATE \"C\", history_incarnation, NULL, NULL FROM spaces
      UNION ALL
-     SELECT 2::int2, NULL, NULL, NULL, NULL, NULL
+     SELECT 2::int2, NULL, NULL::text COLLATE \"C\", NULL, NULL, NULL
      WHERE EXISTS (SELECT 1 FROM blob_retirements WHERE ",
     ") ORDER BY kind, id_col"
 );

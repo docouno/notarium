@@ -706,7 +706,7 @@ impl ControlCatalogPort for Catalog {
     }
 }
 pub struct Revoker {
-    registry: notarium_control::CancellationRegistry,
+    pub registry: notarium_control::CancellationRegistry,
     pub fail: AtomicBool,
     pub gate: AtomicBool,
     pub entered: tokio::sync::Semaphore,

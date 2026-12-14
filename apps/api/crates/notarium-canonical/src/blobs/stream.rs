@@ -1,5 +1,6 @@
 use std::{
-    io::{Cursor, Read},
+    cell::RefCell,
+    io::{BufRead, BufReader, Cursor, Read},
     sync::Arc,
     time::Duration,
 };
@@ -155,11 +156,47 @@ impl CanonicalStore {
             compressed,
             parts,
         } = blob;
+        let small_bound = zstd::zstd_safe::compress_bound(COPY_BUFFER) as u64;
         match &self.inner.blobs {
             BlobBackendDriver::Local(store) => {
                 let store = Arc::clone(store);
                 let space = scope.space_id.clone();
                 let guard = super::acquire_local_cas_read_gate(&store.op_gate()).await?;
+                if raw <= COPY_BUFFER as u64 && compressed <= small_bound {
+                    let cancel = cancellation.clone();
+                    let bytes = self
+                        .inner
+                        .backup_executor
+                        .spawn_blocking(move || {
+                            if cancel.is_cancelled() {
+                                return Err(cancelled());
+                            }
+                            let _guard = guard;
+                            let LocalBlobOpenOutcome::Opened(file, len) =
+                                store.open_compressed(&space, &publication)?
+                            else {
+                                return Err(invalid_digest());
+                            };
+                            if len != compressed {
+                                return Err(invalid_digest());
+                            }
+                            let mut buf = Vec::with_capacity(compressed as usize);
+                            (&file)
+                                .take(compressed.saturating_add(1))
+                                .read_to_end(&mut buf)
+                                .map_err(stream_io)?;
+                            if buf.len() as u64 != compressed {
+                                return Err(invalid_digest());
+                            }
+                            decompress_small_frame(&buf, raw as usize, digest, &mut None)
+                        })
+                        .await
+                        .map_err(copy_join_error)??;
+                    if !bytes.is_empty() {
+                        output.send(bytes).await.map_err(|_| cancelled())?;
+                    }
+                    return Ok(raw);
+                }
                 self.send_frame(
                     move || {
                         let LocalBlobOpenOutcome::Opened(file, len) =
@@ -170,7 +207,7 @@ impl CanonicalStore {
                         if len != compressed {
                             return Err(invalid_digest());
                         }
-                        Ok((file, guard))
+                        Ok((BufReader::with_capacity(COPY_BUFFER, file), guard))
                     },
                     raw,
                     digest,
@@ -241,16 +278,44 @@ impl CanonicalStore {
                     if sizes.0 > raw || sizes.1 > compressed {
                         return Err(invalid_digest());
                     }
-                    full = self
-                        .send_frame(
-                            move || Ok((Cursor::new(response.body), ())),
-                            part.raw_size,
-                            part.part_blake3,
-                            full,
-                            output,
-                            &cancellation,
-                        )
-                        .await?;
+                    if part.raw_size <= COPY_BUFFER as u64 && part.compressed_size <= small_bound {
+                        let cancel = cancellation.clone();
+                        let body = response.body;
+                        let part_raw = part.raw_size as usize;
+                        let part_digest = part.part_blake3;
+                        let (bytes, next_full) = self
+                            .inner
+                            .backup_executor
+                            .spawn_blocking(move || {
+                                if cancel.is_cancelled() {
+                                    return Err(cancelled());
+                                }
+                                let bytes = decompress_small_frame(
+                                    &body,
+                                    part_raw,
+                                    part_digest,
+                                    &mut full,
+                                )?;
+                                Ok((bytes, full))
+                            })
+                            .await
+                            .map_err(copy_join_error)??;
+                        full = next_full;
+                        if !bytes.is_empty() {
+                            output.send(bytes).await.map_err(|_| cancelled())?;
+                        }
+                    } else {
+                        full = self
+                            .send_frame(
+                                move || Ok((Cursor::new(response.body), ())),
+                                part.raw_size,
+                                part.part_blake3,
+                                full,
+                                output,
+                                &cancellation,
+                            )
+                            .await?;
+                    }
                 }
                 if sizes != (raw, compressed)
                     || full
@@ -264,7 +329,7 @@ impl CanonicalStore {
         }
     }
 
-    async fn send_frame<R: Read + Send + 'static, G: Send + 'static>(
+    async fn send_frame<R: BufRead + Send + 'static, G: Send + 'static>(
         &self,
         open: impl FnOnce() -> Result<(R, G), PortError> + Send + 'static,
         raw_size: u64,
@@ -278,7 +343,8 @@ impl CanonicalStore {
         let cancellation = cancellation.clone();
         let mut task = executor.spawn_blocking(move || {
             let (compressed, guard) = open()?;
-            let mut decoder = zstd::stream::read::Decoder::new(compressed).map_err(stream_io)?;
+            let mut decoder =
+                zstd::stream::read::Decoder::with_buffer(compressed).map_err(stream_io)?;
             decoder.window_log_max(23).map_err(stream_io)?;
             Box::new(Frame {
                 decoder,
@@ -395,6 +461,62 @@ impl<R: Read, G> Frame<R, G> {
             }
         }
     }
+}
+
+fn decompress_small_frame(
+    compressed: &[u8],
+    raw_size: usize,
+    digest: ContentDigest,
+    full: &mut Option<Box<blake3::Hasher>>,
+) -> Result<Bytes, PortError> {
+    thread_local! {
+        static DECODER: RefCell<Option<zstd::stream::raw::Decoder<'static>>> =
+            const { RefCell::new(None) };
+    }
+    let out = DECODER.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let decoder = match slot.as_mut() {
+            Some(decoder) => decoder,
+            None => {
+                let fresh = zstd::stream::raw::Decoder::new().map_err(stream_io)?;
+                slot.insert(fresh)
+            }
+        };
+        zstd::stream::raw::Operation::reinit(decoder).map_err(stream_io)?;
+        decoder
+            .set_parameter(zstd::stream::raw::DParameter::WindowLogMax(23))
+            .map_err(stream_io)?;
+        let mut buf = vec![0u8; raw_size.saturating_add(1)];
+        let mut in_buf = zstd::stream::raw::InBuffer::around(compressed);
+        let mut out_buf = zstd::stream::raw::OutBuffer::around(&mut buf);
+        loop {
+            let before_in = in_buf.pos();
+            let before_out = out_buf.pos();
+            let status = zstd::stream::raw::Operation::run(decoder, &mut in_buf, &mut out_buf)
+                .map_err(stream_io)?;
+            if out_buf.pos() > raw_size {
+                return Err(invalid_digest());
+            }
+            if status == 0 {
+                break;
+            }
+            if in_buf.pos() == before_in && out_buf.pos() == before_out {
+                return Err(invalid_digest());
+            }
+        }
+        if in_buf.pos() != compressed.len() || out_buf.pos() != raw_size {
+            return Err(invalid_digest());
+        }
+        buf.truncate(raw_size);
+        Ok::<Vec<u8>, PortError>(buf)
+    })?;
+    if blake3::hash(&out).as_bytes() != digest.as_bytes() {
+        return Err(invalid_digest());
+    }
+    if let Some(full) = full {
+        full.update(&out);
+    }
+    Ok(Bytes::from(out))
 }
 
 fn copy_join_error(err: tokio::task::JoinError) -> PortError {

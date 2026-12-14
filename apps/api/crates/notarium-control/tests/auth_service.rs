@@ -204,6 +204,98 @@ async fn postgres_archive_registration_reads_committed_under_repeatable_read_def
     fixture.close().await;
 }
 
+async fn verify_archive_lease_caller_cancellation_classification(pg: bool) {
+    let _serial = AUTH_TEST_LOCK.lock().await;
+    let fixture = Fixture::new(
+        pg,
+        if pg {
+            "archive_caller_cancel_pg"
+        } else {
+            "archive_caller_cancel_sqlite"
+        },
+    )
+    .await;
+    let service = fixture.service(AuthenticationMode::Password).await.unwrap();
+    let bootstrap = service
+        .bootstrap(
+            empty(),
+            budget(),
+            BootstrapAccount {
+                username: "cancel-operator".into(),
+                email: None,
+                display_name: "Cancel Operator".into(),
+                password: Some(secret("initial password")),
+            },
+        )
+        .await
+        .unwrap();
+    let session = bootstrap.session.unwrap();
+    let personal = bootstrap.account.personal_space.unwrap();
+    let history = fixture.catalog.entries.lock().unwrap()[&personal]
+        .2
+        .history
+        .clone();
+    let account = account_context(&service, session.token.expose()).await;
+    let delegation = JobDelegation::capture(account.auth(), &history).unwrap();
+
+    // 1. Caller cancellation on a live, non-revoked session must report
+    // `PortError::Cancelled` (never `DomainError::AuthenticationFailed`).
+    let caller_cancel = Cancellation::default();
+    let mut caller_budget = budget();
+    caller_budget.cancellation = caller_cancel.clone();
+    let (_, caller_lease) = service
+        .register_archive_job(caller_budget, &delegation)
+        .await
+        .unwrap();
+    caller_lease.check().unwrap();
+    caller_lease.revalidate_archive().await.unwrap();
+    caller_cancel.cancel();
+    assert!(matches!(caller_lease.check(), Err(PortError::Cancelled(_))));
+    assert!(matches!(
+        caller_lease.revalidate_archive().await,
+        Err(PortError::Cancelled(_))
+    ));
+
+    // 2. Transient authority loss must preserve `PortError::Unavailable` both
+    // during outage and after `mark_authority_healthy()`.
+    let (_, outage_lease) = service
+        .register_archive_job(budget(), &delegation)
+        .await
+        .unwrap();
+    fixture.revoker.registry.mark_authority_lost();
+    assert!(matches!(
+        outage_lease.revalidate_archive().await,
+        Err(PortError::Unavailable(_))
+    ));
+    fixture.revoker.registry.mark_authority_healthy();
+    assert!(matches!(
+        outage_lease.revalidate_archive().await,
+        Err(PortError::Unavailable(_))
+    ));
+
+    // 3. Genuine revocation still surfaces `DomainError::AuthenticationFailed`.
+    let (_, revoked_lease) = service
+        .register_archive_job(budget(), &delegation)
+        .await
+        .unwrap();
+    service
+        .logout(evidence(AuthEvidenceKind::Session, session.token.expose()))
+        .await
+        .unwrap();
+    denied(revoked_lease.revalidate_archive().await);
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn sqlite_archive_lease_caller_cancellation_is_not_authentication_failed() {
+    verify_archive_lease_caller_cancellation_classification(false).await;
+}
+
+#[tokio::test]
+async fn postgres_archive_lease_caller_cancellation_is_not_authentication_failed() {
+    verify_archive_lease_caller_cancellation_classification(true).await;
+}
+
 async fn lifecycle(pg: bool) {
     let _serial = AUTH_TEST_LOCK.lock().await;
     let mut fixture = Fixture::new(pg, "lifecycle").await;

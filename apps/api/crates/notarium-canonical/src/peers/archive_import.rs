@@ -222,9 +222,8 @@ impl ArchiveAdmission {
     }
 
     pub(crate) async fn settle(&self, tx: &mut BackendConn<'_>) -> Result<(), PortError> {
-        if tx.is_postgres() {
-            archive_commit_clock(tx).await?;
-        }
+        self.check_request()?;
+        acquire_archive_commit_fence(tx).await?;
         self.authority.revalidate(tx).await?;
         self.check_request()
     }
@@ -282,12 +281,14 @@ impl ArchiveCommitGuard {
             }
             until = until.min(guard.lease_until);
         }
+        // Acquire the global revocation fence BEFORE sampling the monotonic
+        // clock so advisory-lock wait time is never double-counted against
+        // `lease_until_ms`.
+        if first.authority.is_some() {
+            acquire_archive_commit_fence(tx).await?;
+        }
         let sampled_at = tokio::time::Instant::now();
-        let now = if first.authority.is_some() {
-            archive_commit_clock(tx).await?
-        } else {
-            super::job_clock_ms(tx).await?
-        };
+        let now = super::job_clock_ms(tx).await?;
         let deadline = crate::runtime::database_expiry_deadline(sampled_at, now, until);
         if let Some(authority) = &first.authority {
             authority.revalidate(tx).await?;
@@ -299,17 +300,17 @@ impl ArchiveCommitGuard {
     }
 }
 
-async fn archive_commit_clock(tx: &mut BackendConn<'_>) -> Result<i64, PortError> {
+async fn acquire_archive_commit_fence(tx: &mut BackendConn<'_>) -> Result<(), PortError> {
     match tx {
-        BackendConn::Sqlite(_) => super::job_clock_ms(tx).await,
-        BackendConn::Postgres(conn) => sqlx::query_scalar(
-            "WITH settlement AS MATERIALIZED (SELECT pg_advisory_xact_lock_shared($1))
-                 SELECT floor(extract(epoch from clock_timestamp())*1000)::BIGINT FROM settlement",
-        )
-        .bind(notarium_core::ports::ARCHIVE_REVOCATION_FENCE)
-        .fetch_one(&mut **conn)
-        .await
-        .map_err(|err| internal_not_committed("archive_commit_fence", err.to_string())),
+        BackendConn::Sqlite(_) => Ok(()),
+        BackendConn::Postgres(conn) => {
+            sqlx::query("SELECT pg_advisory_xact_lock_shared($1)")
+                .bind(notarium_core::ports::ARCHIVE_REVOCATION_FENCE)
+                .execute(&mut **conn)
+                .await
+                .map_err(|err| internal_not_committed("archive_commit_fence", err.to_string()))?;
+            Ok(())
+        }
     }
 }
 

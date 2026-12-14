@@ -17,6 +17,14 @@ pub(crate) fn unavailable(label: &'static str, effect: CommitEffect) -> PortErro
     )
 }
 
+pub(crate) fn cancelled(label: &'static str, effect: CommitEffect) -> PortError {
+    let digest = ContentDigest::from_bytes(*blake3::hash(label.as_bytes()).as_bytes());
+    PortError::Cancelled(
+        OperationalFailure::new(digest, effect, RetryAdvice::Never, false)
+            .expect("non-retryable failure is valid"),
+    )
+}
+
 pub(crate) fn database(_: sqlx::Error) -> PortError {
     unavailable("control database operation", CommitEffect::Unknown)
 }

@@ -1835,7 +1835,10 @@ impl crate::CanonicalStore {
 
     /// Observes admitted writes for up to 20 ms while both writer gates remain open.
     /// This is a scheduling hint. The paired pause still acquires both safe points.
-    pub async fn wait_for_backup_write_gap(&self, budget: &CallBudget) -> Result<(), PortError> {
+    pub(crate) async fn wait_for_backup_write_gap(
+        &self,
+        budget: &CallBudget,
+    ) -> Result<(), PortError> {
         let started = Instant::now();
         let writer = self.inner.writer()?;
         let wait = Duration::from_millis(20).min(budget.remaining);

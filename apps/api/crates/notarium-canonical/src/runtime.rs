@@ -1120,10 +1120,6 @@ impl CanonicalRuntime {
 }
 
 impl CanonicalStore {
-    pub fn uses_cloud_blobs(&self) -> bool {
-        matches!(self.inner.config.blobs, BlobBackendConfig::S3(_))
-    }
-
     /// Configured S3 request timeout when backed by cloud blobs, or `None` on
     /// local storage.
     pub fn s3_request_timeout(&self) -> Option<Duration> {

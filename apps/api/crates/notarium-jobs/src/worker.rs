@@ -361,14 +361,16 @@ impl ArchiveRunner {
         let cancellation = shutdown.child();
         let _stop_on_drop = StopOnDrop(cancellation.clone());
         let err = match self.admit(&scope, &claim, &cancellation).await {
+            Ok(execution) => {
+                // Once admitted, `run_registered` owns completion under live
+                // `commit_authority`. Any error escaping `run_registered`
+                // (e.g. lost lease, revocation, or commit-guard expiry) exits
+                // cleanly so lease expiry and reclaim resolve it without
+                // bypassing `commit_authority`.
+                let _ = self.run_registered(&execution).await;
+                return;
+            }
             Err(err) => err,
-            Ok(execution) => match self.run_registered(&execution).await {
-                // Changing another member's role advances the Space admission
-                // epoch. PostgreSQL rejects the old registration. A new claim
-                // distinguishes that race from a revoked credential.
-                Ok(()) | Err(PortError::Domain(DomainError::AuthenticationFailed)) => return,
-                Err(err) => err,
-            },
         };
         if terminal_failure(&err)
             && let Ok(budget) = command_budget(&cancellation)
@@ -441,6 +443,18 @@ impl ArchiveRunner {
         let outcome = match result {
             Ok(outcome) => outcome,
             Err(err @ PortError::Domain(DomainError::AuthenticationFailed)) => return Err(err),
+            Err(err)
+                if matches!(
+                    &err,
+                    PortError::Domain(DomainError::ValidationFailed { diagnostic })
+                        if diagnostic.reason == ValidationReason::InvalidAuthority
+                ) =>
+            {
+                // Claim-scoped fence/lease/commit-guard authority rejections
+                // must trigger lease reclaim rather than permanently failing a
+                // live job.
+                return Err(err);
+            }
             Err(err) if terminal_failure(&err) => {
                 let (completed_units, total_units) =
                     *execution.progress.lock().unwrap_or_else(|e| e.into_inner());
