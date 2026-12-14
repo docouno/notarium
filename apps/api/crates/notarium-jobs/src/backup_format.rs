@@ -39,6 +39,21 @@ pub(crate) fn raw_cas_limit(max_archive_bytes: u64) -> u64 {
     max_archive_bytes.saturating_mul(8)
 }
 
+/// Enforce per-blob size ceilings on a `CasRecord` before any allocation,
+/// decompression, or disk copy (guards against post-verification `cas/index`
+/// tampering on non-final records before `authenticated_payload` reaches EOF).
+pub(crate) fn check_cas_record_bounds(record: &CasRecord) -> Result<(), PortError> {
+    if record.compressed == 0 {
+        return Err(invalid(ValidationReason::InvalidDigest));
+    }
+    if record.raw > notarium_canonical::blobs::MAX_BLOB_DECODE_BYTES
+        || record.compressed > notarium_canonical::blobs::MAX_LOCAL_COMPRESSED_READ_BYTES
+    {
+        return Err(invalid(ValidationReason::BudgetExceeded));
+    }
+    Ok(())
+}
+
 pub(crate) fn cas_s3_part_suffix(
     space: &str,
     publication: &str,

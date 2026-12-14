@@ -748,8 +748,10 @@ async fn capture_spools(
     };
     let (control_close, canonical_close) = tokio::join!(control_cut.close(), canonical_cut.close());
     let (control, canonical) = result?;
-    control_close?;
-    canonical_close?;
+    if let Err(err) = control_close.and(canonical_close) {
+        let _ = tokio::join!(control.close(), canonical.close());
+        return Err(err);
+    }
     Ok((control, canonical, pause))
 }
 

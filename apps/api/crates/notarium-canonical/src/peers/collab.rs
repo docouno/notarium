@@ -812,9 +812,7 @@ struct StoredCollabSessionV1 {
     room_state: String,
     owner_id: Option<String>,
     updated_seq: SpaceSeq,
-    #[serde(default)]
     snapshot_coverage: Option<(LeaseEpoch, u64)>,
-    #[serde(default)]
     carrier_dirty: bool,
 }
 

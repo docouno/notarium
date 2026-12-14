@@ -375,7 +375,6 @@ struct IndexRule {
     columns: Vec<usize>,
     unique: bool,
     partial: bool,
-    predicate: String,
 }
 
 // The Control schema explicitly bounds its uncompressed index fields. In
@@ -491,14 +490,18 @@ impl PgRowChecks {
             .enumerate()
             .map(|(index, name)| format!("?{} AS \"{name}\"", index + 1))
             .collect::<Vec<_>>();
-        let indexes = self.indexes(table, &columns, control)?;
+        let indexed = self.indexes(table, &columns, control)?;
         let mut selected = vec![checks.join(" AND ")];
         let mut partial_unique_selected = Vec::new();
-        for index in &indexes {
-            selected.push(format!("COALESCE(({}),0)", index.predicate));
-            if index.unique && index.partial {
-                partial_unique_selected.push(format!("COALESCE(({}),0)", index.predicate));
+        let mut indexes = Vec::with_capacity(indexed.len());
+        for (index, predicate) in indexed {
+            if control {
+                selected.push(format!("COALESCE(({predicate}),0)"));
             }
+            if index.unique && index.partial {
+                partial_unique_selected.push(format!("COALESCE(({predicate}),0)"));
+            }
+            indexes.push(index);
         }
         let partial_unique_statement = (!partial_unique_selected.is_empty()).then(|| {
             format!(
@@ -525,7 +528,7 @@ impl PgRowChecks {
         table: &str,
         columns: &[String],
         control: bool,
-    ) -> Result<Vec<IndexRule>, PortError> {
+    ) -> Result<Vec<(IndexRule, String)>, PortError> {
         let mut indexes = self
             .db
             .prepare(
@@ -567,13 +570,15 @@ impl PgRowChecks {
                 .map(|name| columns.iter().position(|column| column == name))
                 .collect::<Option<Vec<_>>>()
                 .ok_or_else(|| invalid(ValidationReason::InvalidState))?;
-            rules.push(IndexRule {
-                name,
-                columns,
-                unique,
-                partial,
-                predicate: predicate.to_owned(),
-            });
+            rules.push((
+                IndexRule {
+                    name,
+                    columns,
+                    unique,
+                    partial,
+                },
+                predicate.to_owned(),
+            ));
         }
         Ok(rules)
     }

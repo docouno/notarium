@@ -33,12 +33,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     ArchiveInput, BackupOptions,
-    backup_format::{CasRecord, MAX_BACKUP_METADATA_JSON_BYTES, copy_hash, invalid, io_error},
+    backup_format::{
+        CasRecord, MAX_BACKUP_METADATA_JSON_BYTES, check_cas_record_bounds, copy_hash, invalid,
+        io_error,
+    },
     db_integrity::chat::{ChatCheck, SqliteChatChecks},
     fsck::{
-        ArchiveRange, VerifiedArchive, canary_identity, sqlite_backup_keys, verify_archive,
-        verify_sqlite_canonical_epoch, verify_sqlite_control_epoch, verify_sqlite_operations,
-        verify_sqlite_spaces,
+        ArchiveRange, VerifiedArchive, canary_identity, finish_range_read, sqlite_backup_keys,
+        verify_archive, verify_sqlite_canonical_epoch, verify_sqlite_control_epoch,
+        verify_sqlite_operations, verify_sqlite_spaces,
     },
     import::check_cancelled,
     maintenance::MaintenanceDeadline,
@@ -307,7 +310,8 @@ async fn restore_local(
         let worker_lock = Arc::clone(&lock);
         crate::maintenance::read_source(&ctx.budget.cancellation, move || {
             let _lock = worker_lock;
-            materialize_local(&verified, &work, &generation, &keys, &budget)?;
+            let materialized = materialize_local(&verified, &work, &generation, &keys, &budget);
+            finish_range_read(verified.source(), &budget.cancellation, materialized)?;
             clear_operational_rows(&work, &verified.report.installation)
         })
         .await?;
@@ -530,6 +534,7 @@ fn materialize_local(
     for ordinal in 0..records {
         check_cancelled(&budget.cancellation)?;
         let record = CasRecord::read(&mut index)?;
+        check_cas_record_bounds(&record)?;
         if active_space
             .as_ref()
             .is_none_or(|(space, _, _)| space != &record.space)
@@ -728,7 +733,14 @@ async fn rebind_local(
 ) -> Result<(), PortError> {
     let config = CanonicalConfig::local_default(journal.installation.clone(), stage.clone());
     let (canonical, runtime) = CanonicalRuntime::open(config).await?;
-    let control = ControlStore::sqlite(stage).await?;
+    let control = match ControlStore::sqlite(stage).await {
+        Ok(control) => control,
+        Err(err) => {
+            drop(canonical);
+            let _ = runtime.shutdown().await;
+            return Err(err);
+        }
+    };
     let keyring = match keyring {
         RestoreKeyring::External(path) => KeyringLocation::External(path.clone()),
         RestoreKeyring::ProvisionDefault { .. } => KeyringLocation::LocalDefault(stage.clone()),
@@ -939,28 +951,32 @@ fn verify_pending(
     let db = Connection::open_with_flags(root.canonical(), OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(sql_error)?;
     verify_local_pairing(&blobs, &db, &archive.report.installation)?;
-    let (records, mut index) = archive.restore_index()?;
-    let count: i64 = db
-        .query_row("SELECT count(*) FROM blob_catalog", [], |row| row.get(0))
-        .map_err(sql_error)?;
-    if u64::try_from(count).ok() != Some(records) {
-        return Err(invalid(ValidationReason::InvalidState));
-    }
-    let mut publications = publication_by_digest(&db)?;
-    let mut chats = SqliteChatChecks::new(&db)?;
-    for _ in 0..records {
-        check_cancelled(&budget.cancellation)?;
-        let record = CasRecord::read(&mut index)?;
-        let publication = current_publication(&mut publications, &record)?;
-        let shard = blobs
-            .open_dir_nofollow(record.space.as_str())
-            .and_then(|space| space.open_dir_nofollow(local_blob_shard(&publication)))
-            .map_err(io_error)?;
-        let file = pending_file(&shard, &format!("{publication}.zst"))?;
-        let chat = chats.get(record.space.as_str(), record.digest.as_bytes())?;
-        verify_local_blob(file, &record, chat, budget)?;
-    }
-    Ok(())
+    let verify_blobs = (|| -> Result<(), PortError> {
+        let (records, mut index) = archive.restore_index()?;
+        let count: i64 = db
+            .query_row("SELECT count(*) FROM blob_catalog", [], |row| row.get(0))
+            .map_err(sql_error)?;
+        if u64::try_from(count).ok() != Some(records) {
+            return Err(invalid(ValidationReason::InvalidState));
+        }
+        let mut publications = publication_by_digest(&db)?;
+        let mut chats = SqliteChatChecks::new(&db)?;
+        for _ in 0..records {
+            check_cancelled(&budget.cancellation)?;
+            let record = CasRecord::read(&mut index)?;
+            check_cas_record_bounds(&record)?;
+            let publication = current_publication(&mut publications, &record)?;
+            let shard = blobs
+                .open_dir_nofollow(record.space.as_str())
+                .and_then(|space| space.open_dir_nofollow(local_blob_shard(&publication)))
+                .map_err(io_error)?;
+            let file = pending_file(&shard, &format!("{publication}.zst"))?;
+            let chat = chats.get(record.space.as_str(), record.digest.as_bytes())?;
+            verify_local_blob(file, &record, chat, budget)?;
+        }
+        Ok(())
+    })();
+    finish_range_read(archive.source(), &budget.cancellation, verify_blobs)
 }
 
 async fn install_local(

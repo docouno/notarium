@@ -745,24 +745,14 @@ pub(crate) fn verify_sqlite_operations(
     cancellation: &notarium_core::ports::Cancellation,
 ) -> Result<(), PortError> {
     Relations::default().verify(cancellation, |partition| {
-        let stopped_early = std::cell::Cell::new(false);
+        let mut stopped_early = false;
         for &table in notarium_control::store::TargetTable::ALL {
             check_cancelled(cancellation)?;
-            if partition.is_full() {
-                break;
-            }
             let scan = table.visit_sqlite_snapshot(db, |record| {
                 check_cancelled(cancellation)?;
-                if partition.is_full() {
-                    stopped_early.set(true);
-                    return Err(codec::cancelled_not_committed(
-                        "fsck_sqlite_partition_full",
-                        "partition full; splitting",
-                    ));
-                }
                 partition.control_links(record, histories, identities)?;
                 if partition.is_full() {
-                    stopped_early.set(true);
+                    stopped_early = true;
                     return Err(codec::cancelled_not_committed(
                         "fsck_sqlite_partition_full",
                         "partition full; splitting",
@@ -772,9 +762,7 @@ pub(crate) fn verify_sqlite_operations(
             });
             match scan {
                 Ok(()) => {}
-                Err(PortError::Cancelled(_))
-                    if stopped_early.get() && !cancellation.is_cancelled() =>
-                {
+                Err(PortError::Cancelled(_)) if stopped_early && !cancellation.is_cancelled() => {
                     break;
                 }
                 Err(err) => return Err(err),
@@ -1056,9 +1044,6 @@ fn verify_control_spool_inner(
         let mut scan = SpoolReader::open(BufReader::with_capacity(128 * 1024, input.clone()))?;
         while let Some(record) = scan.next_record()? {
             check_cancelled(&budget.cancellation)?;
-            if keys.is_full() {
-                break;
-            }
             checks.check_control(&record, Some(keys))?;
             if keys.is_full() {
                 break;
@@ -1247,9 +1232,6 @@ fn verify_canonical_spool(
                         return Err(stop());
                     }
                     return Ok(());
-                }
-                if keys.is_full() {
-                    return Err(stop());
                 }
                 if let (
                     "blob_catalog",

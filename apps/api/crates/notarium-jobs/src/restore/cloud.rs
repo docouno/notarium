@@ -2,10 +2,7 @@ use std::{
     fs,
     io::{BufReader, Read, Seek, SeekFrom, Write},
     path::PathBuf,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::Arc,
     time::Duration,
 };
 
@@ -44,7 +41,7 @@ use super::{RestoreReport, rotated_epoch, same_cuts, verify_revision_count};
 use crate::{
     BackupOptions,
     artifacts::{ScratchDirectory, child_dir},
-    backup_format::{CasRecord, authenticated_payload, invalid, io_error},
+    backup_format::{CasRecord, authenticated_payload, check_cas_record_bounds, invalid, io_error},
     fsck::{FsckInput, SpaceCuts, TrackedRead, VerifiedArchive, finish_range_read, run_fsck},
     import::check_cancelled,
     maintenance::{MaintenanceDeadline, read_source},
@@ -70,6 +67,21 @@ struct Gate {
     ready: bool,
 }
 
+fn restore_cancelled() -> PortError {
+    codec::cancelled_not_committed("cloud_restore", "restore stopped before publication")
+}
+
+async fn cancellable<T, F: std::future::Future<Output = Result<T, PortError>>>(
+    cancellation: &Cancellation,
+    fut: F,
+) -> Result<T, PortError> {
+    tokio::select! {
+        biased;
+        () = cancellation.cancelled() => Err(restore_cancelled()),
+        result = fut => result,
+    }
+}
+
 pub(super) async fn restore(
     ctx: MaintenanceContext,
     target: CloudRestoreTarget,
@@ -78,29 +90,7 @@ pub(super) async fn restore(
     deadline: MaintenanceDeadline,
 ) -> Result<RestoreReport, PortError> {
     let cancellation = ctx.budget.cancellation.clone();
-    let publishing = AtomicBool::new(false);
-    tokio::select! {
-        biased;
-        result = restore_inner(ctx, target, archive, options, deadline, &publishing) => result,
-        () = cancellation.cancelled() => {
-            if publishing.load(Ordering::Acquire) {
-                Err(codec::unknown_commit_non_idempotent("cloud_restore_ready", "publication acknowledgement unavailable"))
-            } else {
-                Err(codec::cancelled_not_committed("cloud_restore", "restore stopped before publication"))
-            }
-        }
-    }
-}
-
-async fn restore_inner(
-    ctx: MaintenanceContext,
-    target: CloudRestoreTarget,
-    archive: VerifiedArchive,
-    options: BackupOptions,
-    deadline: MaintenanceDeadline,
-    publishing: &AtomicBool,
-) -> Result<RestoreReport, PortError> {
-    check_cancelled(&ctx.budget.cancellation)?;
+    check_cancelled(&cancellation)?;
     let archive = Arc::new(archive);
     let timeout = ctx.budget.remaining.as_millis().clamp(1, i32::MAX as u128) as i32;
     let options_pg = build_pg_connect_options(&target.database).options([
@@ -109,38 +99,87 @@ async fn restore_inner(
         ("idle_in_transaction_session_timeout", timeout),
         ("client_connection_check_interval", 1000),
     ]);
-    let mut database = PgConnection::connect_with(&options_pg)
-        .await
-        .map_err(pg_error)?;
-    let acquired: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
-        .bind(CLOUD_RESTORE_LOCK)
-        .fetch_one(&mut database)
-        .await
-        .map_err(pg_error)?;
+    let mut database = cancellable(&cancellation, async {
+        PgConnection::connect_with(&options_pg)
+            .await
+            .map_err(pg_error)
+    })
+    .await?;
+    // Keep `database` (and `CLOUD_RESTORE_LOCK`) alive while cooperative
+    // cancellation drains `ControlStore`, `CanonicalRuntime`, and live `fsck`,
+    // then close the session cleanly before returning.
+    let result = restore_locked(
+        &mut database,
+        options_pg,
+        ctx,
+        target,
+        archive,
+        options,
+        deadline,
+    )
+    .await;
+    let _ = tokio::time::timeout(Duration::from_millis(250), database.close()).await;
+    result
+}
+
+async fn restore_locked(
+    database: &mut PgConnection,
+    options_pg: sqlx::postgres::PgConnectOptions,
+    ctx: MaintenanceContext,
+    target: CloudRestoreTarget,
+    archive: Arc<VerifiedArchive>,
+    options: BackupOptions,
+    deadline: MaintenanceDeadline,
+) -> Result<RestoreReport, PortError> {
+    let cancellation = ctx.budget.cancellation.clone();
+    let acquired: bool = cancellable(&cancellation, async {
+        sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
+            .bind(CLOUD_RESTORE_LOCK)
+            .fetch_one(&mut *database)
+            .await
+            .map_err(pg_error)
+    })
+    .await?;
     if !acquired {
         return Err(DomainError::MigrationInProgress.into());
     }
-    sqlx::raw_sql("SET synchronous_commit=on")
-        .execute(&mut database)
-        .await
-        .map_err(pg_error)?;
-    let gate = open_gate(&mut database, &target.object_store, &archive).await?;
+    cancellable(&cancellation, async {
+        sqlx::raw_sql("SET synchronous_commit=on")
+            .execute(&mut *database)
+            .await
+            .map_err(pg_error)
+    })
+    .await?;
+    let gate = cancellable(
+        &cancellation,
+        open_gate(database, &target.object_store, &archive),
+    )
+    .await?;
     if !gate.ready {
         if gate.canonical_loaded {
             // Both schemas had committed. A missing one must not be bootstrapped anew.
-            verify_witnesses(&mut database, &gate).await?;
+            cancellable(&cancellation, verify_witnesses(database, &gate)).await?;
         }
-        let control = ControlStore::postgres_for_restore(
-            PostgresConfig::from_connect_options(options_pg),
-            &ctx.authority,
+        let control = cancellable(
+            &cancellation,
+            ControlStore::postgres_for_restore(
+                PostgresConfig::from_connect_options(options_pg),
+                &ctx.authority,
+            ),
         )
         .await?;
         let recover = async {
             if !gate.canonical_loaded {
-                restore_control_rows(&mut database, &control, &ctx, &archive).await?;
-                let s3 = Arc::new(S3BlobStore::open(target.object_store.clone(), None).await?);
+                restore_control_rows(database, &control, &ctx, &archive).await?;
+                let s3 = Arc::new(
+                    cancellable(
+                        &cancellation,
+                        S3BlobStore::open(target.object_store.clone(), None),
+                    )
+                    .await?,
+                );
                 restore_canonical_rows(
-                    &mut database,
+                    database,
                     &gate,
                     &s3,
                     &target.scratch,
@@ -150,22 +189,14 @@ async fn restore_inner(
                 )
                 .await?;
             }
-            rotate(
-                &mut database,
-                &control,
-                &ctx,
-                &target,
-                &archive,
-                &gate,
-                options,
-            )
-            .await
+            rotate(database, &control, &ctx, &target, &archive, &gate, options).await
         }
         .await;
         control.close().await;
         recover?;
         deadline.check(&ctx.budget.cancellation)?;
-        publishing.store(true, Ordering::Release);
+        // Once the bounded readiness UPDATE is dispatched, let PostgreSQL report
+        // its actual commit outcome instead of aborting the acknowledgement.
         let changed = sqlx::query(
             "UPDATE notarium_restore.readiness r SET phase='ready'
              FROM pg_catalog.pg_class c
@@ -173,7 +204,7 @@ async fn restore_inner(
                AND r.singleton=1 AND r.canonical_loaded AND r.phase='loading' AND r.archive_digest=$1",
         )
         .bind(gate.archive.as_bytes().as_slice())
-        .execute(&mut database)
+        .execute(&mut *database)
         .await
         .map_err(|err| {
             codec::unknown_commit_non_idempotent("cloud_restore_ready", err.to_string())
@@ -183,20 +214,27 @@ async fn restore_inner(
             return Err(invalid(ValidationReason::InvalidState));
         }
     } else {
-        verify_restored(&mut database, &gate, &archive.cuts.epochs, false).await?;
+        cancellable(
+            &cancellation,
+            verify_restored(database, &gate, &archive.cuts.epochs, false),
+        )
+        .await?;
         // A ready replay bypasses runtime bootstrap, including its catalog check.
-        notarium_canonical::schema::verify_postgres_catalog(&mut database, CLOUD_CANONICAL_SCHEMA)
-            .await?;
+        cancellable(
+            &cancellation,
+            notarium_canonical::schema::verify_postgres_catalog(database, CLOUD_CANONICAL_SCHEMA),
+        )
+        .await?;
         // Check the live Control witnesses without bootstrapping either store.
         // A concurrent keyring change during file verification requires a retry.
-        let before = current_keys(&mut database).await?;
+        let before = cancellable(&cancellation, current_keys(database)).await?;
         let rows = before.clone();
         let budget = ctx.budget.clone();
         read_source(&ctx.budget.cancellation, move || {
             verify_backup_keys(&target.external_keyring, rows, budget).map(|_| ())
         })
         .await?;
-        if current_keys(&mut database).await? != before {
+        if cancellable(&cancellation, current_keys(database)).await? != before {
             return Err(invalid(ValidationReason::InvalidState));
         }
     }
@@ -403,12 +441,16 @@ async fn restore_control_rows(
     ctx: &MaintenanceContext,
     archive: &VerifiedArchive,
 ) -> Result<(), PortError> {
-    let persisted: Option<(String, String)> = sqlx::query_as(
-        "SELECT installation_id,state FROM v1_control.v1_storage_epoch WHERE singleton=1",
-    )
-    .fetch_optional(&mut *conn)
-    .await
-    .map_err(pg_error)?;
+    let cancellation = &ctx.budget.cancellation;
+    let persisted: Option<(String, String)> = cancellable(cancellation, async {
+        sqlx::query_as(
+            "SELECT installation_id,state FROM v1_control.v1_storage_epoch WHERE singleton=1",
+        )
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(pg_error)
+    })
+    .await?;
     if let Some((id, state)) = persisted {
         if id != archive.report.installation.as_str()
             || !matches!(state.as_str(), "migrating" | "ready")
@@ -428,7 +470,6 @@ async fn restore_control_rows(
         let input = authenticated_payload(control_range, archive.manifest.control);
         let (send, mut batches) =
             mpsc::channel::<Vec<TargetRecord>>(CONTROL_IMPORT_CHANNEL_BATCHES);
-        let cancellation = &ctx.budget.cancellation;
         let parser_cancel = cancellation.clone();
         let parsing = read_source(cancellation, move || {
             let result = (|| -> Result<(), PortError> {
@@ -481,25 +522,33 @@ async fn restore_control_rows(
             })();
             finish_range_read(&source, &parser_cancel, result)
         });
-        let mut transaction = control.begin_target_import(ctx.clone()).await?;
+        let mut transaction =
+            cancellable(cancellation, control.begin_target_import(ctx.clone())).await?;
         let writing = async {
-            while let Some(batch) = batches.recv().await {
+            while let Some(batch) = tokio::select! {
+                biased;
+                () = cancellation.cancelled() => return Err(restore_cancelled()),
+                next = batches.recv() => next,
+            } {
                 check_cancelled(cancellation)?;
-                transaction.append(&batch).await?;
+                cancellable(cancellation, transaction.append(&batch)).await?;
             }
             Ok::<_, PortError>(())
         };
         tokio::try_join!(parsing, writing)?;
-        transaction.finish().await?;
+        cancellable(cancellation, transaction.finish()).await?;
     }
-    sqlx::query(
-        "UPDATE v1_control.v1_storage_epoch SET state='ready' WHERE singleton=1
-         AND installation_id=$1 AND state='migrating'",
-    )
-    .bind(archive.report.installation.as_str())
-    .execute(&mut *conn)
-    .await
-    .map_err(pg_error)?;
+    cancellable(cancellation, async {
+        sqlx::query(
+            "UPDATE v1_control.v1_storage_epoch SET state='ready' WHERE singleton=1
+             AND installation_id=$1 AND state='migrating'",
+        )
+        .bind(archive.report.installation.as_str())
+        .execute(&mut *conn)
+        .await
+        .map_err(pg_error)
+    })
+    .await?;
     Ok(())
 }
 
@@ -605,6 +654,7 @@ fn stage_verified_multipart_blob(
     cancel: &Cancellation,
     mut emit: impl FnMut(PreparedBlobPart) -> Result<(), PortError>,
 ) -> Result<(), PortError> {
+    check_cas_record_bounds(record)?;
     let part_count = u32::try_from(record.raw.div_ceil(S3_MAX_RAW_CHUNK_BYTES as u64).max(1))
         .map_err(|_| invalid(ValidationReason::BudgetExceeded))?;
     stage_file.set_len(0).map_err(io_error)?;
@@ -681,26 +731,29 @@ async fn stage_restored_s3_parts(
     archive: &Arc<VerifiedArchive>,
     cancellation: &Cancellation,
 ) -> Result<(), PortError> {
-    sqlx::raw_sql(
-        "CREATE TEMP TABLE IF NOT EXISTS notarium_restored_parts (
-             space_id TEXT NOT NULL,
-             content_blake3 BYTEA NOT NULL,
-             publication_id TEXT NOT NULL,
-             part_count INTEGER NOT NULL,
-             blob_raw_size BIGINT NOT NULL,
-             part_index INTEGER NOT NULL,
-             part_raw_size BIGINT NOT NULL,
-             part_compressed_size BIGINT NOT NULL,
-             part_blake3 BYTEA NOT NULL,
-             physical_key TEXT NOT NULL,
-             observed_version_id TEXT,
-             PRIMARY KEY (space_id, publication_id, part_index)
-         );
-         TRUNCATE pg_temp.notarium_restored_parts;",
-    )
-    .execute(&mut *conn)
-    .await
-    .map_err(pg_error)?;
+    cancellable(cancellation, async {
+        sqlx::raw_sql(
+            "CREATE TEMP TABLE IF NOT EXISTS notarium_restored_parts (
+                 space_id TEXT NOT NULL,
+                 content_blake3 BYTEA NOT NULL,
+                 publication_id TEXT NOT NULL,
+                 part_count INTEGER NOT NULL,
+                 blob_raw_size BIGINT NOT NULL,
+                 part_index INTEGER NOT NULL,
+                 part_raw_size BIGINT NOT NULL,
+                 part_compressed_size BIGINT NOT NULL,
+                 part_blake3 BYTEA NOT NULL,
+                 physical_key TEXT NOT NULL,
+                 observed_version_id TEXT,
+                 PRIMARY KEY (space_id, publication_id, part_index)
+             );
+             TRUNCATE pg_temp.notarium_restored_parts;",
+        )
+        .execute(&mut *conn)
+        .await
+        .map_err(pg_error)
+    })
+    .await?;
 
     let (tx, mut rx) = mpsc::channel::<StagedPartUpload>(CLOUD_RESTORE_PART_CHANNEL_CAPACITY);
     let producer = read_source(cancellation, {
@@ -716,10 +769,13 @@ async fn stage_restored_s3_parts(
                 let mut zstd_dctx = zstd::stream::raw::Decoder::new().map_err(io_error)?;
                 let mut zstd_out = vec![0_u8; 64 * 1024];
                 let mut buffer = Vec::new();
-                let mut multipart_stage: Option<(ScratchDirectory, fs::File)> = None;
+                // Keep `fs::File` before `ScratchDirectory` so the file handle
+                // closes before directory cleanup on Drop (required on Windows).
+                let mut multipart_stage: Option<(fs::File, ScratchDirectory)> = None;
                 for _ in 0..records {
                     check_cancelled(&cancel)?;
                     let record = CasRecord::read(&mut index)?;
+                    check_cas_record_bounds(&record)?;
                     let mut identity = blake3::Hasher::new();
                     identity.update(b"notarium-restored-publication-v1\0");
                     identity.update(&namespace_owner);
@@ -775,7 +831,7 @@ async fn stage_restored_s3_parts(
                         })?;
                         continue;
                     }
-                    let (_, stage_file) = match &mut multipart_stage {
+                    let (stage_file, _) = match &mut multipart_stage {
                         Some(stage) => stage,
                         None => {
                             fs::create_dir_all(scratch_root.root()).map_err(io_error)?;
@@ -788,7 +844,7 @@ async fn stage_restored_s3_parts(
                             let restore_path = scratch_root.root().join("staging/restore");
                             let dir = ScratchDirectory::create_in(&restore_dir, &restore_path)?;
                             let file = dir.open_new_rw("multipart.parts")?;
-                            multipart_stage.insert((dir, file))
+                            multipart_stage.insert((file, dir))
                         }
                     };
                     stage_verified_multipart_blob(
@@ -845,7 +901,11 @@ async fn stage_restored_s3_parts(
                 if closed {
                     break;
                 }
-                match rx.recv().await {
+                match tokio::select! {
+                    biased;
+                    () = cancellation.cancelled() => return Err(restore_cancelled()),
+                    next = rx.recv() => next,
+                } {
                     Some(item) => {
                         let s3 = Arc::clone(store);
                         inflight.spawn(async move { upload_staged_part(s3, item).await });
@@ -855,10 +915,15 @@ async fn stage_restored_s3_parts(
                 continue;
             }
             let finished = if closed || inflight.len() >= CLOUD_RESTORE_S3_CONCURRENCY {
-                inflight.join_next().await
+                tokio::select! {
+                    biased;
+                    () = cancellation.cancelled() => return Err(restore_cancelled()),
+                    done = inflight.join_next() => done,
+                }
             } else {
                 tokio::select! {
                     biased;
+                    () = cancellation.cancelled() => return Err(restore_cancelled()),
                     done = inflight.join_next() => done,
                     next = rx.recv() => {
                         match next {
@@ -878,10 +943,10 @@ async fn stage_restored_s3_parts(
             })??;
             batch.push(row);
             if batch.len() >= PART_FLUSH_BATCH {
-                flush_staged_parts(conn, &mut batch).await?;
+                cancellable(cancellation, flush_staged_parts(conn, &mut batch)).await?;
             }
         }
-        flush_staged_parts(conn, &mut batch).await?;
+        cancellable(cancellation, flush_staged_parts(conn, &mut batch)).await?;
         Ok::<_, PortError>(())
     };
 
@@ -933,102 +998,112 @@ async fn restore_canonical_rows(
     // Upload and reconcile all S3 parts before opening the canonical PostgreSQL
     // transaction so no PG transaction is ever held open across S3 network I/O.
     stage_restored_s3_parts(conn, gate, store, scratch_root, archive, cancellation).await?;
-    notarium_canonical::schema::bootstrap_postgres_schema(
-        conn,
-        CLOUD_CANONICAL_SCHEMA,
-        &gate.installation,
+    cancellable(
+        cancellation,
+        notarium_canonical::schema::bootstrap_postgres_schema(
+            conn,
+            CLOUD_CANONICAL_SCHEMA,
+            &gate.installation,
+        ),
     )
     .await?;
-    let mut tx = conn.begin().await.map_err(pg_error)?;
-    sqlx::raw_sql("SET LOCAL search_path TO v1_canonical,pg_catalog; DELETE FROM schema_meta")
-        .execute(&mut *tx)
-        .await
-        .map_err(pg_error)?;
-    let witness = import_postgres_spool(
+    let mut tx = cancellable(cancellation, async { conn.begin().await.map_err(pg_error) }).await?;
+    cancellable(cancellation, async {
+        sqlx::raw_sql("SET LOCAL search_path TO v1_canonical,pg_catalog; DELETE FROM schema_meta")
+            .execute(&mut *tx)
+            .await
+            .map_err(pg_error)
+    })
+    .await?;
+    let imported = import_postgres_spool(
         authenticated_payload(archive.canonical()?, archive.manifest.canonical),
         archive.manifest.canonical.bytes,
         options.max_pg_row_bytes,
         cancellation.clone(),
         &mut tx,
     )
-    .await?;
+    .await;
+    let witness = finish_range_read(archive.source(), cancellation, imported)?;
     if witness.installation != gate.installation || witness.histories != archive.cuts.histories {
         return Err(invalid(ValidationReason::InvalidDigest));
     }
-    sqlx::raw_sql(
-        "DELETE FROM account_catalog_receipts;
-         DELETE FROM blob_parts;
-         DELETE FROM blob_publications;
-         DELETE FROM blob_catalog WHERE ref_count=0;
-         UPDATE content_jobs SET lease_owner=NULL, lease_until_ms=NULL, claim_space_epoch=NULL,
-             import_plan_digest=NULL, import_plan_msgpack=NULL, artifacts_json='[]', result_msgpack=NULL,
-             state=CASE WHEN state IN ('queued','running') THEN 'failed' ELSE state END;",
-    )
-    .execute(&mut *tx)
+    cancellable(cancellation, async {
+        sqlx::raw_sql(
+            "DELETE FROM account_catalog_receipts;
+             DELETE FROM blob_parts;
+             DELETE FROM blob_publications;
+             DELETE FROM blob_catalog WHERE ref_count=0;
+             UPDATE content_jobs SET lease_owner=NULL, lease_until_ms=NULL, claim_space_epoch=NULL,
+                 import_plan_digest=NULL, import_plan_msgpack=NULL, artifacts_json='[]', result_msgpack=NULL,
+                 state=CASE WHEN state IN ('queued','running') THEN 'failed' ELSE state END;",
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(pg_error)?;
+        let now = codec::now_unix_ms()?;
+        sqlx::query(
+            "INSERT INTO blob_publications(
+                 space_id, publication_id, content_blake3, owner_epoch, codec, state,
+                 manifest_sealed, part_count, raw_size, compressed_size, created_at_ms, updated_at_ms
+             )
+             SELECT s.space_id, p.publication_id, p.content_blake3, s.active_epoch,
+                    's3_chunked_v1', 'active', 1, p.part_count, p.blob_raw_size,
+                    SUM(p.part_compressed_size)::BIGINT, $1, $1
+             FROM pg_temp.notarium_restored_parts p
+             JOIN spaces s ON s.space_id = p.space_id
+             GROUP BY s.space_id, s.active_epoch, p.publication_id, p.content_blake3,
+                      p.part_count, p.blob_raw_size",
+        )
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(pg_error)?;
+        sqlx::raw_sql(
+            "INSERT INTO blob_parts(
+                 space_id, publication_id, part_index, raw_size, compressed_size,
+                 part_blake3, physical_key, observed_version_id, upload_confirmed
+             )
+             SELECT space_id, publication_id, part_index, part_raw_size, part_compressed_size,
+                    part_blake3, physical_key, observed_version_id, 1
+             FROM pg_temp.notarium_restored_parts;
+             UPDATE blob_catalog c
+             SET current_publication_id = p.publication_id,
+                 compressed_size = p.compressed_size,
+                 quarantined_at_ms = NULL
+             FROM blob_publications p
+             WHERE c.space_id = p.space_id
+               AND c.content_blake3 = p.content_blake3
+               AND c.ref_count > 0;
+             UPDATE blob_references r
+             SET publication_id = p.publication_id
+             FROM blob_publications p
+             WHERE r.space_id = p.space_id
+               AND r.content_blake3 = p.content_blake3;",
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(pg_error)?;
+        let missing: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM blob_references r
+              LEFT JOIN blob_publications p ON p.space_id=r.space_id AND p.publication_id=r.publication_id
+              WHERE p.publication_id IS NULL OR p.content_blake3<>r.content_blake3)",
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(pg_error)?;
+        if missing {
+            return Err(invalid(ValidationReason::InvalidDigest));
+        }
+        sqlx::raw_sql(
+            "DROP TABLE IF EXISTS pg_temp.notarium_restored_parts;
+             UPDATE notarium_restore.readiness SET canonical_loaded=true WHERE singleton=1;",
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(pg_error)?;
+        tx.commit().await.map_err(pg_error)
+    })
     .await
-    .map_err(pg_error)?;
-    let now = codec::now_unix_ms()?;
-    sqlx::query(
-        "INSERT INTO blob_publications(
-             space_id, publication_id, content_blake3, owner_epoch, codec, state,
-             manifest_sealed, part_count, raw_size, compressed_size, created_at_ms, updated_at_ms
-         )
-         SELECT s.space_id, p.publication_id, p.content_blake3, s.active_epoch,
-                's3_chunked_v1', 'active', 1, p.part_count, p.blob_raw_size,
-                SUM(p.part_compressed_size)::BIGINT, $1, $1
-         FROM pg_temp.notarium_restored_parts p
-         JOIN spaces s ON s.space_id = p.space_id
-         GROUP BY s.space_id, s.active_epoch, p.publication_id, p.content_blake3,
-                  p.part_count, p.blob_raw_size",
-    )
-    .bind(now)
-    .execute(&mut *tx)
-    .await
-    .map_err(pg_error)?;
-    sqlx::raw_sql(
-        "INSERT INTO blob_parts(
-             space_id, publication_id, part_index, raw_size, compressed_size,
-             part_blake3, physical_key, observed_version_id, upload_confirmed
-         )
-         SELECT space_id, publication_id, part_index, part_raw_size, part_compressed_size,
-                part_blake3, physical_key, observed_version_id, 1
-         FROM pg_temp.notarium_restored_parts;
-         UPDATE blob_catalog c
-         SET current_publication_id = p.publication_id,
-             compressed_size = p.compressed_size,
-             quarantined_at_ms = NULL
-         FROM blob_publications p
-         WHERE c.space_id = p.space_id
-           AND c.content_blake3 = p.content_blake3
-           AND c.ref_count > 0;
-         UPDATE blob_references r
-         SET publication_id = p.publication_id
-         FROM blob_publications p
-         WHERE r.space_id = p.space_id
-           AND r.content_blake3 = p.content_blake3;",
-    )
-    .execute(&mut *tx)
-    .await
-    .map_err(pg_error)?;
-    let missing: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM blob_references r
-          LEFT JOIN blob_publications p ON p.space_id=r.space_id AND p.publication_id=r.publication_id
-          WHERE p.publication_id IS NULL OR p.content_blake3<>r.content_blake3)",
-    )
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(pg_error)?;
-    if missing {
-        return Err(invalid(ValidationReason::InvalidDigest));
-    }
-    sqlx::raw_sql(
-        "DROP TABLE IF EXISTS pg_temp.notarium_restored_parts;
-         UPDATE notarium_restore.readiness SET canonical_loaded=true WHERE singleton=1;",
-    )
-    .execute(&mut *tx)
-    .await
-    .map_err(pg_error)?;
-    tx.commit().await.map_err(pg_error)
 }
 
 async fn rotate(
@@ -1048,9 +1123,14 @@ async fn rotate(
         snapshot_retention: std::time::Duration::from_secs(300),
         default_backup_budget: notarium_canonical::config::default_postgres_backup_budget(),
     };
-    let (store, runtime) = CanonicalRuntime::open_for_restore(config, &ctx.authority).await?;
+    let cancellation = &ctx.budget.cancellation;
+    let (store, runtime) = cancellable(
+        cancellation,
+        CanonicalRuntime::open_for_restore(config, &ctx.authority),
+    )
+    .await?;
     let result = async {
-        let current = read_histories(conn, None).await?;
+        let current = cancellable(cancellation, read_histories(conn, None)).await?;
         if !matches_restored(&current, gate, &archive.cuts.epochs, true) {
             if current.histories != archive.cuts.histories || current.epochs != archive.cuts.epochs
             {
@@ -1060,12 +1140,13 @@ async fn rotate(
                 .restore_cursors(ctx.clone(), gate.histories.clone())
                 .await;
             if rotated.is_err()
-                && !matches_restored(
-                    &read_histories(conn, None).await?,
-                    gate,
-                    &archive.cuts.epochs,
-                    true,
-                )
+                && (cancellation.is_cancelled()
+                    || !matches_restored(
+                        &cancellable(cancellation, read_histories(conn, None)).await?,
+                        gate,
+                        &archive.cuts.epochs,
+                        true,
+                    ))
             {
                 rotated?;
             }
@@ -1110,10 +1191,13 @@ async fn rotate(
                 return Err(invalid(ValidationReason::InvalidDigest));
             }
         } else {
-            let count = sqlx::query_scalar("SELECT count(*) FROM v1_canonical.revisions")
-                .fetch_one(&mut *conn)
-                .await
-                .map_err(pg_error)?;
+            let count = cancellable(cancellation, async {
+                sqlx::query_scalar("SELECT count(*) FROM v1_canonical.revisions")
+                    .fetch_one(&mut *conn)
+                    .await
+                    .map_err(pg_error)
+            })
+            .await?;
             verify_revision_count(count, archive.report.revisions)?;
         }
         Ok::<_, PortError>(())
@@ -1123,7 +1207,11 @@ async fn rotate(
     let shutdown = runtime.shutdown().await;
     result?;
     shutdown?;
-    verify_restored(conn, gate, &archive.cuts.epochs, true).await
+    cancellable(
+        cancellation,
+        verify_restored(conn, gate, &archive.cuts.epochs, true),
+    )
+    .await
 }
 
 async fn read_histories(
@@ -1387,6 +1475,49 @@ mod tests {
         .unwrap_err();
         assert_eq!(count, 0);
         assert!(matches!(err, PortError::Internal(_)));
+
+        // 5. Tampered CasRecord sizes exceeding per-blob bounds are rejected
+        //    before allocating `parts_meta` or staging any bytes.
+        let mut count = 0;
+        let huge_record = CasRecord {
+            raw: (i32::MAX as u64) * (S3_MAX_RAW_CHUNK_BYTES as u64),
+            ..valid_record.clone()
+        };
+        let err = stage_verified_multipart_blob(
+            Cursor::new(Vec::<u8>::new()),
+            &huge_record,
+            &mut stage_file,
+            &mut compressor,
+            &mut buffer,
+            &cancel,
+            |_| {
+                count += 1;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(count, 0);
+        assert_eq!(err, invalid(ValidationReason::BudgetExceeded));
+
+        let zero_compressed = CasRecord {
+            compressed: 0,
+            ..valid_record
+        };
+        let err = stage_verified_multipart_blob(
+            Cursor::new(Vec::<u8>::new()),
+            &zero_compressed,
+            &mut stage_file,
+            &mut compressor,
+            &mut buffer,
+            &cancel,
+            |_| {
+                count += 1;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(count, 0);
+        assert_eq!(err, invalid(ValidationReason::InvalidDigest));
 
         drop(stage_file);
         drop(scratch);

@@ -176,8 +176,7 @@ See [history and causal reads](core-contracts.md#history-and-causal-reads).
 
 ## Links and graph
 
-External URI targets create no link candidates or graph edges. After upgrading,
-rebuild existing projections to apply this rule to previously indexed notes.
+External URI targets create no link candidates or graph edges.
 
 A stable note ID in the current format resolves only to that identity. A
 legacy-shaped name checks for an exact live legacy ID before applying the
