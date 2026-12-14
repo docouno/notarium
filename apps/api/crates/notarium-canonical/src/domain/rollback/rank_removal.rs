@@ -322,7 +322,7 @@ impl RankRemoval {
 
 #[cfg(test)]
 #[test]
-fn legacy_rank_metadata_defaults_to_present() {
+fn rank_metadata_missing_removed_fails_closed() {
     use notarium_core::ports::GroupKey;
 
     let rank = RankRevisionMetadata {
@@ -337,12 +337,12 @@ fn legacy_rank_metadata_defaults_to_present() {
         is_pma_normalization: false,
         removed: false,
     };
-    let mut previous_wire = serde_json::to_value(&rank).unwrap();
-    previous_wire.as_object_mut().unwrap().remove("removed");
-    let previous_bytes = crate::codec::encode_msgpack(&previous_wire).unwrap();
-    let restored: RankRevisionMetadata =
-        decode_msgpack_bounded(&previous_bytes, MAX_MSGPACK_DECODE_BYTES).unwrap();
-    assert_eq!(restored, rank);
+    let mut missing_removed = serde_json::to_value(&rank).unwrap();
+    missing_removed.as_object_mut().unwrap().remove("removed");
+    let raw = crate::codec::encode_msgpack(&missing_removed).unwrap();
+    assert!(
+        decode_msgpack_bounded::<RankRevisionMetadata>(&raw, MAX_MSGPACK_DECODE_BYTES).is_err()
+    );
 }
 
 #[test]

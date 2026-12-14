@@ -509,21 +509,50 @@ fn remove_artifact_files(dir: &Path, id: &ArtifactId) -> Result<(), PortError> {
 }
 
 pub(super) fn recover_directory(store: &CanonicalStore, dir: &Path) -> Result<(), PortError> {
+    use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt, OpenOptionsSyncExt};
+    use cap_std::{
+        ambient_authority,
+        fs::{Dir, OpenOptions as CapOpenOptions},
+    };
     let expected_owner = store.installation_id().as_str();
-    for entry in std::fs::read_dir(dir).map_err(fs_error)? {
+    let cap_dir = Dir::open_ambient_dir(dir, ambient_authority()).map_err(fs_error)?;
+    for entry in cap_dir.entries().map_err(fs_error)? {
         let entry = entry.map_err(fs_error)?;
         let name = entry.file_name();
-        let Some(raw) = name.to_str().and_then(|x| x.strip_suffix(".pending")) else {
+        let Some(file_name) = name.to_str() else {
+            continue;
+        };
+        let Some(raw) = file_name.strip_suffix(".pending") else {
             continue;
         };
         let Ok(id) = ArtifactId::parse_v1(raw) else {
             continue;
         };
-        let mut file = match File::open(entry.path()) {
+        let mut options = CapOpenOptions::new();
+        options.read(true).nonblock(true).follow(FollowSymlinks::No);
+        let opened = match cap_dir.open_with(file_name, &options) {
             Ok(file) => file,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => return Err(fs_error(e)),
         };
+        let meta = opened.metadata().map_err(fs_error)?;
+        if !meta.is_file() {
+            return Err(internal_not_committed(
+                "invalid_backup_pending_marker",
+                "backup pending marker must be a regular file",
+            ));
+        }
+        #[cfg(unix)]
+        {
+            use cap_std::fs::PermissionsExt;
+            if meta.permissions().mode() & 0o077 != 0 {
+                return Err(internal_not_committed(
+                    "private_backup_pending_marker_required",
+                    "backup pending marker must be private",
+                ));
+            }
+        }
+        let mut file = opened.into_std();
         match file.try_lock() {
             Ok(()) => {
                 let mut owner = String::new();
@@ -532,10 +561,12 @@ pub(super) fn recover_directory(store: &CanonicalStore, dir: &Path) -> Result<()
                     .read_to_string(&mut owner)
                     .map_err(fs_error)?;
                 if owner == expected_owner {
+                    #[cfg(test)]
+                    pause_cleanup_at(dir);
                     remove_artifact_files(dir, &id)?;
                 } else if owner.is_empty() {
                     // There can be no artifact before the exclusive marker is initialized.
-                    remove_if_present(&entry.path())?;
+                    remove_if_present(&dir.join(file_name))?;
                 }
             }
             Err(TryLockError::WouldBlock) => {}

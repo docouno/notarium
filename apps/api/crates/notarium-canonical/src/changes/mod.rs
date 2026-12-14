@@ -1606,7 +1606,6 @@ impl CanonicalStore {
                                         project_folder_id,
                                         title,
                                         head_leaf_seq,
-                                        tainted: _,
                                         taint_mask: rev_explicit_mask,
                                     }) = rev_rec.metadata.payload
                                     else {

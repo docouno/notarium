@@ -16,7 +16,6 @@ use notarium_core::{
     ports::*,
 };
 use std::{
-    fs::OpenOptions,
     io::{BufWriter, Read, Write},
     path::PathBuf,
     sync::{Arc, Mutex},
@@ -118,13 +117,12 @@ impl Worker {
             .ok_or_else(failure)?
             .begin(&artifact, &self.backup)?;
         self.path = Some(path.clone());
-        self.session.track(
-            OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&path)
-                .map_err(|_| failure())?,
-        )?;
+        let tracked = self
+            .artifacts
+            .as_ref()
+            .ok_or_else(failure)?
+            .open_partial(&artifact)?;
+        self.session.track(tracked)?;
         self.source = Some(match &self.store.backend {
             Backend::Sqlite { path: source, .. } => {
                 Source::Sqlite(Box::new(SqliteCut::prepare(source, &path, &self.session)?))
@@ -232,15 +230,12 @@ impl Worker {
         }
         let started = Instant::now();
         self.session.spool_budget(budget, cancellation)?;
-        let path = self.path.as_ref().ok_or_else(failure)?;
+        let artifact = self.artifact.clone().ok_or_else(failure)?;
+        let artifacts = self.artifacts.as_ref().ok_or_else(failure)?;
         let (kind, bytes, digest) = match self.source.as_mut().ok_or_else(failure)? {
             Source::Sqlite(source) => {
                 source.spool(&self.session)?;
-                let mut file = OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .open(path)
-                    .map_err(|_| failure())?;
+                let mut file = artifacts.open_partial(&artifact)?;
                 file.sync_all().map_err(|_| failure())?;
                 let mut hasher = blake3::Hasher::new();
                 let mut bytes = 0u64;
@@ -265,11 +260,7 @@ impl Worker {
                 )
             }
             Source::Postgres(source) => {
-                let file = OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .open(path)
-                    .map_err(|_| failure())?;
+                let file = artifacts.open_partial(&artifact)?;
                 let writer = source
                     .spool(
                         HashingWriter::new(file),

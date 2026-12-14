@@ -2357,7 +2357,6 @@ mod tests {
                 project_folder_id: None,
                 title: "Chat".into(),
                 head_leaf_seq: ThreadEntrySeq::new(leaf).unwrap(),
-                tainted: false,
                 taint_mask: 0,
             }))
             .encode()

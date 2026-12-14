@@ -83,7 +83,6 @@ async fn chat_creation_reserves_revision_space_for_head_and_taint_growth() {
                 project_folder_id: None,
                 title: "x".repeat(probe_len),
                 head_leaf_seq,
-                tainted: taint_mask != 0,
                 taint_mask,
             }));
         MAX_MSGPACK_DECODE_BYTES - (probe.encode().unwrap().len() - probe_len)

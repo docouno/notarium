@@ -1,7 +1,7 @@
 //! confined participant artifacts and crash-recovery ownership.
 use super::failure;
 use crate::store::fence::FileFence;
-use cap_fs_ext::{FollowSymlinks, MetadataExt, OpenOptionsFollowExt, OpenOptionsSyncExt};
+use cap_fs_ext::{DirExt, FollowSymlinks, MetadataExt, OpenOptionsFollowExt, OpenOptionsSyncExt};
 use cap_std::{
     ambient_authority,
     fs::{Dir, DirBuilder, OpenOptions},
@@ -237,16 +237,17 @@ impl Artifacts {
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
                 Err(_) => return Err(failure()),
             };
-            dir = dir.open_dir(part).map_err(|_| failure())?;
+            dir = dir.open_dir_nofollow(part).map_err(|_| failure())?;
             #[cfg(unix)]
             {
                 use cap_std::fs::PermissionsExt;
+                let forbidden = if part == "control" { 0o077 } else { 0o022 };
                 if dir
                     .dir_metadata()
                     .map_err(|_| failure())?
                     .permissions()
                     .mode()
-                    & 0o022
+                    & forbidden
                     != 0
                 {
                     return Err(failure());
@@ -354,6 +355,18 @@ impl Artifacts {
         sync(&self.root)?;
         Ok(self.path.join(name(artifact, ".partial")))
     }
+    pub(crate) fn open_partial(&self, artifact: &ArtifactId) -> Result<File, PortError> {
+        let file = open_regular(&self.root, &name(artifact, ".partial"), true)?;
+        #[cfg(unix)]
+        {
+            use cap_std::fs::PermissionsExt;
+            if file.metadata().map_err(|_| failure())?.permissions().mode() & 0o077 != 0 {
+                return Err(failure());
+            }
+        }
+        Ok(file.into_std())
+    }
+
     pub(crate) fn abort(&mut self) -> Result<(), PortError> {
         if let Some(owned) = self.owned.take() {
             remove_owned_files(&self.root, &owned.id)?;

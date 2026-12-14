@@ -676,9 +676,8 @@ recoverable.
   `TAINT_SECRET_CONTENT = 1 << 1` (secret-only proposals persist
   `TAINT_SECRET_CONTENT` without fabricating bit 0, while explicit
   `AppendChat { tainted: true }` adds `TAINT_EXTERNAL_SPACE`). Every persisted
-  `ThreadRevisionMetadata` stores the exact `taint_mask` alongside its legacy
-  boolean flag so recovery and batched `ChangeRead::Seed` replay restore the
-  exact bitmask. Once a thread acquires any taint bit, every subsequent read,
+  `ThreadRevisionMetadata` stores the exact `taint_mask` so recovery and
+  batched `ChangeRead::Seed` replay restore the exact bitmask. Once a thread acquires any taint bit, every subsequent read,
   fork, append, claim, queued-input replay, post-admission state-disclosing
   error, and direct-write gate on that thread inherits the exact monotonic mask
   through a unified `BoundaryTaint` guard; clean autonomous writes start a new

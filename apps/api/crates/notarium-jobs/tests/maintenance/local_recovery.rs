@@ -12,6 +12,15 @@ fn identity(path: &Path) -> serde_json::Value {
     serde_json::json!({"device": metadata.dev(), "inode": metadata.ino()})
 }
 
+fn write_private_file(path: &Path, data: &[u8]) {
+    fs::write(path, data).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+}
+
 pub(super) fn write_install_journal(
     root: &DataRoot,
     stage: &DataRoot,
@@ -33,7 +42,7 @@ pub(super) fn write_install_journal(
     let key = blake3::hash(root.root().file_name().unwrap().as_encoded_bytes());
     let parent = root.root().parent().unwrap();
     let pending = parent.join(format!(".notarium-restore-{key}.json"));
-    fs::write(&pending, serde_json::to_vec(&journal).unwrap()).unwrap();
+    write_private_file(&pending, &serde_json::to_vec(&journal).unwrap());
     pending
 }
 
@@ -531,7 +540,7 @@ pub(super) async fn interrupted_install(
     } else {
         // Simulate a crash after the directory rename, before journal removal.
         // The root still matches even if a component has been moved or replaced.
-        fs::write(&journal, &install_journal).unwrap();
+        write_private_file(&journal, &install_journal);
         let installed = root.root().join("blobs");
         let saved = parent.join("saved-blobs");
         fs::rename(&installed, &saved).unwrap();

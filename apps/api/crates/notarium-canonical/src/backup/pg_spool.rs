@@ -37,11 +37,13 @@ pub(super) struct PgPreparedSource {
     pub(super) barrier_pid: i32,
     pub(super) pinned_at: Option<Instant>,
     pub(super) tmp_path: PathBuf,
+    pub(super) tmp_file: Option<File>,
     pub(super) rollback_failure: Option<PortError>,
 }
 
 impl PgPreparedSource {
     pub(super) async fn abort_cleanly(&mut self) -> Result<(), PortError> {
+        self.tmp_file.take();
         if let Some(mut conn) = self.source.take() {
             self.rollback_failure = rollback_backup_connection(&mut conn, "pg_backup_source_close")
                 .await
@@ -79,6 +81,7 @@ impl PgPreparedSource {
     }
 
     pub(super) fn detach_abort_cleanup(&mut self, inner: &CanonicalInner) {
+        self.tmp_file.take();
         let connections = [self.source.take(), self.barrier.take()];
         if connections.iter().any(Option::is_some) {
             register_cleanup_task(
@@ -285,20 +288,64 @@ struct HashingSpoolWriter {
 
 const PG_SPOOL_WRITER_PIPELINE_SLOTS: usize = 4;
 
+#[cfg(test)]
+struct SpoolWritePause {
+    path: PathBuf,
+    arrived: tokio::sync::oneshot::Sender<()>,
+    resume: std::sync::mpsc::Receiver<()>,
+}
+
+#[cfg(test)]
+static SPOOL_WRITE_PAUSES: std::sync::Mutex<Vec<SpoolWritePause>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub(super) fn stall_pg_spool_write(
+    path: &Path,
+) -> (
+    tokio::sync::oneshot::Receiver<()>,
+    std::sync::mpsc::Sender<()>,
+) {
+    let (arrived, waiting) = tokio::sync::oneshot::channel();
+    let (release, resume) = std::sync::mpsc::channel();
+    SPOOL_WRITE_PAUSES.lock().unwrap().push(SpoolWritePause {
+        path: path.to_owned(),
+        arrived,
+        resume,
+    });
+    (waiting, release)
+}
+
+#[cfg(test)]
+fn pause_pg_spool_write_at(path: &Path) {
+    let mut pauses = SPOOL_WRITE_PAUSES.lock().unwrap();
+    let Some(index) = pauses.iter().position(|p| p.path == path) else {
+        return;
+    };
+    let pause = pauses.swap_remove(index);
+    drop(pauses);
+    let _ = pause.arrived.send(());
+    let _ = pause
+        .resume
+        .recv_timeout(std::time::Duration::from_secs(10));
+}
+
 impl HashingSpoolWriter {
-    fn spawn(tmp_path: PathBuf, started: Instant, budget: BackupBudget) -> Result<Self, PortError> {
+    fn spawn(
+        file: File,
+        #[cfg(test)] tmp_path: PathBuf,
+        started: Instant,
+        budget: BackupBudget,
+    ) -> Result<Self, PortError> {
         let (tx, mut rx) =
             tokio::sync::mpsc::channel::<SpoolWriteCmd>(PG_SPOOL_WRITER_PIPELINE_SLOTS);
         let done = pool::spawn_stream_io("pg_spool_writer", move || {
-            let file = OpenOptions::new()
-                .write(true)
-                .truncate(true)
-                .open(&tmp_path)
-                .map_err(|err| internal_not_committed("open_pg_spool_tmp", err.to_string()))?;
             let mut writer = BufWriter::with_capacity(STREAM_IO_BUF_BYTES, file);
             while let Some(cmd) = rx.blocking_recv() {
                 match cmd {
                     SpoolWriteCmd::Chunk(chunk) => {
+                        #[cfg(test)]
+                        pause_pg_spool_write_at(&tmp_path);
                         writer.write_all(&chunk).map_err(|err| {
                             internal_not_committed("pg_spool_write", err.to_string())
                         })?;
@@ -566,7 +613,16 @@ pub(super) async fn stream_postgres_spool_v1(
 
     let timeout_ms = u64::try_from(budget.deadline.as_millis().max(1)).unwrap_or(30_000);
 
-    let mut spool_writer = HashingSpoolWriter::spawn(pg.tmp_path.clone(), started, budget)?;
+    let tmp_file = pg.tmp_file.take().ok_or_else(|| {
+        internal_not_committed("pg_spool_tmp_missing", "pre-created spool file missing")
+    })?;
+    let mut spool_writer = HashingSpoolWriter::spawn(
+        tmp_file,
+        #[cfg(test)]
+        pg.tmp_path.clone(),
+        started,
+        budget,
+    )?;
     let mut witness_capacity = 0usize;
     let mut max_slice_seen = 0usize;
     let mut slice_or_row_ops = 0u64;

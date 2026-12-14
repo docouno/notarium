@@ -113,7 +113,6 @@ mod tests {
                     project_folder_id: None,
                     title: "Chat".into(),
                     head_leaf_seq: ThreadEntrySeq::new(u64::from((seq - 1).min(6))).unwrap(),
-                    tainted: false,
                     taint_mask: 0,
                 },
             ))

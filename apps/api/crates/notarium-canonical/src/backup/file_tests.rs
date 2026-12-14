@@ -12,7 +12,6 @@ use notarium_core::{
 };
 use std::{
     fs::{self, File, OpenOptions},
-    io::Read,
     path::Path,
     sync::mpsc,
     time::Duration,
@@ -318,6 +317,9 @@ fn pipe(path: &Path) {
 #[test]
 fn shutdown_drains_stalled_directory_recovery_without_blocking_the_executor() {
     executor().block_on(async {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+
         let root = TempDataRoot::new("prepare-io");
         let (store, runtime) = CanonicalRuntime::open(CanonicalConfig::local_default(
             sample_installation_id(1),
@@ -338,20 +340,45 @@ fn shutdown_drains_stalled_directory_recovery_without_blocking_the_executor() {
             .unwrap();
 
         let dir = root.data_root().staging().join("backups");
+        // 1. A planted FIFO at `<id>.pending` is rejected immediately without
+        //    blocking (`O_NONBLOCK` + regular-file check).
+        let fifo_marker = dir.join(format!(
+            "{}.pending",
+            ArtifactId::from_bytes([0x22; 16]).as_str()
+        ));
+        pipe(&fifo_marker);
+        assert!(
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                store.prepare_paired_backup(context.clone(), id.clone(), budget)
+            )
+            .await
+            .expect("FIFO pending marker must fail without blocking")
+            .is_err()
+        );
+        fs::remove_file(&fifo_marker).unwrap();
+
+        // 2. A legitimate private `.pending` marker whose recovery stalls on
+        //    blocking I/O must not block the async executor and must drain
+        //    before `runtime.shutdown()` returns.
         let marker = dir.join(format!(
             "{}.pending",
             ArtifactId::from_bytes([2; 16]).as_str()
         ));
-        pipe(&marker);
-        let (started, reading) = oneshot::channel();
-        let (release, wait) = mpsc::channel();
-        let peer = std::thread::spawn(move || {
-            let _marker = OpenOptions::new().write(true).open(marker).unwrap();
-            started.send(()).unwrap();
-            wait.recv_timeout(Duration::from_secs(5))
-        });
+        let mut marker_file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&marker)
+            .unwrap();
+        marker_file
+            .write_all(sample_installation_id(1).as_str().as_bytes())
+            .unwrap();
+        drop(marker_file);
+
+        let (waiting, release) = super::ownership::stall_cleanup(&dir);
         let prepare = tokio::spawn(store.prepare_paired_backup(context, id, budget));
-        tokio::time::timeout(Duration::from_secs(10), reading)
+        tokio::time::timeout(Duration::from_secs(10), waiting)
             .await
             .unwrap()
             .unwrap();
@@ -363,7 +390,6 @@ fn shutdown_drains_stalled_directory_recovery_without_blocking_the_executor() {
                 .is_err()
         );
         release.send(()).unwrap();
-        peer.join().unwrap().unwrap();
         assert!(prepare.await.unwrap().is_err());
         stopping.await.unwrap().unwrap();
         assert!(fs::read_dir(dir).unwrap().next().is_none());
@@ -382,7 +408,7 @@ fn postgres_spool_keeps_writes_and_timers_live_and_settles_after_cancel() {
         let root = TempDataRoot::new("pg-spool-io");
         let dir = root.path().join("backups");
         store.set_backup_spool_dir(dir.clone());
-        // Ensure one streamed field exceeds the kernel pipe capacity.
+        // Ensure streamed data exceeds a single write buffer.
         write_space(&store, 1).await;
         sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
             "UPDATE {schema}.spaces SET settings_json = repeat('x', 2097152)"
@@ -409,18 +435,7 @@ fn postgres_spool_keeps_writes_and_timers_live_and_settles_after_cancel() {
             .map(|e| e.unwrap().path())
             .find(|path| path.extension().is_some_and(|ext| ext == "tmp"))
             .unwrap();
-        fs::remove_file(&path).unwrap();
-        pipe(&path);
-        let (started, writing) = oneshot::channel();
-        let (release, wait) = mpsc::channel();
-        let peer = std::thread::spawn(move || {
-            let mut reader = File::open(path).unwrap();
-            reader.read_exact(&mut [0]).unwrap();
-            started.send(()).unwrap();
-            let released = wait.recv_timeout(Duration::from_secs(5));
-            std::io::copy(&mut reader, &mut std::io::sink()).unwrap();
-            released
-        });
+        let (writing, release) = super::pg_spool::stall_pg_spool_write(&path);
         let cancel = Cancellation::default();
         let token = cancel.clone();
         let mut spooling = tokio::spawn(async move {
@@ -444,7 +459,6 @@ fn postgres_spool_keeps_writes_and_timers_live_and_settles_after_cancel() {
             spooling.await.unwrap(),
             Err(PortError::Cancelled(_))
         ));
-        peer.join().unwrap().unwrap();
         hold.release().await.unwrap();
         prepared.abort().await.unwrap();
         runtime.shutdown().await.unwrap();

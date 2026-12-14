@@ -181,7 +181,6 @@ pub struct CreateNote {
     pub slug: String,
     pub class: DocClass,
     pub carrier: String,
-    #[serde(default)]
     pub folder_page: bool,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -191,7 +190,6 @@ pub struct CreateNoteAt {
     pub slug: String,
     pub class: DocClass,
     pub carrier: String,
-    #[serde(default)]
     pub folder_page: bool,
 }
 #[derive(Clone, Debug)]

@@ -241,6 +241,18 @@ impl CanonicalPausedBackup {
                             let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
                             let abort_flag = Arc::clone(&wal_pin.abort_flag);
                             let abort_notify = Arc::clone(&wal_pin.abort_notify);
+                            let classify_open_cut_exit = |fallback: PortError| -> PortError {
+                                if self.caller_cancel.is_cancelled()
+                                    || self.store.inner.backup_shutdown.is_cancelled()
+                                {
+                                    cancelled_not_committed(
+                                        "sqlite_backup_open_cut_cancelled",
+                                        "SQLite backup open_cut cancelled",
+                                    )
+                                } else {
+                                    fallback
+                                }
+                            };
                             tx.send(SqliteWorkerCmd::OpenCut {
                                 wal_pin,
                                 remaining,
@@ -249,17 +261,17 @@ impl CanonicalPausedBackup {
                                 reply: reply_tx,
                             })
                             .map_err(|err| {
-                                internal_not_committed(
+                                classify_open_cut_exit(internal_not_committed(
                                     "sqlite_backup_send_open_cut",
                                     err.to_string(),
-                                )
+                                ))
                             })?;
 
                             let witness = reply_rx.await.map_err(|err| {
-                                internal_not_committed(
+                                classify_open_cut_exit(internal_not_committed(
                                     "sqlite_backup_open_cut_eof",
                                     err.to_string(),
-                                )
+                                ))
                             })??;
                             Ok((witness, abort_flag, abort_notify))
                         },
@@ -1279,15 +1291,15 @@ impl CanonicalStore {
                 let created = match prepared {
                     Ok(pids) => {
                         pool::run_io("create_pg_backup_tmp", move || {
-                            create_private_tmp_file(&tmp_create)?;
-                            Ok(pids)
+                            let tmp_file = create_private_tmp_file(&tmp_create)?;
+                            Ok((pids, tmp_file))
                         })
                         .await
                     }
                     Err(err) => Err(err),
                 };
-                let (backend_pid, barrier_pid) = match created {
-                    Ok(pids) => pids,
+                let ((backend_pid, barrier_pid), tmp_file) = match created {
+                    Ok(pair) => pair,
                     Err(error) => {
                         let _ = tokio::join!(
                             rollback_backup_connection(&mut source, "pg_backup_prepare_source"),
@@ -1307,6 +1319,7 @@ impl CanonicalStore {
                         barrier_pid,
                         pinned_at: None,
                         tmp_path,
+                        tmp_file: Some(tmp_file),
                         rollback_failure: None,
                     }),
                     artifact_lease,

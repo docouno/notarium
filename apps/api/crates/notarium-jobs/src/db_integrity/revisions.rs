@@ -51,11 +51,7 @@ pub(super) fn metadata(
                         && n.slug_fold == "index"))
                 && (n.folder_page || n.slug_fold != "index")
         }
-        (Thread(t), "thread") => {
-            t.thread_id.as_str() == owner
-                && valid_chat_title(&t.title)
-                && t.tainted == (t.taint_mask != 0)
-        }
+        (Thread(t), "thread") => t.thread_id.as_str() == owner && valid_chat_title(&t.title),
         (Rank(r), "rank") => {
             owner == format!("{}:{}:{}", r.view_note_id, r.view_key, r.target_note_id)
                 && notarium_canonical::domain::board::decode_rank_u128(&r.sort_rank_lexo).is_ok()
@@ -681,7 +677,7 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<u64
         let value = metadata(&kind, &owner, raw)?;
         match value {
             RevisionMetadataPayload::Thread(t) => {
-                check_taint(row.get(13).map_err(sql_error)?, t.taint_mask, t.tainted)?;
+                check_taint(row.get(13).map_err(sql_error)?, t.taint_mask, false)?;
                 // A fork can later select another leaf. At creation the new
                 // entry itself was the leaf, even if it has since been erased.
                 if row.get::<_, String>(18).map_err(sql_error)? != chat_thread_kind_to_db(t.kind)
@@ -1036,7 +1032,6 @@ struct ThreadEntries {
     next: i64,
     largest: i64,
     required_mask: u32,
-    tainted: bool,
     live_mask: i64,
     created: i64,
     updated: i64,
@@ -1718,7 +1713,6 @@ impl Partition<'_> {
                         return Err(invalid_history());
                     }
                     thread.required_mask |= t.taint_mask;
-                    thread.tainted |= t.tainted;
                 }
                 let state = self.history.entities.entry(id).or_default();
                 state.requires_note_head |= kind == "note"
@@ -1817,7 +1811,7 @@ impl Partition<'_> {
                     .ok_or_else(invalid_history)?;
                 thread.live_mask =
                     r.int(const { col("chat_threads", "ext_space_tainted_mask") })?;
-                check_taint(thread.live_mask, thread.required_mask, thread.tainted)?;
+                check_taint(thread.live_mask, thread.required_mask, false)?;
                 thread.created = r.int(const { col("chat_threads", "created_seq") })?;
                 thread.updated = r.int(const { col("chat_threads", "updated_seq") })?;
                 thread.missing_tip = r.int(const { col("chat_threads", "head_leaf_seq") })?;
@@ -2232,7 +2226,6 @@ mod tests {
                 project_folder_id: None,
                 title,
                 head_leaf_seq: ThreadEntrySeq::ZERO,
-                tainted: false,
                 taint_mask: 0,
             };
             let raw = RevisionMetadataEnvelope::v1(RevisionMetadataPayload::Thread(revision))

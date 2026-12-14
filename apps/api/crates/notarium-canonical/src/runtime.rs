@@ -1166,9 +1166,7 @@ impl CanonicalRuntime {
             tracing::warn!("bounded canonical shutdown timed out draining live visibility gates");
         }
         if let Some(coord) = self.inner.writer_coord.get()
-            && await_bounded(deadline, coord.drain_and_shutdown())
-                .await
-                .is_none()
+            && !coord.drain_and_shutdown_bounded(deadline).await
         {
             tracing::warn!("bounded canonical shutdown timed out draining writer coordinator");
         }

@@ -35,6 +35,7 @@ struct Directory {
     start: u64,
     end: u64,
     entries: usize,
+    comment: Vec<u8>,
 }
 
 struct CentralEntry {
@@ -64,6 +65,9 @@ pub(crate) fn open_zip<R: Read + Seek>(
     .map_err(|_| invalid_zip())?;
     if archive.len() != directory.entries
         || archive.central_directory_start() != directory.start
+        || archive.offset() != 0
+        || archive.comment() != directory.comment.as_slice()
+        || archive.raw_zip64_extensible_data_sector().is_some()
         || archive.has_duplicate_names()
     {
         return Err(invalid_zip());
@@ -154,6 +158,7 @@ fn read_directory(
         start,
         end: stop,
         entries: entries as usize,
+        comment: end[END_SIZE..].to_vec(),
     })
 }
 
@@ -213,16 +218,20 @@ fn central_entry(
     }
     let name_len = usize::from(le16(&header, 28));
     let extra_len = usize::from(le16(&header, 30));
-    let variable = (name_len + extra_len + usize::from(le16(&header, 32))) as u64;
+    let comment_len = usize::from(le16(&header, 32));
+    let variable = (name_len + extra_len + comment_len) as u64;
     let next = bounded_end(position + CENTRAL_SIZE as u64, variable, limit)?;
     let mut name = vec![0; name_len];
     let mut extra = vec![0; extra_len];
+    let mut comment = vec![0; comment_len];
     source.read_exact(&mut name).map_err(|_| invalid_zip())?;
     source.read_exact(&mut extra).map_err(|_| invalid_zip())?;
+    source.read_exact(&mut comment).map_err(|_| invalid_zip())?;
     let [expanded, stored, local] = validate_extra_fields(
         [le32(&header, 24), le32(&header, 20), le32(&header, 42)],
         &extra,
         &name,
+        Some(&comment),
     )?;
     if method == 0 && stored != expanded {
         return Err(invalid_zip());
@@ -269,7 +278,7 @@ fn local_entry(
     let payload_end = bounded_end(offset, entry.stored, stop)?;
     let local_crc = le32(&header, 14);
     let [expanded, stored] =
-        validate_extra_fields([le32(&header, 22), le32(&header, 18)], &extra, &name)?;
+        validate_extra_fields([le32(&header, 22), le32(&header, 18)], &extra, &name, None)?;
     if entry.flags & 8 == 0 {
         if stop != payload_end
             || local_crc != entry.crc
@@ -326,10 +335,12 @@ fn validate_extra_fields<const N: usize>(
     sizes: [u32; N],
     extra: &[u8],
     name: &[u8],
+    comment: Option<&[u8]>,
 ) -> Result<[u64; N], PortError> {
     let mut fields = extra;
     let mut zip64 = None;
     let mut unicode_path = false;
+    let mut unicode_comment = false;
     while !fields.is_empty() {
         if fields.len() < 4 {
             return Err(invalid_zip());
@@ -347,6 +358,17 @@ fn validate_extra_fields<const N: usize>(
                 return Err(invalid_zip());
             }
             unicode_path = true;
+        }
+        // Info-ZIP Unicode Comment may replace entry.comment() in the decoder.
+        // Reject it in local headers and require exact byte equality in central headers.
+        if id == 0x6375 {
+            let Some(expected) = comment else {
+                return Err(invalid_zip());
+            };
+            if unicode_comment || data.first() != Some(&1) || data.get(5..) != Some(expected) {
+                return Err(invalid_zip());
+            }
+            unicode_comment = true;
         }
         fields = &fields[4 + len..];
     }
@@ -448,5 +470,147 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn ieee_crc32(bytes: &[u8]) -> u32 {
+        let mut crc = 0xffff_ffff_u32;
+        for &byte in bytes {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    #[test]
+    fn rejects_forged_eocd_inside_archive_comment() {
+        let limits = ZipLimits {
+            bytes: 1024 * 1024,
+            metadata_bytes: 1024 * 1024,
+            entries: 16,
+        };
+        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+        writer.start_file("note.md", options).unwrap();
+        writer.write_all(b"hello").unwrap();
+        let mut bytes = writer.finish().unwrap().into_inner();
+        let footer = bytes.len() - END_SIZE;
+        let forged_eocd = bytes[footer..].to_vec();
+        let trailing = b"SMUGG";
+        let comment_len = (forged_eocd.len() + trailing.len()) as u16;
+        bytes[footer + 20..footer + 22].copy_from_slice(&comment_len.to_le_bytes());
+        bytes.extend_from_slice(&forged_eocd);
+        bytes.extend_from_slice(trailing);
+
+        // Raw `ZipArchive` accepts the forged inner EOCD and reports an empty comment.
+        let raw = ZipArchive::with_config(
+            Config {
+                archive_offset: ArchiveOffset::Known(0),
+            },
+            Cursor::new(&bytes),
+        )
+        .unwrap();
+        assert!(raw.comment().is_empty());
+
+        // `open_zip` must reject the EOCD comment differential.
+        assert_eq!(
+            open_zip(Cursor::new(bytes), limits).err(),
+            Some(invalid_zip())
+        );
+    }
+
+    #[test]
+    fn rejects_unicode_comment_extra_field_mismatch_and_local_usage() {
+        let limits = || ZipLimits {
+            bytes: 1024 * 1024,
+            metadata_bytes: 1024 * 1024,
+            entries: 16,
+        };
+        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+        writer.start_file("note.md", options).unwrap();
+        writer.write_all(b"hello").unwrap();
+        let base = writer.finish().unwrap().into_inner();
+
+        let footer = base.len() - END_SIZE;
+        let cd_start = le32(&base, footer + 16) as usize;
+        let cd_size = le32(&base, footer + 12) as usize;
+        let name_len = usize::from(le16(&base, cd_start + 28));
+        let extra_len = usize::from(le16(&base, cd_start + 30));
+        let comment_len = usize::from(le16(&base, cd_start + 32));
+        assert_eq!(comment_len, 0);
+
+        let raw_comment = b"smuggled";
+        let crc = ieee_crc32(raw_comment);
+
+        // 1. Forged empty 0x6375 field clears `entry.comment()` in raw `ZipArchive`,
+        //    so `open_zip` must reject the mismatch.
+        let build_with_central_unicode_comment = |unicode_bytes: &[u8]| {
+            let mut field = Vec::with_capacity(9 + unicode_bytes.len());
+            field.extend_from_slice(&0x6375_u16.to_le_bytes());
+            field.extend_from_slice(&((5 + unicode_bytes.len()) as u16).to_le_bytes());
+            field.push(1);
+            field.extend_from_slice(&crc.to_le_bytes());
+            field.extend_from_slice(unicode_bytes);
+
+            let mut out = base[..cd_start].to_vec();
+            let mut cdfh = base[cd_start..cd_start + CENTRAL_SIZE + name_len + extra_len].to_vec();
+            let new_extra_len = (extra_len + field.len()) as u16;
+            cdfh[30..32].copy_from_slice(&new_extra_len.to_le_bytes());
+            cdfh[32..34].copy_from_slice(&(raw_comment.len() as u16).to_le_bytes());
+            cdfh.extend_from_slice(&field);
+            cdfh.extend_from_slice(raw_comment);
+            out.extend_from_slice(&cdfh);
+
+            let mut eocd = base[footer..].to_vec();
+            let new_cd_size = (cd_size + field.len() + raw_comment.len()) as u32;
+            eocd[12..16].copy_from_slice(&new_cd_size.to_le_bytes());
+            out.extend_from_slice(&eocd);
+            out
+        };
+
+        let masked = build_with_central_unicode_comment(b"");
+        let mut raw = ZipArchive::with_config(
+            Config {
+                archive_offset: ArchiveOffset::Known(0),
+            },
+            Cursor::new(&masked),
+        )
+        .unwrap();
+        assert_eq!(raw.by_index(0).unwrap().comment(), "");
+        assert_eq!(
+            open_zip(Cursor::new(masked), limits()).err(),
+            Some(invalid_zip())
+        );
+
+        // 2. Exact-matching 0x6375 field preserves the raw comment and is accepted.
+        let matching = build_with_central_unicode_comment(raw_comment);
+        let (mut ok_archive, _) = open_zip(Cursor::new(matching), limits()).unwrap();
+        assert_eq!(ok_archive.by_index(0).unwrap().comment(), "smuggled");
+
+        // 3. 0x6375 in a local header is always rejected.
+        let local_name_len = usize::from(le16(&base, 26));
+        let local_extra_len = usize::from(le16(&base, 28));
+        let mut local_field = Vec::new();
+        local_field.extend_from_slice(&0x6375_u16.to_le_bytes());
+        local_field.extend_from_slice(&5_u16.to_le_bytes());
+        local_field.push(1);
+        local_field.extend_from_slice(&ieee_crc32(b"").to_le_bytes());
+
+        let mut local_bad = base[..LOCAL_SIZE + local_name_len + local_extra_len].to_vec();
+        local_bad[28..30]
+            .copy_from_slice(&((local_extra_len + local_field.len()) as u16).to_le_bytes());
+        local_bad.extend_from_slice(&local_field);
+        local_bad.extend_from_slice(&base[LOCAL_SIZE + local_name_len + local_extra_len..]);
+        let shifted_cd_start = (cd_start + local_field.len()) as u32;
+        let new_footer = local_bad.len() - END_SIZE;
+        local_bad[new_footer + 16..new_footer + 20]
+            .copy_from_slice(&shifted_cd_start.to_le_bytes());
+        assert_eq!(
+            open_zip(Cursor::new(local_bad), limits()).err(),
+            Some(invalid_zip())
+        );
     }
 }

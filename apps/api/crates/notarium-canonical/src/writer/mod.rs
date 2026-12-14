@@ -1374,7 +1374,20 @@ impl WriteCoordinator {
 
     /// Stops new command admission, drains and flushes all accepted items cleanly, and joins workers.
     pub async fn drain_and_shutdown(&self) {
+        let _ = self.drain_and_shutdown_bounded(None).await;
+    }
+
+    /// Stops new command admission, drains accepted items, and joins workers.
+    /// When `deadline` is `Some(ends)`, timed-out PostgreSQL Space writer
+    /// workers are aborted rather than detached and `commit_gate.write()` is
+    /// bounded by `ends`. Returns `true` if all phases completed before
+    /// `deadline`.
+    pub(crate) async fn drain_and_shutdown_bounded(
+        &self,
+        deadline: Option<tokio::time::Instant>,
+    ) -> bool {
         self.accepting.store(false, Ordering::SeqCst);
+        let mut completed = true;
         match &self.mode {
             CoordinatorMode::Sqlite { tx, worker, .. } => {
                 let sender = tx.lock().expect("sqlite writer tx mutex").take();
@@ -1393,12 +1406,41 @@ impl WriteCoordinator {
                     drop(tx);
                     handles.push(worker);
                 }
-                for h in handles {
-                    let _ = h.await;
+                let mut iter = handles.into_iter();
+                while let Some(worker) = iter.next() {
+                    match deadline {
+                        Some(ends) => {
+                            let abort = worker.abort_handle();
+                            if tokio::time::timeout_at(ends, worker).await.is_err() {
+                                abort.abort();
+                                for remaining in iter {
+                                    remaining.abort();
+                                }
+                                completed = false;
+                                break;
+                            }
+                        }
+                        None => {
+                            let _ = worker.await;
+                        }
+                    }
                 }
             }
         }
-        let _ = self.commit_gate.write().await;
+        match deadline {
+            Some(ends) => {
+                if tokio::time::timeout_at(ends, self.commit_gate.write())
+                    .await
+                    .is_err()
+                {
+                    completed = false;
+                }
+            }
+            None => {
+                let _ = self.commit_gate.write().await;
+            }
+        }
+        completed
     }
 }
 

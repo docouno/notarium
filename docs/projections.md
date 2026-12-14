@@ -276,9 +276,7 @@ erasure barriers.
 For each new PostgreSQL node using a persistent local mmap volume, call
 `PostgresProjectionCache::provision(root)` once on its intended cache volume.
 Save the returned `expected_id` in durable node configuration outside that
-volume before starting the projector. For an existing node upgraded from a
-path-only configuration, record the 32-character ID from
-`v1/projection_cache_id` on its verified original volume. Pass
+volume before starting the projector. Pass
 `PostgresProjectionCache { root, expected_id }` to
 `ProjectorRuntime::start_postgres` on every start. Stateless nodes backed by an
 ephemeral local cache directory (such as a pod `emptyDir`) can instead call

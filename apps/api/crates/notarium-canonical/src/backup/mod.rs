@@ -321,18 +321,43 @@ fn resolve_spool_dir(inner: &CanonicalInner) -> Result<PathBuf, PortError> {
 fn ensure_private_dir(path: &Path) -> Result<(), PortError> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        use cap_fs_ext::{DirExt, MetadataExt};
+        use cap_std::{
+            ambient_authority,
+            fs::{Dir, PermissionsExt},
+        };
+        use std::os::unix::fs::DirBuilderExt;
         let mut builder = fs::DirBuilder::new();
         builder.recursive(true).mode(0o700);
         builder
             .create(path)
             .map_err(|err| internal_not_committed("create_backup_spool_dir", err.to_string()))?;
-        let metadata = fs::symlink_metadata(path)
+        let parent = path.parent().ok_or_else(|| {
+            internal_not_committed("open_backup_spool_parent", "spool path has no parent")
+        })?;
+        let name = path.file_name().ok_or_else(|| {
+            internal_not_committed("open_backup_spool_name", "spool path has no file name")
+        })?;
+        let parent_dir = Dir::open_ambient_dir(parent, ambient_authority())
+            .map_err(|err| internal_not_committed("open_backup_spool_parent", err.to_string()))?;
+        let dir = parent_dir
+            .open_dir_nofollow(name)
+            .map_err(|err| internal_not_committed("open_backup_spool_dir", err.to_string()))?;
+        let dir_meta = dir
+            .dir_metadata()
             .map_err(|err| internal_not_committed("stat_backup_spool_dir", err.to_string()))?;
-        if !metadata.is_dir() || metadata.permissions().mode() & 0o077 != 0 {
+        let std_meta = fs::symlink_metadata(path)
+            .map_err(|err| internal_not_committed("stat_backup_spool_dir", err.to_string()))?;
+        let expected_uid = rustix::process::geteuid().as_raw();
+        if !dir_meta.is_dir()
+            || !std_meta.is_dir()
+            || std::os::unix::fs::MetadataExt::uid(&std_meta) != expected_uid
+            || dir_meta.permissions().mode() & 0o077 != 0
+            || (dir_meta.dev(), dir_meta.ino()) != (std_meta.dev(), std_meta.ino())
+        {
             return Err(internal_not_committed(
                 "private_backup_spool_required",
-                "backup spool directory must be private",
+                "backup spool directory must be private and owned by current user",
             ));
         }
     }

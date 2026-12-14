@@ -2527,32 +2527,6 @@ async fn restore_instance_space(pg: bool) {
         .import_target_batch(restore_ctx(), &[member(personal), singleton])
         .await
         .unwrap();
-
-    // An installation predating Instance has neither a receipt nor the
-    // corresponding Space. Startup can provision its first singleton.
-    fixture.observer.execute("DELETE FROM instance_space").await;
-    fixture
-        .observer
-        .execute(
-            "DELETE FROM space_admission WHERE space_id NOT IN (SELECT personal_space_id FROM users)",
-        )
-        .await;
-    fixture.catalog.entries.lock().unwrap().remove(&instance);
-    let import = fixture
-        .store
-        .begin_target_import(restore_ctx())
-        .await
-        .unwrap();
-    import.finish().await.unwrap();
-    fixture
-        .observer
-        .execute("UPDATE v1_storage_epoch SET state='ready'")
-        .await;
-    let control = fixture.service(mode).await.unwrap();
-    let auth = control.trusted_none(perimeter(), budget()).await.unwrap();
-    assert!(auth.instance_space().is_some());
-    assert_eq!(fixture.catalog.entries.lock().unwrap().len(), 2);
-    drop(control);
     fixture.close().await;
 }
 

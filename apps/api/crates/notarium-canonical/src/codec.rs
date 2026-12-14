@@ -577,14 +577,13 @@ pub struct ThreadRevisionMetadata {
     pub project_folder_id: Option<FolderId>,
     pub title: String,
     pub head_leaf_seq: ThreadEntrySeq,
-    pub tainted: bool,
     pub taint_mask: u32,
 }
 
 impl ThreadRevisionMetadata {
     pub(crate) fn encode_for_creation(self) -> Result<Vec<u8>, PortError> {
         // The title and scope stay fixed. Only the head and taint mask can
-        // grow in MessagePack. The boolean always takes one byte.
+        // grow in MessagePack.
         let initial = encode_msgpack(&(self.head_leaf_seq, self.taint_mask))?.len();
         let widest = encode_msgpack(&(ThreadEntrySeq::MAX, u32::MAX))?.len();
         let bytes = RevisionMetadataEnvelope::v1(RevisionMetadataPayload::Thread(self)).encode()?;
@@ -606,7 +605,6 @@ pub struct RankRevisionMetadata {
     pub placement_actor_id: PrincipalId,
     pub placement_run_id: Option<AgentRunId>,
     pub is_pma_normalization: bool,
-    #[serde(default)]
     pub removed: bool,
 }
 
@@ -807,7 +805,6 @@ mod tests {
                 project_folder_id: None,
                 title,
                 head_leaf_seq: ThreadEntrySeq::ZERO,
-                tainted: false,
                 taint_mask: 0,
             }))
         };

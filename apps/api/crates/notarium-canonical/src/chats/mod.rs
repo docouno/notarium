@@ -1487,7 +1487,6 @@ async fn create_chat_impl(
                     project_folder_id: input.project_folder.clone(),
                     title: input.title.clone(),
                     head_leaf_seq: ThreadEntrySeq::ZERO,
-                    tainted,
                     taint_mask: caller_taint_bits,
                 }
                 .encode_for_creation()?;
@@ -1743,7 +1742,6 @@ async fn fork_chat_impl(
                 let leaf_i64 = input.parent.get() as i64;
                 let th_taint_mask = th.taint_mask();
                 let taint_mask: i64 = i64::from(th_taint_mask);
-                let ever_tainted = th_taint_mask != 0;
 
                 match tx {
                     BackendConn::Sqlite(conn) => {
@@ -1796,7 +1794,6 @@ async fn fork_chat_impl(
                         project_folder_id: th.project_folder.clone(),
                         title: th.title.clone(),
                         head_leaf_seq: input.parent,
-                        tainted: ever_tainted,
                         taint_mask: th_taint_mask,
                     },
                 ))
@@ -3020,7 +3017,6 @@ async fn append_chat_tx(
             project_folder_id: th.project_folder.clone(),
             title: th.title.clone(),
             head_leaf_seq: entry_seq,
-            tainted: thread_tainted,
             taint_mask: new_taint_bits,
         }))
         .encode()?;
@@ -4025,7 +4021,6 @@ async fn consume_chat_input_impl(
                     }
                 }
 
-                let thread_tainted = effective_tainted;
                 let taint_mask = i64::from(new_taint_bits);
                 update_thread_after_append_tx(
                     tx,
@@ -4049,7 +4044,6 @@ async fn consume_chat_input_impl(
                         project_folder_id: th.project_folder.clone(),
                         title: th.title.clone(),
                         head_leaf_seq: entry_seq,
-                        tainted: thread_tainted,
                         taint_mask: new_taint_bits,
                     },
                 ))
@@ -4537,7 +4531,6 @@ async fn redact_chat_entry_impl(
                         project_folder_id: th.project_folder.clone(),
                         title: th.title.clone(),
                         head_leaf_seq: th.head_leaf_seq,
-                        tainted: th_taint_mask != 0,
                         taint_mask: th_taint_mask,
                     },
                 ))

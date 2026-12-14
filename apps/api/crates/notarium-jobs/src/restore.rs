@@ -5,7 +5,7 @@ use std::{
     sync::Arc,
 };
 
-use cap_fs_ext::{DirExt, FollowSymlinks, MetadataExt, OpenOptionsFollowExt};
+use cap_fs_ext::{DirExt, FollowSymlinks, MetadataExt, OpenOptionsFollowExt, OpenOptionsSyncExt};
 use cap_std::{
     ambient_authority,
     fs::{Dir, OpenOptions as CapOpenOptions},
@@ -286,13 +286,22 @@ async fn restore_local(
         check_cancelled(&ctx.budget.cancellation)?;
         require_empty_target(&root, journal.existing)?;
         let stage = DataRoot::new(parent.join(&journal.stage));
-        discard_interrupted_stage(
-            stage.root(),
-            &journal,
-            provisioned_keys.as_deref(),
-            expected_blobs,
-            || deadline.check(&ctx.budget.cancellation),
-        )?;
+        let stage_root = stage.root().to_path_buf();
+        let stage_journal = journal.clone();
+        let stage_keys = provisioned_keys.clone();
+        let stage_cancel = ctx.budget.cancellation.clone();
+        let worker_lock = Arc::clone(&lock);
+        crate::maintenance::read_source(&ctx.budget.cancellation, move || {
+            let _lock = worker_lock;
+            discard_interrupted_stage(
+                &stage_root,
+                &stage_journal,
+                stage_keys.as_deref(),
+                expected_blobs,
+                || deadline.check(&stage_cancel),
+            )
+        })
+        .await?;
         journal.phase = Phase::Build { directory: None };
         save_journal(&journal_path, &journal)?;
         private_dir(stage.root())?;
@@ -318,7 +327,7 @@ async fn restore_local(
         .await?;
         let mut rebind_ctx = ctx.clone();
         rebind_ctx.budget.remaining = deadline.remaining();
-        rebind_local(&stage, &journal, &keyring, &rebind_ctx)
+        rebind_local(&stage, &journal, &keyring, &rebind_ctx, &lock)
             .await
             .map_err(|err| {
                 pre_publication_error(err, deadline, &ctx.budget.cancellation, "local_restore")
@@ -329,7 +338,15 @@ async fn restore_local(
         }
         sync_dir(stage.root())?;
         if journal.existing.is_some() {
-            verify_installed(&stage, &journal, &epochs, true)?;
+            verify_installed_blocking(
+                &lock,
+                &stage,
+                &journal,
+                &epochs,
+                deadline,
+                &ctx.budget.cancellation,
+            )
+            .await?;
         }
         journal.phase = Phase::Install {
             directory: identity,
@@ -411,9 +428,17 @@ async fn restore_local(
             })
             .await
         };
-        install_local(&parent, &root, &journal, &epochs, recheck, || {
-            deadline.check(&ctx.budget.cancellation)
-        })
+        install_local(
+            &parent,
+            &root,
+            &journal,
+            &epochs,
+            &lock,
+            deadline,
+            &ctx.budget.cancellation,
+            recheck,
+            || deadline.check(&ctx.budget.cancellation),
+        )
         .await?;
     }
     // Keep the lock through file verification and journal cleanup, even if
@@ -736,6 +761,7 @@ async fn rebind_local(
     journal: &Journal,
     keyring: &RestoreKeyring,
     ctx: &MaintenanceContext,
+    lock: &Arc<RestoreLock>,
 ) -> Result<(), PortError> {
     let config = CanonicalConfig::local_default(journal.installation.clone(), stage.clone());
     let (canonical, runtime) = CanonicalRuntime::open(config).await?;
@@ -775,7 +801,14 @@ async fn rebind_local(
     let (_closed, canonical_shutdown) = tokio::join!(control.close(), runtime.shutdown());
     result?;
     canonical_shutdown?;
-    sync_database_files(stage)
+    let work_stage = stage.clone();
+    let cancel = ctx.budget.cancellation.clone();
+    let worker_lock = Arc::clone(lock);
+    crate::maintenance::read_source(&ctx.budget.cancellation, move || {
+        let _lock = worker_lock;
+        sync_database_files(&work_stage, &cancel)
+    })
+    .await
 }
 
 // The verified catalog identifies the one publication shared by all live
@@ -838,10 +871,14 @@ fn clear_operational_rows(
     sync_dir(&stage.root().join("blobs"))
 }
 
-fn sync_database_files(stage: &DataRoot) -> Result<(), PortError> {
+fn sync_database_files(
+    stage: &DataRoot,
+    cancellation: &notarium_core::ports::Cancellation,
+) -> Result<(), PortError> {
     // Leave standalone images for the immutable verifier if installation
     // is interrupted. Both owners enable WAL on their next normal open.
     for path in [stage.canonical(), stage.control()] {
+        check_cancelled(cancellation)?;
         let db = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_WRITE)
             .map_err(sql_error)?;
         let mode: String = db
@@ -851,8 +888,10 @@ fn sync_database_files(stage: &DataRoot) -> Result<(), PortError> {
             return Err(invalid(ValidationReason::InvalidState));
         }
         drop(db);
+        check_cancelled(cancellation)?;
         crate::artifacts::sync_file_path(&path).map_err(io_error)?;
     }
+    check_cancelled(cancellation)?;
     sync_dir(&stage.root().join("v1"))
 }
 
@@ -1014,11 +1053,15 @@ fn verify_pending(
     finish_range_read(archive.source(), &budget.cancellation, verify_blobs)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn install_local(
     parent: &Path,
     root: &DataRoot,
     journal: &Journal,
     epochs: &[i64],
+    lock: &Arc<RestoreLock>,
+    deadline: MaintenanceDeadline,
+    cancellation: &notarium_core::ports::Cancellation,
     recheck: impl AsyncFnOnce(DataRoot) -> Result<(), PortError>,
     before_publication: impl Fn() -> Result<(), PortError>,
 ) -> Result<(), PortError> {
@@ -1084,7 +1127,7 @@ async fn install_local(
         if regular_identity(&root.manifest())? != regular_identity(&stage.join(LOCAL_MANIFEST))? {
             return Err(invalid(ValidationReason::InvalidState));
         }
-        verify_installed(root, journal, epochs, true)?;
+        verify_installed_blocking(lock, root, journal, epochs, deadline, cancellation).await?;
         verify_guard(root, journal.digest)?;
         before_publication()?;
         fs::remove_file(root.restore_guard()).map_err(io_error)?;
@@ -1098,7 +1141,7 @@ async fn install_local(
         require_installed_components(&pending, journal)?;
         recheck(pending.clone()).await?;
         validate_components(root, &stage, journal)?;
-        verify_installed(&pending, journal, epochs, true)?;
+        verify_installed_blocking(lock, &pending, journal, epochs, deadline, cancellation).await?;
         before_publication()?;
         rename_noreplace(&stage, root.root())?;
     }
@@ -1141,7 +1184,9 @@ fn verify_published(
     {
         return Err(invalid(ValidationReason::InvalidState));
     }
-    let control = verify_installed(root, journal, epochs, false)?;
+    let control = verify_installed(root, journal, epochs, false, || {
+        check_cancelled(&budget.cancellation)
+    })?;
     // The local keyring may have advanced since the archive was made.
     // As on normal open, recheck the SQL witnesses after filesystem I/O.
     let before = sqlite_backup_keys(&control)?;
@@ -1298,11 +1343,26 @@ fn verify_empty_spool(stage: &Path) -> Result<(), PortError> {
     Ok(())
 }
 
+fn open_regular_read(path: &Path, require_private: bool) -> Result<File, PortError> {
+    let (parent, name) = open_parent(path)?;
+    let mut options = CapOpenOptions::new();
+    options.read(true).nonblock(true).follow(FollowSymlinks::No);
+    let file = parent.open_with(name, &options).map_err(io_error)?;
+    let meta = file.metadata().map_err(io_error)?;
+    if !meta.is_file() {
+        return Err(invalid(ValidationReason::InvalidPathComponent));
+    }
+    #[cfg(unix)]
+    if require_private && cap_std::fs::PermissionsExt::mode(&meta.permissions()) & 0o077 != 0 {
+        return Err(invalid(ValidationReason::InvalidAuthority));
+    }
+    Ok(file.into_std())
+}
+
 fn verify_manifest(root: &DataRoot, installation: &InstallationId) -> Result<(), PortError> {
     let expected = epoch_manifest(installation)?;
     let mut marker = Vec::new();
-    File::open(root.manifest())
-        .map_err(io_error)?
+    open_regular_read(&root.manifest(), false)?
         .take(expected.len() as u64 + 1)
         .read_to_end(&mut marker)
         .map_err(io_error)?;
@@ -1312,12 +1372,35 @@ fn verify_manifest(root: &DataRoot, installation: &InstallationId) -> Result<(),
     Ok(())
 }
 
+async fn verify_installed_blocking(
+    lock: &Arc<RestoreLock>,
+    root: &DataRoot,
+    journal: &Journal,
+    epochs: &[i64],
+    deadline: MaintenanceDeadline,
+    cancellation: &notarium_core::ports::Cancellation,
+) -> Result<(), PortError> {
+    let worker_lock = Arc::clone(lock);
+    let root = root.clone();
+    let journal = journal.clone();
+    let epochs = epochs.to_vec();
+    let cancel = cancellation.clone();
+    crate::maintenance::read_source(cancellation, move || {
+        let _lock = worker_lock;
+        verify_installed(&root, &journal, &epochs, true, || deadline.check(&cancel))?;
+        Ok(())
+    })
+    .await
+}
+
 fn verify_installed(
     root: &DataRoot,
     journal: &Journal,
     epochs: &[i64],
     require_cut: bool,
+    check: impl Fn() -> Result<(), PortError>,
 ) -> Result<Connection, PortError> {
+    check()?;
     verify_manifest(root, &journal.installation)?;
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW;
     let canonical = Connection::open_with_flags(root.canonical(), flags).map_err(sql_error)?;
@@ -1327,7 +1410,9 @@ fn verify_installed(
         .map_err(io_error)?;
     verify_local_pairing(&blobs, &canonical, &journal.installation)?;
     verify_sqlite_control_epoch(&control, &journal.installation)?;
+    check()?;
     crate::db_integrity::check_sqlite_canonical(&canonical)?;
+    check()?;
     crate::db_integrity::check_sqlite_control(&control)?;
     if epochs.len() != journal.histories.len() {
         return Err(invalid(ValidationReason::InvalidState));
@@ -1336,6 +1421,7 @@ fn verify_installed(
         .prepare("SELECT history_incarnation,last_seq,active_epoch FROM spaces WHERE space_id=?1")
         .map_err(sql_error)?;
     for (cursor, &source) in journal.histories.iter().zip(epochs) {
+        check()?;
         let (history, seq, epoch): (Vec<u8>, i64, i64) = read
             .query_row([cursor.scope.space_id.as_str()], |row| {
                 Ok((row.get(0)?, row.get(1)?, row.get(2)?))
@@ -1381,8 +1467,7 @@ fn verify_guard(root: &DataRoot, digest: ContentDigest) -> Result<(), PortError>
     let text = digest.to_hex();
     let path = root.restore_guard();
     let mut saved = String::new();
-    File::open(path)
-        .map_err(io_error)?
+    open_regular_read(&path, false)?
         .take(GUARD_LENGTH as u64 + 1)
         .read_to_string(&mut saved)
         .map_err(io_error)?;
@@ -1490,9 +1575,7 @@ fn rename_noreplace(_: &Path, _: &Path) -> Result<(), PortError> {
 }
 
 fn read_journal(path: &Path) -> Result<Journal, PortError> {
-    let mut input = File::open(path)
-        .map_err(io_error)?
-        .take(MAX_BACKUP_METADATA_JSON_BYTES as u64 + 1);
+    let mut input = open_regular_read(path, true)?.take(MAX_BACKUP_METADATA_JSON_BYTES as u64 + 1);
     let mut bytes = Vec::new();
     input.read_to_end(&mut bytes).map_err(io_error)?;
     if bytes.len() > MAX_BACKUP_METADATA_JSON_BYTES {

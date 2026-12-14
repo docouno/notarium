@@ -252,7 +252,6 @@ fn with_secret_taint(bytes: &[u8]) -> Vec<u8> {
         panic!("expected a thread revision")
     };
     thread.taint_mask = TAINT_SECRET_CONTENT;
-    thread.tainted = true;
     envelope.encode().unwrap()
 }
 
