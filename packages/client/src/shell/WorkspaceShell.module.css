@@ -7,21 +7,6 @@
   min-inline-size: 0;
 }
 
-.desktopBreadcrumb {
-  min-inline-size: 0;
-}
-
-.mobileHeaderTitle {
-  display: none;
-  min-inline-size: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-size: var(--text-size-caption-l);
-  font-weight: 600;
-  color: var(--fg-primary);
-}
-
 .headerActions {
   display: inline-flex;
   align-items: center;
@@ -41,14 +26,6 @@
 }
 
 @media (max-width: 640px) {
-  .desktopBreadcrumb {
-    display: none;
-  }
-
-  .mobileHeaderTitle {
-    display: block;
-  }
-
   .editorHeaderActions {
     gap: var(--space-4);
   }

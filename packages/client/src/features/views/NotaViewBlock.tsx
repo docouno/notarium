@@ -191,11 +191,9 @@ export function NotaViewBlock({
         data-testid="nota-view-block"
       >
         <div className={styles.viewHeaderBar}>
-          <div className={styles.tabsSlot}>
-            <Text as="span" size="body-s" weight="semibold">
-              {parsed.views[0]!.name}
-            </Text>
-          </div>
+          <Text as="span" size="body-s" weight="semibold">
+            {parsed.views[0]!.name}
+          </Text>
           <div className={styles.viewHeaderMeta}>
             {readOnly && (
               <Badge size="s" status="neutral">
@@ -216,19 +214,17 @@ export function NotaViewBlock({
     <div className={styles.viewRoot} data-presentation={presentation} data-testid="nota-view-block">
       <Tabs size="s" value={safeTab} onValueChange={setActiveTab}>
         <div className={styles.viewHeaderBar}>
-          <div className={styles.tabsSlot}>
-            <TabsList aria-label={t('views.tabsAria')}>
-              {parsed.views.map((view, idx) => (
-                <TabsTrigger
-                  key={`${view.name}-${idx}`}
-                  value={String(idx)}
-                  data-testid={`nota-tab-${view.type}-${idx}`}
-                >
-                  {view.name}
-                </TabsTrigger>
-              ))}
-            </TabsList>
-          </div>
+          <TabsList aria-label={t('views.tabsAria')}>
+            {parsed.views.map((view, idx) => (
+              <TabsTrigger
+                key={`${view.name}-${idx}`}
+                value={String(idx)}
+                data-testid={`nota-tab-${view.type}-${idx}`}
+              >
+                {view.name}
+              </TabsTrigger>
+            ))}
+          </TabsList>
 
           <div className={styles.viewHeaderMeta}>
             {readOnly && (

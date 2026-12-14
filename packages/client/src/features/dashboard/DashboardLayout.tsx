@@ -1,13 +1,12 @@
 import { useMemo, useState, type ReactElement } from 'react';
 import { Link as RouterLink, Outlet, useLocation } from 'react-router';
-import { Link, SegmentedControl, Text, Title } from '@docouno/unica';
+import { Icon, Link, PageHeader, SegmentedControl, Text, Title } from '@docouno/unica';
 import { Folders, History, LayoutGrid, Unlink, User, Users } from 'lucide-react';
 import { graphRoute, parseAppPath, type DashboardView } from '../../app/routePaths.js';
 import { useDataPort } from '../../data/ports.js';
 import type { ActivityGroupMode, ActivityScope } from '../../data/types.js';
 import { useI18n } from '../../i18n/index.js';
 import { useWorkspace } from '../../shell/WorkspaceContext.js';
-import { PageHeader } from '../../widgets/PageHeader/PageHeader.js';
 import type { DashboardOutletContext } from './DashboardContext.js';
 import { DashboardTabs, type DashboardTabItem } from './DashboardTabs.js';
 import styles from './Dashboard.module.css';
@@ -104,7 +103,7 @@ export function DashboardLayout(): ReactElement {
   return (
     <div className={styles.dashboard} data-testid="home-dashboard">
       <PageHeader
-        icon={LayoutGrid}
+        mark={<Icon icon={LayoutGrid} usage="slot" size="l" color="muted" />}
         title={t('dashboard.title')}
         description={snapshot.space.description}
       />

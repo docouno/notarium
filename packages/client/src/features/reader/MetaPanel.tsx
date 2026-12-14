@@ -3,18 +3,16 @@ import { useRef, useState, type ReactElement } from 'react';
 import { Link } from 'react-router';
 import {
   Badge,
-  Divider,
-  Tag,
-  PropertyRow,
-  InlineField,
   Code,
+  CopyButton,
   DatePicker,
-  IconButton,
+  Divider,
+  InlineField,
+  PropertyRow,
   Select,
+  Tag,
   Text,
-  Tooltip,
 } from '@docouno/unica';
-import { Check, Copy } from 'lucide-react';
 import { feedRoute } from '../../app/routePaths.js';
 import { useDataPort } from '../../data/ports.js';
 import { getOwnString } from '../../data/safeRecord.js';
@@ -41,20 +39,9 @@ export function MetaPanel({
 }: MetaPanelProps): ReactElement {
   const port = useDataPort();
   const { bcp47, t } = useI18n();
-  const [copiedPath, setCopiedPath] = useState(false);
   const [announcement, announce] = useState('');
   const add = useRef<HTMLButtonElement>(null);
   const remove = useRef(new Map<string, HTMLButtonElement>());
-  const handleCopyPath = (): void => {
-    const clipboard = navigator.clipboard;
-    clipboard
-      ?.writeText(note.filePath)
-      .then(() => {
-        setCopiedPath(true);
-        window.setTimeout(() => setCopiedPath(false), 1500);
-      })
-      .catch(() => setCopiedPath(false));
-  };
 
   const assign = (tag: string) => {
     if (!tag || note.tags.some((item) => item.toLowerCase() === tag.toLowerCase())) {
@@ -223,19 +210,12 @@ export function MetaPanel({
           <Text as="span" size="caption-l" className={styles.fileCodeWrap} title={note.filePath}>
             <Code className={styles.fileCode}>{note.filePath}</Code>
           </Text>
-          <Tooltip
-            label={copiedPath ? t('reader.inspector.copiedPath') : t('reader.inspector.copyPath')}
-          >
-            <IconButton
-              size="s"
-              variant="ghost"
-              icon={copiedPath ? Check : Copy}
-              aria-label={
-                copiedPath ? t('reader.inspector.copiedPath') : t('reader.inspector.copyPath')
-              }
-              onClick={handleCopyPath}
-            />
-          </Tooltip>
+          <CopyButton
+            className={styles.fileCopy}
+            text={note.filePath}
+            label={t('reader.inspector.copyPath')}
+            compact
+          />
         </div>
       </PropertyRow>
 

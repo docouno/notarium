@@ -1,8 +1,13 @@
 import { useMemo, useState, type ReactElement } from 'react';
 import {
   Button,
+  PageHeader,
+  SectionNavTrigger,
   Select,
+  SettingsGroup,
   SettingsRow,
+  SettingsSection,
+  StatusDot,
   StickyActionBar,
   Switch,
   Text,
@@ -12,7 +17,6 @@ import { useDataPort } from '../../../data/ports.js';
 import type { TelemetrySettings } from '../../../data/types.js';
 import { useI18n } from '../../../i18n/index.js';
 import { useWorkspace } from '../../../shell/WorkspaceContext.js';
-import { SettingsPageColumn, SettingsRowSlot, SettingsSection } from '../SettingsPrimitives.js';
 import styles from '../SettingsTabs.module.css';
 
 const COMPACT_DAYS = [30, 90, 180, 365] as const;
@@ -66,95 +70,101 @@ export function TelemetryTab(): ReactElement {
   }
 
   return (
-    <SettingsPageColumn
-      title={t('settings.telemetry.title')}
-      description={t('settings.telemetry.description')}
-      testId="settings-telemetry"
-    >
-      <SettingsSection
-        title={t('settings.telemetry.section')}
-        description={t('settings.telemetry.sectionDescription')}
-      >
-        <SettingsRowSlot>
-          <SettingsRow
-            label={t('settings.telemetry.detailedLabel')}
-            description={t('settings.telemetry.detailedDescription')}
+    <div className={styles.column} data-testid="settings-telemetry">
+      <PageHeader
+        title={
+          <SectionNavTrigger
+            label={t('shell.breadcrumbs.settings')}
+            closeLabel={t('common.actions.close')}
           >
-            <Switch
-              size="m"
-              checked={draft.detailedEnabled}
-              aria-label={t('settings.telemetry.detailedAria')}
-              onCheckedChange={(checked) =>
-                setDraft((current) => ({ ...current, detailedEnabled: checked }))
-              }
-              data-testid="telemetry-detailed-switch"
-            />
-          </SettingsRow>
-        </SettingsRowSlot>
+            {t('settings.telemetry.title')}
+          </SectionNavTrigger>
+        }
+        description={t('settings.telemetry.description')}
+      />
 
-        <SettingsRowSlot>
-          <SettingsRow
-            label={t('settings.telemetry.compactRetention')}
-            description={t('settings.telemetry.compactRetentionDescription')}
-          >
-            <div className={styles.inlineControl}>
-              <Select
-                size="s"
-                aria-label={t('settings.telemetry.compactRetentionAria')}
-                className={styles.selectWidth}
-                value={String(draft.compactRetentionDays)}
-                onValueChange={(value) => {
-                  const nextCompact = Number(value) as TelemetrySettings['compactRetentionDays'];
-                  setDraft((current) => ({
-                    ...current,
-                    compactRetentionDays: nextCompact,
-                    detailedRetentionDays:
-                      current.detailedRetentionDays > nextCompact
-                        ? (Math.min(nextCompact, 90) as TelemetrySettings['detailedRetentionDays'])
-                        : current.detailedRetentionDays,
-                  }));
-                }}
-                options={compactOptions}
-              />
-            </div>
-          </SettingsRow>
-        </SettingsRowSlot>
-
-        <SettingsRowSlot>
-          <SettingsRow
-            label={t('settings.telemetry.detailedRetention')}
-            description={t('settings.telemetry.detailedRetentionDescription')}
-          >
-            <div className={styles.inlineControl}>
-              <Select
-                size="s"
-                aria-label={t('settings.telemetry.detailedRetentionAria')}
-                className={styles.selectWidth}
-                disabled={!draft.detailedEnabled}
-                value={String(draft.detailedRetentionDays)}
-                onValueChange={(value) =>
-                  setDraft((current) => ({
-                    ...current,
-                    detailedRetentionDays: Number(
-                      value,
-                    ) as TelemetrySettings['detailedRetentionDays'],
-                  }))
+      <div className={styles.sections}>
+        <SettingsSection
+          title={t('settings.telemetry.section')}
+          description={t('settings.telemetry.sectionDescription')}
+        >
+          <SettingsGroup>
+            <SettingsRow
+              label={t('settings.telemetry.detailedLabel')}
+              description={t('settings.telemetry.detailedDescription')}
+            >
+              <Switch
+                size="m"
+                checked={draft.detailedEnabled}
+                aria-label={t('settings.telemetry.detailedAria')}
+                onCheckedChange={(checked) =>
+                  setDraft((current) => ({ ...current, detailedEnabled: checked }))
                 }
-                options={allowedDetailed}
+                data-testid="telemetry-detailed-switch"
               />
-            </div>
-          </SettingsRow>
-        </SettingsRowSlot>
+            </SettingsRow>
 
-        <SettingsRowSlot>
-          <p className={styles.disclosure}>{t('settings.telemetry.disclosure')}</p>
-        </SettingsRowSlot>
-      </SettingsSection>
+            <SettingsRow
+              label={t('settings.telemetry.compactRetention')}
+              description={t('settings.telemetry.compactRetentionDescription')}
+            >
+              <div className={styles.inlineControl}>
+                <Select
+                  size="s"
+                  aria-label={t('settings.telemetry.compactRetentionAria')}
+                  className={styles.selectWidth}
+                  value={String(draft.compactRetentionDays)}
+                  onValueChange={(value) => {
+                    const nextCompact = Number(value) as TelemetrySettings['compactRetentionDays'];
+                    setDraft((current) => ({
+                      ...current,
+                      compactRetentionDays: nextCompact,
+                      detailedRetentionDays:
+                        current.detailedRetentionDays > nextCompact
+                          ? (Math.min(
+                              nextCompact,
+                              90,
+                            ) as TelemetrySettings['detailedRetentionDays'])
+                          : current.detailedRetentionDays,
+                    }));
+                  }}
+                  options={compactOptions}
+                />
+              </div>
+            </SettingsRow>
+
+            <SettingsRow
+              label={t('settings.telemetry.detailedRetention')}
+              description={t('settings.telemetry.detailedRetentionDescription')}
+            >
+              <div className={styles.inlineControl}>
+                <Select
+                  size="s"
+                  aria-label={t('settings.telemetry.detailedRetentionAria')}
+                  className={styles.selectWidth}
+                  disabled={!draft.detailedEnabled}
+                  value={String(draft.detailedRetentionDays)}
+                  onValueChange={(value) =>
+                    setDraft((current) => ({
+                      ...current,
+                      detailedRetentionDays: Number(
+                        value,
+                      ) as TelemetrySettings['detailedRetentionDays'],
+                    }))
+                  }
+                  options={allowedDetailed}
+                />
+              </div>
+            </SettingsRow>
+
+            <p className={styles.disclosure}>{t('settings.telemetry.disclosure')}</p>
+          </SettingsGroup>
+        </SettingsSection>
+      </div>
 
       {dirty && (
         <StickyActionBar
           state="dirty"
-          aria-label={t('settings.telemetry.unsavedChanges')}
           actions={
             <>
               <Button size="s" variant="secondary" tone="neutral" onClick={() => setDraft(saved)}>
@@ -167,13 +177,13 @@ export function TelemetryTab(): ReactElement {
           }
         >
           <span className={styles.stickyStatus} role="status">
-            <span className={styles.dirtyDot} aria-hidden="true" />
+            <StatusDot status="accent" />
             <Text as="span" size="body-xs" color="primary">
               {t('settings.telemetry.unsavedChanges')}
             </Text>
           </span>
         </StickyActionBar>
       )}
-    </SettingsPageColumn>
+    </div>
   );
 }

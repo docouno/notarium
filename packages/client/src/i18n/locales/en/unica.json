@@ -14,6 +14,22 @@
     "resizeNavigation": "Resize navigation sidebar",
     "resizeInspector": "Resize inspector panel"
   },
+  "breadcrumb": {
+    "ancestors": "Show hidden path segments",
+    "closeAncestors": "Close path menu"
+  },
+  "stickyActionBar": {
+    "label": "Pending actions"
+  },
+  "tagGroup": {
+    "empty": "No active filters",
+    "more": "+{{count}} more",
+    "less": "Show less",
+    "moreLabel_one": "Show {{count}} more item",
+    "moreLabel_other": "Show {{count}} more items",
+    "lessLabel": "Show fewer items",
+    "removed": "Removed {{labels}}"
+  },
   "copyButton": {
     "label": "Copy",
     "pending": "Copying…",

@@ -34,24 +34,6 @@
   max-inline-size: 740px;
 }
 
-.sourcePre {
-  margin: 0;
-  padding: var(--space-16);
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--surface-s-radius, 8px);
-  background: var(--bg-aside);
-  color: var(--fg-secondary);
-  font-family: var(--font-family-mono);
-  font-size: var(--text-size-body-xs);
-  line-height: 1.6;
-  overflow-x: auto;
-}
-
-.sourcePre:focus-visible {
-  outline: 2px solid var(--focus-ring-color);
-  outline-offset: -2px;
-}
-
 .diff {
   --diff-gutter: 3ch;
   --diff-font-size: calc(17px * 0.85);

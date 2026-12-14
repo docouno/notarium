@@ -20,7 +20,7 @@
 
 .spaceButton:hover,
 .spaceButton[aria-expanded='true'] {
-  background: color-mix(in srgb, var(--fg-primary) 7%, transparent);
+  background: var(--neutral-hover-bg);
 }
 
 .spaceButton:focus-visible {

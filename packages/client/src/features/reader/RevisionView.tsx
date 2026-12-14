@@ -4,6 +4,7 @@ import {
   AlertDescription,
   AppShellSubbar,
   Button,
+  CodeBlock,
   Modal,
   ModalBody,
   ModalClose,
@@ -244,15 +245,15 @@ export function RevisionView({
           </Alert>
         </div>
       ) : isSource ? (
-        <pre
-          tabIndex={0}
-          className={`${styles.sourcePre} unica-scrollbar unica-scrollbar--compact`}
+        <CodeBlock
+          source={
+            detail.source?.encoding === 'base64'
+              ? `base64\n${detail.source.data}`
+              : (detail.source?.data ?? detail.content)
+          }
+          language={detail.source?.encoding === 'base64' ? 'base64' : 'text'}
           data-testid="history-source"
-        >
-          {detail.source?.encoding === 'base64'
-            ? `base64\n${detail.source.data}`
-            : (detail.source?.data ?? detail.content)}
-        </pre>
+        />
       ) : activeMode === 'diff' && diffRows ? (
         <div
           className={styles.diff}

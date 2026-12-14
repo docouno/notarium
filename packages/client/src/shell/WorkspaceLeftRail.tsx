@@ -13,11 +13,9 @@ import {
   PopoverContent,
   PopoverTrigger,
   Text,
-  Tooltip,
 } from '@docouno/unica';
 import {
   Bot,
-  CircleUser,
   Layers,
   LayoutGrid,
   Network,
@@ -91,21 +89,6 @@ export function WorkspaceLeftRail(): ReactElement {
       aria-label={t('shell.leftRail.sectionsAria')}
       footer={(mode) => {
         const inNavigation = mode === 'navigation';
-        const accountTrigger = (
-          <PopoverTrigger
-            className={inNavigation ? styles.accountRow : styles.accountTrigger}
-            aria-label={t('shell.leftRail.account')}
-          >
-            {inNavigation ? (
-              <>
-                <Icon usage="slot" icon={CircleUser} size="m" />
-                <span>{displayName}</span>
-              </>
-            ) : (
-              <Avatar name={displayName} fallback={initials} alt="" size="xs" />
-            )}
-          </PopoverTrigger>
-        );
 
         return (
           <>
@@ -120,15 +103,17 @@ export function WorkspaceLeftRail(): ReactElement {
               <Link to={settingsRoute()} />
             </AppShellRailItem>
             <Popover>
-              {inNavigation ? (
-                accountTrigger
-              ) : (
-                <Tooltip side="end" label={t('shell.leftRail.account')}>
-                  {accountTrigger}
-                </Tooltip>
-              )}
+              <PopoverTrigger asChild>
+                <AppShellRailItem
+                  mode={mode}
+                  leading={<Avatar name={displayName} fallback={initials} alt="" size="xs" />}
+                  label={inNavigation ? displayName : t('shell.leftRail.account')}
+                  data-testid="rail-account"
+                />
+              </PopoverTrigger>
               <PopoverContent
                 size="s"
+                width="s"
                 side={inNavigation ? 'bottom' : 'end'}
                 align="end"
                 aria-label={t('shell.leftRail.accountSummaryAria')}

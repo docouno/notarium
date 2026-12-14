@@ -110,18 +110,10 @@ export function NotaTableView({
         <Table size="m" stickyHeader>
           <TableHeader>
             <TableRow>
-              <TableHead
-                className={styles.tableHeadCell}
-                onSort={() => toggleSort(SORT_TITLE)}
-                sortDirection={dirFor(SORT_TITLE)}
-              >
+              <TableHead onSort={() => toggleSort(SORT_TITLE)} sortDirection={dirFor(SORT_TITLE)}>
                 {t('views.colTitle')}
               </TableHead>
-              <TableHead
-                className={styles.tableHeadCell}
-                onSort={() => toggleSort(SORT_FOLDER)}
-                sortDirection={dirFor(SORT_FOLDER)}
-              >
+              <TableHead onSort={() => toggleSort(SORT_FOLDER)} sortDirection={dirFor(SORT_FOLDER)}>
                 {t('views.colFolder')}
               </TableHead>
               {visibleFields.map((key) => {
@@ -129,7 +121,6 @@ export function NotaTableView({
                 return (
                   <TableHead
                     key={key}
-                    className={styles.tableHeadCell}
                     onSort={() => toggleSort(colId)}
                     sortDirection={dirFor(colId)}
                   >
@@ -137,10 +128,9 @@ export function NotaTableView({
                   </TableHead>
                 );
               })}
-              <TableHead className={styles.tableHeadCell}>{t('views.colTags')}</TableHead>
+              <TableHead>{t('views.colTags')}</TableHead>
               <TableHead
                 align="end"
-                className={styles.tableHeadCell}
                 onSort={() => toggleSort(SORT_MODIFIED)}
                 sortDirection={dirFor(SORT_MODIFIED)}
               >

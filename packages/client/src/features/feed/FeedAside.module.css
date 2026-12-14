@@ -97,7 +97,3 @@
   border-inline-start: 1px solid var(--border-subtle);
   margin-inline-start: var(--space-4);
 }
-
-.dateRange {
-  inline-size: 100%;
-}

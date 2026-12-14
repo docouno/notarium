@@ -14,6 +14,24 @@
     "resizeNavigation": "Изменить ширину панели навигации",
     "resizeInspector": "Изменить ширину инспектора"
   },
+  "breadcrumb": {
+    "ancestors": "Показать скрытые разделы пути",
+    "closeAncestors": "Закрыть меню пути"
+  },
+  "stickyActionBar": {
+    "label": "Доступные действия"
+  },
+  "tagGroup": {
+    "empty": "Нет активных фильтров",
+    "more": "Ещё +{{count}}",
+    "less": "Свернуть",
+    "moreLabel_one": "Показать ещё {{count}} элемент",
+    "moreLabel_few": "Показать ещё {{count}} элемента",
+    "moreLabel_many": "Показать ещё {{count}} элементов",
+    "moreLabel_other": "Показать ещё {{count}} элементов",
+    "lessLabel": "Показать меньше элементов",
+    "removed": "Удалено: {{labels}}"
+  },
   "copyButton": {
     "label": "Скопировать",
     "pending": "Копирование…",

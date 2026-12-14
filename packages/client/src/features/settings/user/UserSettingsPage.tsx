@@ -1,5 +1,6 @@
-import { useMemo, type ReactElement } from 'react';
+import { Fragment, useMemo, type ReactElement } from 'react';
 import { useNavigate, useParams } from 'react-router';
+import { Divider, NavItem, NavList, SectionLayout, type NavItemProps } from '@docouno/unica';
 import { Activity, CircleUser, Cpu, Info, Keyboard, Palette, ShieldCheck } from 'lucide-react';
 import {
   parseUserSettingsTab,
@@ -7,10 +8,7 @@ import {
   type UserSettingsTab,
 } from '../../../app/routePaths.js';
 import { useI18n } from '../../../i18n/index.js';
-import {
-  SectionLayout,
-  type SectionNavGroup,
-} from '../../../widgets/SectionLayout/SectionLayout.js';
+import styles from '../SettingsTabs.module.css';
 import { AboutTab } from './AboutTab.js';
 import { AccountTab } from './AccountTab.js';
 import { AppearanceTab } from './AppearanceTab.js';
@@ -19,13 +17,23 @@ import { ProfileTab } from './ProfileTab.js';
 import { ProvidersTab } from './ProvidersTab.js';
 import { TelemetryTab } from './TelemetryTab.js';
 
+interface SettingsNavGroup {
+  readonly id: string;
+  readonly ariaLabel: string;
+  readonly items: readonly {
+    readonly id: UserSettingsTab;
+    readonly label: string;
+    readonly icon: NavItemProps['icon'];
+  }[];
+}
+
 export function UserSettingsPage(): ReactElement {
   const { tab } = useParams<{ tab?: string }>();
   const navigate = useNavigate();
   const { t } = useI18n();
   const active = parseUserSettingsTab(tab);
 
-  const groups = useMemo<readonly SectionNavGroup[]>(
+  const groups = useMemo<readonly SettingsNavGroup[]>(
     () => [
       {
         id: 'preferences',
@@ -76,14 +84,38 @@ export function UserSettingsPage(): ReactElement {
   }
 
   return (
-    <SectionLayout
-      groups={groups}
-      activeId={active}
-      onSelect={(next) => {
-        Promise.resolve(navigate(settingsRoute(next as UserSettingsTab))).catch(() => undefined);
-      }}
-    >
-      {renderPanel()}
-    </SectionLayout>
+    <div className={styles.stage}>
+      <SectionLayout
+        navigation={(close) => (
+          <div className={styles.rail} data-testid="section-layout-rail">
+            {groups.map((group, index) => (
+              <Fragment key={group.id}>
+                {index > 0 && (
+                  <div className={styles.groupSep} aria-hidden="true">
+                    <Divider />
+                  </div>
+                )}
+                <NavList
+                  aria-label={group.ariaLabel}
+                  value={active}
+                  onActivate={(value) => {
+                    close();
+                    Promise.resolve(navigate(settingsRoute(value as UserSettingsTab))).catch(
+                      () => undefined,
+                    );
+                  }}
+                >
+                  {group.items.map((item) => (
+                    <NavItem key={item.id} value={item.id} label={item.label} icon={item.icon} />
+                  ))}
+                </NavList>
+              </Fragment>
+            ))}
+          </div>
+        )}
+      >
+        {renderPanel()}
+      </SectionLayout>
+    </div>
   );
 }

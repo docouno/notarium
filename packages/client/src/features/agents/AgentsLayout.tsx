@@ -1,14 +1,33 @@
-import { useMemo, type ReactElement, type ReactNode } from 'react';
+import { Fragment, useMemo, type ReactElement, type ReactNode } from 'react';
 import { Link, useLocation, useNavigate, useSearchParams } from 'react-router';
-import { Icon, Text } from '@docouno/unica';
+import {
+  Divider,
+  Icon,
+  NavItem,
+  NavList,
+  NavTile,
+  NavTileGroup,
+  SectionLayout,
+  type NavItemProps,
+} from '@docouno/unica';
 import { Award, Drama, FolderKanban, History, ScrollText, Sparkles, User } from 'lucide-react';
 import { abilitiesRoute, activityRoute, contextRoute, parseAppPath } from '../../app/routePaths.js';
 import { useDataPort } from '../../data/ports.js';
 import { useI18n } from '../../i18n/index.js';
 import { useWorkspace } from '../../shell/WorkspaceContext.js';
-import { SectionLayout, type SectionNavGroup } from '../../widgets/SectionLayout/SectionLayout.js';
 import { useAgentsState } from './agentsContext.js';
 import styles from './AgentsLayout.module.css';
+
+interface AgentsNavGroup {
+  readonly id: string;
+  readonly ariaLabel: string;
+  readonly items: readonly {
+    readonly id: string;
+    readonly label: string;
+    readonly icon?: NavItemProps['icon'];
+    readonly count?: number;
+  }[];
+}
 
 function formatCompactTokens(tokens: number): string {
   if (tokens >= 1000) {
@@ -78,78 +97,7 @@ export function AgentsLayout({ children }: { readonly children: ReactNode }): Re
           })
         : t('agents.nav.activityMetricTotal', { count: metrics.totalSessions });
 
-  const pills = (
-    <nav
-      className={styles.pillGrid}
-      aria-label={t('agents.nav.sectionAria')}
-      data-testid="agents-top-pills"
-    >
-      <Link
-        to={abilitiesRoute('role')}
-        className={styles.tile}
-        data-active={activeSection === 'abilities' ? 'true' : undefined}
-        onClick={() => revealNatural('roles')}
-        data-testid="agents-pill-abilities"
-      >
-        <span className={styles.tileIcon} aria-hidden="true">
-          <Icon icon={Sparkles} size="m" usage="slot" />
-        </span>
-        <span className={styles.tileCopy}>
-          <Text as="span" size="body-s" weight="semibold">
-            {t('agents.nav.abilities')}
-          </Text>
-          <Text as="span" size="caption-l" color="muted" truncate>
-            {t('agents.nav.abilitiesMetric', {
-              roles: metrics.rolesCount,
-              skills: metrics.skillsCount,
-            })}
-          </Text>
-        </span>
-      </Link>
-
-      <Link
-        to={contextRoute('personal')}
-        className={styles.tile}
-        data-active={activeSection === 'context' ? 'true' : undefined}
-        onClick={() => revealNatural('memory')}
-        data-testid="agents-pill-context"
-      >
-        <span className={styles.tileIcon} aria-hidden="true">
-          <Icon icon={ScrollText} size="m" usage="slot" />
-        </span>
-        <span className={styles.tileCopy}>
-          <Text as="span" size="body-s" weight="semibold">
-            {t('agents.nav.context')}
-          </Text>
-          <Text as="span" size="caption-l" color="muted" truncate>
-            {contextMetric}
-          </Text>
-        </span>
-      </Link>
-
-      <Link
-        to={activityRoute()}
-        className={styles.tile}
-        data-active={activeSection === 'activity' ? 'true' : undefined}
-        onClick={() => revealNatural('sessions')}
-        data-testid="agents-pill-activity"
-      >
-        <span className={styles.tileIcon} aria-hidden="true">
-          <Icon icon={History} size="m" usage="slot" />
-        </span>
-        <span className={styles.tileCopy}>
-          <Text as="span" size="body-s" weight="semibold">
-            {t('agents.nav.activity')}
-          </Text>
-          <Text as="span" size="caption-l" color="muted" truncate>
-            {activityMetric}
-          </Text>
-        </span>
-      </Link>
-    </nav>
-  );
-
-  const railGroups = useMemo<readonly SectionNavGroup[]>(() => {
+  const railGroups = useMemo<readonly AgentsNavGroup[]>(() => {
     if (activeSection === 'abilities') {
       return [
         {
@@ -225,7 +173,8 @@ export function AgentsLayout({ children }: { readonly children: ReactNode }): Re
     return undefined;
   }, [activeSection, parsed, searchParams]);
 
-  const handleRailSelect = (id: string): void => {
+  const handleRailSelect = (id: string, close: () => void): void => {
+    close();
     if (activeSection === 'abilities') {
       const kind = id === 'skills' ? 'skill' : 'role';
       revealNatural(kind === 'skill' ? 'skills' : 'roles');
@@ -244,13 +193,86 @@ export function AgentsLayout({ children }: { readonly children: ReactNode }): Re
   };
 
   return (
-    <SectionLayout
-      sectionTabs={pills}
-      groups={railGroups}
-      {...(activeRailId ? { activeId: activeRailId } : {})}
-      onSelect={handleRailSelect}
-    >
-      {children}
-    </SectionLayout>
+    <div className={styles.stage}>
+      <NavTileGroup
+        label={t('agents.nav.sectionAria')}
+        compact="detail"
+        data-testid="agents-top-pills"
+      >
+        <NavTile
+          asChild
+          title={t('agents.nav.abilities')}
+          leading={<Icon icon={Sparkles} size="l" usage="slot" />}
+          detail={t('agents.nav.abilitiesMetric', {
+            roles: metrics.rolesCount,
+            skills: metrics.skillsCount,
+          })}
+          aria-current={activeSection === 'abilities' ? 'page' : undefined}
+          onClick={() => revealNatural('roles')}
+          data-testid="agents-pill-abilities"
+        >
+          <Link to={abilitiesRoute('role')} />
+        </NavTile>
+        <NavTile
+          asChild
+          title={t('agents.nav.context')}
+          leading={<Icon icon={ScrollText} size="l" usage="slot" />}
+          detail={contextMetric}
+          aria-current={activeSection === 'context' ? 'page' : undefined}
+          onClick={() => revealNatural('memory')}
+          data-testid="agents-pill-context"
+        >
+          <Link to={contextRoute('personal')} />
+        </NavTile>
+        <NavTile
+          asChild
+          title={t('agents.nav.activity')}
+          leading={<Icon icon={History} size="l" usage="slot" />}
+          detail={activityMetric}
+          aria-current={activeSection === 'activity' ? 'page' : undefined}
+          onClick={() => revealNatural('sessions')}
+          data-testid="agents-pill-activity"
+        >
+          <Link to={activityRoute()} />
+        </NavTile>
+      </NavTileGroup>
+
+      <SectionLayout
+        navigation={
+          railGroups.length > 0
+            ? (close) => (
+                <div className={styles.rail} data-testid="section-layout-rail">
+                  {railGroups.map((group, index) => (
+                    <Fragment key={group.id}>
+                      {index > 0 && (
+                        <div className={styles.groupSep} aria-hidden="true">
+                          <Divider />
+                        </div>
+                      )}
+                      <NavList
+                        aria-label={group.ariaLabel}
+                        value={activeRailId ?? null}
+                        onActivate={(value) => handleRailSelect(value, close)}
+                      >
+                        {group.items.map((item) => (
+                          <NavItem
+                            key={item.id}
+                            value={item.id}
+                            label={item.label}
+                            {...(item.icon ? { icon: item.icon } : {})}
+                            {...(item.count !== undefined ? { count: item.count } : {})}
+                          />
+                        ))}
+                      </NavList>
+                    </Fragment>
+                  ))}
+                </div>
+              )
+            : undefined
+        }
+      >
+        {children}
+      </SectionLayout>
+    </div>
   );
 }

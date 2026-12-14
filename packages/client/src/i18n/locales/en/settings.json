@@ -144,8 +144,6 @@
     "tokensDescription": "Scoped bearer credentials for local CLI tools and automated MCP clients.",
     "newToken": "New token",
     "mintedTitle": "Copy your new token now",
-    "copiedToastTitle": "Copied token",
-    "copiedToastBody": "Demo secret copied to clipboard.",
     "tokensTableAria": "Personal access tokens",
     "colToken": "Token",
     "colScope": "Scope",

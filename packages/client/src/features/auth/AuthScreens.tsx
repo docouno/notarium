@@ -3,15 +3,12 @@ import { Link, useLocation, useNavigate } from 'react-router';
 import {
   Alert,
   AlertDescription,
+  AuthCardShell,
   Button,
-  Card,
-  CardBody,
   Divider,
   FormField,
   Icon,
   Input,
-  Text,
-  Title,
   TooltipProvider,
 } from '@docouno/unica';
 import { ArrowLeft, KeyRound, Lock, ShieldAlert, User } from 'lucide-react';
@@ -50,35 +47,31 @@ function AuthFrame({
   const defaultSpace = port.listSpaces()[0]?.slug ?? 'engineering';
   const currentKey = `${location.pathname}${location.hash}`;
 
+  const showPreviewNav = port.sourceKind === 'fixture';
+
   return (
     <TooltipProvider>
-      <main className={styles.viewport} data-testid={testId}>
-        <Card variant="outline" size="l" className={styles.card}>
-          <CardBody className={styles.cardInner}>
-            <header className={styles.header}>
-              <div
-                className={
-                  warningIcon ? `${styles.markWrap} ${styles.markDanger}` : styles.markWrap
-                }
-                aria-hidden="true"
-              >
-                {icon ?? <BrandMark decorative size="l" />}
-              </div>
-              <Title as="h1" size="heading-m">
-                {title}
-              </Title>
-              {subtitle && (
-                <Text as="p" size="body-s" color="secondary">
-                  {subtitle}
-                </Text>
-              )}
-            </header>
+      <main
+        className={showPreviewNav ? styles.viewportWithPreview : styles.viewport}
+        data-testid={testId}
+      >
+        <AuthCardShell
+          className={showPreviewNav ? styles.shellWithPreview : undefined}
+          brand={
+            <div
+              className={warningIcon ? `${styles.markWrap} ${styles.markDanger}` : styles.markWrap}
+              aria-hidden="true"
+            >
+              {icon ?? <BrandMark decorative size="l" />}
+            </div>
+          }
+          title={title}
+          description={subtitle}
+        >
+          {children}
+        </AuthCardShell>
 
-            {children}
-          </CardBody>
-        </Card>
-
-        {port.sourceKind === 'fixture' && (
+        {showPreviewNav && (
           <nav
             className={styles.previewNav}
             aria-label={t('auth.previewBarLabel')}

@@ -407,7 +407,7 @@ function WorkspaceStage({
   const headerBreadcrumb = useMemo(() => {
     if (editorDraft?.mode === 'new') {
       return (
-        <Breadcrumb size="s" aria-label={t('shell.breadcrumbs.noteAria')}>
+        <Breadcrumb size="s" overflow="collapse" aria-label={t('shell.breadcrumbs.noteAria')}>
           <BreadcrumbLink asChild>
             <Link to={spaceRoute(activeSpace.slug)}>{activeSpace.name}</Link>
           </BreadcrumbLink>
@@ -425,7 +425,7 @@ function WorkspaceStage({
     const spaceHref = spaceRoute(activeSpace.slug);
     if (parsed.kind === 'home') {
       return (
-        <Breadcrumb size="s" aria-label={t('shell.breadcrumbs.workspaceAria')}>
+        <Breadcrumb size="s" overflow="collapse" aria-label={t('shell.breadcrumbs.workspaceAria')}>
           <BreadcrumbPage>{activeSpace.name}</BreadcrumbPage>
         </Breadcrumb>
       );
@@ -436,7 +436,7 @@ function WorkspaceStage({
           ? t('shell.breadcrumbs.projects')
           : t('shell.breadcrumbs.health');
       return (
-        <Breadcrumb size="s" aria-label={t('shell.breadcrumbs.workspaceAria')}>
+        <Breadcrumb size="s" overflow="collapse" aria-label={t('shell.breadcrumbs.workspaceAria')}>
           <BreadcrumbLink asChild>
             <Link to={spaceHref}>{activeSpace.name}</Link>
           </BreadcrumbLink>
@@ -447,7 +447,7 @@ function WorkspaceStage({
     if (parsed.kind === 'files') {
       const crumbs = folderCrumbs(parsed.path);
       return (
-        <Breadcrumb size="s" aria-label={t('shell.breadcrumbs.folderAria')}>
+        <Breadcrumb size="s" overflow="collapse" aria-label={t('shell.breadcrumbs.folderAria')}>
           <BreadcrumbLink asChild>
             <Link to={spaceHref}>{activeSpace.name}</Link>
           </BreadcrumbLink>
@@ -471,7 +471,7 @@ function WorkspaceStage({
       const crumbs = folderCrumbs(resolvedNote.folderPath);
       const parentCrumbs = resolvedNote.isFolderPage ? crumbs.slice(0, -1) : crumbs;
       return (
-        <Breadcrumb size="s" aria-label={t('shell.breadcrumbs.noteAria')}>
+        <Breadcrumb size="s" overflow="collapse" aria-label={t('shell.breadcrumbs.noteAria')}>
           <BreadcrumbLink asChild>
             <Link to={spaceHref}>{activeSpace.name}</Link>
           </BreadcrumbLink>
@@ -486,7 +486,7 @@ function WorkspaceStage({
     }
     if (parsed.kind === 'settings') {
       return (
-        <Breadcrumb size="s" aria-label={t('shell.breadcrumbs.settingsAria')}>
+        <Breadcrumb size="s" overflow="collapse" aria-label={t('shell.breadcrumbs.settingsAria')}>
           <BreadcrumbLink asChild>
             <Link to={settingsRoute('appearance')}>{t('shell.breadcrumbs.settings')}</Link>
           </BreadcrumbLink>
@@ -497,7 +497,7 @@ function WorkspaceStage({
     if (parsed.kind === 'management') {
       const defaultTab = activeSpace.personal ? 'projects' : 'general';
       return (
-        <Breadcrumb size="s" aria-label={t('shell.breadcrumbs.managementAria')}>
+        <Breadcrumb size="s" overflow="collapse" aria-label={t('shell.breadcrumbs.managementAria')}>
           <BreadcrumbLink asChild>
             <Link to={spaceHref}>{activeSpace.name}</Link>
           </BreadcrumbLink>
@@ -519,7 +519,7 @@ function WorkspaceStage({
       unknown: t('shell.breadcrumbs.notFound'),
     };
     return (
-      <Breadcrumb size="s" aria-label={t('shell.breadcrumbs.workspaceAria')}>
+      <Breadcrumb size="s" overflow="collapse" aria-label={t('shell.breadcrumbs.workspaceAria')}>
         <BreadcrumbLink asChild>
           <Link to={dashboardRoute(activeSpace.slug, 'activity')}>{activeSpace.name}</Link>
         </BreadcrumbLink>
@@ -537,16 +537,6 @@ function WorkspaceStage({
     resolvedNote,
     t,
   ]);
-
-  const mobileHeaderTitle = useMemo(() => {
-    if (editorDraft?.mode === 'new') {
-      return t('editor.newNoteTitle');
-    }
-    if (parsed.kind === 'note' && resolvedNote) {
-      return resolvedNote.title;
-    }
-    return null;
-  }, [editorDraft?.mode, parsed.kind, resolvedNote, t]);
 
   const headerActions = useMemo(() => {
     if (editorDraft) {
@@ -829,16 +819,7 @@ function WorkspaceStage({
         inspector={inspectorAside}
         header={
           <AppShellHeader actions={headerActions}>
-            <div className={styles.headerBreadcrumbSlot}>
-              <div className={mobileHeaderTitle ? styles.desktopBreadcrumb : undefined}>
-                {headerBreadcrumb}
-              </div>
-              {mobileHeaderTitle ? (
-                <span className={styles.mobileHeaderTitle} title={mobileHeaderTitle}>
-                  {mobileHeaderTitle}
-                </span>
-              ) : null}
-            </div>
+            <div className={styles.headerBreadcrumbSlot}>{headerBreadcrumb}</div>
           </AppShellHeader>
         }
         subbar={stageSubbar}

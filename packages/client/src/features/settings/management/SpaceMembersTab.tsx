@@ -15,7 +15,10 @@ import {
   ModalFooter,
   ModalHeader,
   ModalTitle,
+  PageHeader,
+  SectionNavTrigger,
   Select,
+  SettingsSection,
   Table,
   TableBody,
   TableCell,
@@ -33,7 +36,6 @@ import { useDataPort } from '../../../data/ports.js';
 import type { SpaceMember } from '../../../data/types.js';
 import { useI18n } from '../../../i18n/index.js';
 import { useWorkspace } from '../../../shell/WorkspaceContext.js';
-import { SettingsPageColumn, SettingsSection } from '../SettingsPrimitives.js';
 import styles from '../SettingsTabs.module.css';
 
 export function SpaceMembersTab(): ReactElement {
@@ -100,109 +102,116 @@ export function SpaceMembersTab(): ReactElement {
   }
 
   return (
-    <SettingsPageColumn
-      title={t('management.members.title')}
-      description={t('management.members.description', { space: activeSpace.name })}
-      actions={
-        <Button
-          size="s"
-          variant="secondary"
-          tone="neutral"
-          iconLeft={UserPlus}
-          onClick={() => setInviteOpen(true)}
-          data-testid="invite-member-button"
-        >
-          {t('management.members.inviteButton')}
-        </Button>
-      }
-      testId="management-members"
-    >
-      <SettingsSection
-        title={t('management.members.activeCount', { count: members.length })}
-        variant="plain"
-      >
-        <TableContainer aria-label={t('management.members.tableAria')}>
-          <Table size="m" aria-label={t('management.members.tableAria')}>
-            <TableHeader>
-              <TableRow>
-                <TableHead scope="col">{t('management.members.colMember')}</TableHead>
-                <TableHead scope="col">{t('management.members.colRole')}</TableHead>
-                <TableHead scope="col" align="end">
-                  {t('management.members.colAction')}
-                </TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {members.map((member) => (
-                <TableRow key={member.id} data-testid="member-row">
-                  <TableCell>
-                    <div className={styles.memberCell}>
-                      <Avatar alt="" name={member.name} size="s" />
-                      <div className={styles.cellMain}>
-                        <Text as="span" size="body-s" weight="medium" color="primary">
-                          {member.name}
-                        </Text>
-                        <Text as="span" size="caption-l" color="muted">
-                          @{member.username} — {member.email}
-                        </Text>
-                      </div>
-                    </div>
-                  </TableCell>
-                  <TableCell>
-                    {member.isSelf ? (
-                      <Badge size="s" status="neutral">
-                        {t('common.roles.ownerYou')}
-                      </Badge>
-                    ) : (
-                      <Select
-                        size="s"
-                        width="auto"
-                        aria-label={t('management.members.roleAria', { name: member.name })}
-                        value={member.role}
-                        onValueChange={(value) => {
-                          if (value === 'owner' || value === 'editor' || value === 'reader') {
-                            port.updateMemberRole(space, member.id, value);
-                            toast.show({
-                              title: t('management.members.roleUpdatedToast'),
-                              description: t('management.members.roleUpdatedBody', {
-                                name: member.name,
-                                role: roleLabel(value),
-                              }),
-                              status: 'info',
-                            });
-                          }
-                        }}
-                        options={roleOptions}
-                      />
-                    )}
-                  </TableCell>
-                  <TableCell align="end">
-                    {!member.isSelf && (
-                      <Tooltip label={t('common.actions.remove')}>
-                        <IconButton
-                          size="s"
-                          variant="ghost"
-                          tone="danger"
-                          icon={Trash2}
-                          aria-label={`${t('common.actions.remove')}: ${member.name}`}
-                          onClick={() => {
-                            port.removeMember(space, member.id);
-                            toast.show({
-                              title: t('management.members.removedToast'),
-                              description: member.name,
-                              status: 'info',
-                            });
-                          }}
-                        />
-                      </Tooltip>
-                    )}
-                  </TableCell>
+    <div className={styles.column} data-testid="management-members">
+      <PageHeader
+        title={
+          <SectionNavTrigger
+            label={t('shell.breadcrumbs.management')}
+            closeLabel={t('common.actions.close')}
+          >
+            {t('management.members.title')}
+          </SectionNavTrigger>
+        }
+        description={t('management.members.description', { space: activeSpace.name })}
+        actions={
+          <Button
+            size="s"
+            variant="secondary"
+            tone="neutral"
+            iconLeft={UserPlus}
+            onClick={() => setInviteOpen(true)}
+            data-testid="invite-member-button"
+          >
+            {t('management.members.inviteButton')}
+          </Button>
+        }
+      />
+
+      <div className={styles.sections}>
+        <SettingsSection title={t('management.members.activeCount', { count: members.length })}>
+          <TableContainer aria-label={t('management.members.tableAria')}>
+            <Table size="m" aria-label={t('management.members.tableAria')}>
+              <TableHeader>
+                <TableRow>
+                  <TableHead scope="col">{t('management.members.colMember')}</TableHead>
+                  <TableHead scope="col">{t('management.members.colRole')}</TableHead>
+                  <TableHead scope="col" align="end">
+                    {t('management.members.colAction')}
+                  </TableHead>
                 </TableRow>
-              ))}
-            </TableBody>
-          </Table>
-        </TableContainer>
-      </SettingsSection>
+              </TableHeader>
+              <TableBody>
+                {members.map((member) => (
+                  <TableRow key={member.id} data-testid="member-row">
+                    <TableCell>
+                      <div className={styles.memberCell}>
+                        <Avatar alt="" name={member.name} size="s" />
+                        <div className={styles.cellMain}>
+                          <Text as="span" size="body-s" weight="medium" color="primary">
+                            {member.name}
+                          </Text>
+                          <Text as="span" size="caption-l" color="muted">
+                            @{member.username} — {member.email}
+                          </Text>
+                        </div>
+                      </div>
+                    </TableCell>
+                    <TableCell>
+                      {member.isSelf ? (
+                        <Badge size="s" status="neutral">
+                          {t('common.roles.ownerYou')}
+                        </Badge>
+                      ) : (
+                        <Select
+                          size="s"
+                          width="auto"
+                          aria-label={t('management.members.roleAria', { name: member.name })}
+                          value={member.role}
+                          onValueChange={(value) => {
+                            if (value === 'owner' || value === 'editor' || value === 'reader') {
+                              port.updateMemberRole(space, member.id, value);
+                              toast.show({
+                                title: t('management.members.roleUpdatedToast'),
+                                description: t('management.members.roleUpdatedBody', {
+                                  name: member.name,
+                                  role: roleLabel(value),
+                                }),
+                                status: 'info',
+                              });
+                            }
+                          }}
+                          options={roleOptions}
+                        />
+                      )}
+                    </TableCell>
+                    <TableCell align="end">
+                      {!member.isSelf && (
+                        <Tooltip label={t('common.actions.remove')}>
+                          <IconButton
+                            size="s"
+                            variant="ghost"
+                            tone="danger"
+                            icon={Trash2}
+                            aria-label={`${t('common.actions.remove')}: ${member.name}`}
+                            onClick={() => {
+                              port.removeMember(space, member.id);
+                              toast.show({
+                                title: t('management.members.removedToast'),
+                                description: member.name,
+                                status: 'info',
+                              });
+                            }}
+                          />
+                        </Tooltip>
+                      )}
+                    </TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+          </TableContainer>
+        </SettingsSection>
+      </div>
 
       <Modal open={inviteOpen} onOpenChange={setInviteOpen}>
         <ModalContent width="s" dismissOnBackdrop>
@@ -268,6 +277,6 @@ export function SpaceMembersTab(): ReactElement {
           </ModalFooter>
         </ModalContent>
       </Modal>
-    </SettingsPageColumn>
+    </div>
   );
 }

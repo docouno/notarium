@@ -27,6 +27,21 @@ export function useUnicaMessages(): UnicaMessages {
         resizeNavigation: t('unica.appShell.resizeNavigation'),
         resizeInspector: t('unica.appShell.resizeInspector'),
       },
+      breadcrumb: {
+        ancestors: t('unica.breadcrumb.ancestors'),
+        closeAncestors: t('unica.breadcrumb.closeAncestors'),
+      },
+      stickyActionBar: {
+        label: t('unica.stickyActionBar.label'),
+      },
+      tagGroup: {
+        empty: t('unica.tagGroup.empty'),
+        more: (count) => t('unica.tagGroup.more', { count }),
+        less: t('unica.tagGroup.less'),
+        moreLabel: (count) => t('unica.tagGroup.moreLabel', { count }),
+        lessLabel: t('unica.tagGroup.lessLabel'),
+        removed: (labels) => t('unica.tagGroup.removed', { labels: labels.join(', ') }),
+      },
       copyButton: {
         label: t('unica.copyButton.label'),
         pending: t('unica.copyButton.pending'),

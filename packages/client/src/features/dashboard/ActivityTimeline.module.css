@@ -215,7 +215,7 @@
 }
 
 .expandToggle:hover {
-  background: color-mix(in srgb, var(--fg-primary) 7%, transparent);
+  background: var(--neutral-hover-bg);
   color: var(--fg-primary);
 }
 

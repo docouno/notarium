@@ -46,7 +46,7 @@ export function AgentsBreadcrumb({
     const memory = port.getMemoryNote(parsed.id);
     const scope = searchParams.get('context') || memory?.scope || 'personal';
     return (
-      <Breadcrumb size="s" aria-label={t('agents.breadcrumbs.agentsAria')}>
+      <Breadcrumb size="s" overflow="collapse" aria-label={t('agents.breadcrumbs.agentsAria')}>
         <BreadcrumbLink asChild>
           <Link to={abilitiesRoute('role')}>{t('agents.breadcrumbs.agents')}</Link>
         </BreadcrumbLink>
@@ -68,7 +68,7 @@ export function AgentsBreadcrumb({
       sub.kind === 'skill' ? t('agents.breadcrumbs.skills') : t('agents.breadcrumbs.roles');
     if (sub.mode === 'list') {
       return (
-        <Breadcrumb size="s" aria-label={t('agents.breadcrumbs.agentsAria')}>
+        <Breadcrumb size="s" overflow="collapse" aria-label={t('agents.breadcrumbs.agentsAria')}>
           <BreadcrumbLink asChild>
             <Link to={abilitiesRoute('role')}>{t('agents.breadcrumbs.agents')}</Link>
           </BreadcrumbLink>
@@ -88,7 +88,7 @@ export function AgentsBreadcrumb({
         : (port.getAbility(sub.kind, sub.source, sub.locator)?.title ?? sub.locator);
 
     return (
-      <Breadcrumb size="s" aria-label={t('agents.breadcrumbs.agentsAria')}>
+      <Breadcrumb size="s" overflow="collapse" aria-label={t('agents.breadcrumbs.agentsAria')}>
         <BreadcrumbLink asChild>
           <Link to={abilitiesRoute('role')}>{t('agents.breadcrumbs.agents')}</Link>
         </BreadcrumbLink>
@@ -114,7 +114,7 @@ export function AgentsBreadcrumb({
         : (projects.find((p) => p.projectSlug === sub.scope)?.name ?? sub.scope);
 
     return (
-      <Breadcrumb size="s" aria-label={t('agents.breadcrumbs.agentsAria')}>
+      <Breadcrumb size="s" overflow="collapse" aria-label={t('agents.breadcrumbs.agentsAria')}>
         <BreadcrumbLink asChild>
           <Link to={abilitiesRoute('role')}>{t('agents.breadcrumbs.agents')}</Link>
         </BreadcrumbLink>
@@ -141,7 +141,7 @@ export function AgentsBreadcrumb({
         ? t('agents.breadcrumbs.outsideSessions')
         : (port.getAgentSession(sub.sessionId)?.name ?? sub.sessionId);
     return (
-      <Breadcrumb size="s" aria-label={t('agents.breadcrumbs.agentsAria')}>
+      <Breadcrumb size="s" overflow="collapse" aria-label={t('agents.breadcrumbs.agentsAria')}>
         <BreadcrumbLink asChild>
           <Link to={abilitiesRoute('role')}>{t('agents.breadcrumbs.agents')}</Link>
         </BreadcrumbLink>
@@ -154,7 +154,7 @@ export function AgentsBreadcrumb({
   }
 
   return (
-    <Breadcrumb size="s" aria-label={t('agents.breadcrumbs.agentsAria')}>
+    <Breadcrumb size="s" overflow="collapse" aria-label={t('agents.breadcrumbs.agentsAria')}>
       <BreadcrumbLink asChild>
         <Link to={abilitiesRoute('role')}>{t('agents.breadcrumbs.agents')}</Link>
       </BreadcrumbLink>

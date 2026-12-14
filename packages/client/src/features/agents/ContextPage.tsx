@@ -7,10 +7,8 @@ import {
   AppShellAside,
   Badge,
   Button,
-  Card,
-  Collapsible,
-  CollapsibleContent,
-  CollapsibleTrigger,
+  CollapsibleRow,
+  DisclosureList,
   Divider,
   Empty,
   EmptyActions,
@@ -19,6 +17,8 @@ import {
   EmptyTitle,
   Icon,
   IconButton,
+  Link as InlineLink,
+  ListRecord,
   Menu,
   MenuContent,
   MenuItem,
@@ -31,10 +31,11 @@ import {
   ModalFooter,
   ModalHeader,
   ModalTitle,
+  PageHeader,
   PropertyRow,
+  SectionNavTrigger,
   Select,
   Text,
-  Title,
   Tooltip,
   useToast,
 } from '@docouno/unica';
@@ -42,16 +43,17 @@ import {
   ArrowDown,
   ArrowUp,
   Brain,
-  ChevronRight,
   ExternalLink,
   Eye,
   EyeOff,
+  FolderKanban,
   Layers,
   MoreVertical,
   Pin,
   PinOff,
   Plus,
   Trash2,
+  User,
 } from 'lucide-react';
 import {
   abilityDetailRoute,
@@ -98,15 +100,8 @@ function TokenMeter({
   const { t } = useI18n();
   const pct = Math.min(100, Math.round((tokens / Math.max(1, budget)) * 100));
   return (
-    <div className={styles.tokenMeter}>
-      <span
-        className={styles.meterTrack}
-        role="progressbar"
-        aria-valuenow={pct}
-        aria-valuemin={0}
-        aria-valuemax={100}
-        aria-label={t('agents.context.tokensShort', { tokens })}
-      >
+    <span className={styles.tokenMeter}>
+      <span className={styles.meterTrack} aria-hidden="true">
         <span
           className={styles.meterFill}
           data-layer={layerId}
@@ -115,7 +110,7 @@ function TokenMeter({
         />
       </span>
       <span className={styles.meterValue}>{t('agents.context.tokensShort', { tokens })}</span>
-    </div>
+    </span>
   );
 }
 
@@ -148,36 +143,19 @@ function ContextEntryRow({
 }): ReactElement {
   const { t } = useI18n();
   const navigate = useNavigate();
-  const [open, setOpen] = useState(false);
 
   if (entry.kind === 'pin') {
     const { pin } = entry;
     const href = noteRoute(pin.noteId, effectiveSlug(pin.slug, pin.title));
+    const hasSignals = pin.isFolderPage || pin.space !== activeSpace || pin.trimmed;
     return (
-      <Card
-        variant="outline"
-        size="s"
-        className={styles.entryCard}
+      <CollapsibleRow
         data-trimmed={pin.trimmed ? 'true' : undefined}
         data-testid={`context-pin-${pin.noteId}`}
-      >
-        <Collapsible open={open} onOpenChange={setOpen}>
-          <div className={styles.entryRowHead}>
-            <CollapsibleTrigger asChild>
-              <button type="button" className={styles.entryToggle}>
-                <Icon
-                  icon={ChevronRight}
-                  size="s"
-                  usage="slot"
-                  className={open ? styles.chevronOpen : styles.chevron}
-                />
-                <Text as="span" size="body-s" weight="medium" truncate>
-                  {pin.title}
-                </Text>
-              </button>
-            </CollapsibleTrigger>
-
-            <div className={styles.entryChips}>
+        label={pin.title}
+        signal={
+          hasSignals ? (
+            <span className={styles.entryChips}>
               {pin.isFolderPage && (
                 <Badge size="s" status="neutral">
                   {t('agents.context.folderPageChip')}
@@ -193,233 +171,220 @@ function ContextEntryRow({
                   {t('agents.context.trimmedBadge')}
                 </Badge>
               )}
-            </div>
-
-            <TokenMeter
-              tokens={pin.tokens}
-              budget={budget}
-              layerId={layerId}
-              {...(pin.trimmed ? { trimmed: true } : {})}
-            />
-
-            <div className={styles.entryActions}>
-              <Menu>
-                <MenuTrigger asChild>
-                  <IconButton
-                    size="s"
-                    variant="ghost"
-                    icon={MoreVertical}
-                    aria-label={pin.title}
-                    data-testid={`context-pin-menu-${pin.noteId}`}
-                  />
-                </MenuTrigger>
-                <MenuContent align="end">
+            </span>
+          ) : undefined
+        }
+        meta={
+          <TokenMeter
+            tokens={pin.tokens}
+            budget={budget}
+            layerId={layerId}
+            {...(pin.trimmed ? { trimmed: true } : {})}
+          />
+        }
+        actions={
+          <Menu>
+            <MenuTrigger asChild>
+              <IconButton
+                size="s"
+                variant="ghost"
+                icon={MoreVertical}
+                aria-label={pin.title}
+                data-testid={`context-pin-menu-${pin.noteId}`}
+              />
+            </MenuTrigger>
+            <MenuContent align="end">
+              <MenuItem
+                icon={ExternalLink}
+                onClick={() => {
+                  Promise.resolve(navigate(href)).catch(() => undefined);
+                }}
+              >
+                {t('agents.context.openNote')}
+              </MenuItem>
+              {editable && total > 1 && (
+                <>
+                  <MenuSeparator />
                   <MenuItem
-                    icon={ExternalLink}
-                    onClick={() => {
-                      Promise.resolve(navigate(href)).catch(() => undefined);
-                    }}
+                    icon={ArrowUp}
+                    disabled={index === 0}
+                    onClick={() => onMove(index, index - 1)}
                   >
-                    {t('agents.context.openNote')}
+                    {t('agents.context.moveUpAria')}
                   </MenuItem>
-                  {editable && total > 1 && (
-                    <>
-                      <MenuSeparator />
-                      <MenuItem
-                        icon={ArrowUp}
-                        disabled={index === 0}
-                        onClick={() => onMove(index, index - 1)}
-                      >
-                        {t('agents.context.moveUpAria')}
-                      </MenuItem>
-                      <MenuItem
-                        icon={ArrowDown}
-                        disabled={index === total - 1}
-                        onClick={() => onMove(index, index + 1)}
-                      >
-                        {t('agents.context.moveDownAria')}
-                      </MenuItem>
-                    </>
-                  )}
-                  {editable && (
-                    <>
-                      <MenuSeparator />
-                      <MenuItem icon={PinOff} tone="danger" onClick={onUnpin}>
-                        {t('agents.context.unpin')}
-                      </MenuItem>
-                    </>
-                  )}
-                </MenuContent>
-              </Menu>
-            </div>
+                  <MenuItem
+                    icon={ArrowDown}
+                    disabled={index === total - 1}
+                    onClick={() => onMove(index, index + 1)}
+                  >
+                    {t('agents.context.moveDownAria')}
+                  </MenuItem>
+                </>
+              )}
+              {editable && (
+                <>
+                  <MenuSeparator />
+                  <MenuItem icon={PinOff} tone="danger" onClick={onUnpin}>
+                    {t('agents.context.unpin')}
+                  </MenuItem>
+                </>
+              )}
+            </MenuContent>
+          </Menu>
+        }
+      >
+        <div className={styles.entryBody}>
+          <Text as="p" size="caption-l" color="secondary" className={styles.entryExcerpt}>
+            {pin.excerpt}
+          </Text>
+          <div className={styles.entryMetaRow}>
+            <Text as="span" size="caption-l" color="subtle">
+              {t('agents.context.wordsCount', { count: pin.wordCount })}
+            </Text>
+            {pin.tags.map((tag) => (
+              <Badge key={tag} size="s" status="neutral">
+                #{tag}
+              </Badge>
+            ))}
           </div>
-
-          <CollapsibleContent>
-            <div className={styles.entryBody}>
-              <Text as="p" size="caption-l" color="secondary" className={styles.entryExcerpt}>
-                {pin.excerpt}
-              </Text>
-              <div className={styles.entryMetaRow}>
-                <Text as="span" size="caption-l" color="subtle">
-                  {t('agents.context.wordsCount', { count: pin.wordCount })}
-                </Text>
-                {pin.tags.map((tag) => (
-                  <Badge key={tag} size="s" status="neutral">
-                    #{tag}
-                  </Badge>
-                ))}
-              </div>
-            </div>
-          </CollapsibleContent>
-        </Collapsible>
-      </Card>
+        </div>
+      </CollapsibleRow>
     );
   }
 
   const { set } = entry;
   return (
-    <Card
-      variant="outline"
-      size="s"
-      className={styles.entryCard}
+    <CollapsibleRow
       data-trimmed={set.trimmed ? 'true' : undefined}
       data-testid={`context-set-${set.id}`}
-    >
-      <Collapsible open={open} onOpenChange={setOpen}>
-        <div className={styles.entryRowHead}>
-          <CollapsibleTrigger asChild>
-            <button type="button" className={styles.entryToggle}>
-              <Icon
-                icon={ChevronRight}
-                size="s"
-                usage="slot"
-                className={open ? styles.chevronOpen : styles.chevron}
-              />
-              <Icon icon={Layers} size="s" color="muted" usage="slot" />
-              <Text as="span" size="body-s" weight="medium" truncate>
-                {set.name}
-              </Text>
-            </button>
-          </CollapsibleTrigger>
-
-          <div className={styles.entryChips}>
+      media={<Icon icon={Layers} size="s" color="muted" usage="slot" />}
+      label={set.name}
+      signal={
+        <span className={styles.entryChips}>
+          <Badge size="s" status="neutral">
+            {t('agents.context.setBadge', { count: set.items.length })}
+          </Badge>
+          {set.loadedCount < set.items.length && (
             <Badge size="s" status="neutral">
-              {t('agents.context.setBadge', { count: set.items.length })}
+              {t('agents.context.loadedOfTotal', {
+                loaded: set.loadedCount,
+                total: set.items.length,
+              })}
             </Badge>
-            {set.loadedCount < set.items.length && (
-              <Badge size="s" status="neutral">
-                {t('agents.context.loadedOfTotal', {
-                  loaded: set.loadedCount,
-                  total: set.items.length,
-                })}
-              </Badge>
-            )}
-            {set.trimmed && (
-              <Badge size="s" status="warning">
-                {t('agents.context.trimmedBadge')}
-              </Badge>
-            )}
-          </div>
-
-          <TokenMeter
-            tokens={set.tokens}
-            budget={budget}
-            layerId={layerId}
-            {...(set.trimmed ? { trimmed: true } : {})}
-          />
-
-          {editable && (
-            <div className={styles.entryActions}>
-              <Menu>
-                <MenuTrigger asChild>
-                  <IconButton
-                    size="s"
-                    variant="ghost"
-                    icon={MoreVertical}
-                    aria-label={set.name}
-                    data-testid={`context-set-menu-${set.id}`}
-                  />
-                </MenuTrigger>
-                <MenuContent align="end">
-                  <MenuItem icon={Plus} onClick={() => onOpenAddNotes(set.id, set.name)}>
-                    {t('agents.context.addNotesToSet')}
-                  </MenuItem>
-                  {total > 1 && (
-                    <>
-                      <MenuSeparator />
-                      <MenuItem
-                        icon={ArrowUp}
-                        disabled={index === 0}
-                        onClick={() => onMove(index, index - 1)}
-                      >
-                        {t('agents.context.moveUpAria')}
-                      </MenuItem>
-                      <MenuItem
-                        icon={ArrowDown}
-                        disabled={index === total - 1}
-                        onClick={() => onMove(index, index + 1)}
-                      >
-                        {t('agents.context.moveDownAria')}
-                      </MenuItem>
-                    </>
-                  )}
+          )}
+          {set.trimmed && (
+            <Badge size="s" status="warning">
+              {t('agents.context.trimmedBadge')}
+            </Badge>
+          )}
+        </span>
+      }
+      meta={
+        <TokenMeter
+          tokens={set.tokens}
+          budget={budget}
+          layerId={layerId}
+          {...(set.trimmed ? { trimmed: true } : {})}
+        />
+      }
+      actions={
+        editable ? (
+          <Menu>
+            <MenuTrigger asChild>
+              <IconButton
+                size="s"
+                variant="ghost"
+                icon={MoreVertical}
+                aria-label={set.name}
+                data-testid={`context-set-menu-${set.id}`}
+              />
+            </MenuTrigger>
+            <MenuContent align="end">
+              <MenuItem icon={Plus} onClick={() => onOpenAddNotes(set.id, set.name)}>
+                {t('agents.context.addNotesToSet')}
+              </MenuItem>
+              {total > 1 && (
+                <>
                   <MenuSeparator />
-                  <MenuItem icon={PinOff} onClick={onUnpin}>
-                    {t('agents.context.unpin')}
+                  <MenuItem
+                    icon={ArrowUp}
+                    disabled={index === 0}
+                    onClick={() => onMove(index, index - 1)}
+                  >
+                    {t('agents.context.moveUpAria')}
                   </MenuItem>
                   <MenuItem
-                    icon={Trash2}
-                    tone="danger"
-                    onClick={() => onRequestDeleteSet(set.id, set.name)}
+                    icon={ArrowDown}
+                    disabled={index === total - 1}
+                    onClick={() => onMove(index, index + 1)}
                   >
-                    {t('agents.context.deleteSet')}
+                    {t('agents.context.moveDownAria')}
                   </MenuItem>
-                </MenuContent>
-              </Menu>
-            </div>
-          )}
-        </div>
-
-        <CollapsibleContent>
-          <div className={styles.setItems}>
-            {set.items.map((item) => (
-              <div key={item.noteId} className={styles.setItemRow}>
-                {item.available ? (
-                  <Link
-                    to={noteRoute(item.noteId, effectiveSlug(item.slug, item.title))}
-                    className={styles.setItemLink}
-                  >
-                    {item.title}
-                  </Link>
+                </>
+              )}
+              <MenuSeparator />
+              <MenuItem icon={PinOff} onClick={onUnpin}>
+                {t('agents.context.unpin')}
+              </MenuItem>
+              <MenuItem
+                icon={Trash2}
+                tone="danger"
+                onClick={() => onRequestDeleteSet(set.id, set.name)}
+              >
+                {t('agents.context.deleteSet')}
+              </MenuItem>
+            </MenuContent>
+          </Menu>
+        ) : undefined
+      }
+    >
+      {set.items.length > 0 ? (
+        <DisclosureList aria-label={set.name}>
+          {set.items.map((item) => (
+            <ListRecord
+              key={item.noteId}
+              label={
+                item.available ? (
+                  <InlineLink asChild size="inherit" tone="inherit" underline="hover">
+                    <Link to={noteRoute(item.noteId, effectiveSlug(item.slug, item.title))}>
+                      {item.title}
+                    </Link>
+                  </InlineLink>
                 ) : (
                   <Text as="span" size="caption-l" color="subtle">
                     {item.title}
                   </Text>
-                )}
-                <div className={styles.setItemMeta}>
-                  {item.available && (
-                    <span className={styles.meterValue}>
-                      {t('agents.context.tokensShort', { tokens: item.tokens })}
-                    </span>
-                  )}
-                  {editable && (
-                    <Tooltip label={t('agents.context.removeFromSet')}>
-                      <IconButton
-                        size="s"
-                        variant="ghost"
-                        icon={PinOff}
-                        aria-label={t('agents.context.removeFromSet')}
-                        onClick={() => onRemoveFromSet(set.id, item.noteId)}
-                      />
-                    </Tooltip>
-                  )}
-                </div>
-              </div>
-            ))}
-          </div>
-        </CollapsibleContent>
-      </Collapsible>
-    </Card>
+                )
+              }
+              meta={
+                item.available
+                  ? t('agents.context.tokensShort', { tokens: item.tokens })
+                  : undefined
+              }
+              actions={
+                editable ? (
+                  <Tooltip label={t('agents.context.removeFromSet')}>
+                    <IconButton
+                      size="s"
+                      variant="ghost"
+                      icon={PinOff}
+                      aria-label={t('agents.context.removeFromSet')}
+                      onClick={() => onRemoveFromSet(set.id, item.noteId)}
+                    />
+                  </Tooltip>
+                ) : undefined
+              }
+            />
+          ))}
+        </DisclosureList>
+      ) : (
+        <div className={styles.entryBody}>
+          <Text as="p" size="caption-l" color="subtle" className={styles.entryExcerpt}>
+            {t('agents.context.emptyPinsTitle')}
+          </Text>
+        </div>
+      )}
+    </CollapsibleRow>
   );
 }
 
@@ -439,35 +404,19 @@ function MemoryRow({
   const { bcp47, t } = useI18n();
   const port = useDataPort();
   const navigate = useNavigate();
-  const [open, setOpen] = useState(false);
   const href = memoryNoteRoute(memory.id, memory.slug, scope);
+  const hasSignals = memory.muted || memory.trimmed;
 
   return (
-    <Card
-      variant="outline"
-      size="s"
-      className={styles.entryCard}
+    <CollapsibleRow
+      className={memory.muted ? styles.mutedRow : undefined}
       data-muted={memory.muted ? 'true' : undefined}
       data-testid={`context-memory-${memory.id}`}
-    >
-      <Collapsible open={open} onOpenChange={setOpen}>
-        <div className={styles.entryRowHead}>
-          <CollapsibleTrigger asChild>
-            <button type="button" className={styles.entryToggle}>
-              <Icon
-                icon={ChevronRight}
-                size="s"
-                usage="slot"
-                className={open ? styles.chevronOpen : styles.chevron}
-              />
-              <Icon icon={Brain} size="s" color="muted" usage="slot" />
-              <Text as="span" size="body-s" weight="medium" truncate>
-                {memory.category}
-              </Text>
-            </button>
-          </CollapsibleTrigger>
-
-          <div className={styles.entryChips}>
+      media={<Icon icon={Brain} size="s" color="muted" usage="slot" />}
+      label={memory.category}
+      signal={
+        hasSignals ? (
+          <span className={styles.entryChips}>
             {memory.muted && (
               <Badge size="s" status="neutral">
                 {t('agents.context.mutedBadge')}
@@ -478,64 +427,57 @@ function MemoryRow({
                 {t('agents.context.trimmedBadge')}
               </Badge>
             )}
-          </div>
-
-          <TokenMeter
-            tokens={memory.tokens}
-            budget={budget}
-            layerId={layerId}
-            {...(memory.trimmed && !memory.muted ? { trimmed: true } : {})}
-          />
-
-          <div className={styles.entryActions}>
-            <Menu>
-              <MenuTrigger asChild>
-                <IconButton
-                  size="s"
-                  variant="ghost"
-                  icon={MoreVertical}
-                  aria-label={memory.title}
-                />
-              </MenuTrigger>
-              <MenuContent align="end">
-                <MenuItem
-                  icon={ExternalLink}
-                  onClick={() => {
-                    Promise.resolve(navigate(href)).catch(() => undefined);
-                  }}
-                >
-                  {t('agents.context.openNote')}
-                </MenuItem>
-                <MenuItem
-                  icon={memory.muted ? Eye : EyeOff}
-                  onClick={onToggleMuted}
-                  data-testid={`context-memory-mute-${memory.id}`}
-                >
-                  {memory.muted ? t('agents.context.unmuteMemory') : t('agents.context.muteMemory')}
-                </MenuItem>
-              </MenuContent>
-            </Menu>
-          </div>
+          </span>
+        ) : undefined
+      }
+      meta={
+        <TokenMeter
+          tokens={memory.tokens}
+          budget={budget}
+          layerId={layerId}
+          {...(memory.trimmed && !memory.muted ? { trimmed: true } : {})}
+        />
+      }
+      actions={
+        <Menu>
+          <MenuTrigger asChild>
+            <IconButton size="s" variant="ghost" icon={MoreVertical} aria-label={memory.title} />
+          </MenuTrigger>
+          <MenuContent align="end">
+            <MenuItem
+              icon={ExternalLink}
+              onClick={() => {
+                Promise.resolve(navigate(href)).catch(() => undefined);
+              }}
+            >
+              {t('agents.context.openNote')}
+            </MenuItem>
+            <MenuItem
+              icon={memory.muted ? Eye : EyeOff}
+              onClick={onToggleMuted}
+              data-testid={`context-memory-mute-${memory.id}`}
+            >
+              {memory.muted ? t('agents.context.unmuteMemory') : t('agents.context.muteMemory')}
+            </MenuItem>
+          </MenuContent>
+        </Menu>
+      }
+    >
+      <div className={styles.entryBody}>
+        <Text as="p" size="caption-l" color="secondary" className={styles.entryExcerpt}>
+          {memory.summary}
+        </Text>
+        <div className={styles.entryMetaRow}>
+          <Text as="span" size="caption-l" color="subtle">
+            {t('agents.context.recordedBy', { author: memory.recordedBy })} ·{' '}
+            {formatCompactDate(memory.updatedAt, bcp47, port.nowMs())}
+          </Text>
+          <InlineLink asChild size="caption-l" underline="hover">
+            <Link to={href}>{t('agents.context.openNote')}</Link>
+          </InlineLink>
         </div>
-
-        <CollapsibleContent>
-          <div className={styles.entryBody}>
-            <Text as="p" size="caption-l" color="secondary" className={styles.entryExcerpt}>
-              {memory.summary}
-            </Text>
-            <div className={styles.entryMetaRow}>
-              <Text as="span" size="caption-l" color="subtle">
-                {t('agents.context.recordedBy', { author: memory.recordedBy })} ·{' '}
-                {formatCompactDate(memory.updatedAt, bcp47, port.nowMs())}
-              </Text>
-              <Link to={href} className={styles.inlineLink}>
-                {t('agents.context.openNote')}
-              </Link>
-            </div>
-          </div>
-        </CollapsibleContent>
-      </Collapsible>
-    </Card>
+      </div>
+    </CollapsibleRow>
   );
 }
 
@@ -631,66 +573,77 @@ export function ContextPage({ scope }: { readonly scope: string }): ReactElement
   return (
     <AgentsLayout>
       <div className={styles.page} data-testid={`context-page-${scope}`}>
-        <div className={styles.pageHead}>
-          <div className={styles.pageHeadCopy}>
-            <Title as="h1" size="heading-l">
-              {t('agents.context.title')}
-            </Title>
-            <Text as="p" size="body-s" color="secondary">
-              {t('agents.context.subtitle')}
-            </Text>
-          </div>
+        <SectionNavTrigger
+          compactOnly
+          label={t('agents.nav.context')}
+          closeLabel={t('common.actions.close')}
+        >
+          <Icon
+            icon={scope === 'personal' ? User : FolderKanban}
+            usage="slot"
+            size="s"
+            color="muted"
+          />
+          <span>
+            {scope === 'personal' ? t('agents.nav.personal') : (snapshot.projectName ?? scope)}
+          </span>
+        </SectionNavTrigger>
 
-          <div className={styles.roleSelectWrap}>
-            <Text as="span" size="caption-l" color="muted">
-              {t('agents.context.effectiveRole')}
-            </Text>
-            <Select
-              size="s"
-              width="auto"
-              aria-label={t('agents.context.effectiveRole')}
-              value={snapshot.effectiveRole?.locator ?? BASE_ROLE_VALUE}
-              onValueChange={(next) => handleRoleChange(next ?? BASE_ROLE_VALUE)}
-              data-testid="context-role-select"
-              options={[
-                { value: BASE_ROLE_VALUE, label: t('agents.context.baseContext') },
-                ...(projectRoles.length > 0
-                  ? [
-                      {
-                        label: t('agents.context.roleGroupProject'),
-                        options: projectRoles.map(({ role }) => ({
-                          value: role.locator,
-                          label: role.title,
-                        })),
-                      },
-                    ]
-                  : []),
-                ...(spaceRoles.length > 0
-                  ? [
-                      {
-                        label: t('agents.context.roleGroupSpace'),
-                        options: spaceRoles.map(({ role }) => ({
-                          value: role.locator,
-                          label: role.title,
-                        })),
-                      },
-                    ]
-                  : []),
-                ...(personalRoles.length > 0
-                  ? [
-                      {
-                        label: t('agents.context.roleGroupPersonal'),
-                        options: personalRoles.map(({ role }) => ({
-                          value: role.locator,
-                          label: role.title,
-                        })),
-                      },
-                    ]
-                  : []),
-              ]}
-            />
-          </div>
-        </div>
+        <PageHeader
+          title={t('agents.context.title')}
+          description={t('agents.context.subtitle')}
+          actions={
+            <div className={styles.roleSelectWrap}>
+              <Text as="span" size="caption-l" color="muted">
+                {t('agents.context.effectiveRole')}
+              </Text>
+              <Select
+                size="s"
+                width="auto"
+                aria-label={t('agents.context.effectiveRole')}
+                value={snapshot.effectiveRole?.locator ?? BASE_ROLE_VALUE}
+                onValueChange={(next) => handleRoleChange(next ?? BASE_ROLE_VALUE)}
+                data-testid="context-role-select"
+                options={[
+                  { value: BASE_ROLE_VALUE, label: t('agents.context.baseContext') },
+                  ...(projectRoles.length > 0
+                    ? [
+                        {
+                          label: t('agents.context.roleGroupProject'),
+                          options: projectRoles.map(({ role }) => ({
+                            value: role.locator,
+                            label: role.title,
+                          })),
+                        },
+                      ]
+                    : []),
+                  ...(spaceRoles.length > 0
+                    ? [
+                        {
+                          label: t('agents.context.roleGroupSpace'),
+                          options: spaceRoles.map(({ role }) => ({
+                            value: role.locator,
+                            label: role.title,
+                          })),
+                        },
+                      ]
+                    : []),
+                  ...(personalRoles.length > 0
+                    ? [
+                        {
+                          label: t('agents.context.roleGroupPersonal'),
+                          options: personalRoles.map(({ role }) => ({
+                            value: role.locator,
+                            label: role.title,
+                          })),
+                        },
+                      ]
+                    : []),
+                ]}
+              />
+            </div>
+          }
+        />
 
         {/* Budget bar + clickable layer tabs */}
         <div className={styles.budgetCard} data-testid="context-budget-bar">
@@ -843,7 +796,7 @@ export function ContextPage({ scope }: { readonly scope: string }): ReactElement
                 )}
               </Empty>
             ) : (
-              <div className={styles.entryList}>
+              <DisclosureList branches aria-label={t('agents.context.pinnedHeading')} alignActions>
                 {activeLayer.entries.map((entry, idx) => (
                   <ContextEntryRow
                     key={entry.kind === 'pin' ? entry.pin.id : entry.set.id}
@@ -873,7 +826,7 @@ export function ContextPage({ scope }: { readonly scope: string }): ReactElement
                     }
                   />
                 ))}
-              </div>
+              </DisclosureList>
             )}
           </section>
 
@@ -909,7 +862,7 @@ export function ContextPage({ scope }: { readonly scope: string }): ReactElement
                     {t('agents.context.emptyMemory')}
                   </Text>
                 ) : (
-                  <div className={styles.entryList}>
+                  <DisclosureList aria-label={t('agents.context.memoryHeading')} alignActions>
                     {activeLayer.memories.map((memory) => (
                       <MemoryRow
                         key={memory.id}
@@ -931,7 +884,7 @@ export function ContextPage({ scope }: { readonly scope: string }): ReactElement
                         }}
                       />
                     ))}
-                  </div>
+                  </DisclosureList>
                 )}
               </section>
             </>

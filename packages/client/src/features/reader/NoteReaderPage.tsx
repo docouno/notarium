@@ -8,6 +8,7 @@ import {
   EmptyDescription,
   EmptyMedia,
   EmptyTitle,
+  Tag,
   Text,
   Title,
   useToast,
@@ -254,15 +255,11 @@ export function NoteReaderPage(): ReactElement {
           )}
 
           {note.tags.map((tag) => (
-            <Link
-              key={tag}
-              to={`${feedRoute(note.space)}?tag=${encodeURIComponent(tag.toLowerCase())}`}
-              className={styles.tagLink}
-            >
-              <Badge size="s" status="neutral">
+            <Tag key={tag} size="s" asChild textValue={`#${tag}`}>
+              <Link to={`${feedRoute(note.space)}?tag=${encodeURIComponent(tag.toLowerCase())}`}>
                 #{tag}
-              </Badge>
-            </Link>
+              </Link>
+            </Tag>
           ))}
         </div>
       </header>

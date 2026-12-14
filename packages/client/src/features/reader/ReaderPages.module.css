@@ -50,16 +50,6 @@
   gap: var(--space-8);
 }
 
-.tagLink {
-  text-decoration: none;
-  border-radius: var(--radius-xs);
-}
-
-.tagLink:focus-visible {
-  outline: 2px solid var(--focus-ring-color);
-  outline-offset: 2px;
-}
-
 .noteMetaRow {
   display: flex;
   align-items: center;
@@ -78,23 +68,4 @@
   border: 1px dashed var(--border-subtle);
   border-radius: var(--surface-s-radius);
   background: var(--bg-surface-subtle);
-}
-
-.deletedSourcePre {
-  margin: 0;
-  padding: var(--space-16);
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--surface-s-radius);
-  background: var(--bg-aside);
-  color: var(--fg-secondary);
-  font-family: var(--font-family-mono);
-  font-size: var(--text-size-caption-l);
-  line-height: 1.5;
-  overflow-x: auto;
-  white-space: pre-wrap;
-}
-
-.deletedSourcePre:focus-visible {
-  outline: 2px solid var(--focus-ring-color);
-  outline-offset: -2px;
 }

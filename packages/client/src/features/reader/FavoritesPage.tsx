@@ -21,6 +21,7 @@ import {
   ListItemMedia,
   ListItemMeta,
   ListItemTitle,
+  PageHeader,
   Text,
   Tooltip,
   useToast,
@@ -30,7 +31,6 @@ import { effectiveSlug, noteRoute } from '../../app/routePaths.js';
 import { useDataPort } from '../../data/ports.js';
 import { formatTimeAgo, useI18n } from '../../i18n/index.js';
 import { useWorkspace } from '../../shell/WorkspaceContext.js';
-import { PageHeader } from '../../widgets/PageHeader/PageHeader.js';
 import styles from './ReaderPages.module.css';
 
 export function FavoritesPage(): ReactElement {
@@ -57,7 +57,7 @@ export function FavoritesPage(): ReactElement {
   return (
     <div className={styles.page} data-testid="favorites-page">
       <PageHeader
-        icon={Star}
+        mark={<Icon icon={Star} usage="slot" size="l" color="muted" />}
         title={t('reader.favorites.title')}
         description={t('reader.favorites.description', { space: activeSpace.name })}
       />

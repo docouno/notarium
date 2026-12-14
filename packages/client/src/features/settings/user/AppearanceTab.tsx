@@ -1,12 +1,21 @@
 import { useMemo, type ReactElement } from 'react';
-import { Code, SegmentedControl, Select, SettingsRow, type ThemePreset } from '@docouno/unica';
+import {
+  Code,
+  PageHeader,
+  SectionNavTrigger,
+  SegmentedControl,
+  Select,
+  SettingsGroup,
+  SettingsRow,
+  SettingsSection,
+  type ThemePreset,
+} from '@docouno/unica';
 import { Code2, Moon, Sun, Type } from 'lucide-react';
 import { useNotariumTheme } from '../../../app/themeContext.js';
 import { useDataPort } from '../../../data/ports.js';
 import type { EditorMode } from '../../../data/types.js';
 import { isAppLocale, RichText, SUPPORTED_LOCALES, useI18n } from '../../../i18n/index.js';
 import { useWorkspace } from '../../../shell/WorkspaceContext.js';
-import { SettingsPageColumn, SettingsRowSlot, SettingsSection } from '../SettingsPrimitives.js';
 import styles from '../SettingsTabs.module.css';
 
 type ThemeFamily = 'soft' | 'frost';
@@ -115,162 +124,170 @@ export function AppearanceTab(): ReactElement {
   }
 
   return (
-    <SettingsPageColumn
-      title={t('settings.appearance.title')}
-      description={t('settings.appearance.description')}
-      testId="settings-appearance"
-    >
-      <SettingsSection
-        title={t('settings.appearance.themeSection')}
-        description={t('settings.appearance.themeDescription')}
-      >
-        <SettingsRowSlot>
-          <SettingsRow
-            label={t('settings.appearance.presetFamily')}
-            description={t('settings.appearance.presetFamilyDescription')}
+    <div className={styles.column} data-testid="settings-appearance">
+      <PageHeader
+        title={
+          <SectionNavTrigger
+            label={t('shell.breadcrumbs.settings')}
+            closeLabel={t('common.actions.close')}
           >
-            <SegmentedControl
-              aria-label={t('settings.appearance.presetFamilyAria')}
-              size="s"
-              value={family}
-              onValueChange={setFamily}
-              items={familyOptions}
-              data-testid="appearance-family"
-            />
-          </SettingsRow>
-        </SettingsRowSlot>
+            {t('settings.appearance.title')}
+          </SectionNavTrigger>
+        }
+        description={t('settings.appearance.description')}
+      />
 
-        <SettingsRowSlot>
-          <SettingsRow
-            label={t('settings.appearance.colorMode')}
-            description={t('settings.appearance.colorModeDescription')}
-          >
-            <SegmentedControl
-              aria-label={t('settings.appearance.colorModeAria')}
-              size="s"
-              value={polarity}
-              onValueChange={setPolarity}
-              items={polarityOptions}
-              data-testid="appearance-polarity"
-            />
-          </SettingsRow>
-        </SettingsRowSlot>
-      </SettingsSection>
-
-      <SettingsSection
-        title={t('settings.appearance.languageSection')}
-        description={t('settings.appearance.languageDescription')}
-      >
-        <SettingsRowSlot>
-          <SettingsRow
-            label={t('settings.appearance.interfaceLanguage')}
-            description={t('settings.appearance.interfaceLanguageDescription')}
-          >
-            <SegmentedControl
-              aria-label={t('settings.appearance.interfaceLanguageAria')}
-              size="s"
-              value={locale}
-              onValueChange={(next) => {
-                if (isAppLocale(next)) {
-                  setLocale(next);
-                }
-              }}
-              items={languageOptions}
-              data-testid="appearance-language"
-            />
-          </SettingsRow>
-        </SettingsRowSlot>
-      </SettingsSection>
-
-      <SettingsSection
-        title={t('settings.appearance.readingSection')}
-        description={t('settings.appearance.readingDescription')}
-      >
-        <SettingsRowSlot>
-          <SettingsRow
-            label={t('settings.appearance.readingSize')}
-            description={t('settings.appearance.readingSizeDescription')}
-          >
-            <SegmentedControl
-              aria-label={t('settings.appearance.readingSizeAria')}
-              size="s"
-              value={prefs.readingSize}
-              onValueChange={(next) => {
-                if (next === 's' || next === 'm' || next === 'l' || next === 'xl') {
-                  port.updatePreferences({ readingSize: next });
-                }
-              }}
-              items={readingSizeOptions}
-            />
-          </SettingsRow>
-        </SettingsRowSlot>
-
-        <SettingsRowSlot>
-          <SettingsRow
-            label={t('settings.appearance.readingFont')}
-            description={t('settings.appearance.readingFontDescription')}
-          >
-            <div className={styles.inlineControl}>
-              <Select
+      <div className={styles.sections}>
+        <SettingsSection
+          title={t('settings.appearance.themeSection')}
+          description={t('settings.appearance.themeDescription')}
+        >
+          <SettingsGroup>
+            <SettingsRow
+              label={t('settings.appearance.presetFamily')}
+              description={t('settings.appearance.presetFamilyDescription')}
+            >
+              <SegmentedControl
+                aria-label={t('settings.appearance.presetFamilyAria')}
                 size="s"
-                aria-label={t('settings.appearance.readingFontAria')}
-                className={styles.selectWidth}
-                value={prefs.readingFont}
-                onValueChange={(value) => {
-                  if (
-                    value === 'inter' ||
-                    value === 'system' ||
-                    value === 'serif' ||
-                    value === 'mono'
-                  ) {
-                    port.updatePreferences({ readingFont: value });
+                value={family}
+                onValueChange={setFamily}
+                items={familyOptions}
+                data-testid="appearance-family"
+              />
+            </SettingsRow>
+
+            <SettingsRow
+              label={t('settings.appearance.colorMode')}
+              description={t('settings.appearance.colorModeDescription')}
+            >
+              <SegmentedControl
+                aria-label={t('settings.appearance.colorModeAria')}
+                size="s"
+                value={polarity}
+                onValueChange={setPolarity}
+                items={polarityOptions}
+                data-testid="appearance-polarity"
+              />
+            </SettingsRow>
+          </SettingsGroup>
+        </SettingsSection>
+
+        <SettingsSection
+          title={t('settings.appearance.languageSection')}
+          description={t('settings.appearance.languageDescription')}
+        >
+          <SettingsGroup>
+            <SettingsRow
+              label={t('settings.appearance.interfaceLanguage')}
+              description={t('settings.appearance.interfaceLanguageDescription')}
+            >
+              <SegmentedControl
+                aria-label={t('settings.appearance.interfaceLanguageAria')}
+                size="s"
+                value={locale}
+                onValueChange={(next) => {
+                  if (isAppLocale(next)) {
+                    setLocale(next);
                   }
                 }}
-                options={readingFontOptions}
-                data-testid="reading-font-select"
+                items={languageOptions}
+                data-testid="appearance-language"
               />
-            </div>
-          </SettingsRow>
-          <div
-            className={`${styles.previewBox} ${styles.previewProse}`}
-            data-font={prefs.readingFont}
-            data-size={prefs.readingSize}
-            aria-hidden="true"
-          >
-            <p className={styles.previewHeading}>{t('settings.appearance.previewHeading')}</p>
-            <p className={styles.previewBody}>
-              <RichText
-                template={t('settings.appearance.previewBody')}
-                components={PREVIEW_RENDERERS}
-              />
-            </p>
-          </div>
-        </SettingsRowSlot>
-      </SettingsSection>
+            </SettingsRow>
+          </SettingsGroup>
+        </SettingsSection>
 
-      <SettingsSection
-        title={t('settings.appearance.editorSection')}
-        description={t('settings.appearance.editorDescription')}
-      >
-        <SettingsRowSlot>
-          <SettingsRow
-            label={t('settings.appearance.editorMode')}
-            description={editorModeDescription[prefs.editorMode]}
-          >
-            <SegmentedControl
-              aria-label={t('settings.appearance.editorModeAria')}
-              size="s"
-              value={prefs.editorMode}
-              onValueChange={(next) => {
-                if (next === 'source' || next === 'wysiwym') {
-                  port.updatePreferences({ editorMode: next });
-                }
-              }}
-              items={editorModeOptions}
-            />
-          </SettingsRow>
-        </SettingsRowSlot>
-      </SettingsSection>
-    </SettingsPageColumn>
+        <SettingsSection
+          title={t('settings.appearance.readingSection')}
+          description={t('settings.appearance.readingDescription')}
+        >
+          <SettingsGroup>
+            <SettingsRow
+              label={t('settings.appearance.readingSize')}
+              description={t('settings.appearance.readingSizeDescription')}
+            >
+              <SegmentedControl
+                aria-label={t('settings.appearance.readingSizeAria')}
+                size="s"
+                value={prefs.readingSize}
+                onValueChange={(next) => {
+                  if (next === 's' || next === 'm' || next === 'l' || next === 'xl') {
+                    port.updatePreferences({ readingSize: next });
+                  }
+                }}
+                items={readingSizeOptions}
+              />
+            </SettingsRow>
+
+            <div>
+              <SettingsRow
+                label={t('settings.appearance.readingFont')}
+                description={t('settings.appearance.readingFontDescription')}
+              >
+                <div className={styles.inlineControl}>
+                  <Select
+                    size="s"
+                    aria-label={t('settings.appearance.readingFontAria')}
+                    className={styles.selectWidth}
+                    value={prefs.readingFont}
+                    onValueChange={(value) => {
+                      if (
+                        value === 'inter' ||
+                        value === 'system' ||
+                        value === 'serif' ||
+                        value === 'mono'
+                      ) {
+                        port.updatePreferences({ readingFont: value });
+                      }
+                    }}
+                    options={readingFontOptions}
+                    data-testid="reading-font-select"
+                  />
+                </div>
+              </SettingsRow>
+              <div
+                className={`${styles.previewBox} ${styles.previewProse}`}
+                data-font={prefs.readingFont}
+                data-size={prefs.readingSize}
+                aria-hidden="true"
+              >
+                <p className={styles.previewHeading}>{t('settings.appearance.previewHeading')}</p>
+                <p className={styles.previewBody}>
+                  <RichText
+                    template={t('settings.appearance.previewBody')}
+                    components={PREVIEW_RENDERERS}
+                  />
+                </p>
+              </div>
+            </div>
+          </SettingsGroup>
+        </SettingsSection>
+
+        <SettingsSection
+          title={t('settings.appearance.editorSection')}
+          description={t('settings.appearance.editorDescription')}
+        >
+          <SettingsGroup>
+            <SettingsRow
+              label={t('settings.appearance.editorMode')}
+              description={editorModeDescription[prefs.editorMode]}
+            >
+              <SegmentedControl
+                aria-label={t('settings.appearance.editorModeAria')}
+                size="s"
+                value={prefs.editorMode}
+                onValueChange={(next) => {
+                  if (next === 'source' || next === 'wysiwym') {
+                    port.updatePreferences({ editorMode: next });
+                  }
+                }}
+                items={editorModeOptions}
+              />
+            </SettingsRow>
+          </SettingsGroup>
+        </SettingsSection>
+      </div>
+    </div>
   );
 }

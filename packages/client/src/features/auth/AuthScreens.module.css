@@ -1,32 +1,23 @@
 .viewport {
   inline-size: 100%;
+  background: var(--bg-canvas);
+}
+
+.viewportWithPreview {
+  inline-size: 100%;
   min-block-size: 100dvh;
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: var(--space-24);
-  padding: var(--space-24);
+  gap: var(--space-16);
+  padding: var(--space-16);
   background: var(--bg-canvas);
 }
 
-.card {
-  inline-size: 100%;
-  max-inline-size: 380px;
-}
-
-.cardInner {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-16);
-}
-
-.header {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: var(--space-8);
-  text-align: center;
+.shellWithPreview {
+  min-block-size: 0;
+  padding: 0;
 }
 
 .markWrap {

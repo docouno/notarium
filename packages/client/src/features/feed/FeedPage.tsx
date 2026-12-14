@@ -6,6 +6,8 @@ import {
   EmptyDescription,
   EmptyMedia,
   EmptyTitle,
+  Icon,
+  PageHeader,
   Popover,
   PopoverContent,
   PopoverTrigger,
@@ -24,7 +26,6 @@ import {
 import type { FeedGroup, FeedSort, FeedViewMode } from '../../data/types.js';
 import { useI18n } from '../../i18n/index.js';
 import { useWorkspace } from '../../shell/WorkspaceContext.js';
-import { PageHeader } from '../../widgets/PageHeader/PageHeader.js';
 import { useFeedState } from './feedContext.js';
 import { FeedGrid } from './FeedGrid.js';
 import { FeedTimeline } from './FeedTimeline.js';
@@ -209,7 +210,7 @@ export function FeedPage(): ReactElement {
           {t('feed.controls.options')}
         </Button>
       </PopoverTrigger>
-      <PopoverContent size="m" align="end" aria-label={t('feed.controls.optionsAria')}>
+      <PopoverContent size="m" width="auto" align="end" aria-label={t('feed.controls.optionsAria')}>
         <div className={styles.compactPopoverBody}>
           <div className={styles.compactRow}>
             <Text as="span" size="caption-l" color="muted">
@@ -254,8 +255,9 @@ export function FeedPage(): ReactElement {
   return (
     <div className={styles.page} data-testid="feed-page">
       <PageHeader
-        headerRef={headerRef}
-        icon={Layers}
+        ref={headerRef}
+        tabIndex={-1}
+        mark={<Icon icon={Layers} usage="slot" size="l" color="muted" />}
         title={t('feed.title')}
         actions={headerControls}
       />

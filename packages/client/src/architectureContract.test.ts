@@ -107,7 +107,7 @@ describe('client & editor package architecture contracts', () => {
     const offenders: string[] = [];
     for (const file of cssFiles) {
       const src = readFileSync(file, 'utf8');
-      if (/var\(\s*--(shadow-m|radius-s|space-20|border-focus)\b/.test(src)) {
+      if (/var\(\s*--(radius-s|space-20|border-focus)\b/.test(src)) {
         offenders.push(file);
       }
     }

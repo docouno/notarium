@@ -12,8 +12,12 @@ import {
   ModalFooter,
   ModalHeader,
   ModalTitle,
+  PageHeader,
+  SectionNavTrigger,
   Select,
+  SettingsGroup,
   SettingsRow,
+  SettingsSection,
   Switch,
   Table,
   TableBody,
@@ -30,7 +34,6 @@ import { useDataPort } from '../../../data/ports.js';
 import type { ModelProviderConfig } from '../../../data/types.js';
 import { useI18n } from '../../../i18n/index.js';
 import { useWorkspace } from '../../../shell/WorkspaceContext.js';
-import { SettingsPageColumn, SettingsRowSlot, SettingsSection } from '../SettingsPrimitives.js';
 import styles from '../SettingsTabs.module.css';
 
 const CHAT_MODEL_OPTIONS = [
@@ -79,138 +82,145 @@ export function ProvidersTab(): ReactElement {
   }
 
   return (
-    <SettingsPageColumn
-      title={t('settings.providers.title')}
-      description={t('settings.providers.description')}
-      testId="settings-providers"
-    >
-      <SettingsSection
-        title={t('settings.providers.section')}
-        description={t('settings.providers.sectionDescription')}
-        variant="plain"
-      >
-        <TableContainer aria-label={t('settings.providers.tableAria')}>
-          <Table size="m" aria-label={t('settings.providers.tableAria')}>
-            <TableHeader>
-              <TableRow>
-                <TableHead scope="col">{t('settings.providers.colProvider')}</TableHead>
-                <TableHead scope="col">{t('settings.providers.colDefaultModel')}</TableHead>
-                <TableHead scope="col">{t('settings.providers.colStatus')}</TableHead>
-                <TableHead scope="col" align="end">
-                  {t('settings.providers.colEnabled')}
-                </TableHead>
-                <TableHead scope="col" align="end">
-                  {t('settings.providers.colCredentials')}
-                </TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {snapshot.providers.map((provider) => (
-                <TableRow key={provider.id}>
-                  <TableCell>
-                    <div className={styles.cellMain}>
-                      <Text as="span" size="body-s" weight="medium" color="primary">
-                        {provider.name}
-                      </Text>
-                      <Text as="span" size="caption-l" color="muted">
-                        {provider.kind === 'local'
-                          ? t('settings.providers.kindLocal')
-                          : t('settings.providers.kindCloud')}
-                      </Text>
-                    </div>
-                  </TableCell>
-                  <TableCell>
-                    <Text as="span" size="caption-l" color="secondary">
-                      {provider.defaultModel}
-                    </Text>
-                  </TableCell>
-                  <TableCell>
-                    <Badge
-                      size="s"
-                      status={provider.configured ? 'success' : 'neutral'}
-                      dot={provider.configured}
-                    >
-                      {provider.configured
-                        ? t('common.status.configured')
-                        : t('common.status.notSet')}
-                    </Badge>
-                  </TableCell>
-                  <TableCell align="end">
-                    <Switch
-                      size="s"
-                      checked={provider.enabled}
-                      disabled={!provider.configured}
-                      aria-label={t('settings.providers.enableAria', { name: provider.name })}
-                      onCheckedChange={(checked) => port.toggleProvider(provider.id, checked)}
-                    />
-                  </TableCell>
-                  <TableCell align="end">
-                    <Button
-                      size="s"
-                      variant="ghost"
-                      tone="neutral"
-                      onClick={() => openConfigure(provider)}
-                    >
-                      {provider.configured
-                        ? t('common.actions.edit')
-                        : t('common.actions.configure')}
-                    </Button>
-                  </TableCell>
+    <div className={styles.column} data-testid="settings-providers">
+      <PageHeader
+        title={
+          <SectionNavTrigger
+            label={t('shell.breadcrumbs.settings')}
+            closeLabel={t('common.actions.close')}
+          >
+            {t('settings.providers.title')}
+          </SectionNavTrigger>
+        }
+        description={t('settings.providers.description')}
+      />
+
+      <div className={styles.sections}>
+        <SettingsSection
+          title={t('settings.providers.section')}
+          description={t('settings.providers.sectionDescription')}
+        >
+          <TableContainer aria-label={t('settings.providers.tableAria')}>
+            <Table size="m" aria-label={t('settings.providers.tableAria')}>
+              <TableHeader>
+                <TableRow>
+                  <TableHead scope="col">{t('settings.providers.colProvider')}</TableHead>
+                  <TableHead scope="col">{t('settings.providers.colDefaultModel')}</TableHead>
+                  <TableHead scope="col">{t('settings.providers.colStatus')}</TableHead>
+                  <TableHead scope="col" align="end">
+                    {t('settings.providers.colEnabled')}
+                  </TableHead>
+                  <TableHead scope="col" align="end">
+                    {t('settings.providers.colCredentials')}
+                  </TableHead>
                 </TableRow>
-              ))}
-            </TableBody>
-          </Table>
-        </TableContainer>
-      </SettingsSection>
+              </TableHeader>
+              <TableBody>
+                {snapshot.providers.map((provider) => (
+                  <TableRow key={provider.id}>
+                    <TableCell>
+                      <div className={styles.cellMain}>
+                        <Text as="span" size="body-s" weight="medium" color="primary">
+                          {provider.name}
+                        </Text>
+                        <Text as="span" size="caption-l" color="muted">
+                          {provider.kind === 'local'
+                            ? t('settings.providers.kindLocal')
+                            : t('settings.providers.kindCloud')}
+                        </Text>
+                      </div>
+                    </TableCell>
+                    <TableCell>
+                      <Text as="span" size="caption-l" color="secondary">
+                        {provider.defaultModel}
+                      </Text>
+                    </TableCell>
+                    <TableCell>
+                      <Badge
+                        size="s"
+                        status={provider.configured ? 'success' : 'neutral'}
+                        dot={provider.configured}
+                      >
+                        {provider.configured
+                          ? t('common.status.configured')
+                          : t('common.status.notSet')}
+                      </Badge>
+                    </TableCell>
+                    <TableCell align="end">
+                      <Switch
+                        size="s"
+                        checked={provider.enabled}
+                        disabled={!provider.configured}
+                        aria-label={t('settings.providers.enableAria', { name: provider.name })}
+                        onCheckedChange={(checked) => port.toggleProvider(provider.id, checked)}
+                      />
+                    </TableCell>
+                    <TableCell align="end">
+                      <Button
+                        size="s"
+                        variant="ghost"
+                        tone="neutral"
+                        onClick={() => openConfigure(provider)}
+                      >
+                        {provider.configured
+                          ? t('common.actions.edit')
+                          : t('common.actions.configure')}
+                      </Button>
+                    </TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+          </TableContainer>
+        </SettingsSection>
 
-      <SettingsSection
-        title={t('settings.providers.routingSection')}
-        description={t('settings.providers.routingDescription')}
-      >
-        <SettingsRowSlot>
-          <SettingsRow
-            label={t('settings.providers.chatModel')}
-            description={t('settings.providers.chatModelDescription')}
-          >
-            <div className={styles.inlineControl}>
-              <Select
-                size="s"
-                aria-label={t('settings.providers.chatModelAria')}
-                className={styles.selectWidth}
-                value={snapshot.activeChatModel}
-                onValueChange={(value) => {
-                  if (value) {
-                    port.updateActiveModels({ chatModel: value });
-                  }
-                }}
-                options={CHAT_MODEL_OPTIONS}
-              />
-            </div>
-          </SettingsRow>
-        </SettingsRowSlot>
+        <SettingsSection
+          title={t('settings.providers.routingSection')}
+          description={t('settings.providers.routingDescription')}
+        >
+          <SettingsGroup>
+            <SettingsRow
+              label={t('settings.providers.chatModel')}
+              description={t('settings.providers.chatModelDescription')}
+            >
+              <div className={styles.inlineControl}>
+                <Select
+                  size="s"
+                  aria-label={t('settings.providers.chatModelAria')}
+                  className={styles.selectWidth}
+                  value={snapshot.activeChatModel}
+                  onValueChange={(value) => {
+                    if (value) {
+                      port.updateActiveModels({ chatModel: value });
+                    }
+                  }}
+                  options={CHAT_MODEL_OPTIONS}
+                />
+              </div>
+            </SettingsRow>
 
-        <SettingsRowSlot>
-          <SettingsRow
-            label={t('settings.providers.embeddingModel')}
-            description={t('settings.providers.embeddingModelDescription')}
-          >
-            <div className={styles.inlineControl}>
-              <Select
-                size="s"
-                aria-label={t('settings.providers.embeddingModelAria')}
-                className={styles.selectWidth}
-                value={snapshot.activeEmbeddingModel}
-                onValueChange={(value) => {
-                  if (value) {
-                    port.updateActiveModels({ embeddingModel: value });
-                  }
-                }}
-                options={EMBEDDING_MODEL_OPTIONS}
-              />
-            </div>
-          </SettingsRow>
-        </SettingsRowSlot>
-      </SettingsSection>
+            <SettingsRow
+              label={t('settings.providers.embeddingModel')}
+              description={t('settings.providers.embeddingModelDescription')}
+            >
+              <div className={styles.inlineControl}>
+                <Select
+                  size="s"
+                  aria-label={t('settings.providers.embeddingModelAria')}
+                  className={styles.selectWidth}
+                  value={snapshot.activeEmbeddingModel}
+                  onValueChange={(value) => {
+                    if (value) {
+                      port.updateActiveModels({ embeddingModel: value });
+                    }
+                  }}
+                  options={EMBEDDING_MODEL_OPTIONS}
+                />
+              </div>
+            </SettingsRow>
+          </SettingsGroup>
+        </SettingsSection>
+      </div>
 
       <Modal open={editing !== null} onOpenChange={(open) => !open && setEditing(null)}>
         <ModalContent width="s" dismissOnBackdrop>
@@ -268,6 +278,6 @@ export function ProvidersTab(): ReactElement {
           </ModalFooter>
         </ModalContent>
       </Modal>
-    </SettingsPageColumn>
+    </div>
   );
 }

@@ -12,6 +12,9 @@ import {
   Icon,
   IconButton,
   Input,
+  Link as InlineLink,
+  List,
+  ListRecord,
   Modal,
   ModalBody,
   ModalClose,
@@ -20,6 +23,7 @@ import {
   ModalFooter,
   ModalHeader,
   ModalTitle,
+  PageHeader,
   SegmentedControl,
   StickyActionBar,
   Text,
@@ -36,7 +40,6 @@ import type {
 } from '../../data/types.js';
 import { formatExactDateTime, formatTimeAgo, useI18n } from '../../i18n/index.js';
 import { useWorkspace } from '../../shell/WorkspaceContext.js';
-import { PageHeader } from '../../widgets/PageHeader/PageHeader.js';
 import styles from './Trash.module.css';
 
 type AvailabilityFilter = 'all' | 'restorable' | 'unavailable';
@@ -336,7 +339,11 @@ export function TrashPage(): ReactElement {
 
   return (
     <div className={styles.page} data-testid="trash-page">
-      <PageHeader icon={Trash2} title={t('trash.title')} description={t('trash.subtitle')} />
+      <PageHeader
+        mark={<Icon icon={Trash2} usage="slot" size="l" color="muted" />}
+        title={t('trash.title')}
+        description={t('trash.subtitle')}
+      />
 
       {allRows.length > 0 && (
         <div className={styles.toolbar} data-testid="trash-toolbar">
@@ -411,7 +418,7 @@ export function TrashPage(): ReactElement {
           )}
         </Empty>
       ) : (
-        <div className={styles.listFrame} data-testid="trash-list">
+        <div className={styles.listStack}>
           <div className={styles.selectBar}>
             <div className={styles.selectBarLeft}>
               <Checkbox
@@ -432,66 +439,83 @@ export function TrashPage(): ReactElement {
             </Text>
           </div>
 
-          {filteredRows.map((row) => {
-            const checked = selectedKeys.has(row.key);
-            const pill = statusMeta(row.availability);
-            const author = row.note?.deletedBy ?? row.archivedSpace?.archivedBy ?? null;
-            const isExternal = Boolean(row.note?.deletedExternal);
-            const relTime = formatTimeAgo(row.timestamp, bcp47, t, port.nowMs());
-            const exactTime = formatExactDateTime(row.timestamp, bcp47, t);
+          <List framed markers={false} aria-label={t('trash.title')} data-testid="trash-list">
+            {filteredRows.map((row) => {
+              const checked = selectedKeys.has(row.key);
+              const pill = statusMeta(row.availability);
+              const author = row.note?.deletedBy ?? row.archivedSpace?.archivedBy ?? null;
+              const isExternal = Boolean(row.note?.deletedExternal);
+              const relTime = formatTimeAgo(row.timestamp, bcp47, t, port.nowMs());
+              const exactTime = formatExactDateTime(row.timestamp, bcp47, t);
 
-            return (
-              <div
-                key={row.key}
-                className={styles.row}
-                data-selected={checked ? 'true' : undefined}
-                data-testid={`trash-row-${row.key}`}
-              >
-                <Checkbox
-                  size="s"
-                  checked={checked}
-                  onCheckedChange={(next) => toggleRow(row.key, next)}
-                  aria-label={row.title}
-                  data-testid={`trash-check-${row.key}`}
-                />
-
-                <div className={styles.rowMain}>
-                  <Icon
-                    icon={row.kind === 'space' ? Box : FileText}
-                    size="s"
-                    color="muted"
-                    usage="slot"
-                  />
-
-                  <div className={styles.rowCopy}>
-                    <div className={styles.rowTitleLine}>
-                      {row.note ? (
-                        <Link to={noteRoute(row.note.id)} className={styles.rowTitleLink}>
-                          {row.title}
-                        </Link>
-                      ) : (
-                        <Text as="span" size="body-s" weight="medium" truncate>
-                          {row.title}
-                        </Text>
-                      )}
-                      {row.kind === 'space' && (
-                        <Badge size="s" status="neutral">
-                          {t('trash.spaceTag')}
-                        </Badge>
-                      )}
-                    </div>
-
-                    <div className={styles.rowMetaLine}>
+              return (
+                <ListRecord
+                  key={row.key}
+                  data-selected={checked ? 'true' : undefined}
+                  data-testid={`trash-row-${row.key}`}
+                  selection={
+                    <Checkbox
+                      size="s"
+                      checked={checked}
+                      onCheckedChange={(next) => toggleRow(row.key, next)}
+                      aria-label={row.title}
+                      data-testid={`trash-check-${row.key}`}
+                    />
+                  }
+                  media={
+                    <Icon
+                      icon={row.kind === 'space' ? Box : FileText}
+                      size="s"
+                      color="muted"
+                      usage="slot"
+                    />
+                  }
+                  label={
+                    row.note ? (
+                      <InlineLink asChild size="inherit" tone="inherit" underline="hover">
+                        <Link to={noteRoute(row.note.id)}>{row.title}</Link>
+                      </InlineLink>
+                    ) : (
+                      row.title
+                    )
+                  }
+                  signal={
+                    row.kind === 'space' || pill ? (
+                      <span className={styles.rowSignals}>
+                        {row.kind === 'space' && (
+                          <Badge size="s" status="neutral">
+                            {t('trash.spaceTag')}
+                          </Badge>
+                        )}
+                        {pill && (
+                          <button
+                            type="button"
+                            className={styles.statusPillButton}
+                            aria-label={`${pill.label}: ${row.title}`}
+                            aria-haspopup="dialog"
+                            onClick={() =>
+                              setStatusDialog({ title: row.title, availability: row.availability })
+                            }
+                            data-testid={`trash-status-${row.key}`}
+                          >
+                            <Badge size="s" status={pill.badgeStatus}>
+                              {pill.label}
+                            </Badge>
+                          </button>
+                        )}
+                      </span>
+                    ) : undefined
+                  }
+                  supporting={
+                    <span className={styles.rowMetaLine}>
                       <span className={styles.rowPath}>{row.path}</span>
                       {row.archivedSpace && (
-                        <Text as="span" size="caption-l" color="muted">
+                        <span>
                           {t('trash.spaceNotesCount', { count: row.archivedSpace.noteCount })}
-                        </Text>
+                        </span>
                       )}
                       {isExternal ? (
-                        <Text as="span" size="caption-l" color="subtle">
-                          {t('trash.removedExternal')}
-                        </Text>
+                        <span>{t('trash.removedExternal')}</span>
                       ) : author ? (
                         <span className={styles.rowAuthor}>
                           <Icon
@@ -500,59 +524,32 @@ export function TrashPage(): ReactElement {
                             color="muted"
                             usage="slot"
                           />
-                          <Text as="span" size="caption-l" color="muted">
-                            {t('trash.deletedBy', { author: author.displayName })}
-                          </Text>
+                          <span>{t('trash.deletedBy', { author: author.displayName })}</span>
                         </span>
                       ) : null}
-                    </div>
-                  </div>
-                </div>
-
-                <div className={styles.rowRight}>
-                  {pill && (
-                    <button
-                      type="button"
-                      className={styles.statusPillButton}
-                      aria-label={`${pill.label}: ${row.title}`}
-                      aria-haspopup="dialog"
-                      onClick={() =>
-                        setStatusDialog({ title: row.title, availability: row.availability })
-                      }
-                      data-testid={`trash-status-${row.key}`}
-                    >
-                      <Badge size="s" status={pill.badgeStatus}>
-                        {pill.label}
-                      </Badge>
-                    </button>
-                  )}
-
-                  <Text
-                    as="span"
-                    size="caption-l"
-                    color="subtle"
-                    title={exactTime}
-                    className={styles.tabular}
-                  >
-                    {relTime}
-                  </Text>
-
-                  {row.restorable && (
-                    <Tooltip label={t('trash.restoreOneAria', { title: row.title })}>
-                      <IconButton
-                        size="s"
-                        variant="ghost"
-                        icon={RotateCcw}
-                        aria-label={t('trash.restoreOneAria', { title: row.title })}
-                        onClick={() => restoreSingleRow(row)}
-                        data-testid={`trash-restore-${row.key}`}
-                      />
-                    </Tooltip>
-                  )}
-                </div>
-              </div>
-            );
-          })}
+                    </span>
+                  }
+                  meta={<span title={exactTime}>{relTime}</span>}
+                  actions={
+                    row.restorable ? (
+                      <Tooltip label={t('trash.restoreOneAria', { title: row.title })}>
+                        <IconButton
+                          size="s"
+                          variant="ghost"
+                          icon={RotateCcw}
+                          aria-label={t('trash.restoreOneAria', { title: row.title })}
+                          onClick={() => restoreSingleRow(row)}
+                          data-testid={`trash-restore-${row.key}`}
+                        />
+                      </Tooltip>
+                    ) : (
+                      <span className={styles.actionPlaceholder} aria-hidden="true" />
+                    )
+                  }
+                />
+              );
+            })}
+          </List>
         </div>
       )}
 

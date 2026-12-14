@@ -517,7 +517,6 @@ export function FeedAside(): ReactElement {
           <DateRangePicker
             size="s"
             clearable
-            className={styles.dateRange}
             value={dateRangeValue}
             aria-label={dateTitle}
             onValueChange={(next) => {

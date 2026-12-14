@@ -146,8 +146,6 @@
     "tokensDescription": "Bearer-токены с ограниченными правами для локальных CLI и автоматических MCP-клиентов.",
     "newToken": "Новый токен",
     "mintedTitle": "Скопируйте новый токен сейчас",
-    "copiedToastTitle": "Токен скопирован",
-    "copiedToastBody": "Демо-секрет скопирован в буфер обмена.",
     "tokensTableAria": "Персональные токены доступа",
     "colToken": "Токен",
     "colScope": "Права",

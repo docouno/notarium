@@ -11,7 +11,9 @@ import {
   EmptyMedia,
   EmptyTitle,
   FormField,
+  Icon,
   Input,
+  PageHeader,
   Textarea,
   useToast,
 } from '@docouno/unica';
@@ -26,7 +28,6 @@ import {
 import { useDataPort } from '../../data/ports.js';
 import { useI18n } from '../../i18n/index.js';
 import { useWorkspace } from '../../shell/WorkspaceContext.js';
-import { PageHeader } from '../../widgets/PageHeader/PageHeader.js';
 import { FolderChildrenSummary } from './FolderChildrenSummary.js';
 import styles from './ReaderPages.module.css';
 
@@ -113,9 +114,16 @@ export function FolderViewPage(): ReactElement {
   return (
     <article className={styles.article} data-testid="virtual-folder-page">
       <PageHeader
-        icon={currentFolder?.isProject ? FolderKanban : Folder}
+        mark={
+          <Icon
+            icon={currentFolder?.isProject ? FolderKanban : Folder}
+            usage="slot"
+            size="l"
+            color="muted"
+          />
+        }
         title={heading}
-        badge={
+        status={
           currentFolder?.isProject ? (
             <Badge size="s" status="neutral">
               {t('reader.folder.projectBadge')}

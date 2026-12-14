@@ -1,6 +1,7 @@
-import { useRef, useMemo, type ReactElement } from 'react';
+import { useCallback, useMemo, useRef, type ReactElement } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router';
 import {
+  ActiveFilterBar,
   Badge,
   Button,
   Card,
@@ -11,8 +12,10 @@ import {
   EmptyDescription,
   EmptyMedia,
   EmptyTitle,
+  PageHeader,
+  SectionNavTrigger,
+  StatusDot,
   Text,
-  Title,
   Tooltip,
 } from '@docouno/unica';
 import { Award, Drama, Plus } from 'lucide-react';
@@ -79,11 +82,10 @@ function AbilityCard({
           <div className={styles.cardTitleWrap}>
             {showStatusDot && (
               <Tooltip label={statusLabel}>
-                <span
-                  className={styles.statusDot}
-                  data-enabled={ability.enabled ? 'true' : 'false'}
-                  role="img"
-                  aria-label={statusLabel}
+                <StatusDot
+                  status={ability.enabled ? 'success' : 'neutral'}
+                  active={ability.enabled}
+                  label={statusLabel}
                 />
               </Tooltip>
             )}
@@ -204,41 +206,147 @@ export function AbilityLibraryPage({ kind }: { readonly kind: AbilityKind }): Re
     projectFilter,
   );
 
-  const resultRef = useRef<HTMLHeadingElement>(null);
+  const resultRef = useRef<HTMLElement>(null);
+  const setParam = useCallback(
+    (key: string, value: string, defaultVal = ''): void => {
+      setSearchParams(
+        (prev) => {
+          const next = new URLSearchParams(prev);
+          if (!value || value === defaultVal) {
+            next.delete(key);
+          } else {
+            next.set(key, value);
+          }
+          return next;
+        },
+        { replace: true },
+      );
+    },
+    [setSearchParams],
+  );
   const clearFilters = (): void => {
     setSearchParams({}, { replace: true });
   };
 
+  const activeFilterPills = useMemo(() => {
+    const pills: { readonly id: string; readonly label: string; readonly onRemove: () => void }[] =
+      [];
+    const rawQ = (searchParams.get('q') ?? '').trim();
+    if (rawQ) {
+      pills.push({
+        id: 'q',
+        label: `“${rawQ}”`,
+        onRemove: () => setParam('q', ''),
+      });
+    }
+    if (sourceFilter !== 'all') {
+      const label =
+        sourceFilter === 'owned'
+          ? t('agents.abilities.sourceOwned')
+          : sourceFilter === 'system'
+            ? t('agents.abilities.sourceSystem')
+            : t('agents.abilities.sourceCatalog');
+      pills.push({
+        id: 'source',
+        label,
+        onRemove: () => setParam('source', 'all', 'all'),
+      });
+    }
+    if (homeFilter !== 'all') {
+      const label =
+        homeFilter === 'personal'
+          ? t('agents.abilities.homePersonal')
+          : t('agents.abilities.homeSpace');
+      pills.push({
+        id: 'home',
+        label,
+        onRemove: () => setParam('home', 'all', 'all'),
+      });
+    }
+    if (availabilityFilter !== 'any') {
+      const label =
+        availabilityFilter === 'all'
+          ? t('agents.abilities.availabilityAll')
+          : t('agents.abilities.availabilitySelected');
+      pills.push({
+        id: 'availability',
+        label,
+        onRemove: () => setParam('availability', 'any', 'any'),
+      });
+    }
+    if (projectFilter) {
+      const projectName =
+        projects.find((p) => p.projectSlug === projectFilter)?.name ?? projectFilter;
+      pills.push({
+        id: 'project',
+        label: projectName,
+        onRemove: () => setParam('project', ''),
+      });
+    }
+    return pills;
+  }, [
+    availabilityFilter,
+    homeFilter,
+    projectFilter,
+    projects,
+    searchParams,
+    setParam,
+    sourceFilter,
+    t,
+  ]);
+
+  const pageTitle =
+    kind === 'role' ? t('agents.abilities.rolesTitle') : t('agents.abilities.skillsTitle');
+
   return (
     <AgentsLayout>
       <div className={styles.page} data-testid={`ability-library-${kind}`}>
-        <div className={styles.pageHead}>
-          <div className={styles.pageHeadCopy}>
-            <Title as="h1" ref={resultRef} tabIndex={-1} size="heading-l">
-              {kind === 'role'
-                ? t('agents.abilities.rolesTitle')
-                : t('agents.abilities.skillsTitle')}
-            </Title>
-            <Text as="p" size="body-s" color="secondary">
-              {kind === 'role'
-                ? t('agents.abilities.rolesSubtitle')
-                : t('agents.abilities.skillsSubtitle')}
-            </Text>
-          </div>
-          <Button
-            size="s"
-            variant="secondary"
-            iconLeft={Plus}
-            onClick={() => {
-              Promise.resolve(navigate(newAbilityRoute(kind, `draft-${Date.now()}`))).catch(
-                () => undefined,
-              );
-            }}
-            data-testid={`ability-new-${kind}`}
-          >
-            {kind === 'role' ? t('agents.abilities.newRole') : t('agents.abilities.newSkill')}
-          </Button>
-        </div>
+        <PageHeader
+          ref={resultRef}
+          tabIndex={-1}
+          title={
+            <SectionNavTrigger
+              label={t('agents.nav.abilities')}
+              closeLabel={t('common.actions.close')}
+            >
+              {pageTitle}
+            </SectionNavTrigger>
+          }
+          description={
+            kind === 'role'
+              ? t('agents.abilities.rolesSubtitle')
+              : t('agents.abilities.skillsSubtitle')
+          }
+          actions={
+            <Button
+              size="s"
+              variant="secondary"
+              iconLeft={Plus}
+              onClick={() => {
+                Promise.resolve(navigate(newAbilityRoute(kind, `draft-${Date.now()}`))).catch(
+                  () => undefined,
+                );
+              }}
+              data-testid={`ability-new-${kind}`}
+            >
+              {kind === 'role' ? t('agents.abilities.newRole') : t('agents.abilities.newSkill')}
+            </Button>
+          }
+        />
+
+        <ActiveFilterBar
+          groupLabel={t('agents.abilities.filtersHeading')}
+          data-testid="ability-active-filters"
+          emptyFocusRef={resultRef}
+          items={activeFilterPills.map(({ id, label }) => ({
+            id,
+            label,
+            removeLabel: `${t('agents.abilities.resetFilters')} ${label}`,
+          }))}
+          onRemove={(id) => activeFilterPills.find((p) => p.id === id)?.onRemove()}
+          onClear={clearFilters}
+          clearLabel={t('agents.abilities.clearFilters')}
+        />
 
         {items.length === 0 ? (
           <Empty size="m" data-testid="ability-library-empty">

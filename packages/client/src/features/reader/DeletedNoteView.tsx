@@ -5,6 +5,7 @@ import {
   AlertDescription,
   AlertTitle,
   Button,
+  CodeBlock,
   Divider,
   Modal,
   ModalBody,
@@ -107,13 +108,11 @@ export function DeletedNoteView({
 
       <div className={styles.deletedPreview}>
         {availability === 'opaque' && note.deletedSource ? (
-          <pre
-            className={`${styles.deletedSourcePre} unica-scrollbar unica-scrollbar--compact`}
-            tabIndex={0}
+          <CodeBlock
+            source={note.deletedSource}
+            language="text"
             data-testid="deleted-source-body"
-          >
-            {note.deletedSource}
-          </pre>
+          />
         ) : availability === 'gap' ? (
           <Alert status="neutral" size="s" data-testid="deleted-gap-notice">
             <AlertTitle>{t('trash.statusGap')}</AlertTitle>

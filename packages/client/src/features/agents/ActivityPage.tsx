@@ -12,6 +12,7 @@ import {
   EmptyMedia,
   EmptyTitle,
   IconButton,
+  Link as InlineLink,
   Menu,
   MenuContent,
   MenuItem,
@@ -24,9 +25,9 @@ import {
   ModalFooter,
   ModalHeader,
   ModalTitle,
+  PageHeader,
   SegmentedControl,
   Text,
-  Title,
   useToast,
 } from '@docouno/unica';
 import { Copy, Download, ExternalLink, History, MoreVertical, Trash2 } from 'lucide-react';
@@ -295,7 +296,7 @@ export function ActivityPage(): ReactElement {
     );
   };
 
-  const resultRef = useRef<HTMLHeadingElement>(null);
+  const resultRef = useRef<HTMLElement>(null);
   const activeFilterPills: ActiveFilterPill[] = [];
   if (outcome !== 'all') {
     activeFilterPills.push({
@@ -447,16 +448,12 @@ export function ActivityPage(): ReactElement {
   return (
     <AgentsLayout>
       <div className={styles.page} data-testid="activity-page">
-        <div className={styles.pageHead}>
-          <div className={styles.pageHeadCopy}>
-            <Title as="h1" tabIndex={-1} ref={resultRef} size="heading-l">
-              {t('agents.activity.title')}
-            </Title>
-            <Text as="p" size="body-s" color="secondary">
-              {t('agents.activity.subtitle')}
-            </Text>
-          </div>
-        </div>
+        <PageHeader
+          ref={resultRef}
+          tabIndex={-1}
+          title={t('agents.activity.title')}
+          description={t('agents.activity.subtitle')}
+        />
 
         <div className={styles.controlBar} data-testid="activity-controls">
           <SegmentedControl
@@ -661,44 +658,40 @@ function SessionDetail({ sessionId }: { sessionId: string }): ReactElement {
   return (
     <AgentsLayout>
       <div className={styles.page} data-testid="activity-episode-page">
-        <div className={styles.episodeHeaderBlock}>
-          <Text as="span" size="caption-l" color="muted" className={styles.eyebrow}>
-            {t('agents.activity.episodeEyebrowSession')}
-          </Text>
-          <div className={styles.episodeTitleRow}>
-            {session.status === 'active' && (
-              <StatusDot
-                status="success"
-                className={styles.activeDot}
-                label={t('agents.activity.badgeActive')}
-                title={t('agents.activity.badgeActive')}
-              />
-            )}
-            <Title as="h1" size="heading-l">
-              {session.name}
-            </Title>
-            {session.automatic && (
-              <Badge size="s" status="neutral">
-                {t('agents.activity.badgeAutomatic')}
-              </Badge>
-            )}
-          </div>
-          {session && (
-            <div className={styles.episodeSubRow}>
+        <PageHeader
+          eyebrow={t('agents.activity.episodeEyebrowSession')}
+          title={session.name}
+          status={
+            session.status === 'active' || session.automatic ? (
+              <>
+                {session.status === 'active' && (
+                  <Badge size="s" status="success" dot>
+                    {t('agents.activity.badgeActive')}
+                  </Badge>
+                )}
+                {session.automatic && (
+                  <Badge size="s" status="neutral">
+                    {t('agents.activity.badgeAutomatic')}
+                  </Badge>
+                )}
+              </>
+            ) : undefined
+          }
+          meta={
+            <>
               <Text as="span" size="caption-l" color="secondary">
                 <bdi>{session.agentName}</bdi>
               </Text>
               {session.forkedFromId && session.forkedFromName && (
-                <Link
-                  to={activityEpisodeRoute(session.forkedFromId)}
-                  className={styles.sessionLink}
-                >
-                  {t('agents.activity.forkedFrom', { name: session.forkedFromName })}
-                </Link>
+                <InlineLink asChild size="caption-l" tone="neutral" underline="hover">
+                  <Link to={activityEpisodeRoute(session.forkedFromId)}>
+                    {t('agents.activity.forkedFrom', { name: session.forkedFromName })}
+                  </Link>
+                </InlineLink>
               )}
-            </div>
-          )}
-        </div>
+            </>
+          }
+        />
 
         <div className={styles.controlBar}>
           <SegmentedControl

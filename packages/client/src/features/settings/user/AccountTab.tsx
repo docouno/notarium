@@ -8,6 +8,7 @@ import {
   Badge,
   Button,
   Code,
+  CopyButton,
   FormField,
   IconButton,
   Input,
@@ -19,7 +20,11 @@ import {
   ModalFooter,
   ModalHeader,
   ModalTitle,
+  PageHeader,
+  SectionNavTrigger,
   Select,
+  SettingsGroup,
+  SettingsSection,
   Table,
   TableBody,
   TableCell,
@@ -31,13 +36,12 @@ import {
   Tooltip,
   useToast,
 } from '@docouno/unica';
-import { Copy, KeyRound, LogOut, Plus, Trash2 } from 'lucide-react';
+import { KeyRound, LogOut, Plus, Trash2 } from 'lucide-react';
 import { authLoginRoute } from '../../../app/routePaths.js';
 import { useDataPort } from '../../../data/ports.js';
 import type { PersonalAccessToken, TokenScope } from '../../../data/types.js';
 import { formatIsoDay, formatTimeAgo, useI18n } from '../../../i18n/index.js';
 import { useWorkspace } from '../../../shell/WorkspaceContext.js';
-import { SettingsPageColumn, SettingsRowSlot, SettingsSection } from '../SettingsPrimitives.js';
 import styles from '../SettingsTabs.module.css';
 
 export function AccountTab(): ReactElement {
@@ -123,210 +127,202 @@ export function AccountTab(): ReactElement {
   }
 
   return (
-    <SettingsPageColumn
-      title={t('settings.account.title')}
-      description={t('settings.account.description')}
-      testId="settings-account"
-    >
-      <SettingsSection title={t('settings.account.identitySection')}>
-        <SettingsRowSlot>
-          <div className={styles.identityRow}>
-            <Avatar alt="" name={snapshot.profile.displayName} size="l" />
-            <div className={styles.identityCopy}>
-              <Text as="span" size="body-m" weight="semibold" color="primary">
-                {snapshot.profile.displayName}
-              </Text>
-              <Text as="span" size="body-xs" color="muted">
-                @{snapshot.profile.username} — {snapshot.profile.email}
-              </Text>
-            </div>
-            {snapshot.profile.admin && (
-              <Badge size="s" status="neutral">
-                {t('common.status.admin')}
-              </Badge>
-            )}
-            <Button
-              asChild
-              size="s"
-              variant="secondary"
-              iconLeft={LogOut}
-              data-testid="account-sign-out"
-            >
-              <Link to={authLoginRoute()}>{t('auth.signOutAction')}</Link>
-            </Button>
-          </div>
-        </SettingsRowSlot>
-      </SettingsSection>
+    <div className={styles.column} data-testid="settings-account">
+      <PageHeader
+        title={
+          <SectionNavTrigger
+            label={t('shell.breadcrumbs.settings')}
+            closeLabel={t('common.actions.close')}
+          >
+            {t('settings.account.title')}
+          </SectionNavTrigger>
+        }
+        description={t('settings.account.description')}
+      />
 
-      <SettingsSection
-        title={t('settings.account.passwordSection')}
-        description={t('settings.account.passwordDescription')}
-      >
-        <SettingsRowSlot>
-          <form className={styles.formStack} onSubmit={handleUpdatePassword}>
-            <FormField label={t('settings.account.currentPassword')}>
-              <Input
-                size="m"
-                type="password"
-                value={currentPassword}
-                onChange={(e) => setCurrentPassword(e.currentTarget.value)}
-                autoComplete="current-password"
-              />
-            </FormField>
-            <div className={styles.fieldGrid}>
-              <FormField
-                label={t('settings.account.newPassword')}
-                description={t('settings.account.newPasswordDescription')}
-              >
-                <Input
-                  size="m"
-                  type="password"
-                  value={newPassword}
-                  onChange={(e) => setNewPassword(e.currentTarget.value)}
-                  autoComplete="new-password"
-                />
-              </FormField>
-              <FormField
-                label={t('settings.account.confirmPassword')}
-                status={passwordMismatch ? 'danger' : 'neutral'}
-                message={passwordMismatch ? t('settings.account.passwordMismatch') : undefined}
-              >
-                <Input
-                  size="m"
-                  type="password"
-                  value={confirmPassword}
-                  onChange={(e) => setConfirmPassword(e.currentTarget.value)}
-                  autoComplete="new-password"
-                />
-              </FormField>
-            </div>
-            <div className={styles.actionRow}>
+      <div className={styles.sections}>
+        <SettingsSection title={t('settings.account.identitySection')}>
+          <SettingsGroup>
+            <div className={styles.identityRow}>
+              <Avatar alt="" name={snapshot.profile.displayName} size="l" />
+              <div className={styles.identityCopy}>
+                <Text as="span" size="body-m" weight="semibold" color="primary">
+                  {snapshot.profile.displayName}
+                </Text>
+                <Text as="span" size="body-xs" color="muted">
+                  @{snapshot.profile.username} — {snapshot.profile.email}
+                </Text>
+              </div>
+              {snapshot.profile.admin && (
+                <Badge size="s" status="neutral">
+                  {t('common.status.admin')}
+                </Badge>
+              )}
               <Button
-                type="submit"
+                asChild
                 size="s"
                 variant="secondary"
-                tone="neutral"
-                disabled={!canUpdatePassword}
+                iconLeft={LogOut}
+                data-testid="account-sign-out"
               >
-                {t('settings.account.updatePassword')}
+                <Link to={authLoginRoute()}>{t('auth.signOutAction')}</Link>
               </Button>
             </div>
-          </form>
-        </SettingsRowSlot>
-      </SettingsSection>
+          </SettingsGroup>
+        </SettingsSection>
 
-      <SettingsSection
-        title={t('settings.account.tokensSection')}
-        description={t('settings.account.tokensDescription')}
-        variant="plain"
-        actions={
-          <Button
-            size="s"
-            variant="secondary"
-            tone="neutral"
-            iconLeft={Plus}
-            onClick={() => setTokenModalOpen(true)}
-            data-testid="create-token-button"
-          >
-            {t('settings.account.newToken')}
-          </Button>
-        }
-      >
-        {mintedSecret && (
-          <Alert status="info">
-            <AlertTitle>{t('settings.account.mintedTitle')}</AlertTitle>
-            <AlertDescription>
-              <div className={styles.secretBox}>
-                <Text as="span" size="body-xs">
-                  <Code>{mintedSecret}</Code>
-                </Text>
-                <Button
-                  size="s"
-                  variant="ghost"
-                  tone="neutral"
-                  iconLeft={Copy}
-                  onClick={() => {
-                    Promise.resolve(navigator.clipboard?.writeText(mintedSecret)).catch(
-                      () => undefined,
-                    );
-                    toast.show({
-                      title: t('settings.account.copiedToastTitle'),
-                      description: t('settings.account.copiedToastBody'),
-                      status: 'info',
-                    });
-                  }}
+        <SettingsSection
+          title={t('settings.account.passwordSection')}
+          description={t('settings.account.passwordDescription')}
+        >
+          <SettingsGroup>
+            <form className={styles.formStack} onSubmit={handleUpdatePassword}>
+              <FormField label={t('settings.account.currentPassword')}>
+                <Input
+                  size="m"
+                  type="password"
+                  value={currentPassword}
+                  onChange={(e) => setCurrentPassword(e.currentTarget.value)}
+                  autoComplete="current-password"
+                />
+              </FormField>
+              <SettingsGroup layout="fields">
+                <FormField
+                  label={t('settings.account.newPassword')}
+                  description={t('settings.account.newPasswordDescription')}
                 >
-                  {t('common.actions.copy')}
+                  <Input
+                    size="m"
+                    type="password"
+                    value={newPassword}
+                    onChange={(e) => setNewPassword(e.currentTarget.value)}
+                    autoComplete="new-password"
+                  />
+                </FormField>
+                <FormField
+                  label={t('settings.account.confirmPassword')}
+                  status={passwordMismatch ? 'danger' : 'neutral'}
+                  message={passwordMismatch ? t('settings.account.passwordMismatch') : undefined}
+                >
+                  <Input
+                    size="m"
+                    type="password"
+                    value={confirmPassword}
+                    onChange={(e) => setConfirmPassword(e.currentTarget.value)}
+                    autoComplete="new-password"
+                  />
+                </FormField>
+              </SettingsGroup>
+              <div className={styles.actionRow}>
+                <Button
+                  type="submit"
+                  size="s"
+                  variant="secondary"
+                  tone="neutral"
+                  disabled={!canUpdatePassword}
+                >
+                  {t('settings.account.updatePassword')}
                 </Button>
               </div>
-            </AlertDescription>
-          </Alert>
-        )}
+            </form>
+          </SettingsGroup>
+        </SettingsSection>
 
-        <TableContainer aria-label={t('settings.account.tokensTableAria')}>
-          <Table size="m" aria-label={t('settings.account.tokensTableAria')}>
-            <TableHeader>
-              <TableRow>
-                <TableHead scope="col">{t('settings.account.colToken')}</TableHead>
-                <TableHead scope="col">{t('settings.account.colScope')}</TableHead>
-                <TableHead scope="col">{t('settings.account.colLastUsed')}</TableHead>
-                <TableHead scope="col">{t('settings.account.colExpires')}</TableHead>
-                <TableHead scope="col" align="end">
-                  {t('settings.account.colAction')}
-                </TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {snapshot.tokens.map((token) => (
-                <TableRow key={token.id} data-testid="pat-row">
-                  <TableCell>
-                    <div className={styles.cellMain}>
-                      <Text as="span" size="body-s" weight="medium" color="primary">
-                        {token.name}
-                      </Text>
-                      <Text as="span" size="caption-l" color="muted">
-                        <Code>{token.prefix}…</Code>
-                      </Text>
-                    </div>
-                  </TableCell>
-                  <TableCell>
-                    <Badge size="s" status="neutral">
-                      {token.scope}
-                    </Badge>
-                  </TableCell>
-                  <TableCell>
-                    <Text as="span" size="caption-l" color="muted" tabularNums>
-                      {token.lastUsedAt
-                        ? formatTimeAgo(token.lastUsedAt, bcp47, t, port.nowMs())
-                        : t('common.status.never')}
-                    </Text>
-                  </TableCell>
-                  <TableCell>
-                    <Text as="span" size="caption-l" color="muted" tabularNums>
-                      {token.expiresAt
-                        ? formatIsoDay(token.expiresAt.slice(0, 10), bcp47)
-                        : t('common.status.noExpiry')}
-                    </Text>
-                  </TableCell>
-                  <TableCell align="end">
-                    <Tooltip label={t('settings.account.revoke')}>
-                      <IconButton
-                        size="s"
-                        variant="ghost"
-                        tone="danger"
-                        icon={Trash2}
-                        aria-label={`${t('settings.account.revoke')}: ${token.name}`}
-                        onClick={() => setRevokeTarget(token)}
-                        data-testid={`pat-revoke-${token.id}`}
-                      />
-                    </Tooltip>
-                  </TableCell>
+        <SettingsSection
+          title={t('settings.account.tokensSection')}
+          description={t('settings.account.tokensDescription')}
+          action={
+            <Button
+              size="s"
+              variant="secondary"
+              tone="neutral"
+              iconLeft={Plus}
+              onClick={() => setTokenModalOpen(true)}
+              data-testid="create-token-button"
+            >
+              {t('settings.account.newToken')}
+            </Button>
+          }
+        >
+          {mintedSecret && (
+            <Alert status="info">
+              <AlertTitle>{t('settings.account.mintedTitle')}</AlertTitle>
+              <AlertDescription>
+                <div className={styles.secretBox}>
+                  <Text as="span" size="body-xs">
+                    <Code>{mintedSecret}</Code>
+                  </Text>
+                  <CopyButton text={mintedSecret} label={t('common.actions.copy')} />
+                </div>
+              </AlertDescription>
+            </Alert>
+          )}
+
+          <TableContainer aria-label={t('settings.account.tokensTableAria')}>
+            <Table size="m" aria-label={t('settings.account.tokensTableAria')}>
+              <TableHeader>
+                <TableRow>
+                  <TableHead scope="col">{t('settings.account.colToken')}</TableHead>
+                  <TableHead scope="col">{t('settings.account.colScope')}</TableHead>
+                  <TableHead scope="col">{t('settings.account.colLastUsed')}</TableHead>
+                  <TableHead scope="col">{t('settings.account.colExpires')}</TableHead>
+                  <TableHead scope="col" align="end">
+                    {t('settings.account.colAction')}
+                  </TableHead>
                 </TableRow>
-              ))}
-            </TableBody>
-          </Table>
-        </TableContainer>
-      </SettingsSection>
+              </TableHeader>
+              <TableBody>
+                {snapshot.tokens.map((token) => (
+                  <TableRow key={token.id} data-testid="pat-row">
+                    <TableCell>
+                      <div className={styles.cellMain}>
+                        <Text as="span" size="body-s" weight="medium" color="primary">
+                          {token.name}
+                        </Text>
+                        <Text as="span" size="caption-l" color="muted">
+                          <Code>{token.prefix}…</Code>
+                        </Text>
+                      </div>
+                    </TableCell>
+                    <TableCell>
+                      <Badge size="s" status="neutral">
+                        {token.scope}
+                      </Badge>
+                    </TableCell>
+                    <TableCell>
+                      <Text as="span" size="caption-l" color="muted" tabularNums>
+                        {token.lastUsedAt
+                          ? formatTimeAgo(token.lastUsedAt, bcp47, t, port.nowMs())
+                          : t('common.status.never')}
+                      </Text>
+                    </TableCell>
+                    <TableCell>
+                      <Text as="span" size="caption-l" color="muted" tabularNums>
+                        {token.expiresAt
+                          ? formatIsoDay(token.expiresAt.slice(0, 10), bcp47)
+                          : t('common.status.noExpiry')}
+                      </Text>
+                    </TableCell>
+                    <TableCell align="end">
+                      <Tooltip label={t('settings.account.revoke')}>
+                        <IconButton
+                          size="s"
+                          variant="ghost"
+                          tone="danger"
+                          icon={Trash2}
+                          aria-label={`${t('settings.account.revoke')}: ${token.name}`}
+                          onClick={() => setRevokeTarget(token)}
+                          data-testid={`pat-revoke-${token.id}`}
+                        />
+                      </Tooltip>
+                    </TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+          </TableContainer>
+        </SettingsSection>
+      </div>
 
       <Modal open={tokenModalOpen} onOpenChange={setTokenModalOpen}>
         <ModalContent width="s" dismissOnBackdrop>
@@ -346,7 +342,7 @@ export function AccountTab(): ReactElement {
                   data-testid="new-token-name"
                 />
               </FormField>
-              <div className={styles.fieldGrid}>
+              <SettingsGroup layout="fields">
                 <FormField label={t('settings.account.scopeLabel')}>
                   <Select
                     size="m"
@@ -375,7 +371,7 @@ export function AccountTab(): ReactElement {
                     options={expiryOptions}
                   />
                 </FormField>
-              </div>
+              </SettingsGroup>
             </div>
           </ModalBody>
           <ModalFooter>
@@ -441,6 +437,6 @@ export function AccountTab(): ReactElement {
           </ModalFooter>
         </ModalContent>
       </Modal>
-    </SettingsPageColumn>
+    </div>
   );
 }

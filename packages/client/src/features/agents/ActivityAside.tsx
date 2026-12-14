@@ -381,21 +381,20 @@ export function ActivityAside({ episode }: { readonly episode: boolean }): React
 
               {diagnostics.frequentQueries.length > 0 && (
                 <FilterSection title={t('agents.activity.diagFrequent')}>
-                  <div className={styles.facetList}>
+                  <FacetList>
                     {diagnostics.frequentQueries.map((fq) => (
-                      <button
+                      <FacetItem
                         key={fq.id}
-                        type="button"
-                        className={styles.facetRow}
+                        count={fq.count}
+                        pressed={q === fq.query && tool === fq.tool}
                         onClick={() =>
                           jumpToDiagnostic({ show: 'reads', tool: fq.tool, q: fq.query })
                         }
                       >
-                        <span className={styles.facetName}>{fq.query}</span>
-                        <span className={styles.facetCount}>{fq.count}</span>
-                      </button>
+                        {fq.query}
+                      </FacetItem>
                     ))}
-                  </div>
+                  </FacetList>
                 </FilterSection>
               )}
 

@@ -5,8 +5,12 @@ import {
   Input,
   Kbd,
   KbdGroup,
+  PageHeader,
+  SectionNavTrigger,
   Select,
+  SettingsGroup,
   SettingsRow,
+  SettingsSection,
   Table,
   TableBody,
   TableCell,
@@ -23,7 +27,6 @@ import { useDataPort } from '../../../data/ports.js';
 import type { KeyboardPresetId } from '../../../data/types.js';
 import { useI18n, type TranslationKey } from '../../../i18n/index.js';
 import { useWorkspace } from '../../../shell/WorkspaceContext.js';
-import { SettingsPageColumn, SettingsRowSlot, SettingsSection } from '../SettingsPrimitives.js';
 import styles from '../SettingsTabs.module.css';
 
 interface ShortcutSpec {
@@ -242,217 +245,227 @@ export function KeyboardTab(): ReactElement {
   const query = filter.trim().toLowerCase();
 
   return (
-    <SettingsPageColumn
-      title={t('settings.keyboard.title')}
-      description={t('settings.keyboard.description')}
-      testId="settings-keyboard"
-    >
-      <SettingsSection
-        title={t('settings.keyboard.presetSection')}
-        description={t(PRESET_BLURB_KEYS[preset])}
-      >
-        <SettingsRowSlot>
-          <SettingsRow
-            label={t('settings.keyboard.presetActive')}
-            description={
-              overrideCount === 0
-                ? t('settings.keyboard.presetDefaultDesc')
-                : t('settings.keyboard.customBindings', { count: overrideCount })
-            }
+    <div className={styles.column} data-testid="settings-keyboard">
+      <PageHeader
+        title={
+          <SectionNavTrigger
+            label={t('shell.breadcrumbs.settings')}
+            closeLabel={t('common.actions.close')}
           >
-            <div className={styles.inlineControl}>
-              <Select
-                size="s"
-                aria-label={t('settings.keyboard.presetAria')}
-                className={styles.selectWidth}
-                value={preset}
-                onValueChange={(value) => {
-                  if (value === 'notarium' || value === 'vscode' || value === 'obsidian') {
-                    port.updatePreferences({ keyboardPreset: value });
-                  }
-                }}
-                options={presetOptions}
-                data-testid="keyboard-preset-select"
-              />
-              {overrideCount > 0 && (
-                <Button
-                  size="s"
-                  variant="ghost"
-                  tone="neutral"
-                  onClick={() => {
-                    setOverrides({});
-                    toast.show({
-                      title: t('settings.keyboard.resetToastTitle'),
-                      description: t('settings.keyboard.resetToastBody'),
-                      status: 'info',
-                    });
-                  }}
-                >
-                  {t('common.actions.resetAll')}
-                </Button>
-              )}
-            </div>
-          </SettingsRow>
-        </SettingsRowSlot>
-      </SettingsSection>
-
-      <div className={styles.shortcutFilterRow}>
-        <Input
-          size="s"
-          iconLeft={Search}
-          value={filter}
-          onChange={(e) => setFilter(e.currentTarget.value)}
-          onClear={() => setFilter('')}
-          clearable
-          placeholder={t('settings.keyboard.filterPlaceholder')}
-          aria-label={t('settings.keyboard.filterAria')}
-          className={styles.shortcutSearch}
-        />
-        <Text as="span" size="caption-l" color="muted">
-          {t('settings.keyboard.recordHint')}
-        </Text>
-      </div>
-
-      {SECTION_META.map((section) => {
-        const sectionLabel = t(section.labelKey);
-        const rows = SHORTCUTS.filter((item) => {
-          if (item.section !== section.id) {
-            return false;
-          }
-          if (!query) {
-            return true;
-          }
-          return (
-            t(item.labelKey).toLowerCase().includes(query) ||
-            t(item.hintKey).toLowerCase().includes(query)
-          );
-        });
-        if (rows.length === 0) {
-          return null;
+            {t('settings.keyboard.title')}
+          </SectionNavTrigger>
         }
-        const tableAria = t('settings.keyboard.tableAria', { section: sectionLabel });
-        return (
-          <SettingsSection key={section.id} title={sectionLabel} variant="plain">
-            <TableContainer aria-label={tableAria}>
-              <Table size="m" aria-label={tableAria}>
-                <TableHeader>
-                  <TableRow>
-                    <TableHead scope="col">{t('settings.keyboard.colCommand')}</TableHead>
-                    <TableHead scope="col" align="end">
-                      {t('settings.keyboard.colShortcut')}
-                    </TableHead>
-                  </TableRow>
-                </TableHeader>
-                <TableBody>
-                  {rows.map((item) => {
-                    const label = t(item.labelKey);
-                    const hint = t(item.hintKey);
-                    const bindings = overrides[item.id] ?? item.defaults[preset];
-                    const isOverridden = Object.prototype.hasOwnProperty.call(overrides, item.id);
-                    const isRecording = recordingId === item.id;
-                    return (
-                      <TableRow key={item.id}>
-                        <TableCell>
-                          <div className={styles.cellMain}>
-                            <Text as="span" size="body-s" weight="medium" color="primary">
-                              {label}
-                            </Text>
-                            <Text as="span" size="caption-l" color="muted">
-                              {hint}
-                            </Text>
-                          </div>
-                        </TableCell>
-                        <TableCell align="end">
-                          <div className={styles.keyRow}>
-                            {bindings.length === 0 && (
-                              <Text as="span" size="caption-l" color="muted">
-                                {t('settings.keyboard.unbound')}
+        description={t('settings.keyboard.description')}
+      />
+
+      <div className={styles.sections}>
+        <SettingsSection
+          title={t('settings.keyboard.presetSection')}
+          description={t(PRESET_BLURB_KEYS[preset])}
+        >
+          <SettingsGroup>
+            <SettingsRow
+              label={t('settings.keyboard.presetActive')}
+              description={
+                overrideCount === 0
+                  ? t('settings.keyboard.presetDefaultDesc')
+                  : t('settings.keyboard.customBindings', { count: overrideCount })
+              }
+            >
+              <div className={styles.inlineControl}>
+                <Select
+                  size="s"
+                  aria-label={t('settings.keyboard.presetAria')}
+                  className={styles.selectWidth}
+                  value={preset}
+                  onValueChange={(value) => {
+                    if (value === 'notarium' || value === 'vscode' || value === 'obsidian') {
+                      port.updatePreferences({ keyboardPreset: value });
+                    }
+                  }}
+                  options={presetOptions}
+                  data-testid="keyboard-preset-select"
+                />
+                {overrideCount > 0 && (
+                  <Button
+                    size="s"
+                    variant="ghost"
+                    tone="neutral"
+                    onClick={() => {
+                      setOverrides({});
+                      toast.show({
+                        title: t('settings.keyboard.resetToastTitle'),
+                        description: t('settings.keyboard.resetToastBody'),
+                        status: 'info',
+                      });
+                    }}
+                  >
+                    {t('common.actions.resetAll')}
+                  </Button>
+                )}
+              </div>
+            </SettingsRow>
+          </SettingsGroup>
+        </SettingsSection>
+
+        <div className={styles.shortcutFilterRow}>
+          <Input
+            size="s"
+            iconLeft={Search}
+            value={filter}
+            onChange={(e) => setFilter(e.currentTarget.value)}
+            onClear={() => setFilter('')}
+            clearable
+            placeholder={t('settings.keyboard.filterPlaceholder')}
+            aria-label={t('settings.keyboard.filterAria')}
+            className={styles.shortcutSearch}
+          />
+          <Text as="span" size="caption-l" color="muted">
+            {t('settings.keyboard.recordHint')}
+          </Text>
+        </div>
+
+        {SECTION_META.map((section) => {
+          const sectionLabel = t(section.labelKey);
+          const rows = SHORTCUTS.filter((item) => {
+            if (item.section !== section.id) {
+              return false;
+            }
+            if (!query) {
+              return true;
+            }
+            return (
+              t(item.labelKey).toLowerCase().includes(query) ||
+              t(item.hintKey).toLowerCase().includes(query)
+            );
+          });
+          if (rows.length === 0) {
+            return null;
+          }
+          const tableAria = t('settings.keyboard.tableAria', { section: sectionLabel });
+          return (
+            <SettingsSection key={section.id} title={sectionLabel}>
+              <TableContainer aria-label={tableAria}>
+                <Table size="m" aria-label={tableAria}>
+                  <TableHeader>
+                    <TableRow>
+                      <TableHead scope="col">{t('settings.keyboard.colCommand')}</TableHead>
+                      <TableHead scope="col" align="end">
+                        {t('settings.keyboard.colShortcut')}
+                      </TableHead>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {rows.map((item) => {
+                      const label = t(item.labelKey);
+                      const hint = t(item.hintKey);
+                      const bindings = overrides[item.id] ?? item.defaults[preset];
+                      const isOverridden = Object.prototype.hasOwnProperty.call(overrides, item.id);
+                      const isRecording = recordingId === item.id;
+                      return (
+                        <TableRow key={item.id}>
+                          <TableCell>
+                            <div className={styles.cellMain}>
+                              <Text as="span" size="body-s" weight="medium" color="primary">
+                                {label}
                               </Text>
-                            )}
-                            {bindings.map((chord, index) => (
-                              <span key={`${item.id}-${index}`} className={styles.keyChip}>
-                                <KbdGroup
-                                  separator={
-                                    chord.length === 2 && chord[0] === 'G'
-                                      ? t('settings.keyboard.chordThen')
-                                      : '+'
-                                  }
+                              <Text as="span" size="caption-l" color="muted">
+                                {hint}
+                              </Text>
+                            </div>
+                          </TableCell>
+                          <TableCell align="end">
+                            <div className={styles.keyRow}>
+                              {bindings.length === 0 && (
+                                <Text as="span" size="caption-l" color="muted">
+                                  {t('settings.keyboard.unbound')}
+                                </Text>
+                              )}
+                              {bindings.map((chord, index) => (
+                                <span key={`${item.id}-${index}`} className={styles.keyChip}>
+                                  <KbdGroup
+                                    separator={
+                                      chord.length === 2 && chord[0] === 'G'
+                                        ? t('settings.keyboard.chordThen')
+                                        : '+'
+                                    }
+                                  >
+                                    {chord.map((cap, capIndex) => (
+                                      <Kbd key={capIndex} size="s">
+                                        {cap}
+                                      </Kbd>
+                                    ))}
+                                  </KbdGroup>
+                                  <Tooltip label={t('settings.keyboard.removeAria', { label })}>
+                                    <IconButton
+                                      size="s"
+                                      variant="ghost"
+                                      tone="neutral"
+                                      icon={X}
+                                      aria-label={t('settings.keyboard.removeAria', { label })}
+                                      onClick={() =>
+                                        setOverrides((current) => ({
+                                          ...current,
+                                          [item.id]: bindings.filter((_, i) => i !== index),
+                                        }))
+                                      }
+                                    />
+                                  </Tooltip>
+                                </span>
+                              ))}
+
+                              {isRecording ? (
+                                <Button
+                                  size="s"
+                                  variant="secondary"
+                                  tone="accent"
+                                  onClick={() => setRecordingId(null)}
                                 >
-                                  {chord.map((cap, capIndex) => (
-                                    <Kbd key={capIndex} size="s">
-                                      {cap}
-                                    </Kbd>
-                                  ))}
-                                </KbdGroup>
-                                <Tooltip label={t('settings.keyboard.removeAria', { label })}>
+                                  {t('settings.keyboard.pressKeys')}
+                                </Button>
+                              ) : (
+                                <Tooltip label={t('settings.keyboard.addAria', { label })}>
                                   <IconButton
                                     size="s"
                                     variant="ghost"
                                     tone="neutral"
-                                    icon={X}
-                                    aria-label={t('settings.keyboard.removeAria', { label })}
+                                    icon={Plus}
+                                    aria-label={t('settings.keyboard.addAria', { label })}
+                                    onClick={() => setRecordingId(item.id)}
+                                  />
+                                </Tooltip>
+                              )}
+
+                              {isOverridden && (
+                                <Tooltip label={t('settings.keyboard.resetAria', { label })}>
+                                  <IconButton
+                                    size="s"
+                                    variant="ghost"
+                                    tone="neutral"
+                                    icon={RotateCcw}
+                                    aria-label={t('settings.keyboard.resetAria', { label })}
                                     onClick={() =>
-                                      setOverrides((current) => ({
-                                        ...current,
-                                        [item.id]: bindings.filter((_, i) => i !== index),
-                                      }))
+                                      setOverrides((current) => {
+                                        const next = { ...current };
+                                        delete next[item.id];
+                                        return next;
+                                      })
                                     }
                                   />
                                 </Tooltip>
-                              </span>
-                            ))}
-
-                            {isRecording ? (
-                              <Button
-                                size="s"
-                                variant="secondary"
-                                tone="accent"
-                                onClick={() => setRecordingId(null)}
-                              >
-                                {t('settings.keyboard.pressKeys')}
-                              </Button>
-                            ) : (
-                              <Tooltip label={t('settings.keyboard.addAria', { label })}>
-                                <IconButton
-                                  size="s"
-                                  variant="ghost"
-                                  tone="neutral"
-                                  icon={Plus}
-                                  aria-label={t('settings.keyboard.addAria', { label })}
-                                  onClick={() => setRecordingId(item.id)}
-                                />
-                              </Tooltip>
-                            )}
-
-                            {isOverridden && (
-                              <Tooltip label={t('settings.keyboard.resetAria', { label })}>
-                                <IconButton
-                                  size="s"
-                                  variant="ghost"
-                                  tone="neutral"
-                                  icon={RotateCcw}
-                                  aria-label={t('settings.keyboard.resetAria', { label })}
-                                  onClick={() =>
-                                    setOverrides((current) => {
-                                      const next = { ...current };
-                                      delete next[item.id];
-                                      return next;
-                                    })
-                                  }
-                                />
-                              </Tooltip>
-                            )}
-                          </div>
-                        </TableCell>
-                      </TableRow>
-                    );
-                  })}
-                </TableBody>
-              </Table>
-            </TableContainer>
-          </SettingsSection>
-        );
-      })}
-    </SettingsPageColumn>
+                              )}
+                            </div>
+                          </TableCell>
+                        </TableRow>
+                      );
+                    })}
+                  </TableBody>
+                </Table>
+              </TableContainer>
+            </SettingsSection>
+          );
+        })}
+      </div>
+    </div>
   );
 }

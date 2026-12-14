@@ -46,8 +46,9 @@
 }
 
 .fileCodeWrap {
+  display: block;
   min-inline-size: 0;
-  flex: 1 1 auto;
+  flex: 1 1 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -60,4 +61,8 @@
   white-space: nowrap;
   display: inline-block;
   vertical-align: middle;
+}
+
+.fileCopy {
+  flex: none;
 }

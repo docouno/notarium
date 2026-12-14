@@ -2,6 +2,8 @@ import { useMemo, useState, type ReactElement } from 'react';
 import { Navigate } from 'react-router';
 import {
   Button,
+  Card,
+  CardBody,
   Code,
   FormField,
   Input,
@@ -13,7 +15,12 @@ import {
   ModalFooter,
   ModalHeader,
   ModalTitle,
+  PageHeader,
+  SectionNavTrigger,
+  SettingsGroup,
   SettingsRow,
+  SettingsSection,
+  StatusDot,
   StickyActionBar,
   Text,
   Textarea,
@@ -24,7 +31,6 @@ import { workspaceManagementRoute } from '../../../app/routePaths.js';
 import { useDataPort } from '../../../data/ports.js';
 import { RichText, useI18n } from '../../../i18n/index.js';
 import { useWorkspace } from '../../../shell/WorkspaceContext.js';
-import { SettingsPageColumn, SettingsRowSlot, SettingsSection } from '../SettingsPrimitives.js';
 import styles from '../SettingsTabs.module.css';
 
 const CODE_RENDERERS = {
@@ -77,98 +83,109 @@ export function SpaceGeneralTab(): ReactElement {
   }
 
   return (
-    <SettingsPageColumn
-      title={t('management.general.title')}
-      description={t('management.general.description')}
-      testId="management-general"
-    >
-      <SettingsSection title={t('management.general.identitySection')}>
-        <SettingsRowSlot>
-          <div className={styles.formStack}>
-            <div className={styles.fieldGrid}>
-              <FormField label={t('management.general.displayName')} required>
-                <Input
-                  size="m"
-                  value={name}
-                  onChange={(e) => setName(e.currentTarget.value)}
-                  maxLength={120}
-                  data-testid="space-name-input"
-                />
-              </FormField>
-              <FormField
-                label={t('management.general.urlHandle')}
-                description={
-                  <RichText
-                    template={t('management.general.urlHandleDesc', {
-                      slug: slug || savedSlug,
-                    })}
-                    components={CODE_RENDERERS}
-                  />
-                }
-              >
-                <Input
-                  size="m"
-                  value={slug}
-                  onChange={(e) =>
-                    setSlug(e.currentTarget.value.toLowerCase().replace(/[^a-z0-9_-]/g, ''))
-                  }
-                  spellCheck={false}
-                />
-              </FormField>
-            </div>
-
-            <FormField
-              label={t('management.general.descriptionField')}
-              optional={t('common.fields.optional')}
-              description={t('management.general.descriptionHelp')}
-            >
-              <Textarea
-                size="m"
-                autosize
-                minRows={2}
-                maxRows={5}
-                value={description}
-                onChange={(e) => setDescription(e.currentTarget.value)}
-              />
-            </FormField>
-
-            {snapshot && snapshot.aliases.length > 0 && (
-              <Text as="p" size="caption-l" color="muted">
-                {t('management.general.formerHandles', {
-                  aliases: snapshot.aliases.join(', '),
-                })}
-              </Text>
-            )}
-          </div>
-        </SettingsRowSlot>
-      </SettingsSection>
-
-      <SettingsSection
-        title={t('management.general.dangerSection')}
-        description={t('management.general.dangerDescription')}
-        danger
-      >
-        <SettingsRowSlot>
-          <SettingsRow
-            label={t('management.general.deleteSpaceLabel', { name: savedName })}
-            description={t('management.general.deleteSpaceDescription')}
+    <div className={styles.column} data-testid="management-general">
+      <PageHeader
+        title={
+          <SectionNavTrigger
+            label={t('shell.breadcrumbs.management')}
+            closeLabel={t('common.actions.close')}
           >
-            <Button
-              size="s"
-              variant="secondary"
-              iconLeft={Trash2}
-              onClick={() => setDeleteOpen(true)}
-            >
-              {t('management.general.moveToTrash')}
-            </Button>
-          </SettingsRow>
-        </SettingsRowSlot>
-      </SettingsSection>
+            {t('management.general.title')}
+          </SectionNavTrigger>
+        }
+        description={t('management.general.description')}
+      />
+
+      <div className={styles.sections}>
+        <SettingsSection title={t('management.general.identitySection')}>
+          <SettingsGroup>
+            <div className={styles.formStack}>
+              <SettingsGroup layout="fields">
+                <FormField label={t('management.general.displayName')} required>
+                  <Input
+                    size="m"
+                    value={name}
+                    onChange={(e) => setName(e.currentTarget.value)}
+                    maxLength={120}
+                    data-testid="space-name-input"
+                  />
+                </FormField>
+                <FormField
+                  label={t('management.general.urlHandle')}
+                  description={
+                    <RichText
+                      template={t('management.general.urlHandleDesc', {
+                        slug: slug || savedSlug,
+                      })}
+                      components={CODE_RENDERERS}
+                    />
+                  }
+                >
+                  <Input
+                    size="m"
+                    value={slug}
+                    onChange={(e) =>
+                      setSlug(e.currentTarget.value.toLowerCase().replace(/[^a-z0-9_-]/g, ''))
+                    }
+                    spellCheck={false}
+                  />
+                </FormField>
+              </SettingsGroup>
+
+              <FormField
+                label={t('management.general.descriptionField')}
+                optional={t('common.fields.optional')}
+                description={t('management.general.descriptionHelp')}
+              >
+                <Textarea
+                  size="m"
+                  autosize
+                  minRows={2}
+                  maxRows={5}
+                  value={description}
+                  onChange={(e) => setDescription(e.currentTarget.value)}
+                />
+              </FormField>
+
+              {snapshot && snapshot.aliases.length > 0 && (
+                <Text as="p" size="caption-l" color="muted">
+                  {t('management.general.formerHandles', {
+                    aliases: snapshot.aliases.join(', '),
+                  })}
+                </Text>
+              )}
+            </div>
+          </SettingsGroup>
+        </SettingsSection>
+
+        <SettingsSection
+          title={t('management.general.dangerSection')}
+          description={t('management.general.dangerDescription')}
+        >
+          <Card size="m" variant="outline" status="danger">
+            <CardBody>
+              <SettingsRow
+                label={t('management.general.deleteSpaceLabel', { name: savedName })}
+                description={t('management.general.deleteSpaceDescription')}
+              >
+                <Button
+                  size="s"
+                  variant="secondary"
+                  tone="danger"
+                  iconLeft={Trash2}
+                  onClick={() => setDeleteOpen(true)}
+                >
+                  {t('management.general.moveToTrash')}
+                </Button>
+              </SettingsRow>
+            </CardBody>
+          </Card>
+        </SettingsSection>
+      </div>
 
       {dirty && (
         <StickyActionBar
           state="dirty"
-          aria-label={t('management.general.unsavedChanges')}
           actions={
             <>
               <Button
@@ -196,7 +213,7 @@ export function SpaceGeneralTab(): ReactElement {
           }
         >
           <span className={styles.stickyStatus} role="status">
-            <span className={styles.dirtyDot} aria-hidden="true" />
+            <StatusDot status="accent" />
             <Text as="span" size="body-xs" color="primary">
               {t('management.general.unsavedChanges')}
             </Text>
@@ -239,6 +256,6 @@ export function SpaceGeneralTab(): ReactElement {
           </ModalFooter>
         </ModalContent>
       </Modal>
-    </SettingsPageColumn>
+    </div>
   );
 }
