@@ -534,3 +534,287 @@ async fn local_chat_staging_cannot_publish_after_cancellation_or_lease_turnover(
     assert_eq!(retried.value.seq.get(), 1);
     runtime.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn pg_handoff_export_chunk_cancels_promptly_under_revocation_fence() {
+    use notarium_canonical::peers::{
+        archive_export::{ExportPublication, StoredExport},
+        archive_import::{ArchiveCommitAuthority, ArchiveObject, ArchiveObjectKind},
+    };
+    use notarium_core::ports::{
+        ARCHIVE_REVOCATION_FENCE, ArchiveRevocationLease, RegisteredArchiveReaders, RevocationLease,
+    };
+
+    struct StaticLease;
+    impl RevocationLease for StaticLease {
+        fn check(&self) -> Result<(), PortError> {
+            Ok(())
+        }
+    }
+    impl ArchiveRevocationLease for StaticLease {
+        fn revalidate_archive(&self) -> PortFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    let fixtures = StorageTestFixtures::load_required();
+    let schema = fixtures.fresh_pg_schema();
+    let installation = sample_installation_id(0xc3);
+    let mut cfg = fixtures
+        .open_pg_s3_config(installation.clone(), &schema)
+        .await;
+    let SqlBackendConfig::Postgres { pool_size, .. } = &mut cfg.sql else {
+        unreachable!()
+    };
+    *pool_size = 1;
+    let (store, runtime) = CanonicalRuntime::open(cfg).await.unwrap();
+    let (scope, owner, _) = seed_personal_chat(&store, 0xc3).await;
+    let ctx = || with_archive_credential(owner_ctx(&scope, owner.clone()));
+    let job = store
+        .create_archive_job(
+            ctx(),
+            next_mutation(
+                &scope,
+                &owner,
+                ContentJobKind::ExportSpace { encrypted: false },
+            ),
+            Box::new(StaticLease),
+        )
+        .await
+        .unwrap()
+        .value;
+    let claim = store
+        .claim_next_job(
+            &make_budget(),
+            &scope,
+            "export-worker",
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(claim.job.id, job.id);
+    let namespace = ContentDigest::from_bytes([0xc3; 32]);
+    let artifact_id = ArtifactId::from_bytes([0xc3; 16]);
+    let object = ArchiveObject {
+        installation,
+        namespace,
+        scope: scope.clone(),
+        id: artifact_id.clone(),
+        kind: ArchiveObjectKind::Export,
+        digest: ContentDigest::from_bytes([0xc4; 32]),
+        bytes: 16,
+        segments: Vec::new(),
+    };
+    store
+        .reserve_archive_upload(
+            &ctx(),
+            &claim,
+            artifact_id.clone(),
+            ArchiveObjectKind::Export,
+            16,
+            namespace,
+        )
+        .await
+        .unwrap();
+    let space = store.read_space(&scope.space_id).await.unwrap();
+    store
+        .complete_archive_job(
+            &make_budget(),
+            &scope,
+            &claim,
+            notarium_canonical::JobCompletionOutcome::Exported(ExportPublication {
+                descriptor: StoredExport {
+                    object,
+                    chat_taint_mask: 0,
+                },
+                cut: space.last_seq,
+                privacy_generation: 0,
+                files: 1,
+            }),
+            ArchiveCommitAuthority::new(Box::new(StaticLease)),
+        )
+        .await
+        .unwrap();
+
+    let pointer = store
+        .open_committed_export(ctx(), &artifact_id, async |_| Ok(ctx()))
+        .await
+        .unwrap();
+    let readers = RegisteredArchiveReaders {
+        caller: ctx(),
+        origin: None,
+        lease: Arc::new(StaticLease),
+    };
+    let permit = store
+        .authorize_export_chunk(&pointer, &make_budget(), &readers)
+        .await
+        .unwrap();
+
+    // Hold the exclusive revocation fence on a separate PG session so
+    // `handoff_export_chunk` blocks inside its shared advisory-lock query.
+    let mut blocker = fixtures.open_raw_pg().await;
+    let mut observer = fixtures.open_raw_pg().await;
+    let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut blocker)
+        .await
+        .unwrap();
+    sqlx::query("SELECT pg_advisory_lock($1)")
+        .bind(ARCHIVE_REVOCATION_FENCE)
+        .execute(&mut blocker)
+        .await
+        .unwrap();
+
+    let mut call_budget = make_budget();
+    call_budget.remaining = Duration::from_secs(30);
+    let cancel = call_budget.cancellation.clone();
+    let mut handoff = Box::pin(store.handoff_export_chunk(&call_budget, permit, move || Ok(())));
+    let blocked_pid = tokio::select! {
+        res = &mut handoff => panic!("handoff must block on revocation fence: {res:?}"),
+        pid = tokio::time::timeout(
+            Duration::from_secs(5),
+            waiting_reader_pid(&mut observer, blocker_pid, None),
+        ) => pid.unwrap(),
+    };
+
+    cancel.cancel();
+    let result = tokio::time::timeout(Duration::from_secs(2), handoff)
+        .await
+        .expect("cancelled handoff_export_chunk must not hang in tx.rollback().await");
+    assert!(
+        matches!(result, Err(PortError::Cancelled(e)) if e.effect() == CommitEffect::NotCommitted),
+        "expected Cancelled(NotCommitted), got {result:?}"
+    );
+
+    sqlx::query("SELECT pg_advisory_unlock($1)")
+        .bind(ARCHIVE_REVOCATION_FENCE)
+        .execute(&mut blocker)
+        .await
+        .unwrap();
+    assert_session_closed(&mut observer, blocked_pid).await;
+    assert_eq!(
+        store.read_space(&scope.space_id).await.unwrap().scope,
+        scope
+    );
+
+    runtime.shutdown().await.unwrap();
+    fixtures.drop_pg_schema(&schema).await;
+}
+
+#[tokio::test]
+async fn pg_update_lease_forces_read_committed_under_repeatable_read_default() {
+    let fixtures = StorageTestFixtures::load_required();
+    let schema = fixtures.fresh_pg_schema();
+    let mut cfg = fixtures
+        .open_pg_s3_config(sample_installation_id(0xc5), &schema)
+        .await;
+    let SqlBackendConfig::Postgres { pool_size, .. } = &mut cfg.sql else {
+        unreachable!()
+    };
+    *pool_size = 1;
+    let (store, runtime) = CanonicalRuntime::open(cfg.clone()).await.unwrap();
+    let (scope, owner, _) = seed_personal_chat(&store, 0xc5).await;
+    let note_id = sample_note_id(0xc5);
+    let note_rev = store
+        .create_note(
+            owner_ctx(&scope, owner.clone()),
+            next_mutation(
+                &scope,
+                &owner,
+                CreateNote {
+                    folder_page: false,
+                    note: note_id.clone(),
+                    parent: None,
+                    slug: "lease-isolation".into(),
+                    class: DocClass::UserDoc,
+                    carrier: "# Lease Isolation\n".into(),
+                },
+            ),
+        )
+        .await
+        .unwrap()
+        .value
+        .revision;
+
+    // Configure session default isolation to REPEATABLE READ on the sole
+    // pooled PG connection. Without `BEGIN ISOLATION LEVEL READ COMMITTED`,
+    // `update_lease`'s snapshot would be frozen before the advisory lock.
+    let applied = store
+        .execute_diagnostic_read_sql_for_test(
+            None,
+            "SELECT CASE WHEN set_config('default_transaction_isolation', 'repeatable read', false) = 'repeatable read' THEN 1::bigint ELSE 0::bigint END",
+        )
+        .await
+        .unwrap();
+    assert_eq!(applied, 1);
+
+    let mut blocker = fixtures.open_raw_pg().await;
+    let mut observer = fixtures.open_raw_pg().await;
+    let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut blocker)
+        .await
+        .unwrap();
+    sqlx::query("SELECT pg_advisory_lock(hashtextextended($1, 7311229))")
+        .bind(&schema)
+        .execute(&mut blocker)
+        .await
+        .unwrap();
+
+    let rev_ctx = support::maintenance_ctx(ServicePurpose::Revocation);
+    let mut advance =
+        Box::pin(store.advance_space_lease(&rev_ctx, &scope, LeaseEpoch::new(2).unwrap()));
+    tokio::select! {
+        res = &mut advance => panic!("advance_space_lease must block on schema advisory lock: {res:?}"),
+        pid = tokio::time::timeout(
+            Duration::from_secs(5),
+            waiting_reader_pid(&mut observer, blocker_pid, None),
+        ) => { let _ = pid.unwrap(); }
+    }
+
+    // While `advance_space_lease` is already inside its transaction waiting on
+    // the advisory lock, commit a concurrent active collab room on a second
+    // PG session.
+    let mut peer = fixtures.open_raw_pg().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO \"{schema}\".collab_sessions(
+            space_id, note_id, lease_epoch, lineage_epoch, carrier_rev_id,
+            yrs_snapshot_blob, yrs_snapshot_blake3, room_state, owner_id, updated_seq
+         ) VALUES ($1, $2, 1, 1, $3, NULL, NULL, 'active', 'peer-owner', 1)"
+    )))
+    .bind(scope.space_id.as_str())
+    .bind(note_id.as_str())
+    .bind(note_rev.as_str())
+    .execute(&mut peer)
+    .await
+    .unwrap();
+
+    sqlx::query("SELECT pg_advisory_unlock(hashtextextended($1, 7311229))")
+        .bind(&schema)
+        .execute(&mut blocker)
+        .await
+        .unwrap();
+
+    advance.await.unwrap();
+
+    let room_state: String = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT room_state FROM \"{schema}\".collab_sessions WHERE space_id=$1 AND note_id=$2"
+    )))
+    .bind(scope.space_id.as_str())
+    .bind(note_id.as_str())
+    .fetch_one(&mut peer)
+    .await
+    .unwrap();
+    assert_eq!(
+        room_state, "fenced",
+        "update_lease must run under READ COMMITTED and fence rooms committed while awaiting the advisory lock"
+    );
+    assert!(
+        store
+            .room_fences()
+            .is_room_fenced(&scope.space_id, &note_id),
+        "in-memory room_fences must reflect the newly fenced room"
+    );
+
+    runtime.shutdown().await.unwrap();
+    fixtures.drop_pg_schema(&schema).await;
+}

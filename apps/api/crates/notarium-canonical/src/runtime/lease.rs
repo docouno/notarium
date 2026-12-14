@@ -272,7 +272,7 @@ impl CanonicalStore {
                         .as_millis()
                         .min(i32::MAX as u128);
                     let begin = format!(
-                        "BEGIN; SET LOCAL statement_timeout='{timeout_ms}ms'; SET LOCAL client_connection_check_interval='10ms'; SELECT pg_advisory_xact_lock_shared(hashtextextended(current_schema(), 7311229))"
+                        "BEGIN ISOLATION LEVEL READ COMMITTED; SET LOCAL statement_timeout='{timeout_ms}ms'; SET LOCAL client_connection_check_interval='10ms'; SELECT pg_advisory_xact_lock_shared(hashtextextended(current_schema(), 7311229))"
                     );
                     let mut tx = lease
                         .conn()

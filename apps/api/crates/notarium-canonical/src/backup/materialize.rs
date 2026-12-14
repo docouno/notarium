@@ -1,9 +1,6 @@
-use std::{
-    collections::VecDeque,
-    sync::{Arc, Condvar, Mutex, OnceLock},
+use super::{
+    BackupWitness, DecodedPostgresSpoolV1, PostgresSpoolValue, pool, verified_spool_tables,
 };
-
-use super::{BackupWitness, DecodedPostgresSpoolV1, PostgresSpoolValue, verified_spool_tables};
 use crate::codec::{cancelled_not_committed, internal_not_committed};
 use notarium_core::{
     DomainError,
@@ -11,7 +8,7 @@ use notarium_core::{
     ports::Cancellation,
 };
 use sqlx::{Acquire, Postgres, QueryBuilder, Transaction};
-use tokio::sync::{Semaphore, mpsc, oneshot};
+use tokio::sync::{Semaphore, mpsc};
 
 const RESTORE_BATCH_MAX_ROWS: usize = 128;
 const RESTORE_BATCH_MAX_BINDS: usize = 8_000;
@@ -19,59 +16,6 @@ const RESTORE_BATCH_MAX_BYTES: usize = 512 * 1024;
 const RESTORE_CHANNEL_CAPACITY: usize = 64;
 
 static SOURCE_WORKERS: Semaphore = Semaphore::const_new(2);
-
-struct SourceWorkerPool {
-    queue: Mutex<VecDeque<Box<dyn FnOnce() + Send>>>,
-    ready: Condvar,
-}
-
-impl SourceWorkerPool {
-    fn global() -> Result<&'static Arc<Self>, PortError> {
-        static POOL: OnceLock<Arc<SourceWorkerPool>> = OnceLock::new();
-        if let Some(pool) = POOL.get() {
-            return Ok(pool);
-        }
-        let pool = Arc::new(Self {
-            queue: Mutex::new(VecDeque::new()),
-            ready: Condvar::new(),
-        });
-        // Lazily spin up at most 2 reusable threads outside Tokio's blocking pool.
-        let installed = POOL.get_or_init(|| {
-            for idx in 0..2 {
-                let worker_pool = Arc::clone(&pool);
-                if let Err(err) = std::thread::Builder::new()
-                    .name(format!("notarium-pg-spool-reader-{idx}"))
-                    .spawn(move || {
-                        loop {
-                            let task = {
-                                let mut guard =
-                                    worker_pool.queue.lock().unwrap_or_else(|e| e.into_inner());
-                                while guard.is_empty() {
-                                    guard = worker_pool
-                                        .ready
-                                        .wait(guard)
-                                        .unwrap_or_else(|e| e.into_inner());
-                                }
-                                guard.pop_front().expect("non-empty worker queue")
-                            };
-                            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(task));
-                        }
-                    })
-                {
-                    tracing::error!(?err, idx, "failed to spawn pg spool reader worker");
-                }
-            }
-            pool
-        });
-        Ok(installed)
-    }
-
-    fn execute(&self, task: Box<dyn FnOnce() + Send>) {
-        let mut guard = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-        guard.push_back(task);
-        self.ready.notify_one();
-    }
-}
 
 async fn run_spool_parser<T: Send + 'static>(
     cancellation: &Cancellation,
@@ -84,21 +28,15 @@ async fn run_spool_parser<T: Send + 'static>(
             .acquire()
             .await
             .expect("source worker limit is never closed");
-        let pool = SourceWorkerPool::global()?;
-        let (reply, result) = oneshot::channel();
         let worker_cancel = cancellation.clone();
-        pool.execute(Box::new(move || {
+        let result = pool::spawn_io("read_archive_source", move || {
             let _permit = permit;
-            if reply.is_closed() {
-                return;
-            }
-            let outcome = if worker_cancel.is_cancelled() {
+            if worker_cancel.is_cancelled() {
                 Err(cancelled())
             } else {
                 work()
-            };
-            let _ = reply.send(outcome);
-        }));
+            }
+        })?;
         result
             .await
             .map_err(|err| internal_not_committed("read_archive_source", err.to_string()))?

@@ -48,6 +48,9 @@ pub(super) async fn delete_segment(
     version: Option<&str>,
     cancellation: &Cancellation,
 ) -> Result<(), PortError> {
+    if version.is_some_and(|id| id.is_empty() || id == "null") {
+        return Err(invalid(ValidationReason::InvalidAuthority));
+    }
     let query = version
         .map(|id| ("versionId".to_owned(), id.to_owned()))
         .into_iter()
@@ -487,6 +490,37 @@ mod tests {
         delete_abandoned_segment(storage.remote.as_ref().unwrap(), "key", &cancel)
             .await
             .unwrap();
+        assert!(transport.exchanges.lock().unwrap().is_empty());
+        drop(storage);
+        fs::remove_dir_all(root.root()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn delete_abandoned_rejects_null_version_id_without_issuing_delete() {
+        let (remote, transport) = enabled_store([(
+            Method::GET,
+            None,
+            response(
+                200,
+                None,
+                b"<ListVersionsResult>\
+                    <IsTruncated>false</IsTruncated>\
+                    <Version><Key>R&amp;D Lab/archives/key</Key><VersionId>null</VersionId><IsLatest>true</IsLatest></Version>\
+                  </ListVersionsResult>",
+            ),
+        )])
+        .await;
+        let (root, storage, _object) = cloud_export(remote);
+        let cancel = Cancellation::default();
+        let err = delete_abandoned_segment(storage.remote.as_ref().unwrap(), "key", &cancel)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            PortError::Domain(DomainError::ValidationFailed { diagnostic })
+                if diagnostic.reason == ValidationReason::InvalidAuthority
+        ));
+        // Only the ListObjectVersions GET was consumed; zero DELETE ?versionId=null were sent.
         assert!(transport.exchanges.lock().unwrap().is_empty());
         drop(storage);
         fs::remove_dir_all(root.root()).unwrap();

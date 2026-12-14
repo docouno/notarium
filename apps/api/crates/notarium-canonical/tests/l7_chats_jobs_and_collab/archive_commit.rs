@@ -1134,3 +1134,155 @@ async fn archive_cleanup_continues_across_unreadable_registry_keys() {
     }
     fixtures.drop_pg_schema(&schema).await;
 }
+
+#[tokio::test]
+async fn pinned_import_heartbeat_preserves_monotonic_progress() {
+    use notarium_canonical::peers::archive_import::{
+        ArchiveObject, ImportParent, PinnedImportPlan, PlannedImportFolder,
+    };
+
+    let fixtures = StorageTestFixtures::load_required();
+    let local = TempDataRoot::new("pinned-import-heartbeat");
+    let schema = fixtures.fresh_pg_schema();
+    let installation = sample_installation_id(241);
+    let sqlite = CanonicalConfig::local_default(installation.clone(), local.data_root());
+    let pg = fixtures
+        .open_pg_s3_config(installation.clone(), &schema)
+        .await;
+    for config in [sqlite, pg] {
+        let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
+        let (owner, scope) = archive_space(&store, 241).await;
+        let root_folder = sample_folder_id(241);
+        let ctx = || with_archive_credential(owner_ctx(&scope, owner.clone()));
+        let namespace = ContentDigest::from_bytes([41; 32]);
+        let source_id = ArtifactId::from_bytes([1; 16]);
+        let source_digest = ContentDigest::from_bytes([2; 32]);
+        let source_object = ArchiveObject {
+            installation: installation.clone(),
+            namespace,
+            scope: scope.clone(),
+            id: source_id.clone(),
+            kind: ArchiveObjectKind::Source,
+            digest: source_digest,
+            bytes: 16,
+            segments: Vec::new(),
+        };
+        store
+            .reserve_archive_source_upload(&ctx(), source_id.clone(), 16, namespace)
+            .await
+            .unwrap();
+        store
+            .finish_archive_source_upload(&ctx(), source_object, Box::new(LiveRegistration))
+            .await
+            .unwrap();
+        let job = store
+            .create_archive_job(
+                ctx(),
+                next_mutation(
+                    &scope,
+                    &owner,
+                    ContentJobKind::Import {
+                        artifact: source_id.clone(),
+                    },
+                ),
+                Box::new(LiveRegistration),
+            )
+            .await
+            .unwrap()
+            .value;
+        let claim = store
+            .claim_next_job(
+                &make_budget(),
+                &scope,
+                "import-worker",
+                Duration::from_secs(30),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(claim.job.id, job.id);
+
+        let plan_id = ArtifactId::from_bytes([3; 16]);
+        let plan_digest = ContentDigest::from_bytes([4; 32]);
+        let plan_object = ArchiveObject {
+            installation: installation.clone(),
+            namespace,
+            scope: scope.clone(),
+            id: plan_id.clone(),
+            kind: ArchiveObjectKind::ImportPlan,
+            digest: plan_digest,
+            bytes: 32,
+            segments: Vec::new(),
+        };
+        store
+            .reserve_archive_upload(
+                &ctx(),
+                &claim,
+                plan_id,
+                ArchiveObjectKind::ImportPlan,
+                32,
+                namespace,
+            )
+            .await
+            .unwrap();
+        store
+            .install_import_plan(
+                &ctx(),
+                &claim,
+                PinnedImportPlan {
+                    source: source_id,
+                    source_digest,
+                    object: plan_object,
+                    entries: 10,
+                },
+                ArchiveCommitAuthority::new(Box::new(LiveRegistration)),
+            )
+            .await
+            .unwrap();
+        store
+            .apply_import_folder(
+                &ctx(),
+                &claim,
+                plan_digest,
+                PlannedImportFolder {
+                    ordinal: 1,
+                    parent: ImportParent {
+                        root: root_folder,
+                        ancestors: Vec::new(),
+                    },
+                    id: sample_folder_id(242),
+                    slug: "pinned-dir".into(),
+                    reuse: false,
+                },
+                ArchiveCommitAuthority::new(Box::new(LiveRegistration)),
+            )
+            .await
+            .unwrap();
+
+        let before = store.get_job(ctx(), job.id.clone()).await.unwrap();
+        assert_eq!(before.completed_units, 1);
+        assert_eq!(before.total_units, Some(10));
+
+        // A stale heartbeat reporting 0/999 must renew the lease without
+        // overwriting durable monotonic progress on a pinned import job.
+        store
+            .heartbeat_job_lease(
+                &make_budget(),
+                &scope,
+                &job.id,
+                &claim.lease_owner,
+                claim.job.lease,
+                Duration::from_secs(30),
+                0,
+                Some(999),
+            )
+            .await
+            .unwrap();
+        let after = store.get_job(ctx(), job.id.clone()).await.unwrap();
+        assert_eq!(after.completed_units, 1);
+        assert_eq!(after.total_units, Some(10));
+
+        runtime.shutdown().await.unwrap();
+    }
+    fixtures.drop_pg_schema(&schema).await;
+}

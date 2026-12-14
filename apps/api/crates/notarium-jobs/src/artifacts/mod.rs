@@ -128,8 +128,14 @@ impl ArchiveStorage {
         let storage = self.clone();
         let scratch = io.run(move |_| storage.scratch()).await?;
         let result = work(scratch.clone()).await;
-        // A cleanup failure has the same recovery path as a stopped worker.
-        let _ = io
+        // Run cleanup under an uncancelled token while preserving blocking
+        // admission so cancelled/revoked operations remove scratch immediately.
+        let uncancelled = Cancellation::default();
+        let cleanup_io = match io {
+            BlockingIo::Pool(pool, _) => BlockingIo::Pool(pool, &uncancelled),
+            BlockingIo::Upload(permit, _) => BlockingIo::Upload(permit, &uncancelled),
+        };
+        let _ = cleanup_io
             .run(move |_| {
                 if let Some(scratch) = Arc::into_inner(scratch) {
                     scratch.remove();

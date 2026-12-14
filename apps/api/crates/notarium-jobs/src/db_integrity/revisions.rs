@@ -899,7 +899,7 @@ pub(super) struct FolderTree {
     roots: BTreeMap<Key, Key>,
     known_parents: BTreeMap<Key, Key>,
     known_roots: BTreeSet<Key>,
-    known_complete: bool,
+    pub(super) known_complete: bool,
     frontier: BTreeMap<Key, u16>,
     next_frontier: BTreeMap<Key, u16>,
 }
@@ -918,8 +918,15 @@ impl Default for FolderTree {
 }
 
 impl FolderTree {
+    #[cfg(test)]
+    pub(super) fn register_root(&mut self, space: &str, root: &str) {
+        let root_key = key(&[space, "folder_tree", root]);
+        self.roots.insert(key(&[space]), root_key);
+        self.known_roots.insert(root_key);
+    }
+
     pub(super) fn pending(&self) -> usize {
-        self.frontier.len()
+        self.frontier.len() + self.next_frontier.len()
     }
 
     pub(super) fn resolve_in_memory(&mut self) -> Result<(), PortError> {
@@ -1282,7 +1289,7 @@ impl Partition<'_> {
         let parent_depth = parent_depth(depth, links)?;
         // Compare depths in the parent's partition. Check each longer
         // jump exactly once, in the partition of the originating entry.
-        if !self.replay {
+        if self.replay == ReplayMode::None {
             let mut record = |entry: i64, depth: i64, flag| {
                 self.domain_key(
                     "chat_depth",
@@ -1296,7 +1303,7 @@ impl Partition<'_> {
                 record(parent, depth, REQUIRED);
             }
         }
-        let check = !self.replay
+        let check = self.replay == ReplayMode::None
             && self.includes(&sequence_key(
                 space,
                 r.int(const { col("chat_entries", "created_space_seq") })?,
@@ -2110,7 +2117,7 @@ mod tests {
                         Null
                     };
                     keys.chat_branch(&row)?;
-                    if !keys.replay {
+                    if keys.replay == ReplayMode::None {
                         let scope = (seq == 16).then_some("{}");
                         keys.branches
                             .check_scope("legacySpace1", scope, false, true)?;
@@ -2140,7 +2147,7 @@ mod tests {
                         seq,
                         ([parent, None, None], egress::Anchor::default()),
                         (seq == last).then_some(target),
-                        !keys.replay,
+                        keys.replay == ReplayMode::None,
                         |_| Ok(None),
                     )?;
                 }
@@ -2271,7 +2278,7 @@ mod tests {
             assert_eq!(sqlite.is_ok(), valid, "SQLite {case}: {sqlite:?}");
             for force_replay in [false, true] {
                 let spool = Relations::default().verify(&cancel, |partition| {
-                    if !partition.replay {
+                    if partition.replay == ReplayMode::None {
                         if force_replay {
                             partition.history.folders.known_complete = false;
                         }
@@ -2296,21 +2303,25 @@ mod tests {
                         let parent: Option<String> = row.get(2).unwrap();
                         let is_root: i64 = row.get(3).unwrap();
                         let is_project: i64 = row.get(4).unwrap();
-                        if !partition.replay {
-                            partition.observe_folder_tree(
-                                &space,
-                                &folder,
-                                parent.as_deref(),
-                                is_root,
-                                is_project,
-                            )?;
-                        } else {
-                            partition.history.folders.advance_replay_row(
-                                &space,
-                                &folder,
-                                parent.as_deref(),
-                                is_root,
-                            )?;
+                        match partition.replay {
+                            super::ReplayMode::None => {
+                                partition.observe_folder_tree(
+                                    &space,
+                                    &folder,
+                                    parent.as_deref(),
+                                    is_root,
+                                    is_project,
+                                )?;
+                            }
+                            super::ReplayMode::FolderTree => {
+                                partition.history.folders.advance_replay_row(
+                                    &space,
+                                    &folder,
+                                    parent.as_deref(),
+                                    is_root,
+                                )?;
+                            }
+                            super::ReplayMode::ChatBranches => {}
                         }
                     }
                     Ok(())

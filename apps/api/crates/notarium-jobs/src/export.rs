@@ -154,41 +154,17 @@ impl ArchiveJobs {
     ) -> Result<StoredExport, PortError> {
         let pool = job.blocking_pool();
         let export_io = BlockingIo::Pool(&pool, export_cancel);
-        // Start CAS transfers only once the ZIP worker can drain the channel.
-        // All files share one slot. The writer and the next slot each hold
-        // at most 256 KiB of raw chat payload, regardless of JSON escaping.
-        let (ready, started) = tokio::sync::oneshot::channel();
-        let writer = scratch.run(export_io, move |dir, cancel| {
-            let file = dir.open_new("export.zip")?;
-            let (commands, receiver) = mpsc::channel(1);
-            ready.send(commands).map_err(|_| cancelled())?;
-            write_zip(file, receiver, cancel)
-        });
-        let producer = async {
-            let commands = tokio::select! {
-                biased;
-                () = export_cancel.cancelled() => return Err(cancelled()),
-                result = started => result.map_err(|_| cancelled())?,
-            };
-            let result = tokio::select! {
-                biased;
-                () = export_cancel.cancelled() => Err(cancelled()),
-                () = commands.closed() => Err(cancelled()),
-                result = self.produce_zip(job, budget, export_cancel, source, entries, &commands) => result,
-            };
-            if result.is_err() {
-                export_cancel.cancel();
-            }
-            result
-        };
-        // Unconditionally join the writer before exiting `with_scratch` so its
-        // file handle and scratch Arc are released before directory removal.
-        let (produced, written) = tokio::join!(producer, writer);
-        let chat_taint_mask = match (produced, written) {
-            (Ok(mask), Ok(())) => mask,
-            (Err(err), _) => return Err(err),
-            (Ok(_), Err(err)) => return Err(err),
-        };
+        let chat_taint_mask = run_export_pipeline(
+            &scratch,
+            export_io,
+            export_cancel,
+            MAX_EXPORT_BYTES,
+            async |commands| {
+                self.produce_zip(job, budget, export_cancel, source, entries, commands)
+                    .await
+            },
+        )
+        .await?;
         let object = self
             .seal_attempt(
                 job,
@@ -336,6 +312,76 @@ impl<W: Write> Write for JsonlWriter<'_, W> {
 }
 
 #[cfg(test)]
+#[tokio::test]
+async fn write_zip_error_is_not_masked_by_producer_cancellation() {
+    let dir = std::env::temp_dir().join(format!(
+        "notarium-export-pipeline-{}",
+        codec::new_prefixed_hex_id("t").unwrap()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let work = cap_std::fs::Dir::open_ambient_dir(&dir, cap_std::ambient_authority()).unwrap();
+    let scratch = Arc::new(ScratchDirectory::create_in(&work, &dir).unwrap());
+    let pool = Arc::new(tokio::sync::Semaphore::new(2));
+    let cancel = Cancellation::default();
+    let io = BlockingIo::Pool(&pool, &cancel);
+
+    // 1. Writer hits LimitedFile::max (BudgetExceeded) and drops the command
+    // channel while the producer is still trying to send entries. The pipeline
+    // must surface BudgetExceeded instead of the producer's secondary Cancelled.
+    let err = run_export_pipeline(&scratch, io, &cancel, 128, async |commands| {
+        // Incompressible pseudo-random bytes so Deflate cannot shrink them below 128 B.
+        let payload: Vec<u8> = (0..65_536_u32)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
+            .collect();
+        for index in 0..8 {
+            let slot = commands.reserve().await.map_err(|_| cancelled())?;
+            let (tx, rx) = mpsc::channel(2);
+            slot.send(ZipCommand::Blob(format!("note-{index}.md"), rx));
+            for chunk in payload.chunks(16 * 1024) {
+                tx.send(chunk.to_vec().into())
+                    .await
+                    .map_err(|_| cancelled())?;
+            }
+        }
+        Ok(0)
+    })
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(
+            &err,
+            PortError::Domain(DomainError::ValidationFailed { diagnostic })
+                if diagnostic.reason == ValidationReason::BudgetExceeded
+        ),
+        "expected BudgetExceeded from write_zip, got {err:?}"
+    );
+
+    // 2. When the caller cancels without a writer failure, surface Cancelled.
+    let scratch2 = Arc::new(ScratchDirectory::create_in(&work, &dir).unwrap());
+    let cancel2 = Cancellation::default();
+    let io2 = BlockingIo::Pool(&pool, &cancel2);
+    let err2 = run_export_pipeline(
+        &scratch2,
+        io2,
+        &cancel2,
+        MAX_EXPORT_BYTES,
+        async |_commands| {
+            cancel2.cancel();
+            Err(cancelled())
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err2, PortError::Cancelled(_)),
+        "expected Cancelled on caller cancellation, got {err2:?}"
+    );
+    drop(scratch);
+    drop(scratch2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(test)]
 #[test]
 fn slow_jsonl_writes_observe_cancellation_between_chunks() {
     struct SlowSink {
@@ -466,12 +512,65 @@ fn write_json_line(
     result.map(|_| ()).map_err(zip_io)
 }
 
-fn write_zip(
+async fn run_export_pipeline<F>(
+    scratch: &Arc<ScratchDirectory>,
+    export_io: BlockingIo<'_>,
+    export_cancel: &Cancellation,
+    max_bytes: u64,
+    produce: F,
+) -> Result<u32, PortError>
+where
+    F: AsyncFnOnce(&mpsc::Sender<ZipCommand>) -> Result<u32, PortError>,
+{
+    // Start CAS transfers only once the ZIP worker can drain the channel.
+    // All files share one slot. The writer and the next slot each hold
+    // at most 256 KiB of raw chat payload, regardless of JSON escaping.
+    let (ready, started) = tokio::sync::oneshot::channel();
+    let writer = scratch.run(export_io, move |dir, cancel| {
+        let file = dir.open_new("export.zip")?;
+        let (commands, receiver) = mpsc::channel(1);
+        ready.send(commands).map_err(|_| cancelled())?;
+        write_zip_with_limit(file, max_bytes, receiver, cancel)
+    });
+    let producer = async {
+        let commands = tokio::select! {
+            biased;
+            () = export_cancel.cancelled() => return Err(cancelled()),
+            result = started => result.map_err(|_| cancelled())?,
+        };
+        let result = tokio::select! {
+            biased;
+            () = export_cancel.cancelled() => Err(cancelled()),
+            () = commands.closed() => Err(cancelled()),
+            result = produce(&commands) => result,
+        };
+        if result.is_err() {
+            export_cancel.cancel();
+        }
+        result
+    };
+    // Unconditionally join the writer before exiting `with_scratch` so its
+    // file handle and scratch Arc are released before directory removal.
+    // Prefer a real terminal writer failure over a secondary producer
+    // Cancelled caused by the writer dropping the command channel.
+    let (produced, written) = tokio::join!(producer, writer);
+    match (produced, written) {
+        (Ok(mask), Ok(())) => Ok(mask),
+        (Err(PortError::Cancelled(_)), Err(err)) => Err(err),
+        (Err(err), _) | (Ok(_), Err(err)) => Err(err),
+    }
+}
+
+fn write_zip_with_limit(
     file: File,
+    max_bytes: u64,
     mut commands: mpsc::Receiver<ZipCommand>,
     cancellation: &Cancellation,
 ) -> Result<(), PortError> {
-    let mut zip = ZipWriter::new(LimitedFile::new(file, MAX_EXPORT_BYTES));
+    let mut zip = ZipWriter::new(std::io::BufWriter::with_capacity(
+        256 * 1024,
+        LimitedFile::new(file, max_bytes),
+    ));
     let options = SimpleFileOptions::default()
         .compression_method(CompressionMethod::Deflated)
         .last_modified_time(zip::DateTime::default())
@@ -498,6 +597,8 @@ fn write_zip(
     check_cancelled(cancellation)?;
     zip.finish()
         .map_err(zip_error)?
+        .into_inner()
+        .map_err(|err| zip_io(err.into_error()))?
         .file
         .sync_all()
         .map_err(zip_io)

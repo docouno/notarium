@@ -343,6 +343,7 @@ impl Read for ChildWindow {
             return Ok(amount);
         }
         let fetch = MAX_READ.min(remaining as usize);
+        self.buf_len = 0;
         if self.buf.len() < fetch {
             self.buf.resize(fetch, 0);
         }

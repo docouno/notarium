@@ -63,8 +63,7 @@ impl<R: Read> SpoolReader<R> {
         }
         let mut digest = blake3::Hasher::new();
         digest.update(&magic);
-        let frame = read_frame(&mut reader, &mut digest, true)?;
-        let Frame::Header { schema, witness } = frame else {
+        let Frame::Header { schema, witness } = read_frame(&mut reader, &mut digest, true)? else {
             return Err(invalid_stream());
         };
         if schema != TARGET_SCHEMA_VERSION
@@ -103,6 +102,7 @@ impl<R: Read> SpoolReader<R> {
         }
         result
     }
+
     fn next_inner(&mut self) -> Result<Option<TargetRecord>, PortError> {
         loop {
             // The last frame's digest describes every preceding byte. Its own

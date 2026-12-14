@@ -390,7 +390,7 @@ impl CanonicalStore {
                 .await?;
                 // Acquire the shared Space privacy lock first, then the global
                 // revocation fence, matching privacy triggers and Control settlement.
-                let locked = wait_for_handoff(budget, deadline, &revoked, async {
+                let locked = wait_for_handoff_step(budget, deadline, &revoked, async {
                     sqlx::query(
                         "WITH privacy AS MATERIALIZED (
                             SELECT pg_advisory_xact_lock_shared(
@@ -406,9 +406,9 @@ impl CanonicalStore {
                     .map_err(sql_error)
                 })
                 .await;
-                let tx_result = match locked {
-                    Ok(()) => {
-                        let verified = wait_for_handoff(budget, deadline, &revoked, async {
+                let (tx_result, conn_clean) = match locked {
+                    HandoffStep::Done(Ok(())) => {
+                        let verified = wait_for_handoff_step(budget, deadline, &revoked, async {
                             let mut conn = BackendConn::Postgres(&mut tx);
                             let expires = self
                                 .verify_handoff_tx(&mut conn, &scope, &binding, &access)
@@ -420,20 +420,31 @@ impl CanonicalStore {
                         })
                         .await;
                         match verified {
-                            Ok(expires) => finish_handoff(
-                                &delivery.0,
-                                budget,
-                                deadline,
-                                registration.as_ref(),
-                                expires,
-                                handoff,
+                            HandoffStep::Done(Ok(expires)) => (
+                                finish_handoff(
+                                    &delivery.0,
+                                    budget,
+                                    deadline,
+                                    registration.as_ref(),
+                                    expires,
+                                    handoff,
+                                ),
+                                true,
                             ),
-                            Err(err) => Err(err),
+                            HandoffStep::Done(Err(err)) => {
+                                let clean = matches!(err, PortError::Domain(_));
+                                (Err(err), clean)
+                            }
+                            HandoffStep::Aborted(err) => (Err(err), false),
                         }
                     }
-                    Err(err) => Err(err),
+                    HandoffStep::Done(Err(err)) => (Err(err), false),
+                    HandoffStep::Aborted(err) => (Err(err), false),
                 };
-                if tx.rollback().await.is_ok() {
+                // Only roll back and recycle the pooled connection when no SQL
+                // query was abandoned mid-flight; otherwise let PgTransactionLease
+                // close the socket immediately without waiting for statement_timeout.
+                if conn_clean && tx.rollback().await.is_ok() {
                     lease.complete();
                 }
                 tx_result
@@ -804,6 +815,38 @@ impl CanonicalStore {
         self.inner
             .export_descriptor_bytes_read
             .load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+enum HandoffStep<T> {
+    Done(Result<T, PortError>),
+    Aborted(PortError),
+}
+
+async fn wait_for_handoff_step<T>(
+    budget: &CallBudget,
+    deadline: CommandDeadline,
+    revoked: &Cancellation,
+    op: impl Future<Output = Result<T, PortError>>,
+) -> HandoffStep<T> {
+    if revoked.is_cancelled() {
+        return HandoffStep::Aborted(DomainError::AuthenticationFailed.into());
+    }
+    if let Err(err) = deadline.remaining(budget) {
+        return HandoffStep::Aborted(err);
+    }
+    tokio::select! {
+        biased;
+        () = revoked.cancelled() => HandoffStep::Aborted(DomainError::AuthenticationFailed.into()),
+        () = budget.cancellation.cancelled() => HandoffStep::Aborted(cancelled_not_committed(
+            "handoff_archive_chunk",
+            "download cancelled before handoff",
+        )),
+        () = tokio::time::sleep_until(deadline.at) => HandoffStep::Aborted(deadline_not_committed(
+            "handoff_archive_chunk",
+            "download handoff deadline exceeded",
+        )),
+        result = op => HandoffStep::Done(result),
     }
 }
 

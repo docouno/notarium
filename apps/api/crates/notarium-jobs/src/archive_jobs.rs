@@ -1,7 +1,7 @@
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use notarium_canonical::{
-    CanonicalStore, JobCompletionOutcome, codec,
+    CanonicalStore, JobCompletionOutcome,
     peers::archive_import::{ArchiveObject, ArchiveObjectKind, PinnedImportPlan},
 };
 use notarium_control::service::ControlService;
@@ -43,7 +43,8 @@ const CONCURRENT_SOURCE_UPLOADS: usize = 2;
 ///
 /// Transport boundary for HTTP adapters: `notarium-http` does not depend on
 /// `notarium-jobs`; HTTP defines narrow streaming upload/download transport
-/// traits over `ArtifactId`, `ArchiveDownloadMetadata` and bounded chunks, and
+/// traits over `ArtifactId`, its own download metadata DTO (mapped from
+/// `ArchiveDownloadMetadata` in `notarium-bin`), and bounded chunks, and
 /// `notarium-bin` wires `ArchiveJobs` (`stage_import`, `open_export`,
 /// `ContentJobPort`) into those traits without exposing storage paths or
 /// object keys.
@@ -272,9 +273,13 @@ impl ArchiveJobs {
                     let mut verified = verified.clone();
                     let request = &request;
                     let registration = &registration;
+                    let reserve_cancel = caller_cancel.clone();
                     async move {
                         registration.check()?;
                         verified.budget = request.remaining()?;
+                        // Keep the standalone reservation wait isolated from the
+                        // registration's child token so revocation settles cleanly.
+                        verified.budget.cancellation = reserve_cancel;
                         self.0
                             .store
                             .reserve_archive_source_upload(
@@ -306,6 +311,14 @@ impl ArchiveJobs {
         ctx: SpaceContext,
         request: Mutation<ContentJobKind>,
     ) -> Result<Committed<ContentJob>, PortError> {
+        if !matches!(
+            request.input,
+            ContentJobKind::Import { .. }
+                | ContentJobKind::Export { .. }
+                | ContentJobKind::ExportSpace { .. }
+        ) {
+            return Err(invalid(ValidationReason::InvalidAuthority));
+        }
         let deadline = Self::archive_request(&ctx)?;
         let (mut verified, registration) = self.fresh_writer(&ctx, &deadline).await?;
         // A revocation cancels the registration's child token. Keep waiting
@@ -497,7 +510,7 @@ impl ArchiveJobs {
             completed_units: plan.entries,
             total_units: Some(plan.entries),
             artifacts: Vec::new(),
-            result_msgpack: Some(codec::encode_msgpack(&plan)?),
+            result_msgpack: None,
         })
     }
 

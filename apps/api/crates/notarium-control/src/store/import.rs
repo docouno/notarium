@@ -236,6 +236,11 @@ impl ControlStore {
     }
 }
 impl TargetImport {
+    /// Maximum number of Control rows accepted by a single `append` call.
+    pub const MAX_BATCH_ROWS: usize = 200;
+    /// Maximum serialized byte size of records accepted by a single `append` call.
+    pub const MAX_BATCH_BYTES: usize = EXPORT_PAGE_BYTES;
+
     pub async fn append(&mut self, records: &[TargetRecord]) -> Result<(), PortError> {
         let mut active = self.lease.take_for_operation().await?;
         let budget = self.lease.budget.clone();
@@ -244,14 +249,14 @@ impl TargetImport {
         let result = budget
             .run(
                 async {
-                    if records.is_empty() || records.len() > 200 {
+                    if records.is_empty() || records.len() > Self::MAX_BATCH_ROWS {
                         return Err(invalid(ValidationReason::InvalidLimit));
                     }
                     let mut bytes = 0usize;
                     for record in records {
                         record.validate()?;
                         bytes = bytes.saturating_add(encoded_size(record)?);
-                        if bytes > EXPORT_PAGE_BYTES {
+                        if bytes > Self::MAX_BATCH_BYTES {
                             return Err(invalid(ValidationReason::InvalidLimit));
                         }
                         if let TargetRecord::V1StorageEpoch {

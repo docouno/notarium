@@ -23,12 +23,11 @@ registration. The writer checks for cancellation before admission and between
 pages of note ownership records, including on replay.
 Each `ArchiveJobs` instance admits two concurrent uploads. Further uploads receive
 `BudgetExceeded` before allocating scratch space. Enqueue accepts an explicit
-note selection or a whole-Space export. A job's encoded input and delegation
-each fit within 4 MiB. Enqueue returns `BudgetExceeded`
+note selection or a whole-Space export. A job's encoded input fits within 4 MiB
+and its delegation envelope fits within 64 KiB. Enqueue returns `BudgetExceeded`
 before creating a job when an input exceeds this limit. The worker revalidates the submitting credential and Space grant at
 claim and during execution. The default runner admits one import and one export
-on its own runtime with a bounded blocking pool. The pool leaves one slot
-available for supporting operations such as DNS while ZIP workers are busy.
+with a bounded blocking pool.
 Large-note preparation and S3 reconciliation during import share the worker
 limit. Network transfers do not hold a blocking slot. For a Local import
 the writer creates the temporary blob file only after admitting the batch.

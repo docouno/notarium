@@ -114,7 +114,10 @@ impl VerifiedArchive {
     }
 
     pub(crate) fn restore_index(&self) -> Result<(u64, impl Read + use<>), PortError> {
-        let mut source = authenticated_payload(self.view(3)?, self.manifest.index);
+        let mut source = authenticated_payload(
+            BufReader::with_capacity(128 * 1024, self.view(3)?),
+            self.manifest.index,
+        );
         let count = read_index_header(&mut source, self.manifest.index.bytes)?;
         Ok((count, source))
     }
@@ -1238,6 +1241,7 @@ impl CasIndex {
         if ordinal < self.buffered_from || ordinal >= self.buffered_from + self.buffered_count {
             let chunk = (self.count - ordinal).min(CAS_INDEX_PREFETCH_RECORDS);
             let byte_len = (chunk * CAS_RECORD_BYTES) as usize;
+            self.buffered_count = 0;
             self.buffer.resize(byte_len, 0);
             self.records
                 .seek(SeekFrom::Start(
@@ -1349,6 +1353,57 @@ fn check_index_and_data(
         return Err(invalid(ValidationReason::InvalidArchive));
     }
     Ok((index.count, total_raw))
+}
+
+/// Verify an in-memory single-frame Zstd CAS blob using a caller-owned reusable
+/// decompression context and scratch output buffer (zero per-blob DCtx or
+/// `BufReader` allocations).
+pub(crate) fn verify_frame_slice(
+    dctx: &mut zstd::stream::raw::Decoder<'static>,
+    out_scratch: &mut [u8],
+    frame: &[u8],
+    record: &CasRecord,
+    cancellation: &Cancellation,
+) -> Result<(), PortError> {
+    use zstd::stream::raw::{InBuffer, Operation, OutBuffer};
+    if frame.len() as u64 != record.compressed {
+        return Err(invalid(ValidationReason::InvalidDigest));
+    }
+    dctx.reinit().map_err(io_error)?;
+    dctx.set_parameter(zstd::zstd_safe::DParameter::WindowLogMax(23))
+        .map_err(io_error)?;
+    let mut in_buf = InBuffer::around(frame);
+    let mut hash = blake3::Hasher::new();
+    let mut raw_bytes = 0_u64;
+    loop {
+        check_cancelled(cancellation)?;
+        let mut out_buf = OutBuffer::around(out_scratch);
+        let before_in = in_buf.pos();
+        let status = dctx.run(&mut in_buf, &mut out_buf).map_err(io_error)?;
+        let produced = out_buf.as_slice();
+        if !produced.is_empty() {
+            raw_bytes = raw_bytes
+                .checked_add(produced.len() as u64)
+                .ok_or_else(|| invalid(ValidationReason::InvalidDigest))?;
+            if raw_bytes > record.raw {
+                return Err(invalid(ValidationReason::InvalidDigest));
+            }
+            hash.update(produced);
+        }
+        if status == 0 {
+            break;
+        }
+        if in_buf.pos() == before_in && produced.is_empty() {
+            return Err(invalid(ValidationReason::InvalidDigest));
+        }
+    }
+    if in_buf.pos() != frame.len()
+        || raw_bytes != record.raw
+        || hash.finalize().as_bytes() != record.digest.as_bytes()
+    {
+        return Err(invalid(ValidationReason::InvalidDigest));
+    }
+    Ok(())
 }
 
 pub(crate) fn verify_frame(

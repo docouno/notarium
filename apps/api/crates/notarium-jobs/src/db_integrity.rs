@@ -1248,7 +1248,7 @@ impl Relations {
                 history: revisions::Histories::default(),
                 agents: control_agents::AgentLinks::default(),
                 branches: branches::Branches::default(),
-                replay: false,
+                replay: ReplayMode::None,
                 full: false,
                 parts: None,
             };
@@ -1274,10 +1274,11 @@ impl Relations {
                         break;
                     }
                     check_cancelled(cancellation)?;
-                    partition.replay = true;
+                    partition.replay = ReplayMode::ChatBranches;
                     partition.branches.rewind();
                     scan(&mut partition)?;
                 }
+                partition.replay = ReplayMode::None;
                 if partition.branches.pending() != 0 {
                     return Err(invalid(ValidationReason::InvalidArchive));
                 }
@@ -1286,10 +1287,11 @@ impl Relations {
                         break;
                     }
                     check_cancelled(cancellation)?;
-                    partition.replay = true;
+                    partition.replay = ReplayMode::FolderTree;
                     scan(&mut partition)?;
                     partition.history.folders.finish_replay_pass()?;
                 }
+                partition.replay = ReplayMode::None;
                 if partition.history.folders.pending() != 0 {
                     return Err(invalid(ValidationReason::InvalidArchive));
                 }
@@ -1310,6 +1312,14 @@ impl Relations {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum ReplayMode {
+    #[default]
+    None,
+    ChatBranches,
+    FolderTree,
+}
+
 pub(crate) struct Partition<'a> {
     relations: &'a Relations,
     bits: u8,
@@ -1320,7 +1330,7 @@ pub(crate) struct Partition<'a> {
     history: revisions::Histories,
     agents: control_agents::AgentLinks,
     branches: branches::Branches,
-    replay: bool,
+    replay: ReplayMode,
     full: bool,
     parts: Option<PublicationParts>,
 }
@@ -1391,13 +1401,20 @@ impl Partition<'_> {
         table: TableSpec,
         row: &[PostgresSpoolValue],
     ) -> Result<(), PortError> {
-        if self.replay {
-            if table.name == "chat_entries" && self.branches.pending() != 0 {
-                self.chat_branch(row)?;
-            } else if table.name == "folder_heads" && self.history.folders.pending() != 0 {
-                self.folder_replay_row(row)?;
+        match self.replay {
+            ReplayMode::ChatBranches => {
+                if table.name == "chat_entries" && self.branches.pending() != 0 {
+                    self.chat_branch(row)?;
+                }
+                return Ok(());
             }
-            return Ok(());
+            ReplayMode::FolderTree => {
+                if table.name == "folder_heads" && self.history.folders.pending() != 0 {
+                    self.folder_replay_row(row)?;
+                }
+                return Ok(());
+            }
+            ReplayMode::None => {}
         }
         checks.check(table, row, Some(self))?;
         let metadata = self.history_row(table.name, row)?;
@@ -1871,7 +1888,7 @@ impl Partition<'_> {
     }
 
     pub(crate) fn includes_publication(&self, space: &str, publication: &str) -> bool {
-        if self.full || self.replay {
+        if self.full || self.replay != ReplayMode::None {
             return false;
         }
         let mut key = blake3::Hasher::new();
@@ -2179,7 +2196,7 @@ mod tests {
                 "chat_entries",
                 "chat_pending_inputs",
             ] {
-                if keys.replay && table != "chat_entries" {
+                if keys.replay != ReplayMode::None && table != "chat_entries" {
                     continue;
                 }
                 let order = match table {
@@ -2202,7 +2219,7 @@ mod tests {
                             ValueRef::Real(_) => unreachable!(),
                         })
                         .collect::<Vec<_>>();
-                    if keys.replay {
+                    if keys.replay != ReplayMode::None {
                         keys.chat_branch(&values)?;
                     } else {
                         keys.history_row(table, &values)?;
@@ -2800,5 +2817,211 @@ mod tests {
                 .verify(&Cancellation::default(), uniqueness)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn folder_replay_runs_after_chat_branch_replay_without_skipping_cycles() {
+        use notarium_canonical::backup::PostgresSpoolValue::{Int, Null, Text};
+        use notarium_canonical::schema::manifest::CANONICAL_TABLES;
+        use notarium_core::DomainError;
+
+        // Seed a partition where BOTH a chat branch replay (branches.pending() > 0)
+        // and multi-pass folder tree replay (known_complete = false) are pending.
+        // The chat-branch replay pass must not drain FolderTree::frontier without
+        // finish_replay_pass() and skip validating the 2-node cycle A <-> B.
+        let folder_spec = *CANONICAL_TABLES
+            .iter()
+            .find(|t| t.name == "folder_heads")
+            .unwrap();
+        let chat_spec = *CANONICAL_TABLES
+            .iter()
+            .find(|t| t.name == "chat_entries")
+            .unwrap();
+        let space = Text("spc_coreplay".into());
+        let thread = Text("thr_coreplay".into());
+        let folder_row =
+            |id: &str, parent: Option<&str>, is_root: i64| -> Vec<PostgresSpoolValue> {
+                let mut row = vec![Null; folder_spec.columns.len()];
+                row[const { col("folder_heads", "space_id") }] = space.clone();
+                row[const { col("folder_heads", "folder_id") }] = Text(id.into());
+                row[const { col("folder_heads", "parent_folder_id") }] =
+                    parent.map_or(Null, |p| Text(p.into()));
+                row[const { col("folder_heads", "is_root") }] = Int(is_root);
+                row
+            };
+        let chat_entry_row = |seq: i64,
+                              parent: Option<i64>,
+                              anc_16: Option<i64>,
+                              depth: i64|
+         -> Vec<PostgresSpoolValue> {
+            let mut row = vec![Null; chat_spec.columns.len()];
+            row[const { col("chat_entries", "space_id") }] = space.clone();
+            row[const { col("chat_entries", "thread_id") }] = thread.clone();
+            row[const { col("chat_entries", "entry_seq") }] = Int(seq);
+            row[const { col("chat_entries", "parent_seq") }] = parent.map_or(Null, Int);
+            row[const { col("chat_entries", "anc_16_seq") }] = anc_16.map_or(Null, Int);
+            row[const { col("chat_entries", "branch_depth") }] = Int(depth);
+            row[const { col("chat_entries", "created_space_seq") }] = Int(seq);
+            row
+        };
+        let chat_rows = || {
+            let mut rows = Vec::with_capacity(4114);
+            for seq in 1..=16_i64 {
+                rows.push(chat_entry_row(
+                    seq,
+                    (seq > 1).then_some(seq - 1),
+                    None,
+                    seq - 1,
+                ));
+            }
+            for seq in 17..=4113_i64 {
+                rows.push(chat_entry_row(seq, Some(1), None, 1));
+            }
+            // Entry 4114 jumps back 16 hops through entry 16 (outside the 4096
+            // recent window), forcing a chat-branch replay pass.
+            rows.push(chat_entry_row(4114, Some(16), Some(1), 16));
+            rows
+        };
+        let all_chat_rows = chat_rows();
+        let mut checks = PgRowChecks::new(false).unwrap();
+        let mut run = |with_cycle: bool| {
+            Relations::new(false)
+                .unwrap()
+                .verify(&Cancellation::default(), |partition| {
+                    if partition.replay == ReplayMode::None {
+                        // Force multi-pass folder tree replay (simulating >128K folders).
+                        partition.history.folders.known_complete = false;
+                        partition
+                            .history
+                            .folders
+                            .register_root("spc_coreplay", "root");
+                        // Observe root -> f1 -> f2 (depth 2 forces frontier > 0) + optional 2-node cycle A <-> B.
+                        partition.observe_folder_tree("spc_coreplay", "root", None, 1, 0)?;
+                        partition.observe_folder_tree("spc_coreplay", "f1", Some("root"), 0, 0)?;
+                        partition.observe_folder_tree("spc_coreplay", "f2", Some("f1"), 0, 0)?;
+                        if with_cycle {
+                            partition.observe_folder_tree(
+                                "spc_coreplay",
+                                "cyc_a",
+                                Some("cyc_b"),
+                                0,
+                                0,
+                            )?;
+                            partition.observe_folder_tree(
+                                "spc_coreplay",
+                                "cyc_b",
+                                Some("cyc_a"),
+                                0,
+                                0,
+                            )?;
+                        }
+                        for row in &all_chat_rows {
+                            partition.chat_branch(row)?;
+                        }
+                        assert!(partition.branches.pending() > 0);
+                        assert!(partition.history.folders.pending() > 0);
+                        return Ok(());
+                    }
+                    // Replay scans emit `folder_heads` BEFORE `chat_entries`, matching CANONICAL_TABLES.
+                    for row in [
+                        folder_row("root", None, 1),
+                        folder_row("f1", Some("root"), 0),
+                        folder_row("f2", Some("f1"), 0),
+                    ] {
+                        partition.canonical(&mut checks, folder_spec, &row)?;
+                    }
+                    if with_cycle {
+                        for row in [
+                            folder_row("cyc_a", Some("cyc_b"), 0),
+                            folder_row("cyc_b", Some("cyc_a"), 0),
+                        ] {
+                            partition.canonical(&mut checks, folder_spec, &row)?;
+                        }
+                    }
+                    for row in &all_chat_rows {
+                        partition.canonical(&mut checks, chat_spec, row)?;
+                    }
+                    Ok(())
+                })
+        };
+        if let Err(err) = run(false) {
+            panic!("valid tree with pending chat branch replay must pass, got {err:?}");
+        }
+        let Err(err) = run(true) else {
+            panic!("2-node cycle must be rejected even with chat branch replay");
+        };
+        assert!(matches!(
+            err,
+            PortError::Domain(DomainError::ValidationFailed { diagnostic })
+                if diagnostic.reason == ValidationReason::InvalidArchive
+        ));
+    }
+
+    #[test]
+    fn sqlite_migrations_applied_maps_truncation_and_too_big_in_verifier() {
+        use notarium_core::DomainError;
+
+        let dir = std::env::temp_dir().join(format!(
+            "notarium-mig-err-{}",
+            notarium_canonical::codec::new_prefixed_hex_id("t").unwrap()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("ctrl.sqlite");
+        let db = rusqlite::Connection::open(&db_path).unwrap();
+        for sql in notarium_control::store::sqlite_target_ddl() {
+            db.execute_batch(sql).unwrap();
+        }
+        db.execute_batch(
+            "CREATE TABLE _sqlx_migrations (
+    version BIGINT PRIMARY KEY,
+    description TEXT NOT NULL,
+    installed_on TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    success BOOLEAN NOT NULL,
+    checksum BLOB NOT NULL,
+    execution_time BIGINT NOT NULL
+);
+INSERT INTO _sqlx_migrations(version, description, success, checksum, execution_time)
+VALUES (1, 'oversized', 1, zeroblob(40000000), 1);",
+        )
+        .unwrap();
+        drop(db);
+
+        // 1. Oversized checksum (> SQLITE_LIMIT_LENGTH = 32 MiB) returns BudgetExceeded, not Unavailable.
+        let bytes = std::fs::metadata(&db_path).unwrap().len();
+        let file = std::fs::File::open(&db_path).unwrap();
+        let too_big = crate::sqlite_range::with_database(
+            file,
+            bytes,
+            &Cancellation::default(),
+            notarium_control::store::sqlite_migrations_applied,
+        );
+        assert!(
+            matches!(
+                too_big,
+                Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                    if diagnostic.reason == ValidationReason::BudgetExceeded
+            ),
+            "expected BudgetExceeded on oversized _sqlx_migrations checksum, got {too_big:?}"
+        );
+
+        // 2. Truncated image (SQLITE_IOERR_SHORT_READ / SystemIoFailure) returns InvalidArchive.
+        let mut raw = std::fs::read(&db_path).unwrap();
+        let truncated_len = 8192_usize.min(raw.len() / 2);
+        raw.truncate(truncated_len);
+        let truncated = crate::sqlite_range::with_database(
+            std::io::Cursor::new(raw),
+            truncated_len as u64,
+            &Cancellation::default(),
+            notarium_control::store::sqlite_migrations_applied,
+        );
+        assert!(
+            matches!(
+                truncated,
+                Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                    if diagnostic.reason == ValidationReason::InvalidArchive
+            ),
+            "expected InvalidArchive on truncated SQLite image, got {truncated:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

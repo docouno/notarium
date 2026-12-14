@@ -403,27 +403,19 @@ async fn restore_control_rows(
             return Err(invalid(ValidationReason::InvalidState));
         }
     } else {
+        // Match Control's `TargetImport::append` byte ceiling so coalesced
+        // batches never exceed `TargetImport::MAX_BATCH_BYTES`, and bound
+        // in-flight channel memory when large Control rows are present.
+        const CONTROL_IMPORT_MAX_BATCH_ROWS: usize = 64;
+        const CONTROL_IMPORT_CHANNEL_ROWS: usize = 16;
+        let max_batch_bytes = notarium_control::store::TargetImport::MAX_BATCH_BYTES;
         let input = authenticated_payload(archive.control()?, archive.manifest.control);
-        let (send, mut rows) = mpsc::channel(64);
+        let (send, mut rows) = mpsc::channel::<(TargetRecord, usize)>(CONTROL_IMPORT_CHANNEL_ROWS);
         let cancellation = &ctx.budget.cancellation;
         let parsing = read_source(cancellation, move || {
             let mut decoder =
                 SpoolReader::open(std::io::BufReader::with_capacity(128 * 1024, input))?;
-            while let Some(record) = decoder.next_record()? {
-                send.blocking_send(record).map_err(|_| {
-                    codec::cancelled_not_committed(
-                        "cloud_restore_control",
-                        "restore receiver closed",
-                    )
-                })?;
-            }
-            Ok(())
-        });
-        let mut transaction = control.begin_target_import(ctx.clone()).await?;
-        let writing = async {
-            let mut batch = Vec::with_capacity(64);
-            while let Some(mut record) = rows.recv().await {
-                check_cancelled(cancellation)?;
+            while let Some(mut record) = decoder.next_record()? {
                 if let TargetRecord::V1StorageEpoch {
                     state,
                     receipt_json,
@@ -435,21 +427,39 @@ async fn restore_control_rows(
                     *receipt_json = None;
                     *receipt_sha256 = None;
                 }
+                let encoded_bytes = record.encoded_size()?;
+                send.blocking_send((record, encoded_bytes)).map_err(|_| {
+                    codec::cancelled_not_committed(
+                        "cloud_restore_control",
+                        "restore receiver closed",
+                    )
+                })?;
+            }
+            Ok(())
+        });
+        let mut transaction = control.begin_target_import(ctx.clone()).await?;
+        let writing = async {
+            let mut batch = Vec::with_capacity(CONTROL_IMPORT_MAX_BATCH_ROWS);
+            let mut pending: Option<(TargetRecord, usize)> = None;
+            loop {
+                let first = match pending.take() {
+                    Some(item) => item,
+                    None => match rows.recv().await {
+                        Some(item) => item,
+                        None => break,
+                    },
+                };
+                check_cancelled(cancellation)?;
+                let (record, mut batch_bytes) = first;
                 batch.push(record);
-                while batch.len() < 64 {
+                while batch.len() < CONTROL_IMPORT_MAX_BATCH_ROWS {
                     match rows.try_recv() {
-                        Ok(mut next) => {
-                            if let TargetRecord::V1StorageEpoch {
-                                state,
-                                receipt_json,
-                                receipt_sha256,
-                                ..
-                            } = &mut next
-                            {
-                                "migrating".clone_into(state);
-                                *receipt_json = None;
-                                *receipt_sha256 = None;
+                        Ok((next, next_bytes)) => {
+                            if batch_bytes.saturating_add(next_bytes) > max_batch_bytes {
+                                pending = Some((next, next_bytes));
+                                break;
                             }
+                            batch_bytes = batch_bytes.saturating_add(next_bytes);
                             batch.push(next);
                         }
                         Err(_) => break,
@@ -563,7 +573,7 @@ async fn flush_staged_parts(
 }
 
 /// Upload and reconcile all S3 parts outside any PostgreSQL transaction with
-/// bounded concurrency, staging compact part metadata in `notarium_restore.restored_parts`.
+/// bounded concurrency, staging compact part metadata in `pg_temp.notarium_restored_parts`.
 async fn stage_restored_s3_parts(
     conn: &mut PgConnection,
     gate: &Gate,
@@ -601,6 +611,8 @@ async fn stage_restored_s3_parts(
         move || {
             let (records, mut index) = archive.restore_index()?;
             let mut compressor = zstd::bulk::Compressor::new(3).map_err(io_error)?;
+            let mut zstd_dctx = zstd::stream::raw::Decoder::new().map_err(io_error)?;
+            let mut zstd_out = vec![0_u8; 64 * 1024];
             let mut buffer = Vec::new();
             for _ in 0..records {
                 check_cancelled(&cancel)?;
@@ -619,6 +631,47 @@ async fn stage_restored_s3_parts(
                 let count = record.raw.div_ceil(S3_MAX_RAW_CHUNK_BYTES as u64).max(1);
                 let part_count =
                     i32::try_from(count).map_err(|_| invalid(ValidationReason::BudgetExceeded))?;
+                if part_count == 1
+                    && record.compressed
+                        <= zstd::zstd_safe::compress_bound(S3_MAX_RAW_CHUNK_BYTES) as u64
+                {
+                    // Single-part blob: verify the archived Zstd frame directly
+                    // in memory with the reusable decoder (single BLAKE3 pass,
+                    // zero re-compression) and upload the verified frame as-is.
+                    let mut raw_compressed = vec![0_u8; record.compressed as usize];
+                    archive
+                        .blob(&record)?
+                        .read_exact(&mut raw_compressed)
+                        .map_err(io_error)?;
+                    crate::fsck::verify_frame_slice(
+                        &mut zstd_dctx,
+                        &mut zstd_out,
+                        &raw_compressed,
+                        &record,
+                        &cancel,
+                    )?;
+                    let part = PreparedBlobPart {
+                        part_index: 0,
+                        raw_size: record.raw,
+                        part_blake3: record.digest,
+                        compressed: Bytes::from(raw_compressed),
+                    };
+                    tx.blocking_send(StagedPartUpload {
+                        space_id: record.space.as_str().to_owned(),
+                        content_blake3: *record.digest.as_bytes(),
+                        publication_id,
+                        part_count: 1,
+                        blob_raw_size: record.raw as i64,
+                        part,
+                    })
+                    .map_err(|_| {
+                        codec::cancelled_not_committed(
+                            "cloud_restore_cas_parts",
+                            "S3 restore consumer closed",
+                        )
+                    })?;
+                    continue;
+                }
                 let mut input = zstd::stream::read::Decoder::new(archive.blob(&record)?)
                     .map_err(io_error)?
                     .single_frame();

@@ -9,8 +9,11 @@ use notarium_core::{
 };
 
 use crate::{
-    CanonicalStore, codec::internal_not_committed, domain::common::CommandDeadline,
-    peers::job_clock_ms, sql_exec::BackendConn,
+    CanonicalStore,
+    codec::internal_not_committed,
+    domain::common::CommandDeadline,
+    peers::job_clock_ms,
+    sql_exec::{BackendConn, on_backend, on_backend_sql},
 };
 
 use super::{
@@ -189,9 +192,12 @@ async fn candidates(
     let touched = after.map_or(i64::MIN, |cursor| cursor.touched);
     let digest = after.map_or(&[][..], |cursor| cursor.digest.as_bytes().as_slice());
     type Row = (i64, Vec<u8>, Option<String>, Option<i64>);
-    let rows: Vec<Row> = match tx {
-        BackendConn::Sqlite(conn) => {
-            sqlx::query_as(SQLITE_ZERO_REF_PAGE)
+    let rows: Vec<Row> = on_backend_sql!(
+        tx,
+        sqlite: SQLITE_ZERO_REF_PAGE,
+        postgres: PG_ZERO_REF_PAGE,
+        |conn, sql| {
+            sqlx::query_as(sql)
                 .bind(space.as_str())
                 .bind(touched)
                 .bind(digest)
@@ -199,16 +205,7 @@ async fn candidates(
                 .fetch_all(&mut **conn)
                 .await
         }
-        BackendConn::Postgres(conn) => {
-            sqlx::query_as(PG_ZERO_REF_PAGE)
-                .bind(space.as_str())
-                .bind(touched)
-                .bind(digest)
-                .bind(PAGE)
-                .fetch_all(&mut **conn)
-                .await
-        }
-    }
+    )
     .map_err(gc_sql)?;
     // Limit the index scan first. Filtering a long run of young entries
     // inside WHERE would otherwise make one page scan the entire catalog.
@@ -264,22 +261,13 @@ async fn plan_candidate_tx(
 ) -> Result<Decision, PortError> {
     let space = &scope.space_id;
     let digest = candidate.cursor.digest;
-    let row: Option<(Option<String>, Option<i64>)> = match tx {
-        BackendConn::Sqlite(conn) => {
-            sqlx::query_as(CHECK)
-                .bind(space.as_str())
-                .bind(digest.as_bytes().as_slice())
-                .fetch_optional(&mut **conn)
-                .await
-        }
-        BackendConn::Postgres(conn) => {
-            sqlx::query_as(CHECK)
-                .bind(space.as_str())
-                .bind(digest.as_bytes().as_slice())
-                .fetch_optional(&mut **conn)
-                .await
-        }
-    }
+    let row: Option<(Option<String>, Option<i64>)> = on_backend!(tx, |conn| {
+        sqlx::query_as(CHECK)
+            .bind(space.as_str())
+            .bind(digest.as_bytes().as_slice())
+            .fetch_optional(&mut **conn)
+            .await
+    })
     .map_err(gc_sql)?;
     let Some((Some(publication), stamp)) = row else {
         return Ok(Decision::Skip);
@@ -293,22 +281,15 @@ async fn plan_candidate_tx(
     let Some(stamp) = stamp else {
         const MARK: &str = "UPDATE blob_catalog SET quarantined_at_ms=$1 WHERE space_id=$2
                 AND content_blake3=$3 AND quarantined_at_ms IS NULL";
-        match tx {
-            BackendConn::Sqlite(conn) => sqlx::query(MARK)
+        on_backend!(tx, |conn| {
+            sqlx::query(MARK)
                 .bind(now)
                 .bind(space.as_str())
                 .bind(digest.as_bytes().as_slice())
                 .execute(&mut **conn)
                 .await
-                .map(|_| ()),
-            BackendConn::Postgres(conn) => sqlx::query(MARK)
-                .bind(now)
-                .bind(space.as_str())
-                .bind(digest.as_bytes().as_slice())
-                .execute(&mut **conn)
-                .await
-                .map(|_| ()),
-        }
+                .map(|_| ())
+        })
         .map_err(gc_sql)?;
         return Ok(Decision::Quarantine);
     };

@@ -272,11 +272,9 @@ rule under their writer savepoints.
 - **Immutable revisions and command-end cuts:** `revisions` stores complete
   immutable MessagePack metadata snapshots (`RevisionMetadataEnvelope`) for
   notes, folders, schemas, view rank overlays and chat threads.
-  Note revision metadata has a 128 MiB limit on both write and read. This fits
-  historical titles as large as the 64 MiB document, raw and evaluated fields,
-  identity data and the rollback timestamp. Creating or editing content
-  enforces the [64 KiB note title limit](syntax.md#note-titles) separately.
-  Other revision envelopes have a 4 MiB limit on both write and read.
+  All revision metadata envelopes (`RevisionMetadataEnvelope`) have a uniform
+  4 MiB limit on both write and read, and note titles enforce the
+  [64 KiB note title limit](syntax.md#note-titles) on both encode and decode.
   Chat creation reserves room inside that limit for the largest encoded
   entry sequence and taint mask so later appends can advance the head.
   Other MessagePack messages keep the 4 MiB default or their own smaller limits.
@@ -707,11 +705,11 @@ recoverable.
   rows in slices of up to 64 KiB. It stores room checkpoints without TOAST
   compression so each slice can be read directly. After flushing the complete
   stream, Canonical confirms the PostgreSQL rollback before synchronizing the
-  spool file and publishing it. A canonical artifact ID resolves on its original spool
-  volume, where lookup checks file size and BLAKE3 before returning the path.
-  The registry keeps a durable spool after the caller claims its receipt. An
-  unclaimed spool remains eligible for recovery and exact registry cleanup.
-  Startup reconciles abandoned holds and pending local artifacts. PostgreSQL
+  spool file and publishing it as a private `TemporaryBackupSpool`. Calling
+  `TemporaryBackupSpool::close` reclaims the temporary spool file and its
+  `.pending` lease asynchronously off the caller's blocking pool; dropping the
+  last lease runs best-effort cleanup.
+  Startup reconciles abandoned holds and `.pending` local artifacts. PostgreSQL
   maintenance also reaps holds whose ownership lock was lost. An unacknowledged
   hold commit is reconciled using its exact generation once the old session ends.
   A Local hold whose release timed out waiting for a writer retains ownership

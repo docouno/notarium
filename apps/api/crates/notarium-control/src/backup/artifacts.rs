@@ -14,10 +14,58 @@ use notarium_core::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::VecDeque,
     fs::{File, TryLockError},
     io::{Read, Write},
     path::PathBuf,
+    sync::{Arc, Condvar, Mutex},
 };
+
+struct CloseWorkerPool {
+    queue: Mutex<VecDeque<Box<dyn FnOnce() + Send>>>,
+    ready: Condvar,
+}
+
+impl CloseWorkerPool {
+    fn global() -> Result<Arc<Self>, PortError> {
+        static POOL: Mutex<Option<Arc<CloseWorkerPool>>> = Mutex::new(None);
+        let mut guard = POOL.lock().unwrap_or_else(|err| err.into_inner());
+        if let Some(pool) = guard.as_ref() {
+            return Ok(Arc::clone(pool));
+        }
+        let pool = Arc::new(Self {
+            queue: Mutex::new(VecDeque::new()),
+            ready: Condvar::new(),
+        });
+        let worker_pool = Arc::clone(&pool);
+        std::thread::Builder::new()
+            .name("notarium-control-spool-close".into())
+            .spawn(move || {
+                loop {
+                    let task = {
+                        let mut queue = worker_pool.queue.lock().unwrap_or_else(|e| e.into_inner());
+                        while queue.is_empty() {
+                            queue = worker_pool
+                                .ready
+                                .wait(queue)
+                                .unwrap_or_else(|e| e.into_inner());
+                        }
+                        queue.pop_front().expect("non-empty spool close queue")
+                    };
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(task));
+                }
+            })
+            .map_err(|_| failure())?;
+        *guard = Some(Arc::clone(&pool));
+        Ok(pool)
+    }
+
+    fn execute(&self, task: Box<dyn FnOnce() + Send>) {
+        let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        queue.push_back(task);
+        self.ready.notify_one();
+    }
+}
 const MAX_MARKER: usize = 2 * 1024 * 1024;
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -54,15 +102,13 @@ impl TemporaryBackupOwner for TemporaryArtifact {
             };
             let id = self.id.clone();
             let marker = self.marker.take();
+            let pool = CloseWorkerPool::global()?;
             let (reply, done) = tokio::sync::oneshot::channel();
-            std::thread::Builder::new()
-                .name("notarium-control-spool-close".into())
-                .spawn(move || {
-                    let result = remove_owned_files(&root, &id);
-                    drop(marker);
-                    let _ = reply.send(result);
-                })
-                .map_err(|_| failure())?;
+            pool.execute(Box::new(move || {
+                let result = remove_owned_files(&root, &id);
+                drop(marker);
+                let _ = reply.send(result);
+            }));
             done.await.map_err(|_| failure())?
         })
     }

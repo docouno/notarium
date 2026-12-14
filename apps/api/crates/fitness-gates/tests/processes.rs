@@ -119,6 +119,11 @@ fn runtime_binaries_dispatch_internal_sqlite_verifier_mode() {
         drop(child.stdin.take());
         let output = child.wait_with_output().unwrap();
         assert!(
+            output.stdout.starts_with(b"NOTARIUM_SQLITE_VERIFY_3\n"),
+            "{name} must emit the internal SQLite verifier protocol handshake on stdout; got {:?}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert!(
             !output.status.success(),
             "{name} verifier must fail closed on empty protocol stdin"
         );

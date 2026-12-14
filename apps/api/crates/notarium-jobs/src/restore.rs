@@ -509,6 +509,8 @@ fn materialize_local(
     const IN_MEMORY_VERIFY_LIMIT: u64 = 4 * 1024 * 1024;
     let mut shard_dirs = std::collections::BTreeSet::new();
     let mut frame_buf = Vec::new();
+    let mut zstd_dctx = zstd::stream::raw::Decoder::new().map_err(io_error)?;
+    let mut zstd_out = vec![0_u8; 64 * 1024];
     let (records, mut index) = archive.restore_index()?;
     for ordinal in 0..records {
         check_cancelled(&budget.cancellation)?;
@@ -530,10 +532,11 @@ fn materialize_local(
             frame_buf.resize(record.compressed as usize, 0);
             source.read_exact(&mut frame_buf).map_err(io_error)?;
             // Verify the exact frame read from the source before writing it to disk.
-            crate::fsck::verify_frame(
-                std::io::Cursor::new(frame_buf.as_slice()),
+            crate::fsck::verify_frame_slice(
+                &mut zstd_dctx,
+                &mut zstd_out,
+                &frame_buf,
                 &record,
-                ChatCheck::Skip,
                 &budget.cancellation,
             )?;
             file.write_all(&frame_buf).map_err(io_error)?;

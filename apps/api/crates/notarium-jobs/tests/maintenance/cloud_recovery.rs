@@ -424,6 +424,42 @@ async fn reject_invalid_receipts(
     let mut target = source.clone();
     target.database = empty_database.clone();
     target.object_store.application_prefix = "reject-receipts".into();
+
+    // Seed 20 Control rows (~512 KiB each = ~10 MiB total, well above
+    // `TargetImport::MAX_BATCH_BYTES` of 8 MiB yet below 64 rows) so Cloud
+    // restore must split Control import batches by encoded byte size.
+    const LARGE_ROW_COUNT: usize = 20;
+    const LARGE_DIAGNOSTIC_BYTES: usize = 512 * 1024;
+    let large_diagnostic = "d".repeat(LARGE_DIAGNOSTIC_BYTES);
+    let large_resource = ProviderResourceId::from_bytes([0x42; 16]);
+    for i in 0..LARGE_ROW_COUNT {
+        sqlx::query(
+            "INSERT INTO v1_control.provider_call_log(
+                call_id, owner_id, principal, run_id, scope_id, intent_key,
+                request_hash, resource_id, credential_id, policy_epochs,
+                participating_spaces, model_id, reserved_tokens, bucket_keys,
+                delivery_state, outcome, usage_source, input_tokens, output_tokens,
+                diagnostic, dispatch_owner, created_at, settled_at
+             ) VALUES (
+                $1, $2, $2, NULL, $3, $4,
+                $5, $6, NULL, '{}',
+                '[]', NULL, 0, '[]',
+                'settled', 'completed', 'exact', 0, 0,
+                $7, NULL, 1000, 1001
+             )",
+        )
+        .bind(format!("batch-limit-{i:02}"))
+        .bind(owner.as_str())
+        .bind(space.as_str())
+        .bind(format!("intent-{i:02}"))
+        .bind([i as u8; 32].as_slice())
+        .bind(large_resource.as_str())
+        .bind(&large_diagnostic)
+        .execute(&mut *db)
+        .await
+        .unwrap();
+    }
+
     let archive = scratch.join("receipts.zip");
     run_backup(
         authority(ServicePurpose::Backup),
@@ -434,6 +470,10 @@ async fn reject_invalid_receipts(
     )
     .await
     .unwrap();
+    sqlx::query("DELETE FROM v1_control.provider_call_log WHERE call_id LIKE 'batch-limit-%'")
+        .execute(&mut *db)
+        .await
+        .unwrap();
     let mut fresh = PgConnection::connect_with(&build_pg_connect_options(empty_database))
         .await
         .unwrap();
@@ -572,6 +612,19 @@ async fn reject_invalid_receipts(
         )
     };
     let restored = retry().await.unwrap();
+    let (restored_rows, restored_bytes): (i64, i64) = sqlx::query_as(
+        "SELECT COUNT(*)::bigint, COALESCE(SUM(octet_length(diagnostic)), 0)::bigint
+         FROM v1_control.provider_call_log
+         WHERE call_id LIKE 'batch-limit-%'",
+    )
+    .fetch_one(&mut fresh)
+    .await
+    .unwrap();
+    assert_eq!(restored_rows, LARGE_ROW_COUNT as i64);
+    assert_eq!(
+        restored_bytes,
+        (LARGE_ROW_COUNT * LARGE_DIAGNOSTIC_BYTES) as i64
+    );
     // Reconstruct the durable state just before publication, after rotation.
     change(
         &mut fresh,

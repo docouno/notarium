@@ -435,20 +435,55 @@ impl ArtifactLease {
         let Some(lease) = lease else {
             return Ok(());
         };
-        let (reply, done) = tokio::sync::oneshot::channel();
-        std::thread::Builder::new()
-            .name("notarium-canonical-spool-close".into())
-            .spawn(move || {
-                let _ = reply.send(lease.remove());
-            })
-            .map_err(|error| internal_not_committed("discard_backup_stage", error.to_string()))?;
-        done.await
-            .map_err(|error| internal_not_committed("discard_backup_stage", error.to_string()))?
+        super::pool::run_io("discard_backup_stage", move || lease.remove()).await
     }
 
     pub(super) fn remove(self) -> Result<(), PortError> {
+        #[cfg(test)]
+        pause_cleanup_at(&self.directory);
         remove_artifact_files(&self.directory, &self.id)
     }
+}
+
+#[cfg(test)]
+struct CleanupPause {
+    directory: PathBuf,
+    arrived: tokio::sync::oneshot::Sender<()>,
+    resume: std::sync::mpsc::Receiver<()>,
+}
+
+#[cfg(test)]
+static CLEANUP_PAUSES: std::sync::Mutex<Vec<CleanupPause>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub(super) fn stall_cleanup(
+    directory: &Path,
+) -> (
+    tokio::sync::oneshot::Receiver<()>,
+    std::sync::mpsc::Sender<()>,
+) {
+    let (arrived, waiting) = tokio::sync::oneshot::channel();
+    let (release, resume) = std::sync::mpsc::channel();
+    CLEANUP_PAUSES.lock().unwrap().push(CleanupPause {
+        directory: directory.to_owned(),
+        arrived,
+        resume,
+    });
+    (waiting, release)
+}
+
+#[cfg(test)]
+fn pause_cleanup_at(directory: &Path) {
+    let mut pauses = CLEANUP_PAUSES.lock().unwrap();
+    let Some(index) = pauses.iter().position(|p| p.directory == directory) else {
+        return;
+    };
+    let pause = pauses.swap_remove(index);
+    drop(pauses);
+    let _ = pause.arrived.send(());
+    let _ = pause
+        .resume
+        .recv_timeout(std::time::Duration::from_secs(10));
 }
 
 pub(super) fn remove_if_present(path: &Path) -> Result<(), PortError> {

@@ -28,8 +28,8 @@ pub(super) fn check(kind: &str, raw: &[u8]) -> Result<(), PortError> {
     if raw.len() > MAX_MSGPACK_DECODE_BYTES {
         return Err(exhausted());
     }
-    // A selected export can fill the body with 12-byte legacy NoteIds,
-    // one string marker apiece. Leave room for the envelope and delegation.
+    // A selected export can fill the body with compact NoteIds (one string
+    // marker apiece). Leave room for the job envelope fields.
     let max_nodes = if kind == "content_job" {
         MAX_MSGPACK_DECODE_BYTES / 13 + 128
     } else {

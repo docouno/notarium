@@ -304,6 +304,11 @@ macro_rules! target_tables {
                 }
             }
 
+            /// Exact serialized byte count charged by [`super::TargetImport::append`].
+            pub fn encoded_size(&self) -> Result<usize, PortError> {
+                super::encoded_size(self)
+            }
+
             /// One named logical column for offline relational validation.
             pub fn relational_value(&self, name: &str) -> Result<TargetValue<'_>, PortError> {
                 match self {

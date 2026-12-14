@@ -1,6 +1,5 @@
 use std::{
     sync::{Arc, Mutex},
-    thread,
     time::Duration,
 };
 
@@ -200,7 +199,7 @@ pub trait ArchiveOperation: Send + Sync {
     }
 }
 
-/// Runs archive work on a separate Tokio runtime with independent class quotas.
+/// Runs archive work with independent class quotas and bounded blocking I/O.
 /// The durable canonical lease serializes workers across processes.
 pub struct ArchiveRunner {
     store: CanonicalStore,
@@ -241,28 +240,8 @@ impl ArchiveRunner {
 
     /// Returns after shutdown and after all admitted work has stopped.
     pub async fn run(self, shutdown: Cancellation) -> Result<(), PortError> {
-        let (result_tx, result_rx) = tokio::sync::oneshot::channel();
         let _stop_on_drop = StopOnDrop(shutdown.clone());
-        thread::Builder::new()
-            .name("notarium-archive".to_owned())
-            .spawn(move || {
-                let result = tokio::runtime::Builder::new_multi_thread()
-                    .enable_all()
-                    .worker_threads(2)
-                    // ZIP writers can hold every worker permit waiting for
-                    // their producers. Keep one slot each for maintenance
-                    // and Tokio services such as DNS on a cold S3 connection.
-                    .max_blocking_threads(self.config.blocking_threads + 2)
-                    .thread_name("notarium-archive")
-                    .build()
-                    .map_err(|_| failure("archive_runtime_build"))
-                    .and_then(|runtime| runtime.block_on(Arc::new(self).run_workers(shutdown)));
-                let _ = result_tx.send(result);
-            })
-            .map_err(|_| failure("archive_runtime_start"))?;
-        result_rx
-            .await
-            .map_err(|_| failure("archive_runtime_exit"))?
+        Arc::new(self).run_workers(shutdown).await
     }
 
     async fn run_workers(self: Arc<Self>, shutdown: Cancellation) -> Result<(), PortError> {

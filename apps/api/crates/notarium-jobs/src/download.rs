@@ -72,7 +72,13 @@ impl ArchiveJobs {
         if revocation_cancel.is_cancelled() {
             return Err(DomainError::AuthenticationFailed.into());
         }
-        readers.lease.check()?;
+        readers.lease.check().map_err(|err| {
+            if matches!(err, PortError::Cancelled(_)) {
+                DomainError::AuthenticationFailed.into()
+            } else {
+                err
+            }
+        })?;
         let file = request
             .wait(
                 self.artifacts()
@@ -177,7 +183,7 @@ impl ArchiveDownload {
                 &self.pointer,
                 &auth_budget,
                 &self.readers,
-            )) => result?,
+            )) => result.map_err(|err| self.map_revocation_err(err, &caller_cancel))?,
         };
         self.check_not_revoked()?;
         let io_cancel = request.budget.cancellation.child();
@@ -216,17 +222,19 @@ impl ArchiveDownload {
                 output(data)
             })
             .await
-            .map_err(|err| {
-                if matches!(err, PortError::Cancelled(_))
-                    && self.revocation_cancel.is_cancelled()
-                    && !caller_cancel.is_cancelled()
-                {
-                    DomainError::AuthenticationFailed.into()
-                } else {
-                    err
-                }
-            })?;
+            .map_err(|err| self.map_revocation_err(err, &caller_cancel))?;
         Ok(delivered)
+    }
+
+    fn map_revocation_err(&self, err: PortError, caller_cancel: &Cancellation) -> PortError {
+        if matches!(err, PortError::Cancelled(_))
+            && !caller_cancel.is_cancelled()
+            && (self.revocation_cancel.is_cancelled() || self.readers.lease.check().is_err())
+        {
+            DomainError::AuthenticationFailed.into()
+        } else {
+            err
+        }
     }
 
     fn check_not_revoked(&self) -> Result<(), PortError> {
@@ -234,7 +242,7 @@ impl ArchiveDownload {
             return Err(DomainError::AuthenticationFailed.into());
         }
         self.readers.lease.check().map_err(|err| {
-            if self.revocation_cancel.is_cancelled() {
+            if matches!(err, PortError::Cancelled(_)) {
                 DomainError::AuthenticationFailed.into()
             } else {
                 err

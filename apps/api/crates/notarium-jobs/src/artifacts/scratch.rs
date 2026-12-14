@@ -92,11 +92,9 @@ impl ScratchDirectory {
                 .and_then(|meta| meta.modified())
                 .ok()
                 .and_then(|time| time.into_std().elapsed().ok());
-            if !grace.is_zero() && !age.is_some_and(|age| age >= grace) {
-                continue;
-            }
-            // Only an abandoned owner can be claimed. An absent lock can
-            // arise before the creator has admitted the first payload file.
+            // Only an abandoned owner can be claimed. Marked, unlocked scratch
+            // directories are reclaimed immediately; unfinished (empty/absent)
+            // markers wait for the grace period so a concurrent creator is safe.
             match scratch_lock(&dir, false) {
                 Ok(lock) => {
                     let metadata = lock.metadata().map_err(storage_io)?;
@@ -105,7 +103,10 @@ impl ScratchDirectory {
                         && metadata.len() == marker.len() as u64
                         && std::io::Read::read_exact(&mut &lock, &mut marker).is_ok()
                         && marker == SCRATCH_MARKER;
-                    let unfinished = !grace.is_zero() && metadata.is_file() && metadata.len() == 0;
+                    let unfinished = !grace.is_zero()
+                        && age.is_some_and(|age| age >= grace)
+                        && metadata.is_file()
+                        && metadata.len() == 0;
                     if (!marked && !unfinished) || lock.try_lock().is_err() {
                         continue;
                     }

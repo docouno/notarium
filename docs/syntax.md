@@ -19,8 +19,8 @@ remain part of the document and do not count toward the title limit.
 The selected title must contain no U+0000, including after decoding YAML
 escapes. Such a title returns `DisallowedCodePoint`. An oversized title returns
 `TitleTooLong` before the write commits. To keep a long heading in the body,
-set a shorter explicit `title`. Existing revisions retain the complete stored
-title.
+set a shorter explicit `title`. Stored revisions enforce the same 64 KiB title
+bound on both encode and decode.
 
 ## Units, origins and live editing
 

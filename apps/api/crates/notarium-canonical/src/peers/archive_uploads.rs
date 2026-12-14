@@ -14,7 +14,7 @@ use crate::{
     CanonicalStore, ClaimedContentJob,
     codec::{MAX_MSGPACK_DECODE_BYTES, encode_msgpack_bounded, internal_not_committed},
     domain::common::CommandDeadline,
-    sql_exec::BackendConn,
+    sql_exec::{BackendConn, on_backend},
 };
 
 pub struct AbandonedArchiveUpload {
@@ -59,29 +59,23 @@ async fn last_upload_key(
     const LAST: &str = "SELECT created_at_ms,space_id,artifact_id
         FROM archive_uploads WHERE object_namespace=$1
         ORDER BY created_at_ms DESC,space_id DESC,artifact_id DESC LIMIT 1";
-    macro_rules! read {
-        ($conn:expr) => {{
-            let Some(row) = sqlx::query(LAST)
-                .bind(namespace.as_bytes().as_slice())
-                .fetch_optional(&mut **$conn)
-                .await
-                .map_err(sql_error)?
-            else {
-                return Ok(None);
-            };
-            // An unreadable SQLite ID still has a time boundary. The forward
-            // scan will report it and advance past it like any other bad key.
-            let time = row.try_get(0);
-            let ids = row
-                .try_get(1)
-                .and_then(|space| row.try_get(2).map(|id| (space, id)));
-            (time, ids)
-        }};
-    }
-    let (time, ids) = match tx {
-        BackendConn::Sqlite(conn) => read!(conn),
-        BackendConn::Postgres(conn) => read!(conn),
-    };
+    let (time, ids) = on_backend!(tx, |conn| {
+        let Some(row) = sqlx::query(LAST)
+            .bind(namespace.as_bytes().as_slice())
+            .fetch_optional(&mut **conn)
+            .await
+            .map_err(sql_error)?
+        else {
+            return Ok(None);
+        };
+        // An unreadable SQLite ID still has a time boundary. The forward
+        // scan will report it and advance past it like any other bad key.
+        let time = row.try_get(0);
+        let ids = row
+            .try_get(1)
+            .and_then(|space| row.try_get(2).map(|id| (space, id)));
+        (time, ids)
+    });
     let through = match time {
         Ok(time) => time,
         // A nonnumeric timestamp can sort outside the fallback range.
@@ -163,13 +157,21 @@ impl CanonicalStore {
                 let expires = now.checked_add(remaining).ok_or_else(|| invalid(ValidationReason::InvalidTimestamp))?;
                 const INSERT: &str = "INSERT INTO archive_uploads(space_id,artifact_id,history_incarnation,object_kind,object_bytes,state,created_at_ms,source_deadline_ms,object_namespace,source_owner)
                     VALUES($1,$2,$3,'input',$4,'pending',$5,$6,$7,$8)";
-                macro_rules! insert {
-                    ($conn:expr) => { sqlx::query(INSERT).bind(scope.space_id.as_str()).bind(id.as_str())
-                        .bind(scope.incarnation.as_bytes().as_slice()).bind(bytes as i64).bind(now).bind(expires).bind(namespace.as_bytes().as_slice())
+                on_backend!(tx, |conn| {
+                    sqlx::query(INSERT)
+                        .bind(scope.space_id.as_str())
+                        .bind(id.as_str())
+                        .bind(scope.incarnation.as_bytes().as_slice())
+                        .bind(bytes as i64)
+                        .bind(now)
+                        .bind(expires)
+                        .bind(namespace.as_bytes().as_slice())
                         .bind(auth.principal().as_str())
-                        .execute(&mut **$conn).await.map(|_| ()) };
-                }
-                match tx { BackendConn::Sqlite(conn) => insert!(conn), BackendConn::Postgres(conn) => insert!(conn) }.map_err(sql_error)
+                        .execute(&mut **conn)
+                        .await
+                        .map(|_| ())
+                })
+                .map_err(sql_error)
             })
         }).await
     }
@@ -205,14 +207,22 @@ impl CanonicalStore {
                     WHERE space_id=$1 AND artifact_id=$2 AND history_incarnation=$3 AND object_kind='input'
                     AND state='pending' AND source_deadline_ms>$4 AND object_namespace=$7
                     AND object_bytes=$8 AND source_owner=$9";
-                macro_rules! finish {
-                    ($conn:expr) => { sqlx::query(READY).bind(scope.space_id.as_str()).bind(object.id.as_str())
-                        .bind(scope.incarnation.as_bytes().as_slice()).bind(now).bind(now + SOURCE_TTL_MS)
-                        .bind(encoded).bind(object.namespace.as_bytes().as_slice()).bind(object.bytes as i64)
-                        .bind(auth.principal().as_str()).execute(&mut **$conn).await
-                        .map(|result| result.rows_affected()) };
-                }
-                let changed = match tx { BackendConn::Sqlite(conn) => finish!(conn), BackendConn::Postgres(conn) => finish!(conn) }.map_err(sql_error)?;
+                let changed = on_backend!(tx, |conn| {
+                    sqlx::query(READY)
+                        .bind(scope.space_id.as_str())
+                        .bind(object.id.as_str())
+                        .bind(scope.incarnation.as_bytes().as_slice())
+                        .bind(now)
+                        .bind(now + SOURCE_TTL_MS)
+                        .bind(encoded)
+                        .bind(object.namespace.as_bytes().as_slice())
+                        .bind(object.bytes as i64)
+                        .bind(auth.principal().as_str())
+                        .execute(&mut **conn)
+                        .await
+                        .map(|result| result.rows_affected())
+                })
+                .map_err(sql_error)?;
                 if changed != 1 {
                     return Err(invalid(ValidationReason::InvalidAuthority));
                 }
@@ -250,12 +260,22 @@ impl CanonicalStore {
                 if erased || !compatible { return Err(invalid(ValidationReason::InvalidAuthority)); }
                 const INSERT: &str = "INSERT INTO archive_uploads(space_id,artifact_id,job_id,history_incarnation,lease_epoch,object_kind,object_bytes,state,created_at_ms,object_namespace)
                     VALUES($1,$2,$3,$4,$5,$6,$7,'pending',$8,$9)";
-                macro_rules! insert {
-                    ($conn:expr) => { sqlx::query(INSERT).bind(scope.space_id.as_str()).bind(id.as_str()).bind(job.id.as_str())
-                        .bind(scope.incarnation.as_bytes().as_slice()).bind(job.lease.get() as i64).bind(kind)
-                        .bind(bytes as i64).bind(now).bind(namespace.as_bytes().as_slice()).execute(&mut **$conn).await.map(|_| ()) };
-                }
-                match tx { BackendConn::Sqlite(conn) => insert!(conn), BackendConn::Postgres(conn) => insert!(conn) }.map_err(sql_error)
+                on_backend!(tx, |conn| {
+                    sqlx::query(INSERT)
+                        .bind(scope.space_id.as_str())
+                        .bind(id.as_str())
+                        .bind(job.id.as_str())
+                        .bind(scope.incarnation.as_bytes().as_slice())
+                        .bind(job.lease.get() as i64)
+                        .bind(kind)
+                        .bind(bytes as i64)
+                        .bind(now)
+                        .bind(namespace.as_bytes().as_slice())
+                        .execute(&mut **conn)
+                        .await
+                        .map(|_| ())
+                })
+                .map_err(sql_error)
             })
         }).await
     }
@@ -295,28 +315,37 @@ impl CanonicalStore {
                                ORDER BY created_at_ms,space_id,artifact_id LIMIT {UPLOAD_CLEANUP_PAGE} OFFSET $6) a
                          ORDER BY created_at_ms,space_id,artifact_id"
                     );
-                    macro_rules! read {
-                        ($conn:expr) => {{
-                            let mut query = sqlx::query(AssertSqlSafe(scan))
-                                .bind(now).bind(namespace.as_bytes().as_slice())
-                                .bind(cursor.time).bind(&cursor.space).bind(&cursor.artifact).bind(cursor.skipped)
-                                .bind(cursor.through_ms);
-                            if let Some((space, artifact)) = &cursor.last_upload {
-                                query = query.bind(space).bind(artifact);
-                            }
-                            let rows = query.fetch_all(&mut **$conn).await.map_err(sql_error)?;
-                            rows.into_iter().map(|row| {
-                                let fields = cursor.advance(sqlx::FromRow::from_row(&row)).and_then(|_| {
-                                    if !row.try_get::<bool, _>(3)? {
-                                        return Ok(None);
-                                    }
-                                    Ok(Some((row.try_get(4)?, row.try_get::<String, _>(5)?, row.try_get(6)?)))
-                                });
+                    let rows = on_backend!(tx, |conn| {
+                        let mut query = sqlx::query(AssertSqlSafe(scan))
+                            .bind(now)
+                            .bind(namespace.as_bytes().as_slice())
+                            .bind(cursor.time)
+                            .bind(&cursor.space)
+                            .bind(&cursor.artifact)
+                            .bind(cursor.skipped)
+                            .bind(cursor.through_ms);
+                        if let Some((space, artifact)) = &cursor.last_upload {
+                            query = query.bind(space).bind(artifact);
+                        }
+                        let rows = query.fetch_all(&mut **conn).await.map_err(sql_error)?;
+                        rows.into_iter()
+                            .map(|row| {
+                                let fields = cursor
+                                    .advance(sqlx::FromRow::from_row(&row))
+                                    .and_then(|_| {
+                                        if !row.try_get::<bool, _>(3)? {
+                                            return Ok(None);
+                                        }
+                                        Ok(Some((
+                                            row.try_get(4)?,
+                                            row.try_get::<String, _>(5)?,
+                                            row.try_get(6)?,
+                                        )))
+                                    });
                                 (cursor.clone(), fields.transpose())
-                            }).collect::<Vec<_>>()
-                        }};
-                    }
-                    let rows = match tx { BackendConn::Sqlite(conn) => read!(conn), BackendConn::Postgres(conn) => read!(conn) };
+                            })
+                            .collect::<Vec<_>>()
+                    });
                     Ok((rows, failure))
                 })
             })
@@ -384,25 +413,19 @@ impl CanonicalStore {
                     );
                     let mut uploads = Vec::new();
                     for (kind, upload) in eligible {
-                        macro_rules! mark {
-                            ($conn:expr) => {
-                                sqlx::query(AssertSqlSafe(take.as_str()))
-                                    .bind(now)
-                                    .bind(namespace.as_bytes().as_slice())
-                                    .bind(upload.scope.space_id.as_str())
-                                    .bind(upload.id.as_str())
-                                    .bind(upload.scope.incarnation.as_bytes().as_slice())
-                                    .bind(kind)
-                                    .bind(upload.bytes as i64)
-                                    .execute(&mut **$conn)
-                                    .await
-                                    .map(|result| result.rows_affected())
-                            };
-                        }
-                        let marked = match tx {
-                            BackendConn::Sqlite(conn) => mark!(conn),
-                            BackendConn::Postgres(conn) => mark!(conn),
-                        }
+                        let marked = on_backend!(tx, |conn| {
+                            sqlx::query(AssertSqlSafe(take.as_str()))
+                                .bind(now)
+                                .bind(namespace.as_bytes().as_slice())
+                                .bind(upload.scope.space_id.as_str())
+                                .bind(upload.id.as_str())
+                                .bind(upload.scope.incarnation.as_bytes().as_slice())
+                                .bind(kind)
+                                .bind(upload.bytes as i64)
+                                .execute(&mut **conn)
+                                .await
+                                .map(|result| result.rows_affected())
+                        })
                         .map_err(sql_error)?;
                         if marked == 1 {
                             uploads.push(upload);
@@ -434,31 +457,30 @@ impl CanonicalStore {
                 const DELETE: &str = "DELETE FROM archive_uploads
                     WHERE space_id=$1 AND artifact_id=$2 AND history_incarnation=$3
                     AND object_namespace=$4 AND object_kind=$5 AND object_bytes=$6 AND state='retiring'";
-                macro_rules! delete {
-                    ($conn:expr) => {
-                        sqlx::query(DELETE)
-                            .bind(upload.scope.space_id.as_str())
-                            .bind(upload.id.as_str())
-                            .bind(upload.scope.incarnation.as_bytes().as_slice())
-                            .bind(upload.namespace.as_bytes().as_slice())
-                            .bind(kind)
-                            .bind(upload.bytes as i64)
-                            .execute(&mut **$conn)
-                            .await
-                            .map(|result| result.rows_affected())
-                    };
-                }
-                let removed = match tx {
-                    BackendConn::Sqlite(conn) => delete!(conn),
-                    BackendConn::Postgres(conn) => delete!(conn),
-                }.map_err(sql_error)?;
+                let removed = on_backend!(tx, |conn| {
+                    sqlx::query(DELETE)
+                        .bind(upload.scope.space_id.as_str())
+                        .bind(upload.id.as_str())
+                        .bind(upload.scope.incarnation.as_bytes().as_slice())
+                        .bind(upload.namespace.as_bytes().as_slice())
+                        .bind(kind)
+                        .bind(upload.bytes as i64)
+                        .execute(&mut **conn)
+                        .await
+                        .map(|result| result.rows_affected())
+                })
+                .map_err(sql_error)?;
                 if removed == 1 && upload.kind == ArchiveObjectKind::Source {
                     const DROP_LOCATORS: &str = "DELETE FROM archive_import_sources WHERE space_id=$1 AND artifact_id=$2";
-                    macro_rules! clear {
-                        ($conn:expr) => { sqlx::query(DROP_LOCATORS).bind(upload.scope.space_id.as_str())
-                            .bind(upload.id.as_str()).execute(&mut **$conn).await.map(|_| ()) };
-                    }
-                    match tx { BackendConn::Sqlite(conn) => clear!(conn), BackendConn::Postgres(conn) => clear!(conn) }.map_err(sql_error)?;
+                    on_backend!(tx, |conn| {
+                        sqlx::query(DROP_LOCATORS)
+                            .bind(upload.scope.space_id.as_str())
+                            .bind(upload.id.as_str())
+                            .execute(&mut **conn)
+                            .await
+                            .map(|_| ())
+                    })
+                    .map_err(sql_error)?;
                 }
                 Ok(())
             })
@@ -479,23 +501,17 @@ pub(super) async fn attach_archive_source_tx(
         WHERE space_id=$1 AND artifact_id=$2 AND history_incarnation=$3 AND source_owner=$4
           AND object_kind='input' AND state='pinned' AND source_deadline_ms>$6
         RETURNING source_object";
-    macro_rules! attach {
-        ($conn:expr) => {
-            sqlx::query_scalar::<_, Vec<u8>>(ATTACH)
-                .bind(scope.space_id.as_str())
-                .bind(id.as_str())
-                .bind(scope.incarnation.as_bytes().as_slice())
-                .bind(owner.as_str())
-                .bind(now + SOURCE_TTL_MS)
-                .bind(now)
-                .fetch_optional(&mut **$conn)
-                .await
-        };
-    }
-    match tx {
-        BackendConn::Sqlite(conn) => attach!(conn),
-        BackendConn::Postgres(conn) => attach!(conn),
-    }
+    on_backend!(tx, |conn| {
+        sqlx::query_scalar::<_, Vec<u8>>(ATTACH)
+            .bind(scope.space_id.as_str())
+            .bind(id.as_str())
+            .bind(scope.incarnation.as_bytes().as_slice())
+            .bind(owner.as_str())
+            .bind(now + SOURCE_TTL_MS)
+            .bind(now)
+            .fetch_optional(&mut **conn)
+            .await
+    })
     .map_err(sql_error)?
     .ok_or_else(|| DomainError::ResourceNotFound.into())
 }
@@ -515,26 +531,20 @@ pub(super) async fn consume_archive_upload_tx(
         "DELETE FROM archive_uploads"
     };
     let sql = sqlx::AssertSqlSafe(format!("{mutation}{PREDICATE}"));
-    macro_rules! execute {
-        ($conn:expr) => {
-            sqlx::query(sql)
-                .bind(object.scope.space_id.as_str())
-                .bind(object.id.as_str())
-                .bind(job.as_str())
-                .bind(object.scope.incarnation.as_bytes().as_slice())
-                .bind(lease.get() as i64)
-                .bind(kind)
-                .bind(object.bytes as i64)
-                .bind(object.namespace.as_bytes().as_slice())
-                .execute(&mut **$conn)
-                .await
-                .map(|result| result.rows_affected())
-        };
-    }
-    let changed = match tx {
-        BackendConn::Sqlite(conn) => execute!(conn),
-        BackendConn::Postgres(conn) => execute!(conn),
-    }
+    let changed = on_backend!(tx, |conn| {
+        sqlx::query(sql)
+            .bind(object.scope.space_id.as_str())
+            .bind(object.id.as_str())
+            .bind(job.as_str())
+            .bind(object.scope.incarnation.as_bytes().as_slice())
+            .bind(lease.get() as i64)
+            .bind(kind)
+            .bind(object.bytes as i64)
+            .bind(object.namespace.as_bytes().as_slice())
+            .execute(&mut **conn)
+            .await
+            .map(|result| result.rows_affected())
+    })
     .map_err(sql_error)?;
     if changed == 1 {
         Ok(())

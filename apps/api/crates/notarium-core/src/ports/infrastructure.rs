@@ -971,7 +971,7 @@ pub struct TemporaryBackupSpool {
 struct TemporaryBackupFile {
     receipt: BackupSpool,
     path: PathBuf,
-    owner: std::sync::Mutex<Option<Box<dyn TemporaryBackupOwner>>>,
+    owner: Option<Box<dyn TemporaryBackupOwner>>,
 }
 
 impl std::fmt::Debug for TemporaryBackupSpool {
@@ -991,7 +991,7 @@ impl TemporaryBackupSpool {
             inner: Arc::new(TemporaryBackupFile {
                 receipt,
                 path,
-                owner: std::sync::Mutex::new(Some(Box::new(owner))),
+                owner: Some(Box::new(owner)),
             }),
         }
     }
@@ -1008,11 +1008,7 @@ impl TemporaryBackupSpool {
     /// reclaim the temporary spool file and await participant cleanup.
     pub async fn close(self) -> Result<(), crate::error::PortError> {
         if let Some(mut file) = Arc::into_inner(self.inner)
-            && let Some(owner) = file
-                .owner
-                .get_mut()
-                .unwrap_or_else(|err| err.into_inner())
-                .take()
+            && let Some(owner) = file.owner.take()
         {
             owner.close().await?;
         }

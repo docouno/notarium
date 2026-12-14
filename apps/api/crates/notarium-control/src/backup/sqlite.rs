@@ -264,11 +264,11 @@ pub(super) fn verify_destination(
     let integrity: String = destination
         .query_row("PRAGMA integrity_check(1)", [], |row| row.get(0))
         .map_err(interrupted)?;
-    let applied = crate::store::sqlite_migrations_applied(destination).map_err(|err| {
+    let applied = crate::store::sqlite_migrations_applied(destination).map_err(|_| {
         if let Err(cause) = session.check() {
             return cause;
         }
-        err
+        failure()
     })?;
     if integrity != "ok" || !applied {
         return Err(failure());

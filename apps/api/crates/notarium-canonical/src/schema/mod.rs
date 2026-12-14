@@ -852,50 +852,59 @@ pub async fn verify_postgres_catalog(
         }
     }
 
-    const EXPECTED_PG_TRIGGERS: &[(&str, &str, &str)] = &[
+    const EXPECTED_PG_TRIGGERS: &[(&str, &str, &str, &str)] = &[
         (
             "chat_entries",
             "archive_privacy_chat_entries",
             "notarium_bump_archive_privacy",
+            "AFTER UPDATE OF kind, checkpoint_stale, ext_space_tainted ON ",
         ),
         (
             "chat_threads",
             "archive_cut_chat_threads",
             "notarium_archive_copy_chat_threads",
+            "BEFORE DELETE OR UPDATE OF owner_id, kind, title, project_folder_id, ext_space_tainted_mask, head_leaf_seq, next_entry_seq ON ",
         ),
         (
             "chat_threads",
             "archive_privacy_chat_threads",
             "notarium_bump_archive_privacy",
+            "AFTER UPDATE OF ext_space_tainted_mask, project_folder_id, kind, owner_id ON ",
         ),
         (
             "folder_heads",
             "archive_cut_folder_heads",
             "notarium_archive_copy_folder_heads",
+            "BEFORE DELETE OR UPDATE OF parent_folder_id, is_root, slug, lifecycle_state ON ",
         ),
         (
             "folder_heads",
             "archive_privacy_folder_heads",
             "notarium_bump_archive_privacy",
+            "AFTER UPDATE OF lifecycle_state ON ",
         ),
         (
             "note_heads",
             "archive_cut_note_heads",
             "notarium_archive_copy_note_heads",
+            "BEFORE DELETE OR UPDATE OF parent_folder_id, slug, doc_class, content_blake3, lifecycle_state ON ",
         ),
         (
             "note_heads",
             "archive_privacy_note_heads",
             "notarium_bump_archive_privacy",
+            "AFTER UPDATE OF lifecycle_state, doc_class, visibility_mask ON ",
         ),
         (
             "spaces",
             "archive_privacy_spaces",
             "notarium_bump_archive_privacy",
+            "AFTER UPDATE OF lifecycle_state, history_incarnation ON ",
         ),
     ];
-    let trigger_rows: Vec<(String, String, String, String)> = sqlx::query_as(
-        "SELECT c.relname, t.tgname, p.proname, t.tgenabled::text
+    let expected_fn_bodies = expected_postgres_trigger_functions();
+    let trigger_rows: Vec<(String, String, String, String, String, String)> = sqlx::query_as(
+        "SELECT c.relname, t.tgname, p.proname, t.tgenabled::text, p.prosrc, pg_catalog.pg_get_triggerdef(t.oid)
          FROM pg_catalog.pg_trigger t
          JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid
          JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
@@ -908,21 +917,67 @@ pub async fn verify_postgres_catalog(
     .fetch_all(&mut *conn)
     .await
     .map_err(|err| internal_not_committed("pg_catalog_triggers", err.to_string()))?;
-    let observed_triggers: Vec<(&str, &str, &str)> = trigger_rows
-        .iter()
-        .filter(|(_, _, _, enabled)| enabled == "O")
-        .map(|(table, trigger, func, _)| (table.as_str(), trigger.as_str(), func.as_str()))
-        .collect();
-    if trigger_rows.len() != EXPECTED_PG_TRIGGERS.len()
-        || observed_triggers.as_slice() != EXPECTED_PG_TRIGGERS
-    {
+    if trigger_rows.len() != EXPECTED_PG_TRIGGERS.len() {
         return Err(internal_not_committed(
             "pg_trigger_mismatch",
-            format!("expected {EXPECTED_PG_TRIGGERS:?}, observed {trigger_rows:?}"),
+            format!(
+                "expected {} triggers, observed {}",
+                EXPECTED_PG_TRIGGERS.len(),
+                trigger_rows.len()
+            ),
         ));
+    }
+    for ((table, trigger, func, enabled, prosrc, tgdef), (exp_t, exp_tg, exp_fn, exp_clause)) in
+        trigger_rows.iter().zip(EXPECTED_PG_TRIGGERS.iter())
+    {
+        let body_matches = expected_fn_bodies
+            .get(exp_fn.to_owned())
+            .is_some_and(|expected| prosrc.trim() == expected.as_str());
+        if table != exp_t
+            || trigger != exp_tg
+            || func != exp_fn
+            || enabled != "O"
+            || !body_matches
+            || !tgdef.contains(exp_clause)
+            || !tgdef.contains(" FOR EACH ROW ")
+        {
+            return Err(internal_not_committed(
+                "pg_trigger_mismatch",
+                format!("trigger {table}.{trigger} does not match canonical baseline DDL: {tgdef}"),
+            ));
+        }
     }
 
     Ok(())
+}
+
+fn expected_postgres_trigger_functions() -> BTreeMap<&'static str, String> {
+    let mut map = BTreeMap::new();
+    for stmt in split_sql_statements(POSTGRES_BASELINE_DDL) {
+        let Some(rest) = stmt.strip_prefix("CREATE OR REPLACE FUNCTION ") else {
+            continue;
+        };
+        let Some(paren) = rest.find('(') else {
+            continue;
+        };
+        let name = rest[..paren].trim();
+        let Some(start) = rest.find("AS $$") else {
+            continue;
+        };
+        let after = &rest[start + 5..];
+        let Some(end) = after.rfind("$$") else {
+            continue;
+        };
+        let expected_name: &'static str = match name {
+            "notarium_bump_archive_privacy" => "notarium_bump_archive_privacy",
+            "notarium_archive_copy_folder_heads" => "notarium_archive_copy_folder_heads",
+            "notarium_archive_copy_note_heads" => "notarium_archive_copy_note_heads",
+            "notarium_archive_copy_chat_threads" => "notarium_archive_copy_chat_threads",
+            _ => continue,
+        };
+        map.insert(expected_name, after[..end].trim().to_owned());
+    }
+    map
 }
 
 #[cfg(test)]

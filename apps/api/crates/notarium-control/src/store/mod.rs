@@ -48,11 +48,10 @@ pub fn sqlite_migrations_applied(snapshot: &rusqlite::Connection) -> Result<bool
     use rusqlite::{ErrorCode, types::ValueRef};
 
     let map_err = |error: rusqlite::Error| match error.sqlite_error_code() {
-        Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase | ErrorCode::SchemaChanged) => {
-            invalid(ValidationReason::InvalidArchive)
+        Some(ErrorCode::OutOfMemory | ErrorCode::TooBig | ErrorCode::OperationInterrupted) => {
+            invalid(ValidationReason::BudgetExceeded)
         }
-        Some(ErrorCode::OutOfMemory) => invalid(ValidationReason::BudgetExceeded),
-        _ => unavailable("control SQLite migrations", CommitEffect::NotCommitted),
+        _ => invalid(ValidationReason::InvalidArchive),
     };
 
     // The catalog stores the pinned SQLx SQLite driver's table definition.

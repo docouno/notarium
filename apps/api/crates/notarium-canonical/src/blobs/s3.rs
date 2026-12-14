@@ -1140,6 +1140,15 @@ impl S3BlobStore {
                             format!("DeleteMarker found on '{}'", target.physical_key),
                         ));
                     }
+                    if entry.version_id.is_empty() || entry.version_id == "null" {
+                        return Err(internal_not_committed(
+                            "s3_bucket_mode_drift",
+                            format!(
+                                "null/unversioned object version found on '{}'; v1.0 bucket versioning mode is immutable",
+                                target.physical_key
+                            ),
+                        ));
+                    }
                     let body = self
                         .get_object(&target.physical_key, Some(&entry.version_id))
                         .await?
@@ -1226,6 +1235,14 @@ impl S3BlobStore {
     ) -> Result<S3RawResponse, PortError> {
         let mut query = Vec::new();
         if let Some(vid) = version_id {
+            if vid.is_empty() || vid == "null" {
+                return Err(internal_not_committed(
+                    "s3_bucket_mode_drift",
+                    format!(
+                        "refusing S3 GetObject with null/empty versionId on '{physical_key}'; v1.0 bucket versioning mode is immutable"
+                    ),
+                ));
+            }
             query.push(("versionId".to_owned(), vid.to_owned()));
         }
         self.request_bounded(

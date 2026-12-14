@@ -44,16 +44,20 @@ struct OpenFile {
 }
 
 struct Registration {
-    vfs: Box<ffi::sqlite3_vfs>,
+    vfs: *mut ffi::sqlite3_vfs,
     _name: CString,
     _window: Box<Window>,
 }
 
 impl Drop for Registration {
     fn drop(&mut self) {
-        // SAFETY: This allocation was registered once and still resides at the
-        // same address. SQLite has already closed its only connection.
-        unsafe { ffi::sqlite3_vfs_unregister(self.vfs.as_mut()) };
+        // SAFETY: `self.vfs` came from `Box::into_raw`, was registered once,
+        // and SQLite has already closed its only connection before unregistering
+        // and reclaiming the allocation.
+        unsafe {
+            ffi::sqlite3_vfs_unregister(self.vfs);
+            drop(Box::from_raw(self.vfs));
+        }
     }
 }
 
@@ -194,13 +198,21 @@ fn register(
     vfs.xRandomness = Some(random);
     vfs.xSleep = Some(sleep);
     vfs.xCurrentTime = Some(julian_time);
-    // SAFETY: Both allocations and the C string remain pinned for the entire
-    // registration. The VFS is named and never changes the default.
-    if unsafe { ffi::sqlite3_vfs_register(vfs.as_mut(), 0) } != ffi::SQLITE_OK {
+    let vfs_ptr = Box::into_raw(vfs);
+    // SAFETY: `vfs_ptr` stays at a stable heap address without unique retagging
+    // while registered; on registration failure we reclaim the Box immediately.
+    if unsafe {
+        if ffi::sqlite3_vfs_register(vfs_ptr, 0) != ffi::SQLITE_OK {
+            drop(Box::from_raw(vfs_ptr));
+            true
+        } else {
+            false
+        }
+    } {
         return Err(invalid(ValidationReason::InvalidState));
     }
     Ok(Registration {
-        vfs,
+        vfs: vfs_ptr,
         _name: name,
         _window: window,
     })

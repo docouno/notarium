@@ -194,6 +194,9 @@ impl CanonicalStore {
                     if part.raw_size > S3_MAX_RAW_CHUNK_BYTES as u64
                         || part.compressed_size > bounds
                         || version.is_some() != versioned_bucket
+                        || version
+                            .as_deref()
+                            .is_some_and(|id| id.is_empty() || id == "null")
                         || part.physical_key
                             != super::s3_part_key(
                                 store.application_prefix(),

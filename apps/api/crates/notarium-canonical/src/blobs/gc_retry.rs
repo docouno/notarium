@@ -1,6 +1,7 @@
 //! A sealed sweep obligation survives caller cancellation and physical I/O failures.
 //! Its first attempt owns a sweep slot. Later attempts share one paged dispatcher.
 use super::*;
+use crate::sql_exec::on_backend;
 use notarium_core::ids::HistoryIncarnation;
 
 #[derive(Default)]
@@ -62,22 +63,15 @@ pub(super) async fn enqueue_tx(
 ) -> Result<(), PortError> {
     const INSERT: &str = "INSERT INTO blob_gc_retries(space_id, retirement_id, retry_at_ms)
         VALUES($1,$2,$3) ON CONFLICT(space_id, retirement_id) DO NOTHING";
-    match tx {
-        BackendConn::Sqlite(c) => sqlx::query(INSERT)
+    on_backend!(tx, |c| {
+        sqlx::query(INSERT)
             .bind(space.as_str())
             .bind(id)
             .bind(now)
             .execute(&mut **c)
             .await
-            .map(|_| ()),
-        BackendConn::Postgres(c) => sqlx::query(INSERT)
-            .bind(space.as_str())
-            .bind(id)
-            .bind(now)
-            .execute(&mut **c)
-            .await
-            .map(|_| ()),
-    }
+            .map(|_| ())
+    })
     .map_err(sql_error)
 }
 
@@ -87,20 +81,14 @@ pub(super) async fn remove_tx(
     id: &str,
 ) -> Result<(), PortError> {
     const REMOVE: &str = "DELETE FROM blob_gc_retries WHERE space_id=$1 AND retirement_id=$2";
-    match tx {
-        BackendConn::Sqlite(c) => sqlx::query(REMOVE)
+    on_backend!(tx, |c| {
+        sqlx::query(REMOVE)
             .bind(space.as_str())
             .bind(id)
             .execute(&mut **c)
             .await
-            .map(|_| ()),
-        BackendConn::Postgres(c) => sqlx::query(REMOVE)
-            .bind(space.as_str())
-            .bind(id)
-            .execute(&mut **c)
-            .await
-            .map(|_| ()),
-    }
+            .map(|_| ())
+    })
     .map_err(|err| retirement_sql_error("gc_retry_schedule", err))
 }
 
@@ -121,22 +109,13 @@ impl crate::CanonicalStore {
                 let now = crate::peers::job_clock_ms(tx).await?;
                 const READ: &str = "SELECT retry_at_ms FROM blob_gc_retries
                     WHERE space_id=$1 AND retirement_id=$2";
-                let due: Option<i64> = match tx {
-                    BackendConn::Sqlite(c) => {
-                        sqlx::query_scalar(READ)
-                            .bind(space.as_str())
-                            .bind(id)
-                            .fetch_optional(&mut **c)
-                            .await
-                    }
-                    BackendConn::Postgres(c) => {
-                        sqlx::query_scalar(READ)
-                            .bind(space.as_str())
-                            .bind(id)
-                            .fetch_optional(&mut **c)
-                            .await
-                    }
-                }
+                let due: Option<i64> = on_backend!(tx, |c| {
+                    sqlx::query_scalar(READ)
+                        .bind(space.as_str())
+                        .bind(id)
+                        .fetch_optional(&mut **c)
+                        .await
+                })
                 .map_err(sql_error)?;
                 Ok(due.map(|due| Duration::from_millis(due.saturating_sub(now).max(0) as u64)))
             })
@@ -166,24 +145,16 @@ impl crate::CanonicalStore {
                 retry_at_ms=CASE WHEN $1+backoff_ms>$2 THEN $1+backoff_ms ELSE $2 END,
                 backoff_ms=CASE WHEN backoff_ms>=2500 THEN 5000 ELSE 2*backoff_ms END
                 WHERE space_id=$3 AND retirement_id=$4";
-                match tx {
-                    BackendConn::Sqlite(c) => sqlx::query(UPDATE)
+                on_backend!(tx, |c| {
+                    sqlx::query(UPDATE)
                         .bind(now)
                         .bind(earliest)
                         .bind(scope.space_id.as_str())
                         .bind(id)
                         .execute(&mut **c)
                         .await
-                        .map(|_| ()),
-                    BackendConn::Postgres(c) => sqlx::query(UPDATE)
-                        .bind(now)
-                        .bind(earliest)
-                        .bind(scope.space_id.as_str())
-                        .bind(id)
-                        .execute(&mut **c)
-                        .await
-                        .map(|_| ()),
-                }
+                        .map(|_| ())
+                })
                 .map_err(sql_error)
             })
         })
@@ -210,14 +181,9 @@ impl crate::CanonicalStore {
             .with_read_tx(|tx| {
                 Box::pin(async move {
                     let now = crate::peers::job_clock_ms(tx).await?;
-                    let end: Option<(i64, String, String)> = match tx {
-                        BackendConn::Sqlite(c) => {
-                            sqlx::query_as(END).fetch_optional(&mut **c).await
-                        }
-                        BackendConn::Postgres(c) => {
-                            sqlx::query_as(END).fetch_optional(&mut **c).await
-                        }
-                    }
+                    let end: Option<(i64, String, String)> = on_backend!(tx, |c| {
+                        sqlx::query_as(END).fetch_optional(&mut **c).await
+                    })
                     .map_err(sql_error)?;
                     Ok((now, end))
                 })
@@ -237,8 +203,8 @@ impl crate::CanonicalStore {
                           AND (q.retry_at_ms,q.space_id,q.retirement_id)<=($4,$5,$6)
                         ORDER BY q.retry_at_ms,q.space_id,q.retirement_id LIMIT 32";
                     let now = crate::peers::job_clock_ms(tx).await?;
-                    let rows: Vec<(String, String, i64, Vec<u8>, i64)> = match tx {
-                        BackendConn::Sqlite(c) => sqlx::query_as(PAGE)
+                    let rows: Vec<(String, String, i64, Vec<u8>, i64)> = on_backend!(tx, |c| {
+                        sqlx::query_as(PAGE)
                             .bind(lower.0)
                             .bind(lower.1)
                             .bind(lower.2)
@@ -246,17 +212,8 @@ impl crate::CanonicalStore {
                             .bind(upper.1)
                             .bind(upper.2)
                             .fetch_all(&mut **c)
-                            .await,
-                        BackendConn::Postgres(c) => sqlx::query_as(PAGE)
-                            .bind(lower.0)
-                            .bind(lower.1)
-                            .bind(lower.2)
-                            .bind(upper.0)
-                            .bind(upper.1)
-                            .bind(upper.2)
-                            .fetch_all(&mut **c)
-                            .await,
-                    }
+                            .await
+                    })
                     .map_err(sql_error)?;
                     Ok((now, rows))
                 })

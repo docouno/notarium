@@ -57,15 +57,9 @@ async fn check_cleanup_waits(
         .map(|entry| entry.unwrap().path())
         .find(|path| path.extension().is_some_and(|ext| ext == "pending"))
         .unwrap();
-    // Keep file cleanup queued behind the only blocking thread. Writer
-    // barriers must already be released while the marker is still locked.
-    let (release, wait) = mpsc::channel();
-    let (started, occupied) = oneshot::channel();
-    let blocker = tokio::task::spawn_blocking(move || {
-        started.send(()).unwrap();
-        wait.recv_timeout(Duration::from_secs(5))
-    });
-    occupied.await.unwrap();
+    // Pause inside artifact file removal so writer barriers must already be
+    // released while the marker is still locked on both SQLite and PostgreSQL.
+    let (waiting, release) = super::ownership::stall_cleanup(dir);
     let mut finishing = tokio::spawn(finish);
     if let Some(resumed) = resumed {
         tokio::time::timeout(Duration::from_secs(2), resumed)
@@ -73,6 +67,10 @@ async fn check_cleanup_waits(
             .expect("writers must resume while cleanup is blocked")
             .unwrap();
     }
+    tokio::time::timeout(Duration::from_secs(2), waiting)
+        .await
+        .expect("cleanup must reach artifact removal")
+        .unwrap();
     assert!(
         tokio::time::timeout(Duration::from_millis(25), &mut finishing)
             .await
@@ -86,7 +84,6 @@ async fn check_cleanup_waits(
         Err(fs::TryLockError::WouldBlock)
     ));
     release.send(()).unwrap();
-    blocker.await.unwrap().unwrap();
     finishing.await.unwrap().unwrap();
     assert!(fs::read_dir(dir).unwrap().next().is_none());
 }
@@ -452,6 +449,69 @@ fn postgres_spool_keeps_writes_and_timers_live_and_settles_after_cancel() {
         prepared.abort().await.unwrap();
         runtime.shutdown().await.unwrap();
         assert!(fs::read_dir(dir).unwrap().next().is_none());
+        fixtures.drop_pg_schema(&schema).await;
+    });
+}
+
+#[test]
+fn temporary_spool_close_completes_with_occupied_blocking_pool() {
+    executor().block_on(async {
+        let fixtures = StorageTestFixtures::load_required();
+        let schema = fixtures.fresh_pg_schema();
+        let root = TempDataRoot::new("spool-close-occupied");
+        let installation = sample_installation_id(9);
+        for (idx, config) in [
+            CanonicalConfig::local_default(installation.clone(), root.data_root()),
+            fixtures.open_pg_s3_config(installation, &schema).await,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
+            let dir = root.path().join(format!("spool-close-{idx}"));
+            store.set_backup_spool_dir(dir.clone());
+            let budget = store.default_backup_budget();
+            let (release, wait) = mpsc::channel();
+            let (started, occupied) = oneshot::channel();
+            let blocker = tokio::task::spawn_blocking(move || {
+                started.send(()).unwrap();
+                wait.recv_timeout(Duration::from_secs(10))
+            });
+            occupied.await.unwrap();
+
+            // Full prepare -> hold -> pause -> cut -> resume -> spool -> close -> abort
+            // must complete while the caller's single Tokio blocking slot is occupied.
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let mut prepared = store
+                    .prepare(
+                        maintenance_ctx(ServicePurpose::Backup),
+                        BackupId::from_bytes([(idx as u8) + 1; 16]),
+                        budget,
+                    )
+                    .await
+                    .unwrap();
+                let hold = prepared.acquire_hold().await.unwrap();
+                let mut pause = prepared.pause_writes().await.unwrap();
+                let mut snapshot = pause.open_cut().await.unwrap();
+                pause.resume().await.unwrap();
+                let spool = snapshot
+                    .spool(budget, Cancellation::default())
+                    .await
+                    .unwrap();
+                assert!(spool.path().is_file());
+                spool.close().await.unwrap();
+                snapshot.close().await.unwrap();
+                hold.release().await.unwrap();
+                prepared.abort().await.unwrap();
+            })
+            .await
+            .expect("backup spool and close must not block on caller Tokio blocking pool");
+
+            assert!(fs::read_dir(&dir).unwrap().next().is_none());
+            release.send(()).unwrap();
+            blocker.await.unwrap().unwrap();
+            runtime.shutdown().await.unwrap();
+        }
         fixtures.drop_pg_schema(&schema).await;
     });
 }

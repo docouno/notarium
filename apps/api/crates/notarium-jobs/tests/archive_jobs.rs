@@ -2986,13 +2986,14 @@ async fn untrusted_zstd_window_crc_reserved_index_and_dos_attributes() {
     );
 
     // Helper to build a valid single-entry Stored/Zstd ZIP with custom method,
-    // CRC-32, and external attributes.
+    // CRC-32, version_made_by, and external attributes.
     fn raw_single_entry_zip(
         name: &str,
         method: u16,
         compressed: &[u8],
         uncompressed_len: u32,
         crc32: u32,
+        version_made_by: u16,
         external_attr: u32,
     ) -> Vec<u8> {
         let name_bytes = name.as_bytes();
@@ -3014,7 +3015,7 @@ async fn untrusted_zstd_window_crc_reserved_index_and_dos_attributes() {
         let cd_offset = out.len() as u32;
         // Central directory header
         out.extend_from_slice(&0x0201_4b50_u32.to_le_bytes());
-        out.extend_from_slice(&0x0314_u16.to_le_bytes()); // version made by Unix 2.0
+        out.extend_from_slice(&version_made_by.to_le_bytes());
         out.extend_from_slice(&20_u16.to_le_bytes());
         out.extend_from_slice(&0x0800_u16.to_le_bytes());
         out.extend_from_slice(&method.to_le_bytes());
@@ -3090,6 +3091,7 @@ async fn untrusted_zstd_window_crc_reserved_index_and_dos_attributes() {
         &large_win_frame,
         payload.len() as u32,
         payload_crc,
+        0x0314,
         0o100644 << 16,
     );
     let bad_win_job = import(&jobs, &store, &ctx, &bad_window_zip).await;
@@ -3105,6 +3107,7 @@ async fn untrusted_zstd_window_crc_reserved_index_and_dos_attributes() {
         &small_frame,
         payload.len() as u32,
         payload_crc ^ 0xffff_ffff,
+        0x0314,
         0o100644 << 16,
     );
     let bad_crc_job = import(&jobs, &store, &ctx, &bad_crc_zip).await;
@@ -3121,12 +3124,31 @@ async fn untrusted_zstd_window_crc_reserved_index_and_dos_attributes() {
         );
     }
 
-    // 5. DOS NTFS reparse point (0x0400) and DOS directory bit (0x10) on a file are rejected.
-    for (name, attr) in [("reparse.md", 0x0400_u32), ("dosdir.md", 0x0010_u32)] {
-        let bad_attr_zip =
-            raw_single_entry_zip(name, 0, payload, payload.len() as u32, payload_crc, attr);
-        let job = import(&jobs, &store, &ctx, &bad_attr_zip).await;
-        assert_eq!(job.state, JobState::Failed, "{name} ({attr:#x}) must fail");
+    // 5. DOS/NTFS reparse point (0x0400), DOS directory bit (0x10), and Unix
+    // symlink mode bits in upper 16 bits are rejected across DOS, Unix, and NTFS
+    // `version_made_by` origins.
+    for version_made_by in [0x0014_u16, 0x0314_u16, 0x0A14_u16] {
+        for (name, attr) in [
+            ("reparse.md", 0x0400_u32),
+            ("dosdir.md", 0x0010_u32),
+            ("symlink.md", 0o120777_u32 << 16),
+        ] {
+            let bad_attr_zip = raw_single_entry_zip(
+                name,
+                0,
+                payload,
+                payload.len() as u32,
+                payload_crc,
+                version_made_by,
+                attr,
+            );
+            let job = import(&jobs, &store, &ctx, &bad_attr_zip).await;
+            assert_eq!(
+                job.state,
+                JobState::Failed,
+                "{name} (vmb={version_made_by:#x}, attr={attr:#x}) must fail"
+            );
+        }
     }
 
     stop.cancel();
@@ -3256,69 +3278,61 @@ async fn resumed_import_skips_source_zip_materialization_when_plan_is_pinned() {
         .unwrap()
         .value;
 
+    // Deterministically halt the writer immediately after the 2nd durable
+    // archive commit (1 = install_import_plan, 2 = apply_import_folder), so the
+    // first worker stops mid-import with a pinned plan and 40 unapplied notes.
+    let gate = Arc::new(notarium_canonical::writer::ArchiveAckGate::new(2));
+    let faults = store.writer_faults().unwrap();
+    *faults.archive_ack.lock().await = Some(gate.clone());
+
     let first_stop = Cancellation::default();
     let first_runner = tokio::spawn(
         jobs.runner(JobWorkerConfig {
             imports: 1,
             exports: 0,
-            lease: Duration::from_secs(2),
-            heartbeat: Duration::from_millis(200),
+            lease: Duration::from_secs(10),
+            heartbeat: Duration::from_secs(2),
             ..Default::default()
         })
         .unwrap()
         .run(first_stop.clone()),
     );
-    let db = rusqlite::Connection::open(root.0.canonical()).unwrap();
-    let pinned = tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let (state, has_plan): (String, bool) = db
-                .query_row(
-                    "SELECT state, import_plan_msgpack IS NOT NULL
-                     FROM content_jobs WHERE space_id=?1 AND job_id=?2",
-                    rusqlite::params![scope.space_id.as_str(), queued.id.as_str()],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .unwrap();
-            if has_plan || state == "succeeded" {
-                break (state, has_plan);
-            }
-            tokio::time::sleep(Duration::from_millis(2)).await;
-        }
-    })
-    .await
-    .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), gate.wait_until_durable())
+        .await
+        .expect("import plan and root folder must reach durable commit");
     first_stop.cancel();
+    *faults.archive_ack.lock().await = None;
+    gate.resume();
     first_runner.await.unwrap().unwrap();
-    assert!(pinned.1, "import plan must have been pinned");
 
-    // Rewind the job back to `queued` with a partial ordinal if the fast local
-    // worker already finished all 40 notes before cancellation, then delete the
-    // physical `source.zip` object so any attempt to materialize it would fail.
-    let current_state: String = db
+    let db = rusqlite::Connection::open(root.0.canonical()).unwrap();
+    let (state, has_plan, completed): (String, bool, i64) = db
         .query_row(
-            "SELECT state FROM content_jobs WHERE space_id=?1 AND job_id=?2",
+            "SELECT state, import_plan_msgpack IS NOT NULL, completed_units
+             FROM content_jobs WHERE space_id=?1 AND job_id=?2",
             rusqlite::params![scope.space_id.as_str(), queued.id.as_str()],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .unwrap();
-    if current_state == "succeeded" {
-        db.execute(
-            "UPDATE content_jobs
-             SET state='queued', completed_units=10, lease_owner=NULL,
-                 lease_until_ms=NULL, claim_space_epoch=NULL,
-                 error_ref=NULL, result_msgpack=NULL
-             WHERE space_id=?1 AND job_id=?2",
-            rusqlite::params![scope.space_id.as_str(), queued.id.as_str()],
-        )
-        .unwrap();
-    } else {
-        // Expire the lease immediately so the second runner reclaims right away.
-        db.execute(
-            "UPDATE content_jobs SET lease_until_ms=0 WHERE space_id=?1 AND job_id=?2",
-            rusqlite::params![scope.space_id.as_str(), queued.id.as_str()],
-        )
-        .unwrap();
-    }
+    assert_eq!(state, "running", "first worker must stop mid-import");
+    assert!(has_plan, "import plan must have been pinned");
+    assert!(
+        (1..41).contains(&completed),
+        "expected partial progress after folder commit, got {completed}"
+    );
+    assert!(
+        note_count(&root.0, &scope) < 40,
+        "notes must still be unapplied before resume"
+    );
+
+    // Expire the lease immediately so the second runner reclaims right away,
+    // and delete the physical `source.zip` object so any attempt to materialize
+    // it would fail.
+    db.execute(
+        "UPDATE content_jobs SET lease_until_ms=0 WHERE space_id=?1 AND job_id=?2",
+        rusqlite::params![scope.space_id.as_str(), queued.id.as_str()],
+    )
+    .unwrap();
 
     let objects_dir = root.0.root().join("staging/archives/objects");
     let mut removed_source = 0usize;
@@ -3355,6 +3369,9 @@ async fn resumed_import_skips_source_zip_materialization_when_plan_is_pinned() {
         JobState::Succeeded,
         "resumed import must finish from pinned plan without reading source.zip: {finished:?}"
     );
+    assert_eq!(finished.completed_units, 41);
+    assert_eq!(finished.total_units, Some(41));
+    assert_eq!(note_count(&root.0, &scope), 40);
     drop(jobs);
     control.close().await;
     runtime.shutdown().await.unwrap();

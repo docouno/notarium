@@ -616,8 +616,8 @@ impl CanonicalStore {
                     let sql = "UPDATE content_jobs
                         SET import_plan_digest=$1, import_plan_msgpack=$2, completed_units=0, total_units=$3
                         WHERE space_id=$4 AND job_id=$5";
-                    match tx {
-                        BackendConn::Sqlite(conn) => sqlx::query(sql)
+                    crate::sql_exec::on_backend!(tx, |conn| {
+                        sqlx::query(sql)
                             .bind(plan.object.digest.as_bytes().as_slice())
                             .bind(&encoded)
                             .bind(plan.entries as i64)
@@ -625,17 +625,8 @@ impl CanonicalStore {
                             .bind(claimant.job.id.as_str())
                             .execute(&mut **conn)
                             .await
-                            .map(|_| ()),
-                        BackendConn::Postgres(conn) => sqlx::query(sql)
-                            .bind(plan.object.digest.as_bytes().as_slice())
-                            .bind(&encoded)
-                            .bind(plan.entries as i64)
-                            .bind(scope.space_id.as_str())
-                            .bind(claimant.job.id.as_str())
-                            .execute(&mut **conn)
-                            .await
-                            .map(|_| ()),
-                    }
+                            .map(|_| ())
+                    })
                     .map_err(|err| {
                         internal_not_committed("install_import_plan", err.to_string())
                     })?;
@@ -1049,19 +1040,13 @@ pub(super) async fn has_pinned_plan_tx(
 ) -> Result<bool, PortError> {
     const SQL: &str = "SELECT EXISTS(SELECT 1 FROM content_jobs WHERE space_id=$1
          AND job_id=$2 AND import_plan_digest IS NOT NULL)";
-    macro_rules! has_plan {
-        ($conn:expr) => {
-            sqlx::query_scalar(SQL)
-                .bind(scope.space_id.as_str())
-                .bind(job.as_str())
-                .fetch_one(&mut **$conn)
-                .await
-        };
-    }
-    match tx {
-        BackendConn::Sqlite(conn) => has_plan!(conn),
-        BackendConn::Postgres(conn) => has_plan!(conn),
-    }
+    crate::sql_exec::on_backend!(tx, |conn| {
+        sqlx::query_scalar(SQL)
+            .bind(scope.space_id.as_str())
+            .bind(job.as_str())
+            .fetch_one(&mut **conn)
+            .await
+    })
     .map_err(|err| internal_not_committed("check_import_plan", err.to_string()))
 }
 
@@ -1079,22 +1064,13 @@ async fn check_import_tx(
     }
     let sql = "SELECT import_plan_digest, import_plan_msgpack FROM content_jobs
                WHERE space_id=$1 AND job_id=$2";
-    let row: (Option<Vec<u8>>, Option<Vec<u8>>) = match tx {
-        BackendConn::Sqlite(conn) => {
-            sqlx::query_as(sql)
-                .bind(scope.space_id.as_str())
-                .bind(job_id.as_str())
-                .fetch_one(&mut **conn)
-                .await
-        }
-        BackendConn::Postgres(conn) => {
-            sqlx::query_as(sql)
-                .bind(scope.space_id.as_str())
-                .bind(job_id.as_str())
-                .fetch_one(&mut **conn)
-                .await
-        }
-    }
+    let row: (Option<Vec<u8>>, Option<Vec<u8>>) = crate::sql_exec::on_backend!(tx, |conn| {
+        sqlx::query_as(sql)
+            .bind(scope.space_id.as_str())
+            .bind(job_id.as_str())
+            .fetch_one(&mut **conn)
+            .await
+    })
     .map_err(|err| internal_not_committed("read_import_progress", err.to_string()))?;
     let plan = match row {
         (None, None) => None,
@@ -1236,24 +1212,14 @@ pub(crate) async fn folder_at_tx(
     parent: &FolderId,
     slug_fold: &str,
 ) -> Result<Option<FolderId>, PortError> {
-    let result: Option<String> = match tx {
-        BackendConn::Sqlite(conn) => {
-            sqlx::query_scalar(FOLDER_AT_SQL)
-                .bind(scope.space_id.as_str())
-                .bind(parent.as_str())
-                .bind(slug_fold)
-                .fetch_optional(&mut **conn)
-                .await
-        }
-        BackendConn::Postgres(conn) => {
-            sqlx::query_scalar(FOLDER_AT_SQL)
-                .bind(scope.space_id.as_str())
-                .bind(parent.as_str())
-                .bind(slug_fold)
-                .fetch_optional(&mut **conn)
-                .await
-        }
-    }
+    let result: Option<String> = crate::sql_exec::on_backend!(tx, |conn| {
+        sqlx::query_scalar(FOLDER_AT_SQL)
+            .bind(scope.space_id.as_str())
+            .bind(parent.as_str())
+            .bind(slug_fold)
+            .fetch_optional(&mut **conn)
+            .await
+    })
     .map_err(|err| crate::runtime::pg_read_error("read_import_folder_path", err))?;
     Ok(result.as_deref().map(FolderId::parse).transpose()?)
 }
@@ -1304,22 +1270,16 @@ pub(super) async fn persist_import_source_tx(
     payload: Vec<u8>,
 ) -> Result<(), PortError> {
     const INSERT: &str = "INSERT INTO archive_import_sources(space_id,job_id,artifact_id,object_msgpack) VALUES($1,$2,$3,$4)";
-    macro_rules! insert {
-        ($conn:expr) => {
-            sqlx::query(INSERT)
-                .bind(scope.space_id.as_str())
-                .bind(job.as_str())
-                .bind(artifact.as_str())
-                .bind(payload)
-                .execute(&mut **$conn)
-                .await
-                .map(|_| ())
-        };
-    }
-    match tx {
-        BackendConn::Sqlite(conn) => insert!(conn),
-        BackendConn::Postgres(conn) => insert!(conn),
-    }
+    crate::sql_exec::on_backend!(tx, |conn| {
+        sqlx::query(INSERT)
+            .bind(scope.space_id.as_str())
+            .bind(job.as_str())
+            .bind(artifact.as_str())
+            .bind(payload)
+            .execute(&mut **conn)
+            .await
+            .map(|_| ())
+    })
     .map_err(|err| internal_not_committed("archive_import_source_write", err.to_string()))
 }
 
@@ -1329,20 +1289,14 @@ pub(super) async fn release_import_source_tx(
     job: &JobId,
 ) -> Result<(), PortError> {
     const DELETE: &str = "DELETE FROM archive_import_sources WHERE space_id=$1 AND job_id=$2";
-    macro_rules! delete {
-        ($conn:expr) => {
-            sqlx::query(DELETE)
-                .bind(scope.space_id.as_str())
-                .bind(job.as_str())
-                .execute(&mut **$conn)
-                .await
-                .map(|_| ())
-        };
-    }
-    match tx {
-        BackendConn::Sqlite(conn) => delete!(conn),
-        BackendConn::Postgres(conn) => delete!(conn),
-    }
+    crate::sql_exec::on_backend!(tx, |conn| {
+        sqlx::query(DELETE)
+            .bind(scope.space_id.as_str())
+            .bind(job.as_str())
+            .execute(&mut **conn)
+            .await
+            .map(|_| ())
+    })
     .map_err(|err| internal_not_committed("archive_import_source_release", err.to_string()))
 }
 
@@ -1353,19 +1307,13 @@ async fn import_source_tx(
 ) -> Result<ArchiveObject, PortError> {
     const SELECT: &str =
         "SELECT object_msgpack FROM archive_import_sources WHERE space_id=$1 AND job_id=$2";
-    macro_rules! read {
-        ($conn:expr) => {
-            sqlx::query_scalar(SELECT)
-                .bind(scope.space_id.as_str())
-                .bind(job.as_str())
-                .fetch_optional(&mut **$conn)
-                .await
-        };
-    }
-    let payload: Vec<u8> = match tx {
-        BackendConn::Sqlite(conn) => read!(conn),
-        BackendConn::Postgres(conn) => read!(conn),
-    }
+    let payload: Vec<u8> = crate::sql_exec::on_backend!(tx, |conn| {
+        sqlx::query_scalar(SELECT)
+            .bind(scope.space_id.as_str())
+            .bind(job.as_str())
+            .fetch_optional(&mut **conn)
+            .await
+    })
     .map_err(|err| internal_not_committed("archive_import_source_read", err.to_string()))?
     .ok_or(DomainError::ResourceNotFound)?;
     decode_msgpack_bounded(&payload, MAX_MSGPACK_DECODE_BYTES)

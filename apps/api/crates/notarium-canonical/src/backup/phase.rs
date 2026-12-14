@@ -4,7 +4,7 @@
 use super::{
     BackupBudget, BackupHold, BackupSnapshot, BackupWitness, Cancellation, CanonicalInner,
     CanonicalPreparedBackup, CanonicalStore, PausedBackup, PortError, PortFuture, PreparedBackup,
-    cancelled_not_committed, internal_not_committed, wait_for_phase,
+    cancelled_not_committed,
 };
 use notarium_core::ports::{CallBudget, TemporaryBackupSpool};
 use std::{
@@ -12,47 +12,7 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
-use tokio::sync::{Semaphore, mpsc, oneshot};
-
-// Only preparation and active copies need a file worker. Idle cuts, writer
-// pauses and hold owners never occupy these slots. A worker can await SQL or
-// SQLite initialization, so it must not occupy Tokio's last blocking thread.
-static FILE_WORKERS: Semaphore = Semaphore::const_new(4);
-
-pub(super) async fn on_file_worker<F>(
-    remaining: Duration,
-    cancellation: &Cancellation,
-    shutdown: &Cancellation,
-    take_work: impl FnOnce() -> F,
-) -> Result<F::Output, PortError>
-where
-    F: Future + Send + 'static,
-    F::Output: Send + 'static,
-{
-    let permit = wait_for_phase(remaining, cancellation, shutdown, async {
-        Ok(FILE_WORKERS
-            .acquire()
-            .await
-            .expect("file worker limit is open"))
-    })
-    .await?;
-    let runtime = tokio::runtime::Handle::current();
-    let (start, work) = oneshot::channel::<F>();
-    let (reply, result) = oneshot::channel();
-    std::thread::Builder::new()
-        .name("notarium-backup-files".into())
-        .spawn(move || {
-            let _permit = permit;
-            if let Ok(work) = work.blocking_recv() {
-                let _ = reply.send(runtime.block_on(work));
-            }
-        })
-        .map_err(|error| internal_not_committed("spawn_backup_files", error.to_string()))?;
-    // Transfer the pinned connection only after thread creation succeeds.
-    // Once admitted, the tracked phase must settle the work even on shutdown.
-    start.send(take_work()).map_err(|_| closed())?;
-    result.await.map_err(|_| closed())
-}
+use tokio::sync::{mpsc, oneshot};
 
 pub(super) fn closed() -> PortError {
     cancelled_not_committed("backup_phase_closed", "backup phase has ended")

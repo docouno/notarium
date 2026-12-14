@@ -129,15 +129,10 @@ impl BackupWorkers {
         work: impl FnOnce() -> Result<T, PortError> + Send + 'static,
     ) -> Result<BackupWorker<T>, PortError> {
         let slot = Arc::clone(&self.0);
-        let (reply, result) = oneshot::channel();
-        let worker = std::thread::Builder::new()
-            .name("notarium-backup-io".into())
-            .spawn(move || {
-                let _slot = slot;
-                let _ = reply.send(work());
-            })
-            .map_err(io_error)?;
-        drop(worker);
+        let result = crate::maintenance::spawn_backup_io(move || {
+            let _slot = slot;
+            work()
+        })?;
         Ok(BackupWorker(result))
     }
 }
@@ -590,18 +585,45 @@ fn open_temporary_spool(
             expected,
         );
         let mut reader = notarium_control::backup::SpoolReader::open(input)?;
+        let witness = reader.witness();
+        if witness.installation != receipt.witness.installation
+            || witness.schema_version != receipt.witness.schema_version
+        {
+            return Err(invalid(ValidationReason::InvalidState));
+        }
+        let mut saw_epoch = false;
         while let Some(record) = reader.next_record()? {
             check_cancelled(cancellation)?;
-            if matches!(
-                record,
-                notarium_control::store::TargetRecord::ControlOperations { .. }
-            ) {
-                let links = record.verify_backup_operation(histories)?;
-                identities.observe(
-                    links.history_index,
-                    crate::db_integrity::SpaceIdentity::from_control(links.kind, &links.owner),
-                )?;
+            match &record {
+                notarium_control::store::TargetRecord::V1StorageEpoch {
+                    singleton,
+                    epoch_version,
+                    installation_id,
+                    state,
+                    ..
+                } => {
+                    if saw_epoch
+                        || *singleton != 1
+                        || *epoch_version != 1
+                        || installation_id != receipt.witness.installation.as_str()
+                        || state != "ready"
+                    {
+                        return Err(invalid(ValidationReason::InvalidState));
+                    }
+                    saw_epoch = true;
+                }
+                notarium_control::store::TargetRecord::ControlOperations { .. } => {
+                    let links = record.verify_backup_operation(histories)?;
+                    identities.observe(
+                        links.history_index,
+                        crate::db_integrity::SpaceIdentity::from_control(links.kind, &links.owner),
+                    )?;
+                }
+                _ => {}
             }
+        }
+        if !saw_epoch {
+            return Err(invalid(ValidationReason::InvalidState));
         }
     } else {
         if measure_file(&mut file, receipt.bytes, cancellation)? != expected {
@@ -939,9 +961,11 @@ fn scan_backup_cas_references(
         )?,
         BackupArtifactKind::PostgresSpoolV1 => {
             use PostgresSpoolValue::{Bytes, Int, Null, Text};
+            const MAX_BACKUP_BLOB_REF_KEYS: usize = 128_000;
             let mut schema_version = 0_u32;
             let mut pg_blob_refs: std::collections::HashMap<blake3::Hash, i64> =
                 std::collections::HashMap::new();
+            let mut pg_blob_refs_overflow = false;
             scan_postgres_spool_v1_with_checkpoints(
                 std::io::BufReader::with_capacity(128 * 1024, File::open(path).map_err(io_error)?),
                 bytes,
@@ -991,11 +1015,17 @@ fn scan_backup_cas_references(
                             if admission != "open" || state != "active" {
                                 return Err(invalid(ValidationReason::InvalidState));
                             }
-                            if pg_blob_refs
-                                .insert(blob_ref_key(space, digest), *refs)
-                                .is_some()
-                            {
-                                return Err(invalid(ValidationReason::InvalidArchive));
+                            if !pg_blob_refs_overflow {
+                                if pg_blob_refs.len() >= MAX_BACKUP_BLOB_REF_KEYS {
+                                    pg_blob_refs.clear();
+                                    pg_blob_refs.shrink_to_fit();
+                                    pg_blob_refs_overflow = true;
+                                } else if pg_blob_refs
+                                    .insert(blob_ref_key(space, digest), *refs)
+                                    .is_some()
+                                {
+                                    return Err(invalid(ValidationReason::InvalidArchive));
+                                }
                             }
                             push(space, digest)?;
                         }
@@ -1003,13 +1033,15 @@ fn scan_backup_cas_references(
                             return Err(invalid(ValidationReason::InvalidState));
                         }
                         ("blob_references", [Text(space), _, _, _, _, Bytes(digest), ..]) => {
-                            let key = blob_ref_key(space, digest);
-                            let Some(remaining) = pg_blob_refs.get_mut(&key) else {
-                                return Err(invalid(ValidationReason::InvalidArchive));
-                            };
-                            *remaining -= 1;
-                            if *remaining == 0 {
-                                pg_blob_refs.remove(&key);
+                            if !pg_blob_refs_overflow {
+                                let key = blob_ref_key(space, digest);
+                                let Some(remaining) = pg_blob_refs.get_mut(&key) else {
+                                    return Err(invalid(ValidationReason::InvalidArchive));
+                                };
+                                *remaining -= 1;
+                                if *remaining == 0 {
+                                    pg_blob_refs.remove(&key);
+                                }
                             }
                         }
                         (
@@ -1039,7 +1071,18 @@ fn scan_backup_cas_references(
             if schema_version == 0 || schema_version != receipt.witness.schema_version {
                 return Err(invalid(ValidationReason::InvalidState));
             }
-            if !nonzero_pg_cuts.is_empty() || !pg_blob_refs.is_empty() {
+            if !nonzero_pg_cuts.is_empty() {
+                return Err(invalid(ValidationReason::InvalidArchive));
+            }
+            if pg_blob_refs_overflow {
+                verify_pg_blob_refs_partitioned(
+                    path,
+                    bytes,
+                    options,
+                    cancellation,
+                    MAX_BACKUP_BLOB_REF_KEYS,
+                )?;
+            } else if !pg_blob_refs.is_empty() {
                 return Err(invalid(ValidationReason::InvalidArchive));
             }
         }
@@ -1214,17 +1257,98 @@ fn write_cas(
     let mut index = index
         .into_inner()
         .map_err(|err| io_error(err.into_error()))?;
-    let (data_buf, data_payload) = data.finish();
-    data_buf
-        .into_inner()
-        .map_err(|err| io_error(err.into_error()))?
-        .file
-        .sync_all()
-        .map_err(io_error)?;
+    let (_data_buf, data_payload) = data.finish();
     Ok((
         measure_file(&mut index, options.max_archive_bytes, cancellation)?,
         data_payload,
     ))
+}
+
+fn verify_pg_blob_refs_partitioned(
+    path: &Path,
+    bytes: u64,
+    options: BackupOptions,
+    cancellation: &Cancellation,
+    max_keys: usize,
+) -> Result<(), PortError> {
+    use PostgresSpoolValue::{Bytes, Int, Null, Text};
+    let mut pending: Vec<(u8, u16)> = vec![(1, 0), (1, 1)];
+    while let Some((bits, prefix)) = pending.pop() {
+        let mut refs_map: std::collections::HashMap<blake3::Hash, i64> =
+            std::collections::HashMap::new();
+        let mut full = false;
+        scan_postgres_spool_v1_with_checkpoints(
+            std::io::BufReader::with_capacity(128 * 1024, File::open(path).map_err(io_error)?),
+            bytes,
+            options.max_archive_bytes,
+            options.max_pg_row_bytes,
+            |table, row| {
+                check_cancelled(cancellation)?;
+                if full {
+                    return Ok(());
+                }
+                match (table.name, row) {
+                    (
+                        "blob_catalog",
+                        [
+                            Text(space),
+                            Bytes(digest),
+                            _,
+                            _,
+                            Int(refs),
+                            Text(_),
+                            Text(_),
+                            Text(_),
+                            _,
+                            Null,
+                        ],
+                    ) if *refs > 0 => {
+                        let key = blob_ref_key(space, digest);
+                        let key_prefix = u16::from_be_bytes([key.as_bytes()[0], key.as_bytes()[1]])
+                            >> (16 - bits);
+                        if key_prefix != prefix {
+                            return Ok(());
+                        }
+                        if refs_map.len() >= max_keys {
+                            full = true;
+                            return Ok(());
+                        }
+                        if refs_map.insert(key, *refs).is_some() {
+                            return Err(invalid(ValidationReason::InvalidArchive));
+                        }
+                    }
+                    ("blob_references", [Text(space), _, _, _, _, Bytes(digest), ..]) => {
+                        let key = blob_ref_key(space, digest);
+                        let key_prefix = u16::from_be_bytes([key.as_bytes()[0], key.as_bytes()[1]])
+                            >> (16 - bits);
+                        if key_prefix != prefix {
+                            return Ok(());
+                        }
+                        let Some(remaining) = refs_map.get_mut(&key) else {
+                            return Err(invalid(ValidationReason::InvalidArchive));
+                        };
+                        *remaining -= 1;
+                        if *remaining == 0 {
+                            refs_map.remove(&key);
+                        }
+                    }
+                    _ => {}
+                }
+                Ok(())
+            },
+            |_, _| check_cancelled(cancellation),
+        )?;
+        if full {
+            if bits >= 16 {
+                return Err(invalid(ValidationReason::BudgetExceeded));
+            }
+            pending.push((bits + 1, prefix * 2));
+            pending.push((bits + 1, prefix * 2 + 1));
+        } else if !refs_map.is_empty() {
+            return Err(invalid(ValidationReason::InvalidArchive));
+        }
+    }
+    Ok(())
 }
 
 fn compress_blob(
