@@ -481,8 +481,10 @@ pub(crate) async fn launch(start: Start) -> Result<Client, PortError> {
         )
         .await;
     if let Err(error) = result {
+        let cause = session.check_failure();
         session.cancel();
         session.closed().await?;
+        cause?;
         return Err(error);
     }
     Ok(Client { session, commands })

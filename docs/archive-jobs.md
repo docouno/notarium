@@ -353,11 +353,13 @@ retries the recorded deletion with backoff.
   record decoder and check schedule slots, attachment scope and telemetry
   ownership before installation.
   Before decoding, both backends enforce the uniform 4 MiB MessagePack limit
-  (including note titles bounded by `MAX_NOTE_TITLE_BYTES`), 131,072
-  MessagePack nodes and 144 nested containers. Map keys and values count
-  separately. In a tagged note, generated entries for missing fields and
-  copies of the same invalid-header diagnostic can use a separate allowance
-  bounded by the 4 MiB field descriptor.
+  (including note titles bounded by `MAX_NOTE_TITLE_BYTES`) and a maximum
+  nesting depth of 144 containers. The default node limit is 131,072.
+  A `content_job` may use up to 322,766 nodes to accommodate the selected
+  note IDs in an export. Map keys and values count separately. In a tagged
+  note, generated entries for missing fields and copies of the same
+  invalid-header diagnostic can use a separate allowance bounded by the
+  4 MiB field descriptor.
   SQLite verification reads the stored database slices through a
   read-only range VFS in a separate process. The default worker caps SQLite's
   native heap at 80 MiB and reports the measured native high-water mark.
@@ -387,9 +389,9 @@ retries the recorded deletion with backoff.
   state in PostgreSQL produces `InvalidState`. Both stores check the same
   persistent readiness table and require a 16-byte namespace owner before
   opening a restored installation. Both check the names, types and nullability
-  of the columns used to verify the epoch, schema, histories, migration ledger
-  and active keys. A missing S3 owner object produces `InvalidAuthority`.
-  Use a fresh database and prefix for another restore.
+  of the columns used to verify the epoch, schema, histories, migration ledger,
+  active keys and creation receipts. A missing S3 owner object produces
+  `InvalidAuthority`. Use a fresh database and prefix for another restore.
 
 Paired backup and live verification use private temporary database spools. The
 coordinator releases them when their last reader finishes, including cancelled

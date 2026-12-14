@@ -534,6 +534,10 @@ fn run_sqlite_spool_on_owner_thread(
         ));
     }
 
+    let BackupRetentionBudget::SqliteWal { max_pinned_bytes } = budget.retention else {
+        return Err(DomainError::validation(ValidationReason::ScopeMismatch).into());
+    };
+    wal_pin.tighten_limit(max_pinned_bytes);
     let started = Instant::now();
     let mut step_count = 0u64;
     let mut src_page_size = 4096u64;
@@ -767,8 +771,8 @@ fn run_sqlite_spool_on_owner_thread(
         ));
     }
     fsync_parent_dir(final_path)?;
-    // The source still pins the WAL during directory sync. The spool limit
-    // can be tighter than the one the coordinator registered at the cut.
+    // The source still pins the WAL during directory sync. Recheck even
+    // when the coordinator has not run since the last write.
     #[cfg(test)]
     retention_tests::pause_at(final_path, retention_tests::Point::Synced);
     check_budget(total_bytes)?;

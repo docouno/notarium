@@ -149,6 +149,15 @@ impl BackupWalPinGuard {
             .saturating_mul(self.coord.wal_frame_bytes))
     }
 
+    pub(crate) fn tighten_limit(&self, bytes: u64) {
+        let mut state = self.coord.gate.lock().expect("wal gate mutex");
+        let pin = state
+            .active_backups
+            .get_mut(&self.pin_id)
+            .expect("live backup pin");
+        pin.max_pinned_wal_bytes = pin.max_pinned_wal_bytes.min(bytes);
+    }
+
     pub fn is_aborted_by_coordinator(&self) -> bool {
         self.abort_flag.load(Ordering::SeqCst)
     }

@@ -289,6 +289,61 @@ pub(super) async fn exercise(
     // The rows remain readable, but crash recovery would clear an unlogged
     // table. Both publication and replay must reject it without rotating again.
     for phase in ["loading", "ready"] {
+        // Loading decodes the complete keyring and operation records, even
+        // though replay uses only part of each record after publication.
+        for (damage, repair) in [
+            (
+                "ALTER TABLE v1_control.secret_keyring RENAME COLUMN created_at TO missing",
+                "ALTER TABLE v1_control.secret_keyring RENAME COLUMN missing TO created_at",
+            ),
+            (
+                "ALTER TABLE v1_control.control_operations RENAME COLUMN canonical_receipt TO missing",
+                "ALTER TABLE v1_control.control_operations RENAME COLUMN missing TO canonical_receipt",
+            ),
+            (
+                "ALTER TABLE v1_control.v1_storage_epoch RENAME COLUMN receipt_json TO missing",
+                "ALTER TABLE v1_control.v1_storage_epoch RENAME COLUMN missing TO receipt_json",
+            ),
+            (
+                "ALTER TABLE v1_control.v1_storage_epoch RENAME COLUMN state TO missing",
+                "ALTER TABLE v1_control.v1_storage_epoch RENAME COLUMN missing TO state",
+            ),
+            (
+                "ALTER TABLE v1_control._sqlx_migrations RENAME COLUMN checksum TO missing",
+                "ALTER TABLE v1_control._sqlx_migrations RENAME COLUMN missing TO checksum",
+            ),
+            (
+                "ALTER TABLE v1_control.secret_keyring RENAME COLUMN canary TO missing",
+                "ALTER TABLE v1_control.secret_keyring RENAME COLUMN missing TO canary",
+            ),
+            (
+                "ALTER TABLE v1_control.secret_keyring RENAME COLUMN retired_at TO missing",
+                "ALTER TABLE v1_control.secret_keyring RENAME COLUMN missing TO retired_at",
+            ),
+            (
+                "ALTER TABLE v1_canonical.schema_meta RENAME COLUMN manifest_checksum TO missing",
+                "ALTER TABLE v1_canonical.schema_meta RENAME COLUMN missing TO manifest_checksum",
+            ),
+            (
+                "ALTER TABLE v1_canonical.spaces ALTER COLUMN history_incarnation DROP NOT NULL",
+                "ALTER TABLE v1_canonical.spaces ALTER COLUMN history_incarnation SET NOT NULL",
+            ),
+            (
+                "ALTER TABLE v1_canonical.spaces ALTER COLUMN active_epoch TYPE numeric",
+                "ALTER TABLE v1_canonical.spaces ALTER COLUMN active_epoch TYPE bigint",
+            ),
+        ] {
+            sqlx::query(damage).execute(&mut db).await.unwrap();
+            assert_openers_blocked(&options, &config).await;
+            let error = retry().await.unwrap_err();
+            assert!(
+                matches!(&error, PortError::Domain(DomainError::ValidationFailed { diagnostic })
+                    if diagnostic.reason == ValidationReason::InvalidState),
+                "{phase} after {damage}: {error:?}",
+            );
+            assert_eq!(journal(&mut db, phase, true).await, histories);
+            sqlx::query(repair).execute(&mut db).await.unwrap();
+        }
         for (unlog, repair, is_journal) in [
             (
                 "ALTER TABLE v1_control.control_operations SET UNLOGGED",
@@ -321,50 +376,6 @@ pub(super) async fn exercise(
         }
         assert_eq!(retry().await.unwrap().histories, histories);
     }
-
-    // A readable journal alone cannot authorize either store to open.
-    for (damage, repair) in [
-        (
-            "ALTER TABLE v1_control.v1_storage_epoch RENAME COLUMN state TO missing",
-            "ALTER TABLE v1_control.v1_storage_epoch RENAME COLUMN missing TO state",
-        ),
-        (
-            "ALTER TABLE v1_control._sqlx_migrations RENAME COLUMN checksum TO missing",
-            "ALTER TABLE v1_control._sqlx_migrations RENAME COLUMN missing TO checksum",
-        ),
-        (
-            "ALTER TABLE v1_control.secret_keyring RENAME COLUMN canary TO missing",
-            "ALTER TABLE v1_control.secret_keyring RENAME COLUMN missing TO canary",
-        ),
-        (
-            "ALTER TABLE v1_control.secret_keyring RENAME COLUMN retired_at TO missing",
-            "ALTER TABLE v1_control.secret_keyring RENAME COLUMN missing TO retired_at",
-        ),
-        (
-            "ALTER TABLE v1_canonical.schema_meta RENAME COLUMN manifest_checksum TO missing",
-            "ALTER TABLE v1_canonical.schema_meta RENAME COLUMN missing TO manifest_checksum",
-        ),
-        (
-            "ALTER TABLE v1_canonical.spaces ALTER COLUMN history_incarnation DROP NOT NULL",
-            "ALTER TABLE v1_canonical.spaces ALTER COLUMN history_incarnation SET NOT NULL",
-        ),
-        (
-            "ALTER TABLE v1_canonical.spaces ALTER COLUMN active_epoch TYPE numeric",
-            "ALTER TABLE v1_canonical.spaces ALTER COLUMN active_epoch TYPE bigint",
-        ),
-    ] {
-        sqlx::query(damage).execute(&mut db).await.unwrap();
-        assert_openers_blocked(&options, &config).await;
-        let error = retry().await.unwrap_err();
-        assert!(
-            matches!(&error, PortError::Domain(DomainError::ValidationFailed { diagnostic })
-                if diagnostic.reason == ValidationReason::InvalidState),
-            "{damage}: {error:?}",
-        );
-        assert_eq!(journal(&mut db, "ready", true).await, histories);
-        sqlx::query(repair).execute(&mut db).await.unwrap();
-    }
-    assert_eq!(retry().await.unwrap().histories, histories);
 
     Box::pin(reject_invalid_receipts(
         &mut db,

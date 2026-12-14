@@ -174,10 +174,14 @@ impl Session {
         self.watch_notify.notify_waiters();
         self.check()
     }
-    fn check_common(&self) -> Result<(BackupBudget, Option<Instant>), PortError> {
-        if let Some(error) = self.failure.lock().map_err(|_| failure())?.clone() {
-            return Err(error);
+    pub(super) fn check_failure(&self) -> Result<(), PortError> {
+        match self.failure.lock().map_err(|_| failure())?.clone() {
+            Some(error) => Err(error),
+            None => Ok(()),
         }
+    }
+    fn check_common(&self) -> Result<(BackupBudget, Option<Instant>), PortError> {
+        self.check_failure()?;
         if self.original.is_cancelled()
             || self
                 .spool_cancellation

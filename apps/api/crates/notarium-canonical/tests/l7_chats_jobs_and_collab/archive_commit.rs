@@ -4,7 +4,11 @@ use notarium_canonical::{
     peers::archive_import::{ArchiveCommitAuthority, ArchiveObjectKind},
 };
 use notarium_core::ports::{ArchiveRevocationLease, RevocationLease};
-use std::sync::{Mutex, atomic::AtomicUsize, mpsc};
+use std::sync::{
+    Mutex,
+    atomic::{AtomicBool, AtomicUsize},
+    mpsc,
+};
 use tokio::sync::Notify;
 
 struct HoldFinalCheck {
@@ -49,6 +53,24 @@ impl RevocationLease for PendingRevocation {
 impl ArchiveRevocationLease for PendingRevocation {
     fn revalidate_archive(&self) -> PortFuture<'_, ()> {
         Box::pin(async { Err(DomainError::AccessDenied.into()) })
+    }
+}
+
+struct SlowRevalidation(Arc<AtomicBool>);
+
+impl RevocationLease for SlowRevalidation {
+    fn check(&self) -> Result<(), PortError> {
+        Ok(())
+    }
+}
+
+impl ArchiveRevocationLease for SlowRevalidation {
+    fn revalidate_archive(&self) -> PortFuture<'_, ()> {
+        Box::pin(async {
+            self.0.store(true, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            Ok(())
+        })
     }
 }
 
@@ -306,6 +328,36 @@ async fn unsealed_source_deadline_includes_the_writer_wait() {
             .await
             .unwrap();
         assert!(live.uploads.is_empty());
+
+        if cloud {
+            // The UPDATE has run when Control revalidation starts. An expired
+            // command must leave the pending row eligible for cleanup below.
+            let mut short = with_archive_credential(ctx.clone());
+            short.budget.remaining = Duration::from_millis(300);
+            let entered = Arc::new(AtomicBool::new(false));
+            let object = notarium_canonical::peers::archive_import::ArchiveObject {
+                installation: store.installation_id().clone(),
+                namespace,
+                scope: scope.clone(),
+                id: id.clone(),
+                kind: ArchiveObjectKind::Source,
+                digest: ContentDigest::from_bytes([17; 32]),
+                bytes: 1,
+                segments: Vec::new(),
+            };
+            let result = store
+                .finish_archive_source_upload(
+                    &short,
+                    object,
+                    Box::new(SlowRevalidation(entered.clone())),
+                )
+                .await;
+            assert!(entered.load(Ordering::SeqCst));
+            assert!(
+                matches!(result, Err(PortError::DeadlineExceeded(_))),
+                "{result:?}"
+            );
+        }
 
         // Age the row by the longest possible remaining lifetime. Move both
         // timestamps together to preserve the interval chosen by the writer.

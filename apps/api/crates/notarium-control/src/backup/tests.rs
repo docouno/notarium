@@ -920,6 +920,50 @@ async fn postgres_backup_cancellation_retention_and_witness() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn postgres_stalled_snapshot_reports_the_retention_limit_after_cleanup() {
+    let _guard = crate::TEST_RESOURCE_LOCK.lock().await;
+    let (mut fixture, participant, data) = fixture(true, "backup_retention").await;
+    let mut limits = participant.default_budget();
+    let mut prepared = participant
+        .prepare(
+            context(ServicePurpose::Backup),
+            BackupId::from_bytes([52; 16]),
+            limits,
+        )
+        .await
+        .unwrap();
+    let hold = prepared.acquire_hold().await.unwrap();
+    let mut pause = prepared.pause_writes().await.unwrap();
+    let mut snapshot = pause.open_cut().await.unwrap();
+    pause.resume().await.unwrap();
+
+    // Keep the read pending past the retention limit, but let ROLLBACK
+    // complete within its independent grace period.
+    fixture.observer.execute("BEGIN").await;
+    fixture
+        .observer
+        .execute("LOCK TABLE users IN ACCESS EXCLUSIVE MODE")
+        .await;
+    limits.retention = BackupRetentionBudget::PostgresSnapshot {
+        max_age: Duration::from_millis(300),
+    };
+    let (result, ()) = tokio::join!(snapshot.spool(limits, Cancellation::default()), async {
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        fixture.observer.execute("ROLLBACK").await;
+    });
+    let error = result.unwrap_err();
+    assert_eq!(error, invalid(ValidationReason::BudgetExceeded));
+    snapshot.close().await.unwrap();
+    hold.release().await.unwrap();
+    drop(prepared);
+    idle(&participant).await;
+    assert_eq!(incomplete(&data), 0);
+    drop(participant);
+    fixture.close().await;
+    fs::remove_dir_all(data.root()).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn postgres_stalled_query_has_bounded_cleanup() {
     let _guard = crate::TEST_RESOURCE_LOCK.lock().await;
     let (mut fixture, participant, data) = fixture(true, "backup_stalled").await;

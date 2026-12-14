@@ -83,10 +83,7 @@ async fn sqlite_wal_growth_at_publication_rejects_and_removes_the_copy() {
         let tight = BackupRetentionBudget::SqliteWal {
             max_pinned_bytes: 2048,
         };
-        // Only the second case registers the tight limit with the coordinator.
-        if point == Point::Checked {
-            budget.retention = tight;
-        }
+        // In both cases the caller tightens the WAL limit only at spool time.
         let mut prepared = store
             .prepare(
                 maintenance_ctx(ServicePurpose::Backup),

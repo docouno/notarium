@@ -44,7 +44,10 @@ impl Client {
         };
         self.session.check_async_caller()?;
         let (tx, rx) = oneshot::channel();
-        self.commands.try_send(command(tx)).map_err(|_| failure())?;
+        if self.commands.try_send(command(tx)).is_err() {
+            self.session.check_failure()?;
+            return Err(failure());
+        }
         let value = self
             .session
             .operation
@@ -52,7 +55,13 @@ impl Client {
                 async { rx.await.map_err(|_| failure())? },
                 notarium_core::error::CommitEffect::NotCommitted,
             )
-            .await?;
+            .await;
+        // The watchdog records the original error before waking the caller
+        // through internal cancellation. Keep that reason across the channel.
+        if value.is_err() {
+            self.session.check_failure()?;
+        }
+        let value = value?;
         operation.complete();
         Ok(value)
     }

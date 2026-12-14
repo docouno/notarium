@@ -182,6 +182,7 @@ impl CanonicalStore {
         object: ArchiveObject,
         registration: Box<dyn ArchiveRevocationLease>,
     ) -> Result<(), PortError> {
+        let deadline = CommandDeadline::start(&ctx.budget, "finish_archive_source");
         let scope = ctx.scope().clone();
         object.scope.check(&scope)?;
         if object.installation != *self.installation_id()
@@ -195,7 +196,6 @@ impl CanonicalStore {
                 .ok_or_else(|| invalid(ValidationReason::BudgetExceeded))?;
         let auth = ctx.auth().clone();
         let inner = self.inner.clone();
-        let deadline = CommandDeadline::start(&ctx.budget, "finish_archive_source");
         let admission = ArchiveAdmission::new(registration, ctx, deadline);
         let guard = AuthorityGuard::new(ctx.budget.cancellation.clone(), None, admission.clone());
         self.with_guarded_standalone_command(scope.space_id.clone(), None, Some((&ctx.budget, deadline)), Some(guard), Ok, move |tx, _| {
