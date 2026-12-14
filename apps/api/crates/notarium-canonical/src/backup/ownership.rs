@@ -439,23 +439,23 @@ impl ArtifactLease {
     }
 
     pub(super) fn remove(self) -> Result<(), PortError> {
-        #[cfg(test)]
+        #[cfg(all(test, target_os = "linux"))]
         pause_cleanup_at(&self.directory);
         remove_artifact_files(&self.directory, &self.id)
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 struct CleanupPause {
     directory: PathBuf,
     arrived: tokio::sync::oneshot::Sender<()>,
     resume: std::sync::mpsc::Receiver<()>,
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 static CLEANUP_PAUSES: std::sync::Mutex<Vec<CleanupPause>> = std::sync::Mutex::new(Vec::new());
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(super) fn stall_cleanup(
     directory: &Path,
 ) -> (
@@ -472,7 +472,7 @@ pub(super) fn stall_cleanup(
     (waiting, release)
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 fn pause_cleanup_at(directory: &Path) {
     let mut pauses = CLEANUP_PAUSES.lock().unwrap();
     let Some(index) = pauses.iter().position(|p| p.directory == directory) else {
@@ -561,7 +561,7 @@ pub(super) fn recover_directory(store: &CanonicalStore, dir: &Path) -> Result<()
                     .read_to_string(&mut owner)
                     .map_err(fs_error)?;
                 if owner == expected_owner {
-                    #[cfg(test)]
+                    #[cfg(all(test, target_os = "linux"))]
                     pause_cleanup_at(dir);
                     remove_artifact_files(dir, &id)?;
                 } else if owner.is_empty() {

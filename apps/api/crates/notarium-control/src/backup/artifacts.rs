@@ -143,11 +143,11 @@ fn create_file(root: &Dir, name: &str) -> Result<cap_std::fs::File, PortError> {
     }
     root.open_with(name, &options).map_err(|_| failure())
 }
-fn open_regular(root: &Dir, name: &str, lockable: bool) -> Result<cap_std::fs::File, PortError> {
+fn open_regular(root: &Dir, name: &str) -> Result<cap_std::fs::File, PortError> {
     let mut options = OpenOptions::new();
     options
         .read(true)
-        .write(lockable)
+        .write(true)
         .nonblock(true)
         .follow(FollowSymlinks::No);
     let file = root.open_with(name, &options).map_err(|_| failure())?;
@@ -277,7 +277,7 @@ impl Artifacts {
             let Ok(id) = ArtifactId::parse_v1(raw) else {
                 continue;
             };
-            let marker = match open_regular(&self.root, file, true) {
+            let marker = match open_regular(&self.root, file) {
                 Ok(marker) => marker,
                 Err(_) if !self.root.try_exists(file).map_err(|_| failure())? => continue,
                 Err(error) => return Err(error),
@@ -356,7 +356,7 @@ impl Artifacts {
         Ok(self.path.join(name(artifact, ".partial")))
     }
     pub(crate) fn open_partial(&self, artifact: &ArtifactId) -> Result<File, PortError> {
-        let file = open_regular(&self.root, &name(artifact, ".partial"), true)?;
+        let file = open_regular(&self.root, &name(artifact, ".partial"))?;
         #[cfg(unix)]
         {
             use cap_std::fs::PermissionsExt;

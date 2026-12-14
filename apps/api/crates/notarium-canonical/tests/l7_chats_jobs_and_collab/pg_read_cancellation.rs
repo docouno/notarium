@@ -818,3 +818,185 @@ async fn pg_update_lease_forces_read_committed_under_repeatable_read_default() {
     runtime.shutdown().await.unwrap();
     fixtures.drop_pg_schema(&schema).await;
 }
+
+#[tokio::test]
+async fn sqlite_handoff_export_chunk_revokes_while_waiting_for_read_pool_and_releases_pin() {
+    use notarium_canonical::peers::{
+        archive_export::{ExportPublication, StoredExport},
+        archive_import::{ArchiveCommitAuthority, ArchiveObject, ArchiveObjectKind},
+    };
+    use notarium_core::ports::{ArchiveRevocationLease, RegisteredArchiveReaders, RevocationLease};
+
+    struct RevocableLease {
+        revoked: Cancellation,
+    }
+    impl RevocationLease for RevocableLease {
+        fn check(&self) -> Result<(), PortError> {
+            if self.revoked.is_cancelled() {
+                Err(DomainError::AuthenticationFailed.into())
+            } else {
+                Ok(())
+            }
+        }
+    }
+    impl ArchiveRevocationLease for RevocableLease {
+        fn revalidate_archive(&self) -> PortFuture<'_, ()> {
+            Box::pin(async { self.check() })
+        }
+    }
+
+    let root = TempDataRoot::new("sqlite-handoff-revoke");
+    let installation = sample_installation_id(0x7c);
+    let mut cfg = CanonicalConfig::local_default(installation.clone(), root.data_root());
+    if let SqlBackendConfig::Sqlite { read_pool_size, .. } = &mut cfg.sql {
+        *read_pool_size = 1;
+    }
+    let (store, runtime) = CanonicalRuntime::open(cfg).await.unwrap();
+    let (scope, owner, _) = seed_personal_chat(&store, 0x7d).await;
+    let ctx = || with_archive_credential(owner_ctx(&scope, owner.clone()));
+    let revoke_token = Cancellation::default();
+    let lease_obj = || RevocableLease {
+        revoked: revoke_token.clone(),
+    };
+    let job = store
+        .create_archive_job(
+            ctx(),
+            next_mutation(
+                &scope,
+                &owner,
+                ContentJobKind::ExportSpace { encrypted: false },
+            ),
+            Box::new(lease_obj()),
+        )
+        .await
+        .unwrap()
+        .value;
+    let claim = store
+        .claim_next_job(
+            &make_budget(),
+            &scope,
+            "worker-sqlite-handoff",
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(claim.job.id, job.id);
+    let namespace = ContentDigest::from_bytes([0x7e; 32]);
+    let artifact_id = ArtifactId::from_bytes([0x7f; 16]);
+    let object = ArchiveObject {
+        installation,
+        namespace,
+        scope: scope.clone(),
+        id: artifact_id.clone(),
+        kind: ArchiveObjectKind::Export,
+        digest: ContentDigest::from_bytes([0x80; 32]),
+        bytes: 16,
+        segments: Vec::new(),
+    };
+    store
+        .reserve_archive_upload(
+            &ctx(),
+            &claim,
+            artifact_id.clone(),
+            ArchiveObjectKind::Export,
+            16,
+            namespace,
+        )
+        .await
+        .unwrap();
+    let space = store.read_space(&scope.space_id).await.unwrap();
+    store
+        .complete_archive_job(
+            &make_budget(),
+            &scope,
+            &claim,
+            notarium_canonical::JobCompletionOutcome::Exported(ExportPublication {
+                descriptor: StoredExport {
+                    object,
+                    chat_taint_mask: 0,
+                },
+                cut: space.last_seq,
+                privacy_generation: 0,
+                files: 1,
+            }),
+            ArchiveCommitAuthority::new(Box::new(lease_obj())),
+        )
+        .await
+        .unwrap();
+
+    let pointer = store
+        .open_committed_export(ctx(), &artifact_id, async |_| Ok(ctx()))
+        .await
+        .unwrap();
+    let mut reader_ctx = ctx();
+    reader_ctx.budget.cancellation = revoke_token.clone();
+    let readers = RegisteredArchiveReaders {
+        caller: reader_ctx,
+        origin: None,
+        lease: Arc::new(lease_obj()),
+    };
+    let permit = store
+        .authorize_export_chunk(&pointer, &make_budget(), &readers)
+        .await
+        .unwrap();
+
+    // Occupy the single SQLite read_pool connection so `handoff_export_chunk`
+    // acquires `_pin: DisclosurePin` and blocks awaiting `with_read_tx_budget`.
+    let held_reader = store.hold_sqlite_reader_for_test().await;
+
+    let mut call_budget = make_budget();
+    call_budget.remaining = Duration::from_secs(30);
+    let mut handoff = Box::pin(store.handoff_export_chunk(&call_budget, permit, move || Ok(())));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut handoff)
+            .await
+            .is_err(),
+        "handoff_export_chunk must block on the occupied SQLite read pool"
+    );
+
+    // A Space-scoped write transaction acquires `disclosures.mutation` directly
+    // without touching `read_pool`, so it must block while `_pin` is held.
+    let mut mutation = Box::pin(store.drive_retirement_to_completion(
+        &scope,
+        LeaseEpoch::new(1).unwrap(),
+        "no-such-retirement",
+    ));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut mutation)
+            .await
+            .is_err(),
+        "Space mutation must remain blocked while handoff_export_chunk holds DisclosurePin"
+    );
+
+    // Revoking the session (without cancelling call_budget) must wake
+    // `handoff_export_chunk` promptly with AuthenticationFailed and release `_pin`.
+    revoke_token.cancel();
+    let result = tokio::time::timeout(Duration::from_secs(2), handoff)
+        .await
+        .expect("revoked SQLite handoff_export_chunk must not wait for caller deadline");
+    assert!(
+        matches!(
+            result,
+            Err(PortError::Domain(DomainError::AuthenticationFailed))
+        ),
+        "expected AuthenticationFailed on revocation, got {result:?}"
+    );
+
+    // With `_pin` released, the blocked Space mutation enters its write
+    // transaction immediately even while `held_reader` still occupies the sole
+    // SQLite read_pool slot, returning ResourceNotFound for the synthetic id.
+    let mutation_result = tokio::time::timeout(Duration::from_secs(2), mutation)
+        .await
+        .expect("DisclosurePin must be released on revoked SQLite handoff");
+    assert!(
+        matches!(
+            mutation_result,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "expected ResourceNotFound after DisclosurePin release, got {mutation_result:?}"
+    );
+
+    drop(held_reader);
+    runtime.shutdown().await.unwrap();
+}

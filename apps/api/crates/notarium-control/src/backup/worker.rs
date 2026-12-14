@@ -17,7 +17,6 @@ use notarium_core::{
 };
 use std::{
     io::{BufWriter, Read, Write},
-    path::PathBuf,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -94,7 +93,6 @@ struct Worker {
     source: Option<Source>,
     artifacts: Option<Artifacts>,
     artifact: Option<ArtifactId>,
-    path: Option<PathBuf>,
     local_pause: Option<OwnedRwLockWriteGuard<()>>,
     file_pause: Option<FileFence>,
     phase: Phase,
@@ -116,7 +114,6 @@ impl Worker {
             .as_mut()
             .ok_or_else(failure)?
             .begin(&artifact, &self.backup)?;
-        self.path = Some(path.clone());
         let tracked = self
             .artifacts
             .as_ref()
@@ -279,7 +276,7 @@ impl Worker {
         };
         self.session.check()?;
         let receipt = BackupSpool {
-            artifact: self.artifact.clone().ok_or_else(failure)?,
+            artifact,
             kind,
             bytes,
             digest,
@@ -438,7 +435,6 @@ pub(crate) async fn launch(start: Start) -> Result<Client, PortError> {
                 source: None,
                 artifacts: None,
                 artifact: None,
-                path: None,
                 local_pause: None,
                 file_pause: None,
                 phase: Phase::Prepared,

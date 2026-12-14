@@ -3825,7 +3825,7 @@ pub(crate) enum StoredExternalObsOutcomeV1 {
     Committed {
         #[serde(flatten)]
         result: StoredCommittedNoteRevV1,
-        // Older receipts retain value and receipt without a validated plan.
+        // Omitted for direct carrier observations and sanitized receipts.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         verified_plan: Option<ContentDigest>,
     },

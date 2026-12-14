@@ -288,18 +288,18 @@ struct HashingSpoolWriter {
 
 const PG_SPOOL_WRITER_PIPELINE_SLOTS: usize = 4;
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 struct SpoolWritePause {
     path: PathBuf,
     arrived: tokio::sync::oneshot::Sender<()>,
     resume: std::sync::mpsc::Receiver<()>,
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 static SPOOL_WRITE_PAUSES: std::sync::Mutex<Vec<SpoolWritePause>> =
     std::sync::Mutex::new(Vec::new());
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(super) fn stall_pg_spool_write(
     path: &Path,
 ) -> (
@@ -316,7 +316,7 @@ pub(super) fn stall_pg_spool_write(
     (waiting, release)
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 fn pause_pg_spool_write_at(path: &Path) {
     let mut pauses = SPOOL_WRITE_PAUSES.lock().unwrap();
     let Some(index) = pauses.iter().position(|p| p.path == path) else {
@@ -333,7 +333,7 @@ fn pause_pg_spool_write_at(path: &Path) {
 impl HashingSpoolWriter {
     fn spawn(
         file: File,
-        #[cfg(test)] tmp_path: PathBuf,
+        #[cfg(all(test, target_os = "linux"))] tmp_path: PathBuf,
         started: Instant,
         budget: BackupBudget,
     ) -> Result<Self, PortError> {
@@ -344,7 +344,7 @@ impl HashingSpoolWriter {
             while let Some(cmd) = rx.blocking_recv() {
                 match cmd {
                     SpoolWriteCmd::Chunk(chunk) => {
-                        #[cfg(test)]
+                        #[cfg(all(test, target_os = "linux"))]
                         pause_pg_spool_write_at(&tmp_path);
                         writer.write_all(&chunk).map_err(|err| {
                             internal_not_committed("pg_spool_write", err.to_string())
@@ -618,7 +618,7 @@ pub(super) async fn stream_postgres_spool_v1(
     })?;
     let mut spool_writer = HashingSpoolWriter::spawn(
         tmp_file,
-        #[cfg(test)]
+        #[cfg(all(test, target_os = "linux"))]
         pg.tmp_path.clone(),
         started,
         budget,

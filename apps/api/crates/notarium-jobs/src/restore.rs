@@ -193,6 +193,33 @@ struct Identity {
     inode: u64,
 }
 
+async fn run_locked_io<T: Send + 'static>(
+    lock: &Arc<RestoreLock>,
+    cancellation: &notarium_core::ports::Cancellation,
+    work: impl FnOnce() -> Result<T, PortError> + Send + 'static,
+) -> Result<T, PortError> {
+    let worker_lock = Arc::clone(lock);
+    crate::maintenance::read_source(cancellation, move || {
+        let _lock = worker_lock;
+        work()
+    })
+    .await
+}
+
+async fn run_commit_io<T: Send + 'static>(
+    lock: &Arc<RestoreLock>,
+    work: impl FnOnce() -> Result<T, PortError> + Send + 'static,
+) -> Result<T, PortError> {
+    let worker_lock = Arc::clone(lock);
+    let rx = crate::maintenance::spawn_backup_io(move || {
+        let _lock = worker_lock;
+        work()
+    })?;
+    rx.await.map_err(|_| {
+        codec::internal_not_committed("local_restore_io", "local restore io worker dropped reply")
+    })?
+}
+
 async fn restore_local(
     ctx: MaintenanceContext,
     root: DataRoot,
@@ -213,63 +240,72 @@ async fn restore_local(
         .report
         .archive_digest
         .ok_or_else(|| invalid(ValidationReason::InvalidDigest))?;
-    let parent_path = root
-        .root()
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let parent = fs::canonicalize(parent_path).map_err(io_error)?;
-    let target_name = root
-        .root()
-        .file_name()
-        .ok_or_else(|| invalid(ValidationReason::InvalidPathComponent))?;
-    let root = DataRoot::new(parent.join(target_name));
-    if keyring.source().starts_with(root.root()) {
-        return Err(invalid(ValidationReason::ScopeMismatch));
-    }
-    let lock_key = blake3::hash(target_name.as_encoded_bytes());
-    let journal_path = parent.join(format!(".notarium-restore-{lock_key}.json"));
-    let lock = acquire_lock(&parent.join(format!(".notarium-restore-{lock_key}.lock")))?;
-    let mut journal = if exists(&journal_path)? {
-        let journal = read_journal(&journal_path)?;
-        if journal.version != 1
-            || journal.digest != digest
-            || journal.installation != verified.report.installation
-            || journal.external_keyring == keyring.is_provisioned()
-            || !same_cuts(&journal.histories, &verified.cuts.histories)
-            || !valid_stage(&journal.stage)
-        {
-            return Err(invalid(ValidationReason::InvalidDigest));
-        }
-        journal
-    } else {
-        let existing = directory_identity(root.root())?;
-        if existing.is_some()
-            && fs::read_dir(root.root())
-                .map_err(io_error)?
-                .next()
-                .is_some()
-        {
-            return Err(invalid(ValidationReason::InvalidState));
-        }
-        let mut histories = verified.cuts.histories.clone();
-        for cursor in &mut histories {
-            cursor.scope.incarnation = HistoryIncarnation::from_bytes(codec::csprng_16()?);
-        }
-        let journal = Journal {
-            version: 1,
-            installation: verified.report.installation.clone(),
-            digest,
-            existing,
-            external_keyring: !keyring.is_provisioned(),
-            histories,
-            stage: codec::new_prefixed_hex_id(".notarium-restore-generation-")?,
-            phase: Phase::Build { directory: None },
-            published_manifest: None,
-        };
-        save_journal(&journal_path, &journal)?;
-        journal
-    };
+    let expected_installation = verified.report.installation.clone();
+    let source_histories = verified.cuts.histories.clone();
+    let keyring_source = keyring.source().to_path_buf();
+    let keyring_provisioned = keyring.is_provisioned();
+    let (parent, root, journal_path, lock, mut journal) =
+        crate::maintenance::read_source(&ctx.budget.cancellation, move || {
+            let parent_path = root
+                .root()
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            let parent = fs::canonicalize(parent_path).map_err(io_error)?;
+            let target_name = root
+                .root()
+                .file_name()
+                .ok_or_else(|| invalid(ValidationReason::InvalidPathComponent))?;
+            let root = DataRoot::new(parent.join(target_name));
+            if keyring_source.starts_with(root.root()) {
+                return Err(invalid(ValidationReason::ScopeMismatch));
+            }
+            let lock_key = blake3::hash(target_name.as_encoded_bytes());
+            let journal_path = parent.join(format!(".notarium-restore-{lock_key}.json"));
+            let lock = acquire_lock(&parent.join(format!(".notarium-restore-{lock_key}.lock")))?;
+            let journal = if exists(&journal_path)? {
+                let journal = read_journal(&journal_path)?;
+                if journal.version != 1
+                    || journal.digest != digest
+                    || journal.installation != expected_installation
+                    || journal.external_keyring == keyring_provisioned
+                    || !same_cuts(&journal.histories, &source_histories)
+                    || !valid_stage(&journal.stage)
+                {
+                    return Err(invalid(ValidationReason::InvalidDigest));
+                }
+                journal
+            } else {
+                let existing = directory_identity(root.root())?;
+                if existing.is_some()
+                    && fs::read_dir(root.root())
+                        .map_err(io_error)?
+                        .next()
+                        .is_some()
+                {
+                    return Err(invalid(ValidationReason::InvalidState));
+                }
+                let mut histories = source_histories;
+                for cursor in &mut histories {
+                    cursor.scope.incarnation = HistoryIncarnation::from_bytes(codec::csprng_16()?);
+                }
+                let journal = Journal {
+                    version: 1,
+                    installation: expected_installation,
+                    digest,
+                    existing,
+                    external_keyring: !keyring_provisioned,
+                    histories,
+                    stage: codec::new_prefixed_hex_id(".notarium-restore-generation-")?,
+                    phase: Phase::Build { directory: None },
+                    published_manifest: None,
+                };
+                save_journal(&journal_path, &journal)?;
+                journal
+            };
+            Ok((parent, root, journal_path, lock, journal))
+        })
+        .await?;
 
     // same_cuts ties the journal to the ordered source rows, including on replay.
     let epochs = verified.cuts.epochs.clone();
@@ -284,42 +320,47 @@ async fn restore_local(
     });
     let recovery = if let Phase::Build { .. } = journal.phase {
         check_cancelled(&ctx.budget.cancellation)?;
-        require_empty_target(&root, journal.existing)?;
         let stage = DataRoot::new(parent.join(&journal.stage));
-        let stage_root = stage.root().to_path_buf();
-        let stage_journal = journal.clone();
-        let stage_keys = provisioned_keys.clone();
-        let stage_cancel = ctx.budget.cancellation.clone();
-        let worker_lock = Arc::clone(&lock);
-        crate::maintenance::read_source(&ctx.budget.cancellation, move || {
-            let _lock = worker_lock;
-            discard_interrupted_stage(
-                &stage_root,
-                &stage_journal,
-                stage_keys.as_deref(),
-                expected_blobs,
-                || deadline.check(&stage_cancel),
-            )
-        })
-        .await?;
-        journal.phase = Phase::Build { directory: None };
-        save_journal(&journal_path, &journal)?;
-        private_dir(stage.root())?;
-        sync_dir(stage.root())?;
-        sync_dir(&parent)?;
-        let identity = directory_identity(stage.root())?
-            .ok_or_else(|| invalid(ValidationReason::InvalidState))?;
-        journal.phase = Phase::Build {
-            directory: Some(identity),
+        let (prepared_journal, identity) = {
+            let root_cl = root.clone();
+            let parent_cl = parent.clone();
+            let stage_root = stage.root().to_path_buf();
+            let journal_path_cl = journal_path.clone();
+            let mut stage_journal = journal;
+            let stage_keys = provisioned_keys.clone();
+            let stage_cancel = ctx.budget.cancellation.clone();
+            run_locked_io(&lock, &ctx.budget.cancellation, move || {
+                deadline.check(&stage_cancel)?;
+                require_empty_target(&root_cl, stage_journal.existing)?;
+                discard_interrupted_stage(
+                    &stage_root,
+                    &stage_journal,
+                    stage_keys.as_deref(),
+                    expected_blobs,
+                    || deadline.check(&stage_cancel),
+                )?;
+                stage_journal.phase = Phase::Build { directory: None };
+                save_journal(&journal_path_cl, &stage_journal)?;
+                deadline.check(&stage_cancel)?;
+                private_dir(&stage_root)?;
+                sync_dir(&stage_root)?;
+                sync_dir(&parent_cl)?;
+                let identity = directory_identity(&stage_root)?
+                    .ok_or_else(|| invalid(ValidationReason::InvalidState))?;
+                stage_journal.phase = Phase::Build {
+                    directory: Some(identity),
+                };
+                save_journal(&journal_path_cl, &stage_journal)?;
+                Ok((stage_journal, identity))
+            })
+            .await?
         };
-        save_journal(&journal_path, &journal)?;
+        journal = prepared_journal;
         let work = stage.clone();
         let generation = journal.stage.clone();
         let keys = keyring.clone();
         let budget = ctx.budget.clone();
-        let worker_lock = Arc::clone(&lock);
-        crate::maintenance::read_source(&ctx.budget.cancellation, move || {
-            let _lock = worker_lock;
+        run_locked_io(&lock, &ctx.budget.cancellation, move || {
             let materialized = materialize_local(&verified, &work, &generation, &keys, &budget);
             finish_range_read(verified.source(), &budget.cancellation, materialized)?;
             clear_operational_rows(&work, &verified.report.installation)
@@ -332,33 +373,45 @@ async fn restore_local(
             .map_err(|err| {
                 pre_publication_error(err, deadline, &ctx.budget.cancellation, "local_restore")
             })?;
-        write_new(&stage.manifest(), &epoch_manifest(&journal.installation)?)?;
-        if journal.existing.is_some() {
-            write_new(&stage.restore_guard(), journal.digest.to_hex().as_bytes())?;
-        }
-        sync_dir(stage.root())?;
-        if journal.existing.is_some() {
-            verify_installed_blocking(
-                &lock,
-                &stage,
-                &journal,
-                &epochs,
-                deadline,
-                &ctx.budget.cancellation,
-            )
-            .await?;
-        }
-        journal.phase = Phase::Install {
-            directory: identity,
-            components: component_names(journal.external_keyring)
-                .map(|name| {
-                    let id = directory_identity(&stage.root().join(name))?
-                        .ok_or_else(|| invalid(ValidationReason::InvalidState))?;
-                    Ok((name.to_owned(), id))
-                })
-                .collect::<Result<_, PortError>>()?,
+        journal = {
+            let stage_cl = stage.clone();
+            let journal_path_cl = journal_path.clone();
+            let mut stage_journal = journal;
+            let epochs_cl = epochs.clone();
+            let cancel = ctx.budget.cancellation.clone();
+            run_locked_io(&lock, &ctx.budget.cancellation, move || {
+                deadline.check(&cancel)?;
+                write_new(
+                    &stage_cl.manifest(),
+                    &epoch_manifest(&stage_journal.installation)?,
+                )?;
+                if stage_journal.existing.is_some() {
+                    write_new(
+                        &stage_cl.restore_guard(),
+                        stage_journal.digest.to_hex().as_bytes(),
+                    )?;
+                }
+                sync_dir(stage_cl.root())?;
+                if stage_journal.existing.is_some() {
+                    verify_installed(&stage_cl, &stage_journal, &epochs_cl, true, || {
+                        deadline.check(&cancel)
+                    })?;
+                }
+                stage_journal.phase = Phase::Install {
+                    directory: identity,
+                    components: component_names(stage_journal.external_keyring)
+                        .map(|name| {
+                            let id = directory_identity(&stage_cl.root().join(name))?
+                                .ok_or_else(|| invalid(ValidationReason::InvalidState))?;
+                            Ok((name.to_owned(), id))
+                        })
+                        .collect::<Result<_, PortError>>()?,
+                };
+                save_journal(&journal_path_cl, &stage_journal)?;
+                Ok(stage_journal)
+            })
+            .await?
         };
-        save_journal(&journal_path, &journal)?;
         None
     } else {
         Some(verified)
@@ -367,11 +420,9 @@ async fn restore_local(
     let installed_keys = keyring.installed_path(&root);
     if journal.published_manifest.is_none() {
         let recheck = async |pending: DataRoot| {
-            let worker_lock = Arc::clone(&lock);
             let budget = ctx.budget.clone();
             let histories = journal.histories.clone();
-            crate::maintenance::read_source(&ctx.budget.cancellation, move || {
-                let _lock = worker_lock;
+            run_locked_io(&lock, &ctx.budget.cancellation, move || {
                 let (parent, name) = open_parent(pending.root())?;
                 let dir = parent.open_dir_nofollow(name).map_err(io_error)?;
                 let check_files =
@@ -429,7 +480,6 @@ async fn restore_local(
             .await
         };
         install_local(
-            &parent,
             &root,
             &journal,
             &epochs,
@@ -437,31 +487,35 @@ async fn restore_local(
             deadline,
             &ctx.budget.cancellation,
             recheck,
-            || deadline.check(&ctx.budget.cancellation),
         )
         .await?;
     }
     // Keep the lock through file verification and journal cleanup, even if
     // cancellation leaves a worker finishing a read on its own.
     let budget = ctx.budget.clone();
-    let (mut journal, manifest, _lock) =
+    let (journal, manifest, lock) =
         crate::maintenance::read_source(&ctx.budget.cancellation, move || {
             let manifest = verify_published(&root, &journal, &epochs, &installed_keys, budget)?;
             Ok((journal, manifest, lock))
         })
         .await
         .map_err(after_local_publication)?;
-    if journal.existing.is_some() {
-        if journal.published_manifest.is_none() {
-            journal.published_manifest = Some(manifest);
-            save_journal(&journal_path, &journal).map_err(after_local_publication)?;
+    let journal = run_commit_io(&lock, move || {
+        let mut journal = journal;
+        if journal.existing.is_some() {
+            if journal.published_manifest.is_none() {
+                journal.published_manifest = Some(manifest);
+                save_journal(&journal_path, &journal).map_err(after_local_publication)?;
+            }
+            cleanup_local_stage(&parent, &journal).map_err(after_local_publication)?;
         }
-        cleanup_local_stage(&parent, &journal).map_err(after_local_publication)?;
-    }
-    fs::remove_file(&journal_path).map_err(|err| after_local_publication(io_error(err)))?;
-    // Publication and stage cleanup have already been fsynced. A crash may
-    // resurrect this last journal entry, whose replay is read-only on the target.
-    let _ = sync_dir(&parent);
+        fs::remove_file(&journal_path).map_err(|err| after_local_publication(io_error(err)))?;
+        // Publication and stage cleanup have already been fsynced. A crash may
+        // resurrect this last journal entry, whose replay is read-only on the target.
+        let _ = sync_dir(&parent);
+        Ok(journal)
+    })
+    .await?;
     Ok(RestoreReport {
         installation: journal.installation,
         archive_digest: digest,
@@ -803,9 +857,7 @@ async fn rebind_local(
     canonical_shutdown?;
     let work_stage = stage.clone();
     let cancel = ctx.budget.cancellation.clone();
-    let worker_lock = Arc::clone(lock);
-    crate::maintenance::read_source(&ctx.budget.cancellation, move || {
-        let _lock = worker_lock;
+    run_locked_io(lock, &ctx.budget.cancellation, move || {
         sync_database_files(&work_stage, &cancel)
     })
     .await
@@ -1053,9 +1105,7 @@ fn verify_pending(
     finish_range_read(archive.source(), &budget.cancellation, verify_blobs)
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn install_local(
-    parent: &Path,
     root: &DataRoot,
     journal: &Journal,
     epochs: &[i64],
@@ -1063,89 +1113,176 @@ async fn install_local(
     deadline: MaintenanceDeadline,
     cancellation: &notarium_core::ports::Cancellation,
     recheck: impl AsyncFnOnce(DataRoot) -> Result<(), PortError>,
-    before_publication: impl Fn() -> Result<(), PortError>,
 ) -> Result<(), PortError> {
-    let Phase::Install {
-        directory,
-        components,
-    } = &journal.phase
-    else {
+    let Phase::Install { directory, .. } = &journal.phase else {
         return Err(invalid(ValidationReason::InvalidState));
     };
+    let directory = *directory;
+    let parent = root
+        .root()
+        .parent()
+        .ok_or_else(|| invalid(ValidationReason::InvalidPathComponent))?
+        .to_path_buf();
     let stage = parent.join(&journal.stage);
     if let Some(initial) = journal.existing {
-        if directory_identity(root.root())? != Some(initial)
-            || directory_identity(&stage)? != Some(*directory)
-        {
-            return Err(invalid(ValidationReason::InvalidState));
-        }
-        if exists(&root.manifest())? && !exists(&root.restore_guard())? {
-            // Normal use may already have created staging or other root entries.
-            // Confirm the shared manifest inode before the common live checks.
-            let marker = regular_identity(&stage.join(LOCAL_MANIFEST))?
-                .ok_or_else(|| invalid(ValidationReason::InvalidState))?;
-            if regular_identity(&root.manifest())? != Some(marker) {
-                return Err(invalid(ValidationReason::InvalidState));
-            }
-            sync_dir(root.root()).map_err(after_local_publication)?;
-            return sync_dir(parent).map_err(after_local_publication);
-        }
-        validate_components(root, &stage, journal)?;
-        if !exists(&root.manifest())? {
-            if !exists(&root.restore_guard())? {
-                fs::hard_link(
-                    DataRoot::new(stage.clone()).restore_guard(),
-                    root.restore_guard(),
-                )
-                .map_err(io_error)?;
-                sync_dir(root.root())?;
-            }
-            verify_guard(root, journal.digest)?;
-            for (name, id) in components {
-                let target = root.root().join(name);
-                if directory_identity(&target)?.is_none() {
-                    let source = stage.join(name);
-                    if directory_identity(&source)? != Some(*id) {
+        let already_published = {
+            let root_cl = root.clone();
+            let stage_cl = stage.clone();
+            let journal_cl = journal.clone();
+            let cancel = cancellation.clone();
+            run_locked_io(lock, cancellation, move || {
+                deadline.check(&cancel)?;
+                if directory_identity(root_cl.root())? != Some(initial)
+                    || directory_identity(&stage_cl)? != Some(directory)
+                {
+                    return Err(invalid(ValidationReason::InvalidState));
+                }
+                if exists(&root_cl.manifest())? && !exists(&root_cl.restore_guard())? {
+                    // Normal use may already have created staging or other root entries.
+                    // Confirm the shared manifest inode before the common live checks.
+                    let marker = regular_identity(&stage_cl.join(LOCAL_MANIFEST))?
+                        .ok_or_else(|| invalid(ValidationReason::InvalidState))?;
+                    if regular_identity(&root_cl.manifest())? != Some(marker) {
                         return Err(invalid(ValidationReason::InvalidState));
                     }
-                    rename_noreplace(&source, &target)?;
-                    sync_dir(root.root())?;
-                    sync_dir(&stage)?;
+                    return Ok(true);
                 }
-            }
+                validate_components(&root_cl, &stage_cl, &journal_cl)?;
+                if !exists(&root_cl.manifest())? {
+                    if !exists(&root_cl.restore_guard())? {
+                        deadline.check(&cancel)?;
+                        fs::hard_link(
+                            DataRoot::new(stage_cl.clone()).restore_guard(),
+                            root_cl.restore_guard(),
+                        )
+                        .map_err(io_error)?;
+                        sync_dir(root_cl.root())?;
+                    }
+                    verify_guard(&root_cl, journal_cl.digest)?;
+                    let Phase::Install { components, .. } = &journal_cl.phase else {
+                        return Err(invalid(ValidationReason::InvalidState));
+                    };
+                    for (name, id) in components {
+                        deadline.check(&cancel)?;
+                        let target = root_cl.root().join(name);
+                        if directory_identity(&target)?.is_none() {
+                            let source = stage_cl.join(name);
+                            if directory_identity(&source)? != Some(*id) {
+                                return Err(invalid(ValidationReason::InvalidState));
+                            }
+                            rename_noreplace(&source, &target)?;
+                            sync_dir(root_cl.root())?;
+                            sync_dir(&stage_cl)?;
+                        }
+                    }
+                }
+                require_installed_components(&root_cl, &journal_cl)?;
+                Ok(false)
+            })
+            .await?
+        };
+        if already_published {
+            let root_cl = root.clone();
+            return run_commit_io(lock, move || {
+                sync_dir(root_cl.root()).map_err(after_local_publication)?;
+                sync_dir(&parent).map_err(after_local_publication)
+            })
+            .await;
         }
-        require_installed_components(root, journal)?;
         recheck(root.clone()).await?;
-        require_installed_components(root, journal)?;
-        validate_components(root, &stage, journal)?;
-        verify_guard(root, journal.digest)?;
-        if !exists(&root.manifest())? {
-            before_publication()?;
-            fs::hard_link(stage.join(LOCAL_MANIFEST), root.manifest()).map_err(io_error)?;
-            sync_dir(root.root())?;
+        {
+            let root_cl = root.clone();
+            let stage_cl = stage.clone();
+            let journal_cl = journal.clone();
+            let epochs_cl = epochs.to_vec();
+            let cancel = cancellation.clone();
+            run_locked_io(lock, cancellation, move || {
+                require_installed_components(&root_cl, &journal_cl)?;
+                validate_components(&root_cl, &stage_cl, &journal_cl)?;
+                verify_guard(&root_cl, journal_cl.digest)?;
+                if !exists(&root_cl.manifest())? {
+                    deadline.check(&cancel)?;
+                    fs::hard_link(stage_cl.join(LOCAL_MANIFEST), root_cl.manifest())
+                        .map_err(io_error)?;
+                    sync_dir(root_cl.root())?;
+                }
+                if regular_identity(&root_cl.manifest())?
+                    != regular_identity(&stage_cl.join(LOCAL_MANIFEST))?
+                {
+                    return Err(invalid(ValidationReason::InvalidState));
+                }
+                verify_installed(&root_cl, &journal_cl, &epochs_cl, true, || {
+                    deadline.check(&cancel)
+                })?;
+                verify_guard(&root_cl, journal_cl.digest)
+            })
+            .await?;
         }
-        if regular_identity(&root.manifest())? != regular_identity(&stage.join(LOCAL_MANIFEST))? {
-            return Err(invalid(ValidationReason::InvalidState));
+        deadline.check(cancellation)?;
+        let root_cl = root.clone();
+        let cancel = cancellation.clone();
+        run_commit_io(lock, move || {
+            deadline.check(&cancel)?;
+            fs::remove_file(root_cl.restore_guard()).map_err(io_error)?;
+            sync_dir(root_cl.root()).map_err(after_local_publication)?;
+            sync_dir(&parent).map_err(after_local_publication)
+        })
+        .await
+    } else {
+        let needs_install = {
+            let root_cl = root.clone();
+            let stage_cl = stage.clone();
+            let journal_cl = journal.clone();
+            let cancel = cancellation.clone();
+            run_locked_io(lock, cancellation, move || {
+                deadline.check(&cancel)?;
+                if directory_identity(root_cl.root())? == Some(directory) {
+                    return Ok(false);
+                }
+                require_empty_target(&root_cl, None)?;
+                if directory_identity(&stage_cl)? != Some(directory) {
+                    return Err(invalid(ValidationReason::InvalidState));
+                }
+                let pending = DataRoot::new(&stage_cl);
+                require_installed_components(&pending, &journal_cl)?;
+                Ok(true)
+            })
+            .await?
+        };
+        if needs_install {
+            let pending = DataRoot::new(&stage);
+            recheck(pending.clone()).await?;
+            {
+                let root_cl = root.clone();
+                let stage_cl = stage.clone();
+                let journal_cl = journal.clone();
+                let epochs_cl = epochs.to_vec();
+                let cancel = cancellation.clone();
+                run_locked_io(lock, cancellation, move || {
+                    validate_components(&root_cl, &stage_cl, &journal_cl)?;
+                    verify_installed(&pending, &journal_cl, &epochs_cl, true, || {
+                        deadline.check(&cancel)
+                    })?;
+                    Ok(())
+                })
+                .await?;
+            }
+            deadline.check(cancellation)?;
+            let root_cl = root.clone();
+            let cancel = cancellation.clone();
+            run_commit_io(lock, move || {
+                deadline.check(&cancel)?;
+                rename_noreplace(&stage, root_cl.root())?;
+                sync_dir(&parent).map_err(after_local_publication)
+            })
+            .await
+        } else {
+            run_commit_io(lock, move || {
+                sync_dir(&parent).map_err(after_local_publication)
+            })
+            .await
         }
-        verify_installed_blocking(lock, root, journal, epochs, deadline, cancellation).await?;
-        verify_guard(root, journal.digest)?;
-        before_publication()?;
-        fs::remove_file(root.restore_guard()).map_err(io_error)?;
-        sync_dir(root.root()).map_err(after_local_publication)?;
-    } else if directory_identity(root.root())? != Some(*directory) {
-        require_empty_target(root, None)?;
-        if directory_identity(&stage)? != Some(*directory) {
-            return Err(invalid(ValidationReason::InvalidState));
-        }
-        let pending = DataRoot::new(&stage);
-        require_installed_components(&pending, journal)?;
-        recheck(pending.clone()).await?;
-        validate_components(root, &stage, journal)?;
-        verify_installed_blocking(lock, &pending, journal, epochs, deadline, cancellation).await?;
-        before_publication()?;
-        rename_noreplace(&stage, root.root())?;
     }
-    sync_dir(parent).map_err(after_local_publication)
 }
 
 fn require_installed_components(root: &DataRoot, journal: &Journal) -> Result<(), PortError> {
@@ -1344,6 +1481,8 @@ fn verify_empty_spool(stage: &Path) -> Result<(), PortError> {
 }
 
 fn open_regular_read(path: &Path, require_private: bool) -> Result<File, PortError> {
+    #[cfg(not(unix))]
+    let _ = require_private;
     let (parent, name) = open_parent(path)?;
     let mut options = CapOpenOptions::new();
     options.read(true).nonblock(true).follow(FollowSymlinks::No);
@@ -1370,27 +1509,6 @@ fn verify_manifest(root: &DataRoot, installation: &InstallationId) -> Result<(),
         return Err(invalid(ValidationReason::InvalidState));
     }
     Ok(())
-}
-
-async fn verify_installed_blocking(
-    lock: &Arc<RestoreLock>,
-    root: &DataRoot,
-    journal: &Journal,
-    epochs: &[i64],
-    deadline: MaintenanceDeadline,
-    cancellation: &notarium_core::ports::Cancellation,
-) -> Result<(), PortError> {
-    let worker_lock = Arc::clone(lock);
-    let root = root.clone();
-    let journal = journal.clone();
-    let epochs = epochs.to_vec();
-    let cancel = cancellation.clone();
-    crate::maintenance::read_source(cancellation, move || {
-        let _lock = worker_lock;
-        verify_installed(&root, &journal, &epochs, true, || deadline.check(&cancel))?;
-        Ok(())
-    })
-    .await
 }
 
 fn verify_installed(

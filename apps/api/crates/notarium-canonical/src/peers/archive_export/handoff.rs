@@ -319,26 +319,32 @@ impl CanonicalStore {
                 let store = self.clone();
                 let check = budget.clone();
                 let state = Arc::clone(&delivery.0);
-                let registration = Arc::clone(&registration);
+                let reg_inner = Arc::clone(&registration);
                 let revoked_check = revoked.clone();
-                self.with_read_tx_budget(Some(&tx_budget), move |tx| {
-                    Box::pin(async move {
-                        let expires = store
-                            .verify_handoff_tx(tx, &scope, &binding, &access)
-                            .await?;
-                        if revoked_check.is_cancelled() {
-                            return Err(revoked_error(registration.as_ref()));
-                        }
-                        finish_handoff(
-                            &state,
-                            &check,
-                            deadline,
-                            registration.as_ref(),
-                            expires,
-                            handoff,
-                        )
-                    })
-                })
+                wait_for_handoff(
+                    budget,
+                    deadline,
+                    &revoked,
+                    registration.as_ref(),
+                    Box::pin(self.with_read_tx_budget(Some(&tx_budget), move |tx| {
+                        Box::pin(async move {
+                            let expires = store
+                                .verify_handoff_tx(tx, &scope, &binding, &access)
+                                .await?;
+                            if revoked_check.is_cancelled() {
+                                return Err(revoked_error(reg_inner.as_ref()));
+                            }
+                            finish_handoff(
+                                &state,
+                                &check,
+                                deadline,
+                                reg_inner.as_ref(),
+                                expires,
+                                handoff,
+                            )
+                        })
+                    })),
+                )
                 .await
             }
             SqlDriverState::Postgres {
