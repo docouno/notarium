@@ -929,6 +929,10 @@ impl FolderTree {
         self.frontier.len() + self.next_frontier.len()
     }
 
+    pub(super) fn frontier_empty(&self) -> bool {
+        self.frontier.is_empty()
+    }
+
     pub(super) fn resolve_in_memory(&mut self) -> Result<(), PortError> {
         if !self.known_complete {
             return Ok(());

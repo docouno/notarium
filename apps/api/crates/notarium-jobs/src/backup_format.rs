@@ -100,7 +100,9 @@ impl CasRecord {
 
     pub(crate) fn read(input: &mut impl Read) -> Result<Self, PortError> {
         let mut record = [0; CAS_RECORD_BYTES as usize];
-        input.read_exact(&mut record).map_err(io_error)?;
+        input
+            .read_exact(&mut record)
+            .map_err(authenticated_io_error)?;
         let space = std::str::from_utf8(&record[..SPACE_BYTES])
             .map_err(|_| invalid(ValidationReason::InvalidUtf8))?
             .trim_end_matches('\0');
@@ -298,6 +300,14 @@ pub(crate) fn invalid(reason: ValidationReason) -> PortError {
 
 pub(crate) fn io_error(err: io::Error) -> PortError {
     codec::internal_not_committed("backup_archive_io", err.kind().to_string())
+}
+
+pub(crate) fn authenticated_io_error(err: io::Error) -> PortError {
+    if err.kind() == io::ErrorKind::InvalidData {
+        invalid(ValidationReason::InvalidDigest)
+    } else {
+        io_error(err)
+    }
 }
 
 #[cfg(test)]

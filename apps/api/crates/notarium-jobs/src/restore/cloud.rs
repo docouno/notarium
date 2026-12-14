@@ -1,13 +1,16 @@
 use std::{
-    io::{Read, Seek},
+    fs,
+    io::{BufReader, Read, Seek, SeekFrom, Write},
     path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    time::Duration,
 };
 
 use bytes::Bytes;
+use cap_std::{ambient_authority, fs::Dir};
 use http::Method;
 use notarium_canonical::{
     CanonicalConfig, CanonicalRuntime, PgConnectConfig, S3Config, SqlBackendConfig, WriterConfig,
@@ -40,8 +43,9 @@ use tokio::{sync::mpsc, task::JoinSet};
 use super::{RestoreReport, rotated_epoch, same_cuts, verify_revision_count};
 use crate::{
     BackupOptions,
+    artifacts::{ScratchDirectory, child_dir},
     backup_format::{CasRecord, authenticated_payload, invalid, io_error},
-    fsck::{FsckInput, SpaceCuts, VerifiedArchive, run_fsck},
+    fsck::{FsckInput, SpaceCuts, TrackedRead, VerifiedArchive, finish_range_read, run_fsck},
     import::check_cancelled,
     maintenance::{MaintenanceDeadline, read_source},
 };
@@ -135,7 +139,16 @@ async fn restore_inner(
             if !gate.canonical_loaded {
                 restore_control_rows(&mut database, &control, &ctx, &archive).await?;
                 let s3 = Arc::new(S3BlobStore::open(target.object_store.clone(), None).await?);
-                restore_canonical_rows(&mut database, &gate, &s3, &ctx, &archive, &options).await?;
+                restore_canonical_rows(
+                    &mut database,
+                    &gate,
+                    &s3,
+                    &target.scratch,
+                    &ctx,
+                    &archive,
+                    &options,
+                )
+                .await?;
             }
             rotate(
                 &mut database,
@@ -466,11 +479,7 @@ async fn restore_control_rows(
                 }
                 Ok(())
             })();
-            check_cancelled(&parser_cancel)?;
-            if let Some(kind) = source.source_error() {
-                return Err(io_error(kind.into()));
-            }
-            result
+            finish_range_read(&source, &parser_cancel, result)
         });
         let mut transaction = control.begin_target_import(ctx.clone()).await?;
         let writing = async {
@@ -583,12 +592,92 @@ async fn flush_staged_parts(
     Ok(())
 }
 
+/// Verify a multi-part (or oversize-compressed) archived Zstd frame in full
+/// before emitting any `PreparedBlobPart`, buffering the recompressed parts in
+/// a private scratch file so RAM stays bounded by a single 4 MiB part and a
+/// tampered/corrupt archive can never poison a deterministic S3 key.
+fn stage_verified_multipart_blob(
+    blob: impl Read + Seek,
+    record: &CasRecord,
+    stage_file: &mut fs::File,
+    compressor: &mut zstd::bulk::Compressor<'static>,
+    buffer: &mut Vec<u8>,
+    cancel: &Cancellation,
+    mut emit: impl FnMut(PreparedBlobPart) -> Result<(), PortError>,
+) -> Result<(), PortError> {
+    let part_count = u32::try_from(record.raw.div_ceil(S3_MAX_RAW_CHUNK_BYTES as u64).max(1))
+        .map_err(|_| invalid(ValidationReason::BudgetExceeded))?;
+    stage_file.set_len(0).map_err(io_error)?;
+    stage_file.seek(SeekFrom::Start(0)).map_err(io_error)?;
+    let tracked = TrackedRead::new(blob);
+    let mut input =
+        zstd::stream::read::Decoder::with_buffer(BufReader::with_capacity(64 * 1024, tracked))
+            .map_err(io_error)?
+            .single_frame();
+    input.window_log_max(23).map_err(io_error)?;
+
+    let classify_decode_err = |io_err: Option<std::io::ErrorKind>| -> Result<(), PortError> {
+        check_cancelled(cancel)?;
+        if let Some(kind) = io_err {
+            Err(io_error(kind.into()))
+        } else {
+            Err(invalid(ValidationReason::InvalidDigest))
+        }
+    };
+
+    let mut remaining = record.raw;
+    let mut hash = blake3::Hasher::new();
+    let mut parts_meta: Vec<(u32, u64, ContentDigest, usize)> =
+        Vec::with_capacity(part_count as usize);
+    for part_index in 0..part_count {
+        check_cancelled(cancel)?;
+        let size = remaining.min(S3_MAX_RAW_CHUNK_BYTES as u64) as usize;
+        buffer.resize(size, 0);
+        if input.read_exact(buffer).is_err() {
+            classify_decode_err(input.get_ref().get_ref().io_err())?;
+        }
+        hash.update(buffer);
+        remaining -= size as u64;
+        let part_blake3 = ContentDigest::from_bytes(*blake3::hash(buffer).as_bytes());
+        let encoded = compressor.compress(buffer).map_err(io_error)?;
+        stage_file.write_all(&encoded).map_err(io_error)?;
+        parts_meta.push((part_index, size as u64, part_blake3, encoded.len()));
+    }
+    match input.read(&mut [0]) {
+        Ok(0) => {}
+        Ok(_) => return Err(invalid(ValidationReason::InvalidDigest)),
+        Err(_) => classify_decode_err(input.get_ref().get_ref().io_err())?,
+    }
+    let mut buffered = input.finish();
+    if buffered.stream_position().map_err(io_error)? != record.compressed
+        || hash.finalize().as_bytes() != record.digest.as_bytes()
+    {
+        return Err(invalid(ValidationReason::InvalidDigest));
+    }
+
+    stage_file.seek(SeekFrom::Start(0)).map_err(io_error)?;
+    for (part_index, raw_size, part_blake3, compressed_len) in parts_meta {
+        check_cancelled(cancel)?;
+        let mut encoded = vec![0_u8; compressed_len];
+        stage_file.read_exact(&mut encoded).map_err(io_error)?;
+        emit(PreparedBlobPart {
+            part_index,
+            raw_size,
+            part_blake3,
+            compressed: Bytes::from(encoded),
+        })?;
+    }
+    stage_file.set_len(0).map_err(io_error)?;
+    Ok(())
+}
+
 /// Upload and reconcile all S3 parts outside any PostgreSQL transaction with
 /// bounded concurrency, staging compact part metadata in `pg_temp.notarium_restored_parts`.
 async fn stage_restored_s3_parts(
     conn: &mut PgConnection,
     gate: &Gate,
     store: &Arc<S3BlobStore>,
+    scratch_root: &DataRoot,
     archive: &Arc<VerifiedArchive>,
     cancellation: &Cancellation,
 ) -> Result<(), PortError> {
@@ -618,116 +707,118 @@ async fn stage_restored_s3_parts(
         let archive = Arc::clone(archive);
         let namespace_owner = gate.namespace_owner.clone();
         let archive_digest = gate.archive;
+        let scratch_root = scratch_root.clone();
         let cancel = cancellation.clone();
         move || {
-            let (records, mut index) = archive.restore_index()?;
-            let mut compressor = zstd::bulk::Compressor::new(3).map_err(io_error)?;
-            let mut zstd_dctx = zstd::stream::raw::Decoder::new().map_err(io_error)?;
-            let mut zstd_out = vec![0_u8; 64 * 1024];
-            let mut buffer = Vec::new();
-            for _ in 0..records {
-                check_cancelled(&cancel)?;
-                let record = CasRecord::read(&mut index)?;
-                let mut identity = blake3::Hasher::new();
-                identity.update(b"notarium-restored-publication-v1\0");
-                identity.update(&namespace_owner);
-                identity.update(archive_digest.as_bytes());
-                identity.update(record.space.as_str().as_bytes());
-                identity.update(record.digest.as_bytes());
-                let pub_hash = identity.finalize();
-                let publication_id = format!(
-                    "pub_{:032x}",
-                    u128::from_be_bytes(pub_hash.as_bytes()[..16].try_into().unwrap())
-                );
-                let count = record.raw.div_ceil(S3_MAX_RAW_CHUNK_BYTES as u64).max(1);
-                let part_count =
-                    i32::try_from(count).map_err(|_| invalid(ValidationReason::BudgetExceeded))?;
-                if part_count == 1
-                    && record.compressed
-                        <= zstd::zstd_safe::compress_bound(S3_MAX_RAW_CHUNK_BYTES) as u64
-                {
-                    // Single-part blob: verify the archived Zstd frame directly
-                    // in memory with the reusable decoder (single BLAKE3 pass,
-                    // zero re-compression) and upload the verified frame as-is.
-                    let mut raw_compressed = vec![0_u8; record.compressed as usize];
-                    archive
-                        .blob(&record)?
-                        .read_exact(&mut raw_compressed)
-                        .map_err(io_error)?;
-                    crate::fsck::verify_frame_slice(
-                        &mut zstd_dctx,
-                        &mut zstd_out,
-                        &raw_compressed,
-                        &record,
-                        &cancel,
-                    )?;
-                    let part = PreparedBlobPart {
-                        part_index: 0,
-                        raw_size: record.raw,
-                        part_blake3: record.digest,
-                        compressed: Bytes::from(raw_compressed),
-                    };
-                    tx.blocking_send(StagedPartUpload {
-                        space_id: record.space.as_str().to_owned(),
-                        content_blake3: *record.digest.as_bytes(),
-                        publication_id,
-                        part_count: 1,
-                        blob_raw_size: record.raw as i64,
-                        part,
-                    })
-                    .map_err(|_| {
-                        codec::cancelled_not_committed(
-                            "cloud_restore_cas_parts",
-                            "S3 restore consumer closed",
-                        )
-                    })?;
-                    continue;
-                }
-                let mut input = zstd::stream::read::Decoder::new(archive.blob(&record)?)
-                    .map_err(io_error)?
-                    .single_frame();
-                input.window_log_max(23).map_err(io_error)?;
-                let mut remaining = record.raw;
-                let mut hash = blake3::Hasher::new();
-                for part_index in 0..part_count {
+            let result = (|| -> Result<(), PortError> {
+                let (records, mut index) = archive.restore_index()?;
+                let mut compressor = zstd::bulk::Compressor::new(3).map_err(io_error)?;
+                let mut zstd_dctx = zstd::stream::raw::Decoder::new().map_err(io_error)?;
+                let mut zstd_out = vec![0_u8; 64 * 1024];
+                let mut buffer = Vec::new();
+                let mut multipart_stage: Option<(ScratchDirectory, fs::File)> = None;
+                for _ in 0..records {
                     check_cancelled(&cancel)?;
-                    let size = remaining.min(S3_MAX_RAW_CHUNK_BYTES as u64) as usize;
-                    buffer.resize(size, 0);
-                    input.read_exact(&mut buffer).map_err(io_error)?;
-                    hash.update(&buffer);
-                    remaining -= size as u64;
-                    if remaining == 0
-                        && (input.read(&mut [0]).map_err(io_error)? != 0
-                            || input.get_mut().stream_position().map_err(io_error)?
-                                != record.compressed
-                            || hash.finalize().as_bytes() != record.digest.as_bytes())
+                    let record = CasRecord::read(&mut index)?;
+                    let mut identity = blake3::Hasher::new();
+                    identity.update(b"notarium-restored-publication-v1\0");
+                    identity.update(&namespace_owner);
+                    identity.update(archive_digest.as_bytes());
+                    identity.update(record.space.as_str().as_bytes());
+                    identity.update(record.digest.as_bytes());
+                    let pub_hash = identity.finalize();
+                    let publication_id = format!(
+                        "pub_{:032x}",
+                        u128::from_be_bytes(pub_hash.as_bytes()[..16].try_into().unwrap())
+                    );
+                    let count = record.raw.div_ceil(S3_MAX_RAW_CHUNK_BYTES as u64).max(1);
+                    let part_count = i32::try_from(count)
+                        .map_err(|_| invalid(ValidationReason::BudgetExceeded))?;
+                    if part_count == 1
+                        && record.compressed
+                            <= zstd::zstd_safe::compress_bound(S3_MAX_RAW_CHUNK_BYTES) as u64
                     {
-                        return Err(invalid(ValidationReason::InvalidDigest));
+                        // Single-part blob: verify the archived Zstd frame directly
+                        // in memory with the reusable decoder (single BLAKE3 pass,
+                        // zero re-compression) and upload the verified frame as-is.
+                        let mut raw_compressed = vec![0_u8; record.compressed as usize];
+                        archive
+                            .blob(&record)?
+                            .read_exact(&mut raw_compressed)
+                            .map_err(io_error)?;
+                        crate::fsck::verify_frame_slice(
+                            &mut zstd_dctx,
+                            &mut zstd_out,
+                            &raw_compressed,
+                            &record,
+                            &cancel,
+                        )?;
+                        let part = PreparedBlobPart {
+                            part_index: 0,
+                            raw_size: record.raw,
+                            part_blake3: record.digest,
+                            compressed: Bytes::from(raw_compressed),
+                        };
+                        tx.blocking_send(StagedPartUpload {
+                            space_id: record.space.as_str().to_owned(),
+                            content_blake3: *record.digest.as_bytes(),
+                            publication_id,
+                            part_count: 1,
+                            blob_raw_size: record.raw as i64,
+                            part,
+                        })
+                        .map_err(|_| {
+                            codec::cancelled_not_committed(
+                                "cloud_restore_cas_parts",
+                                "S3 restore consumer closed",
+                            )
+                        })?;
+                        continue;
                     }
-                    let encoded = compressor.compress(&buffer).map_err(io_error)?;
-                    let part = PreparedBlobPart {
-                        part_index: part_index as u32,
-                        raw_size: size as u64,
-                        part_blake3: ContentDigest::from_bytes(*blake3::hash(&buffer).as_bytes()),
-                        compressed: Bytes::from(encoded),
+                    let (_, stage_file) = match &mut multipart_stage {
+                        Some(stage) => stage,
+                        None => {
+                            fs::create_dir_all(scratch_root.root()).map_err(io_error)?;
+                            let root_dir =
+                                Dir::open_ambient_dir(scratch_root.root(), ambient_authority())
+                                    .map_err(io_error)?;
+                            let staging = child_dir(&root_dir, "staging", false)?;
+                            let restore_dir = child_dir(&staging, "restore", true)?;
+                            ScratchDirectory::reap(&restore_dir, &cancel, Duration::ZERO)?;
+                            let restore_path = scratch_root.root().join("staging/restore");
+                            let dir = ScratchDirectory::create_in(&restore_dir, &restore_path)?;
+                            let file = dir.open_new_rw("multipart.parts")?;
+                            multipart_stage.insert((dir, file))
+                        }
                     };
-                    tx.blocking_send(StagedPartUpload {
-                        space_id: record.space.as_str().to_owned(),
-                        content_blake3: *record.digest.as_bytes(),
-                        publication_id: publication_id.clone(),
-                        part_count,
-                        blob_raw_size: record.raw as i64,
-                        part,
-                    })
-                    .map_err(|_| {
-                        codec::cancelled_not_committed(
-                            "cloud_restore_cas_parts",
-                            "S3 restore consumer closed",
-                        )
-                    })?;
+                    stage_verified_multipart_blob(
+                        archive.blob(&record)?,
+                        &record,
+                        stage_file,
+                        &mut compressor,
+                        &mut buffer,
+                        &cancel,
+                        |part| {
+                            tx.blocking_send(StagedPartUpload {
+                                space_id: record.space.as_str().to_owned(),
+                                content_blake3: *record.digest.as_bytes(),
+                                publication_id: publication_id.clone(),
+                                part_count,
+                                blob_raw_size: record.raw as i64,
+                                part,
+                            })
+                            .map_err(|_| {
+                                codec::cancelled_not_committed(
+                                    "cloud_restore_cas_parts",
+                                    "S3 restore consumer closed",
+                                )
+                            })
+                        },
+                    )?;
                 }
-            }
-            Ok(())
+                Ok(())
+            })();
+            finish_range_read(archive.source(), &cancel, result)
         }
     });
 
@@ -833,6 +924,7 @@ async fn restore_canonical_rows(
     conn: &mut PgConnection,
     gate: &Gate,
     store: &Arc<S3BlobStore>,
+    scratch_root: &DataRoot,
     ctx: &MaintenanceContext,
     archive: &Arc<VerifiedArchive>,
     options: &BackupOptions,
@@ -840,7 +932,7 @@ async fn restore_canonical_rows(
     let cancellation = &ctx.budget.cancellation;
     // Upload and reconcile all S3 parts before opening the canonical PostgreSQL
     // transaction so no PG transaction is ever held open across S3 network I/O.
-    stage_restored_s3_parts(conn, gate, store, archive, cancellation).await?;
+    stage_restored_s3_parts(conn, gate, store, scratch_root, archive, cancellation).await?;
     notarium_canonical::schema::bootstrap_postgres_schema(
         conn,
         CLOUD_CANONICAL_SCHEMA,
@@ -1136,4 +1228,169 @@ async fn verify_witnesses(conn: &mut PgConnection, gate: &Gate) -> Result<(), Po
 
 fn pg_error(error: sqlx::Error) -> PortError {
     codec::internal_not_committed("cloud_restore_database", error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use notarium_core::ids::SpaceId;
+    use std::io::Cursor;
+
+    #[test]
+    fn multipart_blob_staging_verifies_full_digest_before_emitting_any_part() {
+        let root = std::env::temp_dir().join(codec::new_prefixed_hex_id("mp_stage_test_").unwrap());
+        fs::create_dir(&root).unwrap();
+        let root_dir = Dir::open_ambient_dir(&root, ambient_authority()).unwrap();
+        let scratch = ScratchDirectory::create_in(&root_dir, &root).unwrap();
+        let mut stage_file = scratch.open_new_rw("multipart.parts").unwrap();
+        let mut compressor = zstd::bulk::Compressor::new(3).unwrap();
+        let mut buffer = Vec::new();
+        let cancel = Cancellation::default();
+
+        // Build a 2-part (>4 MiB) payload so part 0 would otherwise upload before
+        // part 1 finishes hashing.
+        let total_len = S3_MAX_RAW_CHUNK_BYTES + 1024;
+        let payload: Vec<u8> = (0..total_len).map(|i| (i % 251) as u8).collect();
+        let compressed = zstd::stream::encode_all(payload.as_slice(), 1).unwrap();
+        let expected_digest = ContentDigest::from_bytes(*blake3::hash(&payload).as_bytes());
+        let valid_record = CasRecord {
+            space: SpaceId::from_bytes([1; 16]),
+            digest: expected_digest,
+            offset: 0,
+            compressed: compressed.len() as u64,
+            raw: payload.len() as u64,
+        };
+
+        // 1. Happy path: both parts emitted and reconstruct the exact payload.
+        let mut emitted = Vec::new();
+        stage_verified_multipart_blob(
+            Cursor::new(compressed.clone()),
+            &valid_record,
+            &mut stage_file,
+            &mut compressor,
+            &mut buffer,
+            &cancel,
+            |part| {
+                emitted.push(part);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(emitted.len(), 2);
+        let mut reconstructed = Vec::with_capacity(total_len);
+        for (idx, part) in emitted.iter().enumerate() {
+            assert_eq!(part.part_index, idx as u32);
+            let raw = zstd::stream::decode_all(part.compressed.as_ref()).unwrap();
+            assert_eq!(raw.len() as u64, part.raw_size);
+            assert_eq!(
+                ContentDigest::from_bytes(*blake3::hash(&raw).as_bytes()),
+                part.part_blake3
+            );
+            reconstructed.extend_from_slice(&raw);
+        }
+        assert_eq!(reconstructed, payload);
+
+        // 2. Post-verification tampering in part 2 (digest mismatch): ZERO parts emitted.
+        let mut tampered_payload = payload.clone();
+        tampered_payload[total_len - 1] ^= 0xff;
+        let tampered_compressed = zstd::stream::encode_all(tampered_payload.as_slice(), 1).unwrap();
+        let tampered_record = CasRecord {
+            compressed: tampered_compressed.len() as u64,
+            ..valid_record.clone()
+        };
+        let mut count = 0;
+        let err = stage_verified_multipart_blob(
+            Cursor::new(tampered_compressed),
+            &tampered_record,
+            &mut stage_file,
+            &mut compressor,
+            &mut buffer,
+            &cancel,
+            |_| {
+                count += 1;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(count, 0, "no part may be emitted before full digest check");
+        assert_eq!(err, invalid(ValidationReason::InvalidDigest));
+
+        // 3. Corrupt Zstd frame: ZERO parts emitted, classified as InvalidDigest (not Internal).
+        let mut corrupt = compressed.clone();
+        let tail = corrupt.len() - 4;
+        corrupt[tail] ^= 0xff;
+        let mut count = 0;
+        let err = stage_verified_multipart_blob(
+            Cursor::new(corrupt),
+            &valid_record,
+            &mut stage_file,
+            &mut compressor,
+            &mut buffer,
+            &cancel,
+            |_| {
+                count += 1;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(count, 0);
+        assert_eq!(err, invalid(ValidationReason::InvalidDigest));
+
+        // 4. Genuine source Read I/O error: ZERO parts emitted, stays PortError::Internal.
+        struct FailingMidway {
+            data: Vec<u8>,
+            pos: usize,
+            fail_at: usize,
+        }
+        impl Read for FailingMidway {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.pos >= self.fail_at {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::ConnectionReset,
+                        "reset",
+                    ));
+                }
+                let n = (self.fail_at - self.pos).min(buf.len());
+                buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+                self.pos += n;
+                Ok(n)
+            }
+        }
+        impl Seek for FailingMidway {
+            fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+                let next = match pos {
+                    SeekFrom::Start(p) => p as usize,
+                    SeekFrom::End(off) => (self.data.len() as i64 + off) as usize,
+                    SeekFrom::Current(off) => (self.pos as i64 + off) as usize,
+                };
+                self.pos = next;
+                Ok(next as u64)
+            }
+        }
+        let mut count = 0;
+        let err = stage_verified_multipart_blob(
+            FailingMidway {
+                fail_at: compressed.len() / 2,
+                data: compressed,
+                pos: 0,
+            },
+            &valid_record,
+            &mut stage_file,
+            &mut compressor,
+            &mut buffer,
+            &cancel,
+            |_| {
+                count += 1;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(count, 0);
+        assert!(matches!(err, PortError::Internal(_)));
+
+        drop(stage_file);
+        drop(scratch);
+        drop(root_dir);
+        fs::remove_dir_all(&root).unwrap();
+    }
 }

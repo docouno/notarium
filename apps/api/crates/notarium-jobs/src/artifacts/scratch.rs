@@ -153,8 +153,17 @@ impl ScratchDirectory {
     }
 
     pub(crate) fn open_new(&self, name: &'static str) -> Result<fs::File, PortError> {
+        self.open_new_with(name, false)
+    }
+
+    pub(crate) fn open_new_rw(&self, name: &'static str) -> Result<fs::File, PortError> {
+        self.open_new_with(name, true)
+    }
+
+    fn open_new_with(&self, name: &'static str, read: bool) -> Result<fs::File, PortError> {
         let mut options = OpenOptions::new();
         options
+            .read(read)
             .write(true)
             .create_new(true)
             .follow(FollowSymlinks::No);

@@ -7,6 +7,7 @@ use notarium_canonical::{
     CanonicalStore,
     backup::{PostgresSpoolValue, scan_postgres_spool_v1_with_checkpoints, verify_schema_witness},
     blobs::{MAX_BLOB_DECODE_BYTES, MAX_LOCAL_COMPRESSED_READ_BYTES, valid_publication},
+    codec,
 };
 use notarium_control::{
     backup::{ControlBackup, SpoolReader},
@@ -32,8 +33,8 @@ use crate::{
     backup::capture_pair,
     backup_format::{
         CAS_HEADER_BYTES, CAS_INDEX_MAGIC, CAS_RECORD_BYTES, CasRecord, MANIFEST_LIMIT, Manifest,
-        Payload, ZIP_NAMES, authenticated_payload, check_history_count, copy_hash, invalid,
-        io_error,
+        Payload, ZIP_NAMES, authenticated_io_error, authenticated_payload, check_history_count,
+        copy_hash, invalid, io_error,
     },
     db_integrity::{
         Partition, PgRowChecks, Relations, SpaceIdentities, SpaceIdentity,
@@ -105,6 +106,10 @@ pub(crate) struct VerifiedArchive {
 }
 
 impl VerifiedArchive {
+    pub(crate) fn source(&self) -> &ArchiveRange {
+        &self.source
+    }
+
     pub(crate) fn control(&self) -> Result<ArchiveRange, PortError> {
         self.view(1)
     }
@@ -177,6 +182,18 @@ async fn run_fsck_inner(
     }
 }
 
+pub(crate) fn finish_range_read<T>(
+    source: &ArchiveRange,
+    cancellation: &Cancellation,
+    result: Result<T, PortError>,
+) -> Result<T, PortError> {
+    check_cancelled(cancellation)?;
+    if let Some(kind) = source.source_error() {
+        return Err(io_error(kind.into()));
+    }
+    result
+}
+
 pub(crate) fn verify_archive(
     input: ArchiveInput,
     keyring: &Path,
@@ -186,11 +203,7 @@ pub(crate) fn verify_archive(
     check_cancelled(&budget.cancellation)?;
     let source = input.source.with_cancellation(budget.cancellation.clone());
     let result = verify_archive_inner(source.clone(), keyring, budget, options);
-    check_cancelled(&budget.cancellation)?;
-    if let Some(kind) = source.source_error() {
-        return Err(io_error(kind.into()));
-    }
-    result
+    finish_range_read(&source, &budget.cancellation, result)
 }
 
 fn verify_archive_inner(
@@ -732,12 +745,40 @@ pub(crate) fn verify_sqlite_operations(
     cancellation: &notarium_core::ports::Cancellation,
 ) -> Result<(), PortError> {
     Relations::default().verify(cancellation, |partition| {
+        let stopped_early = std::cell::Cell::new(false);
         for &table in notarium_control::store::TargetTable::ALL {
             check_cancelled(cancellation)?;
-            table.visit_sqlite_snapshot(db, |record| {
+            if partition.is_full() {
+                break;
+            }
+            let scan = table.visit_sqlite_snapshot(db, |record| {
                 check_cancelled(cancellation)?;
-                partition.control_links(record, histories, identities)
-            })?;
+                if partition.is_full() {
+                    stopped_early.set(true);
+                    return Err(codec::cancelled_not_committed(
+                        "fsck_sqlite_partition_full",
+                        "partition full; splitting",
+                    ));
+                }
+                partition.control_links(record, histories, identities)?;
+                if partition.is_full() {
+                    stopped_early.set(true);
+                    return Err(codec::cancelled_not_committed(
+                        "fsck_sqlite_partition_full",
+                        "partition full; splitting",
+                    ));
+                }
+                Ok(())
+            });
+            match scan {
+                Ok(()) => {}
+                Err(PortError::Cancelled(_))
+                    if stopped_early.get() && !cancellation.is_cancelled() =>
+                {
+                    break;
+                }
+                Err(err) => return Err(err),
+            }
         }
         Ok(())
     })?;
@@ -930,11 +971,7 @@ fn verify_control_spool(
         histories,
         identities,
     );
-    check_cancelled(&budget.cancellation)?;
-    if let Some(kind) = input.source_error() {
-        return Err(io_error(kind.into()));
-    }
-    result
+    finish_range_read(&input, &budget.cancellation, result)
 }
 
 fn verify_control_spool_inner(
@@ -1019,9 +1056,18 @@ fn verify_control_spool_inner(
         let mut scan = SpoolReader::open(BufReader::with_capacity(128 * 1024, input.clone()))?;
         while let Some(record) = scan.next_record()? {
             check_cancelled(&budget.cancellation)?;
+            if keys.is_full() {
+                break;
+            }
             checks.check_control(&record, Some(keys))?;
+            if keys.is_full() {
+                break;
+            }
             keys.control(&record)?;
             keys.control_links(record, histories, identities)?;
+            if keys.is_full() {
+                break;
+            }
         }
         Ok(())
     })?;
@@ -1176,13 +1222,35 @@ fn verify_canonical_spool(
     }
     let chats = Relations::new(true)?.verify(&budget.cancellation, |keys| {
         let mut cas_ordinal = 0_u64;
-        scan_postgres_spool_v1_with_checkpoints(
+        let replay_target = keys.replay_target_table();
+        let mut saw_replay_target = false;
+        let stopped_early = std::cell::Cell::new(false);
+        let stop = || {
+            stopped_early.set(true);
+            codec::cancelled_not_committed("fsck_partition_early_stop", "partition pass complete")
+        };
+        let scan = scan_postgres_spool_v1_with_checkpoints(
             canonical.clone(),
             manifest.canonical.bytes,
             options.max_archive_bytes,
             options.max_pg_row_bytes,
             |table, row| {
                 check_cancelled(&budget.cancellation)?;
+                if let Some(target) = replay_target {
+                    if table.name == target {
+                        saw_replay_target = true;
+                        keys.canonical(&mut checks, table, row)?;
+                        if keys.replay_pass_done() {
+                            return Err(stop());
+                        }
+                    } else if saw_replay_target {
+                        return Err(stop());
+                    }
+                    return Ok(());
+                }
+                if keys.is_full() {
+                    return Err(stop());
+                }
                 if let (
                     "blob_catalog",
                     [
@@ -1206,11 +1274,32 @@ fn verify_canonical_spool(
                         note_archived_parts(keys, &index.data, record, publication, budget)?;
                     }
                 }
-                keys.canonical(&mut checks, table, row)
+                keys.canonical(&mut checks, table, row)?;
+                if keys.is_full() {
+                    return Err(stop());
+                }
+                Ok(())
             },
-            |_, _| check_cancelled(&budget.cancellation),
-        )?;
-        Ok(())
+            |_, _| {
+                check_cancelled(&budget.cancellation)?;
+                // Checkpoints stream inline during `collab_sessions`, which comes
+                // after both replay targets (`folder_heads` and `chat_entries`),
+                // so only replay passes can stop here without skipping later tables.
+                if replay_target.is_some() {
+                    return Err(stop());
+                }
+                Ok(())
+            },
+        );
+        match scan {
+            Ok(_) => Ok(()),
+            Err(PortError::Cancelled(_))
+                if stopped_early.get() && !budget.cancellation.is_cancelled() =>
+            {
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
     })?;
     if let Some(index) = index {
         for (ordinal, chat) in chats.bodies() {
@@ -1373,7 +1462,9 @@ fn read_index_header(input: &mut impl Read, bytes: u64) -> Result<u64, PortError
         return Err(invalid(ValidationReason::InvalidArchive));
     }
     let mut head = [0; CAS_HEADER_BYTES as usize];
-    input.read_exact(&mut head).map_err(io_error)?;
+    input
+        .read_exact(&mut head)
+        .map_err(authenticated_io_error)?;
     let count = u64::from_be_bytes(head[8..].try_into().unwrap());
     if &head[..8] != CAS_INDEX_MAGIC
         || count
@@ -1515,17 +1606,35 @@ pub(crate) fn verify_frame_slice(
     Ok(())
 }
 
-struct TrackedRead<R> {
+pub(crate) struct TrackedRead<R> {
     inner: R,
     io_err: Option<io::ErrorKind>,
+}
+
+impl<R> TrackedRead<R> {
+    pub(crate) fn new(inner: R) -> Self {
+        Self {
+            inner,
+            io_err: None,
+        }
+    }
+
+    pub(crate) fn io_err(&self) -> Option<io::ErrorKind> {
+        self.io_err
+    }
 }
 
 impl<R: Read> Read for TrackedRead<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match self.inner.read(buf) {
-            Ok(n) => Ok(n),
+            Ok(n) => {
+                if self.io_err == Some(io::ErrorKind::Interrupted) {
+                    self.io_err = None;
+                }
+                Ok(n)
+            }
             Err(err) => {
-                if self.io_err.is_none() {
+                if matches!(self.io_err, None | Some(io::ErrorKind::Interrupted)) {
                     self.io_err = Some(err.kind());
                 }
                 Err(err)
@@ -1547,10 +1656,7 @@ pub(crate) fn verify_frame(
     cancellation: &Cancellation,
 ) -> Result<(), PortError> {
     chat.check_size(record.raw)?;
-    let tracked = TrackedRead {
-        inner: input,
-        io_err: None,
-    };
+    let tracked = TrackedRead::new(input);
     let mut decoder =
         zstd::stream::read::Decoder::with_buffer(BufReader::with_capacity(64 * 1024, tracked))
             .map_err(io_error)?

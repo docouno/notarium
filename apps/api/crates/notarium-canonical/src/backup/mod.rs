@@ -196,24 +196,6 @@ pub enum BackupArtifactEncoding {
 }
 
 impl BackupArtifactEncoding {
-    pub fn as_db_str(self) -> &'static str {
-        match self {
-            Self::SqliteSnapshotV1 => "sqlite_snapshot_v1",
-            Self::PostgresSpoolV1 => "postgres_spool_v1",
-        }
-    }
-
-    pub fn from_db_str(raw: &str) -> Result<Self, PortError> {
-        match raw {
-            "sqlite_snapshot_v1" => Ok(Self::SqliteSnapshotV1),
-            "postgres_spool_v1" => Ok(Self::PostgresSpoolV1),
-            other => Err(internal_not_committed(
-                "corrupt_backup_encoding",
-                format!("unknown backup artifact encoding '{other}'"),
-            )),
-        }
-    }
-
     pub fn extension(self) -> &'static str {
         match self {
             Self::SqliteSnapshotV1 => "sqlite",

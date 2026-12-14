@@ -1121,6 +1121,13 @@ pub(super) fn read_postgres_spool(
         pos: u64,
     }
 
+    fn map_spool_read_error(op: &'static str, err: std::io::Error) -> PortError {
+        if err.kind() == std::io::ErrorKind::InvalidData {
+            return DomainError::validation(ValidationReason::InvalidDigest).into();
+        }
+        internal_not_committed(op, err.to_string())
+    }
+
     impl<R: Read> HashingReader<R> {
         fn read_exact_body(&mut self, buf: &mut [u8], body_limit: u64) -> Result<(), PortError> {
             if self.pos.saturating_add(buf.len() as u64) > body_limit {
@@ -1128,7 +1135,7 @@ pub(super) fn read_postgres_spool(
             }
             self.inner
                 .read_exact(buf)
-                .map_err(|err| internal_not_committed("read_pg_spool_body", err.to_string()))?;
+                .map_err(|err| map_spool_read_error("read_pg_spool_body", err))?;
             self.hasher.update(buf);
             self.pos += buf.len() as u64;
             Ok(())
@@ -1404,7 +1411,7 @@ pub(super) fn read_postgres_spool(
     reader
         .inner
         .read_exact(&mut trailer)
-        .map_err(|err| internal_not_committed("read_pg_spool_trailer", err.to_string()))?;
+        .map_err(|err| map_spool_read_error("read_pg_spool_trailer", err))?;
     let expected_body_digest = *reader.hasher.finalize().as_bytes();
     if trailer != expected_body_digest {
         return Err(DomainError::validation(ValidationReason::InvalidDigest).into());

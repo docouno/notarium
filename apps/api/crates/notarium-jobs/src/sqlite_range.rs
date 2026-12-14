@@ -91,7 +91,10 @@ pub(crate) fn with_database<T>(
 }
 
 fn check_header(source: &mut (impl Read + Seek), bytes: u64, limit: u64) -> Result<(), PortError> {
-    if bytes < DB_HEADER_BYTES as u64 || bytes > limit {
+    if bytes < DB_HEADER_BYTES as u64 {
+        return Err(invalid(ValidationReason::InvalidArchive));
+    }
+    if bytes > limit {
         return Err(invalid(ValidationReason::BudgetExceeded));
     }
     let mut header = [0; DB_HEADER_BYTES];

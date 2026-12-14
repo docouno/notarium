@@ -365,6 +365,7 @@ pub(crate) struct PgRowChecks {
 struct RowRule {
     columns: Vec<String>,
     statement: String,
+    partial_unique_statement: Option<String>,
     narrow_integers: BTreeSet<usize>,
     indexes: Vec<IndexRule>,
 }
@@ -373,6 +374,7 @@ struct IndexRule {
     name: String,
     columns: Vec<usize>,
     unique: bool,
+    partial: bool,
     predicate: String,
 }
 
@@ -491,9 +493,20 @@ impl PgRowChecks {
             .collect::<Vec<_>>();
         let indexes = self.indexes(table, &columns, control)?;
         let mut selected = vec![checks.join(" AND ")];
+        let mut partial_unique_selected = Vec::new();
         for index in &indexes {
             selected.push(format!("COALESCE(({}),0)", index.predicate));
+            if index.unique && index.partial {
+                partial_unique_selected.push(format!("COALESCE(({}),0)", index.predicate));
+            }
         }
+        let partial_unique_statement = (!partial_unique_selected.is_empty()).then(|| {
+            format!(
+                "SELECT {} FROM (SELECT {})",
+                partial_unique_selected.join(","),
+                parameters.join(",")
+            )
+        });
         Ok(RowRule {
             columns,
             statement: format!(
@@ -501,6 +514,7 @@ impl PgRowChecks {
                 selected.join(","),
                 parameters.join(",")
             ),
+            partial_unique_statement,
             narrow_integers,
             indexes,
         })
@@ -557,6 +571,7 @@ impl PgRowChecks {
                 name,
                 columns,
                 unique,
+                partial,
                 predicate: predicate.to_owned(),
             });
         }
@@ -567,13 +582,53 @@ impl PgRowChecks {
         &self,
         rule: &RowRule,
         values: &[ValueRef<'_>],
-        mut partition: Option<&mut Partition<'_>>,
+        partition: Option<&mut Partition<'_>>,
         control: bool,
     ) -> Result<(), PortError> {
-        if partition.is_some() && !rule.indexes.iter().any(|index| index.unique) {
+        // Pass 2 (`partition.is_some()`): Pass 1 already verified NUL bytes,
+        // narrow integers, CHECK constraints, and Control index byte limits.
+        // Record unconditional unique keys directly in Rust and only step SQLite
+        // for tables that actually have partial unique indexes.
+        if let Some(partition) = partition {
+            if partition.full {
+                return Ok(());
+            }
+            for index in &rule.indexes {
+                if index.unique && !index.partial {
+                    partition.note_unique(index, values);
+                    if partition.full {
+                        return Ok(());
+                    }
+                }
+            }
+            let Some(partial_sql) = &rule.partial_unique_statement else {
+                return Ok(());
+            };
+            let mut query = self.db.prepare_cached(partial_sql).map_err(sql_error)?;
+            let mut evaluated = query
+                .query(params_from_iter(
+                    values.iter().copied().map(ToSqlOutput::Borrowed),
+                ))
+                .map_err(sql_error)?;
+            let fields = evaluated
+                .next()
+                .map_err(sql_error)?
+                .ok_or_else(|| invalid(ValidationReason::InvalidState))?;
+            let mut col = 0;
+            for index in &rule.indexes {
+                if index.unique && index.partial {
+                    if fields.get::<_, bool>(col).map_err(sql_error)? {
+                        partition.note_unique(index, values);
+                        if partition.full {
+                            return Ok(());
+                        }
+                    }
+                    col += 1;
+                }
+            }
             return Ok(());
         }
-        if partition.is_none() && values.iter().enumerate().any(|(index, value)| {
+        if values.iter().enumerate().any(|(index, value)| {
             matches!(value, ValueRef::Text(value) if value.contains(&0))
                 || (rule.narrow_integers.contains(&index)
                     && matches!(value, ValueRef::Integer(value) if i32::try_from(*value).is_err()))
@@ -593,15 +648,11 @@ impl PgRowChecks {
         if !fields.get::<_, bool>(0).map_err(sql_error)? {
             return Err(invalid(ValidationReason::InvalidArchive));
         }
-        for (offset, index) in rule.indexes.iter().enumerate() {
-            if !fields.get::<_, bool>(offset + 1).map_err(sql_error)? {
-                continue;
-            }
-            if let Some(partition) = partition.as_deref_mut() {
-                if index.unique {
-                    partition.note_unique(index, values);
+        if control {
+            for (offset, index) in rule.indexes.iter().enumerate() {
+                if !fields.get::<_, bool>(offset + 1).map_err(sql_error)? {
+                    continue;
                 }
-            } else if control {
                 let bytes: usize = index
                     .columns
                     .iter()
@@ -1367,6 +1418,26 @@ struct PublicationParts {
 }
 
 impl Partition<'_> {
+    pub(crate) fn is_full(&self) -> bool {
+        self.full
+    }
+
+    pub(crate) fn replay_target_table(&self) -> Option<&'static str> {
+        match self.replay {
+            ReplayMode::ChatBranches => Some("chat_entries"),
+            ReplayMode::FolderTree => Some("folder_heads"),
+            ReplayMode::None => None,
+        }
+    }
+
+    pub(crate) fn replay_pass_done(&self) -> bool {
+        match self.replay {
+            ReplayMode::ChatBranches => self.branches.pending() == 0,
+            ReplayMode::FolderTree => self.history.folders.frontier_empty(),
+            ReplayMode::None => false,
+        }
+    }
+
     fn key_count(&self) -> usize {
         self.keys.len()
             + self.references.len()
@@ -1415,6 +1486,9 @@ impl Partition<'_> {
                 return Ok(());
             }
             ReplayMode::None => {}
+        }
+        if self.full {
+            return Ok(());
         }
         checks.check(table, row, Some(self))?;
         let metadata = self.history_row(table.name, row)?;
