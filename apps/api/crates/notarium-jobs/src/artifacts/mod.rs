@@ -39,7 +39,7 @@ use s3::{
     await_s3, delete_abandoned_segment, delete_segment, put_segment, remote_error, verified_segment,
 };
 use scratch::SCRATCH_GRACE;
-pub(crate) use scratch::{ScratchDirectory, child_dir};
+pub(crate) use scratch::{ScratchDirectory, child_dir, sync_dir_path, sync_file_path};
 
 pub(super) const SEGMENT_BYTES: usize = 4 * 1024 * 1024;
 pub(super) const MAX_SEGMENTS: usize = 16_384;
@@ -337,12 +337,12 @@ impl ArchiveStorage {
         io: BlockingIo<'_>,
     ) -> Result<UploadLayout, PortError> {
         io.run(move |_| {
+            scratch.sync_file(name)?;
             let file = scratch.open(name)?;
             let bytes = file.metadata().map_err(storage_io)?.len();
             if bytes == 0 || bytes > limit.min(MAX_OBJECT_BYTES) {
                 return Err(invalid(ValidationReason::BudgetExceeded));
             }
-            file.sync_all().map_err(storage_io)?;
             Ok(UploadLayout {
                 id: ArtifactId::from_bytes(codec::csprng_16()?),
                 bytes,

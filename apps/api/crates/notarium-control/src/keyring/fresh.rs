@@ -66,6 +66,7 @@ fn write_new(root: &Dir, name: &str, bytes: &[u8]) -> Result<(), PortError> {
     file.write_all(bytes).map_err(|_| failed())?;
     file.sync_all().map_err(|_| failed())
 }
+#[cfg(unix)]
 fn sync_directory(root: &Dir) -> Result<(), PortError> {
     // A directory capability may be an O_PATH handle on Linux. Obtain an
     // ordinary read handle before fsync; O_PATH itself returns EBADF.
@@ -73,6 +74,11 @@ fn sync_directory(root: &Dir) -> Result<(), PortError> {
         .map_err(|_| failed())?
         .sync_all()
         .map_err(|_| failed())
+}
+
+#[cfg(not(unix))]
+fn sync_directory(_root: &Dir) -> Result<(), PortError> {
+    Ok(())
 }
 fn create(root: &Path, budget: &OperationBudget) -> Result<SecretKeyringRow, PortError> {
     budget.check(CommitEffect::Unknown)?;

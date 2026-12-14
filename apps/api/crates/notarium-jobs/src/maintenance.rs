@@ -96,7 +96,7 @@ impl MaintenanceDeadline {
         self.ends.saturating_duration_since(Instant::now())
     }
 
-    fn expired(self) -> PortError {
+    pub(crate) fn expired(self) -> PortError {
         codec::deadline_not_committed(self.operation, "maintenance deadline exceeded")
     }
 

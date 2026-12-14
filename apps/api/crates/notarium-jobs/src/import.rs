@@ -1,5 +1,5 @@
 use std::{
-    fs::{File, OpenOptions},
+    fs::OpenOptions,
     io::{Read, Seek},
     path::Path,
 };
@@ -787,15 +787,11 @@ fn push_component(path: &mut String, component: &str) {
 }
 
 pub(crate) fn sync_plan(path: &Path) -> Result<(), PortError> {
-    File::open(path)
-        .and_then(|file| file.sync_all())
-        .map_err(io_error)?;
+    crate::artifacts::sync_file_path(path).map_err(io_error)?;
     let parent = path
         .parent()
         .ok_or_else(|| invalid(ValidationReason::InvalidPathComponent))?;
-    File::open(parent)
-        .and_then(|dir| dir.sync_all())
-        .map_err(io_error)
+    crate::artifacts::sync_dir_path(parent).map_err(io_error)
 }
 
 fn invalid(reason: ValidationReason) -> PortError {
@@ -828,7 +824,7 @@ mod tests {
     use super::*;
     use notarium_core::ids::{HistoryIncarnation, SpaceId};
     use std::{
-        fs,
+        fs::{self, File},
         io::{Cursor, Write},
         path::PathBuf,
     };

@@ -504,7 +504,7 @@ impl ArchiveJobs {
                 .plan
                 .as_ref()
                 .ok_or_else(|| invalid(ValidationReason::NotReady))?;
-            if cfg!(unix) && pinned.object.id == id {
+            if (cfg!(unix) || self.0.artifacts.is_cloud()) && pinned.object.id == id {
                 plan_path = path;
             } else {
                 plan_path = self.read_pinned_plan(job, &scratch, pinned).await?;

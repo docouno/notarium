@@ -61,16 +61,17 @@ pub(super) async fn publish_local(
     let local = Arc::clone(local);
     io.run(move |_| {
         check_cancelled(&stop)?;
-        let file = scratch.open(name)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
+            let file = scratch.open(name)?;
             let mut permissions = file.metadata().map_err(storage_io)?.permissions();
             permissions.set_mode(0o400);
             file.set_permissions(permissions).map_err(storage_io)?;
+            file.sync_all().map_err(storage_io)?;
         }
-        file.sync_all().map_err(storage_io)?;
-        drop(file);
+        #[cfg(not(unix))]
+        scratch.sync_file(name)?;
         check_cancelled(&stop)?;
         scratch
             .dir()?

@@ -79,6 +79,56 @@ pub(crate) fn deadline_after(
         .unwrap_or_else(|| tokio::time::sleep(duration).deadline())
 }
 
+pub(crate) fn check_restore_remaining(
+    budget: (&notarium_core::ports::Cancellation, tokio::time::Instant),
+    op: &'static str,
+) -> Result<Duration, PortError> {
+    let (cancel, ends) = budget;
+    if cancel.is_cancelled() {
+        return Err(crate::codec::cancelled_not_committed(
+            op,
+            "restore bootstrap cancelled",
+        ));
+    }
+    let remaining = ends.saturating_duration_since(tokio::time::Instant::now());
+    if remaining.is_zero() {
+        return Err(crate::codec::deadline_not_committed(
+            op,
+            "restore bootstrap deadline exceeded",
+        ));
+    }
+    Ok(remaining)
+}
+
+pub(crate) async fn bounded_restore_step<
+    T,
+    F: std::future::Future<Output = Result<T, PortError>>,
+>(
+    restore_ctx: Option<(&notarium_core::ports::Cancellation, tokio::time::Instant)>,
+    op: &'static str,
+    effect: notarium_core::error::CommitEffect,
+    fut: F,
+) -> Result<T, PortError> {
+    let Some((cancel, ends)) = restore_ctx else {
+        return fut.await;
+    };
+    check_restore_remaining((cancel, ends), op)?;
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(crate::codec::cancelled_with_effect(
+            op,
+            "restore bootstrap cancelled",
+            effect,
+        )),
+        () = tokio::time::sleep_until(ends) => Err(crate::codec::deadline_with_effect(
+            op,
+            "restore bootstrap deadline exceeded",
+            effect,
+        )),
+        res = fut => res,
+    }
+}
+
 /// Both database clocks truncate to milliseconds. Starting before the sample
 /// round trip gives a conservative local cutoff for a subsequent synchronous effect.
 pub(crate) fn database_expiry_deadline(
@@ -665,7 +715,14 @@ struct OpeningRuntime(Option<CanonicalRuntime>);
 
 impl OpeningRuntime {
     fn stop(&mut self) -> Option<tokio::task::JoinHandle<Result<(), PortError>>> {
-        self.0.take().map(CanonicalRuntime::start_shutdown)
+        self.stop_bounded(None)
+    }
+
+    fn stop_bounded(
+        &mut self,
+        bound: Option<Duration>,
+    ) -> Option<tokio::task::JoinHandle<Result<(), PortError>>> {
+        self.0.take().map(|rt| rt.start_shutdown_bounded(bound))
     }
 }
 
@@ -755,7 +812,10 @@ impl CanonicalRuntime {
         budget: &CallBudget,
     ) -> Result<(CanonicalStore, Self), PortError> {
         authority.require(notarium_core::ports::ServicePurpose::Restore)?;
-        Self::open_internal(config, None, Some(budget)).await
+        if !matches!(config.sql, SqlBackendConfig::Postgres { .. }) {
+            return Err(DomainError::validation(ValidationReason::ScopeMismatch).into());
+        }
+        Box::pin(Self::open_internal(config, None, Some(budget))).await
     }
 
     async fn open_internal(
@@ -765,10 +825,14 @@ impl CanonicalRuntime {
     ) -> Result<(CanonicalStore, Self), PortError> {
         config.validate_storage_profile()?;
         config.validate_timer_intervals()?;
-        let restore_ends = restore_budget.map(|b| tokio::time::Instant::now() + b.remaining);
+        let restore_ends =
+            restore_budget.map(|b| deadline_after(tokio::time::Instant::now(), b.remaining));
         let restore_ctx = restore_budget
             .zip(restore_ends)
             .map(|(b, ends)| (&b.cancellation, ends));
+        if let Some(ctx) = restore_ctx {
+            check_restore_remaining(ctx, "restore_open")?;
+        }
         let mut locks = Vec::new();
         match (&config.sql, &config.blobs) {
             (
@@ -829,57 +893,13 @@ impl CanonicalRuntime {
             }
         }
 
-        let blobs = match restore_ctx {
-            Some((cancel, ends)) => {
-                if cancel.is_cancelled() {
-                    return Err(crate::codec::cancelled_not_committed(
-                        "restore_open_blobs",
-                        "restore bootstrap cancelled",
-                    ));
-                }
-                let remaining = ends.saturating_duration_since(tokio::time::Instant::now());
-                if remaining.is_zero() {
-                    return Err(crate::codec::deadline_not_committed(
-                        "restore_open_blobs",
-                        "restore bootstrap deadline exceeded",
-                    ));
-                }
-                let bounded_blobs = match &config.blobs {
-                    BlobBackendConfig::S3(s3) => {
-                        let mut s3 = (**s3).clone();
-                        s3.request_timeout = s3
-                            .request_timeout
-                            .min(remaining.max(Duration::from_millis(1)));
-                        BlobBackendConfig::S3(Box::new(s3))
-                    }
-                    BlobBackendConfig::Local { data_root } => BlobBackendConfig::Local {
-                        data_root: data_root.clone(),
-                    },
-                };
-                tokio::select! {
-                    biased;
-                    () = cancel.cancelled() => {
-                        return Err(crate::codec::cancelled_not_committed(
-                            "restore_open_blobs",
-                            "restore bootstrap cancelled",
-                        ));
-                    }
-                    () = tokio::time::sleep_until(ends) => {
-                        return Err(crate::codec::deadline_not_committed(
-                            "restore_open_blobs",
-                            "restore bootstrap deadline exceeded",
-                        ));
-                    }
-                    result = BlobBackendDriver::open_deferred_staging(
-                        &bounded_blobs,
-                        custom_s3_transport,
-                    ) => result?,
-                }
-            }
-            None => {
-                BlobBackendDriver::open_deferred_staging(&config.blobs, custom_s3_transport).await?
-            }
-        };
+        let blobs = bounded_restore_step(
+            restore_ctx,
+            "restore_open_blobs",
+            notarium_core::error::CommitEffect::NotCommitted,
+            BlobBackendDriver::open_deferred_staging(&config.blobs, custom_s3_transport),
+        )
+        .await?;
 
         let (sql, witness, sqlite_pairing) = match &config.sql {
             SqlBackendConfig::Sqlite {
@@ -913,7 +933,7 @@ impl CanonicalRuntime {
                 pool_size,
                 statement_timeout,
             } => {
-                let (pool, witness, _validated_schema) = open_and_bootstrap_postgres(
+                let (pool, witness, _validated_schema) = Box::pin(open_and_bootstrap_postgres(
                     connect,
                     schema,
                     &config.installation_id,
@@ -925,7 +945,7 @@ impl CanonicalRuntime {
                     },
                     *pool_size,
                     restore_ctx,
-                )
+                ))
                 .await?;
                 (
                     SqlDriverState::Postgres {
@@ -1035,8 +1055,11 @@ impl CanonicalRuntime {
         let store = CanonicalStore {
             inner: Arc::clone(&inner),
         };
-        let recovered = {
-            let recovery_work = async {
+        let recovered = bounded_restore_step(
+            restore_ctx,
+            "restore_runtime_recovery",
+            notarium_core::error::CommitEffect::Unknown,
+            Box::pin(async {
                 if let Some((pairing, freshly)) = sqlite_pairing {
                     store
                         .verify_or_bind_local_cas_pairing(&pairing, freshly)
@@ -1056,42 +1079,14 @@ impl CanonicalRuntime {
                 }
                 store.rotate_local_open_session_id().await?;
                 Ok::<(), PortError>(())
-            };
-            match restore_ctx {
-                Some((cancel, ends)) => {
-                    if cancel.is_cancelled() {
-                        Err(crate::codec::cancelled_not_committed(
-                            "restore_runtime_recovery",
-                            "restore bootstrap cancelled",
-                        ))
-                    } else if ends
-                        .saturating_duration_since(tokio::time::Instant::now())
-                        .is_zero()
-                    {
-                        Err(crate::codec::deadline_not_committed(
-                            "restore_runtime_recovery",
-                            "restore bootstrap deadline exceeded",
-                        ))
-                    } else {
-                        tokio::select! {
-                            biased;
-                            () = cancel.cancelled() => Err(crate::codec::cancelled_not_committed(
-                                "restore_runtime_recovery",
-                                "restore bootstrap cancelled",
-                            )),
-                            () = tokio::time::sleep_until(ends) => Err(crate::codec::deadline_not_committed(
-                                "restore_runtime_recovery",
-                                "restore bootstrap deadline exceeded",
-                            )),
-                            res = recovery_work => res,
-                        }
-                    }
-                }
-                None => recovery_work.await,
-            }
-        };
+            }),
+        )
+        .await;
         if let Err(error) = recovered {
-            let cleanup = opening.stop().expect("opening runtime owns shutdown");
+            let bound = restore_ctx.map(|_| Duration::from_millis(500));
+            let cleanup = opening
+                .stop_bounded(bound)
+                .expect("opening runtime owns shutdown");
             if let result @ (Err(_) | Ok(Err(_))) = cleanup.await {
                 tracing::error!(
                     ?result,
@@ -1111,19 +1106,32 @@ impl CanonicalRuntime {
         &self.inner.config.installation_id
     }
 
-    fn start_shutdown(self) -> tokio::task::JoinHandle<Result<(), PortError>> {
+    fn start_shutdown_bounded(
+        self,
+        bound: Option<Duration>,
+    ) -> tokio::task::JoinHandle<Result<(), PortError>> {
         self.inner.backup_shutdown.cancel();
         let executor = self.inner.backup_executor.clone();
-        executor.spawn(Box::pin(self.drain_shutdown()))
+        executor.spawn(Box::pin(self.drain_shutdown_bounded(bound)))
     }
 
     pub async fn shutdown(self) -> Result<(), PortError> {
-        self.start_shutdown()
+        self.start_shutdown_bounded(None)
             .await
             .map_err(|error| internal_not_committed("canonical_shutdown_join", error.to_string()))?
     }
 
-    async fn drain_shutdown(self) -> Result<(), PortError> {
+    /// Tear down an unpublished restore runtime with a wall-clock bound on
+    /// background backup cleanups and pool closing so an advisory restore lock
+    /// is never pinned indefinitely on a stalled database socket.
+    pub async fn shutdown_bounded(self, timeout: Duration) -> Result<(), PortError> {
+        self.start_shutdown_bounded(Some(timeout))
+            .await
+            .map_err(|error| internal_not_committed("canonical_shutdown_join", error.to_string()))?
+    }
+
+    async fn drain_shutdown_bounded(self, bound: Option<Duration>) -> Result<(), PortError> {
+        let deadline = bound.map(|limit| deadline_after(tokio::time::Instant::now(), limit));
         // Phase 1: Stop admission and drain writers, visibility gates, and backup-hold workers.
         let _draining = self.inner.yield_pg_writer();
         self.inner.live_visibility.close_and_drain().await;
@@ -1148,8 +1156,28 @@ impl CanonicalRuntime {
                 }
                 std::mem::take(&mut *tasks)
             };
+            let mut timed_out = false;
             for task in pending {
-                let _ = task.await;
+                match deadline {
+                    Some(ends) => {
+                        if tokio::time::timeout_at(ends, task).await.is_err() {
+                            tracing::warn!(
+                                "bounded canonical shutdown timed out waiting for backup cleanup"
+                            );
+                            timed_out = true;
+                            break;
+                        }
+                    }
+                    None => {
+                        let _ = task.await;
+                    }
+                }
+            }
+            if timed_out {
+                self.inner
+                    .backup_cleanups_closed
+                    .store(true, Ordering::SeqCst);
+                break;
             }
         }
 
@@ -1186,7 +1214,12 @@ impl CanonicalRuntime {
                     .expect("pg fast_read_conn mutex")
                     .take();
                 drop(cached_r);
-                pool.close().await;
+                match deadline {
+                    Some(ends) => {
+                        let _ = tokio::time::timeout_at(ends, pool.close()).await;
+                    }
+                    None => pool.close().await,
+                }
             }
         }
         // Drain any in-flight local CAS blocking operations (including startup

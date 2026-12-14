@@ -175,14 +175,9 @@ impl WorkDirectory {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
         fs::hard_link(self.path("backup.zip"), &self.destination).map_err(io_error)?;
-        File::open(parent)
-            .and_then(|dir| dir.sync_all())
-            .map_err(|err| {
-                codec::unknown_commit_non_idempotent(
-                    "backup_archive_publish",
-                    err.kind().to_string(),
-                )
-            })
+        crate::artifacts::sync_dir_path(parent).map_err(|err| {
+            codec::unknown_commit_non_idempotent("backup_archive_publish", err.kind().to_string())
+        })
     }
 }
 

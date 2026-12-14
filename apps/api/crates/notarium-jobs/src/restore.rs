@@ -316,7 +316,11 @@ async fn restore_local(
             clear_operational_rows(&work, &verified.report.installation)
         })
         .await?;
-        rebind_local(&stage, &journal, &keyring, &ctx).await?;
+        let mut rebind_ctx = ctx.clone();
+        rebind_ctx.budget.remaining = deadline.remaining();
+        rebind_local(&stage, &journal, &keyring, &rebind_ctx)
+            .await
+            .map_err(|err| pre_publication_error(err, deadline, &ctx.budget.cancellation))?;
         write_new(&stage.manifest(), &epoch_manifest(&journal.installation)?)?;
         if journal.existing.is_some() {
             write_new(&stage.restore_guard(), journal.digest.to_hex().as_bytes())?;
@@ -845,9 +849,7 @@ fn sync_database_files(stage: &DataRoot) -> Result<(), PortError> {
             return Err(invalid(ValidationReason::InvalidState));
         }
         drop(db);
-        File::open(path)
-            .and_then(|file| file.sync_all())
-            .map_err(io_error)?;
+        crate::artifacts::sync_file_path(&path).map_err(io_error)?;
     }
     sync_dir(&stage.root().join("v1"))
 }
@@ -1557,16 +1559,28 @@ fn private_dir(path: &Path) -> Result<(), PortError> {
     builder.create(path).map_err(io_error)
 }
 
-#[cfg(unix)]
-fn sync_dir(path: &Path) -> Result<(), PortError> {
-    File::open(path)
-        .and_then(|dir| dir.sync_all())
-        .map_err(io_error)
+fn pre_publication_error(
+    err: PortError,
+    deadline: MaintenanceDeadline,
+    cancellation: &notarium_core::ports::Cancellation,
+) -> PortError {
+    match err {
+        PortError::Cancelled(_) | PortError::DeadlineExceeded(_) => {
+            if cancellation.is_cancelled() {
+                codec::cancelled_not_committed(
+                    "local_restore",
+                    "restore stopped before publication",
+                )
+            } else {
+                deadline.expired()
+            }
+        }
+        other => other,
+    }
 }
 
-#[cfg(not(unix))]
-fn sync_dir(_path: &Path) -> Result<(), PortError> {
-    Ok(())
+fn sync_dir(path: &Path) -> Result<(), PortError> {
+    crate::artifacts::sync_dir_path(path).map_err(io_error)
 }
 
 mod cloud;

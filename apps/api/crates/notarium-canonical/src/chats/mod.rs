@@ -110,7 +110,6 @@ struct StoredChatThreadV1 {
     revision: RevisionId,
     #[serde(default)]
     updated_seq: SpaceSeq,
-    tainted: bool,
     taint_mask: u32,
     #[serde(default)]
     title: String,
@@ -1594,7 +1593,6 @@ async fn create_chat_impl(
                     head: ThreadEntrySeq::ZERO,
                     revision: rev_id.clone(),
                     updated_seq: seq,
-                    tainted,
                     taint_mask: caller_taint_bits,
                 };
                 let receipt = MutationReceiptToken::new(scope.clone(), seq)?;
@@ -1837,7 +1835,6 @@ async fn fork_chat_impl(
                     head: input.parent,
                     revision: new_rev.clone(),
                     updated_seq: seq,
-                    tainted: ever_tainted,
                     taint_mask: th_taint_mask,
                 };
                 item_ctx.record_delivery_taint(auth.clone(), fork_taint);

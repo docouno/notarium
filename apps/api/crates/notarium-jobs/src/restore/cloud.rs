@@ -1,6 +1,6 @@
 use std::{
     fs,
-    io::{BufReader, Read, Seek, SeekFrom, Write},
+    io::{Read, Seek, SeekFrom, Write},
     path::PathBuf,
     sync::Arc,
     time::Duration,
@@ -42,7 +42,10 @@ use crate::{
     BackupOptions,
     artifacts::{ScratchDirectory, child_dir},
     backup_format::{CasRecord, authenticated_payload, check_cas_record_bounds, invalid, io_error},
-    fsck::{FsckInput, SpaceCuts, TrackedRead, VerifiedArchive, finish_range_read, run_fsck},
+    fsck::{
+        FsckInput, SpaceCuts, VerifiedArchive, classify_zstd_decode_err, finish_range_read,
+        finish_tracked_zstd, open_tracked_zstd, run_fsck,
+    },
     import::check_cancelled,
     maintenance::{MaintenanceDeadline, read_source},
 };
@@ -76,6 +79,33 @@ fn remaining_budget(ctx: &MaintenanceContext, deadline: MaintenanceDeadline) -> 
         request: ctx.budget.request.clone(),
         cancellation: ctx.budget.cancellation.clone(),
         remaining: deadline.remaining(),
+    }
+}
+
+fn ctx_with_remaining(
+    ctx: &MaintenanceContext,
+    deadline: MaintenanceDeadline,
+) -> MaintenanceContext {
+    MaintenanceContext {
+        authority: ctx.authority.clone(),
+        budget: remaining_budget(ctx, deadline),
+    }
+}
+
+fn pre_publication_error(
+    err: PortError,
+    deadline: MaintenanceDeadline,
+    cancellation: &Cancellation,
+) -> PortError {
+    match err {
+        PortError::Cancelled(_) | PortError::DeadlineExceeded(_) => {
+            if cancellation.is_cancelled() {
+                restore_cancelled()
+            } else {
+                deadline.expired()
+            }
+        }
+        other => other,
     }
 }
 
@@ -116,7 +146,7 @@ pub(super) async fn restore(
     // Keep `database` (and `CLOUD_RESTORE_LOCK`) alive while cooperative
     // cancellation drains `ControlStore`, `CanonicalRuntime`, and live `fsck`,
     // then close the session cleanly before returning.
-    let result = restore_locked(
+    let result = Box::pin(restore_locked(
         &mut database,
         options_pg,
         ctx,
@@ -124,7 +154,7 @@ pub(super) async fn restore(
         archive,
         options,
         deadline,
-    )
+    ))
     .await;
     let _ = tokio::time::timeout(Duration::from_millis(250), database.close()).await;
     result
@@ -178,11 +208,13 @@ async fn restore_locked(
             &ctx.authority,
             &control_budget,
         )
-        .await?;
+        .await
+        .map_err(|err| pre_publication_error(err, deadline, &cancellation))?;
         let recover = async {
             check_cancelled(&cancellation)?;
             if !gate.canonical_loaded {
-                restore_control_rows(database, &control, &ctx, &archive).await?;
+                let control_ctx = ctx_with_remaining(&ctx, deadline);
+                restore_control_rows(database, &control, &control_ctx, &archive).await?;
                 let s3 = Arc::new(
                     cancellable(
                         &cancellation,
@@ -190,24 +222,26 @@ async fn restore_locked(
                     )
                     .await?,
                 );
+                let canonical_ctx = ctx_with_remaining(&ctx, deadline);
                 restore_canonical_rows(
                     database,
                     &gate,
                     &s3,
                     &target.scratch,
-                    &ctx,
+                    &canonical_ctx,
                     &archive,
                     &options,
                 )
                 .await?;
             }
-            rotate(
+            Box::pin(rotate(
                 database, &control, &ctx, &target, &archive, &gate, options, deadline,
-            )
+            ))
             .await
         }
-        .await;
-        control.close().await;
+        .await
+        .map_err(|err| pre_publication_error(err, deadline, &cancellation));
+        control.close_bounded(Duration::from_millis(500)).await;
         recover?;
         deadline.check(&ctx.budget.cancellation)?;
         let remaining_ms = deadline.remaining().as_millis().clamp(1, i32::MAX as u128) as i32;
@@ -696,21 +730,7 @@ fn stage_verified_multipart_blob(
         .map_err(|_| invalid(ValidationReason::BudgetExceeded))?;
     stage_file.set_len(0).map_err(io_error)?;
     stage_file.seek(SeekFrom::Start(0)).map_err(io_error)?;
-    let tracked = TrackedRead::new(blob);
-    let mut input =
-        zstd::stream::read::Decoder::with_buffer(BufReader::with_capacity(64 * 1024, tracked))
-            .map_err(io_error)?
-            .single_frame();
-    input.window_log_max(23).map_err(io_error)?;
-
-    let classify_decode_err = |io_err: Option<std::io::ErrorKind>| -> Result<(), PortError> {
-        check_cancelled(cancel)?;
-        if let Some(kind) = io_err {
-            Err(io_error(kind.into()))
-        } else {
-            Err(invalid(ValidationReason::InvalidDigest))
-        }
-    };
+    let mut input = open_tracked_zstd(blob)?;
 
     let mut remaining = record.raw;
     let mut hash = blake3::Hasher::new();
@@ -721,7 +741,10 @@ fn stage_verified_multipart_blob(
         let size = remaining.min(S3_MAX_RAW_CHUNK_BYTES as u64) as usize;
         buffer.resize(size, 0);
         if input.read_exact(buffer).is_err() {
-            classify_decode_err(input.get_ref().get_ref().io_err())?;
+            return Err(classify_zstd_decode_err(
+                input.get_ref().get_ref().io_err(),
+                cancel,
+            ));
         }
         hash.update(buffer);
         remaining -= size as u64;
@@ -730,15 +753,8 @@ fn stage_verified_multipart_blob(
         stage_file.write_all(&encoded).map_err(io_error)?;
         parts_meta.push((part_index, size as u64, part_blake3, encoded.len()));
     }
-    match input.read(&mut [0]) {
-        Ok(0) => {}
-        Ok(_) => return Err(invalid(ValidationReason::InvalidDigest)),
-        Err(_) => classify_decode_err(input.get_ref().get_ref().io_err())?,
-    }
-    let mut buffered = input.finish();
-    if buffered.stream_position().map_err(io_error)? != record.compressed
-        || hash.finalize().as_bytes() != record.digest.as_bytes()
-    {
+    finish_tracked_zstd(input, record.compressed, cancel)?;
+    if hash.finalize().as_bytes() != record.digest.as_bytes() {
         return Err(invalid(ValidationReason::InvalidDigest));
     }
 
@@ -1178,7 +1194,7 @@ async fn rotate(
                 return Err(invalid(ValidationReason::HistoryIncarnationMismatch));
             }
             let rotated = store
-                .restore_cursors(ctx.clone(), gate.histories.clone())
+                .restore_cursors(ctx_with_remaining(ctx, deadline), gate.histories.clone())
                 .await;
             if rotated.is_err() {
                 let already_rotated = !cancellation.is_cancelled()
@@ -1194,7 +1210,7 @@ async fn rotate(
         let keyring = Keyring::open(
             control.clone(),
             KeyringLocation::External(target.external_keyring.clone()),
-            ctx.budget.clone(),
+            remaining_budget(ctx, deadline),
         )
         .await?;
         let backup = ControlBackup::new(
@@ -1204,7 +1220,7 @@ async fn rotate(
             BackupConfig::default(),
         )?;
         backup
-            .restore_cursors(ctx.clone(), gate.histories.clone())
+            .restore_cursors(ctx_with_remaining(ctx, deadline), gate.histories.clone())
             .await?;
         if gate.reopened {
             // Control can commit before the canonical transaction rolls back.
@@ -1212,7 +1228,7 @@ async fn rotate(
             let live = Box::pin(run_fsck(
                 MaintenanceContext {
                     authority: ServiceAuthority::admit(ServicePurpose::Fsck),
-                    budget: ctx.budget.clone(),
+                    budget: remaining_budget(ctx, deadline),
                 },
                 FsckInput::Live {
                     canonical: &store,
@@ -1244,7 +1260,7 @@ async fn rotate(
     }
     .await;
     drop(store);
-    let shutdown = runtime.shutdown().await;
+    let shutdown = runtime.shutdown_bounded(Duration::from_millis(500)).await;
     result?;
     shutdown?;
     cancellable(

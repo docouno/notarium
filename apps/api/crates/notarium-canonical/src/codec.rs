@@ -101,10 +101,14 @@ pub fn unavailable_retryable(tag: &str, detail: impl AsRef<str>, after: Duration
     PortError::Unavailable(failure)
 }
 
-pub fn cancelled_not_committed(tag: &str, detail: impl AsRef<str>) -> PortError {
+pub(crate) fn cancelled_with_effect(
+    tag: &str,
+    detail: impl AsRef<str>,
+    effect: CommitEffect,
+) -> PortError {
     let failure = OperationalFailure::new(
         diagnostic_digest(tag, detail.as_ref()),
-        CommitEffect::NotCommitted,
+        effect,
         RetryAdvice::Never,
         false,
     )
@@ -112,15 +116,27 @@ pub fn cancelled_not_committed(tag: &str, detail: impl AsRef<str>) -> PortError 
     PortError::Cancelled(failure)
 }
 
-pub fn deadline_not_committed(tag: &str, detail: impl AsRef<str>) -> PortError {
+pub fn cancelled_not_committed(tag: &str, detail: impl AsRef<str>) -> PortError {
+    cancelled_with_effect(tag, detail, CommitEffect::NotCommitted)
+}
+
+pub(crate) fn deadline_with_effect(
+    tag: &str,
+    detail: impl AsRef<str>,
+    effect: CommitEffect,
+) -> PortError {
     let failure = OperationalFailure::new(
         diagnostic_digest(tag, detail.as_ref()),
-        CommitEffect::NotCommitted,
+        effect,
         RetryAdvice::Never,
         false,
     )
     .expect("non-idempotent deadline");
     PortError::DeadlineExceeded(failure)
+}
+
+pub fn deadline_not_committed(tag: &str, detail: impl AsRef<str>) -> PortError {
+    deadline_with_effect(tag, detail, CommitEffect::NotCommitted)
 }
 
 pub fn unknown_commit_outcome(tag: &str, detail: impl AsRef<str>) -> PortError {

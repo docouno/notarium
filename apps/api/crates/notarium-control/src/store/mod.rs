@@ -409,7 +409,7 @@ impl ControlStore {
     ) -> Result<Self, PortError> {
         let restore_ends = restore_budget
             .as_ref()
-            .map(|budget| tokio::time::Instant::now() + budget.remaining);
+            .map(|budget| deadline_after(tokio::time::Instant::now(), budget.remaining));
         let restore_ctx = restore_budget
             .as_ref()
             .zip(restore_ends)
@@ -638,16 +638,8 @@ impl ControlStore {
                 .await
             }
             .await;
-            let closed = if restoring {
-                tokio::time::timeout(Duration::from_millis(250), connection.close())
-                    .await
-                    .map_err(|_| {
-                        unavailable("control PostgreSQL migration close", CommitEffect::Unknown)
-                    })
-                    .and_then(|res| res.map_err(database))
-            } else {
-                connection.close().await.map_err(database)
-            };
+            let closed =
+                close_pg_conn(connection, restoring, "control PostgreSQL migration close").await;
             migration?;
             closed
         }
@@ -685,16 +677,7 @@ impl ControlStore {
         } else {
             Ok(())
         };
-        let closed = if restoring {
-            tokio::time::timeout(Duration::from_millis(250), fence.close())
-                .await
-                .map_err(|_| {
-                    unavailable("control PostgreSQL bootstrap close", CommitEffect::Unknown)
-                })
-                .and_then(|res| res.map_err(database))
-        } else {
-            fence.close().await.map_err(database)
-        };
+        let closed = close_pg_conn(fence, restoring, "control PostgreSQL bootstrap close").await;
         migrated?;
         unlocked?;
         closed
@@ -719,6 +702,24 @@ impl ControlStore {
             Backend::Postgres { pool, read_pool } => {
                 read_pool.close().await;
                 pool.close().await;
+            }
+        }
+    }
+
+    /// Close PostgreSQL pools with an upper bound so cloud restore teardown
+    /// cannot pin `CLOUD_RESTORE_LOCK` indefinitely on a stalled socket.
+    pub async fn close_bounded(self, timeout: Duration) {
+        match self.backend {
+            Backend::Sqlite {
+                pool, read_pool, ..
+            } => {
+                read_pool.close().await;
+                pool.close().await;
+            }
+            Backend::Postgres { pool, read_pool } => {
+                let ends = deadline_after(tokio::time::Instant::now(), timeout);
+                let _ = tokio::time::timeout_at(ends, read_pool.close()).await;
+                let _ = tokio::time::timeout_at(ends, pool.close()).await;
             }
         }
     }
@@ -1315,6 +1316,12 @@ impl WriteTransaction {
     }
 }
 
+fn deadline_after(now: tokio::time::Instant, duration: Duration) -> tokio::time::Instant {
+    now.checked_add(duration)
+        .filter(|at| at.checked_add(Duration::from_millis(1)).is_some())
+        .unwrap_or_else(|| tokio::time::sleep(duration).deadline())
+}
+
 fn restore_remaining(
     ctx: (&Cancellation, tokio::time::Instant),
     label: &'static str,
@@ -1345,6 +1352,21 @@ async fn bounded_restore_step<T, F: std::future::Future<Output = Result<T, PortE
         () = cancel.cancelled() => Err(cancelled(label, effect)),
         () = tokio::time::sleep_until(ends) => Err(deadline_exceeded(label, effect)),
         res = fut => res,
+    }
+}
+
+async fn close_pg_conn(
+    conn: sqlx::pool::PoolConnection<sqlx::Postgres>,
+    bounded: bool,
+    label: &'static str,
+) -> Result<(), PortError> {
+    if bounded {
+        tokio::time::timeout(Duration::from_millis(250), conn.close())
+            .await
+            .map_err(|_| unavailable(label, CommitEffect::Unknown))
+            .and_then(|res| res.map_err(database))
+    } else {
+        conn.close().await.map_err(database)
     }
 }
 

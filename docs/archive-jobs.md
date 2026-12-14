@@ -149,8 +149,10 @@ leave the file contents unchanged. Trashing the current
 schema carrier preserves the installed schema. Purging the carrier clears its
 descriptor and invalidates exports that captured it.
 An encrypted note requires explicit ciphertext opt-in. Exports use an owned CAS
-hold and bounded buffers. The ZIP worker starts before the first CAS read, so
-waiting for a worker slot does not consume the transfer budget.
+hold and bounded buffers. The runner opens `export.zip` before the first CAS
+read, then awaits chunks asynchronously and writes bounded non-blocking ZIP
+slices on the blocking pool so blocking permits are never held across S3 or CAS
+I/O latency.
 The runner limits blob transfer separately from SQL. A Cloud export reserves
 the expected compressed frame size before reading a part, so a frame just
 over 4 MiB fits alongside the decoder and output buffers. The 8 MiB limit

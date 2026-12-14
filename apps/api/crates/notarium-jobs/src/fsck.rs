@@ -1317,20 +1317,7 @@ fn note_archived_parts(
     let compressed = data
         .view(record.offset, record.compressed)
         .map_err(|_| invalid(ValidationReason::InvalidDigest))?;
-    let tracked = TrackedRead::new(compressed);
-    let mut decoder =
-        zstd::stream::read::Decoder::with_buffer(BufReader::with_capacity(64 * 1024, tracked))
-            .map_err(io_error)?
-            .single_frame();
-    decoder.window_log_max(23).map_err(io_error)?;
-    let classify_decode_err = |io_err: Option<io::ErrorKind>| -> Result<(), PortError> {
-        check_cancelled(&budget.cancellation)?;
-        if let Some(kind) = io_err {
-            Err(io_error(kind.into()))
-        } else {
-            Err(invalid(ValidationReason::InvalidDigest))
-        }
-    };
+    let mut decoder = open_tracked_zstd(compressed)?;
     let mut left = record.raw;
     for part in 0..record.raw.div_ceil(CHUNK) {
         let size = left.min(CHUNK);
@@ -1342,8 +1329,10 @@ fn note_archived_parts(
         ) {
             Ok(actual) => actual,
             Err(PortError::Internal(_)) => {
-                classify_decode_err(decoder.get_ref().get_ref().io_err())?;
-                unreachable!("classify_decode_err always returns Err");
+                return Err(classify_zstd_decode_err(
+                    decoder.get_ref().get_ref().io_err(),
+                    &budget.cancellation,
+                ));
             }
             Err(err) => return Err(err),
         };
@@ -1360,16 +1349,7 @@ fn note_archived_parts(
         );
         left -= size;
     }
-    match decoder.read(&mut [0]) {
-        Ok(0) => {}
-        Ok(_) => return Err(invalid(ValidationReason::InvalidDigest)),
-        Err(_) => classify_decode_err(decoder.get_ref().get_ref().io_err())?,
-    }
-    let mut buffered = decoder.finish();
-    if buffered.stream_position().map_err(io_error)? != record.compressed {
-        return Err(invalid(ValidationReason::InvalidDigest));
-    }
-    Ok(())
+    finish_tracked_zstd(decoder, record.compressed, &budget.cancellation)
 }
 
 const CAS_INDEX_PREFETCH_RECORDS: u64 = 1024;
@@ -1659,6 +1639,57 @@ impl<R: Seek> Seek for TrackedRead<R> {
     }
 }
 
+pub(crate) type TrackedZstdDecoder<R> =
+    zstd::stream::read::Decoder<'static, BufReader<TrackedRead<R>>>;
+
+pub(crate) fn open_tracked_zstd<R: Read + Seek>(
+    input: R,
+) -> Result<TrackedZstdDecoder<R>, PortError> {
+    let tracked = TrackedRead::new(input);
+    let mut decoder =
+        zstd::stream::read::Decoder::with_buffer(BufReader::with_capacity(64 * 1024, tracked))
+            .map_err(io_error)?
+            .single_frame();
+    decoder.window_log_max(23).map_err(io_error)?;
+    Ok(decoder)
+}
+
+pub(crate) fn classify_zstd_decode_err(
+    io_err: Option<io::ErrorKind>,
+    cancellation: &Cancellation,
+) -> PortError {
+    if let Err(cancelled) = check_cancelled(cancellation) {
+        return cancelled;
+    }
+    if let Some(kind) = io_err {
+        io_error(kind.into())
+    } else {
+        invalid(ValidationReason::InvalidDigest)
+    }
+}
+
+pub(crate) fn finish_tracked_zstd<R: Read + Seek>(
+    mut decoder: TrackedZstdDecoder<R>,
+    expected_compressed: u64,
+    cancellation: &Cancellation,
+) -> Result<(), PortError> {
+    match decoder.read(&mut [0]) {
+        Ok(0) => {}
+        Ok(_) => return Err(invalid(ValidationReason::InvalidDigest)),
+        Err(_) => {
+            return Err(classify_zstd_decode_err(
+                decoder.get_ref().get_ref().io_err(),
+                cancellation,
+            ));
+        }
+    }
+    let mut buffered = decoder.finish();
+    if buffered.stream_position().map_err(io_error)? != expected_compressed {
+        return Err(invalid(ValidationReason::InvalidDigest));
+    }
+    Ok(())
+}
+
 pub(crate) fn verify_frame(
     input: impl Read + Seek,
     record: &CasRecord,
@@ -1666,12 +1697,7 @@ pub(crate) fn verify_frame(
     cancellation: &Cancellation,
 ) -> Result<(), PortError> {
     chat.check_size(record.raw)?;
-    let tracked = TrackedRead::new(input);
-    let mut decoder =
-        zstd::stream::read::Decoder::with_buffer(BufReader::with_capacity(64 * 1024, tracked))
-            .map_err(io_error)?
-            .single_frame();
-    decoder.window_log_max(23).map_err(io_error)?;
+    let mut decoder = open_tracked_zstd(input)?;
     let mut body = Vec::with_capacity(if chat == ChatCheck::Skip {
         0
     } else {
@@ -1682,22 +1708,18 @@ pub(crate) fn verify_frame(
     } else {
         copy_hash(&mut decoder, &mut body, record.raw, cancellation)
     };
-    let mut buffered = decoder.finish();
     let raw = match decode {
         Ok(raw) => raw,
         Err(PortError::Internal(_)) => {
-            check_cancelled(cancellation)?;
-            if let Some(kind) = buffered.get_ref().io_err {
-                return Err(io_error(kind.into()));
-            }
-            return Err(invalid(ValidationReason::InvalidDigest));
+            return Err(classify_zstd_decode_err(
+                decoder.get_ref().get_ref().io_err(),
+                cancellation,
+            ));
         }
         Err(err) => return Err(err),
     };
-    if raw.bytes != record.raw
-        || raw.digest != record.digest
-        || buffered.stream_position().map_err(io_error)? != record.compressed
-    {
+    finish_tracked_zstd(decoder, record.compressed, cancellation)?;
+    if raw.bytes != record.raw || raw.digest != record.digest {
         return Err(invalid(ValidationReason::InvalidDigest));
     }
     chat.verify(&body)

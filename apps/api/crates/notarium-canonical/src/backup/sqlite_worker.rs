@@ -587,6 +587,11 @@ fn run_sqlite_spool_on_owner_thread(
                 Err(rusqlite::Error::SqliteFailure(err, _))
                     if err.code == rusqlite::ErrorCode::OperationInterrupted =>
                 {
+                    if !cancel_flag.load(Ordering::Acquire) && wal_pin.is_aborted_by_coordinator() {
+                        return Err(
+                            DomainError::validation(ValidationReason::BudgetExceeded).into()
+                        );
+                    }
                     return Err(cancelled_not_committed(
                         "sqlite_backup_interrupted",
                         "SQLite backup interrupted",

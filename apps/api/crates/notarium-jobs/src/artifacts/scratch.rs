@@ -196,6 +196,29 @@ impl ScratchDirectory {
         open_file(self.dir()?, name)
     }
 
+    /// Flush a writable scratch file before sealing or linking. Windows
+    /// requires `GENERIC_WRITE` for `FlushFileBuffers` (`sync_all`).
+    pub(super) fn sync_file(&self, name: &'static str) -> Result<(), PortError> {
+        let dir = self.dir()?;
+        if !dir.symlink_metadata(name).map_err(storage_io)?.is_file() {
+            return Err(invalid(ValidationReason::InvalidAuthority));
+        }
+        let mut options = OpenOptions::new();
+        options.read(true).follow(FollowSymlinks::No);
+        #[cfg(not(unix))]
+        options.write(true);
+        let file = dir.open_with(name, &options).map_err(storage_io)?;
+        let metadata = file.metadata().map_err(storage_io)?;
+        if !metadata.is_file() {
+            return Err(invalid(ValidationReason::InvalidAuthority));
+        }
+        #[cfg(unix)]
+        if metadata.permissions().mode() & 0o077 != 0 {
+            return Err(invalid(ValidationReason::InvalidAuthority));
+        }
+        file.into_std().sync_all().map_err(storage_io)
+    }
+
     pub(super) fn remove(mut self) {
         self.remove_mut();
     }
@@ -288,6 +311,24 @@ pub(super) fn sync_dir(dir: &Dir) -> std::io::Result<()> {
 #[cfg(not(unix))]
 pub(super) fn sync_dir(_dir: &Dir) -> std::io::Result<()> {
     Ok(())
+}
+
+#[cfg(unix)]
+pub(crate) fn sync_dir_path(path: &std::path::Path) -> std::io::Result<()> {
+    fs::File::open(path)?.sync_all()
+}
+
+#[cfg(not(unix))]
+pub(crate) fn sync_dir_path(_path: &std::path::Path) -> std::io::Result<()> {
+    Ok(())
+}
+
+pub(crate) fn sync_file_path(path: &std::path::Path) -> std::io::Result<()> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(not(unix))]
+    options.write(true);
+    options.open(path)?.sync_all()
 }
 
 pub(crate) fn child_dir(parent: &Dir, name: &str, private: bool) -> Result<Dir, PortError> {

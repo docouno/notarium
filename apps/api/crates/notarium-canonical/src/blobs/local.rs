@@ -147,8 +147,14 @@ impl PinnedDir {
             dir: Dir::from_std_file(file.into_std()),
         })
     }
+    #[cfg(unix)]
     fn sync(&self) -> io::Result<()> {
         self.dir.try_clone()?.into_std_file().sync_all()
+    }
+
+    #[cfg(not(unix))]
+    fn sync(&self) -> io::Result<()> {
+        Ok(())
     }
 }
 
