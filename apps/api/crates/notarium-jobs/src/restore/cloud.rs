@@ -403,19 +403,33 @@ async fn restore_control_rows(
             return Err(invalid(ValidationReason::InvalidState));
         }
     } else {
-        // Match Control's `TargetImport::append` byte ceiling so coalesced
-        // batches never exceed `TargetImport::MAX_BATCH_BYTES`, and bound
-        // in-flight channel memory when large Control rows are present.
+        // Pre-assemble batches on the parser worker bounded by row count and
+        // `TargetImport::MAX_BATCH_BYTES` over a two-slot channel so large
+        // Control rows stay tightly capped in flight while small rows coalesce
+        // up to the full batch size.
         const CONTROL_IMPORT_MAX_BATCH_ROWS: usize = 64;
-        const CONTROL_IMPORT_CHANNEL_ROWS: usize = 16;
+        const CONTROL_IMPORT_CHANNEL_BATCHES: usize = 2;
         let max_batch_bytes = notarium_control::store::TargetImport::MAX_BATCH_BYTES;
         let input = authenticated_payload(archive.control()?, archive.manifest.control);
-        let (send, mut rows) = mpsc::channel::<(TargetRecord, usize)>(CONTROL_IMPORT_CHANNEL_ROWS);
+        let (send, mut batches) =
+            mpsc::channel::<Vec<TargetRecord>>(CONTROL_IMPORT_CHANNEL_BATCHES);
         let cancellation = &ctx.budget.cancellation;
+        let parser_cancel = cancellation.clone();
         let parsing = read_source(cancellation, move || {
             let mut decoder =
                 SpoolReader::open(std::io::BufReader::with_capacity(128 * 1024, input))?;
+            let send_batch = |batch: Vec<TargetRecord>| {
+                send.blocking_send(batch).map_err(|_| {
+                    codec::cancelled_not_committed(
+                        "cloud_restore_control",
+                        "restore receiver closed",
+                    )
+                })
+            };
+            let mut batch = Vec::with_capacity(CONTROL_IMPORT_MAX_BATCH_ROWS);
+            let mut batch_bytes = 0usize;
             while let Some(mut record) = decoder.next_record()? {
+                check_cancelled(&parser_cancel)?;
                 if let TargetRecord::V1StorageEpoch {
                     state,
                     receipt_json,
@@ -428,45 +442,30 @@ async fn restore_control_rows(
                     *receipt_sha256 = None;
                 }
                 let encoded_bytes = record.encoded_size()?;
-                send.blocking_send((record, encoded_bytes)).map_err(|_| {
-                    codec::cancelled_not_committed(
-                        "cloud_restore_control",
-                        "restore receiver closed",
-                    )
-                })?;
+                if !batch.is_empty()
+                    && (batch.len() >= CONTROL_IMPORT_MAX_BATCH_ROWS
+                        || batch_bytes.saturating_add(encoded_bytes) > max_batch_bytes)
+                {
+                    send_batch(std::mem::take(&mut batch))?;
+                    batch_bytes = 0;
+                }
+                batch_bytes = batch_bytes.saturating_add(encoded_bytes);
+                batch.push(record);
+                if batch.len() >= CONTROL_IMPORT_MAX_BATCH_ROWS || batch_bytes >= max_batch_bytes {
+                    send_batch(std::mem::take(&mut batch))?;
+                    batch_bytes = 0;
+                }
+            }
+            if !batch.is_empty() {
+                send_batch(batch)?;
             }
             Ok(())
         });
         let mut transaction = control.begin_target_import(ctx.clone()).await?;
         let writing = async {
-            let mut batch = Vec::with_capacity(CONTROL_IMPORT_MAX_BATCH_ROWS);
-            let mut pending: Option<(TargetRecord, usize)> = None;
-            loop {
-                let first = match pending.take() {
-                    Some(item) => item,
-                    None => match rows.recv().await {
-                        Some(item) => item,
-                        None => break,
-                    },
-                };
+            while let Some(batch) = batches.recv().await {
                 check_cancelled(cancellation)?;
-                let (record, mut batch_bytes) = first;
-                batch.push(record);
-                while batch.len() < CONTROL_IMPORT_MAX_BATCH_ROWS {
-                    match rows.try_recv() {
-                        Ok((next, next_bytes)) => {
-                            if batch_bytes.saturating_add(next_bytes) > max_batch_bytes {
-                                pending = Some((next, next_bytes));
-                                break;
-                            }
-                            batch_bytes = batch_bytes.saturating_add(next_bytes);
-                            batch.push(next);
-                        }
-                        Err(_) => break,
-                    }
-                }
                 transaction.append(&batch).await?;
-                batch.clear();
             }
             Ok::<_, PortError>(())
         };

@@ -870,8 +870,7 @@ pub(super) async fn stream_postgres_spool_v1(
     let (total_bytes, whole_digest) = match stream_res {
         Ok(complete) => complete,
         Err(error) => {
-            spool_writer.abort_and_wait().await;
-            let _ = pg.cancel_and_close().await;
+            let ((), _) = tokio::join!(spool_writer.abort_and_wait(), pg.cancel_and_close());
             return Err(error);
         }
     };

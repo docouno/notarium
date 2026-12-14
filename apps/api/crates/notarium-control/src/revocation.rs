@@ -205,6 +205,7 @@ struct Entry {
     selectors: BTreeMap<RevocationSelector, AuthorityVersion>,
     cancellation: Cancellation,
     revoked: bool,
+    authority_lost: bool,
 }
 
 struct RegistryLease {
@@ -338,8 +339,11 @@ impl CancellationRegistry {
             state.authority_lost = true;
             state
                 .entries
-                .values()
-                .map(|entry| entry.cancellation.clone())
+                .values_mut()
+                .map(|entry| {
+                    entry.authority_lost = true;
+                    entry.cancellation.clone()
+                })
                 .collect::<Vec<_>>()
         };
         for cancellation in cancellations {
@@ -429,6 +433,7 @@ impl CancellationRegistry {
                         selectors: deduped,
                         cancellation: cancellation.clone(),
                         revoked: false,
+                        authority_lost: false,
                     },
                 );
                 Some(Box::new(RegistryLease {
@@ -505,12 +510,11 @@ impl RevocationLease for RegistryLease {
         {
             let state = self.inner.lock();
             state.ensure_open()?;
-            if state
-                .entries
-                .get(&self.id)
-                .is_none_or(|entry| entry.revoked)
-            {
-                return Err(revocation_cancelled());
+            match state.entries.get(&self.id) {
+                None => return Err(revocation_cancelled()),
+                Some(entry) if entry.revoked => return Err(revocation_cancelled()),
+                Some(entry) if entry.authority_lost => return Err(revocation_unavailable()),
+                Some(_) => {}
             }
         }
         if self.cancellation.is_cancelled() {
@@ -1491,6 +1495,7 @@ mod tests {
     async fn authority_loss_cancels_active_leases_and_recovers_when_healthy() {
         let registry = CancellationRegistry::new();
         let principal = RevocationSelector::Principal(PrincipalId::from_bytes([21; 16]));
+        let revoked_principal = RevocationSelector::Principal(PrincipalId::from_bytes([22; 16]));
         let cancel = Cancellation::default();
         let lease = registry
             .register(
@@ -1500,7 +1505,16 @@ mod tests {
             )
             .await
             .unwrap();
+        let revoked_during_outage = registry
+            .register(
+                ctx(11),
+                vec![VersionedSelector::new(revoked_principal.clone(), 1)],
+                Cancellation::default(),
+            )
+            .await
+            .unwrap();
         assert!(lease.check().is_ok());
+        assert!(revoked_during_outage.check().is_ok());
 
         registry.mark_authority_lost();
         assert!(cancel.is_cancelled());
@@ -1516,7 +1530,21 @@ mod tests {
             Err(PortError::Unavailable(_))
         ));
 
+        // Catch-up delivers a real revocation for the second lease during the outage.
+        registry
+            .apply_local_revocation(&revoked_principal, 2)
+            .unwrap();
+
         registry.mark_authority_healthy();
+        // Pre-outage leases invalidated solely by transient authority loss must
+        // keep reporting Unavailable (never Cancelled / AuthenticationFailed).
+        assert!(matches!(lease.check(), Err(PortError::Unavailable(_))));
+        // A lease genuinely revoked during the outage still reports Cancelled.
+        assert!(matches!(
+            revoked_during_outage.check(),
+            Err(PortError::Cancelled(_))
+        ));
+
         let recovered = registry
             .register(
                 ctx(3),
