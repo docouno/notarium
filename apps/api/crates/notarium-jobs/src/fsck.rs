@@ -185,14 +185,19 @@ pub(crate) fn verify_archive(
 ) -> Result<VerifiedArchive, PortError> {
     check_cancelled(&budget.cancellation)?;
     let source = input.source.with_cancellation(budget.cancellation.clone());
-    let (mut zip, spans) = open_zip(
+    let opened = open_zip(
         source.clone(),
         ZipLimits {
             bytes: options.max_archive_bytes,
             metadata_bytes: MANIFEST_LIMIT as u64,
             entries: ZIP_NAMES.len(),
         },
-    )?;
+    );
+    check_cancelled(&budget.cancellation)?;
+    if let Some(kind) = source.source_error() {
+        return Err(io_error(kind.into()));
+    }
+    let (mut zip, spans) = opened?;
     if zip.len() != ZIP_NAMES.len() || !zip.comment().is_empty() {
         return Err(invalid(ValidationReason::InvalidArchive));
     }
@@ -978,6 +983,36 @@ pub(crate) fn canary_identity(key: &KeyCanary) -> (&str, u64, bool, ContentDiges
     )
 }
 
+pub(crate) fn verify_postgres_schema_meta_row(
+    row: &[PostgresSpoolValue],
+    expected_installation: &InstallationId,
+    schema_version: &mut u32,
+) -> Result<(), PortError> {
+    use PostgresSpoolValue::{Bytes, Int, Text};
+    let [
+        Int(1),
+        Int(version),
+        Int(epoch),
+        Text(installation),
+        Text(state),
+        Bytes(checksum),
+        ..,
+    ] = row
+    else {
+        return Err(invalid(ValidationReason::InvalidState));
+    };
+    if *schema_version != 0
+        || *epoch != i64::from(SUPPORTED_V1_EPOCH)
+        || installation != expected_installation.as_str()
+        || state != "ready"
+    {
+        return Err(invalid(ValidationReason::InvalidState));
+    }
+    *schema_version =
+        u32::try_from(*version).map_err(|_| invalid(ValidationReason::InvalidState))?;
+    verify_schema_witness(*schema_version, checksum)
+}
+
 pub(crate) fn verify_postgres_space_row(
     table: &str,
     row: &[PostgresSpoolValue],
@@ -1045,28 +1080,12 @@ fn verify_canonical_spool(
             check_cancelled(&budget.cancellation)?;
             checks.check(table, row, None)?;
             match (table.name, row) {
-                (
-                    "schema_meta",
-                    [
-                        Int(1),
-                        Int(version),
-                        Int(epoch),
-                        Text(installation),
-                        Text(state),
-                        Bytes(checksum),
-                        ..,
-                    ],
-                ) => {
-                    if schema_version != 0
-                        || *epoch != i64::from(SUPPORTED_V1_EPOCH)
-                        || installation != manifest.installation.as_str()
-                        || state != "ready"
-                    {
-                        return Err(invalid(ValidationReason::InvalidState));
-                    }
-                    schema_version = u32::try_from(*version)
-                        .map_err(|_| invalid(ValidationReason::InvalidState))?;
-                    verify_schema_witness(schema_version, checksum)?;
+                ("schema_meta", row) => {
+                    verify_postgres_schema_meta_row(
+                        row,
+                        &manifest.installation,
+                        &mut schema_version,
+                    )?;
                 }
                 ("revisions", _) => revisions += 1,
                 ("blob_catalog", [Text(space), Bytes(digest), Int(raw), _, Int(refs), ..]) => {

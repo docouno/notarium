@@ -212,17 +212,20 @@ pub(crate) async fn open_and_bootstrap_postgres(
         if !acquired {
             return Err(DomainError::MigrationInProgress.into());
         }
-        // A lost journal table must not allow fresh canonical migrations
-        // in a database whose Control restore may already have committed.
-        let (reserved, journal): (bool, bool) = sqlx::query_as(
+        // A lost journal table or an interrupted restore prior to `v1_control` /
+        // `v1_canonical` bootstrap must report `MigrationInProgress` instead of
+        // allowing fresh migrations or failing with missing-relation errors.
+        let (reserved, ready_tables): (bool, bool) = sqlx::query_as(
             "SELECT to_regnamespace('notarium_restore') IS NOT NULL,
-                    to_regclass('notarium_restore.readiness') IS NOT NULL",
+                    to_regclass('notarium_restore.readiness') IS NOT NULL
+                      AND to_regclass('v1_control.v1_storage_epoch') IS NOT NULL
+                      AND to_regclass('v1_canonical.schema_meta') IS NOT NULL",
         )
         .fetch_one(&mut bootstrap_conn)
         .await
         .map_err(|err| internal_not_committed("pg_restore_gate", err.to_string()))?;
         if reserved {
-            if !journal || validated_schema != CLOUD_CANONICAL_SCHEMA {
+            if !ready_tables || validated_schema != CLOUD_CANONICAL_SCHEMA {
                 return Err(DomainError::MigrationInProgress.into());
             }
             let ready: Option<(String, Vec<u8>)> = sqlx::query_as(

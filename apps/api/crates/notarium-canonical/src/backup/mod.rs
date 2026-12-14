@@ -31,6 +31,8 @@ use participant::open_cas_hold;
 use participant::{
     CanonicalBackupSnapshot, CanonicalPausedBackup, CanonicalPreparedBackup, CapturedSpool,
 };
+#[cfg(any(test, feature = "test-support"))]
+pub use pg_spool::scan_postgres_spool_v1;
 use pg_spool::{
     PG_BACKUP_BARRIER_SQL, PgPreparedSource, open_backup_connection, pin_and_read_pg_witness,
     read_postgres_spool, rollback_backup_connection, stream_postgres_spool_v1,
@@ -38,7 +40,7 @@ use pg_spool::{
 };
 pub use pg_spool::{
     chat_reference_occurrences, decode_postgres_spool_v1, decode_postgres_spool_v1_bounded,
-    scan_postgres_spool_v1, scan_postgres_spool_v1_with_checkpoints, verify_schema_witness,
+    scan_postgres_spool_v1_with_checkpoints, verify_schema_witness,
 };
 use sql::{
     acquire_owned_hold, apply_restore_cursor_tx, delete_backup_hold_rows,

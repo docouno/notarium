@@ -82,7 +82,12 @@ impl PgArchiveAuthority {
 
 impl RevocationLease for ArchiveLease {
     fn check(&self) -> Result<(), PortError> {
-        self.registry.check()?;
+        if let Err(err) = self.registry.check() {
+            if matches!(err, PortError::Cancelled(_)) {
+                return Err(denied());
+            }
+            return Err(err);
+        }
         if self.caller_cancel.is_cancelled() {
             return Err(crate::error::cancelled(
                 "archive authority lease",
@@ -101,18 +106,7 @@ impl RevocationLease for ArchiveLease {
 impl ArchiveRevocationLease for ArchiveLease {
     fn revalidate_archive(&self) -> PortFuture<'_, ()> {
         Box::pin(async move {
-            if let Err(err) = self.registry.check() {
-                if matches!(err, PortError::Cancelled(_)) {
-                    return Err(denied());
-                }
-                return Err(err);
-            }
-            if self.caller_cancel.is_cancelled() {
-                return Err(crate::error::cancelled(
-                    "archive authority revalidation",
-                    CommitEffect::NotCommitted,
-                ));
-            }
+            self.check()?;
             if let Some(postgres) = &self.postgres {
                 postgres
                     .revalidate(self.clock.now_ms()?, self.registry.as_ref())

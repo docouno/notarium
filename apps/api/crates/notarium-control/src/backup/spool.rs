@@ -63,7 +63,8 @@ impl<R: Read> SpoolReader<R> {
         }
         let mut digest = blake3::Hasher::new();
         digest.update(&magic);
-        let Frame::Header { schema, witness } = read_frame(&mut reader, &mut digest, true)? else {
+        let (Frame::Header { schema, witness }, _) = read_frame(&mut reader, &mut digest, true)?
+        else {
             return Err(invalid_stream());
         };
         if schema != TARGET_SCHEMA_VERSION
@@ -108,7 +109,8 @@ impl<R: Read> SpoolReader<R> {
             // The last frame's digest describes every preceding byte. Its own
             // bytes are covered by the artifact receipt's complete-file digest.
             let before = ContentDigest::from_bytes(*self.digest.finalize().as_bytes());
-            match read_frame(&mut self.reader, &mut self.digest, true)? {
+            let (frame, frame_len) = read_frame(&mut self.reader, &mut self.digest, true)?;
+            match frame {
                 Frame::Table { table }
                     if !self.in_table && TargetTable::ALL.get(self.table) == Some(&table) =>
                 {
@@ -120,6 +122,13 @@ impl<R: Read> SpoolReader<R> {
                         && TargetTable::ALL.get(self.table) == Some(&record.table()) =>
                 {
                     record.validate()?;
+                    // Reject rows whose serialized `TargetRecord` exceeds
+                    // `EXPORT_PAGE_BYTES` during spool verification (parity with
+                    // `TargetImport::append` and Cloud restore) without extra
+                    // serialization cost on normal rows.
+                    if frame_len > crate::store::EXPORT_PAGE_BYTES - 64 {
+                        record.encoded_size()?;
+                    }
                     let key = record.position();
                     if self.last.as_ref().is_some_and(|last| last >= &key) {
                         return Err(invalid_stream());
@@ -162,7 +171,7 @@ fn read_frame(
     reader: &mut impl Read,
     digest: &mut blake3::Hasher,
     hash: bool,
-) -> Result<Frame, PortError> {
+) -> Result<(Frame, usize), PortError> {
     let mut length = [0; 4];
     reader
         .read_exact(&mut length)
@@ -183,7 +192,7 @@ fn read_frame(
         digest.update(&length);
         digest.update(&bytes);
     }
-    Ok(frame)
+    Ok((frame, len))
 }
 
 pub(crate) struct SpoolWriter<W> {
@@ -431,5 +440,93 @@ mod tests {
         let last = digest.len() - 4;
         digest[last] ^= 1;
         rejected(&digest);
+    }
+
+    #[test]
+    fn spool_reader_rejects_row_exceeding_export_page_bytes_within_max_frame() {
+        use crate::store::target::ProviderCallLogRow;
+        use notarium_core::DomainError;
+
+        let mut row = ProviderCallLogRow {
+            call_id: "call_oversized".into(),
+            owner_id: PrincipalId::from_bytes([1; 16]).to_string(),
+            principal: "user".into(),
+            run_id: None,
+            scope_id: "scope".into(),
+            intent_key: "intent".into(),
+            request_hash: vec![1; 32],
+            resource_id: ProviderResourceId::from_bytes([2; 16]).to_string(),
+            credential_id: None,
+            // `\x01` expands 6x under JSON serialization (`\u0001`), keeping each
+            // column <= 1 MiB while pushing serialized record size just above 8 MiB.
+            policy_epochs: "\x01".repeat(1_048_576),
+            participating_spaces: "\x01".repeat(349_400),
+            model_id: None,
+            reserved_tokens: 0,
+            bucket_keys: String::new(),
+            delivery_state: "settled".into(),
+            outcome: None,
+            usage_source: "provider".into(),
+            input_tokens: None,
+            output_tokens: None,
+            diagnostic: None,
+            dispatch_owner: None,
+            created_at: 1,
+            settled_at: Some(2),
+        };
+        let base_len = serde_json::to_vec(&TargetRecord::from(row.clone()))
+            .unwrap()
+            .len();
+        let target_len = crate::store::EXPORT_PAGE_BYTES + 16;
+        assert!(base_len < target_len);
+        row.bucket_keys = "a".repeat(target_len - base_len);
+        let record = TargetRecord::from(row);
+        record
+            .validate()
+            .expect("columns are within per-column caps");
+        let record_len = serde_json::to_vec(&record).unwrap().len();
+        assert_eq!(record_len, target_len);
+        let frame_bytes = serde_json::to_vec(&Frame::Row {
+            record: Box::new(record.clone()),
+        })
+        .unwrap();
+        assert!(
+            frame_bytes.len() <= MAX_FRAME,
+            "frame ({}) must fit inside MAX_FRAME ({MAX_FRAME})",
+            frame_bytes.len()
+        );
+
+        let mut frames = decode_frames(&fixture());
+        let tbl_idx = frames
+            .iter()
+            .position(|f| f["frame"] == "table" && f["table"] == "provider_call_log")
+            .unwrap();
+        frames.insert(
+            tbl_idx + 1,
+            serde_json::to_value(Frame::Row {
+                record: Box::new(record),
+            })
+            .unwrap(),
+        );
+        frames[tbl_idx + 2]["count"] = json!(1);
+        let table_pos = TargetTable::ALL
+            .iter()
+            .position(|t| *t == TargetTable::ProviderCallLog)
+            .unwrap();
+        frames.last_mut().unwrap()["counts"][table_pos] = json!(1);
+        let bytes = encode_frames(frames);
+
+        let mut reader = SpoolReader::open(bytes.as_slice()).unwrap();
+        // Skip the fixture user row, then observe InvalidLimit on the oversized row.
+        assert!(reader.next_record().unwrap().is_some());
+        let err = reader.next_record().unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                PortError::Domain(DomainError::ValidationFailed { diagnostic })
+                    if diagnostic.reason == ValidationReason::InvalidLimit
+            ),
+            "expected InvalidLimit, got {err:?}"
+        );
     }
 }

@@ -13,14 +13,13 @@ use notarium_canonical::{
     CanonicalStore,
     backup::{
         BackupPreparation, PairedBackupCut, PostgresSpoolValue,
-        scan_postgres_spool_v1_with_checkpoints, verify_schema_witness,
+        scan_postgres_spool_v1_with_checkpoints,
     },
     codec,
 };
 use notarium_control::backup::ControlBackup;
 use notarium_core::{
     DomainError,
-    epoch::SUPPORTED_V1_EPOCH,
     error::{BudgetKind, PortError, ValidationReason},
     ids::{BackupId, ContentDigest, SpaceId},
     model::HistoryScope,
@@ -974,28 +973,12 @@ fn scan_backup_cas_references(
                 |table, row| {
                     check_cancelled(cancellation)?;
                     match (table.name, row) {
-                        (
-                            "schema_meta",
-                            [
-                                Int(1),
-                                Int(version),
-                                Int(epoch),
-                                Text(installation),
-                                Text(state),
-                                Bytes(checksum),
-                                ..,
-                            ],
-                        ) => {
-                            if schema_version != 0
-                                || *epoch != i64::from(SUPPORTED_V1_EPOCH)
-                                || installation != receipt.witness.installation.as_str()
-                                || state != "ready"
-                            {
-                                return Err(invalid(ValidationReason::InvalidState));
-                            }
-                            schema_version = u32::try_from(*version)
-                                .map_err(|_| invalid(ValidationReason::InvalidState))?;
-                            verify_schema_witness(schema_version, checksum)?;
+                        ("schema_meta", row) => {
+                            crate::fsck::verify_postgres_schema_meta_row(
+                                row,
+                                &receipt.witness.installation,
+                                &mut schema_version,
+                            )?;
                         }
                         (
                             "blob_catalog",

@@ -179,6 +179,7 @@ impl<'a> BlockingIo<'a> {
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
             if cancellation.is_cancelled() {
+                drop(work);
                 return Err(cancelled());
             }
             work(&cancellation)

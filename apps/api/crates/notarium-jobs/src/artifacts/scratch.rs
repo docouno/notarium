@@ -193,6 +193,10 @@ impl Drop for ScratchDirectory {
         if self.remove_on_drop {
             self.remove();
         }
+        // Release the flock explicitly before closing the descriptor so a
+        // concurrent fork/exec in another thread cannot pin the lock open
+        // until the child completes exec.
+        let _ = self.lock.unlock();
     }
 }
 

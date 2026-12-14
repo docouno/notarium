@@ -616,14 +616,10 @@ async fn exercise(
         })
         .await;
         assert!(!caller.budget.cancellation.is_cancelled());
-        if cloud {
-            assert!(matches!(
-                err,
-                PortError::Domain(DomainError::AuthenticationFailed)
-            ));
-        } else {
-            assert!(matches!(err, PortError::Cancelled(_)));
-        }
+        assert!(
+            matches!(err, PortError::Domain(DomainError::AuthenticationFailed)),
+            "expected AuthenticationFailed on both local and cloud ({cloud}), got {err:?}"
+        );
         assert_eq!(store.read_space(&space).await.unwrap().last_seq, cut);
     }
     space

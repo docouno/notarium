@@ -216,21 +216,24 @@ async fn check_postgres_restore(conn: &mut sqlx::PgConnection) -> Result<(), Por
         .bind(CLOUD_RESTORE_LOCK)
         .fetch_one(&mut *conn)
         .await
-        .map_err(database)?;
+        .map_err(database_not_committed)?;
     if !acquired {
         return Err(notarium_core::DomainError::MigrationInProgress.into());
     }
-    // The reserved schema survives a lost journal table. Neither store
-    // can bootstrap a partially restored database without its ready record.
-    let (reserved, journal): (bool, bool) = sqlx::query_as(
+    // The reserved schema survives a lost journal table and exists before
+    // `v1_control` / `v1_canonical` bootstrap finishes. Neither store can open
+    // a partially restored database without all three readiness tables ready.
+    let (reserved, ready_tables): (bool, bool) = sqlx::query_as(
         "SELECT to_regnamespace('notarium_restore') IS NOT NULL,
-                to_regclass('notarium_restore.readiness') IS NOT NULL",
+                to_regclass('notarium_restore.readiness') IS NOT NULL
+                  AND to_regclass('v1_control.v1_storage_epoch') IS NOT NULL
+                  AND to_regclass('v1_canonical.schema_meta') IS NOT NULL",
     )
     .fetch_one(&mut *conn)
     .await
-    .map_err(database)?;
+    .map_err(database_not_committed)?;
     if reserved {
-        if !journal {
+        if !ready_tables {
             return Err(notarium_core::DomainError::MigrationInProgress.into());
         }
         let ready: bool = sqlx::query_scalar(
@@ -244,7 +247,7 @@ async fn check_postgres_restore(conn: &mut sqlx::PgConnection) -> Result<(), Por
         .bind(SUPPORTED_V1_EPOCH as i32)
         .fetch_one(conn)
         .await
-        .map_err(database)?;
+        .map_err(database_not_committed)?;
         if !ready {
             return Err(notarium_core::DomainError::MigrationInProgress.into());
         }
@@ -757,7 +760,7 @@ impl ControlStore {
     }
 }
 
-const EXPORT_PAGE_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const EXPORT_PAGE_BYTES: usize = 8 * 1024 * 1024;
 pub(crate) struct RowChunk<T> {
     pub(crate) rows: Vec<T>,
     pub(crate) has_more: bool,

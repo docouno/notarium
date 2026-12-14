@@ -148,6 +148,25 @@ pub(super) async fn exercise(
         .await
         .unwrap();
 
+    // Missing `v1_canonical.schema_meta` (restore interrupted during reserving,
+    // Control import, or S3 part upload) must also report `MigrationInProgress`.
+    sqlx::query("ALTER TABLE v1_canonical.schema_meta RENAME TO saved_schema_meta")
+        .execute(&mut db)
+        .await
+        .unwrap();
+    assert!(matches!(
+        ControlStore::postgres(PostgresConfig::from_connect_options(options.clone())).await,
+        Err(PortError::Domain(DomainError::MigrationInProgress))
+    ));
+    assert!(matches!(
+        CanonicalRuntime::open(config.clone()).await,
+        Err(PortError::Domain(DomainError::MigrationInProgress))
+    ));
+    sqlx::query("ALTER TABLE v1_canonical.saved_schema_meta RENAME TO schema_meta")
+        .execute(&mut db)
+        .await
+        .unwrap();
+
     // Only Control committed. Move one table aside without changing the epoch.
     sqlx::raw_sql(
         "DROP EVENT TRIGGER install_interrupt;

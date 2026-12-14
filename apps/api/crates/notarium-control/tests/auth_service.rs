@@ -273,7 +273,8 @@ async fn verify_archive_lease_caller_cancellation_classification(pg: bool) {
         Err(PortError::Unavailable(_))
     ));
 
-    // 3. Genuine revocation still surfaces `DomainError::AuthenticationFailed`.
+    // 3. Genuine revocation still surfaces `DomainError::AuthenticationFailed`
+    // consistently across both `check()` and `revalidate_archive()`.
     let (_, revoked_lease) = service
         .register_archive_job(budget(), &delegation)
         .await
@@ -282,6 +283,7 @@ async fn verify_archive_lease_caller_cancellation_classification(pg: bool) {
         .logout(evidence(AuthEvidenceKind::Session, session.token.expose()))
         .await
         .unwrap();
+    denied(revoked_lease.check());
     denied(revoked_lease.revalidate_archive().await);
     fixture.close().await;
 }

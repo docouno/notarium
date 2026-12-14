@@ -1036,6 +1036,7 @@ pub fn decode_postgres_spool_v1_bounded(
 /// The fixed-size checkpoint buffer is separate from the row budget.
 /// The returned witness is available only after the table counts and trailer
 /// have been checked. Consumers stage side effects until the walk succeeds.
+#[cfg(any(test, feature = "test-support"))]
 pub fn scan_postgres_spool_v1(
     reader: impl Read,
     bytes: u64,
