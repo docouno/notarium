@@ -16,8 +16,8 @@ use notarium_canonical::{
     chats::PENDING_CHAT_QUEUE_LIMIT,
     codec::{RevisionMetadataEnvelope, RevisionMetadataPayload, decode_timestamp_parts},
     schema::{
-        POSTGRES_BASELINE_DDL, SQLITE_BASELINE_DDL, manifest::TableSpec,
-        sqlite_archive_privacy_ddl, sqlite_archive_versions_ddl,
+        SQLITE_BASELINE_DDL,
+        manifest::{CANONICAL_TABLES, TableSpec},
     },
 };
 use notarium_control::store::{
@@ -26,7 +26,7 @@ use notarium_control::store::{
 use notarium_core::{
     error::{PortError, ValidationReason},
     ids::{FolderId, LeaseEpoch, PrincipalId, RevisionId},
-    model::NoteRef,
+    model::{MAX_FOLDER_DEPTH, NoteRef},
     ports::{AppendChat, Cancellation, ChatInputBody},
 };
 use rusqlite::{
@@ -45,6 +45,150 @@ const EXACT: u8 = 4;
 const UNIQUE: u8 = 8;
 const DUPLICATE: u8 = 16;
 const FORBIDDEN: u8 = 32;
+
+const fn str_eq(a: &str, b: &str) -> bool {
+    let a = a.as_bytes();
+    let b = b.as_bytes();
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Resolve a canonical table column index at compile time against `CANONICAL_TABLES`.
+pub(super) const fn col(table: &str, column: &str) -> usize {
+    let mut t = 0;
+    while t < CANONICAL_TABLES.len() {
+        if str_eq(CANONICAL_TABLES[t].name, table) {
+            let cols = CANONICAL_TABLES[t].columns;
+            let mut c = 0;
+            while c < cols.len() {
+                if str_eq(cols[c].name, column) {
+                    return c;
+                }
+                c += 1;
+            }
+            panic!("unknown column in CANONICAL_TABLES");
+        }
+        t += 1;
+    }
+    panic!("unknown table in CANONICAL_TABLES");
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct SpoolRow<'a>(pub(super) &'a [PostgresSpoolValue]);
+
+impl<'a> SpoolRow<'a> {
+    #[inline]
+    pub(super) fn value(&self, index: usize) -> Result<&'a PostgresSpoolValue, PortError> {
+        self.0
+            .get(index)
+            .ok_or_else(|| invalid(ValidationReason::InvalidArchive))
+    }
+
+    #[inline]
+    pub(super) fn text(&self, index: usize) -> Result<&'a str, PortError> {
+        match self.value(index)? {
+            PostgresSpoolValue::Text(s) => Ok(s),
+            _ => Err(invalid(ValidationReason::InvalidArchive)),
+        }
+    }
+
+    #[inline]
+    pub(super) fn opt_text(&self, index: usize) -> Result<Option<&'a str>, PortError> {
+        match self.value(index)? {
+            PostgresSpoolValue::Null => Ok(None),
+            PostgresSpoolValue::Text(s) => Ok(Some(s)),
+            _ => Err(invalid(ValidationReason::InvalidArchive)),
+        }
+    }
+
+    #[inline]
+    pub(super) fn int(&self, index: usize) -> Result<i64, PortError> {
+        match self.value(index)? {
+            PostgresSpoolValue::Int(n) => Ok(*n),
+            _ => Err(invalid(ValidationReason::InvalidArchive)),
+        }
+    }
+
+    #[inline]
+    pub(super) fn opt_int(&self, index: usize) -> Result<Option<i64>, PortError> {
+        match self.value(index)? {
+            PostgresSpoolValue::Null => Ok(None),
+            PostgresSpoolValue::Int(n) => Ok(Some(*n)),
+            _ => Err(invalid(ValidationReason::InvalidArchive)),
+        }
+    }
+
+    #[inline]
+    pub(super) fn bytes(&self, index: usize) -> Result<&'a [u8], PortError> {
+        match self.value(index)? {
+            PostgresSpoolValue::Bytes(b) => Ok(b),
+            _ => Err(invalid(ValidationReason::InvalidArchive)),
+        }
+    }
+
+    #[inline]
+    pub(super) fn opt_bytes(&self, index: usize) -> Result<Option<&'a [u8]>, PortError> {
+        match self.value(index)? {
+            PostgresSpoolValue::Null => Ok(None),
+            PostgresSpoolValue::Bytes(b) => Ok(Some(b)),
+            _ => Err(invalid(ValidationReason::InvalidArchive)),
+        }
+    }
+}
+
+/// 32-bit `INTEGER` columns in the PostgreSQL canonical baseline schema (verified by unit test).
+const NARROW_PG_INTEGERS: &[(&str, &str)] = &[
+    ("schema_meta", "singleton_id"),
+    ("schema_meta", "schema_version"),
+    ("schema_meta", "epoch_version"),
+    ("schema_meta", "initialized_at_nsec"),
+    ("schema_meta", "updated_at_nsec"),
+    ("spaces", "created_at_nsec"),
+    ("folder_heads", "is_root"),
+    ("folder_heads", "is_project"),
+    ("folder_heads", "updated_at_nsec"),
+    ("note_heads", "visibility_mask"),
+    ("note_heads", "created_at_nsec"),
+    ("note_heads", "updated_at_nsec"),
+    ("space_field_schemas", "is_current"),
+    ("space_field_schemas", "created_at_nsec"),
+    ("revisions", "created_at_nsec"),
+    ("revision_purge_fences", "created_at_nsec"),
+    ("blob_publications", "manifest_sealed"),
+    ("blob_publications", "part_count"),
+    ("blob_parts", "part_index"),
+    ("blob_parts", "upload_confirmed"),
+    ("blob_retirement_targets", "part_index"),
+    ("blob_retirement_targets", "marker_verified"),
+    ("blob_retirement_targets", "versions_deleted"),
+    ("blob_retirement_targets", "target_completed"),
+    ("backup_holds", "scoped_export"),
+    ("command_receipts", "envelope_version"),
+    ("change_payloads", "erased_by_purge"),
+    ("agent_run_heads", "updated_at_nsec"),
+    ("chat_threads", "created_at_nsec"),
+    ("chat_threads", "updated_at_nsec"),
+    ("chat_entries", "ext_space_tainted"),
+    ("chat_entries", "is_chain_node"),
+    ("chat_entries", "branch_depth"),
+    ("chat_entries", "checkpoint_stale"),
+    ("chat_entries", "human_origin"),
+    ("chat_entries", "body_format"),
+    ("chat_pending_inputs", "mentions_agent"),
+    ("content_jobs", "payload_erased_by_purge"),
+    ("content_jobs", "required_classes_mask"),
+    ("content_jobs", "attempts"),
+    ("space_job_progress_versions", "required_classes_mask"),
+];
 
 #[derive(Debug, Eq, PartialEq, Ord, PartialOrd)]
 struct ForeignKey {
@@ -125,7 +269,7 @@ fn definitions(db: &Connection, kind: &str) -> Result<BTreeMap<String, String>, 
 
 pub(crate) fn check_sqlite_control(db: &Connection) -> Result<(), PortError> {
     let expected = trusted(false)?;
-    if !sqlite_migrations_applied(db).map_err(sql_error)? {
+    if !sqlite_migrations_applied(db)? {
         return Err(invalid(ValidationReason::InvalidArchive));
     }
     check_catalog(db, &expected, true)
@@ -133,9 +277,6 @@ pub(crate) fn check_sqlite_control(db: &Connection) -> Result<(), PortError> {
 
 pub(crate) fn check_sqlite_canonical(db: &Connection) -> Result<(), PortError> {
     let expected = trusted(true)?;
-    for sql in sqlite_archive_privacy_ddl().chain(sqlite_archive_versions_ddl()) {
-        expected.execute_batch(&sql).map_err(sql_error)?;
-    }
     check_catalog(db, &expected, false)
 }
 
@@ -262,37 +403,25 @@ impl PgRowChecks {
                 .iter()
                 .map(|column| column.name.to_owned())
                 .collect();
-            let pg_start = format!("CREATE TABLE IF NOT EXISTS {} (", table.name);
-            let (_, rest) = POSTGRES_BASELINE_DDL
-                .split_once(&pg_start)
-                .ok_or_else(|| invalid(ValidationReason::InvalidState))?;
-            let (body, _) = rest
-                .split_once("\n)")
-                .ok_or_else(|| invalid(ValidationReason::InvalidState))?;
-            let integers = body
-                .lines()
-                .filter_map(|line| {
-                    let mut words = line.split_ascii_whitespace();
-                    let name = words.next()?;
-                    (words.next()?.trim_end_matches(',') == "INTEGER").then_some(name)
-                })
+            let integers = NARROW_PG_INTEGERS
+                .iter()
+                .filter_map(|&(t, c)| (t == table.name).then_some(c))
                 .collect::<BTreeSet<_>>();
             let rule = self.rule(table.name, columns, &integers, false)?;
             self.rules.insert(table.name, rule);
         }
-        let values = row
-            .iter()
-            .map(|value| match value {
-                PostgresSpoolValue::Null => ValueRef::Null,
-                PostgresSpoolValue::Int(value) => ValueRef::Integer(*value),
-                PostgresSpoolValue::Text(value) => ValueRef::Text(value.as_bytes()),
-                PostgresSpoolValue::Bytes(value) => ValueRef::Blob(value),
-                // The scanner already verified the streamed Yrs bytes. The
-                // column has no contents-based rules or key participation.
-                PostgresSpoolValue::StreamedSnapshot(digest) => ValueRef::Blob(digest.as_bytes()),
-            })
-            .collect::<Vec<_>>();
-        self.evaluate(&self.rules[table.name], &values, partition, false)
+        let rule = &self.rules[table.name];
+        const STACK_COLS: usize = 32;
+        if row.len() <= STACK_COLS {
+            let mut stack = [ValueRef::Null; STACK_COLS];
+            for (slot, value) in stack.iter_mut().zip(row.iter()) {
+                *slot = spool_value_ref(value);
+            }
+            self.evaluate(rule, &stack[..row.len()], partition, false)
+        } else {
+            let values = row.iter().map(spool_value_ref).collect::<Vec<_>>();
+            self.evaluate(rule, &values, partition, false)
+        }
     }
 
     pub(crate) fn check_control(
@@ -314,12 +443,21 @@ impl PgRowChecks {
             self.rules.insert(table, rule);
         }
         let rule = &self.rules[table];
-        let values = rule
-            .columns
-            .iter()
-            .map(|column| row.relational_value(column).map(target_value))
-            .collect::<Result<Vec<_>, _>>()?;
-        self.evaluate(rule, &values, partition, true)
+        const STACK_COLS: usize = 32;
+        if rule.columns.len() <= STACK_COLS {
+            let mut stack = [ValueRef::Null; STACK_COLS];
+            for (slot, column) in stack.iter_mut().zip(rule.columns.iter()) {
+                *slot = target_value(row.relational_value(column)?);
+            }
+            self.evaluate(rule, &stack[..rule.columns.len()], partition, true)
+        } else {
+            let values = rule
+                .columns
+                .iter()
+                .map(|column| row.relational_value(column).map(target_value))
+                .collect::<Result<Vec<_>, _>>()?;
+            self.evaluate(rule, &values, partition, true)
+        }
     }
 
     fn rule(
@@ -479,6 +617,18 @@ impl PgRowChecks {
             }
         }
         Ok(())
+    }
+}
+
+fn spool_value_ref(value: &PostgresSpoolValue) -> ValueRef<'_> {
+    match value {
+        PostgresSpoolValue::Null => ValueRef::Null,
+        PostgresSpoolValue::Int(value) => ValueRef::Integer(*value),
+        PostgresSpoolValue::Text(value) => ValueRef::Text(value.as_bytes()),
+        PostgresSpoolValue::Bytes(value) => ValueRef::Blob(value),
+        // The scanner already verified the streamed Yrs bytes. The
+        // column has no contents-based rules or key participation.
+        PostgresSpoolValue::StreamedSnapshot(digest) => ValueRef::Blob(digest.as_bytes()),
     }
 }
 
@@ -746,16 +896,29 @@ fn check_sqlite_collab_lineage(db: &Connection) -> Result<(), PortError> {
     let bad: bool = db
         .query_row(
             "SELECT EXISTS (SELECT 1 FROM collab_sessions c JOIN spaces s ON s.space_id=c.space_id
-               WHERE c.updated_seq>s.last_seq OR (c.room_state='fenced' AND c.owner_id IS NOT NULL)
-                 OR (c.room_state<>'closed' AND NOT EXISTS(
-                 SELECT 1 FROM note_heads h WHERE h.space_id=c.space_id AND h.note_id=c.note_id
-                   AND h.head_rev_id=c.carrier_rev_id AND h.doc_class='user-doc' AND h.lifecycle_state<>'purged')))
+               WHERE typeof(c.lease_epoch)<>'integer' OR typeof(c.lineage_epoch)<>'integer'
+                 OR typeof(c.updated_seq)<>'integer' OR typeof(c.carrier_rev_id)<>'text'
+                 OR typeof(c.room_state)<>'text'
+                 OR (c.owner_id IS NOT NULL AND typeof(c.owner_id)<>'text')
+                 OR c.updated_seq>s.last_seq
+                 OR ((c.room_state='active')<>(c.owner_id IS NOT NULL))
+                 OR NOT EXISTS(
+                   SELECT 1 FROM note_heads h WHERE h.space_id=c.space_id AND h.note_id=c.note_id
+                     AND h.doc_class='user-doc' AND h.lifecycle_state<>'purged'
+                     AND (c.room_state='closed' OR h.head_rev_id=c.carrier_rev_id)))
              OR EXISTS (SELECT 1 FROM collab_update_log w JOIN collab_sessions c
-               ON c.space_id=w.space_id AND c.note_id=w.note_id WHERE w.lease_epoch>c.lease_epoch)
+               ON c.space_id=w.space_id AND c.note_id=w.note_id
+               WHERE typeof(w.lease_epoch)<>'integer' OR typeof(w.update_seq)<>'integer'
+                 OR typeof(w.update_bytes)<>'blob' OR typeof(w.created_at_ms)<>'integer'
+                 OR w.lease_epoch>c.lease_epoch)
              OR EXISTS (SELECT 1 FROM collab_checkpoints p JOIN collab_sessions c
                ON c.space_id=p.space_id AND c.note_id=p.note_id
-               WHERE p.snapshot_lease_epoch>c.lease_epoch
-                  OR (p.snapshot_update_seq<>0 AND c.yrs_snapshot_blake3 IS NULL))",
+               WHERE typeof(p.snapshot_lease_epoch)<>'integer'
+                 OR typeof(p.snapshot_update_seq)<>'integer'
+                 OR typeof(p.carrier_dirty)<>'integer'
+                 OR p.snapshot_lease_epoch>c.lease_epoch
+                 OR NOT ((p.snapshot_lease_epoch=0 AND p.snapshot_update_seq=0)
+                      OR (p.snapshot_lease_epoch>0 AND c.yrs_snapshot_blake3 IS NOT NULL)))",
             [],
             |row| row.get(0),
         )
@@ -833,21 +996,60 @@ pub(crate) fn check_sqlite_blob_owners(
     let revisions = revisions::sqlite(db, cancellation)?;
     check_sqlite_chat_entries(db, cancellation)?;
     check_sqlite_collab_lineage(db)?;
+    let bad_proposals: bool = db
+        .query_row(
+            "SELECT EXISTS (
+                SELECT 1 FROM chat_proposals p
+                JOIN spaces s ON s.space_id = p.space_id
+                LEFT JOIN chat_entries te ON te.space_id = p.space_id
+                  AND te.thread_id = p.thread_id AND te.entry_seq = p.entry_seq
+                LEFT JOIN chat_entries me ON me.space_id = p.space_id
+                  AND me.thread_id = p.thread_id AND me.entry_seq = p.model_entry_seq
+                WHERE typeof(p.entry_seq) <> 'integer'
+                   OR typeof(p.model_entry_seq) <> 'integer'
+                   OR typeof(p.created_space_seq) <> 'integer'
+                   OR typeof(p.call_id) <> 'text'
+                   OR typeof(p.effect_kind) <> 'text'
+                   OR typeof(p.envelope_json) <> 'text'
+                   OR typeof(p.envelope_blake3) <> 'blob'
+                   OR p.created_space_seq > s.last_seq
+                   OR te.entry_seq IS NULL OR te.kind <> 'tool' OR te.tool_call_id IS NOT p.call_id
+                   OR me.entry_seq IS NULL OR me.kind <> 'model'
+            )",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(sql_error)?;
+    if bad_proposals {
+        return Err(invalid(ValidationReason::InvalidArchive));
+    }
     let mut proposals = db
-        .prepare("SELECT envelope_json, envelope_blake3 FROM chat_proposals")
+        .prepare("SELECT call_id, envelope_json, envelope_blake3 FROM chat_proposals")
         .map_err(sql_error)?;
     let mut rows = proposals.query([]).map_err(sql_error)?;
     while let Some(row) = rows.next().map_err(sql_error)? {
         check_cancelled(cancellation)?;
-        let envelope: String = row.get(0).map_err(sql_error)?;
-        let hash: Vec<u8> = row.get(1).map_err(sql_error)?;
-        check_proposal(&envelope, &hash)?;
+        row.get_ref(0)
+            .map_err(sql_error)?
+            .as_str()
+            .map_err(|_| invalid(ValidationReason::InvalidArchive))?;
+        let envelope = row
+            .get_ref(1)
+            .map_err(sql_error)?
+            .as_str()
+            .map_err(|_| invalid(ValidationReason::InvalidArchive))?;
+        let hash = row
+            .get_ref(2)
+            .map_err(sql_error)?
+            .as_blob()
+            .map_err(|_| invalid(ValidationReason::InvalidArchive))?;
+        check_proposal(envelope, hash)?;
     }
     // typeof reads the record header. Selecting the value itself would exceed
     // SQLite's per-value limit for otherwise valid large room checkpoints.
     let mut snapshots = db
         .prepare(
-            "SELECT rowid,yrs_snapshot_blake3,typeof(yrs_snapshot_blob),lease_epoch,room_state='active',carrier_rev_id
+            "SELECT rowid,yrs_snapshot_blake3,typeof(yrs_snapshot_blob),lease_epoch,room_state='active',carrier_rev_id,owner_id
              FROM collab_sessions",
         )
         .map_err(sql_error)?;
@@ -864,6 +1066,8 @@ pub(crate) fn check_sqlite_blob_owners(
             .as_str()
             .map_err(|_| invalid(ValidationReason::InvalidArchive))?;
         RevisionId::parse(carrier_rev).map_err(|_| invalid(ValidationReason::InvalidArchive))?;
+        // Validate owner_id UTF-8 encoding when present.
+        revisions::sqlite_optional_text(row.get_ref(6).map_err(sql_error)?)?;
         let hash: Option<Vec<u8>> = row.get(1).map_err(sql_error)?;
         let kind: String = row.get(2).map_err(sql_error)?;
         let expected = match (hash, kind.as_str()) {
@@ -937,6 +1141,8 @@ fn check_proposal(envelope: &str, digest: &[u8]) -> Result<(), PortError> {
 struct ProjectionSet {
     candidates: Vec<(usize, Vec<String>)>,
     references: Vec<(usize, Vec<String>)>,
+    candidates_idx: Vec<(usize, Vec<usize>)>,
+    references_idx: Vec<(usize, Vec<usize>)>,
 }
 
 #[derive(Default)]
@@ -995,6 +1201,30 @@ impl Relations {
                     },
                 );
             }
+            // Precompute canonical FK column indices against CANONICAL_TABLES.
+            for (table_name, set) in &mut projections {
+                let spec = CANONICAL_TABLES
+                    .iter()
+                    .find(|t| t.name == table_name.as_str())
+                    .ok_or_else(|| invalid(ValidationReason::InvalidState))?;
+                let resolve = |names: &[String]| -> Result<Vec<usize>, PortError> {
+                    names
+                        .iter()
+                        .map(|name| {
+                            spec.columns
+                                .iter()
+                                .position(|c| c.name == name.as_str())
+                                .ok_or_else(|| invalid(ValidationReason::InvalidState))
+                        })
+                        .collect()
+                };
+                for (target, names) in &set.candidates {
+                    set.candidates_idx.push((*target, resolve(names)?));
+                }
+                for (target, names) in &set.references {
+                    set.references_idx.push((*target, resolve(names)?));
+                }
+            }
         }
         Ok(Self(projections))
     }
@@ -1049,6 +1279,18 @@ impl Relations {
                     scan(&mut partition)?;
                 }
                 if partition.branches.pending() != 0 {
+                    return Err(invalid(ValidationReason::InvalidArchive));
+                }
+                for _ in 0..MAX_FOLDER_DEPTH {
+                    if partition.history.folders.pending() == 0 {
+                        break;
+                    }
+                    check_cancelled(cancellation)?;
+                    partition.replay = true;
+                    scan(&mut partition)?;
+                    partition.history.folders.finish_replay_pass()?;
+                }
+                if partition.history.folders.pending() != 0 {
                     return Err(invalid(ValidationReason::InvalidArchive));
                 }
                 for blob in partition.references.values() {
@@ -1150,26 +1392,57 @@ impl Partition<'_> {
         row: &[PostgresSpoolValue],
     ) -> Result<(), PortError> {
         if self.replay {
-            if table.name == "chat_entries" {
+            if table.name == "chat_entries" && self.branches.pending() != 0 {
                 self.chat_branch(row)?;
+            } else if table.name == "folder_heads" && self.history.folders.pending() != 0 {
+                self.folder_replay_row(row)?;
             }
             return Ok(());
         }
         checks.check(table, row, Some(self))?;
         let metadata = self.history_row(table.name, row)?;
         self.full |= self.key_count() > MAX_KEYS_PER_PARTITION;
-        self.record(table.name, |name, digest| {
-            let index = table
-                .columns
-                .iter()
-                .position(|column| column.name == name)
-                .ok_or_else(|| invalid(ValidationReason::InvalidArchive))?;
-            Ok(canonical_scalar(&row[index], digest))
-        })?;
+        self.record_indexed(table.name, row)?;
         if table.name != "blob_parts" {
             self.finish_parts();
         }
         self.record_blob_owners(table.name, row, metadata)
+    }
+
+    fn record_indexed(&mut self, table: &str, row: &[PostgresSpoolValue]) -> Result<(), PortError> {
+        let Some(relation) = self.relations.0.get(table) else {
+            return Ok(());
+        };
+        for (projections, flag) in [(&relation.references_idx, 1), (&relation.candidates_idx, 2)] {
+            for (target, indices) in projections {
+                if self.full {
+                    return Ok(());
+                }
+                let mut hasher = blake3::Hasher::new();
+                hasher.update(&(*target as u64).to_be_bytes());
+                let mut nonnull = true;
+                for &idx in indices {
+                    let value = row
+                        .get(idx)
+                        .ok_or_else(|| invalid(ValidationReason::InvalidArchive))?;
+                    if !canonical_scalar(value, &mut hasher) {
+                        nonnull = false;
+                        break;
+                    }
+                }
+                if !nonnull {
+                    continue;
+                }
+                self.full = Self::record_key(
+                    &mut self.keys,
+                    self.bits,
+                    self.prefix,
+                    *hasher.finalize().as_bytes(),
+                    flag,
+                ) || self.key_count() > MAX_KEYS_PER_PARTITION;
+            }
+        }
+        Ok(())
     }
 
     fn note_chat_occurrence(
@@ -1201,133 +1474,205 @@ impl Partition<'_> {
         row: &[PostgresSpoolValue],
         decoded: Option<RevisionMetadataPayload>,
     ) -> Result<(), PortError> {
-        use PostgresSpoolValue::{Bytes, Int, Null, Text};
-        match (table, row) {
-            ("spaces", [Text(space), _, Text(root), ..]) => {
+        use PostgresSpoolValue::{Bytes, Null};
+        let r = SpoolRow(row);
+        match table {
+            "spaces" => {
+                let space = r.text(const { col("spaces", "space_id") })?;
+                let root = r.text(const { col("spaces", "root_folder_id") })?;
                 self.domain_key("space_root", &[space, root], &[], REQUIRED);
             }
-            ("folder_heads", [Text(space), Text(folder), Null, Int(1), ..]) => {
-                if matches!(&row[13], Text(lifecycle) if lifecycle == "active") {
+            "folder_heads" => {
+                let space = r.text(const { col("folder_heads", "space_id") })?;
+                let folder = r.text(const { col("folder_heads", "folder_id") })?;
+                let parent = r.opt_text(const { col("folder_heads", "parent_folder_id") })?;
+                let is_root = r.int(const { col("folder_heads", "is_root") })?;
+                let lifecycle = r.text(const { col("folder_heads", "lifecycle_state") })?;
+                if parent.is_none() && is_root == 1 && lifecycle == "active" {
                     self.domain_key("space_root", &[space, folder], &[], PRESENT);
                 }
-            }
-            ("revisions", [Text(space), _, Text(rev), Text(kind), Text(owner), ..])
-                if kind == "note" =>
-            {
-                let Bytes(metadata) = &row[11] else {
-                    return Err(invalid(ValidationReason::InvalidArchive));
-                };
-                match &row[10] {
-                    Bytes(hash) => {
-                        // Decode the reader's payload only in the partition for this carrier.
-                        if let Some(blob) = self.blob_references(space, hash) {
-                            let size = match decoded {
-                                Some(value) => note_size(&value, Some(hash))?,
-                                None => note_carrier_size(owner, Some(hash), metadata)?,
-                            }
-                            .ok_or_else(|| invalid(ValidationReason::InvalidDigest))?;
-                            blob.check_size(size)?;
-                        }
-                        self.domain_key("note_revision", &[space, owner, rev, "carrier"], hash, 5);
-                        self.domain_key("head_revision", &[space, owner, rev], hash, 2);
-                        self.domain_key("snapshot_revision", &[space, owner, rev], &[], PRESENT);
-                    }
-                    Null => {
-                        if let Some(value) = decoded {
-                            note_size(&value, None)?;
-                        }
-                    }
-                    _ => return Err(invalid(ValidationReason::InvalidDigest)),
+                if let Some(cover) = r.opt_text(const { col("folder_heads", "cover_note_id") })? {
+                    self.domain_key("folder_cover", &[space, folder, cover], &[], REQUIRED);
                 }
             }
-            ("revision_purge_fences", [Text(space), _, Text(note), ..]) => {
+            "revisions" => {
+                let kind = r.text(const { col("revisions", "entity_type") })?;
+                if kind == "note" {
+                    let space = r.text(const { col("revisions", "space_id") })?;
+                    let rev = r.text(const { col("revisions", "rev_id") })?;
+                    let owner = r.text(const { col("revisions", "entity_key") })?;
+                    let metadata = r.bytes(const { col("revisions", "metadata_msgpack") })?;
+                    match r.value(const { col("revisions", "content_blake3") })? {
+                        Bytes(hash) => {
+                            // Decode the reader's payload only in the partition for this carrier.
+                            if let Some(blob) = self.blob_references(space, hash) {
+                                let size = match decoded {
+                                    Some(value) => note_size(&value, Some(hash))?,
+                                    None => note_carrier_size(owner, Some(hash), metadata)?,
+                                }
+                                .ok_or_else(|| invalid(ValidationReason::InvalidDigest))?;
+                                blob.check_size(size)?;
+                            }
+                            self.domain_key(
+                                "note_revision",
+                                &[space, owner, rev, "carrier"],
+                                hash,
+                                5,
+                            );
+                            self.domain_key("head_revision", &[space, owner, rev], hash, 2);
+                            self.domain_key(
+                                "snapshot_revision",
+                                &[space, owner, rev],
+                                &[],
+                                PRESENT,
+                            );
+                        }
+                        Null => {
+                            if let Some(value) = decoded {
+                                note_size(&value, None)?;
+                            }
+                        }
+                        _ => return Err(invalid(ValidationReason::InvalidDigest)),
+                    }
+                }
+            }
+            "revision_purge_fences" => {
+                let space = r.text(const { col("revision_purge_fences", "space_id") })?;
+                let note = r.text(const { col("revision_purge_fences", "note_id") })?;
                 self.domain_key("note_purge", &[space, note], &[], PRESENT | EXACT);
             }
-            ("note_heads", [Text(space), Text(note), ..]) => {
-                if matches!(&row[11], Text(state) if state == "purged") {
+            "note_heads" => {
+                let space = r.text(const { col("note_heads", "space_id") })?;
+                let note = r.text(const { col("note_heads", "note_id") })?;
+                let parent = r.text(const { col("note_heads", "parent_folder_id") })?;
+                let slug = r.text(const { col("note_heads", "slug") })?;
+                let slug_fold = r.text(const { col("note_heads", "slug_fold") })?;
+                let doc_class = r.text(const { col("note_heads", "doc_class") })?;
+                let rev = r.text(const { col("note_heads", "head_rev_id") })?;
+                let lifecycle = r.text(const { col("note_heads", "lifecycle_state") })?;
+                if lifecycle == "purged" {
                     self.domain_key("note_purge", &[space, note], &[], REQUIRED);
+                } else {
+                    if doc_class == "user-doc" {
+                        self.domain_key("collab_note", &[space, note], &[], PRESENT);
+                    }
+                    if slug_fold == "index" {
+                        if doc_class != "user-doc" || slug != "index" {
+                            return Err(invalid(ValidationReason::InvalidArchive));
+                        }
+                        if lifecycle == "active" {
+                            self.domain_key(
+                                "folder_cover",
+                                &[space, parent, note],
+                                &[],
+                                PRESENT | EXACT,
+                            );
+                        }
+                    }
                 }
-                if let (Text(rev), Bytes(hash)) = (&row[8], &row[9]) {
+                if let Some(hash) = r.opt_bytes(const { col("note_heads", "content_blake3") })? {
                     self.domain_key("head_revision", &[space, note, rev], hash, 1);
-                    if matches!(&row[7], Text(class) if class == "user-doc") {
+                    if doc_class == "user-doc" && lifecycle != "purged" {
                         self.domain_key("room_carrier", &[space, note, rev], &[], PRESENT);
                     }
                 }
             }
-            (
-                "collab_sessions",
-                [
-                    Text(space),
-                    Text(note),
-                    _,
-                    _,
-                    Text(rev),
-                    hash,
-                    Text(state),
-                    owner,
-                    ..,
-                ],
-            ) => {
+            "collab_sessions" => {
+                let space = r.text(const { col("collab_sessions", "space_id") })?;
+                let note = r.text(const { col("collab_sessions", "note_id") })?;
+                let rev = r.text(const { col("collab_sessions", "carrier_rev_id") })?;
+                let state = r.text(const { col("collab_sessions", "room_state") })?;
+                let owner = r.opt_text(const { col("collab_sessions", "owner_id") })?;
                 RevisionId::parse(rev).map_err(|_| invalid(ValidationReason::InvalidArchive))?;
-                if state == "fenced" && !matches!(owner, Null) {
+                if (state == "active") != owner.is_some() {
                     return Err(invalid(ValidationReason::InvalidArchive));
                 }
+                self.domain_key("collab_note", &[space, note], &[], REQUIRED);
                 if state != "closed" {
                     self.domain_key("room_carrier", &[space, note, rev], &[], REQUIRED);
                 }
-                if let Bytes(hash) = hash {
+                if let Some(hash) =
+                    r.opt_bytes(const { col("collab_sessions", "yrs_snapshot_blake3") })?
+                {
                     self.domain_key("collab_snapshot", &[space, note, "snapshot"], hash, PRESENT);
                 }
             }
-            ("chat_entries", [Text(space), Text(thread), Int(entry_seq), _, Text(rev), ..]) => {
-                if let Bytes(hash) = &row[10] {
+            "chat_entries" => {
+                let space = r.text(const { col("chat_entries", "space_id") })?;
+                let thread = r.text(const { col("chat_entries", "thread_id") })?;
+                let entry_seq = r.int(const { col("chat_entries", "entry_seq") })?;
+                let rev = r.text(const { col("chat_entries", "revision_id") })?;
+                if let Some(hash) = r.opt_bytes(const { col("chat_entries", "payload_blake3") })? {
                     if let Some(blob) = self.blob_references(space, hash) {
-                        let Int(format) = &row[21] else {
-                            return Err(invalid(ValidationReason::InvalidArchive));
-                        };
-                        blob.chat = blob.chat.max(ChatCheck::from_format(*format)?);
+                        let format = r.int(const { col("chat_entries", "body_format") })?;
+                        blob.chat = blob.chat.max(ChatCheck::from_format(format)?);
                     }
                     let owner = format!("{thread}:{entry_seq}");
                     self.domain_key("chat_entry", &[space, &owner, rev, "body"], hash, 5);
                 }
-                if let Text(refs) = &row[11]
+                if let Ok(kind) = r.text(const { col("chat_entries", "kind") }) {
+                    if kind == "tool"
+                        && let Some(call_id) =
+                            r.opt_text(const { col("chat_entries", "tool_call_id") })?
+                    {
+                        self.domain_key(
+                            "proposal_tool_entry",
+                            &[space, thread, &entry_seq.to_string(), call_id],
+                            &[],
+                            PRESENT,
+                        );
+                    } else if kind == "model" {
+                        self.domain_key(
+                            "proposal_model_entry",
+                            &[space, thread, &entry_seq.to_string()],
+                            &[],
+                            PRESENT,
+                        );
+                    }
+                }
+                if let Ok(refs) = r.text(const { col("chat_entries", "referenced_notes_json") })
                     && refs != "[]"
-                    && let (Text(kind), Int(sequence), Int(stale)) = (&row[5], &row[17], &row[19])
                 {
-                    let refs = parse_chat_note_refs(refs, kind == "redacted" || *stale != 0)?;
+                    let kind = r.text(const { col("chat_entries", "kind") })?;
+                    let sequence = r.int(const { col("chat_entries", "created_space_seq") })?;
+                    let stale = r.int(const { col("chat_entries", "checkpoint_stale") })?;
+                    let refs = parse_chat_note_refs(refs, kind == "redacted" || stale != 0)?;
                     for (ordinal, target) in chat_reference_occurrences(&refs) {
                         self.note_chat_occurrence(
-                            (space, thread, *entry_seq),
+                            (space, thread, entry_seq),
                             ordinal as i64,
                             (target.space_id.as_str(), target.note_id.as_str()),
-                            *sequence,
+                            sequence,
                             REQUIRED,
                         );
                     }
                 }
             }
-            (
-                "chat_entry_note_refs",
-                [
-                    Text(space),
-                    Text(thread),
-                    Int(entry),
-                    Int(ordinal),
-                    Text(target_space),
-                    Text(target_note),
-                    Int(sequence),
-                ],
-            ) => {
+            "chat_entry_note_refs" => {
                 self.note_chat_occurrence(
-                    (space, thread, *entry),
-                    *ordinal,
-                    (target_space, target_note),
-                    *sequence,
+                    (
+                        r.text(const { col("chat_entry_note_refs", "space_id") })?,
+                        r.text(const { col("chat_entry_note_refs", "thread_id") })?,
+                        r.int(const { col("chat_entry_note_refs", "entry_seq") })?,
+                    ),
+                    r.int(const { col("chat_entry_note_refs", "ref_ordinal") })?,
+                    (
+                        r.text(const { col("chat_entry_note_refs", "target_space_id") })?,
+                        r.text(const { col("chat_entry_note_refs", "target_note_id") })?,
+                    ),
+                    r.int(const { col("chat_entry_note_refs", "created_space_seq") })?,
                     PRESENT | EXACT,
                 );
             }
-            ("chat_pending_inputs", [Text(space), Text(thread), Text(id), ..]) => {
-                if let (Bytes(hash), Text(status), Int(seq)) = (&row[6], &row[10], &row[11]) {
+            "chat_pending_inputs" => {
+                let space = r.text(const { col("chat_pending_inputs", "space_id") })?;
+                let thread = r.text(const { col("chat_pending_inputs", "thread_id") })?;
+                let id = r.text(const { col("chat_pending_inputs", "input_id") })?;
+                if let Some(hash) =
+                    r.opt_bytes(const { col("chat_pending_inputs", "payload_blake3") })?
+                {
+                    let status = r.text(const { col("chat_pending_inputs", "status") })?;
+                    let seq = r.int(const { col("chat_pending_inputs", "enqueued_seq") })?;
                     if status != "pending" {
                         return Err(invalid(ValidationReason::InvalidArchive));
                     }
@@ -1343,29 +1688,44 @@ impl Partition<'_> {
                     );
                 }
             }
-            ("chat_proposals", [_, _, _, _, _, _, Text(envelope), Bytes(hash), ..]) => {
+            "chat_proposals" => {
+                let space = r.text(const { col("chat_proposals", "space_id") })?;
+                let thread = r.text(const { col("chat_proposals", "thread_id") })?;
+                let entry_seq = r.int(const { col("chat_proposals", "entry_seq") })?;
+                let model_seq = r.int(const { col("chat_proposals", "model_entry_seq") })?;
+                let call_id = r.text(const { col("chat_proposals", "call_id") })?;
+                let envelope = r.text(const { col("chat_proposals", "envelope_json") })?;
+                let hash = r.bytes(const { col("chat_proposals", "envelope_blake3") })?;
                 check_proposal(envelope, hash)?;
+                self.domain_key(
+                    "proposal_tool_entry",
+                    &[space, thread, &entry_seq.to_string(), call_id],
+                    &[],
+                    REQUIRED,
+                );
+                self.domain_key(
+                    "proposal_model_entry",
+                    &[space, thread, &model_seq.to_string()],
+                    &[],
+                    REQUIRED,
+                );
             }
-            (
-                "blob_references",
-                [
-                    Text(space),
-                    Text(kind),
-                    Text(owner),
-                    Text(rev),
-                    Text(resource),
-                    Bytes(hash),
-                    Text(publication),
-                    Int(seq),
-                ],
-            ) => {
+            "blob_references" => {
+                let space = r.text(const { col("blob_references", "space_id") })?;
+                let kind = r.text(const { col("blob_references", "owner_kind") })?;
+                let owner = r.text(const { col("blob_references", "owner_id") })?;
+                let rev = r.text(const { col("blob_references", "owner_rev_id") })?;
+                let resource = r.text(const { col("blob_references", "resource_key") })?;
+                let hash = r.bytes(const { col("blob_references", "content_blake3") })?;
+                let publication = r.text(const { col("blob_references", "publication_id") })?;
+                let seq = r.int(const { col("blob_references", "created_seq") })?;
                 if let Some(blob) = self.blob_references(space, hash) {
                     blob.count = blob
                         .count
                         .checked_sub(1)
                         .ok_or_else(|| invalid(ValidationReason::InvalidState))?;
                 }
-                match kind.as_str() {
+                match kind {
                     "note_revision" | "chat_entry" => {
                         self.domain_key(kind, &[space, owner, rev, resource], hash, 6);
                     }
@@ -1383,119 +1743,109 @@ impl Partition<'_> {
                 self.domain_key("active_publication", &[space, publication], hash, 1);
                 self.domain_key("current_publication", &[space, publication], hash, 1);
             }
-            (
-                "blob_publications",
-                [
-                    Text(space),
-                    Text(publication),
-                    Bytes(hash),
-                    _,
-                    Text(storage),
-                    Text(state),
-                    Int(sealed),
-                    Int(count),
-                    Int(raw),
-                    Int(compressed),
-                    ..,
-                ],
-            ) if state == "active" && *sealed == 1 => {
-                self.domain_key("active_publication", &[space, publication], hash, 2);
-                self.domain_key(
-                    "publication_size",
-                    &[space, publication, &raw.to_string()],
-                    hash,
-                    2,
-                );
-                if !notarium_canonical::blobs::valid_publication(publication)
-                    || storage != "s3_chunked_v1"
-                    || u64::try_from(*raw).ok().map(|raw| {
-                        raw.div_ceil(notarium_canonical::blobs::S3_MAX_RAW_CHUNK_BYTES as u64)
-                            .max(1)
-                    }) != u64::try_from(*count).ok()
-                {
-                    return Err(invalid(ValidationReason::InvalidDigest));
+            "blob_publications" => {
+                let state = r.text(const { col("blob_publications", "state") })?;
+                let sealed = r.int(const { col("blob_publications", "manifest_sealed") })?;
+                if state == "active" && sealed == 1 {
+                    let space = r.text(const { col("blob_publications", "space_id") })?;
+                    let publication =
+                        r.text(const { col("blob_publications", "publication_id") })?;
+                    let hash = r.bytes(const { col("blob_publications", "content_blake3") })?;
+                    let storage = r.text(const { col("blob_publications", "codec") })?;
+                    let count = r.int(const { col("blob_publications", "part_count") })?;
+                    let raw = r.int(const { col("blob_publications", "raw_size") })?;
+                    let compressed =
+                        r.int(const { col("blob_publications", "compressed_size") })?;
+                    self.domain_key("active_publication", &[space, publication], hash, 2);
+                    self.domain_key(
+                        "publication_size",
+                        &[space, publication, &raw.to_string()],
+                        hash,
+                        2,
+                    );
+                    if !notarium_canonical::blobs::valid_publication(publication)
+                        || storage != "s3_chunked_v1"
+                        || u64::try_from(raw).ok().map(|raw| {
+                            raw.div_ceil(notarium_canonical::blobs::S3_MAX_RAW_CHUNK_BYTES as u64)
+                                .max(1)
+                        }) != u64::try_from(count).ok()
+                    {
+                        return Err(invalid(ValidationReason::InvalidDigest));
+                    }
+                    self.part_witness(space, publication, count, raw, compressed, REQUIRED);
                 }
-                self.part_witness(space, publication, *count, *raw, *compressed, REQUIRED);
             }
-            (
-                "blob_parts",
-                [
-                    Text(space),
-                    Text(publication),
-                    Int(index),
-                    Int(raw),
-                    Int(compressed),
-                    Bytes(hash),
-                    Text(key),
-                    _,
-                    Int(confirmed),
-                ],
-            ) => {
-                self.note_part_digest(space, publication, *index, *raw, hash, false);
+            "blob_parts" => {
+                let space = r.text(const { col("blob_parts", "space_id") })?;
+                let publication = r.text(const { col("blob_parts", "publication_id") })?;
+                let index = r.int(const { col("blob_parts", "part_index") })?;
+                let raw = r.int(const { col("blob_parts", "raw_size") })?;
+                let compressed = r.int(const { col("blob_parts", "compressed_size") })?;
+                let hash = r.bytes(const { col("blob_parts", "part_blake3") })?;
+                let key = r.text(const { col("blob_parts", "physical_key") })?;
+                let confirmed = r.int(const { col("blob_parts", "upload_confirmed") })?;
+                self.note_part_digest(space, publication, index, raw, hash, false);
                 if self
                     .parts
                     .as_ref()
-                    .is_some_and(|group| group.space != *space || group.publication != *publication)
+                    .is_some_and(|group| group.space != space || group.publication != publication)
                 {
                     self.finish_parts();
                 }
                 let group = self.parts.get_or_insert_with(|| PublicationParts {
-                    space: space.clone(),
-                    publication: publication.clone(),
+                    space: space.to_owned(),
+                    publication: publication.to_owned(),
                     ..Default::default()
                 });
-                group.invalid |= *index != group.count
-                    || *confirmed != 1
+                group.invalid |= index != group.count
+                    || confirmed != 1
                     || !key.ends_with(&format!("spaces/{space}/cas-v1/{publication}/{index}"));
                 group.count += 1;
                 group.raw = group
                     .raw
-                    .checked_add(*raw)
+                    .checked_add(raw)
                     .ok_or_else(|| invalid(ValidationReason::InvalidDigest))?;
                 group.compressed = group
                     .compressed
-                    .checked_add(*compressed)
+                    .checked_add(compressed)
                     .ok_or_else(|| invalid(ValidationReason::InvalidDigest))?;
             }
-            (
-                "blob_catalog",
-                [
-                    Text(space),
-                    Bytes(hash),
-                    Int(raw),
-                    _,
-                    Int(count),
-                    publication,
-                    Text(admission),
-                    Text(state),
-                    ..,
-                ],
-            ) if *count > 0 => {
-                if admission != "open" || state != "active" || !matches!(row[9], Null) {
-                    return Err(invalid(ValidationReason::InvalidState));
+            "blob_catalog" => {
+                let count = r.int(const { col("blob_catalog", "ref_count") })?;
+                if count > 0 {
+                    let space = r.text(const { col("blob_catalog", "space_id") })?;
+                    let hash = r.bytes(const { col("blob_catalog", "content_blake3") })?;
+                    let raw = r.int(const { col("blob_catalog", "raw_size") })?;
+                    let admission = r.text(const { col("blob_catalog", "admission_state") })?;
+                    let state = r.text(const { col("blob_catalog", "blob_state") })?;
+                    let quarantined =
+                        r.opt_int(const { col("blob_catalog", "quarantined_at_ms") })?;
+                    if admission != "open" || state != "active" || quarantined.is_some() {
+                        return Err(invalid(ValidationReason::InvalidState));
+                    }
+                    // Every partition scans the same catalog in spool order.
+                    // Count even digests outside this partition to preserve CAS ordinals.
+                    let ordinal = self.retained;
+                    self.retained += 1;
+                    if let Some(blob) = self.blob_references(space, hash) {
+                        blob.ordinal = Some(ordinal);
+                        blob.count = blob
+                            .count
+                            .checked_add(count)
+                            .ok_or_else(|| invalid(ValidationReason::InvalidState))?;
+                        blob.check_size(raw)?;
+                    }
+                    let publication = r
+                        .opt_text(const { col("blob_catalog", "current_publication_id") })?
+                        .ok_or_else(|| invalid(ValidationReason::InvalidDigest))?;
+                    self.domain_key(
+                        "publication_size",
+                        &[space, publication, &raw.to_string()],
+                        hash,
+                        1,
+                    );
+                    self.domain_key("current_publication", &[space, publication], hash, 2);
                 }
-                // Every partition scans the same catalog in spool order.
-                // Count even digests outside this partition to preserve CAS ordinals.
-                let ordinal = self.retained;
-                self.retained += 1;
-                if let Some(blob) = self.blob_references(space, hash) {
-                    blob.ordinal = Some(ordinal);
-                    blob.count = blob
-                        .count
-                        .checked_add(*count)
-                        .ok_or_else(|| invalid(ValidationReason::InvalidState))?;
-                    blob.check_size(*raw)?;
-                }
-                let Text(publication) = publication else {
-                    return Err(invalid(ValidationReason::InvalidDigest));
-                };
-                self.domain_key(
-                    "publication_size",
-                    &[space, publication, &raw.to_string()],
-                    hash,
-                    1,
-                );
-                self.domain_key("current_publication", &[space, publication], hash, 2);
             }
             _ => {}
         }
@@ -1742,8 +2092,8 @@ mod tests {
              FROM revisions;
              INSERT INTO chat_entries
                (space_id,thread_id,entry_seq,revision_id,kind,author_id,payload_blake3,
-                referenced_notes_json,ext_space_tainted,is_chain_node,branch_depth,created_space_seq)
-             VALUES ('s','t',1,'message','human','actor',zeroblob(32),'[]',0,1,0,2001);
+                referenced_notes_json,ext_space_tainted,is_chain_node,branch_depth,created_space_seq,human_origin)
+             VALUES ('s','t',1,'message','human','actor',zeroblob(32),'[]',0,1,0,2001,1);
              INSERT INTO chat_pending_inputs
                (space_id,thread_id,input_id,ordinal,author_id,payload_blake3,queued_base_leaf_seq,
                 in_flight_run_id,mentions_agent,status,enqueued_seq)
@@ -1966,10 +2316,6 @@ mod tests {
                 true,
             ),
             (
-                "UPDATE chat_entries SET human_origin=NULL WHERE entry_seq=2",
-                true,
-            ),
-            (
                 "UPDATE chat_entries SET human_origin=0 WHERE entry_seq=2",
                 false,
             ),
@@ -2184,18 +2530,41 @@ mod tests {
     #[test]
     fn canonical_catalog_requires_the_exact_unique_index_and_triggers() {
         let db = trusted(true).unwrap();
-        assert!(check_sqlite_canonical(&db).is_err());
-        for sql in sqlite_archive_privacy_ddl().chain(sqlite_archive_versions_ddl()) {
-            db.execute_batch(&sql).unwrap();
-        }
         db.execute_batch("ANALYZE").unwrap();
         check_sqlite_canonical(&db).unwrap();
+        db.execute_batch("SAVEPOINT drop_trig; DROP TRIGGER archive_privacy_note_heads;")
+            .unwrap();
+        assert!(check_sqlite_canonical(&db).is_err());
+        db.execute_batch("ROLLBACK TO drop_trig; RELEASE drop_trig")
+            .unwrap();
         db.execute_batch(
             "DROP INDEX uq_spaces_slug_fold;
              CREATE INDEX uq_spaces_slug_fold ON spaces (slug_fold);",
         )
         .unwrap();
         assert!(check_sqlite_canonical(&db).is_err());
+    }
+
+    #[test]
+    fn narrow_pg_integer_columns_match_postgres_baseline_ddl() {
+        use notarium_canonical::schema::POSTGRES_BASELINE_DDL;
+        let mut from_ddl = BTreeSet::new();
+        for table in CANONICAL_TABLES {
+            let pg_start = format!("CREATE TABLE IF NOT EXISTS {} (", table.name);
+            let (_, rest) = POSTGRES_BASELINE_DDL
+                .split_once(&pg_start)
+                .unwrap_or_else(|| panic!("missing table {}", table.name));
+            let (body, _) = rest.split_once("\n)").unwrap();
+            for line in body.lines() {
+                let mut words = line.split_ascii_whitespace();
+                let Some(name) = words.next() else { continue };
+                if words.next().map(|t| t.trim_end_matches(',')) == Some("INTEGER") {
+                    from_ddl.insert((table.name, name));
+                }
+            }
+        }
+        let compiled: BTreeSet<(&str, &str)> = NARROW_PG_INTEGERS.iter().copied().collect();
+        assert_eq!(compiled, from_ddl);
     }
 
     #[test]
@@ -2273,8 +2642,8 @@ mod tests {
         db.execute(
             "INSERT INTO chat_entries
                 (space_id,thread_id,entry_seq,revision_id,kind,author_id,inline_text,
-                 referenced_notes_json,ext_space_tainted,is_chain_node,branch_depth,created_space_seq)
-             VALUES ('s','t',1,'legacyEntry1','human','legacyActor1','text',?1,0,1,0,4)",
+                 referenced_notes_json,ext_space_tainted,is_chain_node,branch_depth,created_space_seq,human_origin)
+             VALUES ('s','t',1,'legacyEntry1','human','legacyActor1','text',?1,0,1,0,4,1)",
             [serde_json::to_string(&refs).unwrap()],
         ).unwrap();
         let check = || check_sqlite_chat_entries(&db, &Cancellation::default());

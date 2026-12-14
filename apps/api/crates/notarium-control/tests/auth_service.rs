@@ -81,7 +81,9 @@ async fn postgres_archive_effect_rechecks_both_sessions_before_notify_arrives() 
     let caller = account_context(&worker, reader.token.expose()).await;
     let origin = JobDelegation::capture(origin.auth(), &history).unwrap();
     let caller = JobDelegation::capture(caller.auth(), &history).unwrap();
-    let (_, _, read_lease) = worker
+    let RegisteredArchiveReaders {
+        lease: read_lease, ..
+    } = worker
         .register_archive_readers(budget(), &caller, &origin)
         .await
         .unwrap();
@@ -103,7 +105,7 @@ async fn postgres_archive_effect_rechecks_both_sessions_before_notify_arrives() 
         .logout(evidence(AuthEvidenceKind::Session, owner.token.expose()))
         .await
         .unwrap();
-    for lease in [read_lease, job_lease] {
+    for lease in [read_lease, job_lease.into()] {
         lease.check().expect("local revocation has not arrived");
         denied(lease.revalidate_archive().await);
     }
@@ -113,6 +115,72 @@ async fn postgres_archive_effect_rechecks_both_sessions_before_notify_arrives() 
         .execute("UPDATE space_admission SET admission_epoch=admission_epoch+1")
         .await;
     denied(unaffected.revalidate_archive().await);
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn postgres_archive_registration_reads_committed_under_repeatable_read_default() {
+    let _serial = AUTH_TEST_LOCK.lock().await;
+    let mut fixture = Fixture::new(true, "archive_read_committed").await;
+    let service = fixture.service(AuthenticationMode::Password).await.unwrap();
+    let bootstrap = service
+        .bootstrap(
+            empty(),
+            budget(),
+            BootstrapAccount {
+                username: "rr-operator".into(),
+                email: None,
+                display_name: "RR Operator".into(),
+                password: Some(secret("initial password")),
+            },
+        )
+        .await
+        .unwrap();
+    let session = bootstrap.session.unwrap();
+    let personal = bootstrap.account.personal_space.unwrap();
+    let history = fixture.catalog.entries.lock().unwrap()[&personal]
+        .2
+        .history
+        .clone();
+    let account = account_context(&service, session.token.expose()).await;
+    let delegation = JobDelegation::capture(account.auth(), &history).unwrap();
+    drop(service);
+
+    // Force new connections to default to REPEATABLE READ and reopen ControlStore.
+    fixture.set_postgres_default_repeatable_read().await;
+    let rr_service = fixture.service(AuthenticationMode::Password).await.unwrap();
+
+    // Block register_archive_readers on its first statement (pg_advisory_xact_lock_shared).
+    // Under bare BEGIN + REPEATABLE READ, that statement would freeze the snapshot
+    // before the concurrent session revocation commits.
+    let Observer::Postgres(observer) = &mut fixture.observer else {
+        unreachable!()
+    };
+    sqlx::query("SELECT pg_advisory_lock($1)")
+        .bind(0x4e54_4354_524c_i64)
+        .execute(&mut *observer)
+        .await
+        .unwrap();
+    let reg = tokio::spawn({
+        let delegation = delegation.clone();
+        async move {
+            rr_service
+                .register_archive_readers(budget(), &delegation, &delegation)
+                .await
+        }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    sqlx::query("UPDATE v1_control.sessions SET revoked_at = 1")
+        .execute(&mut *observer)
+        .await
+        .unwrap();
+    sqlx::query("SELECT pg_advisory_unlock($1)")
+        .bind(0x4e54_4354_524c_i64)
+        .execute(&mut *observer)
+        .await
+        .unwrap();
+
+    denied(reg.await.unwrap());
     fixture.close().await;
 }
 

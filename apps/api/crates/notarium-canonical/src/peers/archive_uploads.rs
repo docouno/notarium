@@ -5,7 +5,7 @@ use notarium_core::{
     error::{PortError, ValidationReason},
     ids::{ArtifactId, ContentDigest, HistoryIncarnation, PrincipalId},
     model::HistoryScope,
-    ports::{AuthorityGuard, CallBudget, ContentJobKind, RevocationLease, SpaceContext},
+    ports::{ArchiveRevocationLease, AuthorityGuard, CallBudget, ContentJobKind, SpaceContext},
 };
 
 use super::archive_import::{ArchiveAdmission, ArchiveObject, ArchiveObjectKind};
@@ -43,7 +43,7 @@ const UPLOAD_CAN_RETIRE: &str = "a.state='retiring'
             a.history_incarnation<>s.history_incarnation OR j.state IN ('failed','succeeded','cancelled')
             OR (a.state='pending' AND a.job_id IS NOT NULL AND (
                 j.state<>'running' OR j.lease_epoch<>a.lease_epoch OR j.lease_until_ms<=$1
-                OR j.claim_space_epoch IS DISTINCT FROM s.active_epoch))))";
+                OR j.claim_space_epoch<>s.active_epoch))))";
 
 const MAX_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 const SOURCE_TTL_MS: i64 = 7 * 24 * 60 * 60 * 1_000;
@@ -178,7 +178,7 @@ impl CanonicalStore {
         &self,
         ctx: &SpaceContext,
         object: ArchiveObject,
-        registration: Box<dyn RevocationLease>,
+        registration: Box<dyn ArchiveRevocationLease>,
     ) -> Result<(), PortError> {
         let scope = ctx.scope().clone();
         object.scope.check(&scope)?;

@@ -1,7 +1,7 @@
 //! linear phase clients; the worker owns every actual DB/file handle.
 use super::{failure, session::Session, worker::Command};
 use notarium_core::{error::PortError, ports::*};
-use std::sync::{Arc, atomic::Ordering};
+use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
 
 pub(crate) struct Client {
@@ -201,45 +201,6 @@ impl BackupSnapshot for Snapshot {
         &mut self,
         budget: BackupBudget,
         cancellation: Cancellation,
-    ) -> PortFuture<'_, BackupSpool> {
-        Box::pin(async move {
-            if !self.owns || self.spooled {
-                return Err(failure());
-            }
-            // Keep this outer guard through receipt acceptance: an ACK left unread in a
-            // oneshot is not ownership transfer to the caller.
-            let operation = Operation {
-                session: self.client.session.clone(),
-                complete: false,
-            };
-            let receipt = self
-                .client
-                .request(|reply| Command::Spool {
-                    budget,
-                    cancellation,
-                    reply,
-                })
-                .await?;
-            // The worker races this CAS with abort. It may remove an unclaimed artifact
-            // only after winning Pending->Aborted; acceptance can never return a deleted
-            // artifact. Durable file+manifest completion precedes this transfer.
-            self.client.session.check()?;
-            self.client
-                .session
-                .receipt
-                .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
-                .map_err(|_| failure())?;
-            self.client.session.wake();
-            self.spooled = true;
-            self.owns = false;
-            operation.complete();
-            Ok(receipt)
-        })
-    }
-    fn spool_temporary(
-        &mut self,
-        budget: BackupBudget,
-        cancellation: Cancellation,
     ) -> PortFuture<'_, TemporaryBackupSpool> {
         Box::pin(async move {
             if !self.owns || self.spooled {
@@ -247,7 +208,7 @@ impl BackupSnapshot for Snapshot {
             }
             let spool = self
                 .client
-                .request(|reply| Command::SpoolTemporary {
+                .request(|reply| Command::Spool {
                     budget,
                     cancellation,
                     reply,

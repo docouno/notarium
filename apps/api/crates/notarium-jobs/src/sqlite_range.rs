@@ -1,6 +1,8 @@
 //! Read-only SQLite VFS for one owned, bounded archive window. No callback can
 //! open host files, create a journal, request mmap, or write to the backing data.
 
+#![allow(unsafe_code)]
+
 use std::{
     ffi::{CStr, CString, c_char, c_int, c_void},
     io::{Read, Seek, SeekFrom},

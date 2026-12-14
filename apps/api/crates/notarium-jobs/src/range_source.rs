@@ -7,11 +7,10 @@ use notarium_core::ports::Cancellation;
 
 /// Any number of independently seekable, bounded views over one opened source.
 pub(crate) struct RangeSource<R> {
-    inner: Arc<Mutex<R>>,
+    inner: Arc<Mutex<(R, Option<io::ErrorKind>)>>,
     start: u64,
     length: u64,
     position: u64,
-    source_error: Option<io::ErrorKind>,
     cancellation: Option<Cancellation>,
 }
 
@@ -25,11 +24,10 @@ impl<R: Seek> RangeSource<R> {
 impl<R> RangeSource<R> {
     pub(crate) fn with_length(inner: R, length: u64) -> Self {
         Self {
-            inner: Arc::new(Mutex::new(inner)),
+            inner: Arc::new(Mutex::new((inner, None))),
             start: 0,
             length,
             position: 0,
-            source_error: None,
             cancellation: None,
         }
     }
@@ -62,14 +60,13 @@ impl<R> RangeSource<R> {
             start: self.start + start,
             length,
             position: 0,
-            source_error: None,
             cancellation: self.cancellation.clone(),
         })
     }
 
     /// Only faults on the underlying reader, never view bounds or decoder errors.
     pub(crate) fn source_error(&self) -> Option<io::ErrorKind> {
-        self.source_error
+        self.inner.lock().ok().and_then(|guard| guard.1)
     }
 
     pub(crate) fn len(&self) -> u64 {
@@ -84,7 +81,6 @@ impl<R> Clone for RangeSource<R> {
             start: self.start,
             length: self.length,
             position: 0,
-            source_error: None,
             cancellation: self.cancellation.clone(),
         }
     }
@@ -98,22 +94,22 @@ impl<R: Read + Seek> Read for RangeSource<R> {
         if len == 0 {
             return Ok(0);
         }
-        let mut source = self
+        let mut guard = self
             .inner
             .lock()
             .map_err(|_| io::Error::other("archive source closed"))?;
         self.check_cancellation()?;
-        let read = match source.seek(SeekFrom::Start(self.start + self.position)) {
+        let read = match guard.0.seek(SeekFrom::Start(self.start + self.position)) {
             Ok(_) => {
                 self.check_cancellation()?;
-                source.read(&mut bytes[..len])
+                guard.0.read(&mut bytes[..len])
             }
             Err(error) => Err(error),
         };
         // read_exact can recover from Interrupted. A physical EOF inside a
         // known range is distinct from reaching the end of the view above.
-        if matches!(self.source_error, None | Some(io::ErrorKind::Interrupted)) {
-            self.source_error = match &read {
+        if matches!(guard.1, None | Some(io::ErrorKind::Interrupted)) {
+            guard.1 = match &read {
                 Ok(0) => Some(io::ErrorKind::UnexpectedEof),
                 Ok(_) => None,
                 Err(error) => Some(error.kind()),

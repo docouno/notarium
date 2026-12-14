@@ -351,8 +351,8 @@ async fn l1_postgres_bootstrap_idempotence_and_fail_closed_guards() {
     }
     sqlx::raw_sql(
         "INSERT INTO spaces VALUES ('sp_00000000000000000000000000000001',decode('00000000000000000000000000000000','hex'),'root','home','home','personal','owner','active',1,0,0,'{}',0,0);
-         INSERT INTO content_jobs(space_id,job_id,job_kind,state,lease_epoch,artifacts_json,result_msgpack,created_seq,updated_seq)
-         VALUES ('sp_00000000000000000000000000000001','j','backup','queued',0,'[]',decode(repeat('aa',8192),'hex'),1,1);
+         INSERT INTO content_jobs(space_id,job_id,job_kind,payload_msgpack,state,lease_epoch,artifacts_json,result_msgpack,created_seq,updated_seq)
+         VALUES ('sp_00000000000000000000000000000001','j','backup',decode('80','hex'),'queued',0,'[]',decode(repeat('aa',8192),'hex'),1,1);
          INSERT INTO account_catalog_receipts VALUES ('owner','actor','key',decode(repeat('00',32),'hex'),decode(repeat('aa',4096),'hex'))",
     )
     .execute(&mut raw)

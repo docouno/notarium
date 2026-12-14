@@ -10,14 +10,13 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
 use tokio::sync::{Notify, mpsc};
 pub(crate) struct Session {
     pub(crate) operation: OperationBudget,
-    pub(crate) receipt: AtomicU8,
     pub(crate) interrupts: Mutex<Vec<rusqlite::InterruptHandle>>,
     original: Cancellation,
     local: Cancellation,
@@ -53,7 +52,6 @@ impl Session {
         let started = Instant::now();
         Arc::new(Self {
             operation: OperationBudget::new(call),
-            receipt: AtomicU8::new(0),
             interrupts: Mutex::new(Vec::new()),
             original,
             local,

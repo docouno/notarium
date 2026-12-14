@@ -1387,10 +1387,16 @@ async fn finish_committed_purge(
     budget: &notarium_core::ports::CallBudget,
     deadline: &super::common::CommandDeadline,
 ) -> Result<(), PortError> {
-    deadline
+    let outcome = deadline
         .wait(budget, || drive_pending_purge_steps_2_and_3(store, pending))
         .await
-        .map_err(|err| unknown_commit_outcome("purge_completion_interrupted", err.to_string()))?
+        .map_err(|err| unknown_commit_outcome("purge_completion_interrupted", err.to_string()))?;
+    outcome.map_err(|err| {
+        unknown_commit_outcome(
+            "purge_completion_incomplete",
+            format!("Step 1 SQL fence committed; follow-up incomplete: {err}"),
+        )
+    })
 }
 
 async fn drive_pending_purge_steps_2_and_3(
@@ -1416,24 +1422,14 @@ async fn drive_pending_purge_steps_2_and_3(
                 "cas_retirement_step_failed",
             )
             .await;
-            return Err(unknown_commit_outcome(
-                "purge_step2_cas_retirement_incomplete",
-                format!("Step 1 SQL fence committed; CAS retirement incomplete: {err}"),
-            ));
+            return Err(err);
         }
     }
 
-    if let Err(err) =
-        mark_pending_purge_cas_retired(store, &exec.scope, exec.active_epoch, &exec.purge_id).await
-    {
-        return Err(unknown_commit_outcome(
-            "purge_step2_mark_cas_retired_failed",
-            format!("CAS retired, phase update failed: {err}"),
-        ));
-    }
+    mark_pending_purge_cas_retired(store, &exec.scope, exec.active_epoch, &exec.purge_id).await?;
 
     // Step 3: Mark `pending_purges` and `command_receipts` completed!
-    if let Err(err) = mark_pending_purge_completed_tx(
+    mark_pending_purge_completed_tx(
         store,
         &exec.scope,
         exec.active_epoch,
@@ -1441,13 +1437,7 @@ async fn drive_pending_purge_steps_2_and_3(
         &exec.actor_id,
         &exec.idempotency_key,
     )
-    .await
-    {
-        return Err(unknown_commit_outcome(
-            "purge_step3_complete_failed",
-            format!("CAS retired, final completion update failed: {err}"),
-        ));
-    }
+    .await?;
 
     Ok(())
 }
@@ -1877,7 +1867,8 @@ async fn execute_sql_erasure_for_old_note_tx(
                     BackendConn::Sqlite(conn) => {
                         sqlx::query(
                             "UPDATE content_jobs
-                             SET payload_msgpack = NULL, result_msgpack = NULL,
+                             SET payload_msgpack = NULL, delegation_msgpack = NULL,
+                                 result_msgpack = NULL,
                                  artifacts_json = '[]', payload_erased_by_purge = 1,
                                  required_classes_mask = required_classes_mask | ?
                              WHERE space_id = ? AND job_id = ?",
@@ -1894,7 +1885,8 @@ async fn execute_sql_erasure_for_old_note_tx(
                     BackendConn::Postgres(conn) => {
                         sqlx::query(
                             "UPDATE content_jobs
-                             SET payload_msgpack = NULL, result_msgpack = NULL,
+                             SET payload_msgpack = NULL, delegation_msgpack = NULL,
+                                 result_msgpack = NULL,
                                  artifacts_json = '[]', payload_erased_by_purge = 1,
                                  required_classes_mask = required_classes_mask | $1
                              WHERE space_id = $2 AND job_id = $3",
@@ -2645,7 +2637,7 @@ async fn mark_pending_purge_cas_retired(
                         .execute(&mut **conn)
                         .await
                         .map_err(|err| {
-                            internal_not_committed("sqlite_mark_cas_retired", err.to_string())
+                            crate::codec::sql_not_committed("sqlite_mark_cas_retired", err)
                         })?;
                     }
                     BackendConn::Postgres(conn) => {
@@ -2660,7 +2652,7 @@ async fn mark_pending_purge_cas_retired(
                         .execute(&mut **conn)
                         .await
                         .map_err(|err| {
-                            internal_not_committed("pg_mark_cas_retired", err.to_string())
+                            crate::codec::sql_not_committed("pg_mark_cas_retired", err)
                         })?;
                     }
                 }
@@ -2703,7 +2695,7 @@ async fn mark_pending_purge_completed_tx(
                         .execute(&mut **conn)
                         .await
                         .map_err(|err| {
-                            internal_not_committed("sqlite_complete_pending_purge", err.to_string())
+                            crate::codec::sql_not_committed("sqlite_complete_pending_purge", err)
                         })?;
 
                         sqlx::query(
@@ -2718,7 +2710,7 @@ async fn mark_pending_purge_completed_tx(
                         .execute(&mut **conn)
                         .await
                         .map_err(|err| {
-                            internal_not_committed("sqlite_complete_purge_receipt", err.to_string())
+                            crate::codec::sql_not_committed("sqlite_complete_purge_receipt", err)
                         })?;
                     }
                     BackendConn::Postgres(conn) => {
@@ -2735,7 +2727,7 @@ async fn mark_pending_purge_completed_tx(
                         .execute(&mut **conn)
                         .await
                         .map_err(|err| {
-                            internal_not_committed("pg_complete_pending_purge", err.to_string())
+                            crate::codec::sql_not_committed("pg_complete_pending_purge", err)
                         })?;
 
                         sqlx::query(
@@ -2750,7 +2742,7 @@ async fn mark_pending_purge_completed_tx(
                         .execute(&mut **conn)
                         .await
                         .map_err(|err| {
-                            internal_not_committed("pg_complete_purge_receipt", err.to_string())
+                            crate::codec::sql_not_committed("pg_complete_purge_receipt", err)
                         })?;
                     }
                 }
@@ -2830,14 +2822,12 @@ pub(crate) async fn has_incomplete_pending_purges_tx(
             .bind(space_id.as_str())
             .fetch_one(&mut **conn)
             .await
-            .map_err(|err| {
-                internal_not_committed("sqlite_check_incomplete_purges", err.to_string())
-            }),
+            .map_err(|err| crate::codec::sql_not_committed("sqlite_check_incomplete_purges", err)),
         BackendConn::Postgres(conn) => sqlx::query_scalar(PENDING)
             .bind(space_id.as_str())
             .fetch_one(&mut **conn)
             .await
-            .map_err(|err| internal_not_committed("pg_check_incomplete_purges", err.to_string())),
+            .map_err(|err| crate::runtime::pg_read_error("pg_check_incomplete_purges", err)),
     }
 }
 

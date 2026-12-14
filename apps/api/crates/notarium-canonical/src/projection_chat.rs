@@ -99,8 +99,7 @@ impl ProjectionChatHead {
         let live_mask = live_taint_mask
             .map(crate::chats::decode_chat_taint_mask)
             .unwrap_or(0);
-        let taint_mask =
-            crate::chats::merge_thread_taint_mask(live_mask, meta.taint_mask, meta.tainted);
+        let taint_mask = crate::chats::merge_thread_taint_mask(live_mask, meta.taint_mask);
         let title: Arc<str> = meta.title.into();
         Self {
             title: Arc::clone(&title),
@@ -1716,8 +1715,8 @@ mod sqlite_access_tests {
                 "WITH RECURSIVE seq(i) AS (SELECT ?1+1 UNION ALL SELECT i+1 FROM seq WHERE i<?2)";
             db.execute(&format!("{range} INSERT INTO chat_entries
                 (space_id, thread_id, entry_seq, revision_id, kind, author_id, inline_text, referenced_notes_json,
-                 ext_space_tainted, is_chain_node, branch_depth, created_space_seq)
-                SELECT 's','t',i,'r','human','a','hi','[]',0,1,0,i+2 FROM seq"), params![previous, size]).unwrap();
+                 ext_space_tainted, is_chain_node, branch_depth, created_space_seq, human_origin)
+                SELECT 's','t',i,'r','human','a','hi','[]',0,1,0,i+2,1 FROM seq"), params![previous, size]).unwrap();
             db.execute(
                 &format!(
                     "{range} INSERT INTO chat_entry_note_refs

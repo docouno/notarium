@@ -158,7 +158,7 @@ pub struct PreparedBlobPart {
     pub part_index: u32,
     pub raw_size: u64,
     pub part_blake3: ContentDigest,
-    pub compressed: Arc<[u8]>,
+    pub compressed: bytes::Bytes,
 }
 
 /// Immutable, replayable prepared CAS payload computed before any external I/O.
@@ -220,7 +220,7 @@ impl PreparedBlobSource {
                         part_index: 0,
                         raw_size: 0,
                         part_blake3: digest,
-                        compressed: Arc::from(encoded),
+                        compressed: bytes::Bytes::from(encoded),
                     });
                 } else {
                     for (idx, chunk) in raw.chunks(S3_MAX_RAW_CHUNK_BYTES).enumerate() {
@@ -236,7 +236,7 @@ impl PreparedBlobSource {
                             part_index: part_idx,
                             raw_size: chunk.len() as u64,
                             part_blake3: part_digest,
-                            compressed: Arc::from(encoded),
+                            compressed: bytes::Bytes::from(encoded),
                         });
                     }
                 }
@@ -1001,184 +1001,10 @@ impl crate::CanonicalStore {
             ));
         }
 
-        // Legacy/restored local CAS without `.pairing.json`: verify every live
-        // referenced publication in `blob_catalog` exists on disk in bounded
-        // keyset chunks (O(1) extra RAM), or when no live references exist, that
-        // at least one non-retired publication matches SQLite, before stamping
-        // `.pairing.json`.
-        let has_live_refs: bool = self
-            .with_read_tx(|tx| {
-                Box::pin(async move {
-                    let BackendConn::Sqlite(conn) = tx else {
-                        unreachable!("local pairing requires LocalSqlite profile");
-                    };
-                    let exists: i64 = sqlx::query_scalar(
-                        "SELECT EXISTS(SELECT 1 FROM blob_catalog WHERE ref_count > 0)",
-                    )
-                    .fetch_one(&mut **conn)
-                    .await
-                    .map_err(|err| {
-                        internal_not_committed("sqlite_pairing_live_refs_exists", err.to_string())
-                    })?;
-                    Ok(exists != 0)
-                })
-            })
-            .await?;
-        if has_live_refs {
-            const PAIRING_CATALOG_CHUNK: i64 = 4096;
-            let mut cursor: Option<(String, Vec<u8>)> = None;
-            loop {
-                let page_cursor = cursor.clone();
-                let rows: Vec<(String, Vec<u8>, Option<String>)> = self
-                    .with_read_tx(move |tx| {
-                        Box::pin(async move {
-                            let BackendConn::Sqlite(conn) = tx else {
-                                unreachable!("local pairing requires LocalSqlite profile");
-                            };
-                            match page_cursor {
-                                None => sqlx::query_as(
-                                    "SELECT space_id, content_blake3, current_publication_id
-                                     FROM blob_catalog
-                                     WHERE ref_count > 0
-                                     ORDER BY space_id ASC, content_blake3 ASC
-                                     LIMIT ?1",
-                                )
-                                .bind(PAIRING_CATALOG_CHUNK)
-                                .fetch_all(&mut **conn)
-                                .await
-                                .map_err(|err| {
-                                    internal_not_committed(
-                                        "sqlite_pairing_live_refs",
-                                        err.to_string(),
-                                    )
-                                }),
-                                Some((after_space, after_hash)) => sqlx::query_as(
-                                    "SELECT space_id, content_blake3, current_publication_id
-                                     FROM blob_catalog
-                                     WHERE ref_count > 0
-                                       AND (space_id, content_blake3) > (?1, ?2)
-                                     ORDER BY space_id ASC, content_blake3 ASC
-                                     LIMIT ?3",
-                                )
-                                .bind(after_space)
-                                .bind(after_hash)
-                                .bind(PAIRING_CATALOG_CHUNK)
-                                .fetch_all(&mut **conn)
-                                .await
-                                .map_err(|err| {
-                                    internal_not_committed(
-                                        "sqlite_pairing_live_refs",
-                                        err.to_string(),
-                                    )
-                                }),
-                            }
-                        })
-                    })
-                    .await?;
-                if rows.is_empty() {
-                    break;
-                }
-                let mut batch = Vec::with_capacity(rows.len());
-                for (space_str, hash_bytes, pub_id_opt) in rows {
-                    cursor = Some((space_str.clone(), hash_bytes));
-                    let pub_id = pub_id_opt.ok_or_else(|| {
-                        internal_not_committed(
-                            "local_cas_pairing_corrupt_catalog",
-                            "live blob_catalog row has ref_count > 0 without current_publication_id",
-                        )
-                    })?;
-                    let space_id = SpaceId::parse(&space_str).map_err(|err| {
-                        internal_not_committed("sqlite_pairing_live_space_id", err.to_string())
-                    })?;
-                    batch.push((space_id, pub_id));
-                }
-                let batch_len = batch.len();
-                let local_check = Arc::clone(local);
-                let all_present = self
-                    .run_local_cas_blocking("local_cas_pairing_verify_join", move || {
-                        local_check.verify_publications_on_disk(&batch)
-                    })
-                    .await??;
-                if !all_present {
-                    return Err(internal_not_committed(
-                        "local_cas_pairing_mismatch",
-                        "unmarked local CAS is missing live publications referenced by canonical SQLite",
-                    ));
-                }
-                if (batch_len as i64) < PAIRING_CATALOG_CHUNK {
-                    break;
-                }
-            }
-        } else {
-            let local_scan = Arc::clone(local);
-            let entries = self
-                .run_local_cas_blocking("local_cas_pairing_scan_join", move || {
-                    local_scan.list_all_publications()
-                })
-                .await??;
-            let mut by_space: HashMap<SpaceId, Vec<String>> = HashMap::new();
-            for (space_id, pub_id) in entries {
-                by_space.entry(space_id).or_default().push(pub_id);
-            }
-            let mut matched_any = false;
-            'probe: for (space_id, pub_ids) in by_space {
-                for chunk in pub_ids.chunks(512) {
-                    let space_chk = space_id.clone();
-                    let chunk_vec: Vec<String> = chunk.to_vec();
-                    let found: bool = self
-                        .with_read_tx(|tx| {
-                            Box::pin(async move {
-                                let BackendConn::Sqlite(conn) = tx else {
-                                    unreachable!("local pairing requires LocalSqlite profile");
-                                };
-                                let encoded = serde_json::to_string(&chunk_vec).map_err(|err| {
-                                    internal_not_committed(
-                                        "sqlite_encode_pairing_pub_batch",
-                                        err.to_string(),
-                                    )
-                                })?;
-                                let row: Option<String> = sqlx::query_scalar(
-                                    "SELECT publication_id FROM blob_publications
-                                     WHERE space_id = ?1
-                                       AND state <> 'retired'
-                                       AND publication_id IN (SELECT value FROM json_each(?2))
-                                     LIMIT 1",
-                                )
-                                .bind(space_chk.as_str())
-                                .bind(encoded)
-                                .fetch_optional(&mut **conn)
-                                .await
-                                .map_err(|err| {
-                                    internal_not_committed(
-                                        "sqlite_batch_pairing_publications",
-                                        err.to_string(),
-                                    )
-                                })?;
-                                Ok(row.is_some())
-                            })
-                        })
-                        .await?;
-                    if found {
-                        matched_any = true;
-                        break 'probe;
-                    }
-                }
-            }
-            if !matched_any {
-                return Err(internal_not_committed(
-                    "local_cas_pairing_mismatch",
-                    "populated local CAS contains no active publications matching canonical SQLite",
-                ));
-            }
-        }
-
-        let local_write = Arc::clone(local);
-        let pairing_owned = pairing.clone();
-        self.run_local_cas_blocking("local_cas_pairing_write_join", move || {
-            local_write.write_pairing_identity(&pairing_owned)
-        })
-        .await??;
-        Ok(())
+        Err(internal_not_committed(
+            "local_cas_pairing_mismatch",
+            "populated local CAS is missing its required .pairing.json identity",
+        ))
     }
 
     /// Startup-only lock-free orphan GC for `LocalZstdV1`: inspects only

@@ -839,11 +839,31 @@ pub trait SessionRevocationPort: Send + Sync {
 /// associated call.
 pub trait RevocationLease: Send + Sync {
     fn check(&self) -> Result<(), crate::error::PortError>;
+}
 
+/// Revocation lease bound to an archive job or download. Requires an explicit
+/// distributed authority refresh under the shared archive settlement fence.
+pub trait ArchiveRevocationLease: RevocationLease {
     /// Refresh distributed authority under the shared archive settlement lock.
     /// The caller still checks the synchronous lease before the effect.
-    fn revalidate_archive(&self) -> PortFuture<'_, ()> {
-        Box::pin(async { Ok(()) })
+    fn revalidate_archive(&self) -> PortFuture<'_, ()>;
+}
+
+/// Dual-credential archive read registration sharing one revocation lease and
+/// one expiry boundary. `origin` is `Some` only when caller and original
+/// exporter differ in credential or delegated ceiling.
+#[derive(Clone)]
+pub struct RegisteredArchiveReaders {
+    pub caller: SpaceContext,
+    pub origin: Option<SpaceContext>,
+    pub lease: Arc<dyn ArchiveRevocationLease>,
+}
+
+impl std::fmt::Debug for RegisteredArchiveReaders {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RegisteredArchiveReaders")
+            .field("has_origin", &self.origin.is_some())
+            .finish_non_exhaustive()
     }
 }
 
@@ -932,8 +952,17 @@ pub struct BackupSpool {
     pub witness: BackupWitness,
 }
 
+/// Participant-owned async cleanup hook for a [`TemporaryBackupSpool`].
+/// Implementations also retain a best-effort `Drop` fallback if the caller
+/// drops the last handle without calling [`TemporaryBackupSpool::close`].
+pub trait TemporaryBackupOwner: Send + Sync + 'static {
+    fn close(self: Box<Self>) -> PortFuture<'static, ()>;
+}
+
 /// Private working file for an in-process backup consumer. Keep a lease alive
-/// for every reader. The participant reclaims its file after the last lease.
+/// for every reader. Call [`Self::close`] on the last lease to reclaim the
+/// file asynchronously off the caller's executor; dropping the last lease
+/// triggers best-effort participant cleanup.
 #[derive(Clone)]
 pub struct TemporaryBackupSpool {
     inner: Arc<TemporaryBackupFile>,
@@ -942,16 +971,27 @@ pub struct TemporaryBackupSpool {
 struct TemporaryBackupFile {
     receipt: BackupSpool,
     path: PathBuf,
-    _owner: Box<dyn Send + Sync>,
+    owner: std::sync::Mutex<Option<Box<dyn TemporaryBackupOwner>>>,
+}
+
+impl std::fmt::Debug for TemporaryBackupSpool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TemporaryBackupSpool")
+            .field("artifact", &self.inner.receipt.artifact)
+            .field("kind", &self.inner.receipt.kind)
+            .field("bytes", &self.inner.receipt.bytes)
+            .field("digest", &self.inner.receipt.digest)
+            .finish_non_exhaustive()
+    }
 }
 
 impl TemporaryBackupSpool {
-    pub fn new(receipt: BackupSpool, path: PathBuf, owner: impl Send + Sync + 'static) -> Self {
+    pub fn new(receipt: BackupSpool, path: PathBuf, owner: impl TemporaryBackupOwner) -> Self {
         Self {
             inner: Arc::new(TemporaryBackupFile {
                 receipt,
                 path,
-                _owner: Box::new(owner),
+                owner: std::sync::Mutex::new(Some(Box::new(owner))),
             }),
         }
     }
@@ -962,6 +1002,21 @@ impl TemporaryBackupSpool {
 
     pub fn path(&self) -> &Path {
         &self.inner.path
+    }
+
+    /// Release this handle. If it is the last live handle, asynchronously
+    /// reclaim the temporary spool file and await participant cleanup.
+    pub async fn close(self) -> Result<(), crate::error::PortError> {
+        if let Some(mut file) = Arc::into_inner(self.inner)
+            && let Some(owner) = file
+                .owner
+                .get_mut()
+                .unwrap_or_else(|err| err.into_inner())
+                .take()
+        {
+            owner.close().await?;
+        }
+        Ok(())
     }
 }
 
@@ -1007,13 +1062,6 @@ pub trait BackupSnapshot: Send {
         &mut self,
         budget: BackupBudget,
         cancellation: Cancellation,
-    ) -> PortFuture<'_, BackupSpool>;
-    fn spool_temporary(
-        &mut self,
-        _budget: BackupBudget,
-        _cancellation: Cancellation,
-    ) -> PortFuture<'_, TemporaryBackupSpool> {
-        Box::pin(async { Err(DomainError::validation(ValidationReason::InvalidState).into()) })
-    }
+    ) -> PortFuture<'_, TemporaryBackupSpool>;
     fn close(self: Box<Self>) -> PortFuture<'static, ()>;
 }

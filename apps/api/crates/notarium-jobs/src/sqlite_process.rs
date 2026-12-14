@@ -52,9 +52,16 @@ impl Default for SqliteVerifier {
 }
 
 impl SqliteVerifier {
+    pub const MIN_HEAP_BYTES: u64 = 64 * 1024;
+    pub const MAX_HEAP_BYTES: u64 = 512 * 1024 * 1024;
+
     pub fn with_command(mut self, program: PathBuf, arguments: Vec<OsString>) -> Self {
         self.program = Some((program, arguments));
         self
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), PortError> {
+        validate_heap(self.heap_bytes)
     }
 }
 
@@ -231,12 +238,7 @@ pub fn run_sqlite_verifier() -> Result<(), PortError> {
     cap_verifier_heap(request.heap_bytes)?;
     let channel = Arc::new(Mutex::new((stdin, stdout)));
     let range = |id, len| {
-        let channel: Box<dyn SeekRead> = Box::new(ChildWindow {
-            id,
-            len,
-            position: 0,
-            channel: channel.clone(),
-        });
+        let channel: Box<dyn SeekRead> = Box::new(ChildWindow::new(id, len, channel.clone()));
         RangeSource::new(channel).map_err(io_error)
     };
     let manifest = request.manifest;
@@ -280,31 +282,82 @@ struct ChildWindow {
     id: u8,
     len: u64,
     position: u64,
+    buf: Vec<u8>,
+    buf_start: u64,
+    buf_len: usize,
     channel: Arc<Mutex<(io::Stdin, io::Stdout)>>,
+}
+
+impl ChildWindow {
+    fn new(id: u8, len: u64, channel: Arc<Mutex<(io::Stdin, io::Stdout)>>) -> Self {
+        Self {
+            id,
+            len,
+            position: 0,
+            buf: Vec::new(),
+            buf_start: 0,
+            buf_len: 0,
+            channel,
+        }
+    }
+
+    fn fetch_exact(
+        channel: &Mutex<(io::Stdin, io::Stdout)>,
+        id: u8,
+        offset: u64,
+        dest: &mut [u8],
+    ) -> io::Result<()> {
+        let mut channel = channel
+            .lock()
+            .map_err(|_| io::Error::other("verifier pipe closed"))?;
+        let mut header = [0; 13];
+        header[0] = id;
+        header[1..9].copy_from_slice(&offset.to_be_bytes());
+        header[9..].copy_from_slice(&(dest.len() as u32).to_be_bytes());
+        channel.1.write_all(&header)?;
+        channel.1.flush()?;
+        channel.0.read_exact(dest)
+    }
 }
 
 impl Read for ChildWindow {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
-        let amount = bytes
-            .len()
-            .min(MAX_READ)
-            .min((self.len - self.position) as usize);
-        if amount == 0 {
+        let remaining = self.len.saturating_sub(self.position);
+        if remaining == 0 || bytes.is_empty() {
             return Ok(0);
         }
-        let mut channel = self
-            .channel
-            .lock()
-            .map_err(|_| io::Error::other("verifier pipe closed"))?;
-        let mut header = [0; 13];
-        header[0] = self.id;
-        header[1..9].copy_from_slice(&self.position.to_be_bytes());
-        header[9..].copy_from_slice(&(amount as u32).to_be_bytes());
-        channel.1.write_all(&header)?;
-        channel.1.flush()?;
-        channel.0.read_exact(&mut bytes[..amount])?;
-        self.position += amount as u64;
-        Ok(amount)
+        // Serve sequential and small reads from the 128 KiB prefetch buffer to
+        // avoid a pipe RPC per 91-byte CAS index entry or 4 KiB SQLite page.
+        let buf_end = self.buf_start.saturating_add(self.buf_len as u64);
+        if self.position >= self.buf_start && self.position < buf_end {
+            let offset = (self.position - self.buf_start) as usize;
+            let copy = bytes.len().min(self.buf_len - offset);
+            bytes[..copy].copy_from_slice(&self.buf[offset..offset + copy]);
+            self.position += copy as u64;
+            return Ok(copy);
+        }
+        let amount = bytes.len().min(MAX_READ).min(remaining as usize);
+        if amount == MAX_READ {
+            Self::fetch_exact(&self.channel, self.id, self.position, &mut bytes[..amount])?;
+            self.position += amount as u64;
+            return Ok(amount);
+        }
+        let fetch = MAX_READ.min(remaining as usize);
+        if self.buf.len() < fetch {
+            self.buf.resize(fetch, 0);
+        }
+        Self::fetch_exact(
+            &self.channel,
+            self.id,
+            self.position,
+            &mut self.buf[..fetch],
+        )?;
+        self.buf_start = self.position;
+        self.buf_len = fetch;
+        let copy = amount.min(fetch);
+        bytes[..copy].copy_from_slice(&self.buf[..copy]);
+        self.position += copy as u64;
+        Ok(copy)
     }
 }
 
@@ -351,7 +404,7 @@ fn write_message(output: &mut impl Write, value: &impl Serialize) -> Result<(), 
 }
 
 fn validate_heap(bytes: u64) -> Result<(), PortError> {
-    if (64 * 1024..=512 * 1024 * 1024).contains(&bytes) {
+    if (SqliteVerifier::MIN_HEAP_BYTES..=SqliteVerifier::MAX_HEAP_BYTES).contains(&bytes) {
         Ok(())
     } else {
         Err(invalid(ValidationReason::InvalidLimit))

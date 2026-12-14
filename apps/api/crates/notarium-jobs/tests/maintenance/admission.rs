@@ -86,7 +86,11 @@ async fn check_restricted_contexts(
         .clone()
         .with_canonical_effect(
             &AccountContext::new(ctx.auth().clone(), budget()),
-            AuthorityGuard::new(Cancellation::default(), None, Arc::from(lease)),
+            AuthorityGuard::new(
+                Cancellation::default(),
+                None,
+                Arc::from(lease as Box<dyn RevocationLease>),
+            ),
         )
         .unwrap();
     for restricted in [confirmed_step(ctx), guarded] {
@@ -202,20 +206,14 @@ async fn check_archive_port(
         source
     );
 
-    // The low-level port remains available without an executable credential.
+    // Clean-slate v1 has no inert archive jobs: `create_job` rejects archive
+    // kinds even when called without an executable credential.
     let local = auth(ctx.scope(), ctx.auth().principal());
     let request = command(ctx, ContentJobKind::ExportSpace { encrypted: false });
-    let inert = store.create_job(local, request.clone()).await.unwrap();
-    assert!(
-        store
-            .archive_job_delegation(&budget(), ctx.scope(), &inert.value.id)
-            .await
-            .unwrap()
-            .is_none()
-    );
     assert!(matches!(
-        jobs.enqueue(ctx.clone(), request).await,
-        Err(PortError::Domain(DomainError::IdempotencyKeyReused))
+        store.create_job(local, request).await,
+        Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+            if diagnostic.reason == ValidationReason::InvalidAuthority
     ));
 }
 
@@ -270,6 +268,11 @@ async fn check_cancelled_selection(
                 return Err(DomainError::AuthenticationFailed.into());
             }
             Ok(())
+        }
+    }
+    impl notarium_core::ports::ArchiveRevocationLease for StopDuringScan {
+        fn revalidate_archive(&self) -> notarium_core::ports::PortFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
         }
     }
     let note = NoteId::from_bytes([72; 16]);
@@ -664,7 +667,7 @@ async fn archive_submission_rechecks_live_session_and_branch_before_commit_and_r
             ))
         })
         .unwrap();
-    assert_eq!(counts, (4, 7, 5, 1, 1));
+    assert_eq!(counts, (3, 6, 4, 1, 1));
     db.close().await;
     runtime.shutdown().await.unwrap();
 
@@ -714,7 +717,7 @@ async fn archive_submission_rechecks_live_session_and_branch_before_commit_and_r
         .fetch_one(&mut sql)
         .await
         .unwrap();
-    assert_eq!(counts, (4, 7, 5, 1, 1));
+    assert_eq!(counts, (3, 6, 4, 1, 1));
     sql.close().await.unwrap();
     db.close().await;
     runtime.shutdown().await.unwrap();

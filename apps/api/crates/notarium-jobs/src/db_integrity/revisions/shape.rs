@@ -10,7 +10,6 @@ use notarium_core::query::{FieldObservation, FieldSchema, FieldType};
 // contributes two containers (tagged value and collection) per level.
 const MAX_NODES: usize = 128 * 1024;
 const MAX_DEPTH: usize = 2 * 64 + 16;
-const MAX_NOTE_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Clone, Copy)]
 enum Path {
@@ -18,7 +17,6 @@ enum Path {
     Envelope,
     Payload,
     Data { tagged: bool },
-    Title,
     EvaluatedFields,
 }
 
@@ -27,12 +25,7 @@ fn exhausted() -> PortError {
 }
 
 pub(super) fn check(kind: &str, raw: &[u8]) -> Result<(), PortError> {
-    let limit = if kind == "note" {
-        MAX_NOTE_BYTES
-    } else {
-        MAX_MSGPACK_DECODE_BYTES
-    };
-    if raw.len() > limit {
+    if raw.len() > MAX_MSGPACK_DECODE_BYTES {
         return Err(exhausted());
     }
     // A selected export can fill the body with 12-byte legacy NoteIds,
@@ -135,9 +128,8 @@ impl<'a> Scan<'a> {
         Ok(())
     }
 
-    // Return the borrowed key for a string. Only the historical title in
-    // payload.data can exceed the ordinary scalar limit. Bound other strings
-    // before an unexpected type can be escaped into a decoder diagnostic.
+    // Return the borrowed key for a string. Total envelope size is already
+    // bounded by MAX_MSGPACK_DECODE_BYTES.
     fn value(&mut self, depth: usize, path: Path) -> Result<Option<&'a [u8]>, PortError> {
         let marker = self.take(1)?[0];
         let width = match marker {
@@ -160,13 +152,6 @@ impl<'a> Scan<'a> {
                     return Ok(None);
                 }
                 let value = self.take(len)?;
-                if len > MAX_MSGPACK_DECODE_BYTES {
-                    if !matches!(path, Path::Title) {
-                        return Err(exhausted());
-                    }
-                    // Invalid UTF-8 can fall back to a byte visitor.
-                    std::str::from_utf8(value).map_err(|_| invalid_history())?;
-                }
                 return Ok(Some(value));
             }
             0x80..=0x9f | 0xdc..=0xdf => {
@@ -190,7 +175,6 @@ impl<'a> Scan<'a> {
                         let next = match (path, key) {
                             (Path::Envelope, Some(b"payload")) => Path::Payload,
                             (Path::Payload, Some(b"data")) => Path::Data { tagged },
-                            (Path::Data { .. }, Some(b"title")) => Path::Title,
                             // Data before its tag can be buffered as a generic
                             // tree. Keep that entire form on the node budget.
                             (Path::Data { tagged: true }, Some(b"evaluated_fields")) => {
@@ -317,7 +301,7 @@ mod tests {
     }
 
     #[test]
-    fn historical_note_title_can_fill_the_materialized_value_limit() {
+    fn note_metadata_enforces_msgpack_decode_limit() {
         let mut raw = encode_msgpack(&serde_json::json!({
             "version": 1, "payload": { "kind": "note", "data": {
                 "note_id": "legacyNote01", "parent_folder_id": "legacyRoot01", "is_root_child": true,
@@ -330,26 +314,13 @@ mod tests {
         .unwrap();
         let key = b"\xa5title";
         let offset = raw.windows(key.len()).position(|s| s == key).unwrap() + key.len();
-        let title_len = MAX_NOTE_BYTES - raw.len() - 4;
+        let title_len = MAX_MSGPACK_DECODE_BYTES + 1;
         let tail = raw.split_off(offset + 1);
         raw[offset] = 0xdb;
         raw.extend_from_slice(&(title_len as u32).to_be_bytes());
         raw.resize(raw.len() + title_len, b'x');
         raw.extend_from_slice(&tail);
-        assert_eq!(raw.len(), MAX_NOTE_BYTES);
-        assert!(matches!(
-            metadata("note", "legacyNote01", &raw),
-            Ok(RevisionMetadataPayload::Note(n)) if n.title.len() == title_len
-        ));
+        assert_eq!(check("note", &raw), Err(exhausted()));
         assert_eq!(check("thread", &raw), Err(exhausted()));
-        raw[offset + 5] = 0xff;
-        assert_eq!(check("note", &raw), Err(invalid_history()));
-        raw[offset + 5] = b'x';
-        raw[offset] = 0xc6;
-        assert_eq!(check("note", &raw), Err(exhausted()));
-        raw[offset] = 0xdb;
-        let payload = raw.windows(7).position(|s| s == b"payload").unwrap();
-        raw[payload] = b'X';
-        assert_eq!(check("note", &raw), Err(exhausted()));
     }
 }

@@ -161,6 +161,47 @@ impl WorkDirectory {
     }
 }
 
+pub(crate) struct CountingHasher<W> {
+    inner: W,
+    bytes: u64,
+    hasher: blake3::Hasher,
+}
+
+impl<W> CountingHasher<W> {
+    pub(crate) fn new(inner: W) -> Self {
+        Self {
+            inner,
+            bytes: 0,
+            hasher: blake3::Hasher::new(),
+        }
+    }
+
+    pub(crate) fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    pub(crate) fn finish(self) -> (W, Payload) {
+        let payload = Payload {
+            bytes: self.bytes,
+            digest: ContentDigest::from_bytes(*self.hasher.finalize().as_bytes()),
+        };
+        (self.inner, payload)
+    }
+}
+
+impl<W: Write> Write for CountingHasher<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let written = self.inner.write(buf)?;
+        self.bytes += written as u64;
+        self.hasher.update(&buf[..written]);
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
 pub(crate) fn copy_hash(
     input: &mut impl Read,
     output: &mut impl Write,

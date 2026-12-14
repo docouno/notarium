@@ -1,5 +1,3 @@
-use std::sync::Arc;
-
 use bytes::Bytes;
 use notarium_canonical::peers::archive_export::CommittedExport;
 use notarium_core::{
@@ -7,13 +5,11 @@ use notarium_core::{
     auth::{BranchTaint, JobDelegation},
     error::{PortError, ValidationReason},
     ids::{ArtifactId, ContentDigest},
-    ports::{CallBudget, SpaceContext},
+    ports::{CallBudget, Cancellation, RegisteredArchiveReaders, SpaceContext},
 };
 use tokio::sync::{Mutex, mpsc};
 
 use crate::{ArchiveJobs, artifacts::DownloadSource, request_deadline::RequestDeadline};
-
-const MAX_CHUNK_BYTES: usize = 256 * 1024;
 
 #[derive(Clone, Debug)]
 pub struct ArchiveDownloadMetadata {
@@ -26,15 +22,17 @@ pub struct ArchiveDownloadMetadata {
 /// Each read returns a bounded range after checking current authorization, the
 /// committed pointer and privacy generation. The underlying file stays private.
 pub struct ArchiveDownload {
-    jobs: Arc<ArchiveJobs>,
+    jobs: ArchiveJobs,
     pointer: CommittedExport,
+    readers: RegisteredArchiveReaders,
+    revocation_cancel: Cancellation,
     reader: BranchTaint,
     file: Mutex<DownloadSource>,
 }
 
 impl ArchiveJobs {
     pub async fn open_export(
-        self: &Arc<Self>,
+        &self,
         ctx: SpaceContext,
         artifact: &ArtifactId,
     ) -> Result<ArchiveDownload, PortError> {
@@ -43,31 +41,53 @@ impl ArchiveJobs {
             JobDelegation::capture(ctx.auth(), ctx.scope()).ok_or(DomainError::AccessDenied)?;
         let mut live = request
             .wait(
-                self.control
+                self.control()
                     .refresh_archive_job(request.remaining()?, &caller),
             )
             .await?;
         live.budget = request.remaining()?;
         let pointer = request
             .wait(
-                self.store
+                self.store()
                     .open_committed_export(live, artifact, async |origin| {
-                        self.control
+                        self.control()
                             .refresh_archive_job(request.remaining()?, origin)
                             .await
                     }),
             )
             .await?;
+        // Register both caller and origin readers once for the lifetime of the
+        // download on a dedicated revocation token, so per-chunk reads require
+        // no ControlStore write.
+        let revocation_cancel = Cancellation::default();
+        let mut reg_budget = request.remaining()?;
+        reg_budget.cancellation = revocation_cancel.clone();
+        let readers = request
+            .wait(self.control().register_archive_readers(
+                reg_budget,
+                pointer.caller(),
+                pointer.origin(),
+            ))
+            .await?;
+        if revocation_cancel.is_cancelled() {
+            return Err(DomainError::AuthenticationFailed.into());
+        }
+        readers.lease.check()?;
         let file = request
             .wait(
-                self.artifacts
+                self.artifacts()
                     .open_download(pointer.object(), &request.budget.cancellation),
             )
             .await?;
         request.check()?;
+        if revocation_cancel.is_cancelled() {
+            return Err(DomainError::AuthenticationFailed.into());
+        }
         Ok(ArchiveDownload {
             jobs: self.clone(),
             pointer,
+            readers,
+            revocation_cancel,
             reader: ctx.auth().taint().clone(),
             file: Mutex::new(file),
         })
@@ -75,6 +95,8 @@ impl ArchiveJobs {
 }
 
 impl ArchiveDownload {
+    pub const MAX_CHUNK_BYTES: usize = 256 * 1024;
+
     pub fn metadata(&self) -> ArchiveDownloadMetadata {
         ArchiveDownloadMetadata {
             id: self.pointer.object().id.clone(),
@@ -84,8 +106,8 @@ impl ArchiveDownload {
         }
     }
 
-    /// Reads at most 256 KiB and may stop on a storage segment boundary.
-    /// Callers begin the next chunk at the offset returned by their byte count.
+    /// Reads at most [`Self::MAX_CHUNK_BYTES`] and may stop on a storage segment
+    /// boundary. Callers begin the next chunk at `offset + chunk.len() as u64`.
     pub async fn read_chunk(
         &self,
         budget: CallBudget,
@@ -96,7 +118,7 @@ impl ArchiveDownload {
         self.deliver_chunk(budget, offset, bytes, move |bytes| {
             output
                 .send(bytes)
-                .map_err(|_| DomainError::ResourceNotFound.into())
+                .map_err(|_| PortError::from(DomainError::ResourceNotFound))
         })
         .await?;
         let bytes = ready
@@ -108,16 +130,17 @@ impl ArchiveDownload {
         Ok(bytes)
     }
 
-    /// Hand a chunk directly to a bounded transport queue. Reserve the slot
-    /// before calling this method so a slow consumer holds no admission fence.
+    /// Hand a chunk directly to a bounded transport queue and return the
+    /// delivered byte count so the caller can advance its read offset across
+    /// storage segment boundaries. Reserve the slot before calling this method
+    /// so a slow consumer holds no admission fence.
     pub async fn read_chunk_into(
         &self,
         budget: CallBudget,
         offset: u64,
         bytes: usize,
         output: mpsc::OwnedPermit<Bytes>,
-    ) -> Result<(), PortError> {
-        // Control refreshes both credentials independently on every chunk.
+    ) -> Result<usize, PortError> {
         // Only the original reader receives the data and inherits its mask.
         let reader = self.reader.clone();
         let mask = self.pointer.chat_taint_mask();
@@ -137,48 +160,85 @@ impl ArchiveDownload {
         offset: u64,
         bytes: usize,
         output: impl FnOnce(Bytes) -> Result<(), PortError> + Send + 'static,
-    ) -> Result<(), PortError> {
-        if bytes == 0 || bytes > MAX_CHUNK_BYTES {
+    ) -> Result<usize, PortError> {
+        if bytes == 0 || bytes > Self::MAX_CHUNK_BYTES {
             return Err(DomainError::validation(ValidationReason::InvalidRange).into());
         }
+        let caller_cancel = budget.cancellation.clone();
         let request = RequestDeadline::new(budget)?;
-        let readers = request
-            .wait(self.jobs.control.register_archive_readers(
-                request.remaining()?,
-                self.pointer.caller(),
-                self.pointer.origin(),
-            ))
-            .await?;
-        let permit = request
-            .wait(
-                self.jobs
-                    .store
-                    .authorize_export_chunk(&self.pointer, readers),
-            )
-            .await?;
-        let bytes = request
-            .wait(async {
+        self.check_not_revoked()?;
+        let auth_budget = request.remaining()?;
+        let permit = tokio::select! {
+            biased;
+            () = self.revocation_cancel.cancelled() => {
+                return Err(DomainError::AuthenticationFailed.into());
+            }
+            result = request.wait(self.jobs.store().authorize_export_chunk(
+                &self.pointer,
+                &auth_budget,
+                &self.readers,
+            )) => result?,
+        };
+        self.check_not_revoked()?;
+        let io_cancel = request.budget.cancellation.child();
+        let data = tokio::select! {
+            biased;
+            () = self.revocation_cancel.cancelled() => {
+                io_cancel.cancel();
+                return Err(DomainError::AuthenticationFailed.into());
+            }
+            result = request.wait(async {
                 let mut file = self.file.lock().await;
                 self.jobs
-                    .artifacts
+                    .artifacts()
                     .download_chunk(
                         self.pointer.object(),
                         &mut file,
                         offset,
                         bytes,
-                        &request.budget.cancellation,
+                        &io_cancel,
                     )
                     .await
-            })
-            .await?;
-        let budget = request.remaining()?;
+            }) => result?,
+        };
+        self.check_not_revoked()?;
+        let mut handoff_budget = request.remaining()?;
+        handoff_budget.cancellation = caller_cancel.clone();
+        let revocation_cancel = self.revocation_cancel.clone();
+        let delivered = data.len();
         self.jobs
-            .store
-            .handoff_export_chunk(&budget, permit, move || {
+            .store()
+            .handoff_export_chunk(&handoff_budget, permit, move || {
+                if revocation_cancel.is_cancelled() {
+                    return Err(DomainError::AuthenticationFailed.into());
+                }
                 request.check()?;
-                output(bytes)
+                output(data)
             })
-            .await?;
-        Ok(())
+            .await
+            .map_err(|err| {
+                if matches!(err, PortError::Cancelled(_))
+                    && self.revocation_cancel.is_cancelled()
+                    && !caller_cancel.is_cancelled()
+                {
+                    DomainError::AuthenticationFailed.into()
+                } else {
+                    err
+                }
+            })?;
+        Ok(delivered)
+    }
+
+    fn check_not_revoked(&self) -> Result<(), PortError> {
+        if self.revocation_cancel.is_cancelled() {
+            return Err(DomainError::AuthenticationFailed.into());
+        }
+        self.readers.lease.check().map_err(|err| {
+            if self.revocation_cancel.is_cancelled() {
+                DomainError::AuthenticationFailed.into()
+            } else {
+                err
+            }
+        })
     }
 }

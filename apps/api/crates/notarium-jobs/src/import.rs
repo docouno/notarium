@@ -149,11 +149,11 @@ pub(crate) fn prepare_import(
     check_cancelled(cancellation)?;
     let source = RangeSource::new(source);
     check_cancelled(cancellation)?;
-    let mut source = source
+    let source = source
         .map_err(io_error)?
         .with_cancellation(cancellation.clone());
     let result = index_zip(
-        &mut source,
+        source.clone(),
         path,
         scope,
         job,
@@ -170,8 +170,8 @@ pub(crate) fn prepare_import(
     result
 }
 
-fn index_zip(
-    source: impl Read + Seek,
+fn index_zip<R: Read + Seek>(
+    source: RangeSource<R>,
     path: &Path,
     scope: &HistoryScope,
     job: &JobId,
@@ -180,7 +180,7 @@ fn index_zip(
     cancellation: &Cancellation,
 ) -> Result<(), PreflightError> {
     let opened = open_zip(
-        source,
+        source.clone(),
         ZipLimits {
             bytes: limits.compressed_bytes,
             metadata_bytes: 32 * MIB,
@@ -188,7 +188,7 @@ fn index_zip(
         },
     );
     check_cancelled(cancellation)?;
-    let (mut zip, _) = opened?;
+    let (mut zip, spans) = opened?;
     let mut plan = create_plan(
         path,
         scope,
@@ -201,7 +201,7 @@ fn index_zip(
     let mut encrypted_bytes = 0_u64;
     let mut remaining_entries = limits.entries;
     let metadata = zip.metadata();
-    for index in 0..metadata.len() {
+    for (index, &span) in spans.iter().enumerate().take(metadata.len()) {
         check_cancelled(cancellation)?;
         // Classify the entry before opening a decoder or charging carrier bytes.
         let entry = metadata
@@ -221,10 +221,20 @@ fn index_zip(
         let name = name.strip_suffix('/').unwrap_or(name);
         let components = valid_path(name, limits.depth)?;
         PreflightError::for_entry(name, || {
+            let ext = entry.external_attributes();
             let unix_type = entry.unix_mode().unwrap_or(0) & 0o170000;
-            if (unix_type != 0 && unix_type != if directory { 0o040000 } else { 0o100000 })
+            // Also inspect the upper 16-bit Unix mode bits regardless of
+            // version-made-by (e.g. DOS entries carrying Unix symlink/device bits),
+            // and reject Windows NTFS reparse points (0x0400), volume labels (0x08),
+            // and DOS directory attributes (0x10) on non-directory entries.
+            let raw_upper_type = (ext >> 16) & 0o170000;
+            let expected_type = if directory { 0o040000 } else { 0o100000 };
+            if (unix_type != 0 && unix_type != expected_type)
+                || (raw_upper_type != 0 && raw_upper_type != expected_type)
                 || entry.is_symlink()
-                || (entry.external_attributes() & 0x08 != 0)
+                || (ext & 0x08 != 0)
+                || (ext & 0x0400 != 0)
+                || (!directory && (ext & 0x10 != 0))
             {
                 return Err(invalid(ValidationReason::UnsupportedArchiveEntry));
             }
@@ -239,6 +249,9 @@ fn index_zip(
                     .rsplit_once('.')
                     .filter(|(_, extension)| extension.eq_ignore_ascii_case("md"))
                     .ok_or_else(|| invalid(ValidationReason::UnsupportedArchiveEntry))?;
+                if lookup_key(slug) == "index" {
+                    return Err(invalid(ValidationReason::UnsupportedArchiveEntry));
+                }
                 (parent, Some(slug))
             };
             let parent_key = insert_directories(&tx, parent, &mut remaining_entries)?;
@@ -254,10 +267,40 @@ fn index_zip(
             if stored_expanded > allowed {
                 return Err(invalid(ValidationReason::BudgetExceeded));
             }
-            let mut reader = zip
-                .by_index(index)
-                .map_err(|_| invalid(ValidationReason::InvalidArchive))?;
-            let carrier = read_carrier(&mut reader, stored_expanded, allowed, cancellation)?;
+            let carrier = if entry.compression() == zip::CompressionMethod::Zstd {
+                // Bound Zstd decode window to 8 MiB (window_log_max = 23) instead
+                // of relying on `zip`'s default decoder window limit.
+                let raw = source
+                    .view(span.offset, span.len)
+                    .map_err(|_| invalid(ValidationReason::InvalidArchive))?;
+                let mut decoder = zstd::stream::read::Decoder::new(raw)
+                    .map_err(|_| invalid(ValidationReason::InvalidArchive))?;
+                decoder
+                    .window_log_max(23)
+                    .map_err(|_| invalid(ValidationReason::InvalidArchive))?;
+                let carrier = read_carrier(
+                    &mut decoder,
+                    stored_expanded,
+                    allowed,
+                    Some(entry.crc32()),
+                    cancellation,
+                )?;
+                let mut trailing = [0u8; 1];
+                if decoder
+                    .finish()
+                    .read(&mut trailing)
+                    .map_err(|_| invalid(ValidationReason::InvalidArchive))?
+                    != 0
+                {
+                    return Err(invalid(ValidationReason::InvalidArchive));
+                }
+                carrier
+            } else {
+                let mut reader = zip
+                    .by_index(index)
+                    .map_err(|_| invalid(ValidationReason::InvalidArchive))?;
+                read_carrier(&mut reader, stored_expanded, allowed, None, cancellation)?
+            };
             expanded += stored_expanded;
             if let Some(slug) = slug {
                 let class = insert_note(
@@ -506,10 +549,12 @@ fn read_carrier(
     reader: &mut impl Read,
     declared: u64,
     limit: u64,
+    expected_crc32: Option<u32>,
     cancellation: &Cancellation,
 ) -> Result<String, PortError> {
     let mut bytes = Vec::with_capacity(declared.min(64 * 1024) as usize);
     let mut buffer = [0; 64 * 1024];
+    let mut crc = 0xffff_ffff_u32;
     loop {
         check_cancelled(cancellation)?;
         let max_read =
@@ -523,12 +568,47 @@ fn read_carrier(
         if bytes.len() as u64 + read as u64 > declared {
             return Err(invalid(ValidationReason::InvalidArchive));
         }
+        if expected_crc32.is_some() {
+            crc = crc32_ieee_update(crc, &buffer[..read]);
+        }
         bytes.extend_from_slice(&buffer[..read]);
     }
     if bytes.len() as u64 != declared {
         return Err(invalid(ValidationReason::InvalidArchive));
     }
+    if let Some(expected) = expected_crc32
+        && !crc != expected
+    {
+        return Err(invalid(ValidationReason::InvalidArchive));
+    }
     String::from_utf8(bytes).map_err(|_| invalid(ValidationReason::InvalidUtf8))
+}
+
+const CRC32_IEEE_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xedb8_8320
+            } else {
+                crc >> 1
+            };
+            bit += 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+};
+
+pub(crate) fn crc32_ieee_update(mut crc: u32, bytes: &[u8]) -> u32 {
+    for &byte in bytes {
+        crc = (crc >> 8) ^ CRC32_IEEE_TABLE[((crc as u8) ^ byte) as usize];
+    }
+    crc
 }
 
 fn rebind_links(

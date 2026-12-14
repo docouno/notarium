@@ -9,20 +9,21 @@ use notarium_core::{
     DomainError,
     auth::JobDelegation,
     error::{PortError, ValidationReason},
-    ids::{ArtifactId, FolderId},
+    ids::{ArtifactId, FolderId, JobId},
     ports::{
-        Cancellation, Committed, ContentJob, ContentJobKind, Mutation, PageLimit, PortFuture,
-        RevocationLease, SpaceContext,
+        ArchiveRevocationLease, CancelJob, Cancellation, Committed, ContentJob, ContentJobKind,
+        ContentJobPort, JobQuery, Mutation, PageLimit, PortFuture, SpaceContext,
     },
+    query::{CursorPage, ReadRequest},
 };
 use tokio::{io::AsyncRead, sync::Semaphore};
 
 use crate::{
-    ArchiveOperation, ArchiveRunner, ArchiveStorage, ImportLimits, JobExecution, JobWorkerConfig,
+    ArchiveRunner, ArchiveStorage, ImportLimits, JobWorkerConfig,
     artifacts::ScratchDirectory,
     import::{ImportBatch, bind_paths, prepare_import, read_batch, validate_plan},
     request_deadline::RequestDeadline,
-    worker::{BlockingIo, command_budget},
+    worker::{ArchiveOperation, BlockingIo, JobExecution, command_budget},
 };
 
 const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(60);
@@ -33,9 +34,23 @@ const LOCAL_IMPORT_GROUP_LIMIT: usize = 4;
 const CLOUD_IMPORT_GROUP_LIMIT: usize = 32;
 const CONCURRENT_SOURCE_UPLOADS: usize = 2;
 
-/// Library entry points for archive admission and execution. Transport owns
-/// authentication, request deadlines and upload/download protocol.
-pub struct ArchiveJobs {
+/// Library entry points for archive admission, execution and export downloads.
+///
+/// Implements [`ContentJobPort`] by routing archive mutations (`Import`,
+/// `Export`, `ExportSpace`) through registered delegation admission while
+/// delegating non-archive job kinds and job queries directly to
+/// [`CanonicalStore`].
+///
+/// Transport boundary for HTTP adapters: `notarium-http` does not depend on
+/// `notarium-jobs`; HTTP defines narrow streaming upload/download transport
+/// traits over `ArtifactId`, `ArchiveDownloadMetadata` and bounded chunks, and
+/// `notarium-bin` wires `ArchiveJobs` (`stage_import`, `open_export`,
+/// `ContentJobPort`) into those traits without exposing storage paths or
+/// object keys.
+#[derive(Clone)]
+pub struct ArchiveJobs(Arc<ArchiveJobsInner>);
+
+pub(crate) struct ArchiveJobsInner {
     pub(crate) store: CanonicalStore,
     pub(crate) control: Arc<ControlService>,
     pub(crate) artifacts: ArchiveStorage,
@@ -54,20 +69,32 @@ impl ArchiveJobs {
         if !artifacts.matches_store(&store) {
             return Err(invalid(ValidationReason::InvalidAuthority));
         }
-        Ok(Self {
+        Ok(Self(Arc::new(ArchiveJobsInner {
             store,
             control,
             artifacts,
             import_limits,
             source_uploads: Arc::new(Semaphore::new(CONCURRENT_SOURCE_UPLOADS)),
-        })
+        })))
     }
 
-    pub fn runner(self: &Arc<Self>, config: JobWorkerConfig) -> Result<ArchiveRunner, PortError> {
-        ArchiveRunner::new(
-            self.store.clone(),
-            self.control.clone(),
-            self.clone(),
+    pub(crate) fn store(&self) -> &CanonicalStore {
+        &self.0.store
+    }
+
+    pub(crate) fn control(&self) -> &Arc<ControlService> {
+        &self.0.control
+    }
+
+    pub(crate) fn artifacts(&self) -> &ArchiveStorage {
+        &self.0.artifacts
+    }
+
+    pub fn runner(&self, config: JobWorkerConfig) -> Result<ArchiveRunner, PortError> {
+        ArchiveRunner::new_internal(
+            self.0.store.clone(),
+            self.0.control.clone(),
+            Arc::new(self.clone()),
             config,
         )
     }
@@ -75,7 +102,7 @@ impl ArchiveJobs {
     pub async fn sweep_maintenance(&self, shutdown: &Cancellation) -> Result<(), PortError> {
         // Every stage observes shutdown before new work. Run the independent
         // stages in order even on failure, reporting the first error.
-        let scratch = self.artifacts.reap_scratch(shutdown).await;
+        let scratch = self.0.artifacts.reap_scratch(shutdown).await;
         scratch
             .and(self.reap_holds(shutdown).await)
             .and(self.reap_exports(shutdown).await)
@@ -86,6 +113,7 @@ impl ArchiveJobs {
     async fn reap_holds(&self, shutdown: &Cancellation) -> Result<(), PortError> {
         let mut hold = String::new();
         while let Some(after) = self
+            .0
             .store
             .reap_abandoned_backup_holds(&command_budget(shutdown)?, hold)
             .await?
@@ -100,10 +128,11 @@ impl ArchiveJobs {
         let mut after = None;
         loop {
             let expired = self
+                .0
                 .store
                 .expired_export_objects(
                     &command_budget(shutdown)?,
-                    self.artifacts.namespace,
+                    self.0.artifacts.namespace,
                     after.as_ref(),
                 )
                 .await?;
@@ -114,10 +143,12 @@ impl ArchiveJobs {
                 after = Some(cursor);
                 let cleanup = async {
                     let descriptor = descriptor?;
-                    self.artifacts
+                    self.0
+                        .artifacts
                         .retire_export(&descriptor.object, shutdown)
                         .await?;
-                    self.store
+                    self.0
+                        .store
                         .forget_expired_export(&command_budget(shutdown)?, &descriptor)
                         .await
                 };
@@ -133,10 +164,11 @@ impl ArchiveJobs {
         let mut after = None;
         loop {
             let page = self
+                .0
                 .store
                 .take_abandoned_archive_uploads(
                     &command_budget(shutdown)?,
-                    self.artifacts.namespace,
+                    self.0.artifacts.namespace,
                     after.as_ref(),
                 )
                 .await?;
@@ -145,8 +177,9 @@ impl ArchiveJobs {
             }
             for upload in page.uploads {
                 let cleanup = async {
-                    self.artifacts.retire_abandoned(&upload, shutdown).await?;
-                    self.store
+                    self.0.artifacts.retire_abandoned(&upload, shutdown).await?;
+                    self.0
+                        .store
                         .finish_archive_upload_cleanup(&command_budget(shutdown)?, upload)
                         .await
                 };
@@ -164,8 +197,10 @@ impl ArchiveJobs {
     async fn sweep_spaces(&self, shutdown: &Cancellation) -> Result<(), PortError> {
         let mut cleanup_error = None;
         let mut after = None;
+        let s3_timeout = self.0.store.s3_request_timeout().unwrap_or_default();
         loop {
             let scopes = self
+                .0
                 .store
                 .archive_gc_scopes(
                     &command_budget(shutdown)?,
@@ -181,19 +216,18 @@ impl ArchiveJobs {
                 let budget = command_budget(shutdown)?;
                 let sweep = async {
                     let space = self
+                        .0
                         .store
                         .read_space_with_budget(&scope.space_id, &budget)
                         .await?;
                     let mut next = None;
                     loop {
+                        let mut gc_budget = command_budget(shutdown)?;
+                        gc_budget.remaining = gc_budget.remaining.saturating_add(s3_timeout);
                         let page = self
+                            .0
                             .store
-                            .sweep_archive_blob_gc(
-                                &command_budget(shutdown)?,
-                                &scope,
-                                space.active_epoch,
-                                next,
-                            )
+                            .sweep_blob_gc(&gc_budget, &scope, space.active_epoch, next)
                             .await?;
                         if let Some(error) = page.failure {
                             cleanup_error.get_or_insert(error);
@@ -218,33 +252,36 @@ impl ArchiveJobs {
         ctx: SpaceContext,
         input: impl AsyncRead + Unpin,
     ) -> Result<ArtifactId, PortError> {
+        let caller_cancel = ctx.budget.cancellation.clone();
         let request = Self::archive_request(&ctx)?;
-        let (mut ctx, registration) = self.fresh_writer(&ctx, &request).await?;
+        let (mut verified, registration) = self.fresh_writer(&ctx, &request).await?;
         let upload = self
+            .0
             .source_uploads
             .clone()
             .try_acquire_owned()
             .map(Arc::new)
             .map_err(|_| invalid(ValidationReason::BudgetExceeded))?;
         let artifact = request
-            .wait(self.artifacts.stage_source(
-                ctx.scope(),
+            .wait(self.0.artifacts.stage_source(
+                verified.scope(),
                 input,
-                self.import_limits.compressed_bytes,
+                self.0.import_limits.compressed_bytes,
                 BlockingIo::Upload(&upload, &request.budget.cancellation),
                 |id, bytes| {
-                    let mut ctx = ctx.clone();
+                    let mut verified = verified.clone();
                     let request = &request;
                     let registration = &registration;
                     async move {
                         registration.check()?;
-                        ctx.budget = request.remaining()?;
-                        self.store
+                        verified.budget = request.remaining()?;
+                        self.0
+                            .store
                             .reserve_archive_source_upload(
-                                &ctx,
+                                &verified,
                                 id,
                                 bytes,
-                                self.artifacts.namespace,
+                                self.0.artifacts.namespace,
                             )
                             .await
                     }
@@ -252,10 +289,14 @@ impl ArchiveJobs {
             ))
             .await?;
         registration.check()?;
-        ctx.budget = request.remaining()?;
+        verified.budget = request.remaining()?;
+        // A revocation cancels the registration's child token. Keep waiting
+        // for the writer's rollback unless the caller itself stops waiting.
+        verified.budget.cancellation = caller_cancel;
         let id = artifact.id.clone();
-        self.store
-            .finish_archive_source_upload(&ctx, artifact, registration)
+        self.0
+            .store
+            .finish_archive_source_upload(&verified, artifact, registration)
             .await?;
         Ok(id)
     }
@@ -270,7 +311,8 @@ impl ArchiveJobs {
         // A revocation cancels the registration's child token. Keep waiting
         // for the writer's rollback unless the caller itself stops waiting.
         verified.budget.cancellation = ctx.budget.cancellation;
-        self.store
+        self.0
+            .store
             .create_archive_job(verified, request, registration)
             .await
     }
@@ -290,16 +332,18 @@ impl ArchiveJobs {
         &self,
         ctx: &SpaceContext,
         deadline: &RequestDeadline,
-    ) -> Result<(SpaceContext, Box<dyn RevocationLease>), PortError> {
+    ) -> Result<(SpaceContext, Box<dyn ArchiveRevocationLease>), PortError> {
         let delegation = JobDelegation::capture(ctx.auth(), ctx.scope())
             .ok_or_else(|| invalid(ValidationReason::InvalidAuthority))?;
         let (current, registration) = self
+            .0
             .control
             .register_archive_job(deadline.remaining()?, &delegation)
             .await?;
         // Keep the original branch's live taint through the writer handoff.
         let auth = ctx.auth().intersect_current(current.auth())?;
         let space = self
+            .0
             .store
             .read_space_with_budget(&ctx.scope().space_id, &deadline.remaining()?)
             .await?;
@@ -317,25 +361,26 @@ impl ArchiveJobs {
         name: &'static str,
         kind: ArchiveObjectKind,
         limit: u64,
+        io: BlockingIo<'_>,
     ) -> Result<ArchiveObject, PortError> {
         let layout = self
+            .0
             .artifacts
-            .measure_upload(scratch, name, limit, job.io())
+            .measure_upload(scratch, name, limit, io)
             .await?;
         let ctx = job.authorize().await?;
-        self.store
+        self.0
+            .store
             .reserve_archive_upload(
                 &ctx,
                 job.claim(),
                 layout.id.clone(),
                 kind.clone(),
                 layout.bytes,
-                self.artifacts.namespace,
+                self.0.artifacts.namespace,
             )
             .await?;
-        self.artifacts
-            .seal(job.scope(), kind, layout, job.io())
-            .await
+        self.0.artifacts.seal(job.scope(), kind, layout, io).await
     }
 
     async fn import(
@@ -346,31 +391,34 @@ impl ArchiveJobs {
     ) -> Result<JobCompletionOutcome, PortError> {
         let ctx = job.authorize().await?;
         let root = self
+            .0
             .store
             .read_space_with_budget(&ctx.scope().space_id, &ctx.budget)
             .await?
             .root_folder_id;
-        let source = self.store.pinned_import_source(&ctx, job.claim()).await?;
-        let archive = self
-            .artifacts
-            .materialize(&source, &scratch, "source.zip", job.io())
-            .await?;
-        let mut progress = self.store.import_progress(&ctx, job.claim()).await?;
+        let source = self.0.store.pinned_import_source(&ctx, job.claim()).await?;
+        let mut progress = self.0.store.import_progress(&ctx, job.claim()).await?;
         let plan_path;
         if let Some(pinned) = &progress.plan {
             if pinned.source != *source_id || pinned.source_digest != source.digest {
                 return Err(invalid(ValidationReason::InvalidDigest));
             }
-            drop(archive);
+            // A resumed import already pinned its sealed plan; skip re-materializing
+            // the original source ZIP.
             plan_path = self.read_pinned_plan(job, &scratch, pinned).await?;
         } else {
+            let archive = self
+                .0
+                .artifacts
+                .materialize(&source, &scratch, "source.zip", job.io())
+                .await?;
             let path = scratch.file("plan.sqlite");
             let preflight = scratch
                 .run(job.io(), {
                     let path = path.clone();
                     let scope = job.scope().clone();
                     let id = job.claim().job.id.clone();
-                    let limits = self.import_limits;
+                    let limits = self.0.import_limits;
                     let digest = source.digest;
                     move |_, cancellation| {
                         Ok(prepare_import(
@@ -389,7 +437,7 @@ impl ArchiveJobs {
                 return failure.outcome();
             }
             let entries =
-                match bind_paths(&self.store, job, &scratch, path.clone(), root.clone()).await {
+                match bind_paths(&self.0.store, job, &scratch, path.clone(), root.clone()).await {
                     Ok(entries) => entries,
                     Err(failure) => return failure.outcome(),
                 };
@@ -400,11 +448,13 @@ impl ArchiveJobs {
                     "plan.sqlite",
                     ArchiveObjectKind::ImportPlan,
                     ArchiveStorage::plan_limit(),
+                    job.io(),
                 )
                 .await?;
             let id = object.id.clone();
             let ctx = job.authorize().await?;
             progress = self
+                .0
                 .store
                 .install_import_plan(
                     &ctx,
@@ -457,7 +507,8 @@ impl ArchiveJobs {
         scratch: &Arc<ScratchDirectory>,
         plan: &PinnedImportPlan,
     ) -> Result<PathBuf, PortError> {
-        self.artifacts
+        self.0
+            .artifacts
             .materialize(&plan.object, scratch, "pinned.sqlite", job.io())
             .await?;
         Ok(scratch.file("pinned.sqlite"))
@@ -473,9 +524,10 @@ impl ArchiveJobs {
         plan: &PinnedImportPlan,
     ) -> Result<(), PortError> {
         let mut group_limit =
-            self.store
+            self.0
+                .store
                 .import_write_group_limit()
-                .min(if self.artifacts.is_cloud() {
+                .min(if self.0.artifacts.is_cloud() {
                     CLOUD_IMPORT_GROUP_LIMIT
                 } else {
                     LOCAL_IMPORT_GROUP_LIMIT
@@ -497,7 +549,8 @@ impl ArchiveJobs {
             match batch {
                 ImportBatch::Folder(folder) => {
                     let ctx = job.authorize().await?;
-                    self.store
+                    self.0
+                        .store
                         .apply_import_folder(
                             &ctx,
                             job.claim(),
@@ -517,6 +570,7 @@ impl ArchiveJobs {
                         let last = applied + size as u64;
                         let group = notes.by_ref().take(size).collect();
                         let result = self
+                            .0
                             .store
                             .apply_import_notes(
                                 ctx,
@@ -540,7 +594,7 @@ impl ArchiveJobs {
                             // writer may already have committed a byte-limited prefix.
                             // Resume from the pinned plan, halving down to one item.
                             let ctx = job.authorize().await?;
-                            let progress = self.store.import_progress(&ctx, job.claim()).await?;
+                            let progress = self.0.store.import_progress(&ctx, job.claim()).await?;
                             if progress.plan.as_ref() != Some(plan)
                                 || !(applied..=last).contains(&progress.applied)
                             {
@@ -562,11 +616,47 @@ impl ArchiveJobs {
     }
 }
 
+impl ContentJobPort for ArchiveJobs {
+    fn create_job(
+        &self,
+        ctx: SpaceContext,
+        request: Mutation<ContentJobKind>,
+    ) -> PortFuture<'_, Committed<ContentJob>> {
+        match &request.input {
+            ContentJobKind::Import { .. }
+            | ContentJobKind::Export { .. }
+            | ContentJobKind::ExportSpace { .. } => Box::pin(self.enqueue(ctx, request)),
+            _ => self.0.store.create_job(ctx, request),
+        }
+    }
+
+    fn get_job(&self, ctx: SpaceContext, job: JobId) -> PortFuture<'_, ContentJob> {
+        self.0.store.get_job(ctx, job)
+    }
+
+    fn list_jobs(
+        &self,
+        ctx: SpaceContext,
+        request: ReadRequest<JobQuery, JobId>,
+    ) -> PortFuture<'_, CursorPage<ContentJob, JobId>> {
+        self.0.store.list_jobs(ctx, request)
+    }
+
+    fn cancel_job(
+        &self,
+        ctx: SpaceContext,
+        request: Mutation<CancelJob>,
+    ) -> PortFuture<'_, Committed<ContentJob>> {
+        self.0.store.cancel_job(ctx, request)
+    }
+}
+
 impl ArchiveOperation for ArchiveJobs {
     fn execute<'a>(&'a self, job: &'a JobExecution) -> PortFuture<'a, JobCompletionOutcome> {
         match &job.claim().job.kind {
             ContentJobKind::Import { artifact } => Box::pin(
-                self.artifacts
+                self.0
+                    .artifacts
                     .with_scratch(job.io(), move |scratch| self.import(job, artifact, scratch)),
             ),
             ContentJobKind::Export { .. } | ContentJobKind::ExportSpace { .. } => {

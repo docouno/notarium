@@ -88,11 +88,7 @@ async fn check_cleanup_waits(
     release.send(()).unwrap();
     blocker.await.unwrap().unwrap();
     finishing.await.unwrap().unwrap();
-    assert!(
-        fs::read_dir(dir)
-            .unwrap()
-            .all(|e| e.unwrap().file_name() == ".spool-id")
-    );
+    assert!(fs::read_dir(dir).unwrap().next().is_none());
 }
 
 #[test]
@@ -373,11 +369,7 @@ fn shutdown_drains_stalled_directory_recovery_without_blocking_the_executor() {
         peer.join().unwrap().unwrap();
         assert!(prepare.await.unwrap().is_err());
         stopping.await.unwrap().unwrap();
-        assert!(
-            fs::read_dir(dir)
-                .unwrap()
-                .all(|e| e.unwrap().file_name() == ".spool-id")
-        );
+        assert!(fs::read_dir(dir).unwrap().next().is_none());
     });
 }
 
@@ -394,10 +386,9 @@ fn postgres_spool_keeps_writes_and_timers_live_and_settles_after_cancel() {
         let dir = root.path().join("backups");
         store.set_backup_spool_dir(dir.clone());
         // Ensure one streamed field exceeds the kernel pipe capacity.
+        write_space(&store, 1).await;
         sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-            "INSERT INTO {schema}.backup_artifacts VALUES
-             ('a','b','i','postgres_spool_v1',1,'path',0,decode(repeat('00',32),'hex'),
-              repeat('x',2097152),'aborted',0)"
+            "UPDATE {schema}.spaces SET settings_json = repeat('x', 2097152)"
         )))
         .execute(&mut fixtures.open_raw_pg().await)
         .await
@@ -436,7 +427,7 @@ fn postgres_spool_keeps_writes_and_timers_live_and_settles_after_cancel() {
         let cancel = Cancellation::default();
         let token = cancel.clone();
         let mut spooling = tokio::spawn(async move {
-            let result = snapshot.spool_temporary(budget, token).await;
+            let result = snapshot.spool(budget, token).await;
             snapshot.close().await.unwrap();
             result
         });
@@ -460,11 +451,7 @@ fn postgres_spool_keeps_writes_and_timers_live_and_settles_after_cancel() {
         hold.release().await.unwrap();
         prepared.abort().await.unwrap();
         runtime.shutdown().await.unwrap();
-        assert!(
-            fs::read_dir(dir)
-                .unwrap()
-                .all(|e| e.unwrap().file_name() == ".spool-id")
-        );
+        assert!(fs::read_dir(dir).unwrap().next().is_none());
         fixtures.drop_pg_schema(&schema).await;
     });
 }

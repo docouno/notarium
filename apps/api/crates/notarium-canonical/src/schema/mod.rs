@@ -1,7 +1,4 @@
-mod archive_privacy;
 pub(crate) mod archive_versions;
-pub use archive_privacy::sqlite_statements as sqlite_archive_privacy_ddl;
-pub use archive_versions::sqlite_statements as sqlite_archive_versions_ddl;
 pub mod manifest;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -43,49 +40,107 @@ pub struct SqliteBootstrapInfo {
     pub freshly_bootstrapped: bool,
 }
 
-/// Splits embedded SQL scripts into individual top-level statements (`;` outside quotes).
+/// Splits embedded SQL scripts into individual top-level statements (`;` outside
+/// single-quoted literals, PostgreSQL `$$...$$` dollar-quoted bodies, and
+/// `BEGIN`/`CASE`..`END` blocks such as SQLite trigger bodies).
 pub fn split_sql_statements(script: &str) -> Vec<String> {
+    let bytes = script.as_bytes();
     let mut statements = Vec::new();
     let mut current = String::new();
     let mut in_single_quote = false;
-    let mut chars = script.chars().peekable();
+    let mut in_dollar_quote = false;
+    let mut block_depth: usize = 0;
+    let mut i = 0;
 
-    while let Some(ch) = chars.next() {
-        if !in_single_quote && ch == '-' && chars.peek() == Some(&'-') {
-            for next in chars.by_ref() {
-                if next == '\n' {
-                    current.push('\n');
-                    break;
-                }
+    while i < bytes.len() {
+        let b = bytes[i];
+        if !in_single_quote && !in_dollar_quote && b == b'-' && bytes.get(i + 1) == Some(&b'-') {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            if i < bytes.len() {
+                current.push('\n');
+                i += 1;
             }
             continue;
         }
-        if ch == '\'' {
-            if in_single_quote && chars.peek() == Some(&'\'') {
-                current.push('\'');
-                current.push('\'');
-                chars.next();
+        if !in_single_quote && b == b'$' && bytes.get(i + 1) == Some(&b'$') {
+            in_dollar_quote = !in_dollar_quote;
+            current.push_str("$$");
+            i += 2;
+            continue;
+        }
+        if !in_dollar_quote && b == b'\'' {
+            if in_single_quote && bytes.get(i + 1) == Some(&b'\'') {
+                current.push_str("''");
+                i += 2;
                 continue;
             }
             in_single_quote = !in_single_quote;
-            current.push(ch);
+            current.push('\'');
+            i += 1;
             continue;
         }
-        if ch == ';' && !in_single_quote {
-            let trimmed = current.trim();
-            if !trimmed.is_empty() {
-                statements.push(trimmed.to_owned());
+        if !in_single_quote && !in_dollar_quote {
+            if b.is_ascii_alphabetic() || b == b'_' {
+                let start = i;
+                i += 1;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                let word = &script[start..i];
+                current.push_str(word);
+                if word.eq_ignore_ascii_case("BEGIN") || word.eq_ignore_ascii_case("CASE") {
+                    block_depth += 1;
+                } else if word.eq_ignore_ascii_case("END") {
+                    block_depth = block_depth.saturating_sub(1);
+                }
+                continue;
             }
-            current.clear();
-            continue;
+            if b == b';' && block_depth == 0 {
+                let trimmed = current.trim();
+                if !trimmed.is_empty() {
+                    statements.push(trimmed.to_owned());
+                }
+                current.clear();
+                i += 1;
+                continue;
+            }
         }
+        let ch = script[i..].chars().next().expect("valid utf-8 boundary");
         current.push(ch);
+        i += ch.len_utf8();
     }
     let tail = current.trim();
     if !tail.is_empty() {
         statements.push(tail.to_owned());
     }
     statements
+}
+
+fn expected_sqlite_triggers() -> BTreeMap<String, String> {
+    let mut triggers = BTreeMap::new();
+    for stmt in split_sql_statements(SQLITE_BASELINE_DDL) {
+        let normalized = if let Some(rest) = stmt.strip_prefix("CREATE TRIGGER IF NOT EXISTS ") {
+            format!("CREATE TRIGGER {rest}")
+        } else if stmt.starts_with("CREATE TRIGGER ") {
+            stmt
+        } else {
+            continue;
+        };
+        let name = normalized
+            .strip_prefix("CREATE TRIGGER ")
+            .and_then(|rest| rest.split_whitespace().next())
+            .expect("baseline SQLite trigger must declare a name")
+            .to_owned();
+        let inserted = triggers.insert(name, normalized);
+        assert!(
+            inserted.is_none(),
+            "duplicate SQLite trigger in baseline DDL"
+        );
+    }
+    triggers
 }
 
 /// Initializes or validates the SQLite canonical baseline schema inside a write transaction.
@@ -148,8 +203,6 @@ async fn bootstrap_sqlite_inner(
         let (witness, pairing) =
             inspect_sqlite_schema_meta(conn, expected_installation, expected_checksum).await?;
         verify_sqlite_catalog(conn).await?;
-        archive_privacy::sqlite(conn).await?;
-        archive_versions::sqlite(conn).await?;
         return Ok(SqliteBootstrapInfo {
             witness,
             pairing,
@@ -185,8 +238,6 @@ async fn bootstrap_sqlite_inner(
     .map_err(|err| internal_not_committed("sqlite_insert_schema_meta", err.to_string()))?;
 
     verify_sqlite_catalog(conn).await?;
-    archive_privacy::sqlite(conn).await?;
-    archive_versions::sqlite(conn).await?;
 
     sqlx::query("UPDATE schema_meta SET migration_state = 'ready' WHERE singleton_id = 1")
         .execute(&mut *conn)
@@ -329,8 +380,6 @@ async fn bootstrap_postgres_inner(
             inspect_postgres_schema_meta(conn, expected_installation, expected_checksum).await?;
         crate::projection_fence::ensure_postgres_owner_table(conn).await?;
         verify_postgres_catalog(conn, schema_name).await?;
-        archive_privacy::postgres(conn).await?;
-        archive_versions::postgres(conn).await?;
         return Ok(witness);
     }
 
@@ -341,8 +390,6 @@ async fn bootstrap_postgres_inner(
             .await
             .map_err(|err| internal_not_committed("pg_ddl_exec", err.to_string()))?;
     }
-    archive_privacy::postgres(conn).await?;
-    archive_versions::postgres(conn).await?;
     crate::projection_fence::ensure_postgres_owner_table(conn).await?;
 
     sqlx::query(
@@ -607,6 +654,21 @@ pub async fn verify_sqlite_catalog(conn: &mut SqliteConnection) -> Result<(), Po
         ));
     }
 
+    let trigger_rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND sql IS NOT NULL",
+    )
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(|err| internal_not_committed("sqlite_catalog_triggers", err.to_string()))?;
+    let observed_triggers: BTreeMap<String, String> = trigger_rows.into_iter().collect();
+    let expected_triggers = expected_sqlite_triggers();
+    if observed_triggers != expected_triggers {
+        return Err(internal_not_committed(
+            "sqlite_trigger_mismatch",
+            "SQLite trigger catalog does not match canonical baseline DDL",
+        ));
+    }
+
     Ok(())
 }
 
@@ -790,5 +852,116 @@ pub async fn verify_postgres_catalog(
         }
     }
 
+    const EXPECTED_PG_TRIGGERS: &[(&str, &str, &str)] = &[
+        (
+            "chat_entries",
+            "archive_privacy_chat_entries",
+            "notarium_bump_archive_privacy",
+        ),
+        (
+            "chat_threads",
+            "archive_cut_chat_threads",
+            "notarium_archive_copy_chat_threads",
+        ),
+        (
+            "chat_threads",
+            "archive_privacy_chat_threads",
+            "notarium_bump_archive_privacy",
+        ),
+        (
+            "folder_heads",
+            "archive_cut_folder_heads",
+            "notarium_archive_copy_folder_heads",
+        ),
+        (
+            "folder_heads",
+            "archive_privacy_folder_heads",
+            "notarium_bump_archive_privacy",
+        ),
+        (
+            "note_heads",
+            "archive_cut_note_heads",
+            "notarium_archive_copy_note_heads",
+        ),
+        (
+            "note_heads",
+            "archive_privacy_note_heads",
+            "notarium_bump_archive_privacy",
+        ),
+        (
+            "spaces",
+            "archive_privacy_spaces",
+            "notarium_bump_archive_privacy",
+        ),
+    ];
+    let trigger_rows: Vec<(String, String, String, String)> = sqlx::query_as(
+        "SELECT c.relname, t.tgname, p.proname, t.tgenabled::text
+         FROM pg_catalog.pg_trigger t
+         JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid
+         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+         JOIN pg_catalog.pg_proc p ON p.oid = t.tgfoid
+         JOIN pg_catalog.pg_namespace pn ON pn.oid = p.pronamespace
+         WHERE n.nspname = $1 AND pn.nspname = $1 AND NOT t.tgisinternal
+         ORDER BY c.relname, t.tgname",
+    )
+    .bind(schema_name)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(|err| internal_not_committed("pg_catalog_triggers", err.to_string()))?;
+    let observed_triggers: Vec<(&str, &str, &str)> = trigger_rows
+        .iter()
+        .filter(|(_, _, _, enabled)| enabled == "O")
+        .map(|(table, trigger, func, _)| (table.as_str(), trigger.as_str(), func.as_str()))
+        .collect();
+    if trigger_rows.len() != EXPECTED_PG_TRIGGERS.len()
+        || observed_triggers.as_slice() != EXPECTED_PG_TRIGGERS
+    {
+        return Err(internal_not_committed(
+            "pg_trigger_mismatch",
+            format!("expected {EXPECTED_PG_TRIGGERS:?}, observed {trigger_rows:?}"),
+        ));
+    }
+
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sqlite_baseline_ddl_splits_and_installs_all_triggers() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        let statements = split_sql_statements(SQLITE_BASELINE_DDL);
+        for stmt in &statements {
+            db.execute_batch(stmt)
+                .unwrap_or_else(|err| panic!("failed statement `{stmt}`: {err}"));
+        }
+        let expected = expected_sqlite_triggers();
+        assert_eq!(expected.len(), 11);
+        let mut query = db
+            .prepare("SELECT name, sql FROM sqlite_schema WHERE type = 'trigger'")
+            .unwrap();
+        let observed: BTreeMap<String, String> = query
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(observed, expected);
+    }
+
+    #[test]
+    fn postgres_baseline_ddl_splits_functions_and_triggers_cleanly() {
+        let statements = split_sql_statements(POSTGRES_BASELINE_DDL);
+        let functions = statements
+            .iter()
+            .filter(|s| s.starts_with("CREATE OR REPLACE FUNCTION "))
+            .count();
+        let triggers = statements
+            .iter()
+            .filter(|s| s.starts_with("CREATE OR REPLACE TRIGGER "))
+            .count();
+        assert_eq!(functions, 4);
+        assert_eq!(triggers, 8);
+    }
 }

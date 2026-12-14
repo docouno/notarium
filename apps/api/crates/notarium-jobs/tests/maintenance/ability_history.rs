@@ -354,7 +354,10 @@ impl ModelFixture<'_> {
         live().await.unwrap();
         self.set_format(0, 1).await;
         let checked = live().await.unwrap_err();
-        let backup = run_backup(
+        // Online `run_backup` checks witness/schema/FK/CAS-refs without full
+        // domain `db_integrity`; offline `run_fsck` catches the corrupted chat
+        // body format in the captured archive.
+        run_backup(
             authority(ServicePurpose::Backup),
             canonical,
             control,
@@ -362,8 +365,17 @@ impl ModelFixture<'_> {
             options.clone(),
         )
         .await
+        .unwrap();
+        let archive_checked = run_fsck(
+            authority(ServicePurpose::Fsck),
+            FsckInput::Archive(ArchiveInput::new(fs::File::open(path).unwrap()).unwrap()),
+            keyring,
+            options.clone(),
+        )
+        .await
         .unwrap_err();
-        for (operation, error) in [("live fsck", checked), ("backup", backup)] {
+        fs::remove_file(path).unwrap();
+        for (operation, error) in [("live fsck", checked), ("archive fsck", archive_checked)] {
             assert!(
                 matches!(&error, PortError::Domain(DomainError::ValidationFailed { diagnostic })
                 if diagnostic.reason == ValidationReason::InvalidArchive),
@@ -393,15 +405,51 @@ pub(super) async fn round_trip(
     }
     // A terminal import still appears on a change page after rotation.
     let ctx = auth(scope, owner);
+    let archive_ctx = archive_auth(scope, owner);
+    let import_artifact = ArtifactId::from_bytes([26; 16]);
+    let namespace = ContentDigest::from_bytes([0x26; 32]);
+    let payload = b"PK\x05\x06";
+    let digest = ContentDigest::from_bytes(*blake3::hash(payload).as_bytes());
+    store
+        .reserve_archive_source_upload(
+            &archive_ctx,
+            import_artifact.clone(),
+            payload.len() as u64,
+            namespace,
+        )
+        .await
+        .unwrap();
+    store
+        .finish_archive_source_upload(
+            &archive_ctx,
+            notarium_canonical::peers::archive_import::ArchiveObject {
+                installation: store.installation_id().clone(),
+                namespace,
+                scope: scope.clone(),
+                id: import_artifact.clone(),
+                kind: notarium_canonical::peers::archive_import::ArchiveObjectKind::Source,
+                digest,
+                bytes: payload.len() as u64,
+                segments: vec![notarium_canonical::peers::archive_import::ArchiveSegment {
+                    digest,
+                    bytes: payload.len() as u32,
+                    version: None,
+                }],
+            },
+            Box::new(TestArchiveLease),
+        )
+        .await
+        .unwrap();
     let import = store
-        .create_job(
-            ctx.clone(),
+        .create_archive_job(
+            archive_ctx,
             mutation(
                 &ctx,
                 ContentJobKind::Import {
-                    artifact: ArtifactId::from_bytes([26; 16]),
+                    artifact: import_artifact,
                 },
             ),
+            Box::new(TestArchiveLease),
         )
         .await
         .unwrap()

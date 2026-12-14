@@ -174,7 +174,7 @@ impl CanonicalStore {
                     },
                     raw,
                     digest,
-                    Box::new(blake3::Hasher::new()),
+                    None,
                     output,
                     &cancellation,
                 )
@@ -182,12 +182,18 @@ impl CanonicalStore {
                 Ok(raw)
             }
             BlobBackendDriver::S3(store) => {
-                let mut full = Box::new(blake3::Hasher::new());
+                let single_part = parts.len() == 1;
+                if single_part && parts[0].0.part_blake3 != digest {
+                    return Err(invalid_digest());
+                }
+                let mut full = (!single_part).then(|| Box::new(blake3::Hasher::new()));
                 let mut sizes = (0_u64, 0_u64);
+                let versioned_bucket = store.bucket_mode() == crate::config::S3BucketMode::Enabled;
                 for (part, version) in parts {
                     let bounds = zstd::zstd_safe::compress_bound(S3_MAX_RAW_CHUNK_BYTES) as u64;
                     if part.raw_size > S3_MAX_RAW_CHUNK_BYTES as u64
                         || part.compressed_size > bounds
+                        || version.is_some() != versioned_bucket
                         || part.physical_key
                             != super::s3_part_key(
                                 store.application_prefix(),
@@ -198,11 +204,11 @@ impl CanonicalStore {
                     {
                         return Err(invalid_digest());
                     }
-                    let request_version = store.pinned_version(version.as_deref());
                     let request = S3RawRequest {
                         method: Method::GET,
                         key: Some(part.physical_key),
-                        query: request_version
+                        query: version
+                            .as_deref()
                             .map(|id| ("versionId".to_owned(), id.to_owned()))
                             .into_iter()
                             .collect(),
@@ -216,8 +222,6 @@ impl CanonicalStore {
                     };
                     if response.status != 200
                         || response.body.len() as u64 != part.compressed_size
-                        // MinIO may omit the header for a null version. Match
-                        // the same normalized version ID recorded at upload.
                         || response.version_id() != version
                         || TerminalMarkerMeta::is_terminal_marker(&response.body)
                     {
@@ -245,7 +249,11 @@ impl CanonicalStore {
                         )
                         .await?;
                 }
-                if sizes != (raw, compressed) || full.finalize().as_bytes() != digest.as_bytes() {
+                if sizes != (raw, compressed)
+                    || full
+                        .as_ref()
+                        .is_some_and(|hasher| hasher.finalize().as_bytes() != digest.as_bytes())
+                {
                     return Err(invalid_digest());
                 }
                 Ok(raw)
@@ -258,10 +266,10 @@ impl CanonicalStore {
         open: impl FnOnce() -> Result<(R, G), PortError> + Send + 'static,
         raw_size: u64,
         digest: ContentDigest,
-        full: Box<blake3::Hasher>,
+        full: Option<Box<blake3::Hasher>>,
         output: &mpsc::Sender<Bytes>,
         cancellation: &Cancellation,
-    ) -> Result<Box<blake3::Hasher>, PortError> {
+    ) -> Result<Option<Box<blake3::Hasher>>, PortError> {
         let executor = &self.inner.backup_executor;
         let output = output.clone();
         let cancellation = cancellation.clone();
@@ -350,13 +358,13 @@ struct Frame<R, G> {
     digest: ContentDigest,
     sent: u64,
     part: blake3::Hasher,
-    full: Box<blake3::Hasher>,
+    full: Option<Box<blake3::Hasher>>,
     output: mpsc::Sender<Bytes>,
     cancellation: Cancellation,
 }
 
 enum FrameProgress<F> {
-    Complete(Box<blake3::Hasher>),
+    Complete(Option<Box<blake3::Hasher>>),
     Pending(Box<F>, Bytes),
 }
 
@@ -383,7 +391,9 @@ impl<R: Read, G> Frame<R, G> {
                 .ok_or_else(invalid_digest)?;
             let bytes = &buffer[..read];
             self.part.update(bytes);
-            self.full.update(bytes);
+            if let Some(full) = &mut self.full {
+                full.update(bytes);
+            }
             match self.output.try_send(Bytes::copy_from_slice(bytes)) {
                 Ok(()) => (),
                 Err(mpsc::error::TrySendError::Full(bytes)) => {

@@ -48,13 +48,18 @@ pub(super) fn expected(
 }
 
 pub(super) fn postgres(row: &[PostgresSpoolValue]) -> Result<Key, PortError> {
+    let row = SpoolRow(row);
     Ok(witness(
-        bytes(&row[4])?,
-        string(&row[5])?,
-        string(&row[6])?,
-        string(&row[7])?,
-        (string(&row[8])?, string(&row[9])?, optional(&row[10])?),
-        int(&row[11])?,
+        row.bytes(const { col("view_rank_overlays", "group_key_msgpack") })?,
+        row.text(const { col("view_rank_overlays", "group_key_hex") })?,
+        row.text(const { col("view_rank_overlays", "sort_rank_lexo") })?,
+        row.text(const { col("view_rank_overlays", "rank_rev_id") })?,
+        (
+            row.text(const { col("view_rank_overlays", "placement_revision") })?,
+            row.text(const { col("view_rank_overlays", "placement_actor_id") })?,
+            row.opt_text(const { col("view_rank_overlays", "placement_run_id") })?,
+        ),
+        row.int(const { col("view_rank_overlays", "updated_seq") })?,
     ))
 }
 

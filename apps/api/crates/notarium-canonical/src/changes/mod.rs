@@ -1385,7 +1385,6 @@ impl CanonicalStore {
                         struct PendingSeedThread {
                             thread: ChatThread,
                             rev_explicit_mask: u32,
-                            rev_tainted: bool,
                         }
                         let mut collected_notes: Vec<PendingSeedNote> = Vec::new();
                         let mut collected_threads: Vec<PendingSeedThread> = Vec::new();
@@ -1607,7 +1606,7 @@ impl CanonicalStore {
                                         project_folder_id,
                                         title,
                                         head_leaf_seq,
-                                        tainted,
+                                        tainted: _,
                                         taint_mask: rev_explicit_mask,
                                     }) = rev_rec.metadata.payload
                                     else {
@@ -1616,7 +1615,7 @@ impl CanonicalStore {
                                             "non-thread metadata on thread revision",
                                         ));
                                     };
-                                    let rev_tainted = tainted || rev_explicit_mask != 0;
+                                    let rev_tainted = rev_explicit_mask != 0;
 
                                     if let Some(auth) = &auth_in
                                         && auth
@@ -1663,7 +1662,6 @@ impl CanonicalStore {
                                             taint_mask: rev_explicit_mask,
                                         },
                                         rev_explicit_mask,
-                                        rev_tainted: tainted,
                                     });
                                 }
 
@@ -1817,7 +1815,6 @@ impl CanonicalStore {
                                 let effective_mask = crate::chats::merge_thread_taint_mask(
                                     live_mask,
                                     item.rev_explicit_mask,
-                                    item.rev_tainted,
                                 );
                                 item.thread.taint_mask = effective_mask;
                                 item.thread.tainted = effective_mask != 0;
@@ -1836,7 +1833,6 @@ impl CanonicalStore {
                                 let effective_mask = crate::chats::merge_thread_taint_mask(
                                     live_mask,
                                     item.rev_explicit_mask,
-                                    item.rev_tainted,
                                 );
                                 item.thread.taint_mask = effective_mask;
                                 item.thread.tainted = effective_mask != 0;
@@ -2018,6 +2014,27 @@ async fn load_log_rows(
     preload_revisions: bool,
     with_provenance: bool,
 ) -> Result<(Vec<RawChangeLogRow>, bool), PortError> {
+    load_log_rows_with_budget(
+        tx,
+        after,
+        through,
+        limit,
+        preload_revisions,
+        with_provenance,
+        notarium_core::document::MAX_BATCH_METADATA_BYTES,
+    )
+    .await
+}
+
+async fn load_log_rows_with_budget(
+    tx: &mut BackendConn<'_>,
+    after: &ChangeCursor,
+    through: SpaceSeq,
+    limit: PageLimit,
+    preload_revisions: bool,
+    with_provenance: bool,
+    mut title_remaining: usize,
+) -> Result<(Vec<RawChangeLogRow>, bool), PortError> {
     use futures_util::TryStreamExt;
 
     let sql = if preload_revisions {
@@ -2061,7 +2078,6 @@ async fn load_log_rows(
     let size = usize::from(limit.get());
     let mut rows = Vec::with_capacity(size);
     let mut has_more = false;
-    let mut title_remaining = notarium_core::document::MAX_BATCH_METADATA_BYTES;
     macro_rules! read_rows {
         ($conn:expr, $int:ty, $error:expr) => {{
             let mut stream = sqlx::query(sql)
@@ -2825,13 +2841,15 @@ async fn change_log_projects_receipts_and_defers_revision_errors() {
         }
     }
 
-    // Reuse a single snapshot to model 65 moves of a historical 2 MiB title.
-    // The last revision must use the ordinary per-row visibility fallback.
+    // Reuse a single snapshot to model 65 moves at MAX_NOTE_TITLE_BYTES against
+    // a 64-title preload budget. The last revision must use the per-row fallback.
     let RevisionMetadataPayload::Note(fields) = &mut metadata.payload else {
         unreachable!()
     };
-    fields.title = "x".repeat(2 * 1024 * 1024);
-    fields.byte_size = fields.title.len() as u64 + 3;
+    let max_title = notarium_core::document::MAX_NOTE_TITLE_BYTES;
+    fields.title = "x".repeat(max_title);
+    fields.raw_fields = Some(BTreeMap::new());
+    fields.byte_size = max_title as u64 + 3;
     sqlx::query("UPDATE snapshot SET metadata_msgpack = ?1")
         .bind(metadata.encode().unwrap())
         .execute(&mut conn)
@@ -2855,13 +2873,14 @@ async fn change_log_projects_receipts_and_defers_revision_errors() {
     };
     let through = SpaceSeq::new(67).unwrap();
     let mut tx = BackendConn::Sqlite(&mut conn);
-    let (rows, more) = load_log_rows(
+    let (rows, more) = load_log_rows_with_budget(
         &mut tx,
         &after,
         through,
         PageLimit::new(65).unwrap(),
         true,
         true,
+        64 * max_title,
     )
     .await
     .unwrap();

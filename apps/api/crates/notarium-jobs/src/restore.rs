@@ -161,7 +161,6 @@ struct Journal {
     histories: Vec<ChangeCursor>,
     stage: String,
     phase: Phase,
-    #[serde(default)]
     published_manifest: Option<Identity>,
 }
 
@@ -507,12 +506,14 @@ fn materialize_local(
     // primary key. Local files are complete frames and need no part rows.
     tx.execute("DELETE FROM blob_parts", [])
         .map_err(sql_error)?;
+    const IN_MEMORY_VERIFY_LIMIT: u64 = 4 * 1024 * 1024;
+    let mut shard_dirs = std::collections::BTreeSet::new();
+    let mut frame_buf = Vec::new();
     let (records, mut index) = archive.restore_index()?;
     for ordinal in 0..records {
         check_cancelled(&budget.cancellation)?;
         let record = CasRecord::read(&mut index)?;
-        // A missing pairing marker can be rebuilt from the live filenames.
-        // Give the restored database its own set even for identical content.
+        // Give the restored database its own local publication IDs even for identical content.
         let publication = layout::restored_publication(
             generation,
             record.space.as_str(),
@@ -520,34 +521,49 @@ fn materialize_local(
         );
         let blob = root.blob(&record.space, &publication);
         let parent = blob.parent().expect("generated CAS path has parent");
-        fs::create_dir_all(parent).map_err(io_error)?;
+        if shard_dirs.insert(parent.to_path_buf()) {
+            fs::create_dir_all(parent).map_err(io_error)?;
+        }
         let mut file = create_file(&blob)?;
         let mut source = archive.blob(&record)?;
-        let compressed = copy_hash(
-            &mut source,
-            &mut file,
-            record.compressed,
-            &budget.cancellation,
-        )?;
-        if compressed.bytes != record.compressed {
-            return Err(invalid(ValidationReason::InvalidDigest));
+        if record.compressed <= IN_MEMORY_VERIFY_LIMIT {
+            frame_buf.resize(record.compressed as usize, 0);
+            source.read_exact(&mut frame_buf).map_err(io_error)?;
+            // Verify the exact frame read from the source before writing it to disk.
+            crate::fsck::verify_frame(
+                std::io::Cursor::new(frame_buf.as_slice()),
+                &record,
+                ChatCheck::Skip,
+                &budget.cancellation,
+            )?;
+            file.write_all(&frame_buf).map_err(io_error)?;
+            file.sync_all().map_err(io_error)?;
+        } else {
+            let compressed = copy_hash(
+                &mut source,
+                &mut file,
+                record.compressed,
+                &budget.cancellation,
+            )?;
+            if compressed.bytes != record.compressed {
+                return Err(invalid(ValidationReason::InvalidDigest));
+            }
+            file.sync_all().map_err(io_error)?;
+            verify_local_blob(
+                File::open(&blob).map_err(io_error)?,
+                &record,
+                ChatCheck::Skip,
+                budget,
+            )?;
         }
-        file.sync_all().map_err(io_error)?;
-        sync_dir(parent)?;
-        // Verify the bytes read a second time before they can become live.
-        // The archive verifier already checked the chat format for this
-        // database image. Its authenticated index pins the decoded bytes.
-        verify_local_blob(
-            File::open(&blob).map_err(io_error)?,
-            &record,
-            ChatCheck::Skip,
-            budget,
-        )?;
         rekey_publication(&tx, &record, &publication)?;
     }
     tx.commit().map_err(sql_error)?;
     canonical.close().map_err(|(_, error)| sql_error(error))?;
     sync_dir(&root.root().join("v1"))?;
+    for shard in &shard_dirs {
+        sync_dir(shard)?;
+    }
     for space in fs::read_dir(root.root().join("blobs")).map_err(io_error)? {
         let space = space.map_err(io_error)?;
         sync_dir(&space.path())?;
@@ -747,16 +763,27 @@ fn clear_operational_rows(
          DELETE FROM archive_import_sources;
          DELETE FROM account_catalog_receipts;
          DELETE FROM backup_holds;
-         DELETE FROM backup_artifacts;
          DELETE FROM blob_retirement_targets;
          DELETE FROM blob_retirements;
          DELETE FROM pending_purges WHERE phase<>'completed';
          DELETE FROM blob_catalog WHERE ref_count=0;
-         UPDATE content_jobs SET lease_owner=NULL, lease_until_ms=NULL, claim_space_epoch=NULL, artifacts_json='[]',
+         UPDATE content_jobs SET lease_owner=NULL, lease_until_ms=NULL, claim_space_epoch=NULL,
+             import_plan_digest=NULL, import_plan_msgpack=NULL, artifacts_json='[]',
              result_msgpack=NULL, state=CASE WHEN state IN ('queued','running') THEN 'failed' ELSE state END;",
     ).map_err(sql_error)?;
     tx.execute(PRUNE_PUBLICATIONS, []).map_err(sql_error)?;
-    tx.commit().map_err(sql_error)
+    tx.commit().map_err(sql_error)?;
+    drop(db);
+    let pairing = LocalCasPairingIdentity {
+        version: 1,
+        installation_id: installation.as_str().to_owned(),
+        initialized_at_sec: sec,
+        initialized_at_nsec: i64::from(nsec),
+    };
+    let pairing_bytes = serde_json::to_vec(&pairing)
+        .map_err(|err| codec::internal_not_committed("local_restore_pairing", err.to_string()))?;
+    write_new(&stage.root().join("blobs/.pairing.json"), &pairing_bytes)?;
+    sync_dir(&stage.root().join("blobs"))
 }
 
 fn sync_database_files(stage: &DataRoot) -> Result<(), PortError> {

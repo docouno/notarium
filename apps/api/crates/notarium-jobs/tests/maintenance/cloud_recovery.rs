@@ -365,14 +365,13 @@ async fn replace_control_spool(path: &Path, backup: &ControlBackup) -> ArchiveIn
     let mut pause = prepared.pause_writes().await.unwrap();
     let mut cut = pause.open_cut().await.unwrap();
     pause.resume().await.unwrap();
-    let spool = cut
-        .spool_temporary(limits, Cancellation::default())
-        .await
-        .unwrap();
+    let spool = cut.spool(limits, Cancellation::default()).await.unwrap();
+    let spool_bytes = fs::read(spool.path()).unwrap();
+    spool.close().await.unwrap();
     cut.close().await.unwrap();
     hold.release().await.unwrap();
     ArchiveInput::new(repackage_database(path, "control", |payload| {
-        *payload = fs::read(spool.path()).unwrap();
+        *payload = spool_bytes;
     }))
     .unwrap()
 }
@@ -508,7 +507,39 @@ async fn reject_invalid_receipts(
     save(db).await;
     for (fault, repair) in CREATION_FAULTS {
         change(db, fault).await;
-        reject(ValidationReason::InvalidArchive).await;
+        let live_err = run_fsck(
+            authority(ServicePurpose::Fsck),
+            FsckInput::Live {
+                canonical: &store,
+                control: &backup,
+            },
+            &source.external_keyring,
+            BackupOptions::default(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&live_err, PortError::Domain(DomainError::ValidationFailed { diagnostic })
+                if diagnostic.reason == ValidationReason::InvalidArchive),
+            "unexpected live fsck error for {fault}: {live_err:?}",
+        );
+        let restore_err = run_restore(
+            authority(ServicePurpose::Restore),
+            replace_control_spool(&archive, &backup).await,
+            RestoreTarget::Cloud(Box::new(target.clone())),
+            BackupOptions::default(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&restore_err, PortError::Domain(DomainError::ValidationFailed { diagnostic })
+                if diagnostic.reason == ValidationReason::InvalidArchive),
+            "unexpected restore validation error for {fault}: {restore_err:?}",
+        );
+        let untouched: bool = sqlx::query_scalar(
+            "SELECT NOT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname IN ('notarium_restore','v1_canonical','v1_control'))",
+        ).fetch_one(&mut fresh).await.unwrap();
+        assert!(untouched);
         change(db, repair).await;
     }
     let invalid = scratch.join("invalid-space.zip");

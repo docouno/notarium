@@ -93,11 +93,11 @@ mod tests {
                INSERT INTO chat_entries
                  (space_id,thread_id,entry_seq,parent_seq,revision_id,kind,author_id,agent_run_id,
                   inline_text,referenced_notes_json,ext_space_tainted,is_chain_node,branch_depth,
-                  created_space_seq,redacted_at_seq,branch_egress_json,egress_anchor_seq)
+                  created_space_seq,redacted_at_seq,branch_egress_json,egress_anchor_seq,human_origin)
                SELECT 'legacySpace1','legacyThread',seq,parent,'legacyEntry'||seq,kind,'legacyActor1',
                       CASE seq WHEN 1 THEN 'legacyRun001' ELSE 'legacyRun002' END,
                       CASE WHEN seq<>3 THEN 'message' END,'[]',0,1,depth,seq+1,
-                      CASE WHEN seq=3 THEN 8 END,scope,anchor FROM entries;"#,
+                      CASE WHEN seq=3 THEN 8 END,scope,anchor,0 FROM entries;"#,
         ).unwrap();
         db.execute(
             "UPDATE chat_threads SET kind=?1",

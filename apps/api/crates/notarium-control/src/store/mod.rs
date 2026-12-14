@@ -44,8 +44,16 @@ pub fn sqlite_target_ddl() -> impl Iterator<Item = &'static str> {
 }
 
 /// Verify that the SQLite snapshot can reopen with this store's pinned migrator.
-pub fn sqlite_migrations_applied(snapshot: &rusqlite::Connection) -> rusqlite::Result<bool> {
-    use rusqlite::types::ValueRef;
+pub fn sqlite_migrations_applied(snapshot: &rusqlite::Connection) -> Result<bool, PortError> {
+    use rusqlite::{ErrorCode, types::ValueRef};
+
+    let map_err = |error: rusqlite::Error| match error.sqlite_error_code() {
+        Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase | ErrorCode::SchemaChanged) => {
+            invalid(ValidationReason::InvalidArchive)
+        }
+        Some(ErrorCode::OutOfMemory) => invalid(ValidationReason::BudgetExceeded),
+        _ => unavailable("control SQLite migrations", CommitEffect::NotCommitted),
+    };
 
     // The catalog stores the pinned SQLx SQLite driver's table definition.
     const LEDGER: &str = "CREATE TABLE _sqlx_migrations (
@@ -56,35 +64,36 @@ pub fn sqlite_migrations_applied(snapshot: &rusqlite::Connection) -> rusqlite::R
     checksum BLOB NOT NULL,
     execution_time BIGINT NOT NULL
 )";
-    let expected_table: bool = snapshot.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='_sqlx_migrations' AND sql=?1)",
-        [LEDGER],
-        |row| row.get(0),
-    )?;
+    let expected_table: bool = snapshot
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='_sqlx_migrations' AND sql=?1)",
+            [LEDGER],
+            |row| row.get(0),
+        )
+        .map_err(map_err)?;
     if !expected_table {
         return Ok(false);
     }
     let mut query = snapshot
-        .prepare("SELECT version,success,checksum FROM _sqlx_migrations ORDER BY version")?;
-    let mut rows = query.query([])?;
+        .prepare("SELECT version,success,checksum FROM _sqlx_migrations ORDER BY version")
+        .map_err(map_err)?;
+    let mut rows = query.query([]).map_err(map_err)?;
     for migration in sqlite_migrations() {
-        let Some(row) = rows.next()? else {
+        let Some(row) = rows.next().map_err(map_err)? else {
             return Ok(false);
         };
-        if row.get_ref(0)? != ValueRef::Integer(migration.version)
-            || row.get_ref(1)? != ValueRef::Integer(1)
-            || row.get_ref(2)? != ValueRef::Blob(&migration.checksum)
+        if row.get_ref(0).map_err(map_err)? != ValueRef::Integer(migration.version)
+            || row.get_ref(1).map_err(map_err)? != ValueRef::Integer(1)
+            || row.get_ref(2).map_err(map_err)? != ValueRef::Blob(&migration.checksum)
         {
             return Ok(false);
         }
     }
-    Ok(rows.next()?.is_none())
+    Ok(rows.next().map_err(map_err)?.is_none())
 }
 
 /// Compare the installed Cloud ledger with the pinned migrator without running it.
-pub async fn postgres_migrations_applied(
-    conn: &mut sqlx::PgConnection,
-) -> Result<bool, sqlx::Error> {
+pub async fn postgres_migrations_applied(conn: &mut sqlx::PgConnection) -> Result<bool, PortError> {
     use futures_util::TryStreamExt;
 
     let ledger: bool = sqlx::query_scalar(
@@ -92,7 +101,8 @@ pub async fn postgres_migrations_applied(
          WHERE oid=to_regclass('v1_control._sqlx_migrations') AND relkind='r' AND relpersistence='p')",
     )
     .fetch_one(&mut *conn)
-    .await?;
+    .await
+    .map_err(database_not_committed)?;
     if !ledger {
         return Ok(false);
     }
@@ -114,14 +124,20 @@ pub async fn postgres_migrations_applied(
         .iter()
         .filter(|migration| !migration.migration_type.is_down_migration())
     {
-        let Some((version, success, checksum)) = rows.try_next().await? else {
+        let Some((version, success, checksum)) =
+            rows.try_next().await.map_err(database_not_committed)?
+        else {
             return Ok(false);
         };
         if version != migration.version || !success || checksum != migration.checksum.as_ref() {
             return Ok(false);
         }
     }
-    Ok(rows.try_next().await?.is_none())
+    Ok(rows
+        .try_next()
+        .await
+        .map_err(database_not_committed)?
+        .is_none())
 }
 
 /// Every writer shares this cross-pod transaction lock with the backup owner.
@@ -680,7 +696,7 @@ impl ControlStore {
                             }
                         }
                         Backend::Postgres { pool, .. } => Transaction::Postgres(
-                            PgTransaction::begin_pool(pool, "BEGIN")
+                            PgTransaction::begin_pool(pool, "BEGIN ISOLATION LEVEL READ COMMITTED")
                                 .await
                                 .map_err(database_not_committed)?,
                         ),

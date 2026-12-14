@@ -24,9 +24,17 @@ impl SpaceIdentity {
             _ => Err(invalid(ValidationReason::InvalidArchive)),
         }
     }
+
+    pub(crate) fn from_control(kind: SpaceKind, owner: &PrincipalId) -> Self {
+        match kind {
+            SpaceKind::Instance => Self::Instance,
+            SpaceKind::Personal => Self::Personal(blake3::hash(owner.as_str().as_bytes())),
+            SpaceKind::Shared => Self::Shared,
+        }
+    }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct SpaceIdentities(Vec<Option<SpaceIdentity>>);
 
 impl SpaceIdentities {
@@ -48,6 +56,16 @@ impl SpaceIdentities {
         }
         Ok(())
     }
+
+    pub(crate) fn get(&self, index: usize) -> Option<SpaceIdentity> {
+        self.0.get(index).copied().flatten()
+    }
+}
+
+fn history_index(histories: &[ChangeCursor], space_id: &str) -> Result<usize, PortError> {
+    histories
+        .binary_search_by(|cursor| cursor.scope.space_id.as_str().cmp(space_id))
+        .map_err(|_| invalid(ValidationReason::InvalidArchive))
 }
 
 impl Partition<'_> {
@@ -72,6 +90,25 @@ impl Partition<'_> {
                 if !matches!(state.as_str(), "active" | "archived") {
                     return Err(invalid(ValidationReason::InvalidArchive));
                 }
+                let index = history_index(histories, space_id)?;
+                if let Some(canonical_identity) = identities.get(index) {
+                    match canonical_identity {
+                        SpaceIdentity::Instance => {
+                            self.domain_key("instance", &[space_id], &[], REQUIRED);
+                        }
+                        SpaceIdentity::Personal(owner_hash) => {
+                            self.domain_key(
+                                "personal_owner",
+                                &[space_id],
+                                owner_hash.as_bytes(),
+                                REQUIRED,
+                            );
+                        }
+                        SpaceIdentity::Shared => {
+                            self.domain_key("special_space", &[space_id], &[], FORBIDDEN);
+                        }
+                    }
+                }
                 self.domain_key("admission", &[space_id], &[], PRESENT);
                 if state == "active" {
                     self.domain_key("member_or_instance", &[space_id], &[], REQUIRED);
@@ -81,6 +118,8 @@ impl Partition<'_> {
                 }
             }
             InstanceSpace { space_id, .. } => {
+                let index = history_index(histories, space_id)?;
+                identities.observe(index, SpaceIdentity::Instance)?;
                 self.domain_key("member_or_instance", &[space_id], &[], PRESENT);
                 self.domain_key("instance_admission", &[space_id], &[], REQUIRED);
                 self.domain_key("instance", &[space_id], &[], PRESENT);
@@ -96,9 +135,18 @@ impl Partition<'_> {
                 user_id,
                 ..
             } => {
+                let index = history_index(histories, space_id)?;
+                let owner_hash = blake3::hash(user_id.as_bytes());
+                identities.observe(index, SpaceIdentity::Personal(owner_hash))?;
                 self.domain_key("non_instance", &[space_id], &[], PRESENT);
                 self.domain_key("special_space", &[space_id], &[], PRESENT);
                 self.domain_key("personal", &[space_id, user_id], &[], PRESENT);
+                self.domain_key(
+                    "personal_owner",
+                    &[space_id],
+                    owner_hash.as_bytes(),
+                    PRESENT,
+                );
             }
             ControlCommands {
                 operation_id: Some(id),
@@ -169,7 +217,18 @@ mod tests {
 
     #[test]
     fn only_one_retained_instance_creation_per_space() {
+        use notarium_core::{
+            ids::{HistoryIncarnation, SpaceSeq},
+            model::HistoryScope,
+        };
         let space = notarium_core::ids::SpaceId::from_bytes([17; 16]);
+        let histories = [ChangeCursor {
+            scope: HistoryScope {
+                space_id: space.clone(),
+                incarnation: HistoryIncarnation::from_bytes([1; 16]),
+            },
+            after: SpaceSeq::ZERO,
+        }];
         for split in [false, true] {
             for count in 0..=2 {
                 let checked = Relations::default().verify(&Cancellation::default(), |keys| {
@@ -178,6 +237,7 @@ mod tests {
                         return Ok(());
                     }
                     let mut identities = SpaceIdentities::default();
+                    identities.observe(0, SpaceIdentity::Instance)?;
                     keys.control_links(
                         TargetRecord::SpaceAdmission {
                             space_id: space.to_string(),
@@ -185,7 +245,7 @@ mod tests {
                             revision: 0,
                             admission_epoch: 0,
                         },
-                        &[],
+                        &histories,
                         &mut identities,
                     )?;
                     keys.control_links(
@@ -193,7 +253,7 @@ mod tests {
                             singleton: 1,
                             space_id: space.to_string(),
                         },
-                        &[],
+                        &histories,
                         &mut identities,
                     )?;
                     for owner in 0..count {
@@ -208,6 +268,183 @@ mod tests {
                 assert_eq!(checked.is_ok(), count <= 1, "split={split} count={count}");
             }
         }
+    }
+
+    #[test]
+    fn permanent_control_tables_cross_check_canonical_spaces_without_operations() {
+        use notarium_core::{
+            ids::{HistoryIncarnation, SpaceSeq},
+            model::HistoryScope,
+        };
+        let instance_space = notarium_core::ids::SpaceId::from_bytes([1; 16]);
+        let personal_space = notarium_core::ids::SpaceId::from_bytes([2; 16]);
+        let shared_space = notarium_core::ids::SpaceId::from_bytes([3; 16]);
+        let orphan_space = notarium_core::ids::SpaceId::from_bytes([4; 16]);
+        let owner = PrincipalId::from_bytes([9; 16]);
+        let other = PrincipalId::from_bytes([10; 16]);
+        let cursor = |space_id: &notarium_core::ids::SpaceId| ChangeCursor {
+            scope: HistoryScope {
+                space_id: space_id.clone(),
+                incarnation: HistoryIncarnation::from_bytes([1; 16]),
+            },
+            after: SpaceSeq::ZERO,
+        };
+        let mut histories = vec![
+            cursor(&instance_space),
+            cursor(&personal_space),
+            cursor(&shared_space),
+        ];
+        histories.sort_by(|a, b| a.scope.space_id.as_str().cmp(b.scope.space_id.as_str()));
+        let idx = |space: &notarium_core::ids::SpaceId| {
+            histories
+                .binary_search_by(|c| c.scope.space_id.as_str().cmp(space.as_str()))
+                .unwrap()
+        };
+        let canonical = || {
+            let mut ids = SpaceIdentities::default();
+            ids.observe(idx(&instance_space), SpaceIdentity::Instance)
+                .unwrap();
+            ids.observe(
+                idx(&personal_space),
+                SpaceIdentity::Personal(blake3::hash(owner.as_str().as_bytes())),
+            )
+            .unwrap();
+            ids.observe(idx(&shared_space), SpaceIdentity::Shared)
+                .unwrap();
+            ids
+        };
+        // Valid without any control_operations rows.
+        Relations::default()
+            .verify(&Cancellation::default(), |keys| {
+                let mut ids = canonical();
+                for s in [&instance_space, &personal_space, &shared_space] {
+                    keys.control_links(
+                        TargetRecord::SpaceAdmission {
+                            space_id: s.to_string(),
+                            state: "active".into(),
+                            revision: 0,
+                            admission_epoch: 0,
+                        },
+                        &histories,
+                        &mut ids,
+                    )?;
+                }
+                keys.control_links(
+                    TargetRecord::InstanceSpace {
+                        singleton: 1,
+                        space_id: instance_space.to_string(),
+                    },
+                    &histories,
+                    &mut ids,
+                )?;
+                keys.control_links(
+                    TargetRecord::SpaceMembers {
+                        space_id: personal_space.to_string(),
+                        user_id: owner.to_string(),
+                        role: "owner".into(),
+                        admission: "active".into(),
+                        revision: 0,
+                        created_at: 0,
+                    },
+                    &histories,
+                    &mut ids,
+                )?;
+                keys.control_links(
+                    TargetRecord::SpaceMembers {
+                        space_id: shared_space.to_string(),
+                        user_id: owner.to_string(),
+                        role: "owner".into(),
+                        admission: "active".into(),
+                        revision: 0,
+                        created_at: 0,
+                    },
+                    &histories,
+                    &mut ids,
+                )?;
+                keys.control_links(
+                    TargetRecord::Users {
+                        user_id: owner.to_string(),
+                        username: "owner".into(),
+                        email: None,
+                        display_name: "Owner".into(),
+                        password_hash: None,
+                        is_admin: 1,
+                        disabled_at: None,
+                        personal_space_id: Some(personal_space.to_string()),
+                        revision: 0,
+                        metadata_revision: 0,
+                        auth_version: 0,
+                        created_at: 0,
+                    },
+                    &histories,
+                    &mut ids,
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        // Orphan admission for a space not present in canonical histories fails.
+        assert!(
+            Relations::default()
+                .verify(&Cancellation::default(), |keys| {
+                    let mut ids = canonical();
+                    keys.control_links(
+                        TargetRecord::SpaceAdmission {
+                            space_id: orphan_space.to_string(),
+                            state: "archived".into(),
+                            revision: 0,
+                            admission_epoch: 0,
+                        },
+                        &histories,
+                        &mut ids,
+                    )
+                })
+                .is_err()
+        );
+
+        // Wrong personal space owner fails without control_operations.
+        assert!(
+            Relations::default()
+                .verify(&Cancellation::default(), |keys| {
+                    let mut ids = canonical();
+                    keys.control_links(
+                        TargetRecord::Users {
+                            user_id: other.to_string(),
+                            username: "other".into(),
+                            email: None,
+                            display_name: "Other".into(),
+                            password_hash: None,
+                            is_admin: 0,
+                            disabled_at: None,
+                            personal_space_id: Some(personal_space.to_string()),
+                            revision: 0,
+                            metadata_revision: 0,
+                            auth_version: 0,
+                            created_at: 0,
+                        },
+                        &histories,
+                        &mut ids,
+                    )
+                })
+                .is_err()
+        );
+
+        // InstanceSpace pointing to a Shared Space fails without control_operations.
+        assert!(
+            Relations::default()
+                .verify(&Cancellation::default(), |keys| {
+                    let mut ids = canonical();
+                    keys.control_links(
+                        TargetRecord::InstanceSpace {
+                            singleton: 1,
+                            space_id: shared_space.to_string(),
+                        },
+                        &histories,
+                        &mut ids,
+                    )
+                })
+                .is_err()
+        );
     }
 
     #[test]

@@ -88,8 +88,9 @@ fn cancelled_sources_do_not_block_sqlite_snapshot_cleanup_on_the_same_runtime() 
                     ));
                     // Both abandoning a cut and finishing a copy join the SQLite owner.
                     if postgres {
-                        let spool = snapshot.spool_temporary(budget, Cancellation::default()).await.unwrap();
+                        let spool = snapshot.spool(budget, Cancellation::default()).await.unwrap();
                         assert!(spool.receipt().bytes > 0);
+                        spool.close().await.unwrap();
                     }
                     snapshot.close().await.unwrap();
                     hold.release().await.unwrap();

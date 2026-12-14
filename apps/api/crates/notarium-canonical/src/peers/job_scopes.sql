@@ -22,9 +22,6 @@ SELECT w.space_id, CASE WHEN EXISTS (
             (SELECT j.job_id FROM content_jobs j WHERE j.job_kind=$3 AND j.space_id=w.space_id
                 AND j.state='queued' ORDER BY j.created_seq,j.job_id LIMIT 1) IS NOT NULL
             OR (SELECT j.job_id FROM content_jobs j WHERE j.job_kind=$3 AND j.space_id=w.space_id
-                AND j.state='running' AND j.claim_space_epoch IS NULL
-                ORDER BY j.lease_until_ms,j.created_seq,j.job_id LIMIT 1) IS NOT NULL
-            OR (SELECT j.job_id FROM content_jobs j WHERE j.job_kind=$3 AND j.space_id=w.space_id
                 AND j.state='running' AND j.claim_space_epoch<s.active_epoch
                 ORDER BY j.claim_space_epoch,j.lease_until_ms,j.created_seq,j.job_id LIMIT 1) IS NOT NULL
             OR (SELECT j.job_id FROM content_jobs j WHERE j.job_kind=$3 AND j.space_id=w.space_id

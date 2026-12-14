@@ -130,6 +130,7 @@ impl JobExecution {
 
     /// Run one bounded synchronous ZIP, Zstd or file operation. Even if the
     /// async caller is dropped, the closure owns its permit until it exits.
+    #[cfg(feature = "test-support")]
     pub async fn blocking<T: Send + 'static>(
         &self,
         work: impl FnOnce(&Cancellation) -> Result<T, PortError> + Send + 'static,
@@ -211,7 +212,17 @@ pub struct ArchiveRunner {
 }
 
 impl ArchiveRunner {
+    #[cfg(feature = "test-support")]
     pub fn new(
+        store: CanonicalStore,
+        control: Arc<ControlService>,
+        operation: Arc<dyn ArchiveOperation>,
+        config: JobWorkerConfig,
+    ) -> Result<Self, PortError> {
+        Self::new_internal(store, control, operation, config)
+    }
+
+    pub(crate) fn new_internal(
         store: CanonicalStore,
         control: Arc<ControlService>,
         operation: Arc<dyn ArchiveOperation>,

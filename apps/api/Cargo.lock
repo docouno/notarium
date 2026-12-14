@@ -3012,6 +3012,7 @@ dependencies = [
  "notarium-canonical",
  "notarium-control",
  "notarium-core",
+ "notarium-jobs",
  "notarium-syntax",
  "rusqlite",
  "rustix",

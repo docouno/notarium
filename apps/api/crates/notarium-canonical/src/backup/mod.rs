@@ -1,7 +1,7 @@
 #[cfg(all(test, target_os = "linux"))]
 mod file_tests;
 mod materialize;
-pub use materialize::{import_postgres_spool, read_archive_source};
+pub use materialize::import_postgres_spool;
 mod ownership;
 mod phase;
 mod restore;
@@ -34,7 +34,7 @@ use notarium_core::{
         BackupArtifactKind, BackupBudget, BackupHold, BackupParticipantPort, BackupProgress,
         BackupSnapshot, BackupSpool, BackupWitness, CallBudget, Cancellation, MAX_BACKUP_SPACES,
         MaintenanceContext, PausedBackup, PortFuture, PreparedBackup, ServicePurpose,
-        TemporaryBackupSpool,
+        TemporaryBackupOwner, TemporaryBackupSpool,
     },
     ports::{BackupRetentionBudget, BackupRetentionProgress},
     receipt::ChangeCursor,
@@ -57,7 +57,7 @@ use crate::{
     schema::manifest::{
         CANONICAL_SCHEMA_VERSION, CANONICAL_TABLES, LogicalColKind, TableSpec, manifest_checksum,
     },
-    sql_exec::BackendConn,
+    sql_exec::{BackendConn, on_backend},
     wal::BackupWalPinGuard,
     writer::WriterSafePointGuard,
 };
@@ -87,8 +87,10 @@ fn check_pg_witness(witness: &BackupWitness) -> Result<(), PortError> {
     Ok(())
 }
 
-const PG_SPOOL_PAGE_ROWS: usize = 16;
-const PG_SPOOL_INLINE_BYTES: usize = 4096;
+const PG_SPOOL_INLINE_BYTES: usize = 16 * 1024;
+const PG_SPOOL_PAGE_BUDGET_BYTES: usize = 4 * 1024 * 1024;
+const PG_SPOOL_MIN_PAGE_ROWS: usize = 16;
+const PG_SPOOL_MAX_PAGE_ROWS: usize = 256;
 pub const SQLITE_BACKUP_PAGES_PER_STEP: i32 = 16;
 const SQLITE_CACHE_KIB: i32 = 512;
 const STREAM_IO_BUF_BYTES: usize = 64 * 1024;
@@ -125,21 +127,6 @@ impl BackupArtifactEncoding {
             Self::PostgresSpoolV1 => "pgspool",
         }
     }
-}
-
-#[derive(Clone, Debug)]
-pub struct BackupArtifactRecord {
-    pub artifact_id: ArtifactId,
-    pub backup_id: BackupId,
-    pub installation_id: InstallationId,
-    pub encoding: BackupArtifactEncoding,
-    pub schema_version: u32,
-    pub artifact_path: PathBuf,
-    pub byte_size: u64,
-    pub digest: ContentDigest,
-    pub witness: BackupWitness,
-    pub state: String,
-    pub created_at_ms: i64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -194,11 +181,6 @@ fn encode_hold_witness(
     })
 }
 
-fn decode_witness_json(raw: &str) -> Result<BackupWitness, PortError> {
-    serde_json::from_str(raw)
-        .map_err(|err| internal_not_committed("decode_backup_witness_json", err.to_string()))
-}
-
 pub(crate) fn register_cleanup_task(inner: &CanonicalInner, handle: tokio::task::JoinHandle<()>) {
     let mut guard = inner.backup_cleanups.lock().expect("backup cleanups mutex");
     if inner
@@ -232,24 +214,6 @@ where
         .backup_cleanups_closed
         .load(std::sync::atomic::Ordering::SeqCst)
         || inner.backup_shutdown.is_cancelled()
-    {
-        return false;
-    }
-    track_cleanup_task(&mut guard, inner.backup_executor.spawn(future));
-    true
-}
-
-/// Like `spawn_cleanup_task_if_open`, but permits registering cleanup for already-committed
-/// work (such as undelivered chat leases or backup holds) until `drain_shutdown` closes
-/// the cleanup admission queue.
-pub(crate) fn spawn_cleanup_task_unless_closed<F>(inner: &CanonicalInner, future: F) -> bool
-where
-    F: std::future::Future<Output = ()> + Send + 'static,
-{
-    let mut guard = inner.backup_cleanups.lock().expect("backup cleanups mutex");
-    if inner
-        .backup_cleanups_closed
-        .load(std::sync::atomic::Ordering::SeqCst)
     {
         return false;
     }
@@ -417,7 +381,10 @@ fn validate_backup_budget(budget: BackupBudget) -> Result<(), PortError> {
 pub(crate) async fn recover_backup_state(store: &CanonicalStore) -> Result<(), PortError> {
     ownership::recover_holds(store).await?;
     let dir = resolve_spool_dir(&store.inner)?;
-    ownership::recover_directory(store, &dir).await
+    let store = store.clone();
+    tokio::task::spawn_blocking(move || ownership::recover_directory(&store, &dir))
+        .await
+        .map_err(|err| internal_not_committed("recover_backup_dir_join", err.to_string()))?
 }
 
 impl CanonicalStore {
@@ -445,157 +412,6 @@ impl CanonicalStore {
     pub fn set_backup_step_delay_for_test(&self, delay: Duration) {
         let us = u64::try_from(delay.as_micros()).unwrap_or(u64::MAX);
         self.inner.backup_step_delay_us.store(us, Ordering::SeqCst);
-    }
-
-    pub async fn get_backup_artifact(
-        &self,
-        artifact_id: &ArtifactId,
-    ) -> Result<BackupArtifactRecord, PortError> {
-        let aid = artifact_id.clone();
-        let mut record = self.with_read_tx(|tx| {
-            Box::pin(async move {
-                type RawBackupArtifactRow = (
-                    String,
-                    String,
-                    String,
-                    i64,
-                    String,
-                    i64,
-                    Vec<u8>,
-                    String,
-                    String,
-                    i64,
-                );
-                let row_opt: Option<RawBackupArtifactRow> = match tx {
-                    BackendConn::Sqlite(conn) => {
-                        let r = sqlx::query(
-                            "SELECT backup_id, installation_id, encoding, schema_version,
-                                    artifact_rel_path, byte_size, content_blake3, witness_json,
-                                    state, created_at_ms
-                             FROM backup_artifacts
-                             WHERE artifact_id = ?",
-                        )
-                        .bind(aid.as_str())
-                        .fetch_optional(&mut **conn)
-                        .await
-                        .map_err(|err| {
-                            internal_not_committed("sqlite_get_backup_artifact", err.to_string())
-                        })?;
-                        r.map(|row| {
-                            (
-                                row.get("backup_id"),
-                                row.get("installation_id"),
-                                row.get("encoding"),
-                                row.get("schema_version"),
-                                row.get("artifact_rel_path"),
-                                row.get("byte_size"),
-                                row.get("content_blake3"),
-                                row.get("witness_json"),
-                                row.get("state"),
-                                row.get("created_at_ms"),
-                            )
-                        })
-                    }
-                    BackendConn::Postgres(conn) => {
-                        let r = sqlx::query(
-                            "SELECT backup_id, installation_id, encoding, schema_version::BIGINT AS schema_version,
-                                    artifact_rel_path, byte_size, content_blake3, witness_json,
-                                    state, created_at_ms
-                             FROM backup_artifacts
-                             WHERE artifact_id = $1",
-                        )
-                        .bind(aid.as_str())
-                        .fetch_optional(&mut **conn)
-                        .await
-                        .map_err(|err| {
-                            crate::runtime::pg_read_error("pg_get_backup_artifact", err)
-                        })?;
-                        r.map(|row| {
-                            (
-                                row.get("backup_id"),
-                                row.get("installation_id"),
-                                row.get("encoding"),
-                                row.get("schema_version"),
-                                row.get("artifact_rel_path"),
-                                row.get("byte_size"),
-                                row.get("content_blake3"),
-                                row.get("witness_json"),
-                                row.get("state"),
-                                row.get("created_at_ms"),
-                            )
-                        })
-                    }
-                };
-
-                let Some((
-                    backup_raw,
-                    inst_raw,
-                    enc_raw,
-                    schema_ver_i64,
-                    rel_path,
-                    byte_size_i64,
-                    digest_bytes,
-                    witness_json,
-                    state,
-                    created_at_ms,
-                )) = row_opt
-                else {
-                    return Err(DomainError::ResourceNotFound.into());
-                };
-
-                let backup_id = BackupId::parse(&backup_raw).map_err(|_| {
-                    internal_not_committed("corrupt_backup_id", "invalid BackupId in registry")
-                })?;
-                let installation_id = InstallationId::parse(&inst_raw).map_err(|_| {
-                    internal_not_committed(
-                        "corrupt_backup_installation",
-                        "invalid InstallationId in registry",
-                    )
-                })?;
-                let encoding = BackupArtifactEncoding::from_db_str(&enc_raw)?;
-                let schema_version = u32::try_from(schema_ver_i64).map_err(|_| {
-                    internal_not_committed("corrupt_backup_schema_ver", "negative schema_version")
-                })?;
-                let byte_size = u64::try_from(byte_size_i64).map_err(|_| {
-                    internal_not_committed("corrupt_backup_byte_size", "negative byte_size")
-                })?;
-                let digest_arr: [u8; 32] = digest_bytes.try_into().map_err(|_| {
-                    internal_not_committed("corrupt_backup_digest", "content_blake3 != 32B")
-                })?;
-                let witness = decode_witness_json(&witness_json)?;
-
-                Ok(BackupArtifactRecord {
-                    artifact_id: aid,
-                    backup_id,
-                    installation_id,
-                    encoding,
-                    schema_version,
-                    artifact_path: PathBuf::from(rel_path),
-                    byte_size,
-                    digest: ContentDigest::from_bytes(digest_arr),
-                    witness,
-                    state,
-                    created_at_ms,
-                })
-            })
-        })
-        .await?;
-        let key = record
-            .artifact_path
-            .to_str()
-            .ok_or_else(|| DomainError::validation(ValidationReason::InvalidState))?
-            .to_owned();
-        let store = self.clone();
-        let id = artifact_id.clone();
-        let encoding = record.encoding;
-        let size = record.byte_size;
-        let digest = record.digest;
-        record.artifact_path = tokio::task::spawn_blocking(move || {
-            ownership::locate(&store, &id, encoding, &key, size, digest)
-        })
-        .await
-        .map_err(|err| internal_not_committed("locate_backup_artifact", err.to_string()))??;
-        Ok(record)
     }
 }
 
@@ -1860,6 +1676,23 @@ async fn stream_postgres_spool_v1(
             .execute(&mut *conn),
         )
         .await?;
+        // Verify UTF-8 server encoding once so TEXT columns can use O(1)
+        // `octet_length(col)` and inline UTF-8 wire values without `convert_to`.
+        let encoding: String = run_pg_query_bounded(
+            started,
+            budget,
+            cancellation,
+            sqlx::query_scalar("SELECT current_setting('server_encoding')")
+                .persistent(false)
+                .fetch_one(&mut *conn),
+        )
+        .await?;
+        if encoding != "UTF8" {
+            return Err(internal_not_committed(
+                "pg_backup_non_utf8",
+                format!("expected UTF8 server_encoding, got {encoding}"),
+            ));
+        }
 
         // Header: magic + schema_version + manifest_checksum + witness_msgpack + table_count
         spool_writer.write_body(POSTGRES_SPOOL_V1_MAGIC)?;
@@ -1914,32 +1747,34 @@ async fn stream_postgres_spool_v1(
                 .join(", ");
             let cursor_name = format!("backup_cur_{t_idx}");
             let mut projections = vec!["ctid::text".to_owned()];
+            let mut inline_cols = 0usize;
+            let mut int_cols = 0usize;
             for column in table.columns {
                 match column.kind {
                     LogicalColKind::Int => {
+                        int_cols += 1;
                         projections.push(format!("\"{}\"::BIGINT", column.name));
-                        projections.push("NULL::bytea".to_owned());
                     }
                     LogicalColKind::Text | LogicalColKind::Bytes => {
-                        let value = if column.kind == LogicalColKind::Text {
-                            format!("convert_to(\"{}\", 'UTF8')", column.name)
-                        } else {
-                            format!("\"{}\"", column.name)
-                        };
-                        projections.push(format!("octet_length({value})::BIGINT"));
+                        inline_cols += 1;
+                        projections.push(format!("octet_length(\"{}\")::BIGINT", column.name));
                         projections.push(format!(
-                            "CASE WHEN octet_length({value}) <= {PG_SPOOL_INLINE_BYTES} THEN {value} END"
+                            "CASE WHEN octet_length(\"{0}\") <= {PG_SPOOL_INLINE_BYTES} THEN \"{0}\" END",
+                            column.name
                         ));
                     }
                 }
             }
+            let max_row_inline = inline_cols * (PG_SPOOL_INLINE_BYTES + 16) + int_cols * 8;
+            let page_rows = (PG_SPOOL_PAGE_BUDGET_BYTES / max_row_inline.max(1))
+                .clamp(PG_SPOOL_MIN_PAGE_ROWS, PG_SPOOL_MAX_PAGE_ROWS);
             // Fetch bounded rows together with ordinary field data. Oversized
             // fields still use the existing fixed-size TOAST slices.
             let declare_sql = format!(
                 "DECLARE {cursor_name} NO SCROLL CURSOR FOR SELECT {} FROM \"{}\" ORDER BY {pk_order}",
                 projections.join(", "), table.name,
             );
-            let fetch_sql = format!("FETCH {PG_SPOOL_PAGE_ROWS} FROM {cursor_name}");
+            let fetch_sql = format!("FETCH {page_rows} FROM {cursor_name}");
             let close_sql = format!("CLOSE {cursor_name}");
 
             run_pg_query_bounded(
@@ -1981,11 +1816,16 @@ async fn stream_postgres_spool_v1(
                     row_count += 1;
                     slice_or_row_ops += 1;
 
-                for (c_idx, col) in table.columns.iter().enumerate() {
-                    let column_index = c_idx * 2 + 1;
+                let mut column_index = 1usize;
+                for col in table.columns {
                     let meta_val: Option<i64> = row.try_get(column_index).map_err(|err| {
                         internal_not_committed("pg_backup_meta_col", err.to_string())
                     })?;
+                    let value_index = column_index + 1;
+                    column_index += match col.kind {
+                        LogicalColKind::Int => 1,
+                        LogicalColKind::Text | LogicalColKind::Bytes => 2,
+                    };
 
                     match (meta_val, col.kind) {
                         (None, _) => {
@@ -2012,8 +1852,14 @@ async fn stream_postgres_spool_v1(
                             spool_writer.write_body(&total_len.to_be_bytes())?;
 
                             if (1..=PG_SPOOL_INLINE_BYTES as u64).contains(&total_len) {
-                                let inline: &[u8] = row.try_get(column_index + 1)
-                                    .map_err(|err| internal_not_committed("pg_backup_inline", err.to_string()))?;
+                                let inline: &[u8] = if col.kind == LogicalColKind::Text {
+                                    row.try_get::<&str, _>(value_index)
+                                        .map(str::as_bytes)
+                                        .map_err(|err| internal_not_committed("pg_backup_inline", err.to_string()))?
+                                } else {
+                                    row.try_get::<&[u8], _>(value_index)
+                                        .map_err(|err| internal_not_committed("pg_backup_inline", err.to_string()))?
+                                };
                                 if inline.len() as u64 != total_len {
                                     return Err(internal_not_committed("pg_backup_inline_len", "field length changed inside the snapshot"));
                                 }
@@ -2151,14 +1997,7 @@ async fn stream_postgres_spool_v1(
     fsync_parent_dir(final_path)?;
 
     let max_chunk = max_slice_seen.max(STREAM_IO_BUF_BYTES);
-    let widest_table = CANONICAL_TABLES
-        .iter()
-        .map(|table| table.columns.len())
-        .max()
-        .unwrap_or(0);
-    let working_bytes = STREAM_IO_BUF_BYTES
-        + PG_SLICE_MAX_BYTES
-        + PG_SPOOL_PAGE_ROWS * widest_table * (PG_SPOOL_INLINE_BYTES + 16);
+    let working_bytes = STREAM_IO_BUF_BYTES + PG_SLICE_MAX_BYTES + PG_SPOOL_PAGE_BUDGET_BYTES;
 
     Ok((
         total_bytes,
@@ -2781,7 +2620,6 @@ impl PauseLocks {
 
 struct CanonicalPausedBackup {
     store: CanonicalStore,
-    backup_id: BackupId,
     artifact_id: ArtifactId,
     prepare_budget: BackupBudget,
     caller_cancel: Cancellation,
@@ -2973,7 +2811,6 @@ impl CanonicalPausedBackup {
             };
             let snapshot = CanonicalBackupSnapshot {
                 store: self.store.clone(),
-                backup_id: self.backup_id.clone(),
                 artifact_id: self.artifact_id.clone(),
                 prepare_budget: self.prepare_budget,
                 caller_cancel: self.caller_cancel.clone(),
@@ -3063,7 +2900,6 @@ enum PinnedSnapshotDriver {
 
 struct CanonicalBackupSnapshot {
     store: CanonicalStore,
-    backup_id: BackupId,
     artifact_id: ArtifactId,
     prepare_budget: BackupBudget,
     caller_cancel: Cancellation,
@@ -3098,38 +2934,36 @@ impl Drop for CanonicalBackupSnapshot {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(super) enum SpoolRetention {
-    Durable,
-    Temporary,
-}
-
 pub(super) struct CapturedSpool {
     receipt: BackupSpool,
     path: PathBuf,
     lease: ArtifactLease,
 }
 
-struct TemporaryArtifact(ArtifactLease);
+struct TemporaryArtifact(Option<ArtifactLease>);
+
+impl TemporaryBackupOwner for TemporaryArtifact {
+    fn close(mut self: Box<Self>) -> PortFuture<'static, ()> {
+        let lease = self.0.take();
+        Box::pin(async move { ArtifactLease::discard(lease).await })
+    }
+}
 
 impl Drop for TemporaryArtifact {
     fn drop(&mut self) {
-        let _ = self.0.remove_temporary();
+        if let Some(lease) = self.0.take() {
+            let _ = lease.remove();
+        }
     }
 }
 
 impl CapturedSpool {
-    pub(super) fn accept(self) -> Result<BackupSpool, PortError> {
-        self.lease.accepted()?;
-        Ok(self.receipt)
-    }
-
     pub(super) fn temporary(self) -> TemporaryBackupSpool {
-        TemporaryBackupSpool::new(self.receipt, self.path, TemporaryArtifact(self.lease))
+        TemporaryBackupSpool::new(self.receipt, self.path, TemporaryArtifact(Some(self.lease)))
     }
 
     pub(super) async fn discard(self) -> Result<(), PortError> {
-        self.lease.reconcile_pending().await
+        ArtifactLease::discard(Some(self.lease)).await
     }
 }
 
@@ -3138,7 +2972,6 @@ impl CanonicalBackupSnapshot {
         &mut self,
         budget: BackupBudget,
         cancellation: Cancellation,
-        retention: SpoolRetention,
     ) -> PortFuture<'_, (BackupSpool, PathBuf)> {
         Box::pin(async move {
             if cancellation.is_cancelled() {
@@ -3169,11 +3002,10 @@ impl CanonicalBackupSnapshot {
             let deadline =
                 crate::runtime::deadline_after(tokio::time::Instant::now(), eff_budget.deadline);
 
-            let Some(lease) = self.artifact_lease.as_mut() else {
+            if self.artifact_lease.is_none() {
                 self.cleanup_failure = abort_pinned_driver(pinned).await.err();
                 return Err(DomainError::validation(ValidationReason::InvalidState).into());
-            };
-            lease.begin_publication();
+            }
             #[cfg(feature = "test-support")]
             let step_delay_us = self.store.inner.backup_step_delay_us.load(Ordering::SeqCst);
             #[cfg(not(feature = "test-support"))]
@@ -3379,24 +3211,7 @@ impl CanonicalBackupSnapshot {
                 deadline,
                 cancellation: Some(cancellation),
             };
-            if matches!(retention, SpoolRetention::Durable) {
-                lease.offer_durable()?;
-                persist_backup_artifact_ready(
-                    &self.store,
-                    &self.artifact_id,
-                    &self.backup_id,
-                    &self.hold,
-                    encoding,
-                    &lease.key(&rel_name),
-                    bytes,
-                    digest,
-                    &self.witness,
-                    write_budget,
-                )
-                .await?;
-            } else {
-                write_budget.admit(self.hold.verify()).await??;
-            }
+            write_budget.admit(self.hold.verify()).await??;
 
             let receipt = BackupSpool {
                 kind: match encoding {
@@ -3420,7 +3235,6 @@ impl CanonicalBackupSnapshot {
         &mut self,
         budget: BackupBudget,
         cancellation: Cancellation,
-        retention: SpoolRetention,
     ) -> PortFuture<'_, CapturedSpool> {
         Box::pin(async move {
             let hold = self.hold.clone();
@@ -3444,7 +3258,7 @@ impl CanonicalBackupSnapshot {
                 Err(error)
             } else {
                 // Settle native and database work even if the caller cancelled.
-                self.run_spool(budget, owner_cancel, retention).await
+                self.run_spool(budget, owner_cancel).await
             };
             drop(copy_guard);
             let lease = self.artifact_lease.take();
@@ -3753,7 +3567,6 @@ impl CanonicalPreparedBackup {
             });
             Ok(CanonicalPausedBackup {
                 store: self.store.clone(),
-                backup_id: self.backup_id.clone(),
                 artifact_id: self.artifact_id.clone(),
                 prepare_budget: self.prepare_budget,
                 caller_cancel: self.caller_cancel.clone(),
@@ -3823,25 +3636,9 @@ impl CanonicalStore {
     ) -> Result<CanonicalPreparedBackup, PortError> {
         let store = self;
         let spool_dir = resolve_spool_dir(&store.inner)?;
-        wait_for_phase(
-            budget.deadline.saturating_sub(prepared_at.elapsed()),
-            &ctx.budget.cancellation,
-            &store.inner.backup_shutdown,
-            ownership::recover_directory(&store, &spool_dir),
-        )
-        .await?;
+        ownership::recover_directory(&store, &spool_dir)?;
         let artifact_id = mint_artifact_id()?;
         let artifact_lease = ArtifactLease::create(&store, &spool_dir, &artifact_id)?;
-        {
-            let mut roots = store
-                .inner
-                .backup_spool_roots
-                .lock()
-                .expect("backup spool roots");
-            if !roots.contains(&spool_dir) {
-                roots.push(spool_dir.clone());
-            }
-        }
         let tmp_path = spool_dir.join(format!("{}.tmp", artifact_id.as_str()));
 
         let (driver, artifact_lease) = match (&store.inner.config.sql, &store.inner.sql) {
@@ -4305,7 +4102,6 @@ async fn acquire_durable_backup_holds(
                 }
                 let mut histories = Vec::with_capacity(spaces.len());
                 for (sid_raw, inc_bytes, last_seq_i64) in &spaces {
-                    budget.check()?;
                     let space_id = SpaceId::parse(sid_raw).map_err(|_| {
                         internal_not_committed("corrupt_hold_space_id", "invalid SpaceId")
                     })?;
@@ -4313,18 +4109,6 @@ async fn acquire_durable_backup_holds(
                         internal_not_committed("corrupt_hold_inc", "history_incarnation != 16B")
                     })?;
                     let after = i64_to_space_seq(*last_seq_i64)?;
-
-                    // Mutual exclusion with incomplete purges and pending CAS retirements!
-                    if has_incomplete_pending_purges_tx(tx, &space_id).await?
-                        || has_pending_blob_retirements_tx(tx, &space_id).await?
-                    {
-                        return Err(unavailable_retryable(
-                            "backup_blocked_by_active_purge",
-                            "cannot acquire backup hold while a purge or CAS retirement is incomplete",
-                            Duration::from_millis(100),
-                        ));
-                    }
-
                     histories.push(ChangeCursor {
                         scope: HistoryScope {
                             space_id,
@@ -4335,65 +4119,63 @@ async fn acquire_durable_backup_holds(
                 }
 
                 if let Some(expected) = &scope {
-                    let [found] = histories.as_slice() else { return Err(DomainError::ResourceNotFound.into()); };
+                    let [found] = histories.as_slice() else {
+                        return Err(DomainError::ResourceNotFound.into());
+                    };
                     found.scope.check(expected)?;
                 }
+
+                // Set-based mutual exclusion with incomplete purges and pending CAS retirements
+                // (2 constant-time index probes total, avoiding 2*N queries under FOR UPDATE).
+                if !histories.is_empty() {
+                    let purge_blocked = match &scope {
+                        Some(expected) => has_incomplete_pending_purges_tx(tx, &expected.space_id).await?,
+                        None => has_any_incomplete_pending_purges_tx(tx).await?,
+                    };
+                    if purge_blocked {
+                        return Err(unavailable_retryable(
+                            "backup_blocked_by_active_purge",
+                            "cannot acquire backup hold while a purge or CAS retirement is incomplete",
+                            Duration::from_millis(100),
+                        ));
+                    }
+                    budget.check()?;
+                    let retirement_blocked = match &scope {
+                        Some(expected) => {
+                            has_pending_blob_retirements_tx(tx, Some(&expected.space_id)).await?
+                        }
+                        None => has_pending_blob_retirements_tx(tx, None).await?,
+                    };
+                    if retirement_blocked {
+                        return Err(unavailable_retryable(
+                            "backup_blocked_by_active_purge",
+                            "cannot acquire backup hold while a purge or CAS retirement is incomplete",
+                            Duration::from_millis(100),
+                        ));
+                    }
+                }
+
                 let witness = BackupWitness {
                     installation: inst_id.clone(),
                     schema_version: CANONICAL_SCHEMA_VERSION,
                     histories,
                     canaries: Vec::new(),
                 };
-                for cur in &witness.histories {
+                if !witness.histories.is_empty() {
+                    insert_backup_holds_batch_tx(
+                        tx,
+                        BackupHoldBatch {
+                            backup_id: &bid,
+                            installation_id: &inst_id,
+                            created_at_ms: now_ms,
+                            generation: &generation,
+                            scoped_export: scope.is_some(),
+                        },
+                        &witness.histories,
+                        &budget,
+                    )
+                    .await?;
                     budget.check()?;
-                    let witness_json = encode_hold_witness(&inst_id, cur)?;
-                    let cutoff_i64 = cur.after.get() as i64;
-                    match tx {
-                        BackendConn::Sqlite(conn) => {
-                            sqlx::query(
-                                "INSERT INTO backup_holds (
-                                    backup_id, space_id, history_incarnation, owner_installation_id,
-                                    phase, cutoff_seq, witness_json, created_at_ms, owner_generation, scoped_export
-                                ) VALUES (?, ?, ?, ?, 'holding', ?, ?, ?, ?, ?)",
-                            )
-                            .bind(bid.as_str())
-                            .bind(cur.scope.space_id.as_str())
-                            .bind(cur.scope.incarnation.as_bytes().as_slice())
-                            .bind(inst_id.as_str())
-                            .bind(cutoff_i64)
-                            .bind(&witness_json)
-                            .bind(now_ms)
-                            .bind(generation.as_str())
-                            .bind(i32::from(scope.is_some()))
-                            .execute(&mut **conn)
-                            .await
-                            .map_err(|err| {
-                                internal_not_committed("sqlite_insert_backup_hold", err.to_string())
-                            })?;
-                        }
-                        BackendConn::Postgres(conn) => {
-                            sqlx::query(
-                                "INSERT INTO backup_holds (
-                                    backup_id, space_id, history_incarnation, owner_installation_id,
-                                    phase, cutoff_seq, witness_json, created_at_ms, owner_generation, scoped_export
-                                ) VALUES ($1, $2, $3, $4, 'holding', $5, $6, $7, $8, $9)",
-                            )
-                            .bind(bid.as_str())
-                            .bind(cur.scope.space_id.as_str())
-                            .bind(cur.scope.incarnation.as_bytes().as_slice())
-                            .bind(inst_id.as_str())
-                            .bind(cutoff_i64)
-                            .bind(&witness_json)
-                            .bind(now_ms)
-                            .bind(generation.as_str())
-                            .bind(i32::from(scope.is_some()))
-                            .execute(&mut **conn)
-                            .await
-                            .map_err(|err| {
-                                internal_not_committed("pg_insert_backup_hold", err.to_string())
-                            })?;
-                        }
-                    }
                 }
 
                 if let BackendConn::Postgres(conn) = tx {
@@ -4410,29 +4192,138 @@ async fn acquire_durable_backup_holds(
         .await
 }
 
+async fn has_any_incomplete_pending_purges_tx(tx: &mut BackendConn<'_>) -> Result<bool, PortError> {
+    const SQL: &str = "SELECT EXISTS (SELECT 1 FROM pending_purges WHERE phase <> 'completed')";
+    on_backend!(tx, |conn| {
+        sqlx::query_scalar(SQL).fetch_one(&mut **conn).await
+    })
+    .map_err(|err| internal_not_committed("backup_check_incomplete_purges", err.to_string()))
+}
+
 async fn has_pending_blob_retirements_tx(
     tx: &mut BackendConn<'_>,
-    space_id: &SpaceId,
+    space_id: Option<&SpaceId>,
 ) -> Result<bool, PortError> {
+    const PG_CUT_RETIREMENTS: &str =
+        pending_live_retirement!("SELECT EXISTS (SELECT 1 FROM blob_retirements WHERE ", ")");
     const PG_SPACE_RETIREMENTS: &str = pending_live_retirement!(
         "SELECT EXISTS (SELECT 1 FROM blob_retirements WHERE space_id = $1 AND ",
         ")"
     );
-    match tx {
-        BackendConn::Sqlite(conn) => {
+    match (tx, space_id) {
+        (BackendConn::Sqlite(conn), Some(sid)) => {
             sqlx::query_scalar(SQLITE_SPACE_RETIREMENTS)
-                .bind(space_id.as_str())
+                .bind(sid.as_str())
                 .fetch_one(&mut **conn)
                 .await
         }
-        BackendConn::Postgres(conn) => {
+        (BackendConn::Sqlite(conn), None) => {
+            sqlx::query_scalar(SQLITE_CUT_RETIREMENTS)
+                .fetch_one(&mut **conn)
+                .await
+        }
+        (BackendConn::Postgres(conn), Some(sid)) => {
             sqlx::query_scalar(PG_SPACE_RETIREMENTS)
-                .bind(space_id.as_str())
+                .bind(sid.as_str())
+                .fetch_one(&mut **conn)
+                .await
+        }
+        (BackendConn::Postgres(conn), None) => {
+            sqlx::query_scalar(PG_CUT_RETIREMENTS)
                 .fetch_one(&mut **conn)
                 .await
         }
     }
     .map_err(|err| internal_not_committed("backup_check_pending_retirements", err.to_string()))
+}
+
+struct BackupHoldBatch<'a> {
+    backup_id: &'a BackupId,
+    installation_id: &'a InstallationId,
+    created_at_ms: i64,
+    generation: &'a ArtifactId,
+    scoped_export: bool,
+}
+
+async fn insert_backup_holds_batch_tx(
+    tx: &mut BackendConn<'_>,
+    meta: BackupHoldBatch<'_>,
+    histories: &[ChangeCursor],
+    budget: &HoldWriteBudget,
+) -> Result<(), PortError> {
+    let scoped = i32::from(meta.scoped_export);
+    match tx {
+        BackendConn::Sqlite(conn) => {
+            // SQLite caps bind parameters; 64 rows * 10 cols = 640 binds/batch.
+            for chunk in histories.chunks(64) {
+                budget.check()?;
+                let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+                    "INSERT INTO backup_holds (
+                        backup_id, space_id, history_incarnation, owner_installation_id,
+                        phase, cutoff_seq, witness_json, created_at_ms, owner_generation, scoped_export
+                    ) ",
+                );
+                let mut witnesses = Vec::with_capacity(chunk.len());
+                for cur in chunk {
+                    witnesses.push(encode_hold_witness(meta.installation_id, cur)?);
+                }
+                qb.push_values(chunk.iter().zip(witnesses.iter()), |mut b, (cur, wjson)| {
+                    b.push_bind(meta.backup_id.as_str())
+                        .push_bind(cur.scope.space_id.as_str())
+                        .push_bind(cur.scope.incarnation.as_bytes().as_slice())
+                        .push_bind(meta.installation_id.as_str())
+                        .push("'holding'")
+                        .push_bind(cur.after.get() as i64)
+                        .push_bind(wjson.as_str())
+                        .push_bind(meta.created_at_ms)
+                        .push_bind(meta.generation.as_str())
+                        .push_bind(scoped);
+                });
+                qb.build()
+                    .persistent(false)
+                    .execute(&mut **conn)
+                    .await
+                    .map_err(|err| {
+                        internal_not_committed("sqlite_insert_backup_hold", err.to_string())
+                    })?;
+            }
+        }
+        BackendConn::Postgres(conn) => {
+            let mut space_ids = Vec::with_capacity(histories.len());
+            let mut incarnations = Vec::with_capacity(histories.len());
+            let mut cutoffs = Vec::with_capacity(histories.len());
+            let mut witnesses = Vec::with_capacity(histories.len());
+            for cur in histories {
+                space_ids.push(cur.scope.space_id.as_str());
+                incarnations.push(cur.scope.incarnation.as_bytes().as_slice());
+                cutoffs.push(cur.after.get() as i64);
+                witnesses.push(encode_hold_witness(meta.installation_id, cur)?);
+            }
+            sqlx::query(
+                "INSERT INTO backup_holds (
+                    backup_id, space_id, history_incarnation, owner_installation_id,
+                    phase, cutoff_seq, witness_json, created_at_ms, owner_generation, scoped_export
+                 )
+                 SELECT $1, t.space_id, t.history_incarnation, $2,
+                        'holding', t.cutoff_seq, t.witness_json, $3, $4, $5
+                 FROM UNNEST($6::text[], $7::bytea[], $8::bigint[], $9::text[])
+                      AS t(space_id, history_incarnation, cutoff_seq, witness_json)",
+            )
+            .bind(meta.backup_id.as_str())
+            .bind(meta.installation_id.as_str())
+            .bind(meta.created_at_ms)
+            .bind(meta.generation.as_str())
+            .bind(scoped)
+            .bind(&space_ids)
+            .bind(&incarnations)
+            .bind(&cutoffs)
+            .bind(&witnesses)
+            .execute(&mut **conn)
+            .await
+            .map_err(|err| internal_not_committed("pg_insert_backup_hold", err.to_string()))?;
+        }
+    }
+    Ok(())
 }
 
 async fn delete_backup_hold_rows(
@@ -4453,157 +4344,19 @@ async fn delete_backup_hold_rows(
         .with_write_tx(store, budget, |tx| {
             Box::pin(async move {
                 let sql = "DELETE FROM backup_holds WHERE backup_id = $1 AND owner_generation = $2";
-                let deleted = match tx {
-                    BackendConn::Sqlite(conn) => sqlx::query(sql)
+                let deleted = on_backend!(tx, |conn| {
+                    sqlx::query(sql)
                         .bind(bid.as_str())
                         .bind(generation.as_str())
                         .execute(&mut **conn)
                         .await
-                        .map(|r| r.rows_affected()),
-                    BackendConn::Postgres(conn) => sqlx::query(sql)
-                        .bind(bid.as_str())
-                        .bind(generation.as_str())
-                        .execute(&mut **conn)
-                        .await
-                        .map(|r| r.rows_affected()),
-                }
+                        .map(|r| r.rows_affected())
+                })
                 .map_err(|err| {
                     internal_not_committed("delete_owned_backup_hold", err.to_string())
                 })?;
                 if expected_count.is_some_and(|expected| deleted != expected) {
                     return Err(DomainError::validation(ValidationReason::InvalidState).into());
-                }
-                Ok(())
-            })
-        })
-        .await
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn persist_backup_artifact_ready(
-    store: &CanonicalStore,
-    artifact_id: &ArtifactId,
-    backup_id: &BackupId,
-    proof: &HoldProof,
-    encoding: BackupArtifactEncoding,
-    rel_path: &str,
-    byte_size: u64,
-    digest: ContentDigest,
-    witness: &BackupWitness,
-    budget: HoldWriteBudget,
-) -> Result<(), PortError> {
-    let aid = artifact_id.clone();
-    let bid = backup_id.clone();
-    let inst = witness.installation.clone();
-    let rel_owned = rel_path.to_owned();
-    let witness_json = encode_witness_json(witness)?;
-    let now_ms = now_unix_ms()?;
-    let byte_size_i64 = i64::try_from(byte_size)
-        .map_err(|_| DomainError::validation(ValidationReason::BudgetExceeded))?;
-    let histories = witness.histories.clone();
-
-    let generation = proof.generation.clone();
-    let mut guard = budget.admit(proof.owner.lock()).await?;
-    let owner = guard
-        .as_mut()
-        .ok_or_else(|| DomainError::validation(ValidationReason::InvalidState))?;
-    owner.with_write_tx(store, budget.clone(), |tx| {
-            Box::pin(async move {
-                budget.check()?;
-                match tx {
-                    BackendConn::Sqlite(conn) => {
-                        sqlx::query(
-                            "INSERT INTO backup_artifacts (
-                                artifact_id, backup_id, installation_id, encoding, schema_version,
-                                artifact_rel_path, byte_size, content_blake3, witness_json, state, created_at_ms
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'ready', ?)",
-                        )
-                        .bind(aid.as_str())
-                        .bind(bid.as_str())
-                        .bind(inst.as_str())
-                        .bind(encoding.as_db_str())
-                        .bind(i64::from(CANONICAL_SCHEMA_VERSION))
-                        .bind(&rel_owned)
-                        .bind(byte_size_i64)
-                        .bind(digest.as_bytes().as_slice())
-                        .bind(&witness_json)
-                        .bind(now_ms)
-                        .execute(&mut **conn)
-                        .await
-                        .map_err(|err| {
-                            internal_not_committed("sqlite_insert_backup_artifact", err.to_string())
-                        })?;
-
-                        for cur in &histories {
-                            budget.check()?;
-                            let hold_witness = encode_hold_witness(&inst, cur)?;
-                            let updated = sqlx::query(
-                                "UPDATE backup_holds
-                                 SET phase = 'spooled', cutoff_seq = ?, witness_json = ?
-                                 WHERE backup_id = ? AND space_id = ? AND owner_generation = ?",
-                            )
-                            .bind(cur.after.get() as i64)
-                            .bind(hold_witness)
-                            .bind(bid.as_str())
-                            .bind(cur.scope.space_id.as_str())
-                            .bind(generation.as_str())
-                            .execute(&mut **conn)
-                            .await
-                            .map_err(|err| {
-                                internal_not_committed("sqlite_update_hold_spooled", err.to_string())
-                            })?;
-                            if updated.rows_affected() != 1 {
-                                return Err(DomainError::validation(ValidationReason::InvalidState).into());
-                            }
-                        }
-                    }
-                    BackendConn::Postgres(conn) => {
-                        ownership::fence_artifact_publication(conn, &aid).await?;
-                        sqlx::query(
-                            "INSERT INTO backup_artifacts (
-                                artifact_id, backup_id, installation_id, encoding, schema_version,
-                                artifact_rel_path, byte_size, content_blake3, witness_json, state, created_at_ms
-                            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'ready', $10)",
-                        )
-                        .bind(aid.as_str())
-                        .bind(bid.as_str())
-                        .bind(inst.as_str())
-                        .bind(encoding.as_db_str())
-                        .bind(CANONICAL_SCHEMA_VERSION as i32)
-                        .bind(&rel_owned)
-                        .bind(byte_size_i64)
-                        .bind(digest.as_bytes().as_slice())
-                        .bind(&witness_json)
-                        .bind(now_ms)
-                        .execute(&mut **conn)
-                        .await
-                        .map_err(|err| {
-                            internal_not_committed("pg_insert_backup_artifact", err.to_string())
-                        })?;
-
-                        for cur in &histories {
-                            budget.check()?;
-                            let hold_witness = encode_hold_witness(&inst, cur)?;
-                            let updated = sqlx::query(
-                                "UPDATE backup_holds
-                                 SET phase = 'spooled', cutoff_seq = $1, witness_json = $2
-                                 WHERE backup_id = $3 AND space_id = $4 AND owner_generation = $5",
-                            )
-                            .bind(cur.after.get() as i64)
-                            .bind(hold_witness)
-                            .bind(bid.as_str())
-                            .bind(cur.scope.space_id.as_str())
-                            .bind(generation.as_str())
-                            .execute(&mut **conn)
-                            .await
-                            .map_err(|err| {
-                                internal_not_committed("pg_update_hold_spooled", err.to_string())
-                            })?;
-                            if updated.rows_affected() != 1 {
-                                return Err(DomainError::validation(ValidationReason::InvalidState).into());
-                            }
-                        }
-                    }
                 }
                 Ok(())
             })
@@ -5071,7 +4824,7 @@ mod sqlite_sync_tests {
         ))
         .await
         .unwrap();
-        for id in [1, 2] {
+        for id in 1..=65_u8 {
             store
                 .create_space(CreateSpaceSpec {
                     space_id: SpaceId::from_bytes([id; 16]),
@@ -5098,8 +4851,8 @@ mod sqlite_sync_tests {
                 let conn = guard.as_mut().unwrap();
                 let cancel = cancellation.clone();
                 if during_scan {
-                    // The first comparison cancels the caller. Checking the
-                    // second Space would find a conflicting purge.
+                    // The purge probe cancels the caller before any retirement probe
+                    // or hold batch runs.
                     conn.lock_handle()
                         .await
                         .unwrap()
@@ -5109,8 +4862,8 @@ mod sqlite_sync_tests {
                         })
                         .unwrap();
                     sqlx::raw_sql(
-                        "CREATE TEMP TABLE pending_purges(space_id TEXT COLLATE cancel_on_read, phase TEXT);
-                         INSERT INTO pending_purges SELECT MAX(space_id), 'sql_erased' FROM spaces",
+                        "CREATE TEMP TABLE pending_purges(space_id TEXT, phase TEXT COLLATE cancel_on_read);
+                         INSERT INTO pending_purges SELECT MAX(space_id), 'completed' FROM spaces",
                     )
                     .execute(&mut *conn)
                     .await
@@ -5145,7 +4898,10 @@ mod sqlite_sync_tests {
                 result,
                 Err(PortError::Cancelled(e)) if e.effect() == CommitEffect::NotCommitted
             ));
-            assert_eq!(inserted.load(Ordering::SeqCst), usize::from(!during_scan));
+            assert_eq!(
+                inserted.load(Ordering::SeqCst),
+                if during_scan { 0 } else { 64 }
+            );
             let mut guard = writer.lock().await;
             let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM backup_holds")
                 .fetch_one(guard.as_mut().unwrap())

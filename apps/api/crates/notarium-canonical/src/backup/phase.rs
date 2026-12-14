@@ -2,9 +2,9 @@
 //! Keep the database resources on the store executor until release or shutdown.
 
 use super::{
-    BackupBudget, BackupHold, BackupSnapshot, BackupSpool, BackupWitness, Cancellation,
-    CanonicalInner, CanonicalPreparedBackup, CanonicalStore, PausedBackup, PortError, PortFuture,
-    PreparedBackup, cancelled_not_committed, internal_not_committed, wait_for_phase,
+    BackupBudget, BackupHold, BackupSnapshot, BackupWitness, Cancellation, CanonicalInner,
+    CanonicalPreparedBackup, CanonicalStore, PausedBackup, PortError, PortFuture, PreparedBackup,
+    cancelled_not_committed, internal_not_committed, wait_for_phase,
 };
 use notarium_core::ports::{CallBudget, TemporaryBackupSpool};
 use std::{
@@ -517,21 +517,9 @@ impl BackupSnapshot for Snapshot {
         &mut self,
         budget: BackupBudget,
         cancellation: Cancellation,
-    ) -> PortFuture<'_, BackupSpool> {
-        let offered = self.source.with(
-            move |p| p.spool(budget, cancellation, super::SpoolRetention::Durable),
-            super::CapturedSpool::discard,
-        );
-        Box::pin(async move { offered.await?.accept() })
-    }
-
-    fn spool_temporary(
-        &mut self,
-        budget: BackupBudget,
-        cancellation: Cancellation,
     ) -> PortFuture<'_, TemporaryBackupSpool> {
         let offered = self.source.with(
-            move |p| p.spool(budget, cancellation, super::SpoolRetention::Temporary),
+            move |p| p.spool(budget, cancellation),
             super::CapturedSpool::discard,
         );
         Box::pin(async move { Ok(offered.await?.temporary()) })

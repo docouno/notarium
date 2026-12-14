@@ -151,10 +151,30 @@ pub(crate) struct VisibilityCommitPause {
     resume: tokio::sync::oneshot::Receiver<()>,
 }
 
+/// Opaque filesystem identity `(device, inode)` for matching a local data root
+/// against a co-located archive scratch/object directory.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub struct DirectoryIdentity {
+    dev: u64,
+    ino: u64,
+}
+
+impl DirectoryIdentity {
+    pub fn for_path(path: &std::path::Path) -> Result<Self, PortError> {
+        let meta = cap_std::fs::Dir::open_ambient_dir(path, cap_std::ambient_authority())
+            .and_then(|dir| dir.dir_metadata())
+            .map_err(|err| internal_not_committed("directory_identity", err.to_string()))?;
+        Ok(Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+        })
+    }
+}
+
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum SqlDriverState {
     Sqlite {
-        root_identity: (u64, u64),
+        root_identity: DirectoryIdentity,
         writer: Arc<Mutex<Option<sqlx::SqliteConnection>>>,
         disclosures: disclosure::DisclosureLocks,
         fast_read_pool: crate::sqlite_fast::SqliteFastReadPool,
@@ -200,7 +220,6 @@ pub(crate) struct CanonicalInner {
     pub backup_executor: tokio::runtime::Handle,
     pub backup_local_holds:
         std::sync::Mutex<std::collections::HashSet<notarium_core::ids::BackupId>>,
-    pub backup_spool_roots: std::sync::Mutex<Vec<std::path::PathBuf>>,
     pub backup_spool_override: std::sync::Mutex<Option<std::path::PathBuf>>,
     lease_recoveries: std::sync::Mutex<
         std::collections::HashMap<(HistoryScope, LeaseEpoch), lease::RecoveryWaiters>,
@@ -814,19 +833,14 @@ impl CanonicalRuntime {
                 read_pool_size,
                 ..
             } => {
-                let root = cap_std::fs::Dir::open_ambient_dir(
-                    data_root.root(),
-                    cap_std::ambient_authority(),
-                )
-                .and_then(|dir| dir.dir_metadata())
-                .map_err(|err| internal_not_committed("sqlite_root_identity", err.to_string()))?;
+                let root_identity = DirectoryIdentity::for_path(data_root.root())?;
                 let (writer, fast_readers, read_pool, bootstrap) =
                     open_and_bootstrap_sqlite(data_root, &config.installation_id, *read_pool_size)
                         .await?;
                 let db_path = data_root.canonical();
                 (
                     SqlDriverState::Sqlite {
-                        root_identity: (root.dev(), root.ino()),
+                        root_identity,
                         disclosures: Default::default(),
                         writer: Arc::new(Mutex::new(Some(writer))),
                         fast_read_pool: crate::sqlite_fast::SqliteFastReadPool::new(
@@ -910,7 +924,6 @@ impl CanonicalRuntime {
             backup_shutdown: Default::default(),
             backup_executor: tokio::runtime::Handle::current(),
             backup_local_holds: Default::default(),
-            backup_spool_roots: Default::default(),
             backup_spool_override: std::sync::Mutex::new(None),
             lease_recoveries: Default::default(),
             gc_retirements: Arc::new(tokio::sync::Semaphore::new(
@@ -1111,11 +1124,20 @@ impl CanonicalStore {
         matches!(self.inner.config.blobs, BlobBackendConfig::S3(_))
     }
 
+    /// Configured S3 request timeout when backed by cloud blobs, or `None` on
+    /// local storage.
+    pub fn s3_request_timeout(&self) -> Option<Duration> {
+        match &self.inner.config.blobs {
+            BlobBackendConfig::Local { .. } => None,
+            BlobBackendConfig::S3(config) => Some(config.request_timeout),
+        }
+    }
+
     /// Local archives belong to the SQLite owner's data root, even if CAS
     /// uses a separate volume. Cloud workers share only the S3 namespace.
     pub fn accepts_archive_namespace(
         &self,
-        local_root: (u64, u64),
+        local_root: DirectoryIdentity,
         archives: Option<&crate::blobs::s3::S3BlobStore>,
     ) -> bool {
         match (&self.inner.sql, &self.inner.blobs, archives) {
@@ -1421,18 +1443,6 @@ impl CanonicalStore {
         self.with_visibility_write_tx(space, None, op, Ok).await
     }
 
-    pub(crate) async fn with_write_tx_for_space_during_shutdown<F, T>(
-        &self,
-        space: Option<SpaceId>,
-        op: F,
-    ) -> Result<T, PortError>
-    where
-        F: for<'c> FnOnce(&'c mut BackendConn<'_>) -> crate::BoxFuture<'c, Result<T, PortError>>,
-    {
-        self.with_visibility_write_tx_inner(space, None, op, Ok, true)
-            .await
-    }
-
     pub(crate) async fn with_visibility_write_tx<F, T, R>(
         &self,
         space: Option<SpaceId>,
@@ -1443,26 +1453,7 @@ impl CanonicalStore {
     where
         F: for<'c> FnOnce(&'c mut BackendConn<'_>) -> crate::BoxFuture<'c, Result<T, PortError>>,
     {
-        self.with_visibility_write_tx_inner(space, visible_space, op, after_commit, false)
-            .await
-    }
-
-    async fn with_visibility_write_tx_inner<F, T, R>(
-        &self,
-        space: Option<SpaceId>,
-        visible_space: Option<SpaceId>,
-        op: F,
-        after_commit: impl FnOnce(T) -> Result<R, PortError>,
-        allow_during_shutdown: bool,
-    ) -> Result<R, PortError>
-    where
-        F: for<'c> FnOnce(&'c mut BackendConn<'_>) -> crate::BoxFuture<'c, Result<T, PortError>>,
-    {
-        if allow_during_shutdown {
-            self.ensure_not_terminating()?;
-        } else {
-            self.ensure_open()?;
-        }
+        self.ensure_open()?;
         // Never hold the writer safe point or a database connection while waiting
         // for a provider that has already pinned this Space.
         let _space;
@@ -1478,13 +1469,8 @@ impl CanonicalStore {
         } else {
             None
         };
-        self.with_write_tx_unfenced_inner(
-            visible_space.map(|space| vec![space]),
-            op,
-            after_commit,
-            allow_during_shutdown,
-        )
-        .await
+        self.with_write_tx_unfenced(visible_space.map(|space| vec![space]), op, after_commit)
+            .await
     }
 
     pub(crate) async fn with_write_tx_unfenced<F, T, R>(
@@ -1496,25 +1482,7 @@ impl CanonicalStore {
     where
         F: for<'c> FnOnce(&'c mut BackendConn<'_>) -> crate::BoxFuture<'c, Result<T, PortError>>,
     {
-        self.with_write_tx_unfenced_inner(spaces, op, after_commit, false)
-            .await
-    }
-
-    async fn with_write_tx_unfenced_inner<F, T, R>(
-        &self,
-        spaces: Option<Vec<SpaceId>>,
-        op: F,
-        after_commit: impl FnOnce(T) -> Result<R, PortError>,
-        allow_during_shutdown: bool,
-    ) -> Result<R, PortError>
-    where
-        F: for<'c> FnOnce(&'c mut BackendConn<'_>) -> crate::BoxFuture<'c, Result<T, PortError>>,
-    {
-        if allow_during_shutdown {
-            self.ensure_not_terminating()?;
-        } else {
-            self.ensure_open()?;
-        }
+        self.ensure_open()?;
         let mut visibility = match spaces {
             Some(spaces) => Some(self.inner.live_visibility.for_write(spaces).await),
             None => None,
@@ -1949,14 +1917,6 @@ impl CanonicalStore {
         self.with_read_tx_budget(None, op).await
     }
 
-    pub(crate) async fn with_read_tx_during_shutdown<F, T>(&self, op: F) -> Result<T, PortError>
-    where
-        F: for<'c> FnOnce(&'c mut BackendConn<'_>) -> crate::BoxFuture<'c, Result<T, PortError>>,
-    {
-        self.execute_read_transaction_inner(None, None, op, true)
-            .await
-    }
-
     pub(crate) async fn with_read_tx_budget<F, T>(
         &self,
         budget: Option<&CallBudget>,
@@ -1986,7 +1946,7 @@ impl CanonicalStore {
                 .projection_read_metrics
                 .measure(std::any::type_name::<F>());
             let result = self
-                .execute_read_transaction_inner(budget, extra_pg_sql, op, false)
+                .execute_read_transaction_inner(budget, extra_pg_sql, op)
                 .await;
             if let Some(measurement) = &mut measurement {
                 measurement.complete(result.as_ref().err().map(PortError::code));
@@ -1994,7 +1954,7 @@ impl CanonicalStore {
             result
         }
         #[cfg(not(feature = "test-support"))]
-        self.execute_read_transaction_inner(budget, extra_pg_sql, op, false)
+        self.execute_read_transaction_inner(budget, extra_pg_sql, op)
             .await
     }
 
@@ -2003,16 +1963,11 @@ impl CanonicalStore {
         budget: Option<&CallBudget>,
         extra_pg_sql: Option<&'static str>,
         op: F,
-        allow_during_shutdown: bool,
     ) -> Result<T, PortError>
     where
         F: for<'c> FnOnce(&'c mut BackendConn<'_>) -> crate::BoxFuture<'c, Result<T, PortError>>,
     {
-        if allow_during_shutdown {
-            self.ensure_not_terminating()?;
-        } else {
-            self.ensure_open()?;
-        }
+        self.ensure_open()?;
         match &self.inner.sql {
             SqlDriverState::Sqlite { read_pool, .. } => {
                 let wal = self.inner.wal_coord.get().ok_or_else(|| {

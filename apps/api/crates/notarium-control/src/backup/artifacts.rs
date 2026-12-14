@@ -10,7 +10,7 @@ use notarium_core::{
     epoch::DataRoot,
     error::PortError,
     ids::{ArtifactId, BackupId},
-    ports::{BackupSpool, TemporaryBackupSpool},
+    ports::{BackupSpool, PortFuture, TemporaryBackupOwner, TemporaryBackupSpool},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -37,27 +37,43 @@ pub(crate) struct Artifacts {
 
 struct OwnedArtifact {
     id: ArtifactId,
-    _marker: File,
-    publication: Publication,
-}
-
-// Each successful exclusive create or link grants one more name to abort.
-#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
-enum Publication {
-    Partial,
-    Data,
-    Staged,
-    Ready,
+    marker: File,
 }
 
 struct TemporaryArtifact {
-    root: Dir,
-    owned: OwnedArtifact,
+    root: Option<Dir>,
+    id: ArtifactId,
+    marker: Option<File>,
+}
+
+impl TemporaryBackupOwner for TemporaryArtifact {
+    fn close(mut self: Box<Self>) -> PortFuture<'static, ()> {
+        Box::pin(async move {
+            let Some(root) = self.root.take() else {
+                return Ok(());
+            };
+            let id = self.id.clone();
+            let marker = self.marker.take();
+            let (reply, done) = tokio::sync::oneshot::channel();
+            std::thread::Builder::new()
+                .name("notarium-control-spool-close".into())
+                .spawn(move || {
+                    let result = remove_owned_files(&root, &id);
+                    drop(marker);
+                    let _ = reply.send(result);
+                })
+                .map_err(|_| failure())?;
+            done.await.map_err(|_| failure())?
+        })
+    }
 }
 
 impl Drop for TemporaryArtifact {
     fn drop(&mut self) {
-        let _ = remove_owned_files(&self.root, &self.owned.id, self.owned.publication);
+        if let Some(root) = self.root.take() {
+            let _ = remove_owned_files(&root, &self.id);
+            drop(self.marker.take());
+        }
     }
 }
 fn sync(root: &Dir) -> Result<(), PortError> {
@@ -123,10 +139,6 @@ fn read_marker(file: &File) -> Result<Vec<u8>, PortError> {
     }
     Ok(bytes)
 }
-fn read_json<T: serde::de::DeserializeOwned>(root: &Dir, name: &str) -> Result<T, PortError> {
-    let file = open_regular(root, name, false)?.into_std();
-    serde_json::from_slice(&read_marker(&file)?).map_err(|_| failure())
-}
 fn name(id: &ArtifactId, suffix: &str) -> String {
     format!("{}{suffix}", id.as_str())
 }
@@ -138,20 +150,7 @@ fn remove(root: &Dir, name: &str) -> Result<(), PortError> {
     }
 }
 
-fn remove_owned_files(
-    root: &Dir,
-    id: &ArtifactId,
-    publication: Publication,
-) -> Result<(), PortError> {
-    if publication == Publication::Ready {
-        remove(root, &name(id, ".ready"))?;
-    }
-    if publication >= Publication::Staged {
-        remove(root, &name(id, ".ready.tmp"))?;
-    }
-    if publication >= Publication::Data {
-        remove(root, &name(id, ".data"))?;
-    }
+fn remove_owned_files(root: &Dir, id: &ArtifactId) -> Result<(), PortError> {
     for suffix in [
         ".partial",
         ".partial-journal",
@@ -162,33 +161,6 @@ fn remove_owned_files(
         remove(root, &name(id, suffix))?;
     }
     sync(root)
-}
-
-fn recover_publication(root: &Dir, id: &ArtifactId) -> Result<(), PortError> {
-    let ready = name(id, ".ready");
-    let staged = name(id, ".ready.tmp");
-    let published = match root.symlink_metadata(&ready) {
-        Ok(meta) if meta.is_file() => meta,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return remove_owned_files(root, id, Publication::Staged);
-        }
-        _ => return Err(failure()),
-    };
-    let receipt: BackupSpool = read_json(root, &ready)?;
-    if receipt.artifact != *id {
-        return Err(failure());
-    }
-    // A crash after linking a complete receipt may leave both names.
-    // Preserve the receipt and only unlink an alias of the same file.
-    match root.symlink_metadata(&staged) {
-        Ok(meta) if (meta.dev(), meta.ino()) == (published.dev(), published.ino()) => {
-            remove(root, &staged)?;
-        }
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(_) => return Err(failure()),
-    }
-    remove(root, &name(id, ".pending"))
 }
 
 impl Artifacts {
@@ -272,7 +244,7 @@ impl Artifacts {
             if marker.format != "notarium-control-pending-v1" || marker.artifact != id {
                 return Err(failure());
             }
-            recover_publication(&self.root, &id)?;
+            remove_owned_files(&self.root, &id)?;
         }
         sync(&self.root)
     }
@@ -282,16 +254,13 @@ impl Artifacts {
         backup: &BackupId,
     ) -> Result<PathBuf, PortError> {
         // The owner lock serializes this namespace across cooperating processes.
-        // A collision must never grant ownership of an existing completed artifact.
+        // A collision must never grant ownership of an existing temporary file.
         for suffix in [
             ".pending",
             ".partial",
             ".partial-journal",
             ".partial-wal",
             ".partial-shm",
-            ".data",
-            ".ready.tmp",
-            ".ready",
         ] {
             match self.root.symlink_metadata(name(artifact, suffix)) {
                 Ok(_) => return Err(failure()),
@@ -326,54 +295,18 @@ impl Artifacts {
         };
         self.owned = Some(OwnedArtifact {
             id: artifact.clone(),
-            _marker: marker,
-            publication: Publication::Partial,
+            marker,
         });
         partial.sync_all().map_err(|_| failure())?;
         sync(&self.root)?;
         Ok(self.path.join(name(artifact, ".partial")))
     }
-    pub(crate) fn complete(&mut self, receipt: &BackupSpool) -> Result<(), PortError> {
-        let owned = self.owned.as_mut().ok_or_else(failure)?;
-        if receipt.artifact != owned.id || owned.publication != Publication::Partial {
-            return Err(failure());
-        }
-        let bytes = serde_json::to_vec(receipt).map_err(|_| failure())?;
-        if bytes.len() > MAX_MARKER {
-            return Err(failure());
-        }
-        let partial = name(&owned.id, ".partial");
-        self.root
-            .hard_link(&partial, &self.root, name(&owned.id, ".data"))
-            .map_err(|_| failure())?;
-        owned.publication = Publication::Data;
-        remove(&self.root, &partial)?;
-        sync(&self.root)?;
-
-        // The public receipt name only ever exposes fully synced bytes.
-        let staged = name(&owned.id, ".ready.tmp");
-        let mut file = create_file(&self.root, &staged)?;
-        owned.publication = Publication::Staged;
-        file.write_all(&bytes)
-            .and_then(|()| file.sync_all())
-            .map_err(|_| failure())?;
-        self.root
-            .hard_link(&staged, &self.root, name(&owned.id, ".ready"))
-            .map_err(|_| failure())?;
-        owned.publication = Publication::Ready;
-        remove(&self.root, &staged)?;
-        sync(&self.root)?;
-        remove(&self.root, &name(&owned.id, ".pending"))?;
-        sync(&self.root)
-    }
     pub(crate) fn abort(&mut self) -> Result<(), PortError> {
         if let Some(owned) = self.owned.take() {
-            remove_owned_files(&self.root, &owned.id, owned.publication)?;
+            remove_owned_files(&self.root, &owned.id)?;
+            drop(owned.marker);
         }
         Ok(())
-    }
-    pub(crate) fn retain(&mut self) {
-        self.owned = None;
     }
 
     pub(crate) fn temporary(
@@ -386,51 +319,13 @@ impl Artifacts {
         Ok(TemporaryBackupSpool::new(
             receipt,
             path,
-            TemporaryArtifact { root, owned },
+            TemporaryArtifact {
+                root: Some(root),
+                id: owned.id,
+                marker: Some(owned.marker),
+            },
         ))
     }
-}
-/// Only participant-owned immutable artifacts are resolved; callers never supply
-/// a filesystem path. Complete-file integrity is checked without a RAM copy.
-pub(crate) fn open_completed(
-    data: &DataRoot,
-    id: &ArtifactId,
-    check: impl Fn() -> Result<(), PortError>,
-) -> Result<(BackupSpool, std::fs::File), PortError> {
-    check()?;
-    ArtifactId::parse_v1(id.as_str())?;
-    let dir = Dir::open_ambient_dir(data.staging().join("control"), ambient_authority())
-        .map_err(|_| failure())?;
-    let receipt: BackupSpool = read_json(&dir, &name(id, ".ready"))?;
-    if &receipt.artifact != id {
-        return Err(failure());
-    }
-    let mut file = open_regular(&dir, &name(id, ".data"), false)?.into_std();
-    if !file.metadata().map_err(|_| failure())?.is_file() {
-        return Err(failure());
-    }
-    let mut digest = blake3::Hasher::new();
-    let mut bytes = 0u64;
-    let mut chunk = [0; 65536];
-    loop {
-        check()?;
-        let n = file.read(&mut chunk).map_err(|_| failure())?;
-        if n == 0 {
-            break;
-        }
-        bytes = bytes.checked_add(n as u64).ok_or_else(failure)?;
-        if bytes > receipt.bytes {
-            return Err(failure());
-        }
-        digest.update(&chunk[..n]);
-    }
-    if bytes != receipt.bytes || digest.finalize().as_bytes() != receipt.digest.as_bytes() {
-        return Err(failure());
-    }
-    use std::io::Seek;
-    file.rewind().map_err(|_| failure())?;
-    check()?;
-    Ok((receipt, file))
 }
 
 #[cfg(test)]
@@ -463,8 +358,6 @@ mod tests {
             .unwrap();
             for path in [&empty, &truncated] {
                 fs::write(path.with_extension("partial"), b"foreign payload").unwrap();
-                fs::write(path.with_extension("data"), b"foreign data").unwrap();
-                fs::write(path.with_extension("ready"), b"foreign receipt").unwrap();
             }
             drop(owner);
 
@@ -487,14 +380,6 @@ mod tests {
                 assert_eq!(
                     fs::read(path.with_extension("partial")).unwrap(),
                     b"foreign payload"
-                );
-                assert_eq!(
-                    fs::read(path.with_extension("data")).unwrap(),
-                    b"foreign data"
-                );
-                assert_eq!(
-                    fs::read(path.with_extension("ready")).unwrap(),
-                    b"foreign receipt"
                 );
             }
             // A complete, invalid marker remains a hard failure.

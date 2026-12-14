@@ -436,7 +436,7 @@ async fn s3_live_ticket_holds_back_gc_only_until_writer_takeover() {
 }
 
 #[tokio::test]
-async fn s3_duplicate_after_enabling_versions_requires_the_exact_null_part() {
+async fn s3_duplicate_after_enabling_versions_fails_closed_without_null_fallback() {
     use notarium_canonical::blobs::{BlobCodecTag, s3::S3BlobStore};
 
     let fixtures = StorageTestFixtures::load_required();
@@ -460,12 +460,14 @@ async fn s3_duplicate_after_enabling_versions_requires_the_exact_null_part() {
         None
     );
     admin_set_bucket_versioning(&s3, "Enabled").await.unwrap();
-    let resumed = S3BlobStore::open(s3, Some(audit.clone())).await.unwrap();
-    *audit.version_read_fault.lock().unwrap() = Some(("null".into(), VersionReadFault::NotFound));
-    let retry = || resumed.put_part_if_absent_or_reconcile(&key, part);
-    assert!(retry().await.is_err());
-    assert!(audit.version_read_fault.lock().unwrap().is_none());
-    assert_eq!(retry().await.unwrap(), None);
+    let resumed = S3BlobStore::open(s3, Some(audit)).await.unwrap();
+    // Enabled buckets never reconcile against pre-versioning `null` objects.
+    assert!(
+        resumed
+            .put_part_if_absent_or_reconcile(&key, part)
+            .await
+            .is_err()
+    );
     let other = PreparedBlobSource::prepare(b"new part", BlobCodecTag::S3ChunkedV1).unwrap();
     assert!(
         resumed

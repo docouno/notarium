@@ -288,7 +288,7 @@ impl ControlService {
             let row=budget.run(async{read_rows!(&self.store.backend,ControlOperationsRow,fetch_one,"SELECT * FROM control_operations WHERE operation_id=$1","SELECT * FROM v1_control.control_operations WHERE operation_id=$1";id.as_str())},CommitEffect::Unknown).await?;
             let (pending, receipt) = row.decode_lifecycle()?;
             if row.state=="committed" {
-                return self.load_space_receipt(budget, id, receipt).await;
+                return Self::load_space_receipt(receipt);
             }
             let flushed_now = self.flush_event(budget, &pending.event).await?;
             if pending.lifecycle == SpaceLifecycle::Archived && !delivered_locally && !flushed_now {

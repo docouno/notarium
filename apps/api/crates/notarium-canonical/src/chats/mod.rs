@@ -111,7 +111,6 @@ struct StoredChatThreadV1 {
     #[serde(default)]
     updated_seq: SpaceSeq,
     tainted: bool,
-    #[serde(default)]
     taint_mask: u32,
     #[serde(default)]
     title: String,
@@ -121,13 +120,6 @@ struct StoredChatThreadV1 {
 
 impl From<StoredChatThreadV1> for ChatThread {
     fn from(s: StoredChatThreadV1) -> Self {
-        let taint_mask = if s.taint_mask != 0 {
-            s.taint_mask
-        } else if s.tainted {
-            notarium_core::auth::TAINT_EXTERNAL_SPACE
-        } else {
-            0
-        };
         Self {
             id: s.id,
             space: s.space,
@@ -137,8 +129,8 @@ impl From<StoredChatThreadV1> for ChatThread {
             head: s.head,
             revision: s.revision,
             updated_seq: s.updated_seq,
-            tainted: s.tainted,
-            taint_mask,
+            tainted: s.taint_mask != 0,
+            taint_mask: s.taint_mask,
             title: s.title.into(),
             active_run: s.active_run,
         }
@@ -823,34 +815,9 @@ pub(crate) fn decode_chat_taint_mask(raw: i64) -> u32 {
 }
 
 /// Authoritative thread taint mask merge across live `chat_threads` state and
-/// a historical `ThreadRevisionMetadata` snapshot.
-///
-/// Legacy revisions predating explicit `taint_mask` serialization store
-/// `(tainted: true, taint_mask: 0)`. Keeping `rev_explicit_mask` and
-/// `rev_tainted` separate prevents fabricating `TAINT_EXTERNAL_SPACE` when the
-/// live head already records a more specific mask (e.g. `TAINT_SECRET_CONTENT`).
-pub(crate) fn merge_thread_taint_mask(
-    live_mask: u32,
-    rev_explicit_mask: u32,
-    rev_tainted: bool,
-) -> u32 {
-    let mut mask = live_mask | rev_explicit_mask;
-    if mask == 0 && rev_tainted {
-        mask = notarium_core::auth::TAINT_EXTERNAL_SPACE;
-    }
-    mask
-}
-
-/// Authoritative per-entry taint mask combining the thread's monotonic mask
-/// with the entry's boolean `ext_space_tainted` flag.
-pub(crate) fn entry_effective_taint_mask(thread_mask: u32, entry_tainted: bool) -> u32 {
-    if thread_mask != 0 {
-        thread_mask
-    } else if entry_tainted {
-        notarium_core::auth::TAINT_EXTERNAL_SPACE
-    } else {
-        0
-    }
+/// a `ThreadRevisionMetadata` snapshot.
+pub(crate) fn merge_thread_taint_mask(live_mask: u32, rev_explicit_mask: u32) -> u32 {
+    live_mask | rev_explicit_mask
 }
 
 impl ThreadHeadRow {
@@ -1681,7 +1648,7 @@ async fn create_chat_impl(
             return boundary.finish_err_with_deadline(ctx.auth(), &deadline, &ctx.budget, err);
         }
     };
-    let committed_mask = merge_thread_taint_mask(0, stored.value.taint_mask, stored.value.tainted);
+    let committed_mask = merge_thread_taint_mask(0, stored.value.taint_mask);
     if committed_mask != 0 {
         ctx.auth().taint().mark_bits(committed_mask);
     }
@@ -1925,7 +1892,7 @@ async fn fork_chat_impl(
             return boundary.finish_err_with_deadline(ctx.auth(), &deadline, &ctx.budget, err);
         }
     };
-    let committed_mask = merge_thread_taint_mask(0, stored.value.taint_mask, stored.value.tainted);
+    let committed_mask = merge_thread_taint_mask(0, stored.value.taint_mask);
     if committed_mask != 0 {
         ctx.auth().taint().mark_bits(committed_mask);
     }

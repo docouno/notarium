@@ -103,3 +103,35 @@ fn daemon_serves_starter_routes_on_an_ephemeral_port() {
         );
     }
 }
+
+#[test]
+fn runtime_binaries_dispatch_internal_sqlite_verifier_mode() {
+    for name in ["notariumd", "notarium-sidecar"] {
+        let mut child = Command::new(binary(name))
+            .arg(notarium_jobs::SQLITE_VERIFIER_ARGUMENT)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn runtime binary with verifier flag; run make build app=api first");
+        // Close stdin immediately so the verifier exits promptly on EOF instead of
+        // booting the server (notariumd) or returning scaffold exit code 2 (sidecar).
+        drop(child.stdin.take());
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            !output.status.success(),
+            "{name} verifier must fail closed on empty protocol stdin"
+        );
+        assert_ne!(
+            output.status.code(),
+            Some(2),
+            "{name} must dispatch {} into run_sqlite_verifier instead of scaffold exit code 2",
+            notarium_jobs::SQLITE_VERIFIER_ARGUMENT
+        );
+        assert!(
+            !String::from_utf8_lossy(&output.stdout).contains("listening on"),
+            "{name} must not start the HTTP server when invoked with {}",
+            notarium_jobs::SQLITE_VERIFIER_ARGUMENT
+        );
+    }
+}

@@ -222,7 +222,17 @@ impl S3Transport for ReqwestS3Transport {
                 &req.query,
             )?;
 
-            let payload_hash = hex::encode(Sha256::digest(&req.body));
+            const ASYNC_SHA256_THRESHOLD_BYTES: usize = 64 * 1024;
+            let payload_hash = if req.body.len() > ASYNC_SHA256_THRESHOLD_BYTES {
+                let body = req.body.clone();
+                tokio::task::spawn_blocking(move || hex::encode(Sha256::digest(&body)))
+                    .await
+                    .map_err(|err| {
+                        internal_not_committed("s3_sha256_blocking_join", err.to_string())
+                    })?
+            } else {
+                hex::encode(Sha256::digest(&req.body))
+            };
             let content_length = req.body.len().to_string();
 
             let mut headers_map: BTreeMap<String, String> = BTreeMap::new();
@@ -414,12 +424,6 @@ impl S3BlobStore {
         self.bucket_mode
     }
 
-    /// An object created before versioning was enabled lives at the explicit
-    /// null version after the bucket upgrade. Omitting the query selects latest.
-    pub fn pinned_version<'a>(&self, version: Option<&'a str>) -> Option<&'a str> {
-        version.or_else(|| (self.bucket_mode == S3BucketMode::Enabled).then_some("null"))
-    }
-
     /// Classify transient storage failures before validating object contents.
     pub async fn request_bounded(
         &self,
@@ -602,7 +606,7 @@ impl S3BlobStore {
                     "application/octet-stream".to_owned(),
                 ),
             ],
-            body: Bytes::copy_from_slice(&part.compressed),
+            body: part.compressed.clone(),
         };
 
         match self.transport.send(put_req).await {
@@ -610,15 +614,12 @@ impl S3BlobStore {
                 let version = resp.version_id();
                 if self.bucket_mode == S3BucketMode::Enabled && version.is_none() {
                     // Recover a stripped PUT header only from a verified, versioned origin read.
-                    return self
-                        .reconcile_registered_part(physical_key, part, false)
-                        .await;
+                    return self.reconcile_registered_part(physical_key, part).await;
                 }
                 self.check_part_version(version)
             }
             Ok(resp) if resp.status == 412 || resp.status == 409 => {
-                self.reconcile_registered_part(physical_key, part, resp.status == 412)
-                    .await
+                self.reconcile_registered_part(physical_key, part).await
             }
             Ok(resp) => Err(unavailable_retryable(
                 "s3_put_part_http_error",
@@ -627,10 +628,7 @@ impl S3BlobStore {
             )),
             Err(transport_err) => {
                 // Response may have been lost after S3 committed the object; reconcile from origin!
-                match self
-                    .reconcile_registered_part(physical_key, part, false)
-                    .await
-                {
+                match self.reconcile_registered_part(physical_key, part).await {
                     Ok(vid) => Ok(vid),
                     Err(reconcile_err) => {
                         // If the key was fenced by a terminal marker, surface the fence error;
@@ -664,7 +662,6 @@ impl S3BlobStore {
         &self,
         physical_key: &str,
         part: &PreparedBlobPart,
-        precondition_failed: bool,
     ) -> Result<Option<String>, PortError> {
         let resp = self
             .read_after_put(physical_key, super::S3_MAX_COMPRESSED_PART_BYTES)
@@ -696,22 +693,7 @@ impl S3BlobStore {
             ));
         }
 
-        let version = resp.version_id();
-        let version_id = if precondition_failed
-            && self.bucket_mode == S3BucketMode::Enabled
-            && version.is_none()
-        {
-            // A deterministic restore key may predate versioning. Only a
-            // rejected create can reuse it, and only if the exact null version
-            // serves the same bytes we are about to verify.
-            let pinned = self.get_object(physical_key, Some("null")).await?;
-            if pinned.status != 200 || pinned.version_id().is_some() || pinned.body != resp.body {
-                return Err(DomainError::validation(ValidationReason::InvalidAuthority).into());
-            }
-            None
-        } else {
-            self.check_part_version(version)?
-        };
+        let version_id = self.check_part_version(resp.version_id())?;
 
         // Full cryptographic verification: compressed length + bounded Zstd + raw length + BLAKE3.
         const ASYNC_DECODE_THRESHOLD_BYTES: u64 = 64 * 1024;
@@ -1056,6 +1038,15 @@ impl S3BlobStore {
                 let mut data_vids = Vec::new();
                 let mut fenced = false;
                 for entry in &versions {
+                    if entry.version_id.is_empty() || entry.version_id == "null" {
+                        return Err(internal_not_committed(
+                            "s3_bucket_mode_drift",
+                            format!(
+                                "null S3 versionId on Enabled bucket key '{}' indicates unsupported live versioning transition",
+                                target.physical_key
+                            ),
+                        ));
+                    }
                     if entry.is_delete_marker {
                         return Err(internal_not_committed(
                             "s3_unexpected_delete_marker",
@@ -1255,10 +1246,10 @@ impl S3BlobStore {
         physical_key: &str,
         version_id: &str,
     ) -> Result<(), PortError> {
-        if version_id.is_empty() {
+        if version_id.is_empty() || version_id == "null" {
             return Err(internal_not_committed(
                 "s3_invalid_exact_version_delete",
-                "refusing S3 DeleteObject without an explicit versionId",
+                "refusing S3 DeleteObject without a real versionId",
             ));
         }
         let resp = self

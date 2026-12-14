@@ -3,7 +3,8 @@ use super::*;
 use notarium_canonical::{
     EFFECT_CODEC_V1, EffectBodyV1, EffectEnvelopeV1,
     changes::decode_change_event,
-    peers::{MAX_JOB_WIRE_BYTES, verify_retained_job_payload},
+    codec::{MAX_MSGPACK_DECODE_BYTES, decode_msgpack_bounded},
+    peers::{archive_import::PinnedImportPlan, verify_retained_job_payload},
 };
 use notarium_core::ids::JobId;
 
@@ -47,18 +48,50 @@ fn sqlite_text<'r>(row: &'r rusqlite::Row<'_>, column: usize) -> Result<&'r str,
 }
 
 // Job visibility resolves the retained input even for terminal jobs. Restore
-// clears artifact pointers, results and claim ownership before publication.
+// clears artifact pointers, import plans, results and claim ownership before publication.
+#[allow(clippy::too_many_arguments)]
 fn check_job(
     id: &str,
     kind: &str,
     erased: bool,
     mask: i64,
-    wire: Option<&[u8]>,
+    payload: Option<&[u8]>,
+    delegation: Option<&[u8]>,
+    import_plan_digest: Option<&[u8]>,
+    import_plan_msgpack: Option<&[u8]>,
+    state: &str,
+    claim_space_epoch: Option<i64>,
 ) -> Result<Vec<NoteId>, PortError> {
     JobId::parse(id).map_err(|_| invalid_history())?;
-    verify_retained_job_payload(kind, erased, mask, wire, |body| {
+    if (state == "running") != claim_space_epoch.is_some() {
+        return Err(invalid_history());
+    }
+    match (import_plan_digest, import_plan_msgpack) {
+        (None, None) => {}
+        (Some(digest), Some(encoded)) => {
+            if kind != "import" || digest.len() != 32 || encoded.len() > MAX_MSGPACK_DECODE_BYTES {
+                return Err(invalid_history());
+            }
+            shape::check("content_job", encoded)?;
+            let plan: PinnedImportPlan = decode_msgpack_bounded(encoded, MAX_MSGPACK_DECODE_BYTES)
+                .map_err(|_| invalid_history())?;
+            if digest != plan.object.digest.as_bytes() {
+                return Err(invalid_history());
+            }
+        }
+        _ => return Err(invalid_history()),
+    }
+    verify_retained_job_payload(kind, erased, mask, payload, delegation, |body| {
         shape::check("content_job", body)
     })
+}
+
+fn sqlite_optional_blob<'r>(value: ValueRef<'r>) -> Result<Option<&'r [u8]>, PortError> {
+    match value {
+        ValueRef::Null => Ok(None),
+        ValueRef::Blob(bytes) => Ok(Some(bytes)),
+        _ => Err(invalid_history()),
+    }
 }
 
 fn sqlite_jobs(db: &Connection, cancellation: &Cancellation) -> Result<(), PortError> {
@@ -68,40 +101,59 @@ fn sqlite_jobs(db: &Connection, cancellation: &Cancellation) -> Result<(), PortE
              AND payload_id=?2 AND note_id=?3",
         )
         .map_err(sql_error)?;
-    // typeof reads only the record header, even for an oversized export.
-    // Check erasure before the size projection can hide a non-NULL payload.
+    // Check typeof and byte bounds before reading blob values out of SQLite.
     let mut jobs = db
         .prepare(
             "SELECT space_id,job_id,job_kind,
-           CASE WHEN payload_erased_by_purge=0 AND typeof(payload_msgpack)='blob'
-             AND length(payload_msgpack)<=?1 THEN payload_msgpack END,
-           payload_erased_by_purge,required_classes_mask,
-           typeof(payload_msgpack)<>CASE payload_erased_by_purge WHEN 0 THEN 'blob' ELSE 'null' END
-           OR typeof(lease_epoch)<>'integer' OR typeof(attempts)<>'integer'
-           OR typeof(completed_units)<>'integer' OR typeof(total_units) NOT IN ('integer','null')
-           OR typeof(created_seq)<>'integer'
+            CASE WHEN payload_erased_by_purge=0 AND typeof(payload_msgpack)='blob'
+              AND length(payload_msgpack)<=?1 THEN payload_msgpack END,
+            CASE WHEN payload_erased_by_purge=0 AND typeof(delegation_msgpack)='blob'
+              AND length(delegation_msgpack)<=65536 THEN delegation_msgpack END,
+            import_plan_digest,
+            CASE WHEN typeof(import_plan_msgpack)='blob'
+              AND length(import_plan_msgpack)<=?1 THEN import_plan_msgpack END,
+            payload_erased_by_purge,required_classes_mask,state,claim_space_epoch,
+            typeof(payload_msgpack)<>CASE payload_erased_by_purge WHEN 0 THEN 'blob' ELSE 'null' END
+            OR (payload_msgpack IS NOT NULL AND length(payload_msgpack)>?1)
+            OR typeof(delegation_msgpack)<>CASE WHEN payload_erased_by_purge=0 AND job_kind IN ('import','export') THEN 'blob' ELSE 'null' END
+            OR (delegation_msgpack IS NOT NULL AND length(delegation_msgpack)>65536)
+            OR typeof(import_plan_digest) NOT IN ('blob','null')
+            OR typeof(import_plan_msgpack) NOT IN ('blob','null')
+            OR (import_plan_msgpack IS NOT NULL AND length(import_plan_msgpack)>?1)
+            OR typeof(payload_erased_by_purge)<>'integer'
+            OR typeof(required_classes_mask)<>'integer'
+            OR typeof(lease_epoch)<>'integer' OR typeof(attempts)<>'integer'
+            OR typeof(completed_units)<>'integer' OR typeof(total_units) NOT IN ('integer','null')
+            OR typeof(created_seq)<>'integer' OR typeof(updated_seq)<>'integer'
+            OR typeof(claim_space_epoch)<>CASE WHEN state='running' THEN 'integer' ELSE 'null' END
          FROM content_jobs",
         )
         .map_err(sql_error)?;
-    let mut rows = jobs.query([MAX_JOB_WIRE_BYTES as i64]).map_err(sql_error)?;
+    let mut rows = jobs
+        .query([MAX_MSGPACK_DECODE_BYTES as i64])
+        .map_err(sql_error)?;
     while let Some(row) = rows.next().map_err(sql_error)? {
         check_cancelled(cancellation)?;
-        if row.get::<_, bool>(6).map_err(sql_error)? {
+        if row.get::<_, bool>(11).map_err(sql_error)? {
             return Err(invalid_history());
         }
-        let wire = match row.get_ref(3).map_err(sql_error)? {
-            ValueRef::Null => None,
-            ValueRef::Blob(bytes) => Some(bytes),
-            _ => return Err(invalid_history()),
-        };
+        let payload = sqlite_optional_blob(row.get_ref(3).map_err(sql_error)?)?;
+        let delegation = sqlite_optional_blob(row.get_ref(4).map_err(sql_error)?)?;
+        let plan_digest = sqlite_optional_blob(row.get_ref(5).map_err(sql_error)?)?;
+        let plan_msgpack = sqlite_optional_blob(row.get_ref(6).map_err(sql_error)?)?;
         let space = sqlite_text(row, 0)?;
         let id = sqlite_text(row, 1)?;
         let mut notes = check_job(
             id,
             sqlite_text(row, 2)?,
-            row.get::<_, i64>(4).map_err(sql_error)? != 0,
-            row.get(5).map_err(sql_error)?,
-            wire,
+            row.get::<_, i64>(7).map_err(sql_error)? != 0,
+            row.get(8).map_err(sql_error)?,
+            payload,
+            delegation,
+            plan_digest,
+            plan_msgpack,
+            sqlite_text(row, 9)?,
+            row.get(10).map_err(sql_error)?,
         )?;
         // The writer stores one owner per distinct selection. Reuse the
         // decoder's bounded vector for ordered point lookups.
@@ -242,13 +294,14 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<(),
 }
 
 pub(super) fn check_event(row: &[PostgresSpoolValue]) -> Result<(), PortError> {
+    let row = SpoolRow(row);
     decode_change_event(
-        string(&row[6])?,
-        string(&row[7])?,
-        string(&row[8])?,
-        string(&row[9])?,
-        string(&row[10])?,
-        optional(&row[11])?,
+        row.text(const { col("change_log", "entity_type") })?,
+        row.text(const { col("change_log", "entity_id") })?,
+        row.text(const { col("change_log", "op_kind") })?,
+        row.text(const { col("change_log", "rev_id") })?,
+        row.text(const { col("change_log", "lifecycle_state") })?,
+        row.opt_text(const { col("change_log", "doc_class") })?,
     )
     .map_err(|_| invalid_history())?;
     Ok(())
@@ -276,22 +329,54 @@ impl Partition<'_> {
         table: &str,
         row: &[PostgresSpoolValue],
     ) -> Result<(), PortError> {
+        let r = SpoolRow(row);
         let (command, first, last, payload, flags) = match table {
-            "change_commands" => (2, 3, 4, 6, PRESENT | EXACT),
-            "change_log" => (3, 4, 5, 12, REQUIRED),
+            "change_commands" => (
+                const { col("change_commands", "command_id") },
+                const { col("change_commands", "first_seq") },
+                const { col("change_commands", "last_seq") },
+                const { col("change_commands", "payload_id") },
+                PRESENT | EXACT,
+            ),
+            "change_log" => (
+                const { col("change_log", "command_id") },
+                const { col("change_log", "command_first_seq") },
+                const { col("change_log", "command_last_seq") },
+                const { col("change_log", "payload_id") },
+                REQUIRED,
+            ),
             "content_jobs" => {
-                let id = string(&row[1])?;
-                let job = key(&[string(&row[0])?, id]);
-                let kind = string(&row[2])?;
-                let erased = int(&row[4])? != 0;
+                let space = r.text(const { col("content_jobs", "space_id") })?;
+                let id = r.text(const { col("content_jobs", "job_id") })?;
+                let job = key(&[space, id]);
+                let kind = r.text(const { col("content_jobs", "job_kind") })?;
+                let erased = r.int(const { col("content_jobs", "payload_erased_by_purge") })? != 0;
                 // Owners precede jobs in the spool. Partition by individual
                 // links because one selection can exceed the key budget.
                 if self.includes(&job) || (kind == "export" && !erased) {
-                    let wire = match &row[3] {
-                        PostgresSpoolValue::Null if erased => None,
-                        value => Some(bytes(value)?),
-                    };
-                    for note in check_job(id, kind, erased, int(&row[5])?, wire)? {
+                    let payload = r.opt_bytes(const { col("content_jobs", "payload_msgpack") })?;
+                    let delegation =
+                        r.opt_bytes(const { col("content_jobs", "delegation_msgpack") })?;
+                    let plan_digest =
+                        r.opt_bytes(const { col("content_jobs", "import_plan_digest") })?;
+                    let plan_msgpack =
+                        r.opt_bytes(const { col("content_jobs", "import_plan_msgpack") })?;
+                    let mask = r.int(const { col("content_jobs", "required_classes_mask") })?;
+                    let state = r.text(const { col("content_jobs", "state") })?;
+                    let claim_epoch =
+                        r.opt_int(const { col("content_jobs", "claim_space_epoch") })?;
+                    for note in check_job(
+                        id,
+                        kind,
+                        erased,
+                        mask,
+                        payload,
+                        delegation,
+                        plan_digest,
+                        plan_msgpack,
+                        state,
+                        claim_epoch,
+                    )? {
                         self.domain_key("job_owner", &[note.as_str()], &job, REQUIRED);
                         if self.full {
                             break;
@@ -301,17 +386,24 @@ impl Partition<'_> {
                 return Ok(());
             }
             "change_payloads" => {
-                let space = string(&row[0])?;
-                let id = key(&[space, string(&row[1])?]);
+                let space = r.text(const { col("change_payloads", "space_id") })?;
+                let id = key(&[
+                    space,
+                    r.text(const { col("change_payloads", "payload_id") })?,
+                ]);
                 if !self.includes(&id) {
                     return Ok(());
                 }
+                let codec = r.text(const { col("change_payloads", "codec") })?;
                 if let Some(source) = self.history.effects.remove(&id) {
-                    if string(&row[2])? != EFFECT_CODEC_V1 || int(&row[5])? != source.last {
+                    if codec != EFFECT_CODEC_V1
+                        || r.int(const { col("change_payloads", "created_seq") })? != source.last
+                    {
                         return Err(invalid_history());
                     }
-                    if int(&row[3])? == 0 {
-                        for note in source.required_owners(space, bytes(&row[4])?)? {
+                    if r.int(const { col("change_payloads", "erased_by_purge") })? == 0 {
+                        let effect = r.bytes(const { col("change_payloads", "effect_msgpack") })?;
+                        for note in source.required_owners(space, effect)? {
                             self.history
                                 .effect_owners
                                 .insert((id, key(&[note.as_str()])));
@@ -321,42 +413,43 @@ impl Partition<'_> {
                             }
                         }
                     }
-                } else if string(&row[2])? == EFFECT_CODEC_V1 {
+                } else if codec == EFFECT_CODEC_V1 {
                     return Err(invalid_history());
                 }
                 return Ok(());
             }
             "payload_owners" => {
-                let kind = string(&row[1])?;
+                let space = r.text(const { col("payload_owners", "space_id") })?;
+                let kind = r.text(const { col("payload_owners", "payload_kind") })?;
+                let payload_id = r.text(const { col("payload_owners", "payload_id") })?;
+                let note_id = r.text(const { col("payload_owners", "note_id") })?;
                 if kind == "content_job" {
-                    let job = key(&[string(&row[0])?, string(&row[2])?]);
-                    self.domain_key("job_owner", &[string(&row[3])?], &job, PRESENT);
+                    let job = key(&[space, payload_id]);
+                    self.domain_key("job_owner", &[note_id], &job, PRESENT);
                 }
                 // Owners follow payloads in the spool. Keep requirements in
                 // the payload partition even if the note hashes elsewhere.
                 if !self.history.effect_owners.is_empty() && kind == "change_payload" {
-                    let id = key(&[string(&row[0])?, string(&row[2])?]);
+                    let id = key(&[space, payload_id]);
                     if self.includes(&id) {
-                        self.history
-                            .effect_owners
-                            .remove(&(id, key(&[string(&row[3])?])));
+                        self.history.effect_owners.remove(&(id, key(&[note_id])));
                     }
                 }
                 return Ok(());
             }
             _ => return Ok(()),
         };
-        let space = string(&row[0])?;
-        let first = int(&row[first])?;
-        let last = int(&row[last])?;
-        let payload = optional(&row[payload])?;
+        let space = r.text(0)?;
+        let first = r.int(first)?;
+        let last = r.int(last)?;
+        let payload = r.opt_text(payload)?;
         // History was checked against the Space in check_cut. Keep one
         // relation key for the command and all its events, including NULL.
         self.domain_key(
             "change_command",
             &[
                 space,
-                string(&row[command])?,
+                r.text(command)?,
                 &first.to_string(),
                 &last.to_string(),
             ],
@@ -371,7 +464,7 @@ impl Partition<'_> {
                 let source = EffectSource {
                     first,
                     last,
-                    kind: key(&[string(&row[5])?]),
+                    kind: key(&[r.text(const { col("change_commands", "command_kind") })?]),
                 };
                 if self.history.effects.insert(id, source).is_some() {
                     return Err(invalid_history());
@@ -487,7 +580,11 @@ mod tests {
     #[test]
     fn sqlite_and_spool_check_retained_job_inputs_before_restore() {
         use PostgresSpoolValue::{Bytes, Int, Null, Text};
-        use notarium_canonical::codec::{MAX_MSGPACK_DECODE_BYTES, encode_msgpack};
+        use notarium_canonical::{
+            codec::{MAX_MSGPACK_DECODE_BYTES, encode_msgpack},
+            peers::archive_import::{ArchiveObject, ArchiveObjectKind, PinnedImportPlan},
+        };
+        use notarium_core::ids::{ArtifactId, InstallationId};
         use serde_json::json;
 
         let db = trusted(true).unwrap();
@@ -496,36 +593,67 @@ mod tests {
              INSERT INTO change_commands SELECT space_id,history_incarnation,'a',1,1,'create_job',NULL,0 FROM spaces;
              INSERT INTO change_log SELECT space_id,1,history_incarnation,'a',1,1,'job','legacyItem01',
                'create','legacyRev001','active',NULL,NULL,0 FROM spaces;",
-        ).unwrap();
+        )
+        .unwrap();
         const USER: i64 = 1;
         const ENCRYPTED: i64 = 2;
         const ALL: i64 = 31;
-        let verify = |kind: &str,
-                      erased: bool,
-                      mask: i64,
-                      wire: Option<&[u8]>,
-                      owners: &[[&str; 4]],
-                      valid: bool| {
+        let valid_delegation = encode_msgpack(&json!({
+            "scope": {"space_id":"legacySp0001","incarnation":HistoryIncarnation::from_bytes([0;16])},
+            "principal":"legacyUser01","grant":"legacyGrnt01","role":"Owner",
+            "credential":{"kind":"trusted_none"},"read_classes":DocClass::all(),"write_classes":[]
+        }))
+        .unwrap();
+        let verify_full = |kind: &str,
+                           erased: bool,
+                           mask: i64,
+                           wire: Option<&[u8]>,
+                           delegation: Option<&[u8]>,
+                           plan: Option<(&[u8], &[u8])>,
+                           state: &str,
+                           claim_epoch: Option<i64>,
+                           owners: &[[&str; 4]],
+                           valid: bool| {
             db.execute("DELETE FROM payload_owners", []).unwrap();
             for &owner in owners {
                 db.execute("INSERT INTO payload_owners VALUES (?1,?2,?3,?4)", owner)
                     .unwrap();
             }
-            // Neither invalid result bytes nor stale artifact pointers survive restore.
+            let (plan_digest, plan_msgpack) = match plan {
+                Some((d, m)) => (Some(d), Some(m)),
+                None => (None, None),
+            };
+            // Bypass DDL CHECK constraints when seeding tampered archive rows.
+            db.execute("DELETE FROM content_jobs", []).unwrap();
+            db.execute_batch("PRAGMA ignore_check_constraints = ON;")
+                .unwrap();
             db.execute(
-                    "INSERT OR REPLACE INTO content_jobs
-                 (space_id,job_id,job_kind,payload_msgpack,payload_erased_by_purge,required_classes_mask,state,
-                  lease_epoch,artifacts_json,result_msgpack,created_seq,updated_seq)
-                 VALUES ('legacySp0001','legacyItem01',?1,?2,?3,?4,'succeeded',1,'stale',x'C1',1,1)",
-                    params![kind, wire, erased, mask],
-                )
+                "INSERT INTO content_jobs
+                 (space_id,job_id,job_kind,payload_msgpack,delegation_msgpack,import_plan_digest,
+                  import_plan_msgpack,payload_erased_by_purge,required_classes_mask,state,
+                  lease_epoch,artifacts_json,result_msgpack,created_seq,updated_seq,claim_space_epoch)
+                 VALUES ('legacySp0001','legacyItem01',?1,?2,?3,?4,?5,?6,?7,?8,1,'stale',x'C1',1,1,?9)",
+                params![
+                    kind,
+                    wire,
+                    delegation,
+                    plan_digest,
+                    plan_msgpack,
+                    erased,
+                    mask,
+                    state,
+                    claim_epoch
+                ],
+            )
+            .unwrap();
+            db.execute_batch("PRAGMA ignore_check_constraints = OFF;")
                 .unwrap();
             let cancellation = Cancellation::default();
             db.pragma_update(None, "query_only", true).unwrap();
             assert_eq!(
                 sqlite(&db, &cancellation).is_ok(),
                 valid,
-                "SQLite {kind} {erased} {mask}"
+                "SQLite {kind} erased={erased} mask={mask} state={state}"
             );
             db.pragma_update(None, "query_only", false).unwrap();
             let row = [
@@ -533,9 +661,12 @@ mod tests {
                 Text("legacyItem01".into()),
                 Text(kind.into()),
                 wire.map_or(Null, |v| Bytes(v.to_vec())),
+                delegation.map_or(Null, |v| Bytes(v.to_vec())),
+                plan_digest.map_or(Null, |v| Bytes(v.to_vec())),
+                plan_msgpack.map_or(Null, |v| Bytes(v.to_vec())),
                 Int(i64::from(erased)),
                 Int(mask),
-                Text("succeeded".into()),
+                Text(state.into()),
                 Null,
                 Int(1),
                 Null,
@@ -547,7 +678,7 @@ mod tests {
                 Null,
                 Int(1),
                 Int(1),
-                Null,
+                claim_epoch.map_or(Null, Int),
             ];
             let checked = Relations(BTreeMap::new()).verify(&cancellation, |keys| {
                 if owners.len() > 1 && keys.bits < 2 {
@@ -559,23 +690,150 @@ mod tests {
                 }
                 keys.check_change("content_jobs", &row)
             });
-            assert_eq!(checked.is_ok(), valid, "spool {kind} {erased} {mask}");
+            assert_eq!(
+                checked.is_ok(),
+                valid,
+                "spool {kind} erased={erased} mask={mask} state={state}"
+            );
         };
+        let verify = |kind: &str,
+                      erased: bool,
+                      mask: i64,
+                      wire: Option<&[u8]>,
+                      delegation: Option<&[u8]>,
+                      owners: &[[&str; 4]],
+                      valid: bool| {
+            verify_full(
+                kind,
+                erased,
+                mask,
+                wire,
+                delegation,
+                None,
+                "succeeded",
+                None,
+                owners,
+                valid,
+            );
+        };
+        let del = Some(valid_delegation.as_slice());
         let input = json!({"kind":"import","data":{"artifact":"legacyUpload"}});
         let plain = encode_msgpack(&input).unwrap();
         let invalid_id = encode_msgpack(&json!({"kind":"import","data":{"artifact":"?"}})).unwrap();
-        verify("import", false, 0, Some(&plain), &[], true);
-        verify("import", false, 0, None, &[], false);
-        verify("import", false, 0, Some(&[0xc1]), &[], false);
-        verify("import", false, 0, Some(&invalid_id), &[], false);
-        verify("import", true, 0, None, &[], false);
-        verify("backup", true, 0, None, &[], true);
-        verify("reindex", true, 0, None, &[], true);
-        verify("export", false, ALL, Some(&plain), &[], false);
-        verify("export", false, ALL, None, &[], false);
-        verify("export", true, 0, None, &[], false);
-        verify("export", true, USER, None, &[], false);
-        verify("export", true, ENCRYPTED, None, &[], true);
+        verify("import", false, 0, Some(&plain), del, &[], true);
+        verify("import", false, 0, Some(&plain), None, &[], false);
+        verify("import", false, 0, None, del, &[], false);
+        verify("import", false, 0, Some(&[0xc1]), del, &[], false);
+        verify("import", false, 0, Some(&invalid_id), del, &[], false);
+        verify("import", true, 0, None, None, &[], false);
+        verify("backup", true, 0, None, None, &[], true);
+        verify("backup", true, 0, None, del, &[], false);
+        verify("reindex", true, 0, None, None, &[], true);
+        verify("export", false, ALL, Some(&plain), del, &[], false);
+        verify("export", false, ALL, None, del, &[], false);
+        verify("export", true, 0, None, None, &[], false);
+        verify("export", true, USER, None, None, &[], false);
+        verify("export", true, ENCRYPTED, None, None, &[], true);
+        verify("export", true, ENCRYPTED, None, del, &[], false);
+
+        // claim_space_epoch must be present iff state == 'running'.
+        verify_full(
+            "import",
+            false,
+            0,
+            Some(&plain),
+            del,
+            None,
+            "running",
+            Some(1),
+            &[],
+            true,
+        );
+        verify_full(
+            "import",
+            false,
+            0,
+            Some(&plain),
+            del,
+            None,
+            "running",
+            None,
+            &[],
+            false,
+        );
+        verify_full(
+            "import",
+            false,
+            0,
+            Some(&plain),
+            del,
+            None,
+            "succeeded",
+            Some(1),
+            &[],
+            false,
+        );
+
+        // PinnedImportPlan must match import_plan_digest and only appear on import jobs.
+        let plan_digest = ContentDigest::from_bytes([7; 32]);
+        let pinned = PinnedImportPlan {
+            source: ArtifactId::from_bytes([1; 16]),
+            source_digest: ContentDigest::from_bytes([2; 32]),
+            object: ArchiveObject {
+                id: ArtifactId::from_bytes([3; 16]),
+                kind: ArchiveObjectKind::ImportPlan,
+                installation: InstallationId::from_bytes([4; 16]),
+                scope: HistoryScope {
+                    space_id: SpaceId::from_bytes([5; 16]),
+                    incarnation: HistoryIncarnation::from_bytes([6; 16]),
+                },
+                namespace: ContentDigest::from_bytes([8; 32]),
+                bytes: 64,
+                digest: plan_digest,
+                segments: Vec::new(),
+            },
+            entries: 3,
+        };
+        let pinned_bytes = encode_msgpack(&pinned).unwrap();
+        verify_full(
+            "import",
+            false,
+            0,
+            Some(&plain),
+            del,
+            Some((plan_digest.as_bytes(), &pinned_bytes)),
+            "running",
+            Some(1),
+            &[],
+            true,
+        );
+        verify_full(
+            "import",
+            false,
+            0,
+            Some(&plain),
+            del,
+            Some((&[9; 32], &pinned_bytes)),
+            "running",
+            Some(1),
+            &[],
+            false,
+        );
+        verify_full(
+            "backup",
+            true,
+            0,
+            None,
+            None,
+            Some((plan_digest.as_bytes(), &pinned_bytes)),
+            "succeeded",
+            None,
+            &[],
+            false,
+        );
+
+        db.execute_batch("PRAGMA ignore_check_constraints = ON;")
+            .unwrap();
         db.execute("UPDATE content_jobs SET required_classes_mask=2.5", [])
             .unwrap();
         assert!(sqlite(&db, &Cancellation::default()).is_err());
@@ -585,45 +843,40 @@ mod tests {
         )
         .unwrap();
         assert!(sqlite(&db, &Cancellation::default()).is_err());
-        verify("export", true, ENCRYPTED, Some(&[]), &[], false);
+        db.execute_batch("PRAGMA ignore_check_constraints = OFF;")
+            .unwrap();
+        verify("export", true, ENCRYPTED, Some(&[]), None, &[], false);
 
-        let delegate = |input: serde_json::Value| {
-            let mut delegated = b"NJ2\0".to_vec();
-            delegated.extend(encode_msgpack(&json!({
-                "input": input,
-                "delegation": {
-                    "scope": {"space_id":"legacySp0001","incarnation":HistoryIncarnation::from_bytes([0;16])},
-                    "principal":"legacyUser01","grant":"legacyGrnt01","role":"Owner",
-                    "credential":{"kind":"trusted_none"},"read_classes":DocClass::all(),"write_classes":[]
-                }
-            })).unwrap());
-            delegated
-        };
-        let mut delegated = delegate(input);
-        verify("import", false, 0, Some(&delegated), &[], true);
-        delegated.pop();
-        verify("import", false, 0, Some(&delegated), &[], false);
+        let mut bad_delegation = valid_delegation.clone();
+        bad_delegation.pop();
+        verify(
+            "import",
+            false,
+            0,
+            Some(&plain),
+            Some(&bad_delegation),
+            &[],
+            false,
+        );
 
         for encrypted in [false, true] {
             let whole = json!({"kind":"export_space","data":{"encrypted":encrypted}});
-            for wire in [encode_msgpack(&whole).unwrap(), delegate(whole)] {
-                verify("export", false, ALL, Some(&wire), &[], true);
-                verify("export", false, 0, Some(&wire), &[], false);
-                verify("export", false, ALL ^ USER, Some(&wire), &[], false);
-            }
+            let wire = encode_msgpack(&whole).unwrap();
+            verify("export", false, ALL, Some(&wire), del, &[], true);
+            verify("export", false, 0, Some(&wire), del, &[], false);
+            verify("export", false, ALL ^ USER, Some(&wire), del, &[], false);
             let empty = encode_msgpack(
                 &json!({"kind":"export","data":{"notes":[], "encrypted":encrypted}}),
             )
             .unwrap();
-            verify("export", false, 0, Some(&empty), &[], !encrypted);
-            verify("export", false, USER, Some(&empty), &[], !encrypted);
-            verify("export", false, ENCRYPTED, Some(&empty), &[], true);
+            verify("export", false, 0, Some(&empty), del, &[], !encrypted);
+            verify("export", false, USER, Some(&empty), del, &[], !encrypted);
+            verify("export", false, ENCRYPTED, Some(&empty), del, &[], true);
         }
         let selected = json!({"kind":"export","data":{
             "notes":["legacyNote01","legacyNote02","legacyNote01"], "encrypted":false
         }});
-        let plain = encode_msgpack(&selected).unwrap();
-        let delegated = delegate(selected.clone());
+        let wire = encode_msgpack(&selected).unwrap();
         let first = [
             "legacySp0001",
             "content_job",
@@ -636,47 +889,77 @@ mod tests {
             "legacyItem01",
             "legacyNote02",
         ];
-        for wire in [&plain, &delegated] {
-            verify("export", false, USER, Some(wire), &[first, second], true);
-            verify("export", false, 0, Some(wire), &[first, second], false);
-            verify("export", false, USER, Some(wire), &[first], false);
-            for (index, wrong) in [
-                (0, "legacySp0002"),
-                (1, "change_payload"),
-                (2, "legacyItem02"),
-            ] {
-                let mut other = second;
-                other[index] = wrong;
-                verify("export", false, USER, Some(wire), &[first, other], false);
-            }
-        }
-        let mut encrypted = selected;
-        encrypted["data"]["encrypted"] = json!(true);
-        for wire in [encode_msgpack(&encrypted).unwrap(), delegate(encrypted)] {
-            verify("export", false, USER, Some(&wire), &[first, second], false);
+        verify(
+            "export",
+            false,
+            USER,
+            Some(&wire),
+            del,
+            &[first, second],
+            true,
+        );
+        verify(
+            "export",
+            false,
+            0,
+            Some(&wire),
+            del,
+            &[first, second],
+            false,
+        );
+        verify("export", false, USER, Some(&wire), del, &[first], false);
+        for (index, wrong) in [
+            (0, "legacySp0002"),
+            (1, "change_payload"),
+            (2, "legacyItem02"),
+        ] {
+            let mut other = second;
+            other[index] = wrong;
             verify(
                 "export",
                 false,
-                USER | ENCRYPTED,
+                USER,
                 Some(&wire),
-                &[first, second],
-                true,
+                del,
+                &[first, other],
+                false,
             );
         }
+        let mut encrypted = selected;
+        encrypted["data"]["encrypted"] = json!(true);
+        let encrypted_wire = encode_msgpack(&encrypted).unwrap();
+        verify(
+            "export",
+            false,
+            USER,
+            Some(&encrypted_wire),
+            del,
+            &[first, second],
+            false,
+        );
+        verify(
+            "export",
+            false,
+            USER | ENCRYPTED,
+            Some(&encrypted_wire),
+            del,
+            &[first, second],
+            true,
+        );
         // A purge removes the triggering owner. Other links can remain.
-        verify("export", true, USER | ENCRYPTED, None, &[first], true);
+        verify("export", true, USER | ENCRYPTED, None, None, &[first], true);
 
-        // A valid historical selection can contain more nodes than a revision.
+        // Oversized payloads (> 4 MiB) are rejected unconditionally under clean-slate v1.
         #[derive(serde::Serialize)]
         #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
-        enum LegacyJob {
+        enum LargeJob {
             Export {
                 notes: Vec<&'static str>,
                 encrypted: bool,
             },
         }
         let selection = |len| {
-            encode_msgpack(&LegacyJob::Export {
+            encode_msgpack(&LargeJob::Export {
                 notes: vec!["legacyNote01"; len],
                 encrypted: false,
             })
@@ -685,12 +968,20 @@ mod tests {
         let count = MAX_MSGPACK_DECODE_BYTES / 13;
         let large = selection(count - 10);
         assert!(large.len() <= MAX_MSGPACK_DECODE_BYTES);
-        verify("export", false, USER, Some(&large), &[first], true);
+        verify("export", false, USER, Some(&large), del, &[first], true);
         let oversized = selection(count);
-        assert!(oversized.len() > MAX_JOB_WIRE_BYTES);
-        verify("export", false, 0, Some(&oversized), &[], true);
-        verify("export", true, ENCRYPTED, Some(&oversized), &[], false);
-        verify("import", false, 0, Some(&oversized), &[], false);
+        assert!(oversized.len() > MAX_MSGPACK_DECODE_BYTES);
+        verify(
+            "export",
+            false,
+            USER,
+            Some(&oversized),
+            del,
+            &[first],
+            false,
+        );
+        verify("export", false, 0, Some(&oversized), del, &[], false);
+        verify("import", false, 0, Some(&oversized), del, &[], false);
     }
 
     #[test]

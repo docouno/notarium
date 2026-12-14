@@ -30,7 +30,6 @@ use notarium_core::{
 };
 use std::{
     collections::BTreeMap,
-    fs::File,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -92,7 +91,6 @@ pub struct ControlBackup {
     config: BackupConfig,
     metrics: Arc<Mutex<Option<BackupMetrics>>>,
     pub(crate) admission: Arc<Semaphore>,
-    artifact_io: Arc<Semaphore>,
 }
 impl ControlBackup {
     pub fn new(
@@ -116,7 +114,6 @@ impl ControlBackup {
             config,
             metrics: Arc::new(Mutex::new(None)),
             admission: Arc::new(Semaphore::new(1)),
-            artifact_io: Arc::new(Semaphore::new(4)),
         })
     }
     pub fn default_budget(&self) -> BackupBudget {
@@ -149,39 +146,6 @@ impl ControlBackup {
             _ => return Err(invalid(ValidationReason::ScopeMismatch)),
         }
         Ok(budget)
-    }
-    /// Resolve only a participant-owned immutable artifact and verify its complete
-    /// file digest. Packaging and upload consume this file without a database cut.
-    pub async fn open_artifact(
-        &self,
-        ctx: MaintenanceContext,
-        artifact: ArtifactId,
-    ) -> Result<(BackupSpool, File), PortError> {
-        ctx.authority.require(ServicePurpose::Backup)?;
-        let operation = OperationBudget::new(ctx.budget);
-        operation.check(CommitEffect::NotCommitted)?;
-        let permit =
-            self.artifact_io
-                .clone()
-                .try_acquire_owned()
-                .map_err(|_| DomainError::RateLimited {
-                    retry_after_ms: 1000,
-                    budget: BudgetKind::Concurrency,
-                })?;
-        let data = self.data.clone();
-        let budget = operation.clone();
-        let worker = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            artifacts::open_completed(&data, &artifact, || {
-                budget.check(CommitEffect::NotCommitted)
-            })
-        });
-        operation
-            .run(
-                async { worker.await.map_err(|_| failure())? },
-                CommitEffect::NotCommitted,
-            )
-            .await
     }
 }
 struct Preparing {

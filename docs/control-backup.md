@@ -14,8 +14,9 @@ registrations before serving restored state.
 ## Snapshot protocol
 
 1. `prepare` admits one active control backup per `ControlBackup` instance. It
-   opens the staging files, takes the artifact recovery lock and validates the
-   key canaries. SQLite attempts a best-effort WAL truncating checkpoint.
+   opens the private temporary spool directory, cleans up abandoned `.pending`
+   markers under the stable owner lock, and validates the key canaries. SQLite
+   attempts a best-effort WAL truncating checkpoint.
    PostgreSQL executes the witness query once in autocommit on its dedicated
    connection to warm the plan, then starts a read-only repeatable-read
    transaction. The transaction takes its snapshot on the query in `open_cut`.
@@ -42,9 +43,10 @@ registrations before serving restored state.
    The worker owns the source transaction and the unlocked private socket until
    cleanup. SQLite retains its read transaction on the same native connection.
    Later commits cannot change the cut.
-6. `spool` produces a complete local artifact, checks it, fsyncs it and computes a
-   streaming BLAKE3 digest before releasing the source. `close` waits for actual
-   local resource cleanup. Packaging and upload do not retain a database snapshot.
+6. `spool` produces a complete private temporary spool (`TemporaryBackupSpool`),
+   checks it, fsyncs it and computes a streaming BLAKE3 digest before releasing
+   the source. `TemporaryBackupSpool::close` awaits actual local resource
+   cleanup. Packaging and upload do not retain a database snapshot.
 
 The coordinator obtains control then canonical write gates in a fixed order and
 keeps both paused until both snapshots are pinned. A control-only snapshot does
@@ -92,30 +94,23 @@ Raw key files, their pointer file and plaintext credentials are excluded from
 database artifacts. Encrypted database values and canaries are included; recovery
 requires separately retained key files.
 
-## Artifacts and stream format
+## Temporary spools and stream format
 
-Artifacts live under `<DataRoot>/staging/artifacts/control/`. Participant directories
-are private, files are created exclusively with owner-only permissions, and
-regular-file reads and metadata have explicit bounds. The stable owner lock is
-never unlinked. Recovery locks each `.pending` marker and checks that its name
-still identifies the same file. An interrupted marker write permits removal of
-the marker alone. A complete marker authorizes cleanup of that artifact's
-incomplete files. For permanent artifacts the worker syncs the receipt under
-a temporary name and publishes `.ready` with an exclusive hard link.
-A valid `.ready` takes precedence over a leftover pending marker. A damaged
-receipt stops recovery and preserves the files for inspection.
-Identifier collisions fail without taking ownership of existing files.
+Private working spools live under `<DataRoot>/staging/artifacts/control/`.
+Participant directories are private, files are created exclusively with
+owner-only permissions, and regular-file reads and metadata have explicit
+bounds. The stable owner lock is never unlinked. Recovery locks each `.pending`
+marker and checks that its name still identifies the same file. An interrupted
+marker write permits removal of the marker alone. A complete marker authorizes
+cleanup of that spool's incomplete or abandoned files. Identifier collisions
+fail without taking ownership of existing files.
 
-`BackupSpool` identifies the artifact by typed ID, kind, byte count, witness and
-complete-file digest. `open_artifact` resolves only this owned namespace, verifies
-the complete digest and returns a file positioned at the start. Callers cannot
-supply arbitrary paths. The packaging consumer owns accepted artifacts and their
-eventual retention/deletion policy.
-
-The paired backup coordinator uses private working spools. Each reader keeps
-a lease on the file after the database worker finishes. The last reader
-releases the file, and the pending marker lets recovery remove it after a
-process exits with readers still active.
+`TemporaryBackupSpool` carries typed metadata (`BackupSpool`: ID, kind, byte
+count, witness and complete-file digest) alongside a private lease on the file
+after the database worker finishes. Readers open descriptors strictly through
+the handle without supplying arbitrary paths. Dropping or calling `close`
+releases the file once the last reader exits, and the `.pending` marker lets
+recovery remove abandoned spools after an unclean process exit.
 
 `SqliteSnapshotV1` is a standalone SQLite database produced with the safe native
 backup API in bounded page steps. Destination close and integrity checking occur

@@ -94,9 +94,8 @@ async fn materialize_child_first_folders_and_recover_an_active_room() {
         pause.resume().await.unwrap();
         let artifact = cut.spool(budget, Cancellation::default()).await.unwrap();
         cut.close().await.unwrap();
-        let record = store.get_backup_artifact(&artifact.artifact).await.unwrap();
         if let Some((fixtures, _)) = &case.pg_cleanup {
-            let mut invalid = decode_postgres_spool_v1(&record.artifact_path).unwrap();
+            let mut invalid = decode_postgres_spool_v1(artifact.path()).unwrap();
             let folders = invalid
                 .tables
                 .iter_mut()
@@ -141,8 +140,10 @@ async fn materialize_child_first_folders_and_recover_an_active_room() {
         }
         let root = TempDataRoot::new("restore-active-child-first");
         let cfg = case
-            .restored_config(&record.artifact_path, &root.data_root())
+            .restored_config(artifact.path(), &root.data_root())
             .await;
+        let cut_after = artifact.receipt().witness.histories[0].after;
+        artifact.close().await.unwrap();
         hold.release().await.unwrap();
         drop(prepared);
         let (target, runtime) = CanonicalRuntime::open(cfg.clone()).await.unwrap();
@@ -159,7 +160,7 @@ async fn materialize_child_first_folders_and_recover_an_active_room() {
                 maintenance_ctx(ServicePurpose::Restore),
                 vec![ChangeCursor {
                     scope: scope.clone(),
-                    after: artifact.witness.histories[0].after,
+                    after: cut_after,
                 }],
             )
             .await

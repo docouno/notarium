@@ -10,7 +10,9 @@ use job IDs and artifact IDs without exposing storage paths or object keys.
 Only direct human sessions with Space-wide write access can admit archive jobs.
 Staging checks that authority before reading the first byte. Use
 `ArchiveJobs::stage_import` to seal an upload, then `ArchiveJobs::enqueue`
-to submit the returned artifact. Upload and enqueue each use one caller deadline
+(or `ContentJobPort::create_job` on `ArchiveJobs`, which routes archive job
+kinds through `enqueue` and delegates reads and cancellation to
+`CanonicalStore`) to submit the returned artifact. Upload and enqueue each use one caller deadline
 across authority checks, storage and canonical admission. The writer checks
 the caller's session again before sealing the upload, admitting a job or
 returning a previous admission. Refreshing access preserves the execution
@@ -21,11 +23,9 @@ registration. The writer checks for cancellation before admission and between
 pages of note ownership records, including on replay.
 Each `ArchiveJobs` instance admits two concurrent uploads. Further uploads receive
 `BudgetExceeded` before allocating scratch space. Enqueue accepts an explicit
-note selection or a whole-Space export. A job's encoded input,
-including its delegation, must fit within 4 MiB. Enqueue returns `BudgetExceeded`
-before creating a job when the input exceeds this limit. A worker marks an
-oversized export left by an earlier writer as failed and continues processing
-the queue. The worker revalidates the submitting credential and Space grant at
+note selection or a whole-Space export. A job's encoded input and delegation
+each fit within 4 MiB. Enqueue returns `BudgetExceeded`
+before creating a job when an input exceeds this limit. The worker revalidates the submitting credential and Space grant at
 claim and during execution. The default runner admits one import and one export
 on its own runtime with a bounded blocking pool. The pool leaves one slot
 available for supporting operations such as DNS while ZIP workers are busy.
@@ -55,11 +55,12 @@ If a membership change affects another user, a fresh claim can finish the job
 from its durable progress. A denied registration fails the job. Shut down
 the runner by cancelling its token and awaiting it.
 
-Import validates ZIP layout, portable paths, size and compression limits, and
+Import validates ZIP layout (Stored, Deflate and Zstd method 93 with a bounded
+window log of at most 23), portable paths, size and compression limits, and
 carrier syntax before writing notes or folders. The expansion ratio uses the
 full compressed byte range occupied by each ZIP entry, including any bytes
-after the end of its deflate stream. The reader also checks the actual output
-length and CRC and enforces independent per-carrier and total output limits.
+after the end of its compressed stream. The reader also checks the actual output
+length and CRC-32 and enforces independent per-carrier and total output limits.
 The importer accepts ordinary and encrypted notes. Encrypted notes occupy
 their paths but cannot be link targets by name. Preflight rejects reserved
 folder pages (`index.md`), structural `.abilities/` directories and Skill carriers.
@@ -78,7 +79,8 @@ The SQLite plan file has a 12 GiB page budget throughout preflight. Exceeding
 it returns `BudgetExceeded` before any content is written.
 The importer seals the path and link plan and
 pins that plan to the job before its first content mutation. Successive
-leases use the plan's original IDs and committed ordinal. A concurrent write
+leases resume directly from the pinned plan without re-materializing the source
+ZIP, using the plan's original IDs and committed ordinal. A concurrent write
 that claims a planned path can cause a conflict after a valid prefix has been
 committed. A rejected preflight commits zero content items. An I/O failure
 while reading the staged ZIP leaves the source available for a retry.
@@ -168,19 +170,21 @@ The writer journals plan and export generations before storage writes. It
 retains the winning import plan across lease changes and retires abandoned
 generations in their own namespace.
 
-`ArchiveJobs::open_export` returns an authorized reader with a bounded
-`read_chunk` method. Its metadata includes content length and expiry. The reader
-loads the immutable segment descriptors and the job policy once at open. Each
-chunk checks the publication and job state. For selected exports the reader
-reuses document classes and active ancestry while the history, privacy generation
-and Space sequence match. SQLite resolves changed selections through covering
-indexes. The caller and original exporter both need current access. An
-encrypted export requires ciphertext access even if every selected note is
-ordinary. Reading a private chat carries its content and cross-Space taint
-into the reader's branch. Both
-credentials share one revocation registration. At handoff inside the canonical
-privacy fence, the reader checks that registration, then compares the earliest
-credential expiry with the Control clock.
+`ArchiveJobs::open_export` returns an authorized reader with bounded
+`read_chunk` and `read_chunk_into` methods (capped at
+`ArchiveDownload::MAX_CHUNK_BYTES`, with `read_chunk_into` returning the exact
+number of bytes handed off). Its metadata includes content length and expiry.
+The reader loads the immutable segment descriptors and the job policy once at
+open and registers the caller and original exporter together in one shared
+revocation lease reused across chunks. Each chunk checks the publication and
+job state. For selected exports the reader reuses document classes and active
+ancestry while the history, privacy generation and Space sequence match. SQLite
+resolves changed selections through covering indexes. The caller and original
+exporter both need current access. An encrypted export requires ciphertext
+access even if every selected note is ordinary. Reading a private chat carries
+its content and cross-Space taint into the reader's branch. At handoff inside
+the canonical privacy fence, the reader checks that shared registration, then
+compares the earliest credential expiry with the Control clock.
 PostgreSQL write transactions use explicit `READ COMMITTED` isolation.
 The reader waits for the Space and revocation locks within its deadline.
 After acquiring the shared locks, the reader observes commits that
@@ -197,11 +201,11 @@ Local content job inputs, plans and outputs use the installation's private
 `staging/archives/` area. The runtime verifies that the local archive root
 is the same directory as the canonical data root. On Unix, opening an existing archive directory
 requires owner-only permissions. Cloud uses private, create-only object generations
-and saves exact S3 version IDs when versioning is enabled. After enabling
-versioning, reads and cleanup address older segments by the explicit S3 null
-version. A missing historical version during cleanup requires confirmation
-from a fresh listing. Cleanup of an unsealed upload must see its current
-retirement marker in a complete version listing before closing the journal.
+with unique per-attempt keys and saves exact non-null S3 version IDs when
+versioning is enabled. Bucket versioning mode is fixed for v1 (mid-flight mode
+drift fails closed). Because archive artifacts are ephemeral and addressed by
+unique attempt keys, cleanup deletes expired or abandoned objects directly
+without writing terminal retirement markers.
 Configure an archive bucket or prefix disjoint from content CAS.
 Each Cloud worker uses its own
 local scratch directory. No client supplies bucket names or object keys.
@@ -255,14 +259,14 @@ retries the recorded deletion with backoff.
   `db/control`, `db/canonical`,
   `cas/index` and `cas/data`. Keep the external keyring separately. The archive
   contains encrypted canary witnesses and credential envelopes. Before publishing,
-  backup checks Control creation receipts against the captured canonical
-  histories. After writers resume, backup checks the SQLite catalogs,
-  epochs and foreign keys on both copies. It verifies that retained CAS
-  counts match actual owners and that the decoded
-  CAS fits the verifier's total size budget. Control snapshots preserve the
-  Control schema's index-key budget. Canonical snapshots verify logical
-  constraints, and PostgreSQL enforces physical index limits on the hidden
-  restore target before publication.
+  online backup checks Control creation receipts against the captured canonical
+  histories, validates the backup witnesses, schema checksums, SQLite integrity
+  and foreign keys, and verifies that retained CAS counts match actual owners
+  and that the decoded CAS fits the verifier's total size budget. Full offline
+  domain-invariant verification runs in `run_fsck` and pre-restore without
+  holding live backup resources. Control snapshots preserve the Control
+  schema's index-key budget, and PostgreSQL enforces physical index limits on
+  the hidden restore target before publication.
 - `run_fsck` accepts a live installation or an owned, immutable `Read + Seek +
   Send` archive source. A remote adapter must pin the object version before
   opening the source. Use `ArchiveInput::with_length` when the pinned version
@@ -298,11 +302,15 @@ retries the recorded deletion with backoff.
   last 4,096 entries of the current thread. For earlier links SQLite uses
   indexed lookups. PostgreSQL revisits the spool only for unfinished
   walks in a partition. Each pass finishes a walk or moves it back by at
-  least 4,096 entries. The verifier also checks
-  active room carriers and the owners of retained collaboration snapshots.
+  least 4,096 entries. The verifier also checks folder-tree acyclicity and
+  depth (`MAX_FOLDER_DEPTH`), root/project placement rules, bidirectional
+  folder-cover bindings, active and closed collaboration room carriers
+  (`user-doc`, non-purged, active-owner pairing and checkpoint lease/snapshot
+  bounds), chat proposals against their non-redacted tool/model entries and
+  Space cutoffs, and the owners of retained collaboration snapshots.
   An archive must leave room to advance active room leases and privacy
   generations on restore. Backup checks this requirement before publishing
-  the archive. A fenced room must have no live owner.
+  the archive. A fenced or closed room must have no live owner.
   A purged note cannot retain a
   content revision. Space field descriptors must decode and match both the
   canonical encoding and the stored fingerprint. Each schema must reference
@@ -318,19 +326,22 @@ retries the recorded deletion with backoff.
   export selection also needs a job owner. A purged job input must be NULL.
   The stored visibility mask must include the classes required by the
   recorded kind of export. In Control, every active non-instance Space
-  needs a member. A retained Space operation must agree with the Space kind
+  needs a member. Permanent Control tables (`space_admission`, `instance_space`
+  and `users.personal_space_id`) cross-check directly against Canonical Space
+  histories and kinds independently of whether `control_operations` rows have
+  expired. A retained Space operation must also agree with the Space kind
   and personal owner in both databases. The Instance Space can have at most
   one retained creation receipt. The verifier matches retained commands
   to the corresponding operation and checks their replay data. A command
   can expire before its operation. Both storage profiles use the Control
   record decoder and check schedule slots, attachment scope and telemetry
   ownership before installation.
-  Before decoding, both backends limit ordinary revision metadata to 131,072
+  Before decoding, both backends enforce the uniform 4 MiB MessagePack limit
+  (including note titles bounded by `MAX_NOTE_TITLE_BYTES`), 131,072
   MessagePack nodes and 144 nested containers. Map keys and values count
   separately. In a tagged note, generated entries for missing fields and
   copies of the same invalid-header diagnostic can use a separate allowance
-  bounded by the 4 MiB field descriptor. Historical note titles can exceed
-  the 4 MiB scalar limit within the 32 MiB materialized value limit.
+  bounded by the 4 MiB field descriptor.
   SQLite verification reads the stored database slices through a
   read-only range VFS in a separate process. The default worker caps SQLite's
   native heap at 80 MiB and reports the measured native high-water mark.
@@ -362,9 +373,7 @@ retries the recorded deletion with backoff.
 Paired backup and live verification use private temporary database spools. The
 coordinator releases them when their last reader finishes, including cancelled
 and failed operations. An abandoned pending marker lets each participant
-recover its own spool after a process exits. If another process holds the
-Canonical spool identity lock, preparation returns a retryable error.
-Packing uses a private, installation-specific work directory beside the destination.
+recover its own spool after a process exits. Packing uses a private, installation-specific work directory beside the destination.
 A subsequent backup to the same parent reclaims marked packing attempts whose
 owner has exited. On Unix the published ZIP is created with mode `0600`.
 The paired archive format supports up to 65,536 Spaces within the configured
@@ -441,10 +450,10 @@ verification and restore on both storage profiles. The large linked-note
 workload is available as an opt-in test in `notarium-jobs`.
 
 The maintenance integration test can run the full paired backup under
-foreground note and chat writes with `NOTARIUM_PAIRED_ARCHIVE_CAPTURES=1000`.
-Each capture runs alongside four note/chat write pairs, spaced at 10 ms and
-rotated across the participating Spaces.
-It reports the wait before pausing, confirmed pause, pause including drain, and
+continuous concurrent Control and Canonical foreground writes with
+`NOTARIUM_PAIRED_ARCHIVE_CAPTURES=1000`.
+It reports the wait before pausing, confirmed pause, pause including drain,
+overlapping Control/Canonical commit counts, and
 complete backup latency for 1 and 64 Spaces. The confirmed timer starts when
 Control acknowledges its safe point. The inclusive pause timer starts with the
 first pause request. Both stop after the two resume acknowledgements. Select

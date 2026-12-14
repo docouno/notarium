@@ -137,10 +137,12 @@ impl PostgresCut {
     pub(crate) async fn pause(&mut self, session: &Session) -> Result<(), PortError> {
         session.check()?;
         let connection = self.lock.as_mut().ok_or_else(failure)?;
-        // Cleanup issues UNLOCK if the lock could have reached the server,
-        // including when the caller timed out before receiving the reply.
+        // Mark locked before sending LOCK_SQL so cleanup knows the lock may
+        // have reached the server. If LOCK_SQL is interrupted or errors, drop
+        // the dirty socket immediately instead of waiting CLEANUP_GRACE on
+        // UNLOCK_SQL against a busy connection.
         self.locked = true;
-        session
+        let acquired = session
             .operation
             .run(
                 async {
@@ -153,7 +155,12 @@ impl PostgresCut {
                 },
                 CommitEffect::NotCommitted,
             )
-            .await?;
+            .await;
+        if let Err(error) = acquired {
+            drop(self.lock.take());
+            self.locked = false;
+            return Err(error);
+        }
         session.check()
     }
     pub(crate) async fn pin(
@@ -207,7 +214,9 @@ impl PostgresCut {
         Ok(expected.clone())
     }
     pub(crate) async fn unlock(&mut self) -> Result<(), PortError> {
-        let connection = self.lock.as_mut().ok_or_else(failure)?;
+        let Some(connection) = self.lock.as_mut() else {
+            return Err(failure());
+        };
         let unlocked = tokio::time::timeout(
             CLEANUP_GRACE,
             sqlx::query_scalar::<_, bool>(UNLOCK_SQL)
@@ -216,6 +225,11 @@ impl PostgresCut {
         )
         .await;
         if !matches!(unlocked, Ok(Ok(true))) {
+            // Drop the stalled or failed lock socket immediately so PostgreSQL
+            // tears down the backend and releases the session lock, and cleanup()
+            // does not spend a second CLEANUP_GRACE retrying UNLOCK_SQL on it.
+            drop(self.lock.take());
+            self.locked = false;
             return Err(failure());
         }
         self.locked = false;

@@ -3,7 +3,7 @@ use notarium_canonical::{
     ArchiveJobClass,
     peers::archive_import::{ArchiveCommitAuthority, ArchiveObjectKind},
 };
-use notarium_core::ports::RevocationLease;
+use notarium_core::ports::{ArchiveRevocationLease, RevocationLease};
 use std::sync::{Mutex, atomic::AtomicUsize, mpsc};
 use tokio::sync::Notify;
 
@@ -31,6 +31,12 @@ impl RevocationLease for HoldFinalCheck {
     }
 }
 
+impl ArchiveRevocationLease for HoldFinalCheck {
+    fn revalidate_archive(&self) -> PortFuture<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
 /// Simulates a remote logout whose notification has not reached this worker.
 struct PendingRevocation;
 
@@ -38,7 +44,9 @@ impl RevocationLease for PendingRevocation {
     fn check(&self) -> Result<(), PortError> {
         Ok(())
     }
+}
 
+impl ArchiveRevocationLease for PendingRevocation {
     fn revalidate_archive(&self) -> PortFuture<'_, ()> {
         Box::pin(async { Err(DomainError::AccessDenied.into()) })
     }
@@ -49,6 +57,12 @@ struct LiveRegistration;
 impl RevocationLease for LiveRegistration {
     fn check(&self) -> Result<(), PortError> {
         Ok(())
+    }
+}
+
+impl ArchiveRevocationLease for LiveRegistration {
+    fn revalidate_archive(&self) -> PortFuture<'_, ()> {
+        Box::pin(async { Ok(()) })
     }
 }
 
@@ -126,13 +140,14 @@ async fn pg_note_save_survives_concurrent_export_hold_release() {
             .unwrap();
     }
     store
-        .create_job(
-            ctx(),
+        .create_archive_job(
+            with_archive_credential(ctx()),
             next_mutation(
                 &scope,
                 &owner,
                 ContentJobKind::ExportSpace { encrypted: false },
             ),
+            Box::new(LiveRegistration),
         )
         .await
         .unwrap();
@@ -355,13 +370,14 @@ async fn archive_cleanup_preserves_a_renewed_upload_and_reclaims_its_neighbor() 
             let (owner, scope) = archive_space(&store, seed).await;
             let ctx = owner_ctx(&scope, owner.clone());
             store
-                .create_job(
-                    ctx.clone(),
+                .create_archive_job(
+                    with_archive_credential(ctx.clone()),
                     next_mutation(
                         &scope,
                         &owner,
                         ContentJobKind::ExportSpace { encrypted: false },
                     ),
+                    Box::new(LiveRegistration),
                 )
                 .await
                 .unwrap();
@@ -598,13 +614,14 @@ async fn archive_commit_rechecks_the_original_lease_at_admission() {
 
         let enqueue = async || {
             store
-                .create_job(
-                    ctx(),
+                .create_archive_job(
+                    with_archive_credential(ctx()),
                     next_mutation(
                         &scope,
                         &owner,
                         ContentJobKind::ExportSpace { encrypted: false },
                     ),
+                    Box::new(LiveRegistration),
                 )
                 .await
                 .unwrap()
@@ -950,13 +967,14 @@ async fn archive_cleanup_continues_across_unreadable_registry_keys() {
         let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
         let (owner, scope) = archive_space(&store, 239).await;
         let job = store
-            .create_job(
-                owner_ctx(&scope, owner.clone()),
+            .create_archive_job(
+                with_archive_credential(owner_ctx(&scope, owner.clone())),
                 next_mutation(
                     &scope,
                     &owner,
                     ContentJobKind::ExportSpace { encrypted: false },
                 ),
+                Box::new(LiveRegistration),
             )
             .await
             .unwrap()

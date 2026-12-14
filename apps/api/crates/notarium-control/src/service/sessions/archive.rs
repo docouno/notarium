@@ -74,7 +74,9 @@ impl RevocationLease for ArchiveLease {
         }
         Ok(())
     }
+}
 
+impl ArchiveRevocationLease for ArchiveLease {
     fn revalidate_archive(&self) -> PortFuture<'_, ()> {
         Box::pin(async move {
             if let Some(postgres) = &self.postgres {
@@ -92,11 +94,11 @@ impl ControlService {
         &self,
         budget: CallBudget,
         delegation: &JobDelegation,
-    ) -> Result<(SpaceContext, Box<dyn RevocationLease>), PortError> {
-        let (ctx, _, registration) = self
-            .register_archive_readers(budget, delegation, delegation)
+    ) -> Result<(SpaceContext, Box<dyn ArchiveRevocationLease>), PortError> {
+        let (caller, _, lease) = self
+            .register_archive_readers_boxed(budget, delegation, delegation)
             .await?;
-        Ok((ctx, registration))
+        Ok((caller, lease))
     }
 
     /// Register all selectors before releasing either credential's authority
@@ -106,7 +108,30 @@ impl ControlService {
         budget: CallBudget,
         caller: &JobDelegation,
         origin: &JobDelegation,
-    ) -> Result<(SpaceContext, Option<SpaceContext>, Box<dyn RevocationLease>), PortError> {
+    ) -> Result<RegisteredArchiveReaders, PortError> {
+        let (caller, origin, lease) = self
+            .register_archive_readers_boxed(budget, caller, origin)
+            .await?;
+        Ok(RegisteredArchiveReaders {
+            caller,
+            origin,
+            lease: Arc::from(lease),
+        })
+    }
+
+    async fn register_archive_readers_boxed(
+        &self,
+        budget: CallBudget,
+        caller: &JobDelegation,
+        origin: &JobDelegation,
+    ) -> Result<
+        (
+            SpaceContext,
+            Option<SpaceContext>,
+            Box<dyn ArchiveRevocationLease>,
+        ),
+        PortError,
+    > {
         if origin.principal() != caller.principal() || origin.scope() != caller.scope() {
             return Err(denied());
         }
@@ -159,7 +184,7 @@ impl ControlService {
                             budget.cancellation.clone(),
                         )
                         .await?;
-                    let lease: Box<dyn RevocationLease> = Box::new(ArchiveLease {
+                    let lease: Box<dyn ArchiveRevocationLease> = Box::new(ArchiveLease {
                         registry,
                         clock: self.clock.clone(),
                         expires_at_ms: expires,

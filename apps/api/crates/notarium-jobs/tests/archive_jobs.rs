@@ -1,8 +1,10 @@
+#![forbid(unsafe_code)]
+
 use std::{
     io::{Cursor, Read, Seek, SeekFrom, Write},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -59,21 +61,19 @@ struct HandoffProbe {
     request: RequestId,
     origin: RevocationSelector,
     expires: i64,
+    armed: Arc<AtomicBool>,
     registrations: Vec<Vec<VersionedSelector>>,
 }
 
 #[derive(Default)]
 struct TestLease {
-    expiry: Option<(Arc<TestClock>, i64)>,
-    admitted: AtomicBool,
+    expiry: Option<(Arc<TestClock>, i64, Arc<AtomicBool>)>,
 }
 
 impl RevocationLease for TestLease {
     fn check(&self) -> Result<(), PortError> {
-        // Control checks the registration after releasing its locks. Expire
-        // the earlier session on the next check, at the canonical handoff.
-        if let Some((clock, expires)) = &self.expiry
-            && self.admitted.swap(true, Ordering::SeqCst)
+        if let Some((clock, expires, armed)) = &self.expiry
+            && armed.load(Ordering::SeqCst)
         {
             clock.now.store(*expires, Ordering::SeqCst);
         }
@@ -81,19 +81,37 @@ impl RevocationLease for TestLease {
     }
 }
 
+impl ArchiveRevocationLease for TestLease {
+    fn revalidate_archive(&self) -> PortFuture<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
 struct WaitForArtifactExpiry {
     expires_at_ms: i64,
     checked: Arc<AtomicBool>,
+    calls: AtomicUsize,
 }
 
 impl RevocationLease for WaitForArtifactExpiry {
     fn check(&self) -> Result<(), PortError> {
+        // Skip the initial admission check inside `authorize_export_chunk` and
+        // wait out the artifact's expiry window at `handoff_export_chunk`.
+        if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            return Ok(());
+        }
         let remaining = self.expires_at_ms - codec::now_unix_ms()?;
         if remaining > 0 {
             std::thread::sleep(Duration::from_millis(remaining as u64 + 1));
         }
         self.checked.store(true, Ordering::SeqCst);
         Ok(())
+    }
+}
+
+impl ArchiveRevocationLease for WaitForArtifactExpiry {
+    fn revalidate_archive(&self) -> PortFuture<'_, ()> {
+        Box::pin(async { Ok(()) })
     }
 }
 
@@ -113,12 +131,11 @@ impl SessionRevocationPort for TestRegistry {
             .and_then(|probe| {
                 let origin_matches = selectors.iter().any(|entry| entry.selector == probe.origin);
                 probe.registrations.push(selectors);
-                origin_matches.then_some(probe.expires)
+                origin_matches.then(|| (probe.expires, probe.armed.clone()))
             });
         Box::pin(async move {
             Ok(Box::new(TestLease {
-                expiry: advance.map(|time| (self.clock.clone(), time)),
-                ..Default::default()
+                expiry: advance.map(|(time, armed)| (self.clock.clone(), time, armed)),
             }) as Box<dyn RevocationLease>)
         })
     }
@@ -708,19 +725,25 @@ async fn exercise_local_archive_worker(entries: usize) {
         let before_expiry = clock.now.load(Ordering::SeqCst);
         for (caller, origin, artifact) in [(&ctx, &later, &later_export), (&later, &ctx, id)] {
             let descriptor_before = store.export_descriptor_bytes_read_for_test();
-            let reader = jobs.open_export(caller.clone(), artifact).await.unwrap();
-            let admitted_bytes = store.export_descriptor_bytes_read_for_test();
-            assert_eq!(admitted_bytes - descriptor_before, encoded_len(artifact));
-            let call = budget();
+            let mut open_ctx = caller.clone();
+            open_ctx.budget = budget();
             let origin_grant = RevocationSelector::Grant(origin.auth().grant().clone());
-            // Advance Control's clock only in the lease covering the original
-            // exporter, after the registry has performed its synchronous work.
+            let armed = Arc::new(AtomicBool::new(false));
+            // `open_export` registers both caller and origin readers once for
+            // the lifetime of the download; arm expiry right before the chunk
+            // read so zero per-chunk Control registrations occur.
             *registry.handoff_probe.lock().unwrap() = Some(HandoffProbe {
-                request: call.request.clone(),
+                request: open_ctx.budget.request.clone(),
                 origin: origin_grant.clone(),
                 expires,
+                armed: armed.clone(),
                 registrations: Vec::new(),
             });
+            let reader = jobs.open_export(open_ctx, artifact).await.unwrap();
+            let admitted_bytes = store.export_descriptor_bytes_read_for_test();
+            assert_eq!(admitted_bytes - descriptor_before, encoded_len(artifact));
+            armed.store(true, Ordering::SeqCst);
+            let call = budget();
             let (out, mut recv) = tokio::sync::mpsc::channel(1);
             let chunk = reader
                 .read_chunk_into(call, 0, 1, out.reserve_owned().await.unwrap())
@@ -786,7 +809,11 @@ async fn exercise_local_archive_worker(entries: usize) {
         let wide = JobDelegation::capture(ctx.auth(), &scope).unwrap();
         let narrow = JobDelegation::capture(restricted.auth(), &scope).unwrap();
         for (caller, origin, caller_can_read) in [(&wide, &narrow, true), (&narrow, &wide, false)] {
-            let (current, source, _lease) = control_service
+            let RegisteredArchiveReaders {
+                caller: current,
+                origin: source,
+                ..
+            } = control_service
                 .register_archive_readers(budget(), caller, origin)
                 .await
                 .unwrap();
@@ -822,7 +849,7 @@ async fn exercise_local_archive_worker(entries: usize) {
     assert_eq!(direct.auth().taint().bits(), secret);
     assert_eq!(reader.auth().taint().bits(), 0);
     let (sender, mut chunks) = tokio::sync::mpsc::channel(1);
-    download
+    let delivered = download
         .read_chunk_into(
             budget(),
             metadata.bytes - 5,
@@ -831,6 +858,7 @@ async fn exercise_local_archive_worker(entries: usize) {
         )
         .await
         .unwrap();
+    assert_eq!(delivered, 5);
     let last = chunks.try_recv().unwrap();
     assert_eq!(reader.auth().taint().bits(), secret);
     assert_eq!(ctx.auth().taint().bits(), 0);
@@ -924,7 +952,12 @@ async fn exercise_local_archive_worker(entries: usize) {
             store
                 .authorize_export_chunk(
                     &publication,
-                    (other_session.clone(), None, Box::<TestLease>::default())
+                    &budget(),
+                    &RegisteredArchiveReaders {
+                        caller: other_session.clone(),
+                        origin: None,
+                        lease: Arc::new(TestLease::default()),
+                    },
                 )
                 .await
                 .is_err()
@@ -933,11 +966,12 @@ async fn exercise_local_archive_worker(entries: usize) {
             store
                 .authorize_export_chunk(
                     &publication,
-                    (
-                        other_session.clone(),
-                        Some(other_session.clone()),
-                        Box::<TestLease>::default()
-                    ),
+                    &budget(),
+                    &RegisteredArchiveReaders {
+                        caller: other_session.clone(),
+                        origin: Some(other_session.clone()),
+                        lease: Arc::new(TestLease::default()),
+                    },
                 )
                 .await
                 .is_err()
@@ -952,7 +986,12 @@ async fn exercise_local_archive_worker(entries: usize) {
                 store
                     .authorize_export_chunk(
                         &publication,
-                        (caller, Some(source), Box::<TestLease>::default()),
+                        &budget(),
+                        &RegisteredArchiveReaders {
+                            caller,
+                            origin: Some(source),
+                            lease: Arc::new(TestLease::default()),
+                        },
                     )
                     .await,
                 Err(PortError::Domain(DomainError::ResourceNotFound))
@@ -1049,14 +1088,16 @@ async fn exercise_local_archive_worker(entries: usize) {
         let permit = store
             .authorize_export_chunk(
                 &near_expiry,
-                (
-                    ctx.clone(),
-                    None,
-                    Box::new(WaitForArtifactExpiry {
+                &budget(),
+                &RegisteredArchiveReaders {
+                    caller: ctx.clone(),
+                    origin: None,
+                    lease: Arc::new(WaitForArtifactExpiry {
                         expires_at_ms,
                         checked: checked.clone(),
+                        calls: AtomicUsize::new(0),
                     }),
-                ),
+                },
             )
             .await
             .unwrap();
@@ -2466,4 +2507,855 @@ async fn seed_archive_sections(
         FinishChatRunOutcome::Cleared,
     );
     (thread, retained)
+}
+
+#[tokio::test]
+async fn content_job_port_shared_space_foreign_chats_and_chunked_streaming() {
+    use notarium_core::{
+        auth::SpaceKind, classes::DocClass, query::ReadRequest, receipt::AccountCommandIdentity,
+    };
+
+    let root = FixtureRoot(DataRoot::new(std::env::temp_dir().join(format!(
+        "notarium-archive-port-{}",
+        codec::new_prefixed_hex_id("jobs-").unwrap()
+    ))));
+    std::fs::create_dir_all(root.0.root().join("v1")).unwrap();
+    let installation = InstallationId::from_bytes([0x61; 16]);
+    let control = ControlStore::sqlite(&root.0).await.unwrap();
+    rusqlite::Connection::open(root.0.control()).unwrap().execute(
+        "INSERT INTO v1_storage_epoch(singleton, epoch_version, state, installation_id) VALUES(1,1,'ready',?1)",
+        [installation.as_str()],
+    ).unwrap();
+    let (store, runtime) = CanonicalRuntime::open(CanonicalConfig::local_default(
+        installation.clone(),
+        root.0.clone(),
+    ))
+    .await
+    .unwrap();
+    let password = codec::new_prefixed_hex_id("port-test-").unwrap();
+    let clock = Arc::new(TestClock {
+        now: AtomicI64::new(SystemClock.now_ms().unwrap()),
+        delay_once_ms: AtomicU64::new(0),
+    });
+    let registry = Arc::new(TestRegistry {
+        clock: clock.clone(),
+        handoff_probe: Mutex::new(None),
+    });
+    let control_service = Arc::new(
+        ControlService::open(
+            control.clone(),
+            Arc::new(store.clone()),
+            registry,
+            clock,
+            ControlConfig {
+                authentication: AuthenticationMode::Password,
+                resource_uri: "https://notarium.example/".into(),
+                max_auth_spaces: 10,
+                schedule_limits: notarium_core::ports::control::RunLimits::HARD_CEILING,
+            },
+            budget(),
+        )
+        .await
+        .unwrap(),
+    );
+    let bootstrap = control_service
+        .bootstrap(
+            EmptyRootAuthorization::from_classification(
+                installation.clone(),
+                EpochClassification {
+                    state: StorageEpochState::EmptyRoot,
+                    reason: EpochReason::ConfirmedEmpty,
+                },
+            )
+            .unwrap(),
+            budget(),
+            BootstrapAccount {
+                username: "owner".into(),
+                email: None,
+                display_name: "Owner".into(),
+                password: Some(SecretString::new(password)),
+            },
+        )
+        .await
+        .unwrap();
+    let session = bootstrap.session.unwrap();
+    let account = bootstrap.account;
+    let resolve_account = async || {
+        control_service
+            .resolve(PreAuthContext {
+                budget: budget(),
+                evidence: AuthEvidence::new(
+                    AuthEvidenceKind::Session,
+                    session.token.expose().into(),
+                )
+                .with_human_management()
+                .with_ability_write(),
+            })
+            .await
+            .unwrap()
+    };
+    let shared_id = SpaceId::from_bytes(codec::ordered_id_16().unwrap());
+    control_service
+        .create_space(
+            AccountContext::new(resolve_account().await, budget()),
+            AccountMutation {
+                identity: AccountCommandIdentity {
+                    actor: account.id.clone(),
+                    owner: account.id.clone(),
+                    key: CommandKey::from_bytes(codec::ordered_id_16().unwrap()),
+                    hash: ContentDigest::from_bytes([0; 32]),
+                    expected: account.revision,
+                },
+                input: CreateSpace {
+                    id: shared_id.clone(),
+                    kind: SpaceKind::Shared,
+                    name: "Shared Archive".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let shared_scope = store.read_space(&shared_id).await.unwrap().scope;
+    let owner_ctx =
+        SpaceContext::new(resolve_account().await, shared_scope.clone(), budget()).unwrap();
+
+    // Seed another member's private Personal chat inside the same Shared Space:
+    // ExportSpace by `owner` must succeed and omit the foreign personal chat.
+    let other_member = PrincipalId::from_bytes([0x62; 16]);
+    let other_grant = owner_ctx.auth().spaces()[&shared_id].clone();
+    let other_auth = EngineAuthContext::for_human(VerifiedHuman::attest(
+        other_member.clone(),
+        GrantId::from_bytes([0x63; 16]),
+        std::collections::BTreeMap::from([(shared_id.clone(), other_grant)]),
+        true,
+    ));
+    let other_ctx = SpaceContext::new(other_auth, shared_scope.clone(), budget()).unwrap();
+    let foreign_thread = ChatThreadId::from_bytes(codec::ordered_id_16().unwrap());
+    store
+        .create_chat(
+            other_ctx.clone(),
+            mutation(
+                &other_ctx,
+                CreateChat {
+                    thread: foreign_thread.clone(),
+                    kind: ChatThreadKind::Personal,
+                    owner: other_member.clone(),
+                    project_folder: None,
+                    title: "Foreign Secret Chat".into(),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    store
+        .append_chat(
+            other_ctx.clone(),
+            mutation(
+                &other_ctx,
+                AppendChat {
+                    thread: foreign_thread.clone(),
+                    parent: ThreadEntrySeq::ZERO,
+                    kind: ChatEntryKind::Human,
+                    body: ChatInputBody::Text("private foreign body".into()),
+                    tool_calls: Vec::new(),
+                    compacts_through: None,
+                    egress_delta: None,
+                    interruption: None,
+                    proposed_diff: None,
+                    proposed_effect: None,
+                    referenced_notes: Vec::new(),
+                    tainted: false,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let own_thread = ChatThreadId::from_bytes(codec::ordered_id_16().unwrap());
+    store
+        .create_chat(
+            owner_ctx.clone(),
+            mutation(
+                &owner_ctx,
+                CreateChat {
+                    thread: own_thread.clone(),
+                    kind: ChatThreadKind::Personal,
+                    owner: account.id.clone(),
+                    project_folder: None,
+                    title: "Owner Chat".into(),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    store
+        .append_chat(
+            owner_ctx.clone(),
+            mutation(
+                &owner_ctx,
+                AppendChat {
+                    thread: own_thread.clone(),
+                    parent: ThreadEntrySeq::ZERO,
+                    kind: ChatEntryKind::Human,
+                    body: ChatInputBody::Text("owner message".into()),
+                    tool_calls: Vec::new(),
+                    compacts_through: None,
+                    egress_delta: None,
+                    interruption: None,
+                    proposed_diff: None,
+                    proposed_effect: None,
+                    referenced_notes: Vec::new(),
+                    tainted: false,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+
+    // Seed incompressible notes totaling > 4.5 MiB so the exported ZIP crosses
+    // the 4 MiB storage segment boundary.
+    let mut rng = 0x9e37_79b9_7f4a_7c15_u64;
+    let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    for idx in 0..7_usize {
+        let mut body = String::with_capacity(960 * 1024 + 32);
+        body.push_str(&format!("# Segment {idx}\n\n"));
+        for _ in 0..(960 * 1024) {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            body.push(alphabet[(rng as usize) & 63] as char);
+        }
+        store
+            .create_note(
+                owner_ctx.clone(),
+                mutation(
+                    &owner_ctx,
+                    CreateNote {
+                        folder_page: false,
+                        note: NoteId::from_bytes(codec::ordered_id_16().unwrap()),
+                        parent: None,
+                        slug: format!("segment-{idx}"),
+                        class: DocClass::UserDoc,
+                        carrier: body,
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+    }
+
+    let storage = ArchiveStorage::local(&root.0, installation).unwrap();
+    let jobs = Arc::new(
+        ArchiveJobs::new(
+            store.clone(),
+            control_service.clone(),
+            storage,
+            ImportLimits::default(),
+        )
+        .unwrap(),
+    );
+    let port: &dyn ContentJobPort = jobs.as_ref();
+
+    // Submit & cancel an export job through ContentJobPort before starting workers.
+    let cancelled = port
+        .create_job(
+            owner_ctx.clone(),
+            mutation(&owner_ctx, ContentJobKind::ExportSpace { encrypted: false }),
+        )
+        .await
+        .unwrap()
+        .value;
+    let cancelled = port
+        .cancel_job(
+            owner_ctx.clone(),
+            mutation(
+                &owner_ctx,
+                CancelJob {
+                    job: cancelled.id.clone(),
+                    expected_lease: cancelled.lease,
+                },
+            ),
+        )
+        .await
+        .unwrap()
+        .value;
+    assert_eq!(cancelled.state, JobState::Cancelled);
+
+    // Submit a live ExportSpace through ContentJobPort and run the worker.
+    let submitted = port
+        .create_job(
+            owner_ctx.clone(),
+            mutation(&owner_ctx, ContentJobKind::ExportSpace { encrypted: false }),
+        )
+        .await
+        .unwrap()
+        .value;
+    let stop = Cancellation::default();
+    let runner = tokio::spawn(
+        jobs.runner(JobWorkerConfig::default())
+            .unwrap()
+            .run(stop.clone()),
+    );
+    let done = terminal(&store, &owner_ctx, &submitted).await;
+    stop.cancel();
+    runner.await.unwrap().unwrap();
+    assert_eq!(
+        done.state,
+        JobState::Succeeded,
+        "ExportSpace failed: {done:?}"
+    );
+    assert_eq!(
+        port.get_job(owner_ctx.clone(), done.id.clone())
+            .await
+            .unwrap()
+            .state,
+        JobState::Succeeded
+    );
+    let page = port
+        .list_jobs(
+            owner_ctx.clone(),
+            ReadRequest::Open {
+                query: JobQuery {
+                    states: Vec::new(),
+                    limit: PageLimit::new(10).unwrap(),
+                },
+                causal: CausalBasis::Exact(ReceiptSet::default()),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(page.items.iter().any(|item| item.id == done.id));
+
+    // Stream the > 4 MiB ZIP exclusively through `read_chunk_into` and verify
+    // the returned byte count advances cleanly across the 4 MiB segment seam.
+    let download = jobs
+        .open_export(owner_ctx.clone(), &done.artifacts[0])
+        .await
+        .unwrap();
+    let meta = download.metadata();
+    assert!(
+        meta.bytes > 4 * 1024 * 1024,
+        "expected multi-segment ZIP > 4 MiB, got {} bytes",
+        meta.bytes
+    );
+    // Start with a 100-byte unaligned prefix so subsequent `MAX_CHUNK_BYTES`
+    // reads straddle the 4 MiB segment seam and prove the returned count
+    // advances cleanly across segment boundaries.
+    let mut assembled = Vec::with_capacity(meta.bytes as usize);
+    let mut offset = 0_u64;
+    let mut saw_short_segment_boundary = false;
+    while offset < meta.bytes {
+        let want = if offset == 0 {
+            100
+        } else {
+            ArchiveDownload::MAX_CHUNK_BYTES
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let written = download
+            .read_chunk_into(budget(), offset, want, tx.reserve_owned().await.unwrap())
+            .await
+            .unwrap();
+        let chunk = rx.try_recv().unwrap();
+        assert_eq!(written, chunk.len());
+        assert!(written > 0);
+        if offset > 0 && offset + (written as u64) < meta.bytes && written < want {
+            saw_short_segment_boundary = true;
+        }
+        assembled.extend_from_slice(&chunk);
+        offset += written as u64;
+    }
+    assert!(
+        saw_short_segment_boundary,
+        "multi-segment ZIP stream must exercise a short read_chunk_into return at a segment seam"
+    );
+    assert_eq!(meta.etag.as_bytes(), blake3::hash(&assembled).as_bytes());
+
+    let mut archive = zip::ZipArchive::new(Cursor::new(assembled)).unwrap();
+    let mut names = Vec::new();
+    for i in 0..archive.len() {
+        names.push(archive.by_index(i).unwrap().name().unwrap().into_owned());
+    }
+    assert!(
+        names.iter().any(|n| n.contains(own_thread.as_str())),
+        "owner's chat must be exported: {names:?}"
+    );
+    assert!(
+        names.iter().all(|n| !n.contains(foreign_thread.as_str())),
+        "foreign member's personal chat must not appear in export: {names:?}"
+    );
+    drop(jobs);
+    control.close().await;
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn untrusted_zstd_window_crc_reserved_index_and_dos_attributes() {
+    let root = FixtureRoot(DataRoot::new(std::env::temp_dir().join(format!(
+        "notarium-archive-zstd-{}",
+        codec::new_prefixed_hex_id("jobs-").unwrap()
+    ))));
+    std::fs::create_dir_all(root.0.root().join("v1")).unwrap();
+    let installation = InstallationId::from_bytes([0x64; 16]);
+    let control = ControlStore::sqlite(&root.0).await.unwrap();
+    rusqlite::Connection::open(root.0.control()).unwrap().execute(
+        "INSERT INTO v1_storage_epoch(singleton, epoch_version, state, installation_id) VALUES(1,1,'ready',?1)",
+        [installation.as_str()],
+    ).unwrap();
+    let (store, runtime) = CanonicalRuntime::open(CanonicalConfig::local_default(
+        installation.clone(),
+        root.0.clone(),
+    ))
+    .await
+    .unwrap();
+    let password = codec::new_prefixed_hex_id("zstd-test-").unwrap();
+    let clock = Arc::new(TestClock {
+        now: AtomicI64::new(SystemClock.now_ms().unwrap()),
+        delay_once_ms: AtomicU64::new(0),
+    });
+    let registry = Arc::new(TestRegistry {
+        clock: clock.clone(),
+        handoff_probe: Mutex::new(None),
+    });
+    let control_service = Arc::new(
+        ControlService::open(
+            control.clone(),
+            Arc::new(store.clone()),
+            registry,
+            clock,
+            ControlConfig {
+                authentication: AuthenticationMode::Password,
+                resource_uri: "https://notarium.example/".into(),
+                max_auth_spaces: 10,
+                schedule_limits: notarium_core::ports::control::RunLimits::HARD_CEILING,
+            },
+            budget(),
+        )
+        .await
+        .unwrap(),
+    );
+    let bootstrap = control_service
+        .bootstrap(
+            EmptyRootAuthorization::from_classification(
+                installation.clone(),
+                EpochClassification {
+                    state: StorageEpochState::EmptyRoot,
+                    reason: EpochReason::ConfirmedEmpty,
+                },
+            )
+            .unwrap(),
+            budget(),
+            BootstrapAccount {
+                username: "zstd-owner".into(),
+                email: None,
+                display_name: "Zstd Owner".into(),
+                password: Some(SecretString::new(password)),
+            },
+        )
+        .await
+        .unwrap();
+    let session = bootstrap.session.unwrap();
+    let scope = store
+        .read_space(bootstrap.account.personal_space.as_ref().unwrap())
+        .await
+        .unwrap()
+        .scope;
+    let auth = control_service
+        .resolve(PreAuthContext {
+            budget: budget(),
+            evidence: AuthEvidence::new(AuthEvidenceKind::Session, session.token.expose().into())
+                .with_human_management()
+                .with_ability_write(),
+        })
+        .await
+        .unwrap();
+    let ctx = SpaceContext::new(auth, scope, budget()).unwrap();
+    let storage = ArchiveStorage::local(&root.0, installation).unwrap();
+    let jobs = Arc::new(
+        ArchiveJobs::new(
+            store.clone(),
+            control_service.clone(),
+            storage,
+            ImportLimits::default(),
+        )
+        .unwrap(),
+    );
+    let stop = Cancellation::default();
+    let runner = tokio::spawn(
+        jobs.runner(JobWorkerConfig::default())
+            .unwrap()
+            .run(stop.clone()),
+    );
+
+    // Helper to build a valid single-entry Stored/Zstd ZIP with custom method,
+    // CRC-32, and external attributes.
+    fn raw_single_entry_zip(
+        name: &str,
+        method: u16,
+        compressed: &[u8],
+        uncompressed_len: u32,
+        crc32: u32,
+        external_attr: u32,
+    ) -> Vec<u8> {
+        let name_bytes = name.as_bytes();
+        let mut out = Vec::new();
+        // Local file header
+        out.extend_from_slice(&0x0403_4b50_u32.to_le_bytes());
+        out.extend_from_slice(&20_u16.to_le_bytes()); // version needed
+        out.extend_from_slice(&0x0800_u16.to_le_bytes()); // UTF-8 flag
+        out.extend_from_slice(&method.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes()); // time
+        out.extend_from_slice(&0_u16.to_le_bytes()); // date
+        out.extend_from_slice(&crc32.to_le_bytes());
+        out.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
+        out.extend_from_slice(&uncompressed_len.to_le_bytes());
+        out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes()); // extra len
+        out.extend_from_slice(name_bytes);
+        out.extend_from_slice(compressed);
+        let cd_offset = out.len() as u32;
+        // Central directory header
+        out.extend_from_slice(&0x0201_4b50_u32.to_le_bytes());
+        out.extend_from_slice(&0x0314_u16.to_le_bytes()); // version made by Unix 2.0
+        out.extend_from_slice(&20_u16.to_le_bytes());
+        out.extend_from_slice(&0x0800_u16.to_le_bytes());
+        out.extend_from_slice(&method.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&crc32.to_le_bytes());
+        out.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
+        out.extend_from_slice(&uncompressed_len.to_le_bytes());
+        out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes()); // extra len
+        out.extend_from_slice(&0_u16.to_le_bytes()); // comment len
+        out.extend_from_slice(&0_u16.to_le_bytes()); // disk number
+        out.extend_from_slice(&0_u16.to_le_bytes()); // internal attr
+        out.extend_from_slice(&external_attr.to_le_bytes());
+        out.extend_from_slice(&0_u32.to_le_bytes()); // local header offset
+        out.extend_from_slice(name_bytes);
+        let cd_size = (out.len() as u32) - cd_offset;
+        // EOCD
+        out.extend_from_slice(&0x0605_4b50_u32.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&1_u16.to_le_bytes());
+        out.extend_from_slice(&1_u16.to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out
+    }
+
+    // 1. Valid Zstd (method 93) import succeeds.
+    let mut zstd_zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    zstd_zip
+        .start_file(
+            "zstd-ok.md",
+            zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Zstd),
+        )
+        .unwrap();
+    zstd_zip.write_all(b"# Zstd OK\n\nValid body.\n").unwrap();
+    let ok_job = import(
+        &jobs,
+        &store,
+        &ctx,
+        &zstd_zip.finish().unwrap().into_inner(),
+    )
+    .await;
+    assert_eq!(ok_job.state, JobState::Succeeded);
+
+    // 2. Zstd method 93 with window_log=25 (> 23 = 8 MiB limit) is rejected.
+    let payload = b"# Oversized Zstd Window\n\nBody.\n";
+    let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 3).unwrap();
+    encoder.window_log(25).unwrap();
+    encoder.write_all(payload).unwrap();
+    let large_win_frame = encoder.finish().unwrap();
+    let mut valid_for_crc = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    valid_for_crc
+        .start_file(
+            "crc.md",
+            zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored),
+        )
+        .unwrap();
+    valid_for_crc.write_all(payload).unwrap();
+    let crc_bytes = valid_for_crc.finish().unwrap().into_inner();
+    let payload_crc = zip::ZipArchive::new(Cursor::new(crc_bytes))
+        .unwrap()
+        .by_index(0)
+        .unwrap()
+        .crc32();
+    let bad_window_zip = raw_single_entry_zip(
+        "big-window.md",
+        93,
+        &large_win_frame,
+        payload.len() as u32,
+        payload_crc,
+        0o100644 << 16,
+    );
+    let bad_win_job = import(&jobs, &store, &ctx, &bad_window_zip).await;
+    assert_eq!(bad_win_job.state, JobState::Failed);
+
+    // 3. Zstd method 93 with bad CRC-32 is rejected.
+    let mut small_enc = zstd::stream::write::Encoder::new(Vec::new(), 3).unwrap();
+    small_enc.write_all(payload).unwrap();
+    let small_frame = small_enc.finish().unwrap();
+    let bad_crc_zip = raw_single_entry_zip(
+        "bad-crc.md",
+        93,
+        &small_frame,
+        payload.len() as u32,
+        payload_crc ^ 0xffff_ffff,
+        0o100644 << 16,
+    );
+    let bad_crc_job = import(&jobs, &store, &ctx, &bad_crc_zip).await;
+    assert_eq!(bad_crc_job.state, JobState::Failed);
+
+    // 4. Reserved folder cover `index.md` / `docs/INDEX.md` rejected upfront.
+    for reserved in ["index.md", "docs/INDEX.md"] {
+        let reserved_zip = zip([(reserved.to_owned(), "# Cover\n".to_owned())]);
+        let job = import(&jobs, &store, &ctx, &reserved_zip).await;
+        assert_eq!(
+            job.state,
+            JobState::Failed,
+            "{reserved} must fail preflight"
+        );
+    }
+
+    // 5. DOS NTFS reparse point (0x0400) and DOS directory bit (0x10) on a file are rejected.
+    for (name, attr) in [("reparse.md", 0x0400_u32), ("dosdir.md", 0x0010_u32)] {
+        let bad_attr_zip =
+            raw_single_entry_zip(name, 0, payload, payload.len() as u32, payload_crc, attr);
+        let job = import(&jobs, &store, &ctx, &bad_attr_zip).await;
+        assert_eq!(job.state, JobState::Failed, "{name} ({attr:#x}) must fail");
+    }
+
+    stop.cancel();
+    runner.await.unwrap().unwrap();
+    drop(jobs);
+    control.close().await;
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn resumed_import_skips_source_zip_materialization_when_plan_is_pinned() {
+    let root = FixtureRoot(DataRoot::new(std::env::temp_dir().join(format!(
+        "notarium-archive-resume-{}",
+        codec::new_prefixed_hex_id("jobs-").unwrap()
+    ))));
+    std::fs::create_dir_all(root.0.root().join("v1")).unwrap();
+    let installation = InstallationId::from_bytes([0x65; 16]);
+    let control = ControlStore::sqlite(&root.0).await.unwrap();
+    rusqlite::Connection::open(root.0.control()).unwrap().execute(
+        "INSERT INTO v1_storage_epoch(singleton, epoch_version, state, installation_id) VALUES(1,1,'ready',?1)",
+        [installation.as_str()],
+    ).unwrap();
+    let (store, runtime) = CanonicalRuntime::open(CanonicalConfig::local_default(
+        installation.clone(),
+        root.0.clone(),
+    ))
+    .await
+    .unwrap();
+    let password = codec::new_prefixed_hex_id("resume-test-").unwrap();
+    let clock = Arc::new(TestClock {
+        now: AtomicI64::new(SystemClock.now_ms().unwrap()),
+        delay_once_ms: AtomicU64::new(0),
+    });
+    let registry = Arc::new(TestRegistry {
+        clock: clock.clone(),
+        handoff_probe: Mutex::new(None),
+    });
+    let control_service = Arc::new(
+        ControlService::open(
+            control.clone(),
+            Arc::new(store.clone()),
+            registry,
+            clock,
+            ControlConfig {
+                authentication: AuthenticationMode::Password,
+                resource_uri: "https://notarium.example/".into(),
+                max_auth_spaces: 10,
+                schedule_limits: notarium_core::ports::control::RunLimits::HARD_CEILING,
+            },
+            budget(),
+        )
+        .await
+        .unwrap(),
+    );
+    let bootstrap = control_service
+        .bootstrap(
+            EmptyRootAuthorization::from_classification(
+                installation.clone(),
+                EpochClassification {
+                    state: StorageEpochState::EmptyRoot,
+                    reason: EpochReason::ConfirmedEmpty,
+                },
+            )
+            .unwrap(),
+            budget(),
+            BootstrapAccount {
+                username: "resume-owner".into(),
+                email: None,
+                display_name: "Resume Owner".into(),
+                password: Some(SecretString::new(password)),
+            },
+        )
+        .await
+        .unwrap();
+    let session = bootstrap.session.unwrap();
+    let scope = store
+        .read_space(bootstrap.account.personal_space.as_ref().unwrap())
+        .await
+        .unwrap()
+        .scope;
+    let auth = control_service
+        .resolve(PreAuthContext {
+            budget: budget(),
+            evidence: AuthEvidence::new(AuthEvidenceKind::Session, session.token.expose().into())
+                .with_human_management()
+                .with_ability_write(),
+        })
+        .await
+        .unwrap();
+    let ctx = SpaceContext::new(auth, scope.clone(), budget()).unwrap();
+    let storage = ArchiveStorage::local(&root.0, installation).unwrap();
+    let jobs = Arc::new(
+        ArchiveJobs::new(
+            store.clone(),
+            control_service.clone(),
+            storage,
+            ImportLimits::default(),
+        )
+        .unwrap(),
+    );
+
+    // Stage and enqueue a 40-note ZIP, stop the first worker as soon as the
+    // import plan is pinned (with some or zero notes left), delete the staged
+    // `source.zip` file on disk, and verify a second worker finishes strictly
+    // from the pinned plan without reading `source.zip`.
+    let archive_bytes = zip((0..40).map(|i| {
+        (
+            format!("batch/note-{i:02}.md"),
+            format!("# Note {i}\n\nBody for resume test {i}.\n"),
+        )
+    }));
+    let source_artifact = jobs
+        .stage_import(ctx.clone(), archive_bytes.as_slice())
+        .await
+        .unwrap();
+    let queued = jobs
+        .enqueue(
+            ctx.clone(),
+            mutation(
+                &ctx,
+                ContentJobKind::Import {
+                    artifact: source_artifact.clone(),
+                },
+            ),
+        )
+        .await
+        .unwrap()
+        .value;
+
+    let first_stop = Cancellation::default();
+    let first_runner = tokio::spawn(
+        jobs.runner(JobWorkerConfig {
+            imports: 1,
+            exports: 0,
+            lease: Duration::from_secs(2),
+            heartbeat: Duration::from_millis(200),
+            ..Default::default()
+        })
+        .unwrap()
+        .run(first_stop.clone()),
+    );
+    let db = rusqlite::Connection::open(root.0.canonical()).unwrap();
+    let pinned = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let (state, has_plan): (String, bool) = db
+                .query_row(
+                    "SELECT state, import_plan_msgpack IS NOT NULL
+                     FROM content_jobs WHERE space_id=?1 AND job_id=?2",
+                    rusqlite::params![scope.space_id.as_str(), queued.id.as_str()],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            if has_plan || state == "succeeded" {
+                break (state, has_plan);
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .unwrap();
+    first_stop.cancel();
+    first_runner.await.unwrap().unwrap();
+    assert!(pinned.1, "import plan must have been pinned");
+
+    // Rewind the job back to `queued` with a partial ordinal if the fast local
+    // worker already finished all 40 notes before cancellation, then delete the
+    // physical `source.zip` object so any attempt to materialize it would fail.
+    let current_state: String = db
+        .query_row(
+            "SELECT state FROM content_jobs WHERE space_id=?1 AND job_id=?2",
+            rusqlite::params![scope.space_id.as_str(), queued.id.as_str()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    if current_state == "succeeded" {
+        db.execute(
+            "UPDATE content_jobs
+             SET state='queued', completed_units=10, lease_owner=NULL,
+                 lease_until_ms=NULL, claim_space_epoch=NULL,
+                 error_ref=NULL, result_msgpack=NULL
+             WHERE space_id=?1 AND job_id=?2",
+            rusqlite::params![scope.space_id.as_str(), queued.id.as_str()],
+        )
+        .unwrap();
+    } else {
+        // Expire the lease immediately so the second runner reclaims right away.
+        db.execute(
+            "UPDATE content_jobs SET lease_until_ms=0 WHERE space_id=?1 AND job_id=?2",
+            rusqlite::params![scope.space_id.as_str(), queued.id.as_str()],
+        )
+        .unwrap();
+    }
+
+    let objects_dir = root.0.root().join("staging/archives/objects");
+    let mut removed_source = 0usize;
+    for entry in std::fs::read_dir(&objects_dir).unwrap().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.contains(source_artifact.as_str()) {
+            std::fs::remove_file(entry.path()).unwrap();
+            removed_source += 1;
+        }
+    }
+    assert!(
+        removed_source > 0,
+        "expected staged source.zip file for {} in {}",
+        source_artifact.as_str(),
+        objects_dir.display()
+    );
+
+    let second_stop = Cancellation::default();
+    let second_runner = tokio::spawn(
+        jobs.runner(JobWorkerConfig {
+            imports: 1,
+            exports: 0,
+            idle_poll: Duration::from_millis(20),
+            ..Default::default()
+        })
+        .unwrap()
+        .run(second_stop.clone()),
+    );
+    let finished = terminal(&store, &ctx, &queued).await;
+    second_stop.cancel();
+    second_runner.await.unwrap().unwrap();
+    assert_eq!(
+        finished.state,
+        JobState::Succeeded,
+        "resumed import must finish from pinned plan without reading source.zip: {finished:?}"
+    );
+    drop(jobs);
+    control.close().await;
+    runtime.shutdown().await.unwrap();
 }

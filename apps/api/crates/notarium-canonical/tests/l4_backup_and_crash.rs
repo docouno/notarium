@@ -18,10 +18,10 @@ use std::{
 };
 
 use notarium_canonical::{
-    BackupArtifactEncoding, BlobBackendConfig, CANONICAL_SCHEMA_VERSION, CanonicalConfig,
-    CanonicalRuntime, CanonicalStore, CollabRoomState, CreateSpaceSpec, DataRootOwnerLock,
-    OpenCollabSession, PostgresSpoolValue, S3BucketModePolicy, SqlBackendConfig, WriterConfig,
-    blobs::s3::admin_ensure_bucket, decode_postgres_spool_v1, default_backup_budget,
+    BlobBackendConfig, CANONICAL_SCHEMA_VERSION, CanonicalConfig, CanonicalRuntime, CanonicalStore,
+    CollabRoomState, CreateSpaceSpec, DataRootOwnerLock, OpenCollabSession, PostgresSpoolValue,
+    S3BucketModePolicy, SqlBackendConfig, WriterConfig, blobs::s3::admin_ensure_bucket,
+    decode_postgres_spool_v1, default_backup_budget,
 };
 use notarium_core::{
     DomainError,
@@ -35,11 +35,11 @@ use notarium_core::{
     },
     model::HistoryScope,
     ports::{
-        BackupBudget, BackupHold, BackupParticipantPort, BackupSnapshot, BackupSpool,
-        BackupWitness, CallBudget, Cancellation, ChangeBroadcast, ChangeNotice, CreateNote,
-        DeleteDisposition, DeleteNote, GetNote, MaintenanceContext, Mutation, NoteWritePort,
-        PausedBackup, PortFuture, Preconditions, PreparedBackup, RenameNote, ServicePurpose,
-        SpaceContext,
+        BackupArtifactKind, BackupBudget, BackupHold, BackupParticipantPort, BackupSnapshot,
+        BackupSpool, BackupWitness, CallBudget, Cancellation, ChangeBroadcast, ChangeNotice,
+        CreateNote, DeleteDisposition, DeleteNote, GetNote, MaintenanceContext, Mutation,
+        NoteWritePort, PausedBackup, PortFuture, Preconditions, PreparedBackup, RenameNote,
+        ServicePurpose, SpaceContext, TemporaryBackupOwner, TemporaryBackupSpool,
     },
     receipt::{CausalBasis, ChangeCursor, CommandIdentity, ReceiptSet},
 };
@@ -223,6 +223,14 @@ impl PausedBackup for MockPaused {
     }
 }
 
+struct MockSpoolOwner;
+
+impl TemporaryBackupOwner for MockSpoolOwner {
+    fn close(self: Box<Self>) -> PortFuture<'static, ()> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
 struct MockSnapshot {
     witness: BackupWitness,
 }
@@ -235,16 +243,20 @@ impl BackupSnapshot for MockSnapshot {
         &mut self,
         _budget: BackupBudget,
         _cancellation: Cancellation,
-    ) -> PortFuture<'_, BackupSpool> {
+    ) -> PortFuture<'_, TemporaryBackupSpool> {
         let w = self.witness.clone();
         Box::pin(async move {
-            Ok(BackupSpool {
-                kind: notarium_core::ports::BackupArtifactKind::SqliteSnapshotV1,
-                artifact: ArtifactId::from_bytes([0xCC; 16]),
-                bytes: 64,
-                digest: ContentDigest::from_bytes([0xDD; 32]),
-                witness: w,
-            })
+            Ok(TemporaryBackupSpool::new(
+                BackupSpool {
+                    kind: BackupArtifactKind::SqliteSnapshotV1,
+                    artifact: ArtifactId::from_bytes([0xCC; 16]),
+                    bytes: 64,
+                    digest: ContentDigest::from_bytes([0xDD; 32]),
+                    witness: w,
+                },
+                PathBuf::new(),
+                MockSpoolOwner,
+            ))
         })
     }
     fn close(self: Box<Self>) -> PortFuture<'static, ()> {
@@ -525,6 +537,16 @@ impl BackendCase {
             fs::create_dir_all(dst.parent().unwrap()).unwrap();
             fs::copy(self.temp_root.data_root().blob(&space, &pub_id), dst).unwrap();
         }
+        let src_pairing = self
+            .temp_root
+            .data_root()
+            .root()
+            .join("blobs/.pairing.json");
+        if src_pairing.exists() {
+            let dst_pairing = target.root().join("blobs/.pairing.json");
+            fs::create_dir_all(dst_pairing.parent().unwrap()).unwrap();
+            fs::copy(src_pairing, dst_pairing).unwrap();
+        }
         CanonicalConfig::local_default(installation, target.clone())
     }
 
@@ -791,9 +813,12 @@ async fn snapshot_checks_retirements_and_holds_store_one_space_each() {
                 .unwrap(),
             8
         );
-        let record = store.get_backup_artifact(&receipt.artifact).await.unwrap();
-        assert_eq!(record.witness.histories, hold.witness().histories);
-        assert_eq!(record.witness.histories.len(), 8);
+        assert_eq!(
+            receipt.receipt().witness.histories,
+            hold.witness().histories
+        );
+        assert_eq!(receipt.receipt().witness.histories.len(), 8);
+        receipt.close().await.unwrap();
         hold.release().await.unwrap();
         drop(prepared);
 
@@ -1176,56 +1201,7 @@ async fn blocked_postgres_hold_release_has_a_cleanup_deadline() {
 }
 
 #[tokio::test]
-async fn postgres_artifact_recovery_waits_for_publication_resolution() {
-    let case = BackendCase::open_pg_s3_with_pool(1).await;
-    let (fixtures, schema) = case.pg_cleanup.as_ref().unwrap();
-    let ctx = maintenance_ctx(ServicePurpose::Backup);
-    let budget = case.store.default_backup_budget();
-    let id = BackupId::from_bytes([0xcb; 16]);
-    let prepared = case
-        .store
-        .prepare(ctx.clone(), id.clone(), budget)
-        .await
-        .unwrap();
-    let marker = fs::read_dir(&case.spool_dir)
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .find(|path| path.extension().is_some_and(|ext| ext == "pending"))
-        .unwrap();
-    let identity = fs::read(&marker).unwrap();
-    let artifact = marker.file_stem().unwrap().to_str().unwrap();
-    let spool = marker.with_extension("pgspool");
-    prepared.abort().await.unwrap();
-    fs::write(&marker, identity).unwrap();
-    fs::write(&spool, b"pending publication").unwrap();
-
-    let mut locker = fixtures.open_raw_pg().await;
-    let mut transaction = locker.begin().await.unwrap();
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1 || ':' || $2, 7311233))")
-        .bind(schema)
-        .bind(artifact)
-        .execute(&mut *transaction)
-        .await
-        .unwrap();
-    assert!(
-        case.store
-            .prepare(ctx.clone(), id.clone(), budget)
-            .await
-            .is_err()
-    );
-    assert!(marker.exists());
-    assert_eq!(fs::read(&spool).unwrap(), b"pending publication");
-
-    transaction.rollback().await.unwrap();
-    let recovered = case.store.prepare(ctx, id, budget).await.unwrap();
-    assert!(!marker.exists());
-    assert!(!spool.exists());
-    recovered.abort().await.unwrap();
-    case.shutdown().await;
-}
-
-#[tokio::test]
-async fn sqlite_cancelled_spool_and_delayed_release_settle_behind_a_writer_pause() {
+async fn sqlite_delayed_hold_release_settles_behind_a_writer_pause() {
     let case = BackendCase::open_sqlite().await;
     case.store
         .create_space(backup_test_space(0xcd))
@@ -1243,21 +1219,10 @@ async fn sqlite_cancelled_spool_and_delayed_release_settle_behind_a_writer_pause
     let mut cut = paused.open_cut().await.unwrap();
     paused.resume().await.unwrap();
     let writer_pause = case.store.acquire_writer_safe_point().await.unwrap();
-    let cancellation = Cancellation::default();
-
-    {
-        let spooling = cut.spool(budget, cancellation.clone());
-        tokio::pin!(spooling);
-        tokio::select! {
-            result = &mut spooling => panic!("publication must wait for the writer: {result:?}"),
-            () = wait_for_spool_file(&case.spool_dir, "sqlite") => {},
-        }
-        cancellation.cancel();
-        assert!(matches!(
-            tokio::time::timeout(Duration::from_secs(3), spooling).await.unwrap(),
-            Err(PortError::Cancelled(failure)) if failure.effect() == CommitEffect::NotCommitted
-        ));
-    }
+    // Temporary spooling requires no canonical DB write lock.
+    let spooled = cut.spool(budget, Cancellation::default()).await.unwrap();
+    assert!(spooled.path().exists());
+    spooled.close().await.unwrap();
     cut.close().await.unwrap();
     assert!(matches!(
         tokio::time::timeout(Duration::from_secs(8), hold.release()).await.unwrap(),
@@ -1265,171 +1230,23 @@ async fn sqlite_cancelled_spool_and_delayed_release_settle_behind_a_writer_pause
     ));
     drop(writer_pause);
 
-    let rows = |table: &str| {
+    let rows = || {
         rusqlite::Connection::open(case.temp_root.data_root().canonical())
             .unwrap()
             .query_row(
-                &format!("SELECT count(*) FROM {table} WHERE backup_id=?1"),
+                "SELECT count(*) FROM backup_holds WHERE backup_id=?1",
                 [id.as_str()],
                 |row| row.get::<_, i64>(0),
             )
             .unwrap()
     };
     tokio::time::timeout(Duration::from_secs(5), async {
-        while rows("backup_holds") != 0 {
+        while rows() != 0 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
     .unwrap();
-    assert_eq!(rows("backup_artifacts"), 0);
-    prepared.abort().await.unwrap();
-    case.shutdown().await;
-}
-
-#[tokio::test]
-async fn an_unread_durable_spool_reply_reclaims_the_file_and_registry_row() {
-    for postgres in [false, true] {
-        let case = if postgres {
-            BackendCase::open_pg_s3_with_pool(1).await
-        } else {
-            BackendCase::open_sqlite().await
-        };
-        case.store
-            .create_space(backup_test_space(0xcf))
-            .await
-            .unwrap();
-        let id = BackupId::from_bytes([0xcf; 16]);
-        let budget = case.store.default_backup_budget();
-        let mut prepared = case
-            .store
-            .prepare(maintenance_ctx(ServicePurpose::Backup), id, budget)
-            .await
-            .unwrap();
-        let hold = prepared.acquire_hold().await.unwrap();
-        let mut paused = prepared.pause_writes().await.unwrap();
-        let mut cut = paused.open_cut().await.unwrap();
-        paused.resume().await.unwrap();
-
-        let mut spooling = cut.spool(budget, Cancellation::default());
-        assert!(futures_util::poll!(&mut spooling).is_pending());
-        let (artifact, file) = tokio::time::timeout(Duration::from_secs(8), async {
-            'produced: loop {
-                for entry in fs::read_dir(&case.spool_dir).unwrap() {
-                    let marker = entry.unwrap().path();
-                    if marker.extension().is_some_and(|ext| ext == "unclaimed") {
-                        let artifact =
-                            ArtifactId::parse_v1(marker.file_stem().unwrap().to_str().unwrap())
-                                .unwrap();
-                        if let Ok(record) = case.store.get_backup_artifact(&artifact).await {
-                            break 'produced (artifact, record.artifact_path);
-                        }
-                    }
-                }
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("the worker published an offer");
-        drop(spooling);
-        cut.close().await.unwrap();
-        assert!(!file.exists());
-        assert!(!file.with_extension("pending").exists());
-        assert!(!file.with_extension("unclaimed").exists());
-        assert!(matches!(
-            case.store.get_backup_artifact(&artifact).await,
-            Err(PortError::Domain(DomainError::ResourceNotFound))
-        ));
-        hold.release().await.unwrap();
-        prepared.abort().await.unwrap();
-        case.shutdown().await;
-    }
-}
-
-async fn wait_for_spool_file(directory: &Path, extension: &str) {
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            if fs::read_dir(directory).unwrap().any(|entry| {
-                entry
-                    .unwrap()
-                    .path()
-                    .extension()
-                    .is_some_and(|ext| ext == extension)
-            }) {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("the spool must be copied before publication admission");
-}
-
-#[tokio::test]
-async fn cancelled_postgres_spool_does_not_commit_after_an_admitted_insert() {
-    let case = BackendCase::open_pg_s3_with_pool(1).await;
-    case.store
-        .create_space(backup_test_space(0xce))
-        .await
-        .unwrap();
-    let (fixtures, schema) = case.pg_cleanup.as_ref().unwrap();
-    let id = BackupId::from_bytes([0xce; 16]);
-    let budget = case.store.default_backup_budget();
-    let mut prepared = case
-        .store
-        .prepare(maintenance_ctx(ServicePurpose::Backup), id.clone(), budget)
-        .await
-        .unwrap();
-    let hold = prepared.acquire_hold().await.unwrap();
-    let mut paused = prepared.pause_writes().await.unwrap();
-    let mut cut = paused.open_cut().await.unwrap();
-    paused.resume().await.unwrap();
-    let mut locker = fixtures.open_raw_pg().await;
-    let mut probe = fixtures.open_raw_pg().await;
-    let locker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-        .fetch_one(&mut locker)
-        .await
-        .unwrap();
-    let mut transaction = locker.begin().await.unwrap();
-    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-        "LOCK TABLE {schema}.backup_artifacts IN ACCESS EXCLUSIVE MODE",
-    )))
-    .execute(&mut *transaction)
-    .await
-    .unwrap();
-    let cancellation = Cancellation::default();
-
-    {
-        let spooling = cut.spool(budget, cancellation.clone());
-        tokio::pin!(spooling);
-        tokio::select! {
-            result = &mut spooling => panic!("publication must wait on INSERT: {result:?}"),
-            _ = wait_for_blocked_backend(&mut probe, locker_pid) => {},
-        }
-        cancellation.cancel();
-        transaction.rollback().await.unwrap();
-        assert!(matches!(
-            tokio::time::timeout(Duration::from_secs(10), spooling).await.unwrap(),
-            Err(PortError::Cancelled(failure)) if failure.effect() == CommitEffect::NotCommitted
-        ));
-    }
-    cut.close().await.unwrap();
-    let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "SELECT count(*) FROM {schema}.backup_artifacts WHERE backup_id=$1",
-    )))
-    .bind(id.as_str())
-    .fetch_one(&mut probe)
-    .await
-    .unwrap();
-    assert_eq!(count, 0);
-    assert!(!fs::read_dir(&case.spool_dir).unwrap().any(|entry| {
-        entry
-            .unwrap()
-            .path()
-            .extension()
-            .is_some_and(|ext| ext == "pgspool")
-    }));
-    hold.release().await.unwrap();
     prepared.abort().await.unwrap();
     case.shutdown().await;
 }
@@ -1891,19 +1708,15 @@ async fn postgres_spool_roundtrip_and_invalid_header_rejection() {
     snap.close().await.unwrap();
     hold.release().await.unwrap();
 
-    let reg = case
-        .store
-        .get_backup_artifact(&spooled.artifact)
-        .await
-        .unwrap();
-    let decoded = decode_postgres_spool_v1(&reg.artifact_path).unwrap();
+    let decoded = decode_postgres_spool_v1(spooled.path()).unwrap();
     assert_eq!(decoded.schema_version, CANONICAL_SCHEMA_VERSION);
     assert_eq!(
         decoded.tables.len(),
         notarium_canonical::CANONICAL_TABLES.len()
     );
 
-    let original = fs::read(&reg.artifact_path).unwrap();
+    let original = fs::read(spooled.path()).unwrap();
+    spooled.close().await.unwrap();
     verify_streamed_checkpoint(&case, &original, &checkpoint).await;
     let invalid = case.temp_root.path().join("invalid.pgspool");
     let version_offset = notarium_canonical::backup::POSTGRES_SPOOL_V1_MAGIC.len();
@@ -2004,48 +1817,6 @@ async fn scoped_hold_seeks_one_space_even_with_a_generic_plan() {
     assert!(plan.contains("LockRows"), "{plan}");
 }
 
-#[tokio::test]
-async fn busy_spool_identity_rejects_prepare_until_the_owner_releases_it() {
-    for case in [
-        BackendCase::open_sqlite().await,
-        BackendCase::open_pg_s3().await,
-    ] {
-        let id = BackupId::from_bytes([0xA1; 16]);
-        let budget = case.store.default_backup_budget();
-        let prepare = || {
-            case.store
-                .prepare(maintenance_ctx(ServicePurpose::Backup), id.clone(), budget)
-        };
-        prepare().await.unwrap().abort().await.unwrap();
-        let path = case.spool_dir.join(".spool-id");
-        let original = fs::read(&path).unwrap();
-        let lock = fs::File::options()
-            .read(true)
-            .write(true)
-            .open(&path)
-            .unwrap();
-        lock.try_lock().unwrap();
-        // Release from an independent thread even if a blocking lock stalls Tokio.
-        let (release, wait) = std::sync::mpsc::channel::<()>();
-        let owner = std::thread::spawn(move || {
-            let _ = wait.recv_timeout(Duration::from_secs(5));
-            drop(lock);
-        });
-        let result = prepare().await;
-        drop(release);
-        owner.join().unwrap();
-        assert!(matches!(
-            result,
-            Err(PortError::Unavailable(failure))
-                if failure.effect() == CommitEffect::NotCommitted
-                    && matches!(failure.retry(), RetryAdvice::After(_))
-        ));
-        prepare().await.unwrap().abort().await.unwrap();
-        assert_eq!(fs::read(path).unwrap(), original);
-        case.shutdown().await;
-    }
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn backup_scope_ownership_and_remote_writer_admission() {
     for case in [
@@ -2124,23 +1895,23 @@ async fn backup_scope_ownership_and_remote_writer_admission() {
             assert_eq!(snapshot.witness().histories.len(), 1);
             paused.resume().await.unwrap();
             writer.await.unwrap().unwrap();
-            let receipt = snapshot
+            let spooled = snapshot
                 .spool(budget, Cancellation::default())
                 .await
                 .unwrap();
             snapshot.close().await.unwrap();
-            assert!(matches!(
-                other.get_backup_artifact(&receipt.artifact).await,
-                Err(PortError::Unavailable(_))
-            ));
-            other.set_backup_spool_dir(case.spool_dir.clone());
-            let record = other.get_backup_artifact(&receipt.artifact).await.unwrap();
-            assert_eq!(record.digest, receipt.digest);
+            let receipt = spooled.receipt();
+            let disk_bytes = fs::read(spooled.path()).unwrap();
+            assert_eq!(
+                ContentDigest::from_bytes(*blake3::hash(&disk_bytes).as_bytes()),
+                receipt.digest
+            );
             let undersized = notarium_canonical::backup::decode_postgres_spool_v1_bounded(
-                &record.artifact_path,
+                spooled.path(),
                 receipt.bytes - 1,
             );
             assert_validation_err(&undersized, ValidationReason::BudgetExceeded);
+            spooled.close().await.unwrap();
             owner.shutdown().await.unwrap();
         }
         if case.is_sqlite {
@@ -2243,16 +2014,7 @@ async fn dropping_a_polled_spool_then_closing_waits_for_cleanup() {
             .is_err()
         );
         snapshot.close().await.unwrap();
-        let count = store
-            .execute_diagnostic_read_sql_for_test(None, "SELECT COUNT(*) FROM backup_artifacts")
-            .await
-            .unwrap();
-        assert_eq!(count, 0);
-        assert!(
-            fs::read_dir(&case.spool_dir)
-                .unwrap()
-                .all(|e| e.unwrap().file_name() == ".spool-id")
-        );
+        assert!(fs::read_dir(&case.spool_dir).unwrap().next().is_none());
         if case.is_sqlite {
             assert_eq!(store.wal_telemetry().unwrap().active_backups, 0);
         }
@@ -2285,7 +2047,7 @@ async fn exit_during_backup_reconciles_the_hold_and_owned_artifact() {
         let mut cut = paused.open_cut().await.unwrap();
         paused.resume().await.unwrap();
         let working = cut
-            .spool_temporary(store.default_backup_budget(), Cancellation::default())
+            .spool(store.default_backup_budget(), Cancellation::default())
             .await
             .unwrap();
         cut.close().await.unwrap();
@@ -2322,12 +2084,6 @@ async fn exit_during_backup_reconciles_the_hold_and_owned_artifact() {
                 .unwrap(),
             1
         );
-        assert_eq!(
-            db.query_row("SELECT COUNT(*) FROM backup_artifacts", [], |r| r
-                .get::<_, i64>(0))
-                .unwrap(),
-            0,
-        );
     }
     let (store, runtime) =
         CanonicalRuntime::open(CanonicalConfig::local_default(installation, root))
@@ -2340,11 +2096,7 @@ async fn exit_during_backup_reconciles_the_hold_and_owned_artifact() {
             .unwrap(),
         0
     );
-    assert!(
-        fs::read_dir(directory)
-            .unwrap()
-            .all(|e| e.unwrap().file_name() == ".spool-id")
-    );
+    assert!(fs::read_dir(directory).unwrap().next().is_none());
     runtime.shutdown().await.unwrap();
 }
 
@@ -2632,34 +2384,16 @@ async fn l4_paired_backup_cut_holds_budgets_cleanup_and_restore_cursors_dual_dia
         snap_canon.close().await.expect("close canonical snapshot");
         snap_ctrl.close().await.expect("close control snapshot");
 
-        let reg = store
-            .get_backup_artifact(&spool_canon.artifact)
-            .await
-            .expect("read backup_artifacts registry");
-        assert_eq!(reg.state, "ready");
-        assert_eq!(reg.byte_size, spool_canon.bytes);
-        assert_eq!(reg.digest, spool_canon.digest);
-        let disk_bytes = fs::read(&reg.artifact_path).expect("read artifact file");
-        assert_eq!(disk_bytes.len() as u64, spool_canon.bytes);
+        let receipt = spool_canon.receipt().clone();
+        let disk_bytes = fs::read(spool_canon.path()).expect("read artifact file");
+        assert_eq!(disk_bytes.len() as u64, receipt.bytes);
         assert_eq!(
             ContentDigest::from_bytes(*blake3::hash(&disk_bytes).as_bytes()),
-            spool_canon.digest
+            receipt.digest
         );
-
-        let temporary = case.temp_root.path().join("alternate-spool-volume");
-        store.set_backup_spool_dir(temporary);
-        assert_eq!(
-            store
-                .get_backup_artifact(&spool_canon.artifact)
-                .await
-                .unwrap()
-                .artifact_path,
-            reg.artifact_path
-        );
-        store.set_backup_spool_dir(case.spool_dir.clone());
 
         if case.is_sqlite {
-            assert_eq!(reg.encoding, BackupArtifactEncoding::SqliteSnapshotV1);
+            assert_eq!(receipt.kind, BackupArtifactKind::SqliteSnapshotV1);
             // Source WAL must NOT remain pinned while `hold_canon` is still held for simulated slow CAS upload!
             for idx in 0..10u8 {
                 let nid = NoteId::from_bytes([0x80 + idx; 16]);
@@ -2692,7 +2426,7 @@ async fn l4_paired_backup_cut_holds_budgets_cleanup_and_restore_cursors_dual_dia
 
             // Verify independent SQLite reader on `<artifact_id>.sqlite` sees exact cut (`seq=2`)!
             let ind = rusqlite::Connection::open_with_flags(
-                &reg.artifact_path,
+                spool_canon.path(),
                 rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
                     | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
             )
@@ -2737,12 +2471,12 @@ async fn l4_paired_backup_cut_holds_budgets_cleanup_and_restore_cursors_dual_dia
                 .unwrap();
             assert_eq!(spooled_desc, boundary_utf8);
         } else {
-            assert_eq!(reg.encoding, BackupArtifactEncoding::PostgresSpoolV1);
+            assert_eq!(receipt.kind, BackupArtifactKind::PostgresSpoolV1);
             assert!(
                 !find_subslice(&disk_bytes, b"ctid"),
                 "[{label}] PostgresSpoolV1 must never persist ctid metadata"
             );
-            let decoded = decode_postgres_spool_v1(&reg.artifact_path)
+            let decoded = decode_postgres_spool_v1(spool_canon.path())
                 .expect("independent streaming decode of PostgresSpoolV1");
             assert_eq!(
                 decoded.tables.len(),
@@ -2815,8 +2549,9 @@ async fn l4_paired_backup_cut_holds_budgets_cleanup_and_restore_cursors_dual_dia
 
         let restored_root = TempDataRoot::new("l4-restore-target");
         let config = case
-            .restored_config(&reg.artifact_path, &restored_root.data_root())
+            .restored_config(spool_canon.path(), &restored_root.data_root())
             .await;
+        spool_canon.close().await.unwrap();
         let mut restored_rows = case.snapshot_rows(&config).await;
         assert!(restored_rows.remove("backup_holds").unwrap().is_empty());
         let restored_open_session = extract_open_session(&mut restored_rows);
@@ -3446,11 +3181,8 @@ async fn l4_paired_backup_cut_holds_budgets_cleanup_and_restore_cursors_dual_dia
             .unwrap();
         snap_clean.close().await.unwrap();
         prep_clean_hold.release().await.unwrap();
-        let clean_rec = store
-            .get_backup_artifact(&spool_clean.artifact)
-            .await
-            .unwrap();
-        let clean_bytes = fs::read(&clean_rec.artifact_path).unwrap();
+        let clean_bytes = fs::read(spool_clean.path()).unwrap();
+        spool_clean.close().await.unwrap();
         assert!(
             !find_subslice(&clean_bytes, secret_token.as_bytes())
                 && !find_subslice(&clean_bytes, secret_token.to_ascii_lowercase().as_bytes()),
@@ -3797,15 +3529,14 @@ async fn run_memory_subprocess_mode(mode: &str) {
 
             let after_hwm = read_proc_vm_hwm_kib();
             let stats = store.last_backup_memory_stats().unwrap();
-            let rec = store.get_backup_artifact(&spool.artifact).await.unwrap();
             assert!(
-                rec.byte_size >= PEER_BLOB_64MIB as u64,
+                spool.receipt().bytes >= PEER_BLOB_64MIB as u64,
                 "SQLite snapshot artifact must contain the 64 MiB payload"
             );
 
             // Verify exact 64 MiB payload in the spooled SQLite file AFTER `after_hwm` was already sampled!
             let verify_conn = rusqlite::Connection::open_with_flags(
-                &rec.artifact_path,
+                spool.path(),
                 rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
                     | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
             )
@@ -3828,6 +3559,7 @@ async fn run_memory_subprocess_mode(mode: &str) {
             assert_eq!(upd_count, MEDIUM_ROW_COUNT as i64);
             drop(spooled_blob);
             drop(verify_conn);
+            spool.close().await.unwrap();
 
             runtime.shutdown().await.unwrap();
             println!("VMHWM_DELTA_KIB={}", after_hwm.saturating_sub(before_hwm));
@@ -3898,14 +3630,14 @@ async fn run_memory_subprocess_mode(mode: &str) {
 
             let after_hwm = read_proc_vm_hwm_kib();
             let stats = store.last_backup_memory_stats().unwrap();
-            let rec = store.get_backup_artifact(&spool.artifact).await.unwrap();
             assert!(
-                rec.byte_size >= PEER_BLOB_64MIB as u64,
+                spool.receipt().bytes >= PEER_BLOB_64MIB as u64,
                 "PostgresSpoolV1 artifact must contain the 64 MiB payload"
             );
 
             // Verify decoded 64 MiB payload matches exact BLAKE3 AFTER recording `after_hwm`!
-            let decoded = decode_postgres_spool_v1(&rec.artifact_path).unwrap();
+            let decoded = decode_postgres_spool_v1(spool.path()).unwrap();
+            spool.close().await.unwrap();
             let collab_tbl = decoded
                 .tables
                 .iter()

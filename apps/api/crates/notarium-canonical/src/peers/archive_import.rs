@@ -1,6 +1,9 @@
 //! Canonical import plan and writer fence. Operational storage owns the bytes.
 
-use std::sync::Arc;
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use notarium_core::{
     DomainError,
@@ -10,8 +13,8 @@ use notarium_core::{
     ids::{ArtifactId, ContentDigest, FolderId, InstallationId, JobId, LeaseEpoch},
     model::{HistoryScope, PathTarget},
     ports::{
-        CallBudget, Committed, ContentJob, ContentJobKind, CreateNote, Mutation, RevocationLease,
-        SpaceContext,
+        ArchiveRevocationLease, CallBudget, Committed, ContentJob, ContentJobKind, CreateNote,
+        Mutation, RevocationLease, SpaceContext,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -41,7 +44,6 @@ use super::require_active_job_lease_tx;
 
 const IMPORT_BATCH_LIMIT: usize = 200;
 const IMPORT_BATCH_BYTES: usize = 32 * 1024 * 1024;
-const PLAN_TAG: &[u8] = b"NIP1\0";
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum ArchiveObjectKind {
@@ -96,10 +98,18 @@ pub fn import_folder_key(slug: &str, root_child: bool) -> Result<String, PortErr
 }
 
 /// An expected rooted path, including the immutable IDs of each ancestor.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct ImportParent {
     pub root: FolderId,
     pub ancestors: Vec<(String, FolderId)>,
+}
+
+/// One planned archive path checked in a batched preflight lookup.
+#[derive(Clone, Debug)]
+pub struct ImportPathCheck {
+    pub parent: ImportParent,
+    pub slug: String,
+    pub class: Option<DocClass>,
 }
 
 impl ImportParent {
@@ -147,10 +157,10 @@ pub struct PlannedImportFolder {
 /// Keep the Control registration alive through writer settlement, including
 /// admitted work whose caller stopped waiting.
 #[derive(Clone)]
-pub struct ArchiveCommitAuthority(Arc<dyn RevocationLease>);
+pub struct ArchiveCommitAuthority(Arc<dyn ArchiveRevocationLease>);
 
 impl ArchiveCommitAuthority {
-    pub fn new(lease: Box<dyn RevocationLease>) -> Self {
+    pub fn new(lease: Box<dyn ArchiveRevocationLease>) -> Self {
         Self(Arc::from(lease))
     }
 
@@ -199,7 +209,7 @@ impl ArchiveAdmission {
     }
 
     pub(crate) fn new(
-        registration: Box<dyn RevocationLease>,
+        registration: Box<dyn ArchiveRevocationLease>,
         ctx: &SpaceContext,
         deadline: CommandDeadline,
     ) -> Arc<Self> {
@@ -377,14 +387,12 @@ impl ImportFence {
     ) -> Result<i64, PortError> {
         let ordinal =
             i64::try_from(ordinal).map_err(|_| invalid(ValidationReason::InvalidRange))?;
-        let mut tag = PLAN_TAG.to_vec();
-        tag.extend_from_slice(self.plan.as_bytes());
         macro_rules! advance {
             ($clock:literal) => {
                 concat!(
                     "UPDATE content_jobs SET completed_units=$1
                     WHERE space_id=$2 AND job_id=$3 AND lease_owner=$4 AND lease_epoch=$5
-                      AND substr(result_msgpack,1,37)=$6 AND completed_units=$1-1
+                      AND import_plan_digest=$6 AND completed_units=$1-1
                       AND state='running' AND job_kind='import' AND payload_erased_by_purge=0
                       AND claim_space_epoch=(SELECT active_epoch FROM spaces WHERE space_id=$2)
                       AND total_units >= $1 AND lease_until_ms>", $clock, " RETURNING lease_until_ms",
@@ -399,7 +407,7 @@ impl ImportFence {
                     .bind(self.job.as_str())
                     .bind(&self.owner)
                     .bind(self.epoch.get() as i64)
-                    .bind(&tag)
+                    .bind(self.plan.as_bytes().as_slice())
                     .fetch_optional(&mut **conn)
                     .await
             }
@@ -412,7 +420,7 @@ impl ImportFence {
                 .bind(self.job.as_str())
                 .bind(&self.owner)
                 .bind(self.epoch.get() as i64)
-                .bind(&tag)
+                .bind(self.plan.as_bytes().as_slice())
                 .fetch_optional(&mut **conn)
                 .await
             }
@@ -447,7 +455,7 @@ impl CanonicalStore {
         &self,
         ctx: SpaceContext,
         request: Mutation<ContentJobKind>,
-        registration: Box<dyn RevocationLease>,
+        registration: Box<dyn ArchiveRevocationLease>,
     ) -> Result<Committed<ContentJob>, PortError> {
         if !matches!(
             request.input,
@@ -458,7 +466,13 @@ impl CanonicalStore {
         {
             return Err(invalid(ValidationReason::InvalidAuthority));
         }
-        super::create_job_impl(self, ctx, request, Some(registration)).await
+        Box::pin(super::create_job_impl(
+            self,
+            ctx,
+            request,
+            Some(registration),
+        ))
+        .await
     }
 
     pub async fn pinned_import_source(
@@ -596,18 +610,16 @@ impl CanonicalStore {
                         claimant.job.lease,
                     )
                     .await?;
-                    let mut wire = PLAN_TAG.to_vec();
-                    wire.extend_from_slice(plan.object.digest.as_bytes());
-                    const MAX_PLAN_BYTES: usize = MAX_MSGPACK_DECODE_BYTES - PLAN_TAG.len() - 32;
-                    let encoded = encode_msgpack_bounded::<MAX_PLAN_BYTES>(&plan, "import_plan")?
-                        .ok_or_else(|| invalid(ValidationReason::BudgetExceeded))?;
-                    wire.extend(encoded);
-                    let sql =
-                    "UPDATE content_jobs SET result_msgpack=$1, completed_units=0, total_units=$2
-                WHERE space_id=$3 AND job_id=$4";
+                    let encoded =
+                        encode_msgpack_bounded::<MAX_MSGPACK_DECODE_BYTES>(&plan, "import_plan")?
+                            .ok_or_else(|| invalid(ValidationReason::BudgetExceeded))?;
+                    let sql = "UPDATE content_jobs
+                        SET import_plan_digest=$1, import_plan_msgpack=$2, completed_units=0, total_units=$3
+                        WHERE space_id=$4 AND job_id=$5";
                     match tx {
                         BackendConn::Sqlite(conn) => sqlx::query(sql)
-                            .bind(&wire)
+                            .bind(plan.object.digest.as_bytes().as_slice())
+                            .bind(&encoded)
                             .bind(plan.entries as i64)
                             .bind(scope.space_id.as_str())
                             .bind(claimant.job.id.as_str())
@@ -615,7 +627,8 @@ impl CanonicalStore {
                             .await
                             .map(|_| ()),
                         BackendConn::Postgres(conn) => sqlx::query(sql)
-                            .bind(&wire)
+                            .bind(plan.object.digest.as_bytes().as_slice())
+                            .bind(&encoded)
                             .bind(plan.entries as i64)
                             .bind(scope.space_id.as_str())
                             .bind(claimant.job.id.as_str())
@@ -713,64 +726,164 @@ impl CanonicalStore {
         .map(drop)
     }
 
-    /// Validate archive placement using canonical path and class rules. A
-    /// folder may be reused only when it occupies the checked path.
-    pub async fn inspect_import_path(
+    /// Validate a batch of archive placements in a single read transaction using
+    /// canonical path and class rules. Stops at the first failing item so callers
+    /// can attribute the diagnostic to its exact entry path.
+    pub async fn inspect_import_paths(
         &self,
         ctx: &SpaceContext,
-        parent: &ImportParent,
-        slug: &str,
-        class: Option<DocClass>,
-    ) -> Result<Option<FolderId>, PortError> {
+        items: &[ImportPathCheck],
+    ) -> Result<Vec<Result<Option<FolderId>, PortError>>, PortError> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        if items.len() > IMPORT_BATCH_LIMIT {
+            return Err(invalid(ValidationReason::BudgetExceeded));
+        }
         let scope = ctx.scope().clone();
         let auth = ctx.auth().clone();
-        let parent = parent.clone();
-        let slug = slug.to_owned();
-        let fold = match class {
-            Some(_) => normalize_slug_key(&slug)?,
-            None => import_folder_key(&slug, parent.ancestors.is_empty())?,
-        };
+        let mut prepared = Vec::with_capacity(items.len());
+        for item in items {
+            let fold = match item.class {
+                Some(_) => normalize_slug_key(&item.slug).map_err(PortError::from),
+                None => import_folder_key(&item.slug, item.parent.ancestors.is_empty()),
+            };
+            match fold {
+                Ok(fold) => {
+                    prepared.push((item.parent.clone(), item.slug.clone(), item.class, fold))
+                }
+                Err(err) => {
+                    let mut out = Vec::with_capacity(prepared.len() + 1);
+                    for _ in 0..prepared.len() {
+                        out.push(Ok(None));
+                    }
+                    out.push(Err(err));
+                    return Ok(out);
+                }
+            }
+        }
         self.with_read_tx_budget(Some(&ctx.budget), |tx| {
             Box::pin(async move {
                 let live = load_space_record(tx, &scope.space_id).await?;
                 live.scope.check(&scope)?;
                 auth.authorize_job_write(&live.space, None)?;
-                validate_import_parent_tx(tx, &scope, &live.root_folder_id, &parent).await?;
-                let (facts, _) = build_resource_facts_tx(
-                    tx,
-                    &live.space,
-                    parent.folder(),
-                    class.unwrap_or(DocClass::UserDoc),
-                    None,
-                    true,
-                )
-                .await?;
-                auth.authorize_direct_write(&facts, &facts)?;
-                check_portable_sibling_tx(
-                    tx,
-                    &scope,
-                    parent.folder(),
-                    &slug,
-                    &fold,
-                    class.is_some(),
-                )
-                .await?;
-                if class.is_some() {
-                    if active_note_sibling_exists_tx(
-                        tx,
-                        &scope.space_id,
-                        parent.folder(),
-                        &fold,
-                        None,
-                    )
-                    .await?
-                    {
-                        return Err(path_conflict(&scope, parent.folder(), &slug));
+
+                let mut validated_parents = HashSet::new();
+                let mut authorized_classes = HashSet::new();
+                let mut note_queries: HashMap<FolderId, HashSet<String>> = HashMap::new();
+                let mut folder_queries: HashMap<FolderId, HashSet<String>> = HashMap::new();
+
+                for (index, (parent, _, class, fold)) in prepared.iter().enumerate() {
+                    if !validated_parents.contains(parent) {
+                        if let Err(err) =
+                            validate_import_parent_tx(tx, &scope, &live.root_folder_id, parent)
+                                .await
+                        {
+                            let mut out = Vec::with_capacity(index + 1);
+                            out.resize_with(index, || Ok(None));
+                            out.push(Err(err));
+                            return Ok(out);
+                        }
+                        validated_parents.insert(parent.clone());
                     }
-                    Ok(None)
-                } else {
-                    folder_at_tx(tx, &scope, parent.folder(), &fold).await
+                    let effective_class = class.unwrap_or(DocClass::UserDoc);
+                    let auth_key = (parent.folder().clone(), effective_class);
+                    if !authorized_classes.contains(&auth_key) {
+                        let res = async {
+                            let (facts, _) = build_resource_facts_tx(
+                                tx,
+                                &live.space,
+                                parent.folder(),
+                                effective_class,
+                                None,
+                                true,
+                            )
+                            .await?;
+                            auth.authorize_direct_write(&facts, &facts)?;
+                            Ok::<_, PortError>(())
+                        }
+                        .await;
+                        if let Err(err) = res {
+                            let mut out = Vec::with_capacity(index + 1);
+                            out.resize_with(index, || Ok(None));
+                            out.push(Err(err));
+                            return Ok(out);
+                        }
+                        authorized_classes.insert(auth_key);
+                    }
+                    let parent_id = parent.folder().clone();
+                    if class.is_some() {
+                        note_queries
+                            .entry(parent_id.clone())
+                            .or_default()
+                            .insert(fold.clone());
+                        folder_queries
+                            .entry(parent_id)
+                            .or_default()
+                            .insert(format!("{fold}.md"));
+                    } else {
+                        folder_queries
+                            .entry(parent_id.clone())
+                            .or_default()
+                            .insert(fold.clone());
+                        if let Some(note_fold) = fold.strip_suffix(".md") {
+                            note_queries
+                                .entry(parent_id)
+                                .or_default()
+                                .insert(note_fold.to_owned());
+                        }
+                    }
                 }
+
+                let mut active_notes: HashMap<FolderId, HashSet<String>> = HashMap::new();
+                for (parent_id, folds) in note_queries {
+                    let folds: Vec<String> = folds.into_iter().collect();
+                    let found =
+                        batch_active_note_slugs_tx(tx, &scope.space_id, &parent_id, &folds).await?;
+                    active_notes.insert(parent_id, found);
+                }
+
+                let mut active_folders: HashMap<FolderId, HashMap<String, FolderId>> =
+                    HashMap::new();
+                for (parent_id, folds) in folder_queries {
+                    let folds: Vec<String> = folds.into_iter().collect();
+                    let found =
+                        batch_active_folders_tx(tx, &scope.space_id, &parent_id, &folds).await?;
+                    active_folders.insert(parent_id, found);
+                }
+
+                let mut outcomes = Vec::with_capacity(prepared.len());
+                for (parent, slug, class, fold) in &prepared {
+                    let parent_id = parent.folder();
+                    if class.is_some() {
+                        let folder_conflict = active_folders
+                            .get(parent_id)
+                            .is_some_and(|m| m.contains_key(&format!("{fold}.md")));
+                        let note_conflict = active_notes
+                            .get(parent_id)
+                            .is_some_and(|s| s.contains(fold.as_str()));
+                        if folder_conflict || note_conflict {
+                            outcomes.push(Err(path_conflict(&scope, parent_id, slug)));
+                            return Ok(outcomes);
+                        }
+                        outcomes.push(Ok(None));
+                    } else {
+                        let note_conflict = fold.strip_suffix(".md").is_some_and(|note_fold| {
+                            active_notes
+                                .get(parent_id)
+                                .is_some_and(|s| s.contains(note_fold))
+                        });
+                        if note_conflict {
+                            outcomes.push(Err(path_conflict(&scope, parent_id, slug)));
+                            return Ok(outcomes);
+                        }
+                        let existing = active_folders
+                            .get(parent_id)
+                            .and_then(|m| m.get(fold.as_str()).cloned());
+                        outcomes.push(Ok(existing));
+                    }
+                }
+                Ok(outcomes)
             })
         })
         .await
@@ -935,13 +1048,12 @@ pub(super) async fn has_pinned_plan_tx(
     job: &JobId,
 ) -> Result<bool, PortError> {
     const SQL: &str = "SELECT EXISTS(SELECT 1 FROM content_jobs WHERE space_id=$1
-         AND job_id=$2 AND substr(result_msgpack,1,5)=$3)";
+         AND job_id=$2 AND import_plan_digest IS NOT NULL)";
     macro_rules! has_plan {
         ($conn:expr) => {
             sqlx::query_scalar(SQL)
                 .bind(scope.space_id.as_str())
                 .bind(job.as_str())
-                .bind(PLAN_TAG)
                 .fetch_one(&mut **$conn)
                 .await
         };
@@ -965,17 +1077,18 @@ async fn check_import_tx(
     if erased || !matches!(job.kind, ContentJobKind::Import { .. }) {
         return Err(invalid(ValidationReason::InvalidAuthority));
     }
-    let sql = "SELECT result_msgpack FROM content_jobs WHERE space_id=$1 AND job_id=$2";
-    let encoded: Option<Vec<u8>> = match tx {
+    let sql = "SELECT import_plan_digest, import_plan_msgpack FROM content_jobs
+               WHERE space_id=$1 AND job_id=$2";
+    let row: (Option<Vec<u8>>, Option<Vec<u8>>) = match tx {
         BackendConn::Sqlite(conn) => {
-            sqlx::query_scalar(sql)
+            sqlx::query_as(sql)
                 .bind(scope.space_id.as_str())
                 .bind(job_id.as_str())
                 .fetch_one(&mut **conn)
                 .await
         }
         BackendConn::Postgres(conn) => {
-            sqlx::query_scalar(sql)
+            sqlx::query_as(sql)
                 .bind(scope.space_id.as_str())
                 .bind(job_id.as_str())
                 .fetch_one(&mut **conn)
@@ -983,21 +1096,18 @@ async fn check_import_tx(
         }
     }
     .map_err(|err| internal_not_committed("read_import_progress", err.to_string()))?;
-    let plan = encoded
-        .map(|encoded| {
-            let bytes = encoded
-                .strip_prefix(PLAN_TAG)
-                .ok_or_else(|| invalid(ValidationReason::InvalidState))?;
-            let (digest, bytes) = bytes
-                .split_at_checked(32)
-                .ok_or_else(|| invalid(ValidationReason::InvalidDigest))?;
-            let plan: PinnedImportPlan = decode_msgpack_bounded(bytes, MAX_MSGPACK_DECODE_BYTES)?;
-            if digest != plan.object.digest.as_bytes() {
+    let plan = match row {
+        (None, None) => None,
+        (Some(digest), Some(encoded)) => {
+            let plan: PinnedImportPlan =
+                decode_msgpack_bounded(&encoded, MAX_MSGPACK_DECODE_BYTES)?;
+            if digest.as_slice() != plan.object.digest.as_bytes() {
                 return Err(invalid(ValidationReason::InvalidDigest));
             }
-            Ok(plan)
-        })
-        .transpose()?;
+            Some(plan)
+        }
+        _ => return Err(invalid(ValidationReason::InvalidState)),
+    };
     Ok((
         ImportProgress {
             plan,
@@ -1028,6 +1138,94 @@ pub(crate) async fn validate_import_parent_tx(
 }
 
 // The active sibling index covers non-root folders only.
+async fn batch_active_note_slugs_tx(
+    tx: &mut BackendConn<'_>,
+    space_id: &notarium_core::ids::SpaceId,
+    parent: &FolderId,
+    folds: &[String],
+) -> Result<HashSet<String>, PortError> {
+    if folds.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let rows: Vec<String> = match tx {
+        BackendConn::Sqlite(conn) => {
+            let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+                "SELECT slug_fold FROM note_heads WHERE space_id = ",
+            );
+            qb.push_bind(space_id.as_str())
+                .push(" AND parent_folder_id = ")
+                .push_bind(parent.as_str())
+                .push(" AND lifecycle_state = 'active' AND slug_fold IN (");
+            let mut sep = qb.separated(", ");
+            for fold in folds {
+                sep.push_bind(fold.as_str());
+            }
+            qb.push(")");
+            qb.build_query_scalar().fetch_all(&mut **conn).await
+        }
+        BackendConn::Postgres(conn) => {
+            sqlx::query_scalar(
+                "SELECT slug_fold FROM note_heads \
+                 WHERE space_id = $1 AND parent_folder_id = $2 \
+                   AND lifecycle_state = 'active' AND slug_fold = ANY($3)",
+            )
+            .bind(space_id.as_str())
+            .bind(parent.as_str())
+            .bind(folds)
+            .fetch_all(&mut **conn)
+            .await
+        }
+    }
+    .map_err(|err| crate::runtime::pg_read_error("batch_active_note_slugs", err))?;
+    Ok(rows.into_iter().collect())
+}
+
+async fn batch_active_folders_tx(
+    tx: &mut BackendConn<'_>,
+    space_id: &notarium_core::ids::SpaceId,
+    parent: &FolderId,
+    folds: &[String],
+) -> Result<HashMap<String, FolderId>, PortError> {
+    if folds.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows: Vec<(String, String)> = match tx {
+        BackendConn::Sqlite(conn) => {
+            let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+                "SELECT slug_fold, folder_id FROM folder_heads WHERE space_id = ",
+            );
+            qb.push_bind(space_id.as_str())
+                .push(" AND parent_folder_id = ")
+                .push_bind(parent.as_str())
+                .push(" AND lifecycle_state = 'active' AND is_root = 0 AND slug_fold IN (");
+            let mut sep = qb.separated(", ");
+            for fold in folds {
+                sep.push_bind(fold.as_str());
+            }
+            qb.push(")");
+            qb.build_query_as().fetch_all(&mut **conn).await
+        }
+        BackendConn::Postgres(conn) => {
+            sqlx::query_as(
+                "SELECT slug_fold, folder_id FROM folder_heads \
+                 WHERE space_id = $1 AND parent_folder_id = $2 \
+                   AND lifecycle_state = 'active' AND is_root = 0 AND slug_fold = ANY($3)",
+            )
+            .bind(space_id.as_str())
+            .bind(parent.as_str())
+            .bind(folds)
+            .fetch_all(&mut **conn)
+            .await
+        }
+    }
+    .map_err(|err| crate::runtime::pg_read_error("batch_active_folders", err))?;
+    let mut map = HashMap::with_capacity(rows.len());
+    for (slug_fold, folder_id) in rows {
+        map.insert(slug_fold, FolderId::parse(&folder_id)?);
+    }
+    Ok(map)
+}
+
 const FOLDER_AT_SQL: &str = "SELECT folder_id FROM folder_heads
     WHERE space_id=$1 AND parent_folder_id=$2 AND slug_fold=$3
       AND lifecycle_state='active' AND is_root=0";
@@ -1221,6 +1419,11 @@ mod settlement_tests {
         fn check(&self) -> Result<(), PortError> {
             self.0.fetch_add(1, Ordering::SeqCst);
             Ok(())
+        }
+    }
+    impl ArchiveRevocationLease for CountChecks {
+        fn revalidate_archive(&self) -> notarium_core::ports::PortFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
         }
     }
 

@@ -1172,27 +1172,23 @@ async fn l2_s3_minio_ce_modes_negative_controls_and_fencing_races() {
             );
             drop(store);
             rt.shutdown().await.unwrap();
+            // v1.0 bucket mode is immutable: switching an unversioned bucket to
+            // Enabled fails closed on retiring/reading parts that lack a real
+            // S3 version ID (no live `?versionId=null` upgrade path).
             let (reopened, runtime) =
                 CanonicalRuntime::open_with_s3_transport(cfg, Some(audit_transport.clone()))
                     .await
                     .unwrap();
-            reopened
-                .advance_space_lease(
-                    &maintenance_ctx(ServicePurpose::Revocation),
-                    &scope,
-                    epoch2.checked_next().unwrap(),
-                )
-                .await
-                .unwrap();
-            assert_eq!(
+            assert!(
                 reopened
-                    .execute_diagnostic_read_sql_for_test(
-                        None,
-                        "SELECT COUNT(*) FROM blob_retirements WHERE status = 'pending'"
+                    .advance_space_lease(
+                        &maintenance_ctx(ServicePurpose::Revocation),
+                        &scope,
+                        epoch2.checked_next().unwrap(),
                     )
                     .await
-                    .unwrap(),
-                0
+                    .is_err(),
+                "Enabled bucket must fail closed on pending retirement lacking an s3_version_id"
             );
             assert_eq!(
                 audit_transport
@@ -1200,54 +1196,6 @@ async fn l2_s3_minio_ce_modes_negative_controls_and_fencing_races() {
                     .load(Ordering::SeqCst),
                 0
             );
-            // Earlier parts are now the explicit S3 null version. The backup
-            // stream must read each exact version and must not retry a 404
-            // against whatever is currently visible at the unqualified key.
-            use notarium_core::{ids::BackupId, ports::BackupParticipantPort};
-            let id = BackupId::from_bytes([50; 16]);
-            let ctx = maintenance_ctx(ServicePurpose::Backup);
-            let mut source = reopened
-                .prepare(ctx.clone(), id.clone(), reopened.default_backup_budget())
-                .await
-                .unwrap();
-            let hold = source.acquire_hold().await.unwrap();
-            *audit_transport.version_read_fault.lock().unwrap() =
-                Some(("null".into(), VersionReadFault::NotFound));
-            for fault in [true, false] {
-                let (writer, mut reader) = tokio::sync::mpsc::channel(1);
-                let (result, actual) = tokio::join!(
-                    async {
-                        let result = reopened
-                            .stream_held_blob(
-                                &ctx.budget,
-                                &id,
-                                &scope,
-                                secret_prep.digest(),
-                                &writer,
-                            )
-                            .await;
-                        drop(writer);
-                        result
-                    },
-                    async {
-                        let mut bytes = Vec::new();
-                        while let Some(chunk) = reader.recv().await {
-                            bytes.extend_from_slice(&chunk);
-                        }
-                        bytes
-                    }
-                );
-                if fault {
-                    assert!(result.is_err());
-                    assert!(actual.is_empty());
-                    assert!(audit_transport.version_read_fault.lock().unwrap().is_none());
-                } else {
-                    assert_eq!(result.unwrap(), secret_payload.len() as u64);
-                    assert_eq!(actual, secret_payload);
-                }
-            }
-            hold.release().await.unwrap();
-            source.abort().await.unwrap();
             runtime.shutdown().await.unwrap();
         } else {
             drop(store);
@@ -1687,8 +1635,10 @@ async fn local_cas_mismatched_sqlite_pair_refuses_open_without_deleting_blobs() 
         "mismatched existing SQL open must NEVER delete physical CAS blobs"
     );
 
-    // 4. Even if `.pairing.json` is absent (pre-pairing legacy CAS), an empty SQL dir
-    //    or different SQLite DB still fails closed without deleting files.
+    // 4. Removing `.pairing.json` from a populated local CAS fails closed for
+    //    every opener (including the original DB; v1 never silently adopts an
+    //    unmarked populated CAS) without deleting any blob files.
+    let saved_pairing = fs::read(&pairing_file).unwrap();
     fs::remove_file(&pairing_file).unwrap();
     assert!(
         CanonicalRuntime::open(make_pair(&sql_legacy, &blob_a))
@@ -1701,19 +1651,27 @@ async fn local_cas_mismatched_sqlite_pair_refuses_open_without_deleting_blobs() 
             .is_err()
     );
     assert!(
+        CanonicalRuntime::open(make_pair(&sql_a, &blob_a))
+            .await
+            .is_err(),
+        "populated local CAS without .pairing.json must fail closed"
+    );
+    assert!(
+        !pairing_file.exists(),
+        "failed open must never recreate .pairing.json"
+    );
+    assert!(
         blob_path.is_file(),
-        "unmarked populated CAS must survive mismatched opens intact"
+        "unmarked populated CAS must survive rejected opens intact"
     );
 
-    // 5. Returning the original `(sql_a, blob_a)` pair succeeds, restores `.pairing.json`,
-    //    and reads the original note body cleanly.
+    // 5. Restoring `.pairing.json` on the original `(sql_a, blob_a)` pair
+    //    succeeds and reads the original note body cleanly.
+    fs::write(&pairing_file, &saved_pairing).unwrap();
     let (reopened, reopened_rt) = CanonicalRuntime::open(make_pair(&sql_a, &blob_a))
         .await
         .expect("restoring original SQLite + CAS pair must succeed");
-    assert!(
-        pairing_file.is_file(),
-        "valid pair reopen must re-bind blobs/.pairing.json"
-    );
+    assert!(pairing_file.is_file());
     let snap = reopened
         .get_note(
             owner_ctx.clone(),
@@ -1890,6 +1848,7 @@ async fn local_cas_pairing_rejects_empty_cas_unreadable_dir_and_partial_unmarked
     {
         use std::os::unix::fs::PermissionsExt;
         let pairing_file = blob_a.data_root().root().join("blobs/.pairing.json");
+        let saved_pairing = fs::read(&pairing_file).unwrap();
         fs::remove_file(&pairing_file).unwrap();
         let space_dir = blob_a
             .data_root()
@@ -1913,6 +1872,14 @@ async fn local_cas_pairing_rejects_empty_cas_unreadable_dir_and_partial_unmarked
             !pairing_file.exists(),
             "failed pre-open scan must not stamp .pairing.json"
         );
+        // Clean-slate v1: populated CAS without `.pairing.json` fails closed even with its own SQLite DB.
+        assert!(
+            CanonicalRuntime::open(make_pair(&sql_a, &blob_a))
+                .await
+                .is_err(),
+            "populated local CAS missing .pairing.json must fail closed"
+        );
+        fs::write(&pairing_file, &saved_pairing).unwrap();
 
         // Case 4: Leaf `.zst` symlink in an otherwise empty unmarked CAS must fail
         // closed during pre-open scan instead of being treated as an empty CAS.

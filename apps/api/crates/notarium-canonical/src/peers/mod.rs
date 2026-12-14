@@ -174,34 +174,27 @@ impl From<StoredJobPayloadV1> for ContentJobKind {
     }
 }
 
-const DELEGATED_PAYLOAD_TAG: &[u8] = b"NJ2\0";
+pub const MAX_JOB_DELEGATION_BYTES: usize = 64 * 1024;
 
-#[derive(Serialize, Deserialize)]
-struct DelegatedJobPayload<T = StoredJobPayloadV1> {
-    input: T,
-    delegation: JobDelegation,
-}
-
-/// SQL read limit including the historical tag before the bounded MessagePack body.
-pub const MAX_JOB_WIRE_BYTES: usize = MAX_MSGPACK_DECODE_BYTES + DELEGATED_PAYLOAD_TAG.len();
-
-fn encode_job_payload(value: &impl Serialize) -> Result<Vec<u8>, PortError> {
+fn encode_job_payload(value: &StoredJobPayloadV1) -> Result<Vec<u8>, PortError> {
     crate::codec::encode_msgpack_bounded::<MAX_MSGPACK_DECODE_BYTES>(value, "encode_job_payload")?
         .ok_or_else(|| DomainError::validation(ValidationReason::BudgetExceeded).into())
 }
 
-fn decode_job_payload(
-    bytes: &[u8],
-) -> Result<(StoredJobPayloadV1, Option<JobDelegation>), PortError> {
-    if let Some(bytes) = bytes.strip_prefix(DELEGATED_PAYLOAD_TAG) {
-        let payload: DelegatedJobPayload = decode_msgpack_bounded(bytes, MAX_MSGPACK_DECODE_BYTES)?;
-        Ok((payload.input, Some(payload.delegation)))
-    } else {
-        Ok((
-            decode_msgpack_bounded(bytes, MAX_MSGPACK_DECODE_BYTES)?,
-            None,
-        ))
-    }
+fn decode_job_payload(bytes: &[u8]) -> Result<StoredJobPayloadV1, PortError> {
+    decode_msgpack_bounded(bytes, MAX_MSGPACK_DECODE_BYTES)
+}
+
+fn encode_job_delegation(delegation: &JobDelegation) -> Result<Vec<u8>, PortError> {
+    crate::codec::encode_msgpack_bounded::<MAX_JOB_DELEGATION_BYTES>(
+        delegation,
+        "encode_job_delegation",
+    )?
+    .ok_or_else(|| DomainError::validation(ValidationReason::BudgetExceeded).into())
+}
+
+fn decode_job_delegation(bytes: &[u8]) -> Result<JobDelegation, PortError> {
+    decode_msgpack_bounded(bytes, MAX_JOB_DELEGATION_BYTES)
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -725,14 +718,13 @@ impl CanonicalStore {
                     .await?
                     .scope
                     .check(&scope)?;
-                let sql = "SELECT payload_msgpack FROM content_jobs
+                let sql = "SELECT delegation_msgpack FROM content_jobs
                     WHERE space_id = $1 AND job_id = $2 AND payload_erased_by_purge = 0
-                      AND job_kind IN ('import', 'export') AND length(payload_msgpack) <= $3";
+                      AND job_kind IN ('import', 'export')";
                 let bytes: Option<Vec<u8>> = match tx {
                     BackendConn::Sqlite(conn) => sqlx::query_scalar(sql)
                         .bind(scope.space_id.as_str())
                         .bind(id.as_str())
-                        .bind(MAX_JOB_WIRE_BYTES as i64)
                         .fetch_optional(&mut **conn)
                         .await
                         .map_err(|err| {
@@ -741,7 +733,6 @@ impl CanonicalStore {
                     BackendConn::Postgres(conn) => sqlx::query_scalar(sql)
                         .bind(scope.space_id.as_str())
                         .bind(id.as_str())
-                        .bind(MAX_JOB_WIRE_BYTES as i64)
                         .fetch_optional(&mut **conn)
                         .await
                         .map_err(|err| {
@@ -752,11 +743,9 @@ impl CanonicalStore {
                 let Some(bytes) = bytes else {
                     return Ok(None);
                 };
-                let (_, delegation) = decode_job_payload(&bytes)?;
-                if let Some(delegation) = &delegation {
-                    delegation.scope().check(&scope)?;
-                }
-                Ok(delegation)
+                let delegation = decode_job_delegation(&bytes)?;
+                delegation.scope().check(&scope)?;
+                Ok(Some(delegation))
             })
         })
         .await
@@ -1290,7 +1279,7 @@ fn decode_content_job_row(
         let bytes = payload_msgpack.ok_or_else(|| {
             internal_not_committed("missing_job_payload", "active job lacks payload_msgpack")
         })?;
-        let (stored_kind, _) = decode_job_payload(&bytes)?;
+        let stored_kind = decode_job_payload(&bytes)?;
         let parsed_artifacts: Vec<ArtifactId> = serde_json::from_str(&artifacts_json)
             .map_err(|err| internal_not_committed("corrupt_job_artifacts", err.to_string()))?;
         (stored_kind.into(), parsed_artifacts)
@@ -1348,45 +1337,44 @@ struct LoadedJobRow {
     required_classes_mask: i32,
 }
 
-// Never copy an oversized selection into the application to classify a row.
-fn oversized_export(kind: &str, erased: i64, payload: Option<&[u8]>) -> bool {
-    kind == "export"
-        && erased == 0
-        && payload.is_none_or(|wire| {
-            wire.strip_prefix(DELEGATED_PAYLOAD_TAG)
-                .unwrap_or(wire)
-                .len()
-                > MAX_MSGPACK_DECODE_BYTES
-        })
-}
-
-/// Check the retained input and visibility mask using the change reader's
-/// decoder. Return the selected notes that need purge ownership. The caller
-/// checks the MessagePack shape before deserialization. Only erased rows and
-/// blobs larger than MAX_JOB_WIRE_BYTES may omit the wire bytes.
+/// Check the retained input, delegation, and visibility mask using the change
+/// reader's decoder. Return the selected notes that need purge ownership. The
+/// caller checks MessagePack shape before deserialization.
 pub fn verify_retained_job_payload(
     kind: &str,
     erased: bool,
     required_classes_mask: i64,
     payload: Option<&[u8]>,
-    check_body: impl FnOnce(&[u8]) -> Result<(), PortError>,
+    delegation: Option<&[u8]>,
+    mut check_body: impl FnMut(&[u8]) -> Result<(), PortError>,
 ) -> Result<Vec<NoteId>, PortError> {
     let invalid = || DomainError::validation(ValidationReason::InvalidArchive);
     if !(0..=i64::from(ALL_DOC_CLASSES_MASK)).contains(&required_classes_mask) {
         return Err(invalid().into());
     }
+    let is_archive = matches!(kind, "import" | "export");
     let input = if erased {
-        if payload.is_some() {
+        if payload.is_some() || delegation.is_some() {
             return Err(invalid().into());
         }
         sanitize_erased_job_kind(kind).map_err(|_| invalid())?
-    } else if oversized_export(kind, 0, payload) {
-        // Historical oversized selections are hidden from job lists.
-        return Ok(Vec::new());
     } else {
         let wire = payload.ok_or_else(invalid)?;
-        check_body(wire.strip_prefix(DELEGATED_PAYLOAD_TAG).unwrap_or(wire))?;
-        let (input, _) = decode_job_payload(wire).map_err(|_| invalid())?;
+        if wire.len() > MAX_MSGPACK_DECODE_BYTES {
+            return Err(invalid().into());
+        }
+        check_body(wire)?;
+        let input = decode_job_payload(wire).map_err(|_| invalid())?;
+        if is_archive {
+            let del = delegation.ok_or_else(invalid)?;
+            if del.len() > MAX_JOB_DELEGATION_BYTES {
+                return Err(invalid().into());
+            }
+            check_body(del)?;
+            decode_job_delegation(del).map_err(|_| invalid())?;
+        } else if delegation.is_some() {
+            return Err(invalid().into());
+        }
         ContentJobKind::from(input)
     };
     let mandatory = i64::from(job_kind_mask(&input));
@@ -1394,9 +1382,6 @@ pub fn verify_retained_job_payload(
         return Err(invalid().into());
     }
     if let ContentJobKind::Export { notes, .. } = input {
-        // Every selected note contributed a class at enqueue. Current heads
-        // cannot reconstruct that set. Failed oversized jobs keep their mask
-        // even after the worker replaces the selection with an empty one.
         if !notes.is_empty() && required_classes_mask == 0 {
             return Err(invalid().into());
         }
@@ -1427,13 +1412,12 @@ async fn load_job_row_opt_tx(
     )> = match tx {
         BackendConn::Sqlite(conn) => {
             let r = sqlx::query(
-                "SELECT job_kind, CASE WHEN length(payload_msgpack) <= $1 THEN payload_msgpack END AS payload_msgpack, payload_erased_by_purge, required_classes_mask,
+                "SELECT job_kind, payload_msgpack, payload_erased_by_purge, required_classes_mask,
                         state, lease_owner, lease_epoch, lease_until_ms, attempts,
                         completed_units, total_units, artifacts_json
                  FROM content_jobs
-                 WHERE space_id = $2 AND job_id = $3",
+                 WHERE space_id = $1 AND job_id = $2",
             )
-            .bind(MAX_JOB_WIRE_BYTES as i64)
             .bind(space_id.as_str())
             .bind(job_id.as_str())
             .fetch_optional(&mut **conn)
@@ -1458,14 +1442,13 @@ async fn load_job_row_opt_tx(
         }
         BackendConn::Postgres(conn) => {
             let r = sqlx::query(
-                "SELECT job_kind, CASE WHEN length(payload_msgpack) <= $1 THEN payload_msgpack END AS payload_msgpack, payload_erased_by_purge::BIGINT AS pe,
+                "SELECT job_kind, payload_msgpack, payload_erased_by_purge::BIGINT AS pe,
                         required_classes_mask::BIGINT AS rcm, state,
                         lease_owner, lease_epoch, lease_until_ms, attempts::BIGINT AS att,
                         completed_units, total_units, artifacts_json
                  FROM content_jobs
-                 WHERE space_id = $2 AND job_id = $3",
+                 WHERE space_id = $1 AND job_id = $2",
             )
-            .bind(MAX_JOB_WIRE_BYTES as i64)
             .bind(space_id.as_str())
             .bind(job_id.as_str())
             .fetch_optional(&mut **conn)
@@ -1508,9 +1491,6 @@ async fn load_job_row_opt_tx(
         return Ok(None);
     };
 
-    if oversized_export(&jkind, perased, pmsg.as_deref()) {
-        return Err(DomainError::validation(ValidationReason::BudgetExceeded).into());
-    }
     let job = decode_content_job_row(
         job_id.as_str().to_owned(),
         jkind,
@@ -1663,7 +1643,7 @@ async fn create_job_impl(
     store: &CanonicalStore,
     ctx: SpaceContext,
     request: Mutation<ContentJobKind>,
-    registration: Option<Box<dyn notarium_core::ports::RevocationLease>>,
+    registration: Option<Box<dyn notarium_core::ports::ArchiveRevocationLease>>,
 ) -> Result<Committed<ContentJob>, PortError> {
     let deadline = crate::domain::common::CommandDeadline::start(&ctx.budget, "create_job");
     validate_mutation_identity(&ctx, &request.identity)?;
@@ -1682,48 +1662,48 @@ async fn create_job_impl(
     space_rec.scope.check(ctx.scope())?;
 
     let payload_wire = StoredJobPayloadV1::from(request.input);
-    let delegation = match &payload_wire {
+    let is_archive = matches!(
+        &payload_wire,
         StoredJobPayloadV1::Import { .. }
-        | StoredJobPayloadV1::Export { .. }
-        | StoredJobPayloadV1::ExportSpace { .. } => JobDelegation::capture(ctx.auth(), ctx.scope()),
-        _ => None,
-    };
-    // Only the registered path can create a job with executable authority.
-    // Low-level callers without credentials can still exercise the job port.
-    if registration.is_some() != delegation.is_some() {
-        return Err(DomainError::validation(ValidationReason::InvalidAuthority).into());
-    }
-    let admission = registration.map(|lease| ArchiveAdmission::new(lease, &ctx, deadline));
-    check_admission(admission.as_deref())?;
-    let identity_payload = encode_job_payload(&payload_wire)?;
-    let delegated_bytes = if let Some(delegation) = delegation {
-        let body = encode_job_payload(&DelegatedJobPayload {
-            input: &payload_wire,
-            delegation,
-        })?;
-        let mut wire = Vec::with_capacity(DELEGATED_PAYLOAD_TAG.len() + body.len());
-        wire.extend_from_slice(DELEGATED_PAYLOAD_TAG);
-        wire.extend_from_slice(&body);
-        Some(wire)
+            | StoredJobPayloadV1::Export { .. }
+            | StoredJobPayloadV1::ExportSpace { .. }
+    );
+    let delegation = if is_archive {
+        let Some(delegation) = JobDelegation::capture(ctx.auth(), ctx.scope()) else {
+            return Err(DomainError::validation(ValidationReason::InvalidAuthority).into());
+        };
+        if registration.is_none() {
+            return Err(DomainError::validation(ValidationReason::InvalidAuthority).into());
+        }
+        Some(delegation)
     } else {
+        if registration.is_some() {
+            return Err(DomainError::validation(ValidationReason::InvalidAuthority).into());
+        }
         None
     };
+    let admission = registration.map(|lease| ArchiveAdmission::new(lease, &ctx, deadline));
+    check_admission(admission.as_deref())?;
+    let payload_bytes = encode_job_payload(&payload_wire)?;
+    let delegation_bytes = delegation.as_ref().map(encode_job_delegation).transpose()?;
     let input = ContentJobKind::from(payload_wire);
     let export_notes = match &input {
         ContentJobKind::Export { notes, .. } => notes.as_slice(),
         _ => &[][..],
     };
-    // A receipt without delegation or a pinned source cannot satisfy enqueue.
     let operation = if admission.is_some() {
         "create_archive_job"
     } else {
         "create_job"
     };
-    let mut idemp =
-        derive_command_identity_spec(&ctx, &request.identity, operation, &identity_payload)
-            .for_job(ctx.auth(), None, export_notes, Some(input.clone()));
+    let mut idemp = derive_command_identity_spec(
+        &ctx,
+        &request.identity,
+        operation,
+        &payload_bytes,
+    )
+    .for_job(ctx.auth(), None, export_notes, Some(input.clone()));
     idemp.archive_admission = admission.clone();
-    let payload_bytes = delegated_bytes.unwrap_or(identity_payload);
 
     let scope = space_rec.scope.clone();
     let active_epoch = space_rec.active_epoch;
@@ -1775,16 +1755,17 @@ async fn create_job_impl(
                     BackendConn::Sqlite(conn) => {
                         sqlx::query(
                             "INSERT INTO content_jobs (
-                                space_id, job_id, job_kind, payload_msgpack, payload_erased_by_purge,
-                                required_classes_mask, state, lease_owner, lease_epoch, lease_until_ms,
-                                attempts, completed_units, total_units, artifacts_json, result_msgpack,
-                                error_ref, created_seq, updated_seq
-                             ) VALUES (?, ?, ?, ?, 0, ?, 'queued', NULL, 0, NULL, 0, 0, ?, '[]', NULL, NULL, ?, ?)",
+                                space_id, job_id, job_kind, payload_msgpack, delegation_msgpack,
+                                payload_erased_by_purge, required_classes_mask, state, lease_owner,
+                                lease_epoch, lease_until_ms, attempts, completed_units, total_units,
+                                artifacts_json, result_msgpack, error_ref, created_seq, updated_seq
+                             ) VALUES (?, ?, ?, ?, ?, 0, ?, 'queued', NULL, 0, NULL, 0, 0, ?, '[]', NULL, NULL, ?, ?)",
                         )
                         .bind(scope.space_id.as_str())
                         .bind(job_id.as_str())
                         .bind(jkind_str)
                         .bind(&payload_bytes)
+                        .bind(delegation_bytes.as_deref())
                         .bind(required_classes_mask)
                         .bind(tot_i64)
                         .bind(seq_i64)
@@ -1796,16 +1777,17 @@ async fn create_job_impl(
                     BackendConn::Postgres(conn) => {
                         sqlx::query(
                             "INSERT INTO content_jobs (
-                                space_id, job_id, job_kind, payload_msgpack, payload_erased_by_purge,
-                                required_classes_mask, state, lease_owner, lease_epoch, lease_until_ms,
-                                attempts, completed_units, total_units, artifacts_json, result_msgpack,
-                                error_ref, created_seq, updated_seq
-                             ) VALUES ($1, $2, $3, $4, 0, $5, 'queued', NULL, 0, NULL, 0, 0, $6, '[]', NULL, NULL, $7, $7)",
+                                space_id, job_id, job_kind, payload_msgpack, delegation_msgpack,
+                                payload_erased_by_purge, required_classes_mask, state, lease_owner,
+                                lease_epoch, lease_until_ms, attempts, completed_units, total_units,
+                                artifacts_json, result_msgpack, error_ref, created_seq, updated_seq
+                             ) VALUES ($1, $2, $3, $4, $5, 0, $6, 'queued', NULL, 0, NULL, 0, 0, $7, '[]', NULL, NULL, $8, $8)",
                         )
                         .bind(scope.space_id.as_str())
                         .bind(job_id.as_str())
                         .bind(jkind_str)
                         .bind(&payload_bytes)
+                        .bind(delegation_bytes.as_deref())
                         .bind(required_classes_mask)
                         .bind(tot_i64)
                         .bind(seq_i64)
@@ -1997,9 +1979,10 @@ async fn import_diagnostic_tx(
     let Some(caller) = JobDelegation::capture(auth, scope) else {
         return Ok(None);
     };
-    let sql = "SELECT payload_msgpack, result_msgpack FROM content_jobs
+    let sql = "SELECT delegation_msgpack, result_msgpack FROM content_jobs
                WHERE space_id=$1 AND job_id=$2 AND payload_erased_by_purge=0
-                 AND state='failed' AND job_kind='import' AND result_msgpack IS NOT NULL";
+                 AND state='failed' AND job_kind='import'
+                 AND delegation_msgpack IS NOT NULL AND result_msgpack IS NOT NULL";
     let row: Option<(Vec<u8>, Vec<u8>)> = match tx {
         BackendConn::Sqlite(conn) => {
             sqlx::query_as(sql)
@@ -2017,16 +2000,15 @@ async fn import_diagnostic_tx(
         }
     }
     .map_err(|err| internal_not_committed("read_import_diagnostic", err.to_string()))?;
-    let Some((payload, result)) = row else {
+    let Some((delegation_bytes, result)) = row else {
         return Ok(None);
     };
-    let (_, delegation) = decode_job_payload(&payload)?;
-    if delegation.is_some_and(|d| {
-        d.scope() == scope
-            && d.principal() == caller.principal()
-            && d.grant() == caller.grant()
-            && d.credential_reference() == caller.credential_reference()
-    }) {
+    let d = decode_job_delegation(&delegation_bytes)?;
+    if d.scope() == scope
+        && d.principal() == caller.principal()
+        && d.grant() == caller.grant()
+        && d.credential_reference() == caller.credential_reference()
+    {
         let diagnostic: ImportDiagnostic =
             decode_msgpack_bounded(&result, MAX_MSGPACK_DECODE_BYTES)?;
         validate_import_diagnostic(&diagnostic)?;
@@ -2534,10 +2516,8 @@ fn push_sqlite_jobs_arm_sql(
     if keys_only {
         qb.push("SELECT job_id, created_seq FROM content_jobs WHERE space_id = ");
     } else {
-        qb.push("SELECT job_id, job_kind, CASE WHEN length(payload_msgpack) <= ");
-        qb.push_bind(MAX_JOB_WIRE_BYTES as i64);
         qb.push(
-            " THEN payload_msgpack END, payload_erased_by_purge,
+            "SELECT job_id, job_kind, payload_msgpack, payload_erased_by_purge,
                     state, completed_units, total_units, lease_epoch, artifacts_json, created_seq
              FROM content_jobs
              WHERE space_id = ",
@@ -2596,10 +2576,8 @@ fn push_sqlite_jobs_page_sql(
         // Project only covering `(job_id, created_seq)` inside each UNION ALL arm so
         // SQLite never copies `payload_msgpack` BLOBs into temp B-trees, then fetch
         // full rows by PK for at most `fetch_limit` winners.
-        qb.push("SELECT cj.job_id, cj.job_kind, CASE WHEN length(cj.payload_msgpack) <= ");
-        qb.push_bind(MAX_JOB_WIRE_BYTES as i64);
         qb.push(
-            " THEN cj.payload_msgpack END, cj.payload_erased_by_purge,
+            "SELECT cj.job_id, cj.job_kind, cj.payload_msgpack, cj.payload_erased_by_purge,
                     cj.state, cj.completed_units, cj.total_units, cj.lease_epoch,
                     cj.artifacts_json, cj.created_seq
              FROM (
@@ -2645,10 +2623,8 @@ fn push_pg_jobs_arm_sql(
     if keys_only {
         qb.push("SELECT job_id, created_seq FROM content_jobs WHERE space_id = ");
     } else {
-        qb.push("SELECT job_id, job_kind, CASE WHEN length(payload_msgpack) <= ");
-        qb.push_bind(MAX_JOB_WIRE_BYTES as i64);
         qb.push(
-            " THEN payload_msgpack END, payload_erased_by_purge::BIGINT AS pe,
+            "SELECT job_id, job_kind, payload_msgpack, payload_erased_by_purge::BIGINT AS pe,
                     state, completed_units, total_units, lease_epoch, artifacts_json, created_seq
              FROM content_jobs
              WHERE space_id = ",
@@ -2730,10 +2706,9 @@ fn push_pg_jobs_page_sql(
         }
         qb.push(") AS filtered_jobs ORDER BY created_seq DESC, job_id COLLATE \"C\" ASC LIMIT ");
         qb.push_bind(fetch_limit);
-        qb.push(") SELECT cj.job_id, cj.job_kind, CASE WHEN length(cj.payload_msgpack) <= ");
-        qb.push_bind(MAX_JOB_WIRE_BYTES as i64);
         qb.push(
-            " THEN cj.payload_msgpack END, cj.payload_erased_by_purge::BIGINT AS pe,
+            ") SELECT cj.job_id, cj.job_kind, cj.payload_msgpack,
+                     cj.payload_erased_by_purge::BIGINT AS pe,
                      cj.state, cj.completed_units, cj.total_units, cj.lease_epoch,
                      cj.artifacts_json, cj.created_seq
               FROM winners w
@@ -3149,50 +3124,34 @@ async fn query_jobs_page_tx(
         String,
         i64,
     );
-    let mut out = Vec::with_capacity(fetch_limit as usize);
-    let mut after = after_key.cloned();
-    // Bound payloads only after the index-only UNION selects its winners.
-    // If an oversized row is hidden, seek past it to fill the page and lookahead.
-    while (out.len() as i64) < fetch_limit {
-        let remaining = fetch_limit - out.len() as i64;
-        macro_rules! read {
-            ($conn:expr, $dialect:ty, $build:ident) => {{
-                let mut qb = sqlx::QueryBuilder::<$dialect>::new("");
-                let persistent = $build(
-                    &mut qb,
-                    space_id.as_str(),
-                    base_cut_i64,
-                    caller_mask,
-                    &state_strs,
-                    after.as_ref(),
-                    remaining,
-                );
-                qb.build_query_as::<RawJob>()
-                    .persistent(persistent)
-                    .fetch_all(&mut **$conn)
-                    .await
-            }};
-        }
-        let rows = match tx {
-            BackendConn::Sqlite(conn) => read!(conn, sqlx::Sqlite, push_sqlite_jobs_page_sql)
-                .map_err(|err| internal_not_committed("sqlite_list_jobs", err.to_string()))?,
-            BackendConn::Postgres(conn) => read!(conn, sqlx::Postgres, push_pg_jobs_page_sql)
-                .map_err(|err| crate::runtime::pg_read_error("pg_list_jobs", err))?,
-        };
-        let full = rows.len() as i64 == remaining;
-        if full {
-            after = rows.last().map(|(id, .., seq)| (*seq, id.clone()));
-        }
-        for (jid, jk, pmsg, pe, st, comp, tot, le, art, cseq) in rows {
-            if oversized_export(&jk, pe, pmsg.as_deref()) {
-                continue;
-            }
-            let job = decode_content_job_row(jid, jk, pmsg, pe, st, comp, tot, le, art)?;
-            out.push((cseq, job));
-        }
-        if !full {
-            break;
-        }
+    macro_rules! read {
+        ($conn:expr, $dialect:ty, $build:ident) => {{
+            let mut qb = sqlx::QueryBuilder::<$dialect>::new("");
+            let persistent = $build(
+                &mut qb,
+                space_id.as_str(),
+                base_cut_i64,
+                caller_mask,
+                &state_strs,
+                after_key,
+                fetch_limit,
+            );
+            qb.build_query_as::<RawJob>()
+                .persistent(persistent)
+                .fetch_all(&mut **$conn)
+                .await
+        }};
+    }
+    let rows = match tx {
+        BackendConn::Sqlite(conn) => read!(conn, sqlx::Sqlite, push_sqlite_jobs_page_sql)
+            .map_err(|err| internal_not_committed("sqlite_list_jobs", err.to_string()))?,
+        BackendConn::Postgres(conn) => read!(conn, sqlx::Postgres, push_pg_jobs_page_sql)
+            .map_err(|err| crate::runtime::pg_read_error("pg_list_jobs", err))?,
+    };
+    let mut out = Vec::with_capacity(rows.len());
+    for (jid, jk, pmsg, pe, st, comp, tot, le, art, cseq) in rows {
+        let job = decode_content_job_row(jid, jk, pmsg, pe, st, comp, tot, le, art)?;
+        out.push((cseq, job));
     }
     Ok(out)
 }
@@ -3308,6 +3267,8 @@ async fn cancel_job_impl(
                                  lease_owner = NULL,
                                  lease_until_ms = NULL,
                                  claim_space_epoch = NULL,
+                                 import_plan_digest = NULL,
+                                 import_plan_msgpack = NULL,
                                  lease_epoch = ?,
                                  updated_seq = ?
                              WHERE space_id = ? AND job_id = ?",
@@ -3329,6 +3290,8 @@ async fn cancel_job_impl(
                                  lease_owner = NULL,
                                  lease_until_ms = NULL,
                                  claim_space_epoch = NULL,
+                                 import_plan_digest = NULL,
+                                 import_plan_msgpack = NULL,
                                  lease_epoch = $1,
                                  updated_seq = $2
                              WHERE space_id = $3 AND job_id = $4",
@@ -3506,7 +3469,7 @@ async fn next_claimable_job(
             let locked = sqlx::query_scalar::<_, i32>(
                 "SELECT 1 FROM content_jobs WHERE space_id=$1 AND job_id=$2
                  AND (state='queued' OR (state='running' AND
-                      (lease_until_ms<=$3 OR claim_space_epoch IS DISTINCT FROM $4)))
+                      (lease_until_ms<=$3 OR claim_space_epoch<>$4)))
                  FOR UPDATE SKIP LOCKED",
             )
             .bind(scope.space_id.as_str())
@@ -3587,54 +3550,6 @@ async fn require_active_job_lease_tx(
         return Err(DomainError::validation(ValidationReason::InvalidAuthority).into());
     }
     Ok((job, now, erased, until))
-}
-
-// Old writers could persist a selected export that its worker could never decode.
-// Finish only this locked candidate; a database or transport failure still rolls back.
-async fn fail_oversized_export_tx(
-    tx: &mut BackendConn<'_>,
-    scope: &HistoryScope,
-    id: &JobId,
-    seq: SpaceSeq,
-) -> Result<(), PortError> {
-    let payload = encode_job_payload(&StoredJobPayloadV1::Export {
-        notes: Vec::new(),
-        encrypted: false,
-    })?;
-    let error = crate::codec::diagnostic_digest("claim_export", "payload_size_limit");
-    const FAIL: &str = "UPDATE content_jobs SET state='failed', payload_msgpack=$1, error_ref=$2,
-        lease_epoch=lease_epoch+1, lease_owner=NULL, lease_until_ms=NULL, claim_space_epoch=NULL,
-        completed_units=0, total_units=NULL, artifacts_json='[]', result_msgpack=NULL, updated_seq=$3
-        WHERE space_id=$4 AND job_id=$5 AND job_kind='export' AND payload_erased_by_purge=0
-          AND (length(payload_msgpack)>$6 OR (length(payload_msgpack)>$7 AND substr(payload_msgpack,1,4)<>$8))";
-    macro_rules! fail {
-        ($conn:expr) => {
-            sqlx::query(FAIL)
-                .bind(payload.as_slice())
-                .bind(error.as_bytes().as_slice())
-                .bind(seq.get() as i64)
-                .bind(scope.space_id.as_str())
-                .bind(id.as_str())
-                .bind(MAX_JOB_WIRE_BYTES as i64)
-                .bind(MAX_MSGPACK_DECODE_BYTES as i64)
-                .bind(DELEGATED_PAYLOAD_TAG)
-                .execute(&mut **$conn)
-                .await
-                .map(|result| result.rows_affected())
-        };
-    }
-    let affected = match tx {
-        BackendConn::Sqlite(conn) => fail!(conn),
-        BackendConn::Postgres(conn) => fail!(conn),
-    }
-    .map_err(|e| crate::runtime::pg_read_error("fail_oversized_export", e))?;
-    if affected != 1 {
-        return Err(internal_not_committed(
-            "fail_oversized_export",
-            "locked candidate did not match",
-        ));
-    }
-    Ok(())
 }
 
 fn claim_artifacts(
@@ -3733,17 +3648,9 @@ async fn claim_next_job_impl(
                     attempts: prev_attempts,
                     payload_erased_by_purge: erased,
                     ..
-                } = match load_job_row_opt_tx(tx, &scope_cl.space_id, &jid).await {
-                    Ok(Some(row)) => row,
-                    Ok(None) => return Err(DomainError::ResourceNotFound.into()),
-                    Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
-                        if diagnostic.reason == ValidationReason::BudgetExceeded =>
-                    {
-                        fail_oversized_export_tx(tx, &scope_cl, &jid, seq).await?;
-                        return claim_artifacts(&jid, seq, None);
-                    }
-                    Err(error) => return Err(error),
-                };
+                } = load_job_row_opt_tx(tx, &scope_cl.space_id, &jid)
+                    .await?
+                    .ok_or(DomainError::ResourceNotFound)?;
 
                 let new_lease = job.lease.checked_next()?;
                 let new_attempts = prev_attempts.saturating_add(1);
@@ -4187,6 +4094,8 @@ async fn complete_job_impl(
                                  lease_owner = NULL,
                                  lease_until_ms = NULL,
                                  claim_space_epoch = NULL,
+                                 import_plan_digest = NULL,
+                                 import_plan_msgpack = NULL,
                                  lease_epoch = ?,
                                  completed_units = ?,
                                  total_units = ?,
@@ -4219,6 +4128,8 @@ async fn complete_job_impl(
                                  lease_owner = NULL,
                                  lease_until_ms = NULL,
                                  claim_space_epoch = NULL,
+                                 import_plan_digest = NULL,
+                                 import_plan_msgpack = NULL,
                                  lease_epoch = $2,
                                  completed_units = $3,
                                  total_units = $4,

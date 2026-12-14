@@ -1,5 +1,6 @@
 use super::{
-    authority, change_note_metadata, change_sqlite_archive, repackage_database, stale_carrier,
+    authority, change_note_metadata, change_sqlite_archive, change_sqlite_archive_unchecked,
+    repackage_database, stale_carrier,
 };
 use notarium_canonical::{
     backup::{PG_SLICE_MAX_BYTES, PostgresSpoolValue, scan_postgres_spool_v1},
@@ -294,6 +295,18 @@ impl HistoryCase {
         carrier: &[u8],
     ) -> Cursor<Vec<u8>> {
         match target {
+            RestoreTarget::Local { .. }
+                if matches!(
+                    self,
+                    Self::JobInputMissing
+                        | Self::ErasedJobWithPayload
+                        | Self::ErasedExportWithoutEncryptedClass
+                ) =>
+            {
+                change_sqlite_archive_unchecked(path, scratch, "canonical", |db| {
+                    self.sqlite(db, carrier)
+                })
+            }
             RestoreTarget::Local { .. } => {
                 change_sqlite_archive(path, scratch, "canonical", |db| self.sqlite(db, carrier))
             }
@@ -621,7 +634,7 @@ impl HistoryCase {
                         .iter_mut()
                         .find(|r| matches!(&r[2],Text(kind) if kind=="import"))
                         .unwrap();
-                    assert_eq!(job[4], Int(0));
+                    assert_eq!(job[7], Int(0));
                     job[3] = if self == JobInputMissing {
                         Null
                     } else {
@@ -642,17 +655,18 @@ impl HistoryCase {
                         .iter_mut()
                         .find(|r| matches!(&r[2], Text(kind) if kind=="export"))
                         .unwrap();
-                    assert_eq!(job[4], Int(0));
+                    assert_eq!(job[7], Int(0));
                     assert!(matches!(job[3], Bytes(_)));
-                    assert_eq!(job[5], Int(31));
+                    assert_eq!(job[8], Int(31));
                     match self {
                         MissingJobOwner => job[3] = Bytes(selected_export(note)),
-                        ErasedJobWithPayload => job[4] = Int(1),
-                        IncompleteSpaceExportMask => job[5] = Int(15),
+                        ErasedJobWithPayload => job[7] = Int(1),
+                        IncompleteSpaceExportMask => job[8] = Int(15),
                         ErasedExportWithoutEncryptedClass => {
                             job[3] = Null;
-                            job[4] = Int(1);
-                            job[5] = Int(1);
+                            job[4] = Null;
+                            job[7] = Int(1);
+                            job[8] = Int(1);
                         }
                         _ => unreachable!(),
                     }
@@ -1630,5 +1644,296 @@ pub(super) async fn reject_corrupt_history(path: &Path, scratch: &Path, target: 
         }),
     };
     reject_archive(target, false_cover, "false folder_page on non-index note").await;
+    assert_uninstalled(target).await;
+
+    // Bidirectional `folder_heads.cover_note_id` invariant:
+    // (1) clearing cover_note_id while an active `index` note exists must fail,
+    // (2) pointing cover_note_id at a non-index note must fail.
+    for clear_cover in [true, false] {
+        let broken_cover = match target {
+            RestoreTarget::Local { .. } => {
+                change_sqlite_archive(path, scratch, "canonical", |db| {
+                    if clear_cover {
+                        assert_eq!(
+                        db.execute(
+                            "UPDATE folder_heads SET cover_note_id=NULL WHERE cover_note_id IS NOT NULL",
+                            [],
+                        )
+                        .unwrap(),
+                        1
+                    );
+                    } else {
+                        let non_index: String = db
+                            .query_row(
+                                "SELECT note_id FROM note_heads WHERE slug='renamed-schema'",
+                                [],
+                                |row| row.get(0),
+                            )
+                            .unwrap();
+                        assert_eq!(
+                            db.execute(
+                                "UPDATE folder_heads SET cover_note_id=?1 WHERE is_root=1",
+                                [non_index],
+                            )
+                            .unwrap(),
+                            1
+                        );
+                    }
+                })
+            }
+            RestoreTarget::Cloud(_) => repackage_database(path, "canonical", |spool| {
+                let non_index = table_rows(spool, "note_heads")
+                    .into_iter()
+                    .find(|row| matches!(&row[3], Text(slug) if slug == "renamed-schema"))
+                    .unwrap()[1]
+                    .clone();
+                change_table(spool, "folder_heads", |rows| {
+                    if clear_cover {
+                        let covered = rows
+                            .iter_mut()
+                            .find(|row| !matches!(row[11], PostgresSpoolValue::Null))
+                            .unwrap();
+                        covered[11] = PostgresSpoolValue::Null;
+                    } else {
+                        let root = rows.iter_mut().find(|row| row[3] == Int(1)).unwrap();
+                        root[11] = non_index;
+                    }
+                });
+            }),
+        };
+        reject_archive(
+            target,
+            broken_cover,
+            ("folder cover invariant", clear_cover),
+        )
+        .await;
+    }
+
+    // A folder cycle and `is_root=1 && is_project=1` must fail.
+    for root_project in [false, true] {
+        let bad_tree = match target {
+            RestoreTarget::Local { .. } => {
+                change_sqlite_archive_unchecked(path, scratch, "canonical", |db| {
+                    if root_project {
+                        assert_eq!(
+                            db.execute("UPDATE folder_heads SET is_project=1 WHERE is_root=1", [])
+                                .unwrap(),
+                            1
+                        );
+                    } else {
+                        assert_eq!(
+                            db.execute(
+                                "UPDATE folder_heads SET parent_folder_id=folder_id WHERE is_root=0",
+                                [],
+                            )
+                            .unwrap(),
+                            1
+                        );
+                    }
+                })
+            }
+            RestoreTarget::Cloud(_) => repackage_database(path, "canonical", |spool| {
+                change_table(spool, "folder_heads", |rows| {
+                    if root_project {
+                        let root = rows.iter_mut().find(|row| row[3] == Int(1)).unwrap();
+                        root[7] = Int(1);
+                    } else {
+                        let child = rows.iter_mut().find(|row| row[3] == Int(0)).unwrap();
+                        let self_id = child[1].clone();
+                        child[2] = self_id;
+                    }
+                });
+            }),
+        };
+        reject_archive(target, bad_tree, ("folder tree invariant", root_project)).await;
+    }
+
+    // A closed collab session on a purged note, a closed session with an
+    // active owner_id, and a checkpoint with lease=0 and seq=1 must fail.
+    for case in [
+        "closed_on_purged",
+        "closed_with_owner",
+        "checkpoint_zero_lease",
+    ] {
+        let bad_collab = match target {
+            RestoreTarget::Local { .. } => {
+                change_sqlite_archive_unchecked(path, scratch, "canonical", |db| {
+                    let (space_id, purged_note, purged_rev, purged_seq): (
+                        String,
+                        String,
+                        String,
+                        i64,
+                    ) = db
+                        .query_row(
+                            "SELECT space_id, note_id, head_rev_id, updated_seq
+                         FROM note_heads WHERE lifecycle_state='purged' LIMIT 1",
+                            [],
+                            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                        )
+                        .unwrap();
+                    let (active_note, active_rev, active_seq): (String, String, i64) = db
+                    .query_row(
+                        "SELECT note_id, head_rev_id, updated_seq
+                         FROM note_heads WHERE doc_class='user-doc' AND lifecycle_state='active' LIMIT 1",
+                        [],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    )
+                    .unwrap();
+                    match case {
+                        "closed_on_purged" => {
+                            db.execute(
+                            "INSERT INTO collab_sessions
+                                (space_id,note_id,lease_epoch,lineage_epoch,carrier_rev_id,
+                                 yrs_snapshot_blake3,room_state,owner_id,updated_seq,yrs_snapshot_blob)
+                             VALUES(?1,?2,1,1,?3,NULL,'closed',NULL,?4,NULL)",
+                            rusqlite::params![space_id, purged_note, purged_rev, purged_seq],
+                        )
+                        .unwrap();
+                            db.execute(
+                                "INSERT INTO collab_checkpoints VALUES(?1,?2,0,0,0)",
+                                rusqlite::params![space_id, purged_note],
+                            )
+                            .unwrap();
+                        }
+                        "closed_with_owner" => {
+                            db.execute(
+                            "INSERT INTO collab_sessions
+                                (space_id,note_id,lease_epoch,lineage_epoch,carrier_rev_id,
+                                 yrs_snapshot_blake3,room_state,owner_id,updated_seq,yrs_snapshot_blob)
+                             VALUES(?1,?2,1,1,?3,NULL,'closed','ghost-owner',?4,NULL)",
+                            rusqlite::params![space_id, active_note, active_rev, active_seq],
+                        )
+                        .unwrap();
+                            db.execute(
+                                "INSERT INTO collab_checkpoints VALUES(?1,?2,0,0,0)",
+                                rusqlite::params![space_id, active_note],
+                            )
+                            .unwrap();
+                        }
+                        _ => {
+                            db.execute(
+                            "INSERT INTO collab_sessions
+                                (space_id,note_id,lease_epoch,lineage_epoch,carrier_rev_id,
+                                 yrs_snapshot_blake3,room_state,owner_id,updated_seq,yrs_snapshot_blob)
+                             VALUES(?1,?2,1,1,?3,NULL,'closed',NULL,?4,NULL)",
+                            rusqlite::params![space_id, active_note, active_rev, active_seq],
+                        )
+                        .unwrap();
+                            db.execute(
+                                "INSERT INTO collab_checkpoints VALUES(?1,?2,0,1,0)",
+                                rusqlite::params![space_id, active_note],
+                            )
+                            .unwrap();
+                        }
+                    }
+                })
+            }
+            RestoreTarget::Cloud(_) => repackage_database(path, "canonical", |spool| {
+                let heads = table_rows(spool, "note_heads");
+                let purged = heads
+                    .iter()
+                    .find(|r| matches!(&r[11], Text(s) if s == "purged"))
+                    .unwrap()
+                    .clone();
+                let active = heads
+                    .iter()
+                    .find(|r| {
+                        matches!(&r[7], Text(c) if c == "user-doc")
+                            && matches!(&r[11], Text(s) if s == "active")
+                    })
+                    .unwrap()
+                    .clone();
+                let (target_note, owner_val, cp_seq) = match case {
+                    "closed_on_purged" => (&purged, PostgresSpoolValue::Null, 0_i64),
+                    "closed_with_owner" => (&active, Text("ghost-owner".into()), 0_i64),
+                    _ => (&active, PostgresSpoolValue::Null, 1_i64),
+                };
+                change_table(spool, "collab_sessions", |rows| {
+                    rows.push(vec![
+                        target_note[0].clone(),
+                        target_note[1].clone(),
+                        Int(1),
+                        Int(1),
+                        target_note[8].clone(),
+                        PostgresSpoolValue::Null,
+                        Text("closed".into()),
+                        owner_val,
+                        target_note[15].clone(),
+                        PostgresSpoolValue::Null,
+                    ]);
+                });
+                change_table(spool, "collab_checkpoints", |rows| {
+                    rows.push(vec![
+                        target_note[0].clone(),
+                        target_note[1].clone(),
+                        Int(0),
+                        Int(cp_seq),
+                        Int(0),
+                    ]);
+                });
+            }),
+        };
+        reject_archive(target, bad_collab, ("collab invariant", case)).await;
+    }
+
+    // A chat_proposals row referencing a non-tool entry or mismatched call_id
+    // must be rejected on both SQLite and Cloud archives.
+    let bad_proposal = match target {
+        RestoreTarget::Local { .. } => change_sqlite_archive(path, scratch, "canonical", |db| {
+            let (space_id, thread_id, entry_seq, created_seq): (String, String, i64, i64) = db
+                .query_row(
+                    "SELECT space_id, thread_id, entry_seq, created_space_seq
+                     FROM chat_entries WHERE entry_seq >= 2 LIMIT 1",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .unwrap();
+            let envelope = "{}";
+            let digest = blake3::hash(envelope.as_bytes());
+            db.execute(
+                "INSERT INTO chat_proposals
+                    (space_id,thread_id,entry_seq,model_entry_seq,call_id,effect_kind,
+                     envelope_json,envelope_blake3,created_space_seq)
+                 VALUES(?1,?2,?3,?4,'call_mismatch','create_note',?5,?6,?7)",
+                rusqlite::params![
+                    space_id,
+                    thread_id,
+                    entry_seq,
+                    entry_seq - 1,
+                    envelope,
+                    digest.as_bytes().as_slice(),
+                    created_seq,
+                ],
+            )
+            .unwrap();
+        }),
+        RestoreTarget::Cloud(_) => repackage_database(path, "canonical", |spool| {
+            let entry = table_rows(spool, "chat_entries")
+                .into_iter()
+                .find(|row| matches!(row[2], Int(seq) if seq >= 2))
+                .or_else(|| table_rows(spool, "chat_entries").into_iter().next())
+                .unwrap();
+            let Int(entry_seq) = entry[2] else {
+                unreachable!()
+            };
+            let model_seq = (entry_seq - 1).max(1);
+            let envelope = "{}";
+            let digest = blake3::hash(envelope.as_bytes());
+            change_table(spool, "chat_proposals", |rows| {
+                rows.push(vec![
+                    entry[0].clone(),
+                    entry[1].clone(),
+                    entry[2].clone(),
+                    Int(model_seq),
+                    Text("call_mismatch".into()),
+                    Text("create_note".into()),
+                    Text(envelope.into()),
+                    Bytes(digest.as_bytes().to_vec()),
+                    entry[17].clone(),
+                ]);
+            });
+        }),
+    };
+    reject_archive(target, bad_proposal, "chat_proposals mismatch").await;
     assert_uninstalled(target).await;
 }

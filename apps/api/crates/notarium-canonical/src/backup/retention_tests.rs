@@ -120,17 +120,7 @@ async fn sqlite_wal_growth_at_publication_rejects_and_removes_the_copy() {
         });
         assert_validation_err(&result, ValidationReason::BudgetExceeded);
         assert_eq!(store.wal_telemetry().unwrap().active_backups, 0);
-        assert!(
-            fs::read_dir(directory)
-                .unwrap()
-                .all(|e| e.unwrap().file_name() == ".spool-id")
-        );
-        let registered: i64 = writer
-            .query_row("SELECT count(*) FROM backup_artifacts", [], |row| {
-                row.get(0)
-            })
-            .unwrap();
-        assert_eq!(registered, 0);
+        assert!(fs::read_dir(directory).unwrap().next().is_none());
         snapshot.close().await.unwrap();
         hold.release().await.unwrap();
         prepared.abort().await.unwrap();
@@ -184,18 +174,7 @@ async fn postgres_retention_includes_the_last_flush() {
     snapshot.close().await.unwrap();
     hold.release().await.unwrap();
     prepared.abort().await.unwrap();
-    assert!(
-        fs::read_dir(directory)
-            .unwrap()
-            .all(|e| e.unwrap().file_name() == ".spool-id")
-    );
-    let registered: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "SELECT COUNT(*) FROM {schema}.backup_artifacts"
-    )))
-    .fetch_one(&mut fixtures.open_raw_pg().await)
-    .await
-    .unwrap();
-    assert_eq!(registered, 0);
+    assert!(fs::read_dir(directory).unwrap().next().is_none());
     runtime.shutdown().await.unwrap();
     fixtures.drop_pg_schema(&schema).await;
 }

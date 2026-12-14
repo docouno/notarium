@@ -73,7 +73,6 @@ fn build_candidate_sql(class: Option<ArchiveJobClass>, sqlite: bool, lock: bool)
     };
     // Every archive range can seek its first eligible lease in index order.
     for eligibility in [
-        "claim_space_epoch IS NULL",
         "claim_space_epoch<$5",
         "claim_space_epoch>$5",
         "claim_space_epoch=$5 AND lease_until_ms<=$2",
@@ -115,7 +114,7 @@ pub(super) fn stale_epoch_sql(sqlite: bool) -> &'static str {
         [false, true].map(|sqlite| {
             let index = reclaim_index(sqlite);
             let kinds = sql_kinds(ALL_KINDS);
-            let ranges = ["IS NULL", "<$2", ">$2"].map(|predicate| {
+            let ranges = ["<$2", ">$2"].map(|predicate| {
                 format!(
                     "SELECT job_id, created_seq FROM content_jobs{index}
                  WHERE state='running' AND job_kind IN ({kinds})

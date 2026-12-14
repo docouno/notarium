@@ -516,7 +516,7 @@ fn transcript(
     anchors: &HashMap<i64, Arc<BranchEgressScope>>,
     empty_scope: &Arc<BranchEgressScope>,
 ) -> Result<CanonicalChatContent, PortError> {
-    let taint_mask = entry_effective_taint_mask(thread.taint_mask(), row.ext_space_tainted != 0);
+    let taint_mask = thread.taint_mask();
     let mut content = CanonicalChatContent::from_canonical_mask(
         space.clone(),
         thread.thread_id.clone(),
@@ -612,8 +612,7 @@ pub(crate) async fn load_current_chats_for_egress_space_batch_tx(
         let rows = load_space_payloads_chunk_tx(tx, &space.scope.space_id, chunk).await?;
         for (thread_id, row) in rows {
             let thread = heads.get(&thread_id).ok_or(DomainError::ResourceNotFound)?;
-            let entry_taint_mask =
-                entry_effective_taint_mask(thread.taint_mask(), row.ext_space_tainted != 0);
+            let entry_taint_mask = thread.taint_mask();
             let read_taint = auth.check_chat_thread_read_mask(
                 &space.space,
                 &thread_id,
@@ -902,16 +901,6 @@ pub(super) async fn read_chat_contents(
                     require_leaf_exists_tx(tx, &scope.space_id, &request.thread, request.leaf)
                         .await?;
                     let payloads = load_branch_payloads(tx, &scope.space_id, &request).await?;
-                    if taint_mask == 0 && payloads.iter().any(|row| row.ext_space_tainted != 0) {
-                        boundary.merge(auth.check_chat_thread_read_mask(
-                            &space.space,
-                            &request.thread,
-                            thread.kind,
-                            &thread.owner,
-                            thread.project_folder.as_ref(),
-                            notarium_core::auth::TAINT_EXTERNAL_SPACE,
-                        )?);
-                    }
                     let mut anchor_bytes = 0usize;
                     let egress_scopes = load_egress_scopes_for_rows_tx(
                         tx,

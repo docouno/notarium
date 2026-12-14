@@ -28,8 +28,10 @@ use tokio::sync::mpsc;
 use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
 use crate::{
-    ArchiveJobs, JobExecution, artifacts::ScratchDirectory, import::check_cancelled,
-    worker::command_budget,
+    ArchiveJobs,
+    artifacts::ScratchDirectory,
+    import::check_cancelled,
+    worker::{BlockingIo, JobExecution, StopOnDrop, command_budget},
 };
 
 const MAX_EXPORT_BYTES: u64 = 32 * 1024 * 1024 * 1024;
@@ -58,7 +60,7 @@ impl ArchiveJobs {
         let mut manifest = ctx.clone();
         manifest.budget.remaining = MANIFEST_BUDGET;
         let mut cut = self
-            .store
+            .store()
             .capture_archive_export(&manifest, job.claim())
             .await?;
         let source = ExportSource {
@@ -68,24 +70,14 @@ impl ArchiveJobs {
         };
         let entries = std::mem::take(&mut cut.entries);
         let files = entries.len() as u64;
-        let monitor = async {
-            loop {
-                tokio::time::sleep(Duration::from_millis(250)).await;
-                self.store
-                    .check_export_generation(
-                        &command_budget(job.cancellation())?,
-                        job.scope(),
-                        source.generation,
-                    )
-                    .await?;
-            }
-        };
-        let result = tokio::select! {
-            object = self.artifacts.with_scratch(job.io(), |scratch| {
-                self.write_export(job, &ctx.budget, &source, entries, scratch)
-            }) => object,
-            failed = monitor => failed,
-        };
+        // Keep `with_scratch` outside monitoring so any cancellation or privacy
+        // invalidation joins the ZIP writer before removing the scratch directory.
+        let result = self
+            .artifacts()
+            .with_scratch(job.io(), |scratch| {
+                self.write_export_monitored(job, &ctx.budget, &source, entries, scratch)
+            })
+            .await;
         let seq = cut.seq;
         let released = cut.release().await;
         let descriptor = result?;
@@ -98,7 +90,7 @@ impl ArchiveJobs {
         }))
     }
 
-    async fn write_export(
+    async fn write_export_monitored(
         &self,
         job: &JobExecution,
         budget: &CallBudget,
@@ -106,28 +98,97 @@ impl ArchiveJobs {
         entries: Vec<ExportEntry>,
         scratch: Arc<ScratchDirectory>,
     ) -> Result<StoredExport, PortError> {
+        let export_cancel = job.cancellation().child();
+        let _stop_export = StopOnDrop(export_cancel.clone());
+        let stop_monitor = export_cancel.child();
+        let mut export_budget = budget.clone();
+        export_budget.cancellation = export_cancel.clone();
+        let monitor = async {
+            loop {
+                tokio::select! {
+                    biased;
+                    () = stop_monitor.cancelled() => return Ok::<(), PortError>(()),
+                    () = tokio::time::sleep(Duration::from_millis(250)) => {}
+                }
+                if let Err(err) = self
+                    .store()
+                    .check_export_generation(
+                        &command_budget(&export_cancel)?,
+                        job.scope(),
+                        source.generation,
+                    )
+                    .await
+                {
+                    export_cancel.cancel();
+                    return Err(err);
+                }
+            }
+        };
+        let work = async {
+            let result = self
+                .write_export(
+                    job,
+                    &export_budget,
+                    &export_cancel,
+                    source,
+                    entries,
+                    scratch,
+                )
+                .await;
+            stop_monitor.cancel();
+            result
+        };
+        let (written, monitored) = tokio::join!(work, monitor);
+        monitored?;
+        written
+    }
+
+    async fn write_export(
+        &self,
+        job: &JobExecution,
+        budget: &CallBudget,
+        export_cancel: &Cancellation,
+        source: &ExportSource,
+        entries: Vec<ExportEntry>,
+        scratch: Arc<ScratchDirectory>,
+    ) -> Result<StoredExport, PortError> {
+        let pool = job.blocking_pool();
+        let export_io = BlockingIo::Pool(&pool, export_cancel);
         // Start CAS transfers only once the ZIP worker can drain the channel.
         // All files share one slot. The writer and the next slot each hold
         // at most 256 KiB of raw chat payload, regardless of JSON escaping.
         let (ready, started) = tokio::sync::oneshot::channel();
-        let writer = scratch.run(job.io(), move |dir, cancel| {
+        let writer = scratch.run(export_io, move |dir, cancel| {
             let file = dir.open_new("export.zip")?;
             let (commands, receiver) = mpsc::channel(1);
             ready.send(commands).map_err(|_| cancelled())?;
             write_zip(file, receiver, cancel)
         });
         let producer = async {
-            let commands = started.await.map_err(|_| cancelled())?;
-            tokio::select! {
+            let commands = tokio::select! {
                 biased;
-                () = job.cancellation().cancelled() => Err(cancelled()),
+                () = export_cancel.cancelled() => return Err(cancelled()),
+                result = started => result.map_err(|_| cancelled())?,
+            };
+            let result = tokio::select! {
+                biased;
+                () = export_cancel.cancelled() => Err(cancelled()),
                 () = commands.closed() => Err(cancelled()),
-                result = self.produce_zip(job, budget, source, entries, &commands) => result,
+                result = self.produce_zip(job, budget, export_cancel, source, entries, &commands) => result,
+            };
+            if result.is_err() {
+                export_cancel.cancel();
             }
+            result
         };
+        // Unconditionally join the writer before exiting `with_scratch` so its
+        // file handle and scratch Arc are released before directory removal.
         let (produced, written) = tokio::join!(producer, writer);
-        written?;
-        let chat_taint_mask = produced?;
+        let chat_taint_mask = match (produced, written) {
+            (Ok(mask), Ok(())) => mask,
+            (Err(err), _) => return Err(err),
+            (Ok(_), Err(err)) => return Err(err),
+        };
         let object = self
             .seal_attempt(
                 job,
@@ -135,6 +196,7 @@ impl ArchiveJobs {
                 "export.zip",
                 ArchiveObjectKind::Export,
                 MAX_EXPORT_BYTES,
+                export_io,
             )
             .await?;
         Ok(StoredExport {
@@ -147,6 +209,7 @@ impl ArchiveJobs {
         &self,
         job: &JobExecution,
         budget: &CallBudget,
+        export_cancel: &Cancellation,
         source: &ExportSource,
         entries: Vec<ExportEntry>,
         commands: &mpsc::Sender<ZipCommand>,
@@ -157,29 +220,29 @@ impl ArchiveJobs {
             if index % 128 == 0 {
                 job.authorize().await?;
             }
-            check_cancelled(job.cancellation())?;
+            check_cancelled(export_cancel)?;
             let slot = commands.reserve().await.map_err(|_| cancelled())?;
             match entry.data {
                 ExportData::Blob(digest) => {
                     let (out, body) = mpsc::channel(2);
                     slot.send(ZipCommand::Blob(entry.path, body));
-                    self.store
+                    self.store()
                         .stream_export_blob(budget, &source.hold, job.scope(), digest, &out)
                         .await?;
                 }
                 ExportData::Chat(chat) => {
-                    chat_taint_mask |= chat.header.page_taint_mask(&chat.entries);
+                    chat_taint_mask |= chat.header.taint_mask();
                     slot.send(ZipCommand::Chat(entry.path, Arc::new(chat.header)));
                     self.export_chat_entries(budget, source, chat.entries, commands)
                         .await?;
                 }
                 ExportData::PagedChat(header, chat) => {
+                    chat_taint_mask |= header.taint_mask();
                     let header = Arc::new(header);
                     slot.send(ZipCommand::Chat(entry.path, header.clone()));
                     let mut after = 0;
                     loop {
-                        let page = chat.page(&self.store, budget, after).await?;
-                        chat_taint_mask |= header.page_taint_mask(&page);
+                        let page = chat.page(self.store(), budget, after).await?;
                         let Some(last) = page.last() else { break };
                         after = last.seq;
                         self.export_chat_entries(budget, source, page, commands)
@@ -227,7 +290,7 @@ impl ArchiveJobs {
         let (raw, mut chunks) = mpsc::channel(2);
         let read = async {
             let result = self
-                .store
+                .store()
                 .stream_export_blob(budget, &source.hold, &source.scope, digest, &raw)
                 .await;
             drop(raw);
@@ -411,6 +474,7 @@ fn write_zip(
     let mut zip = ZipWriter::new(LimitedFile::new(file, MAX_EXPORT_BYTES));
     let options = SimpleFileOptions::default()
         .compression_method(CompressionMethod::Deflated)
+        .last_modified_time(zip::DateTime::default())
         .large_file(true);
     while let Some(command) = commands.blocking_recv() {
         check_cancelled(cancellation)?;

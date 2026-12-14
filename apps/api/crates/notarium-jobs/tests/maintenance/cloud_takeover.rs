@@ -562,7 +562,11 @@ async fn check_busy_space(
         input: ContentJobKind::ExportSpace { encrypted: false },
     };
     let a = canonical
-        .create_job(auth(&blocked, owner), export(&blocked))
+        .create_archive_job(
+            archive_auth(&blocked, owner),
+            export(&blocked),
+            Box::new(TestArchiveLease),
+        )
         .await
         .unwrap()
         .value;
@@ -847,13 +851,11 @@ async fn local_archive_gc_keeps_the_sql_page_deadline() {
         ..budget()
     };
     assert!(matches!(
-        canonical
-            .sweep_archive_blob_gc(&expired, &scope, epoch, None)
-            .await,
+        canonical.sweep_blob_gc(&expired, &scope, epoch, None).await,
         Err(notarium_core::error::PortError::DeadlineExceeded(_))
     ));
     let page = canonical
-        .sweep_archive_blob_gc(&budget(), &scope, epoch, None)
+        .sweep_blob_gc(&budget(), &scope, epoch, None)
         .await
         .unwrap();
     assert_eq!(page.quarantined, 1);
@@ -1026,7 +1028,7 @@ async fn check_export_handoff(
         match event {
             Settlement::Unrelated => {
                 fence.commit().await.unwrap();
-                timeout(limit, chunk).await.unwrap().unwrap();
+                assert_eq!(timeout(limit, chunk).await.unwrap().unwrap(), 4);
                 assert_eq!(&received.try_recv().unwrap()[..], b"PK\x03\x04");
             }
             Settlement::Timeout => {
@@ -1169,15 +1171,47 @@ pub(super) async fn exercise(
             .await
             .unwrap();
     Box::pin(check_slow_staging(&jobs, &ctx, &mut backstop)).await;
-    let Ok(entries) = std::env::var("NOTARIUM_CLOUD_ARCHIVE_TAKEOVER") else {
-        backstop.close().await.unwrap();
-        return;
-    };
-    let entries: usize = entries.parse().unwrap();
-    assert!((201..=10_000).contains(&entries));
     Box::pin(check_busy_space(canonical, &jobs, &ctx, &mut backstop)).await;
-    let exported_note = NoteId::from_bytes(codec::ordered_id_16().unwrap());
-    let export_bytes = "# Opened from a separate node\n";
+    // Exercise the shared PostgreSQL revocation fence ordering and sanitized
+    // `import_diagnostic` in every default test run (not only behind opt-in
+    // `NOTARIUM_CLOUD_ARCHIVE_TAKEOVER`).
+    let event = RequestId::from_bytes(codec::ordered_id_16().unwrap());
+    let selector = serde_json::json!({
+        "version": 1,
+        "selector": RevocationSelector::Principal(owner.clone()),
+    });
+    sqlx::query(
+        "INSERT INTO v1_control.revocation_events
+            (event_id,selector,reason,authority_version,committed_at,attempts)
+         VALUES($1,$2,'permission_changed',1,1,0)",
+    )
+    .bind(event.as_str())
+    .bind(selector.to_string())
+    .execute(&mut backstop)
+    .await
+    .unwrap();
+    let mut effect = backstop.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock_shared($1)")
+        .bind(ARCHIVE_REVOCATION_FENCE)
+        .execute(&mut *effect)
+        .await
+        .unwrap();
+    let delivery_control = control.clone();
+    let mut delivery = tokio::spawn(async move {
+        delivery_control
+            .drain_revocations(authority(ServicePurpose::Revocation), 1)
+            .await
+    });
+    wait_for_revocation_fence(&mut effect).await;
+    assert!(!delivery.is_finished());
+    effect.commit().await.unwrap();
+    let settled = tokio::time::timeout(Duration::from_secs(5), &mut delivery)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(settled.delivered, 1);
+
     let mut invalid = zip::ZipWriter::new(Cursor::new(Vec::new()));
     for (name, carrier) in [
         ("invalid/first.md", "# First\n"),
@@ -1190,6 +1224,49 @@ pub(super) async fn exercise(
     }
     let invalid = invalid.finish().unwrap().into_inner();
     let rejected = enqueue_import(&jobs, &ctx, &invalid).await;
+    let diag_stop = Cancellation::default();
+    let diag_runner = tokio::spawn(
+        jobs.runner(JobWorkerConfig {
+            imports: 1,
+            exports: 0,
+            idle_poll: Duration::from_millis(50),
+            ..Default::default()
+        })
+        .unwrap()
+        .run(diag_stop.clone()),
+    );
+    assert_eq!(
+        wait_for(&mut backstop, &space, &rejected.id, 0, true).await,
+        ("failed".into(), 0)
+    );
+    diag_stop.cancel();
+    diag_runner.await.unwrap().unwrap();
+    let rejected = canonical.get_job(ctx.clone(), rejected.id).await.unwrap();
+    assert_eq!(
+        rejected.import_diagnostic,
+        Some(ImportDiagnostic {
+            reason: notarium_core::error::ValidationReason::DisallowedCodePoint,
+            path: Some("invalid/last.md".into()),
+        })
+    );
+    let partial: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM v1_canonical.folder_heads WHERE space_id=$1 AND slug='invalid')
+             OR EXISTS(SELECT 1 FROM v1_canonical.note_heads WHERE space_id=$1 AND slug IN ('first','last'))",
+    )
+    .bind(space.as_str())
+    .fetch_one(&mut backstop)
+    .await
+    .unwrap();
+    assert!(!partial);
+
+    let Ok(entries) = std::env::var("NOTARIUM_CLOUD_ARCHIVE_TAKEOVER") else {
+        backstop.close().await.unwrap();
+        return;
+    };
+    let entries: usize = entries.parse().unwrap();
+    assert!((201..=10_000).contains(&entries));
+    let exported_note = NoteId::from_bytes(codec::ordered_id_16().unwrap());
+    let export_bytes = "# Opened from a separate node\n";
     let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
     for index in 0..entries {
         zip.start_file(
@@ -1250,42 +1327,6 @@ pub(super) async fn exercise(
         .unwrap()
         .value;
 
-    let event = RequestId::from_bytes(codec::ordered_id_16().unwrap());
-    let selector = serde_json::json!({
-        "version": 1,
-        "selector": RevocationSelector::Principal(owner.clone()),
-    });
-    sqlx::query(
-        "INSERT INTO v1_control.revocation_events
-            (event_id,selector,reason,authority_version,committed_at,attempts)
-         VALUES($1,$2,'permission_changed',1,1,0)",
-    )
-    .bind(event.as_str())
-    .bind(selector.to_string())
-    .execute(&mut backstop)
-    .await
-    .unwrap();
-    let mut effect = backstop.begin().await.unwrap();
-    sqlx::query("SELECT pg_advisory_xact_lock_shared($1)")
-        .bind(ARCHIVE_REVOCATION_FENCE)
-        .execute(&mut *effect)
-        .await
-        .unwrap();
-    let delivery_control = control.clone();
-    let mut delivery = tokio::spawn(async move {
-        delivery_control
-            .drain_revocations(authority(ServicePurpose::Revocation), 1)
-            .await
-    });
-    wait_for_revocation_fence(&mut effect).await;
-    assert!(!delivery.is_finished());
-    effect.commit().await.unwrap();
-    let settled = tokio::time::timeout(Duration::from_secs(5), &mut delivery)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    assert_eq!(settled.delivered, 1);
     let first = Worker {
         root: root.join("archive-worker-a"),
         database: source.database.clone(),
@@ -1297,27 +1338,6 @@ pub(super) async fn exercise(
         pause_ack: true,
     };
     let mut a = WorkerProcess::start(&first);
-    assert_eq!(
-        wait_for(&mut backstop, &space, &rejected.id, 0, true).await,
-        ("failed".into(), 0)
-    );
-    let rejected = canonical.get_job(ctx.clone(), rejected.id).await.unwrap();
-    assert_eq!(
-        rejected.import_diagnostic,
-        Some(ImportDiagnostic {
-            reason: notarium_core::error::ValidationReason::DisallowedCodePoint,
-            path: Some("invalid/last.md".into()),
-        })
-    );
-    let partial: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM v1_canonical.folder_heads WHERE space_id=$1 AND slug='invalid')
-             OR EXISTS(SELECT 1 FROM v1_canonical.note_heads WHERE space_id=$1 AND slug IN ('first','last'))",
-    )
-    .bind(space.as_str())
-    .fetch_one(&mut backstop)
-    .await
-    .unwrap();
-    assert!(!partial);
     let first_job = wait_for(&mut backstop, &space, &job.id, 201, false).await;
     assert_eq!(first_job, ("running".into(), 201));
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -1433,7 +1453,7 @@ pub(super) async fn exercise(
         .await
         .unwrap();
     let permit = canonical
-        .authorize_export_chunk(&publication, readers)
+        .authorize_export_chunk(&publication, &budget(), &readers)
         .await
         .unwrap();
     change_admission(&mut backstop, &space).await;

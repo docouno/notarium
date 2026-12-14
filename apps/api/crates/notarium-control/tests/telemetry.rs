@@ -1869,27 +1869,38 @@ async fn check_operation_imports(
         import.append(std::slice::from_ref(receipt)).await.unwrap();
         assert_invalid_state(import.finish().await.unwrap_err());
 
-        // Restore the committed cut in the opposite order, including a legacy receipt.
-        let mut restored = operation.clone();
+        // A truncated 3-tuple receipt without slug is rejected under clean-slate v1.
         if target == "create-space" {
+            let mut truncated = operation.clone();
             let TargetRecord::ControlOperations {
                 canonical_receipt: Some(raw),
                 ..
-            } = &mut restored
+            } = &mut truncated
             else {
                 unreachable!()
             };
             let mut value: serde_json::Value = serde_json::from_str(raw).unwrap();
             assert!(value.as_array_mut().unwrap().pop().unwrap().is_string());
             *raw = value.to_string();
+            let mut import = fixture
+                .store
+                .begin_target_import(restore_ctx())
+                .await
+                .unwrap();
+            import.append(std::slice::from_ref(receipt)).await.unwrap();
+            assert_invalid_state(import.append(&[truncated]).await.unwrap_err());
         }
+        // Restore the committed cut in the opposite order.
         let mut import = fixture
             .store
             .begin_target_import(restore_ctx())
             .await
             .unwrap();
         import.append(std::slice::from_ref(receipt)).await.unwrap();
-        import.append(&[restored]).await.unwrap();
+        import
+            .append(std::slice::from_ref(operation))
+            .await
+            .unwrap();
         import.finish().await.unwrap();
     }
     fixture

@@ -27,12 +27,7 @@ use notarium_core::{
 use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize)]
-pub(super) struct SpaceReceipt(
-    pub(super) Space,
-    pub(super) HistoryScope,
-    SpaceSeq,
-    #[serde(default)] Option<String>,
-);
+pub(super) struct SpaceReceipt(pub(super) Space, pub(super) HistoryScope, SpaceSeq, String);
 
 impl SpaceReceipt {
     fn check_cut(&self, cursor: &ChangeCursor) -> Result<(), PortError> {
@@ -43,34 +38,12 @@ impl SpaceReceipt {
     }
 }
 
-#[cfg(test)]
-#[test]
-fn old_space_receipts_decode_without_a_slug() {
-    let id = SpaceId::from_bytes([1; 16]);
-    let history = HistoryScope {
-        space_id: id.clone(),
-        incarnation: HistoryIncarnation::from_bytes([2; 16]),
-    };
-    let space = Space {
-        id,
-        kind: SpaceKind::Shared,
-        lifecycle: SpaceLifecycle::Active,
-    };
-    let raw = serde_json::to_string(&(&space, &history, SpaceSeq::ZERO)).unwrap();
-    let SpaceReceipt(stored_space, stored_history, last_seq, slug) =
-        serde_json::from_str(&raw).unwrap();
-    assert_eq!(stored_space, space);
-    assert_eq!(stored_history, history);
-    assert_eq!(last_seq, SpaceSeq::ZERO);
-    assert!(slug.is_none());
-}
-
 pub(super) fn save_space_receipt(value: &CatalogSpace) -> Result<String, PortError> {
     serde_json::to_string(&SpaceReceipt(
         value.space.clone(),
         value.history.clone(),
         value.last_seq,
-        Some(value.slug.clone()),
+        value.slug.clone(),
     ))
     .map_err(|_| invalid(ValidationReason::InvalidState))
 }
@@ -159,14 +132,7 @@ impl ControlOperationsRow {
         let receipt = match self.canonical_receipt.as_deref() {
             None if self.state == "committed" => return Err(invalid_state()),
             None => None,
-            Some(raw) => {
-                // Older receipts are three-element tuples without a slug.
-                let receipt = closed_json::<SpaceReceipt>(raw).or_else(|_| {
-                    closed_json::<(Space, HistoryScope, SpaceSeq)>(raw)
-                        .map(|(space, history, seq)| SpaceReceipt(space, history, seq, None))
-                })?;
-                Some(receipt)
-            }
+            Some(raw) => Some(closed_json::<SpaceReceipt>(raw)?),
         };
         Ok((payload, receipt))
     }
@@ -197,7 +163,7 @@ impl ControlOperationsRow {
         if receipt.1 == cursor.scope {
             return Ok(None);
         }
-        // Keep the original creation result, including its sequence and optional slug.
+        // Keep the original creation result, including its sequence and slug.
         receipt.1.incarnation = cursor.scope.incarnation;
         serde_json::to_string(&receipt)
             .map(Some)
@@ -536,29 +502,11 @@ pub(super) async fn stage_space(
     Ok(id)
 }
 impl ControlService {
-    pub(super) async fn load_space_receipt(
-        &self,
-        budget: &OperationBudget,
-        request: &RequestId,
+    pub(super) fn load_space_receipt(
         receipt: Option<SpaceReceipt>,
     ) -> Result<CatalogSpace, PortError> {
         let SpaceReceipt(space, history, last_seq, slug) =
             receipt.ok_or_else(|| invalid(ValidationReason::InvalidState))?;
-        let slug = match slug {
-            Some(slug) => slug,
-            None => {
-                // Historical receipts predate Space slugs in this DTO.
-                let current = budget
-                    .run(
-                        self.catalog
-                            .space(budget.context(request.clone()), space.id.clone()),
-                        CommitEffect::Unknown,
-                    )
-                    .await?;
-                current.history.check(&history)?;
-                current.slug
-            }
-        };
         Ok(CatalogSpace {
             space,
             slug,
@@ -656,7 +604,7 @@ impl ControlService {
             },CommitEffect::Unknown).await?;
             let (pending, receipt) = row.decode_creation()?;
             if row.state=="committed" {
-                return self.load_space_receipt(budget, id, receipt).await;
+                return Self::load_space_receipt(receipt);
             }
             let identity = catalog_identity(id, pending.identity());
             let catalog=budget.run(self.catalog.ensure_space(budget.context(id.clone()),EnsureCatalogSpace{identity,owner:pending.owner.clone(),space:CreateSpace{id:pending.space.clone(),kind:pending.kind,name:pending.name.clone()}}),CommitEffect::Unknown).await?;

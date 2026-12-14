@@ -440,16 +440,16 @@ async fn wide_subtree_probes_children_by_parent_before_analyze() {
             }
             let mut cstmt = conn
                 .prepare(
-                    "INSERT INTO chat_entries(space_id,thread_id,entry_seq,parent_seq,kind,tool_call_id,author_id,agent_run_id,inline_text,payload_blake3,referenced_notes_json,ext_space_tainted,is_chain_node,branch_depth,anc_16_seq,anc_256_seq,revision_id,created_space_seq,checkpoint_stale,body_format,compacts_through)
-                     VALUES (?1,'thr_1',?2,?3,?4,NULL,'act_1',NULL,'hi',NULL,'[]',0,1,?2,NULL,NULL,?5,?2,0,0,?6)",
+                    "INSERT INTO chat_entries(space_id,thread_id,entry_seq,parent_seq,kind,tool_call_id,author_id,agent_run_id,inline_text,payload_blake3,referenced_notes_json,ext_space_tainted,human_origin,is_chain_node,branch_depth,anc_16_seq,anc_256_seq,revision_id,created_space_seq,checkpoint_stale,body_format,compacts_through)
+                     VALUES (?1,'thr_1',?2,?3,?4,NULL,'act_1',NULL,'hi',NULL,'[]',0,?7,1,?2,NULL,NULL,?5,?2,0,0,?6)",
                 )
                 .unwrap();
             for i in 1..=1000i64 {
                 let parent = (i > 1).then_some(i - 1);
-                let (kind, compacts_through) = if i == 10 || i == 250 {
-                    ("compaction", Some(i - 1))
+                let (kind, human_origin, compacts_through) = if i == 10 || i == 250 {
+                    ("compaction", 0i64, Some(i - 1))
                 } else {
-                    ("human", None)
+                    ("human", 1i64, None)
                 };
                 cstmt
                     .execute(rusqlite::params![
@@ -459,6 +459,7 @@ async fn wide_subtree_probes_children_by_parent_before_analyze() {
                         kind,
                         format!("rev_ch_{i:04}"),
                         compacts_through,
+                        human_origin,
                     ])
                     .unwrap();
             }
@@ -1255,10 +1256,10 @@ async fn wide_subtree_probes_children_by_parent_before_analyze() {
             sqlx::query(
                 "INSERT INTO chat_entries
                     (space_id, thread_id, entry_seq, parent_seq, revision_id, kind, author_id,
-                     inline_text, referenced_notes_json, ext_space_tainted, is_chain_node,
-                     branch_depth, created_space_seq, redacted_at_seq, checkpoint_stale,
-                     body_format, compacts_through)
-                 VALUES ($1,$2,$3,NULL,$4,$5,'u1',$6,'[]',0,0,$7,$8,$9,0,0,$10)",
+                     inline_text, referenced_notes_json, ext_space_tainted, human_origin,
+                     is_chain_node, branch_depth, created_space_seq, redacted_at_seq,
+                     checkpoint_stale, body_format, compacts_through)
+                 VALUES ($1,$2,$3,NULL,$4,$5,'u1',$6,'[]',0,0,0,$7,$8,$9,0,0,$10)",
             )
             .bind(scope.space_id.as_str())
             .bind(&th_id)

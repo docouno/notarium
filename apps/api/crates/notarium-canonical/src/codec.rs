@@ -22,9 +22,6 @@ use notarium_syntax::unicode::lookup_key;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 pub const MAX_MSGPACK_DECODE_BYTES: usize = 4 * 1024 * 1024;
-// Historical notes can hold a full-carrier heading plus raw and evaluated
-// fields, identity and clocks. New writes validate the title separately.
-const MAX_NOTE_REVISION_METADATA_BYTES: usize = 2 * notarium_core::document::MAX_BLOB_BYTES;
 pub const EFFECT_PAYLOAD_BUDGET_BYTES: usize = 64 * 1024;
 pub const EFFECT_MAX_NOTES: usize = 8;
 
@@ -472,35 +469,30 @@ impl RevisionMetadataEnvelope {
         }
     }
 
-    fn byte_limit(&self) -> usize {
-        match &self.payload {
-            RevisionMetadataPayload::Note(_) => MAX_NOTE_REVISION_METADATA_BYTES,
-            _ => MAX_MSGPACK_DECODE_BYTES,
-        }
-    }
-
     pub fn encode(&self) -> Result<Vec<u8>, PortError> {
-        let bytes = match &self.payload {
-            RevisionMetadataPayload::Note(_) => {
-                encode_msgpack_bounded::<MAX_NOTE_REVISION_METADATA_BYTES>(self, "msgpack_encode")?
-            }
-            _ => encode_msgpack_bounded::<MAX_MSGPACK_DECODE_BYTES>(self, "msgpack_encode")?,
-        };
+        if let RevisionMetadataPayload::Note(meta) = &self.payload
+            && meta.title.len() > notarium_core::document::MAX_NOTE_TITLE_BYTES
+        {
+            return Err(DomainError::validation(ValidationReason::InvalidRange).into());
+        }
+        let bytes = encode_msgpack_bounded::<MAX_MSGPACK_DECODE_BYTES>(self, "msgpack_encode")?;
         bytes.ok_or_else(|| DomainError::validation(ValidationReason::InvalidRange).into())
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, PortError> {
-        let decoded: Self = decode_msgpack_bounded(bytes, MAX_NOTE_REVISION_METADATA_BYTES)?;
-        if bytes.len() > decoded.byte_limit() {
-            return Err(internal_not_committed(
-                "msgpack_size_limit",
-                "revision metadata exceeds its payload limit",
-            ));
-        }
+        let decoded: Self = decode_msgpack_bounded(bytes, MAX_MSGPACK_DECODE_BYTES)?;
         if decoded.version != Self::VERSION {
             return Err(internal_not_committed(
                 "unsupported_revision_metadata_version",
                 format!("version {}", decoded.version),
+            ));
+        }
+        if let RevisionMetadataPayload::Note(meta) = &decoded.payload
+            && meta.title.len() > notarium_core::document::MAX_NOTE_TITLE_BYTES
+        {
+            return Err(internal_not_committed(
+                "invalid_note_title_length",
+                "note revision title exceeds MAX_NOTE_TITLE_BYTES",
             ));
         }
         Ok(decoded)
@@ -570,7 +562,6 @@ pub struct ThreadRevisionMetadata {
     pub title: String,
     pub head_leaf_seq: ThreadEntrySeq,
     pub tainted: bool,
-    #[serde(default)]
     pub taint_mask: u32,
 }
 

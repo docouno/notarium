@@ -5,7 +5,9 @@ use std::{
 
 use notarium_canonical::{
     CanonicalStore,
-    peers::archive_import::{ImportParent, PlannedImportFolder, PlannedImportNote},
+    peers::archive_import::{
+        ImportParent, ImportPathCheck, PlannedImportFolder, PlannedImportNote,
+    },
 };
 use notarium_core::{
     DomainError,
@@ -20,7 +22,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use super::{
     PLAN_VERSION, PreflightError, check_cancelled, invalid, open_plan_writer, plan_error, sync_plan,
 };
-use crate::{ArchiveStorage, JobExecution, artifacts::ScratchDirectory};
+use crate::{ArchiveStorage, artifacts::ScratchDirectory, worker::JobExecution};
 
 const MAX_BATCH_NOTES: usize = 200;
 const MAX_BATCH_BYTES: usize = 32 * 1024 * 1024;
@@ -104,9 +106,13 @@ pub(crate) async fn bind_paths(
             .await?;
         db = connection;
         refresh_after -= page.len();
-        for (placement, checked) in page {
-            checked.map_err(|err| PreflightError::at(err, &placement.entry_path))?;
-            let space_grant = &ctx.auth().spaces()[&ctx.scope().space_id];
+        let space_grant = &ctx.auth().spaces()[&ctx.scope().space_id];
+        let mut check_indices = Vec::new();
+        let mut checks = Vec::new();
+        for (idx, (placement, checked)) in page.iter().enumerate() {
+            if let Err(err) = checked {
+                return Err(PreflightError::at(err.clone(), &placement.entry_path));
+            }
             let class = placement.class.unwrap_or(DocClass::UserDoc);
             if !space_grant.write_classes.contains(&class) {
                 return Err(PreflightError::at(
@@ -115,25 +121,47 @@ pub(crate) async fn bind_paths(
                 ));
             }
             if !placement.new_ancestors {
-                let existing = store
-                    .inspect_import_path(&ctx, &placement.parent, &placement.slug, placement.class)
-                    .await
-                    .map_err(|err| PreflightError::at(err, &placement.entry_path))?;
-                if let Some(id) = existing {
-                    db = scratch
-                        .run(job.io(), move |_, _| {
-                            db.execute(
-                                "UPDATE entries SET resolved_folder=?1 WHERE key=?2",
-                                params![id.as_str(), placement.path_key],
-                            )
-                            .map_err(plan_error)?;
-                            Ok(db)
-                        })
-                        .await?;
+                check_indices.push(idx);
+                checks.push(ImportPathCheck {
+                    parent: placement.parent.clone(),
+                    slug: placement.slug.clone(),
+                    class: placement.class,
+                });
+            }
+        }
+        if !checks.is_empty() {
+            let outcomes = store.inspect_import_paths(&ctx, &checks).await?;
+            let mut updates: Vec<(String, FolderId)> = Vec::new();
+            for (pos, outcome) in outcomes.into_iter().enumerate() {
+                let placement = &page[check_indices[pos]].0;
+                match outcome {
+                    Ok(Some(id)) => updates.push((placement.path_key.clone(), id)),
+                    Ok(None) => {}
+                    Err(err) => return Err(PreflightError::at(err, &placement.entry_path)),
                 }
             }
-            ordinal += 1;
+            if !updates.is_empty() {
+                db = scratch
+                    .run(job.io(), move |_, _| {
+                        let tx = db.transaction().map_err(plan_error)?;
+                        {
+                            let mut stmt = tx
+                                .prepare_cached(
+                                    "UPDATE entries SET resolved_folder=?1 WHERE key=?2",
+                                )
+                                .map_err(plan_error)?;
+                            for (key, id) in updates {
+                                stmt.execute(params![id.as_str(), key])
+                                    .map_err(plan_error)?;
+                            }
+                        }
+                        tx.commit().map_err(plan_error)?;
+                        Ok(db)
+                    })
+                    .await?;
+            }
         }
+        ordinal += page.len() as u64;
         tokio::task::yield_now().await;
     }
     scratch

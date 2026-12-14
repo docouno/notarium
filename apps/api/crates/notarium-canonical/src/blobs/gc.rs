@@ -63,38 +63,8 @@ impl CanonicalStore {
         epoch: LeaseEpoch,
         after: Option<GcCursor>,
     ) -> Result<GcPage, PortError> {
-        self.sweep_gc_page(budget, scope, epoch, after, None).await
-    }
-
-    /// Archive maintenance has a short SQL budget per page. The bucket check
-    /// runs outside transactions under the CAS request timeout and the same
-    /// cancellation token. Direct callers of `sweep_blob_gc` pay for both
-    /// phases out of their original deadline.
-    pub async fn sweep_archive_blob_gc(
-        &self,
-        sql_budget: &CallBudget,
-        scope: &HistoryScope,
-        epoch: LeaseEpoch,
-        after: Option<GcCursor>,
-    ) -> Result<GcPage, PortError> {
-        let probe_timeout = match &self.inner.config.blobs {
-            crate::BlobBackendConfig::Local { .. } => None,
-            crate::BlobBackendConfig::S3(config) => Some(config.request_timeout),
-        };
-        self.sweep_gc_page(sql_budget, scope, epoch, after, probe_timeout)
-            .await
-    }
-
-    async fn sweep_gc_page(
-        &self,
-        budget: &CallBudget,
-        scope: &HistoryScope,
-        epoch: LeaseEpoch,
-        after: Option<GcCursor>,
-        probe_timeout: Option<Duration>,
-    ) -> Result<GcPage, PortError> {
         self.inner.check_writer_epoch(&scope.space_id, epoch)?;
-        let mut deadline = CommandDeadline::start(budget, "sweep_blob_gc");
+        let deadline = CommandDeadline::start(budget, "sweep_blob_gc");
         let (candidates, next) = self
             .with_read_tx_budget(Some(budget), |tx| {
                 let scope = scope.clone();
@@ -120,20 +90,9 @@ impl CanonicalStore {
         if let BlobBackendDriver::S3(remote) = &self.inner.blobs
             && !candidates.is_empty()
         {
-            let probe = || remote.verify_runtime_bucket_mode();
-            if let Some(timeout) = probe_timeout {
-                let sql_left = deadline.remaining(budget)?;
-                let request = CallBudget {
-                    remaining: timeout,
-                    ..budget.clone()
-                };
-                CommandDeadline::start(&request, "gc_bucket_mode")
-                    .prepare(&request, probe)
-                    .await?;
-                deadline.at = crate::runtime::deadline_after(tokio::time::Instant::now(), sql_left);
-            } else {
-                deadline.prepare(budget, probe).await?;
-            }
+            deadline
+                .prepare(budget, || remote.verify_runtime_bucket_mode())
+                .await?;
         }
         let mut last = None;
         for candidate in candidates {

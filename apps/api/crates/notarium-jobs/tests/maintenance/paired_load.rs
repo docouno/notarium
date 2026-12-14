@@ -1,8 +1,12 @@
 use super::*;
 use notarium_core::model::NoteRef;
-use std::collections::BTreeSet;
-
-const FOREGROUND_PAIRS: usize = 4;
+use std::{
+    collections::BTreeSet,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+};
 
 pub(super) fn check_rated_volume(path: &Path) {
     if !std::env::var("NOTARIUM_ARCHIVE_BENCH_TIER")
@@ -43,24 +47,105 @@ pub(super) fn check_rated_volume(path: &Path) {
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn capture_under_load(
     canonical: &CanonicalStore,
+    control_store: &ControlStore,
     control: &ControlBackup,
     data: &DataRoot,
     scope: &HistoryScope,
     owner: &PrincipalId,
+    control_admin: Option<PrincipalId>,
     backend: &'static str,
 ) {
-    let Ok(count) = std::env::var("NOTARIUM_PAIRED_ARCHIVE_CAPTURES") else {
-        return;
+    use notarium_control::{
+        CancellationRegistry,
+        service::{AuthenticationMode, ControlConfig, ControlService, SystemClock},
     };
-    let captures: usize = count.parse().unwrap();
-    assert!((1..=1000).contains(&captures));
+    use notarium_core::receipt::AccountCommandIdentity;
+
+    let configured = std::env::var("NOTARIUM_PAIRED_ARCHIVE_CAPTURES")
+        .ok()
+        .map(|count| {
+            let parsed: usize = count.parse().unwrap();
+            assert!((1..=1000).contains(&parsed));
+            parsed
+        });
     let tier = std::env::var("NOTARIUM_ARCHIVE_BENCH_TIER").unwrap_or_else(|_| "unrated".into());
     assert!(matches!(tier.as_str(), "high" | "medium" | "unrated"));
-    if tier != "unrated" {
-        assert_eq!(captures, 1000);
+    let (captures, space_counts): (usize, &[usize]) = match configured {
+        Some(count) => {
+            if tier != "unrated" {
+                assert_eq!(count, 1000);
+            }
+            (count, &[1, 64])
+        }
+        // Always run a fast 3-capture paired-load smoke check in default test
+        // runs to prove concurrent Control + Canonical writes overlap backups.
+        None => (3, &[1]),
+    };
+
+    let admin_id = control_admin
+        .clone()
+        .unwrap_or_else(|| PrincipalId::from_bytes([94; 16]));
+    let control_service = Arc::new(
+        ControlService::open(
+            control_store.clone(),
+            Arc::new(canonical.clone()),
+            Arc::new(CancellationRegistry::new()),
+            Arc::new(SystemClock),
+            ControlConfig {
+                authentication: AuthenticationMode::TrustedNone {
+                    owner: admin_id.clone(),
+                },
+                resource_uri: "https://notarium.example/".into(),
+                max_auth_spaces: 10,
+                schedule_limits: control::RunLimits::HARD_CEILING,
+            },
+            budget(),
+        )
+        .await
+        .unwrap(),
+    );
+    if control_admin.is_none() {
+        control_service
+            .bootstrap(
+                EmptyRootAuthorization::from_classification(
+                    canonical.installation_id().clone(),
+                    EpochClassification {
+                        state: StorageEpochState::EmptyRoot,
+                        reason: EpochReason::ConfirmedEmpty,
+                    },
+                )
+                .unwrap(),
+                budget(),
+                BootstrapAccount {
+                    username: "paired-load-admin".into(),
+                    email: None,
+                    display_name: "Paired Load Admin".into(),
+                    password: None,
+                },
+            )
+            .await
+            .unwrap();
     }
+    let admin_auth = control_service
+        .trusted_none(
+            PerimeterAttestation::attest_checked().with_human_management(),
+            budget(),
+        )
+        .await
+        .unwrap();
+    let mut account_rev = control_service
+        .whoami(AccountContext::new(admin_auth.clone(), budget()))
+        .await
+        .unwrap()
+        .account_revision;
+    let mut telemetry = control_service
+        .telemetry_settings(AccountContext::new(admin_auth.clone(), budget()))
+        .await
+        .unwrap();
+
     let canonical_spools = data.staging().join("paired-canonical");
     canonical.set_backup_spool_dir(canonical_spools.clone());
     let control_spools = data.staging().join("control");
@@ -69,9 +154,9 @@ pub(super) async fn capture_under_load(
 
     let mut targets = vec![write_target(canonical, scope.clone(), owner).await];
     let mut under_limit = true;
-    for spaces in [1, 64] {
-        if spaces > 1 {
-            for ordinal in 1..spaces {
+    for &spaces in space_counts {
+        if spaces > targets.len() {
+            for ordinal in targets.len()..spaces {
                 let space = canonical
                     .create_space(CreateSpaceSpec {
                         space_id: SpaceId::from_bytes(codec::ordered_id_16().unwrap()),
@@ -91,6 +176,116 @@ pub(super) async fn capture_under_load(
                 targets.push(write_target(canonical, space.scope, owner).await);
             }
         }
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let in_capture = Arc::new(AtomicBool::new(false));
+        let control_total = Arc::new(AtomicU64::new(0));
+        let control_overlap = Arc::new(AtomicU64::new(0));
+        let canonical_total = Arc::new(AtomicU64::new(0));
+        let canonical_overlap = Arc::new(AtomicU64::new(0));
+
+        // Continuous ControlStore transactional writer exercising Control's
+        // write barrier and WAL commits concurrently with paired backups.
+        let ctl_service = control_service.clone();
+        let ctl_auth = admin_auth.clone();
+        let ctl_admin = admin_id.clone();
+        let ctl_stop = stop.clone();
+        let ctl_in_capture = in_capture.clone();
+        let ctl_total = control_total.clone();
+        let ctl_overlap = control_overlap.clone();
+        let ctl_rev_in = account_rev;
+        let ctl_settings_in = telemetry.clone();
+        let control_task = tokio::spawn(async move {
+            let mut rev = ctl_rev_in;
+            let mut settings = ctl_settings_in;
+            while !ctl_stop.load(Ordering::Relaxed) {
+                let before = ctl_in_capture.load(Ordering::Acquire);
+                let next = TelemetrySettings {
+                    detailed_enabled: !settings.detailed_enabled,
+                    ..settings
+                };
+                let committed = ctl_service
+                    .update_telemetry_settings(
+                        AccountContext::new(ctl_auth.clone(), budget()),
+                        AccountMutation {
+                            identity: AccountCommandIdentity {
+                                actor: ctl_admin.clone(),
+                                owner: ctl_admin.clone(),
+                                key: CommandKey::from_bytes(codec::ordered_id_16().unwrap()),
+                                hash: ContentDigest::from_bytes([0; 32]),
+                                expected: rev,
+                            },
+                            input: next,
+                        },
+                    )
+                    .await
+                    .unwrap();
+                rev = committed.revision;
+                settings = committed.value;
+                ctl_total.fetch_add(1, Ordering::Relaxed);
+                if before || ctl_in_capture.load(Ordering::Acquire) {
+                    ctl_overlap.fetch_add(1, Ordering::Relaxed);
+                }
+                tokio::task::yield_now().await;
+            }
+            (rev, settings)
+        });
+
+        // Continuous CanonicalStore foreground writer rotating note and chat
+        // writes across all active Spaces for the entire capture series.
+        let can_store = canonical.clone();
+        let can_owner = owner.clone();
+        let can_stop = stop.clone();
+        let can_in_capture = in_capture.clone();
+        let can_total = canonical_total.clone();
+        let can_overlap = canonical_overlap.clone();
+        let mut can_targets = std::mem::take(&mut targets);
+        let canonical_task = tokio::spawn(async move {
+            let mut pair = 0usize;
+            while !can_stop.load(Ordering::Relaxed) {
+                let before = can_in_capture.load(Ordering::Acquire);
+                let index = pair % can_targets.len();
+                let target = &mut can_targets[index];
+                let scope = &target.scope;
+                let note = NoteId::from_bytes(codec::ordered_id_16().unwrap());
+                let slug = format!("load-{pair}-{}", note.as_str());
+                can_store
+                    .create_note(
+                        auth(scope, &can_owner),
+                        command(
+                            scope,
+                            &can_owner,
+                            CreateNote {
+                                folder_page: false,
+                                note,
+                                parent: None,
+                                slug,
+                                class: DocClass::UserDoc,
+                                carrier: "# Foreground save\n".into(),
+                            },
+                        ),
+                    )
+                    .await
+                    .unwrap();
+                append_chat(&can_store, &can_owner, target, Vec::new()).await;
+                pair += 1;
+                can_total.fetch_add(2, Ordering::Relaxed);
+                if before || can_in_capture.load(Ordering::Acquire) {
+                    can_overlap.fetch_add(2, Ordering::Relaxed);
+                }
+                tokio::task::yield_now().await;
+            }
+            can_targets
+        });
+
+        // Ensure both continuous writers are actively committing before the
+        // first capture begins so backup pauses never run in a quiet window.
+        while control_total.load(Ordering::Relaxed) == 0
+            || canonical_total.load(Ordering::Relaxed) == 0
+        {
+            tokio::task::yield_now().await;
+        }
+
         let mut confirmed = Vec::with_capacity(captures);
         let mut drained = Vec::with_capacity(captures);
         let mut writer_wait = Vec::with_capacity(captures);
@@ -99,24 +294,18 @@ pub(super) async fn capture_under_load(
             let path = data
                 .root()
                 .join(format!("{backend}-{spaces}-{iteration}.zip"));
-            // Keep offered workload independent of archive length. An
-            // unlimited loop grows retained history fastest in slow samples.
-            let capture = async {
-                let started = std::time::Instant::now();
-                let result = run_backup(
-                    authority(ServicePurpose::Backup),
-                    canonical,
-                    control,
-                    &path,
-                    BackupOptions::default(),
-                )
-                .await;
-                (result, started.elapsed())
-            };
-            let ((result, elapsed), ()) = tokio::join!(
-                capture,
-                foreground(canonical, owner, &mut targets, iteration * FOREGROUND_PAIRS,)
-            );
+            in_capture.store(true, Ordering::Release);
+            let started = std::time::Instant::now();
+            let result = run_backup(
+                authority(ServicePurpose::Backup),
+                canonical,
+                control,
+                &path,
+                BackupOptions::default(),
+            )
+            .await;
+            let elapsed = started.elapsed();
+            in_capture.store(false, Ordering::Release);
             if let Err(err) = &result {
                 eprintln!("paired capture {iteration} of {backend}/{spaces} failed: {err:?}");
             }
@@ -131,6 +320,25 @@ pub(super) async fn capture_under_load(
             assert_eq!(artifact_files(&control_spools), existing_control);
             assert_eq!(artifact_files(&canonical_spools), existing_canonical);
         }
+
+        stop.store(true, Ordering::Release);
+        let (next_rev, next_telemetry) = control_task.await.unwrap();
+        account_rev = next_rev;
+        telemetry = next_telemetry;
+        targets = canonical_task.await.unwrap();
+
+        let ctl_commits = control_total.load(Ordering::Relaxed);
+        let ctl_overlapping = control_overlap.load(Ordering::Relaxed);
+        let can_commits = canonical_total.load(Ordering::Relaxed);
+        let can_overlapping = canonical_overlap.load(Ordering::Relaxed);
+        assert!(
+            ctl_overlapping > 0,
+            "{backend}/{spaces}: Control writer must commit concurrently during paired captures (total={ctl_commits})"
+        );
+        assert!(
+            can_overlapping > 0,
+            "{backend}/{spaces}: Canonical writer must commit concurrently during paired captures (total={can_commits})"
+        );
         if tier != "unrated" {
             assert!(
                 targets
@@ -142,9 +350,17 @@ pub(super) async fn capture_under_load(
         eprintln!(
             "{}",
             serde_json::json!({
-                "backend": backend, "tier": tier, "spaces": spaces, "captures": captures,
-                "foreground_writes": (captures + 1) * FOREGROUND_PAIRS * 2, "confirmed_ns": confirmed,
-                "including_drain_ns": percentiles(drained), "writer_wait_ns": percentiles(writer_wait),
+                "backend": backend,
+                "tier": tier,
+                "spaces": spaces,
+                "captures": captures,
+                "control_commits": ctl_commits,
+                "control_during_capture": ctl_overlapping,
+                "canonical_writes": can_commits,
+                "canonical_during_capture": can_overlapping,
+                "confirmed_ns": confirmed,
+                "including_drain_ns": percentiles(drained),
+                "writer_wait_ns": percentiles(writer_wait),
                 "full_backup_ns": percentiles(total),
             })
         );
@@ -177,43 +393,6 @@ pub(super) fn artifact_files(dir: &Path) -> BTreeSet<PathBuf> {
                 .is_some_and(|id| ArtifactId::parse_v1(id).is_ok())
         })
         .collect()
-}
-
-async fn foreground(
-    canonical: &CanonicalStore,
-    owner: &PrincipalId,
-    targets: &mut [WriteTarget],
-    first_pair: usize,
-) {
-    for pair in first_pair..first_pair + FOREGROUND_PAIRS {
-        if pair != first_pair {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        let index = pair % targets.len();
-        let target = &mut targets[index];
-        let scope = &target.scope;
-        let note = NoteId::from_bytes(codec::ordered_id_16().unwrap());
-        let slug = format!("load-{pair}-{}", note.as_str());
-        canonical
-            .create_note(
-                auth(scope, owner),
-                command(
-                    scope,
-                    owner,
-                    CreateNote {
-                        folder_page: false,
-                        note,
-                        parent: None,
-                        slug,
-                        class: DocClass::UserDoc,
-                        carrier: "# Foreground save\n".into(),
-                    },
-                ),
-            )
-            .await
-            .unwrap();
-        append_chat(canonical, owner, target, Vec::new()).await;
-    }
 }
 
 async fn append_chat(

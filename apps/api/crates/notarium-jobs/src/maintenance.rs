@@ -1,14 +1,114 @@
-use std::future::Future;
+use std::{
+    collections::VecDeque,
+    future::Future,
+    panic::{AssertUnwindSafe, catch_unwind},
+    sync::{Arc, Condvar, Mutex, OnceLock},
+    thread,
+};
 
-pub(crate) use notarium_canonical::backup::read_archive_source as read_source;
 use notarium_canonical::codec;
 use notarium_core::{
     error::{CommitEffect, PortError, ValidationReason},
     ports::{Cancellation, MaintenanceContext},
 };
-use tokio::time::Instant;
+use tokio::{
+    sync::{Semaphore, oneshot},
+    time::Instant,
+};
 
 use crate::{backup_format::invalid, import::check_cancelled};
+
+const SOURCE_WORKERS: usize = 4;
+static SOURCE_SLOTS: Semaphore = Semaphore::const_new(SOURCE_WORKERS);
+
+type SourceTask = Box<dyn FnOnce() + Send>;
+
+struct SourceWorkerPool {
+    queue: Mutex<VecDeque<SourceTask>>,
+    ready: Condvar,
+}
+
+impl SourceWorkerPool {
+    fn global() -> &'static Arc<Self> {
+        static POOL: OnceLock<Arc<SourceWorkerPool>> = OnceLock::new();
+        POOL.get_or_init(|| {
+            let pool = Arc::new(SourceWorkerPool {
+                queue: Mutex::new(VecDeque::new()),
+                ready: Condvar::new(),
+            });
+            for index in 0..SOURCE_WORKERS {
+                let worker_pool = Arc::clone(&pool);
+                thread::Builder::new()
+                    .name(format!("notarium-archive-src-{index}"))
+                    .spawn(move || worker_pool.worker_loop())
+                    .expect("spawn archive source worker");
+            }
+            pool
+        })
+    }
+
+    fn worker_loop(&self) {
+        loop {
+            let task = {
+                let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    if let Some(task) = queue.pop_front() {
+                        break task;
+                    }
+                    queue = self.ready.wait(queue).unwrap_or_else(|e| e.into_inner());
+                }
+            };
+            let _ = catch_unwind(AssertUnwindSafe(task));
+        }
+    }
+
+    fn submit(&self, task: SourceTask) {
+        let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        queue.push_back(task);
+        self.ready.notify_one();
+    }
+}
+
+/// Run a potentially stalled external archive source read on a dedicated,
+/// reusable worker pool isolated from Tokio's blocking pool so cancellation
+/// returns promptly while keeping admission bounded until the read exits.
+pub(crate) async fn read_source<T: Send + 'static>(
+    cancellation: &Cancellation,
+    work: impl FnOnce() -> Result<T, PortError> + Send + 'static,
+) -> Result<T, PortError> {
+    if cancellation.is_cancelled() {
+        return Err(source_cancelled());
+    }
+    let permit = tokio::select! {
+        biased;
+        () = cancellation.cancelled() => return Err(source_cancelled()),
+        permit = SOURCE_SLOTS.acquire() => permit.expect("archive source slot semaphore is never closed"),
+    };
+    if cancellation.is_cancelled() {
+        return Err(source_cancelled());
+    }
+    let (tx, rx) = oneshot::channel();
+    SourceWorkerPool::global().submit(Box::new(move || {
+        let _permit = permit;
+        let result = match catch_unwind(AssertUnwindSafe(work)) {
+            Ok(outcome) => outcome,
+            Err(_) => Err(codec::internal_not_committed(
+                "read_archive_source",
+                "archive source reader panicked",
+            )),
+        };
+        let _ = tx.send(result);
+    }));
+    wait_for_io(cancellation, async move {
+        rx.await.map_err(|_| {
+            codec::internal_not_committed(
+                "read_archive_source",
+                "archive source worker dropped reply",
+            )
+        })?
+    })
+    .await
+}
 
 struct CancelOnDrop(Cancellation);
 

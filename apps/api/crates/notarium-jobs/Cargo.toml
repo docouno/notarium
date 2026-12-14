@@ -6,6 +6,9 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+test-support = []
+
 [lints]
 workspace = true
 
@@ -31,3 +34,4 @@ sqlx.workspace = true
 
 [dev-dependencies]
 notarium-canonical = { workspace = true, features = ["test-support"] }
+notarium-jobs = { workspace = true, features = ["test-support"] }

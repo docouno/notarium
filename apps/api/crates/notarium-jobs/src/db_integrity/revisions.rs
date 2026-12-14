@@ -11,8 +11,9 @@ use notarium_canonical::codec::{
 };
 use notarium_core::{
     classes::DocClass,
+    document::MAX_NOTE_TITLE_BYTES,
     ids::{AgentRunId, CommandKey, NoteId, PrincipalId, RevisionId},
-    model::Lifecycle,
+    model::{Lifecycle, MAX_FOLDER_DEPTH},
     ports::ChatThreadKind,
 };
 use notarium_syntax::unicode::PortableFilename;
@@ -35,18 +36,26 @@ pub(super) fn metadata(
         (Folder(f), "folder") => {
             f.folder_id.as_str() == owner
                 && f.is_root == f.parent_folder_id.is_none()
+                && (!f.is_root || !f.is_project)
                 && f.is_project == f.project_slug.is_some()
                 && (!f.is_root || f.lifecycle == Lifecycle::Active)
                 && f.parent_folder_id.as_ref() != Some(&f.folder_id)
         }
         (Note(n), "note") => {
             n.note_id.as_str() == owner
+                && n.title.len() <= MAX_NOTE_TITLE_BYTES
                 && (!n.folder_page
                     || (n.doc_class == DocClass::UserDoc
+                        && n.lifecycle != Lifecycle::Purged
                         && n.slug == "index"
                         && n.slug_fold == "index"))
+                && (n.folder_page || n.slug_fold != "index")
         }
-        (Thread(t), "thread") => t.thread_id.as_str() == owner && valid_chat_title(&t.title),
+        (Thread(t), "thread") => {
+            t.thread_id.as_str() == owner
+                && valid_chat_title(&t.title)
+                && t.tainted == (t.taint_mask != 0)
+        }
         (Rank(r), "rank") => {
             owner == format!("{}:{}:{}", r.view_note_id, r.view_key, r.target_note_id)
                 && notarium_canonical::domain::board::decode_rank_u128(&r.sort_rank_lexo).is_ok()
@@ -176,8 +185,6 @@ fn head_witness(
 
 fn check_taint(live: i64, required: u32, tainted: bool) -> Result<(), PortError> {
     let live = u32::try_from(live).map_err(|_| invalid_history())?;
-    // Older revisions may record only the boolean. Any nonempty mask
-    // preserves that witness without inventing a particular taint bit.
     if live & required != required || (tainted && live == 0) {
         return Err(invalid_history());
     }
@@ -238,11 +245,12 @@ pub(super) fn chat_content(
     kind: &str,
     format: i64,
     inline: Option<&str>,
-    human_origin: Option<i64>,
+    human_origin: i64,
 ) -> Result<(), PortError> {
-    // Queue handoff reads the original author category. Redaction keeps
-    // it, and readers conservatively handle missing historical values.
-    if kind != "redacted" && human_origin.is_some_and(|value| value != i64::from(kind == "human")) {
+    if !matches!(human_origin, 0 | 1) {
+        return Err(invalid_history());
+    }
+    if kind != "redacted" && human_origin != i64::from(kind == "human") {
         return Err(invalid_history());
     }
     let format = i32::try_from(format).map_err(|_| invalid_history())?;
@@ -279,15 +287,13 @@ fn note_lookup_keys(
     purged: bool,
 ) -> Result<(), PortError> {
     let valid = if purged {
-        // The purge writer preserves the exact ID spelling, including legacy case.
         slug.strip_prefix("purged-") == Some(note)
             && slug_fold == slug
             && title.is_empty()
             && title_fold.is_empty()
     } else {
-        // Every current slug must fit with the Markdown extension, including
-        // folder covers. Historical titles can exceed the current write limit.
-        normalize_slug_key(slug).map_err(|_| invalid_history())? == slug_fold
+        title.len() <= MAX_NOTE_TITLE_BYTES
+            && normalize_slug_key(slug).map_err(|_| invalid_history())? == slug_fold
             && PortableFilename::note_slug(slug).is_ok()
             && normalize_title_key(title) == title_fold
     };
@@ -336,15 +342,42 @@ fn schema_carrier(
 // in canonical manifest order. A retirement's owner epoch is not a Space seq.
 pub(super) fn rebound_columns(table: &str) -> Option<(usize, Option<usize>)> {
     Some(match table {
-        "space_schema_clears" => (1, Some(2)),
-        "revisions" => (1, Some(6)),
-        "revision_purge_fences" => (1, Some(3)),
-        "blob_retirements" => (2, None),
-        "change_commands" => (1, Some(4)),
-        "change_log" => (2, Some(5)),
-        "agent_run_heads" => (1, Some(4)),
-        "chat_threads" => (1, Some(13)),
-        "pending_purges" => (2, Some(9)),
+        "space_schema_clears" => (
+            const { col("space_schema_clears", "history_incarnation") },
+            Some(const { col("space_schema_clears", "clear_seq") }),
+        ),
+        "revisions" => (
+            const { col("revisions", "history_incarnation") },
+            Some(const { col("revisions", "visibility_seq") }),
+        ),
+        "revision_purge_fences" => (
+            const { col("revision_purge_fences", "history_incarnation") },
+            Some(const { col("revision_purge_fences", "purge_seq") }),
+        ),
+        "blob_retirements" => (
+            const { col("blob_retirements", "history_incarnation") },
+            None,
+        ),
+        "change_commands" => (
+            const { col("change_commands", "history_incarnation") },
+            Some(const { col("change_commands", "last_seq") }),
+        ),
+        "change_log" => (
+            const { col("change_log", "history_incarnation") },
+            Some(const { col("change_log", "command_last_seq") }),
+        ),
+        "agent_run_heads" => (
+            const { col("agent_run_heads", "history_incarnation") },
+            Some(const { col("agent_run_heads", "last_seq") }),
+        ),
+        "chat_threads" => (
+            const { col("chat_threads", "history_incarnation") },
+            Some(const { col("chat_threads", "updated_seq") }),
+        ),
+        "pending_purges" => (
+            const { col("pending_purges", "history_incarnation") },
+            Some(const { col("pending_purges", "canonical_seq") }),
+        ),
         _ => return None,
     })
 }
@@ -506,11 +539,81 @@ fn sqlite_note_heads(db: &Connection, cancellation: &Cancellation) -> Result<(),
     Ok(())
 }
 
+pub(super) fn sqlite_folder_tree_and_covers(
+    db: &Connection,
+    cancellation: &Cancellation,
+) -> Result<(), PortError> {
+    check_cancelled(cancellation)?;
+    // Every folder must reach its Space's root folder within MAX_FOLDER_DEPTH
+    // hops without cycles, root cannot be a project, and projects sit directly
+    // under the root folder.
+    let bad_tree: bool = db
+        .query_row(
+            "WITH RECURSIVE tree(space_id, folder_id, depth) AS (
+                SELECT f.space_id, f.folder_id, 0
+                FROM folder_heads f
+                JOIN spaces s ON s.space_id = f.space_id AND s.root_folder_id = f.folder_id
+                WHERE f.is_root = 1 AND f.parent_folder_id IS NULL
+                UNION ALL
+                SELECT c.space_id, c.folder_id, t.depth + 1
+                FROM folder_heads c
+                JOIN tree t ON t.space_id = c.space_id AND c.parent_folder_id = t.folder_id
+                WHERE t.depth < ?1
+            )
+            SELECT EXISTS (
+                SELECT 1 FROM folder_heads f
+                JOIN spaces s ON s.space_id = f.space_id
+                LEFT JOIN tree t ON t.space_id = f.space_id AND t.folder_id = f.folder_id
+                WHERE t.folder_id IS NULL
+                   OR typeof(f.is_root) <> 'integer'
+                   OR typeof(f.is_project) <> 'integer'
+                   OR (f.is_root = 1 AND f.is_project <> 0)
+                   OR (f.is_project = 1 AND f.parent_folder_id IS NOT s.root_folder_id)
+            )",
+            [MAX_FOLDER_DEPTH as i64],
+            |row| row.get(0),
+        )
+        .map_err(sql_error)?;
+    if bad_tree {
+        return Err(invalid_history());
+    }
+    check_cancelled(cancellation)?;
+    // Bidirectional folder cover binding:
+    // - every folder_heads.cover_note_id points to an active UserDoc 'index' note in that folder;
+    // - every active note with slug_fold='index' is a UserDoc 'index' bound as its folder's cover;
+    // - every trashed note with slug_fold='index' is still a UserDoc with literal slug='index'.
+    let bad_cover: bool = db
+        .query_row(
+            "SELECT EXISTS (
+                SELECT 1 FROM folder_heads f
+                LEFT JOIN note_heads n ON n.space_id = f.space_id AND n.note_id = f.cover_note_id
+                WHERE f.cover_note_id IS NOT NULL
+                  AND (n.note_id IS NULL OR n.parent_folder_id <> f.folder_id
+                       OR n.lifecycle_state <> 'active' OR n.doc_class <> 'user-doc'
+                       OR n.slug <> 'index' OR n.slug_fold <> 'index')
+            ) OR EXISTS (
+                SELECT 1 FROM note_heads n
+                LEFT JOIN folder_heads f ON f.space_id = n.space_id AND f.folder_id = n.parent_folder_id
+                WHERE n.slug_fold = 'index' AND n.lifecycle_state <> 'purged'
+                  AND (n.doc_class <> 'user-doc' OR n.slug <> 'index'
+                       OR (n.lifecycle_state = 'active' AND f.cover_note_id IS NOT n.note_id))
+            )",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(sql_error)?;
+    if bad_cover {
+        return Err(invalid_history());
+    }
+    Ok(())
+}
+
 pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<u64, PortError> {
     sqlite_rebound(db, cancellation)?;
     changes::sqlite(db, cancellation)?;
     sqlite_schemas(db, cancellation)?;
     sqlite_note_heads(db, cancellation)?;
+    sqlite_folder_tree_and_covers(db, cancellation)?;
     let mut all = db.prepare(
         "SELECT r.entity_type,r.entity_key,r.rev_id,r.metadata_msgpack,r.actor_id,r.agent_run_id,r.restored_from_rev_id,
                 typeof(r.space_seq)='integer' AND typeof(r.visibility_seq)='integer'
@@ -792,6 +895,96 @@ struct NoteRevision {
     first_reference: Option<i64>,
 }
 
+pub(super) struct FolderTree {
+    roots: BTreeMap<Key, Key>,
+    known_parents: BTreeMap<Key, Key>,
+    known_roots: BTreeSet<Key>,
+    known_complete: bool,
+    frontier: BTreeMap<Key, u16>,
+    next_frontier: BTreeMap<Key, u16>,
+}
+
+impl Default for FolderTree {
+    fn default() -> Self {
+        Self {
+            roots: BTreeMap::new(),
+            known_parents: BTreeMap::new(),
+            known_roots: BTreeSet::new(),
+            known_complete: true,
+            frontier: BTreeMap::new(),
+            next_frontier: BTreeMap::new(),
+        }
+    }
+}
+
+impl FolderTree {
+    pub(super) fn pending(&self) -> usize {
+        self.frontier.len()
+    }
+
+    pub(super) fn resolve_in_memory(&mut self) -> Result<(), PortError> {
+        if !self.known_complete {
+            return Ok(());
+        }
+        let frontier = std::mem::take(&mut self.frontier);
+        for (mut anc, mut rem) in frontier {
+            while !self.known_roots.contains(&anc) {
+                if rem == 0 {
+                    return Err(invalid_history());
+                }
+                let Some(&next) = self.known_parents.get(&anc) else {
+                    return Err(invalid_history());
+                };
+                anc = next;
+                rem -= 1;
+            }
+        }
+        self.known_parents.clear();
+        Ok(())
+    }
+
+    pub(super) fn advance_replay_row(
+        &mut self,
+        space: &str,
+        folder: &str,
+        parent: Option<&str>,
+        is_root: i64,
+    ) -> Result<(), PortError> {
+        let node = key(&[space, "folder_tree", folder]);
+        let Some(rem) = self.frontier.remove(&node) else {
+            return Ok(());
+        };
+        if is_root == 1 {
+            return if parent.is_none() && self.known_roots.contains(&node) {
+                Ok(())
+            } else {
+                Err(invalid_history())
+            };
+        }
+        if rem == 0 {
+            return Err(invalid_history());
+        }
+        let parent = parent.ok_or_else(invalid_history)?;
+        let parent_key = key(&[space, "folder_tree", parent]);
+        if !self.known_roots.contains(&parent_key) {
+            let next = rem - 1;
+            self.next_frontier
+                .entry(parent_key)
+                .and_modify(|e| *e = (*e).min(next))
+                .or_insert(next);
+        }
+        Ok(())
+    }
+
+    pub(super) fn finish_replay_pass(&mut self) -> Result<(), PortError> {
+        if !self.frontier.is_empty() {
+            return Err(invalid_history());
+        }
+        self.frontier = std::mem::take(&mut self.next_frontier);
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Histories {
     entities: BTreeMap<Key, Entity>,
@@ -806,6 +999,7 @@ pub(super) struct Histories {
     // partition. Room rows have a Space ID but no incarnation of their own.
     cuts: BTreeMap<Key, SpaceCut>,
     collab: BTreeMap<Key, CollabBounds>,
+    pub(super) folders: FolderTree,
 }
 
 // In spool order an installation first needs its original note revision,
@@ -897,35 +1091,64 @@ impl Histories {
             + self.input_targets.len()
             + self.cuts.len()
             + self.collab.len()
-    }
-}
-
-fn string(value: &PostgresSpoolValue) -> Result<&str, PortError> {
-    match value {
-        PostgresSpoolValue::Text(s) => Ok(s),
-        _ => Err(invalid_history()),
-    }
-}
-fn optional(value: &PostgresSpoolValue) -> Result<Option<&str>, PortError> {
-    match value {
-        PostgresSpoolValue::Null => Ok(None),
-        _ => string(value).map(Some),
-    }
-}
-fn int(value: &PostgresSpoolValue) -> Result<i64, PortError> {
-    match value {
-        PostgresSpoolValue::Int(n) => Ok(*n),
-        _ => Err(invalid_history()),
-    }
-}
-fn bytes(value: &PostgresSpoolValue) -> Result<&[u8], PortError> {
-    match value {
-        PostgresSpoolValue::Bytes(b) => Ok(b),
-        _ => Err(invalid_history()),
+            + self.folders.pending()
     }
 }
 
 impl Partition<'_> {
+    pub(super) fn observe_folder_tree(
+        &mut self,
+        space: &str,
+        folder: &str,
+        parent: Option<&str>,
+        is_root: i64,
+        is_project: i64,
+    ) -> Result<(), PortError> {
+        if is_root == 1 && is_project != 0 {
+            return Err(invalid_history());
+        }
+        let space_key = key(&[space]);
+        let root_key = *self
+            .history
+            .folders
+            .roots
+            .get(&space_key)
+            .ok_or_else(invalid_history)?;
+        let node_key = key(&[space, "folder_tree", folder]);
+        if is_root == 1 {
+            if parent.is_some() || node_key != root_key {
+                return Err(invalid_history());
+            }
+        } else {
+            let parent = parent.ok_or_else(invalid_history)?;
+            let parent_key = key(&[space, "folder_tree", parent]);
+            if is_project == 1 && parent_key != root_key {
+                return Err(invalid_history());
+            }
+            if self.history.folders.known_complete {
+                if self.history.folders.known_parents.len() < MAX_KEYS_PER_PARTITION {
+                    self.history
+                        .folders
+                        .known_parents
+                        .insert(node_key, parent_key);
+                } else {
+                    self.history.folders.known_complete = false;
+                    self.history.folders.known_parents.clear();
+                }
+            }
+            if self.includes(&node_key) && parent_key != root_key {
+                let budget = (MAX_FOLDER_DEPTH - 1) as u16;
+                self.history
+                    .folders
+                    .frontier
+                    .entry(parent_key)
+                    .and_modify(|e| *e = (*e).min(budget))
+                    .or_insert(budget);
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn includes(&self, key: &Key) -> bool {
         !self.full
             && (self.bits == 0
@@ -935,28 +1158,43 @@ impl Partition<'_> {
     // The spool puts spaces first. Check each rebound row in its Space's
     // partition without retaining a second set of command or clear keys.
     fn check_cut(&mut self, table: &str, row: &[PostgresSpoolValue]) -> Result<(), PortError> {
+        let r = SpoolRow(row);
         let (history, upper) = match table {
             "spaces" => {
-                let scope = key(&[string(&row[0])?]);
+                let space = r.text(const { col("spaces", "space_id") })?;
+                let scope = key(&[space]);
+                if let Ok(root) = r.text(const { col("spaces", "root_folder_id") }) {
+                    let root_key = key(&[space, "folder_tree", root]);
+                    self.history.folders.roots.insert(scope, root_key);
+                    self.history.folders.known_roots.insert(root_key);
+                }
                 if self.includes(&scope) {
                     self.history.cuts.insert(
                         scope,
                         SpaceCut {
-                            incarnation: bytes(&row[1])?
+                            incarnation: r
+                                .bytes(const { col("spaces", "history_incarnation") })?
                                 .try_into()
                                 .map_err(|_| invalid_history())?,
-                            active_epoch: int(&row[8])?,
-                            last_seq: int(&row[9])?,
+                            active_epoch: r.int(const { col("spaces", "active_epoch") })?,
+                            last_seq: r.int(const { col("spaces", "last_seq") })?,
                             ..SpaceCut::default()
                         },
                     );
                 }
                 return Ok(());
             }
-            "folder_heads" => (None, Some(17)),
-            "note_heads" => (None, Some(15)),
-            "space_field_schemas" => (None, Some(7)),
-            "collab_sessions" => (None, Some(8)),
+            "folder_heads" => (None, Some(const { col("folder_heads", "updated_seq") })),
+            "note_heads" => (None, Some(const { col("note_heads", "updated_seq") })),
+            "space_field_schemas" => (
+                None,
+                Some(const { col("space_field_schemas", "visibility_seq") }),
+            ),
+            "collab_sessions" => (None, Some(const { col("collab_sessions", "updated_seq") })),
+            "chat_proposals" => (
+                None,
+                Some(const { col("chat_proposals", "created_space_seq") }),
+            ),
             _ => {
                 let Some((history, upper)) = rebound_columns(table) else {
                     return Ok(());
@@ -964,7 +1202,7 @@ impl Partition<'_> {
                 (Some(history), upper)
             }
         };
-        let scope = key(&[string(&row[0])?]);
+        let scope = key(&[r.text(0)?]);
         if !self.includes(&scope) {
             return Ok(());
         }
@@ -974,41 +1212,41 @@ impl Partition<'_> {
             .get_mut(&scope)
             .ok_or_else(invalid_history)?;
         if let Some(column) = history
-            && bytes(&row[column])? != cut.incarnation
+            && r.bytes(column)? != cut.incarnation
         {
             return Err(invalid_history());
         }
         let Some(column) = upper else {
             return Ok(());
         };
-        let sequence = int(&row[column])?;
+        let sequence = r.int(column)?;
         if sequence > cut.last_seq {
             return Err(invalid_history());
         }
         match table {
             "folder_heads" | "note_heads" | "chat_threads" => {
-                head_sequence(int(&row[column - 1])?, sequence)?;
+                head_sequence(r.int(column - 1)?, sequence)?;
                 if table == "chat_threads" {
-                    let epoch = match &row[18] {
-                        PostgresSpoolValue::Null => None,
-                        value => Some(int(value)?),
-                    };
                     chat::active_run(
-                        optional(&row[10])?,
-                        epoch,
-                        optional(&row[19])?,
+                        r.opt_text(const { col("chat_threads", "active_run_id") })?,
+                        r.opt_int(const { col("chat_threads", "active_run_epoch") })?,
+                        r.opt_text(const { col("chat_threads", "active_run_generation") })?,
                         cut.active_epoch,
                     )?;
                 }
             }
             "change_log" => {
                 changes::check_event(row)?;
-                cut.event(int(&row[1])?, int(&row[4])?, sequence)?;
+                cut.event(
+                    r.int(const { col("change_log", "space_seq") })?,
+                    r.int(const { col("change_log", "command_first_seq") })?,
+                    sequence,
+                )?;
             }
             "space_schema_clears" => cut.last_clear = cut.last_clear.max(sequence),
             "space_field_schemas" => {
                 cut.latest_schema = cut.latest_schema.max(sequence);
-                if int(&row[3])? == 1 {
+                if r.int(const { col("space_field_schemas", "is_current") })? == 1 {
                     cut.current_schema = sequence;
                 }
             }
@@ -1017,16 +1255,30 @@ impl Partition<'_> {
         Ok(())
     }
 
+    pub(super) fn folder_replay_row(
+        &mut self,
+        row: &[PostgresSpoolValue],
+    ) -> Result<(), PortError> {
+        let r = SpoolRow(row);
+        self.history.folders.advance_replay_row(
+            r.text(const { col("folder_heads", "space_id") })?,
+            r.text(const { col("folder_heads", "folder_id") })?,
+            r.opt_text(const { col("folder_heads", "parent_folder_id") })?,
+            r.int(const { col("folder_heads", "is_root") })?,
+        )
+    }
+
     pub(super) fn chat_branch(&mut self, row: &[PostgresSpoolValue]) -> Result<(), PortError> {
-        let space = string(&row[0])?;
-        let thread = string(&row[1])?;
-        let seq = int(&row[2])?;
-        let link = |index: usize| match &row[index] {
-            PostgresSpoolValue::Null => Ok(None),
-            value => int(value).map(Some),
-        };
-        let links = [link(3)?, link(15)?, link(16)?];
-        let depth = int(&row[14])?;
+        let r = SpoolRow(row);
+        let space = r.text(const { col("chat_entries", "space_id") })?;
+        let thread = r.text(const { col("chat_entries", "thread_id") })?;
+        let seq = r.int(const { col("chat_entries", "entry_seq") })?;
+        let links = [
+            r.opt_int(const { col("chat_entries", "parent_seq") })?,
+            r.opt_int(const { col("chat_entries", "anc_16_seq") })?,
+            r.opt_int(const { col("chat_entries", "anc_256_seq") })?,
+        ];
+        let depth = r.int(const { col("chat_entries", "branch_depth") })?;
         let parent_depth = parent_depth(depth, links)?;
         // Compare depths in the parent's partition. Check each longer
         // jump exactly once, in the partition of the originating entry.
@@ -1044,13 +1296,20 @@ impl Partition<'_> {
                 record(parent, depth, REQUIRED);
             }
         }
-        let check = !self.replay && self.includes(&sequence_key(space, int(&row[17])?));
-        let anchor = egress::Anchor::new(optional(&row[8])?, link(24)?);
+        let check = !self.replay
+            && self.includes(&sequence_key(
+                space,
+                r.int(const { col("chat_entries", "created_space_seq") })?,
+            ));
+        let anchor = egress::Anchor::new(
+            r.opt_text(const { col("chat_entries", "agent_run_id") })?,
+            r.opt_int(const { col("chat_entries", "egress_anchor_seq") })?,
+        );
         self.branches.push(
             key(&[space, thread]),
             seq,
             (links, anchor),
-            link(22)?,
+            r.opt_int(const { col("chat_entries", "compacts_through") })?,
             check,
             |_| Ok(None),
         )
@@ -1064,16 +1323,23 @@ impl Partition<'_> {
         if self.full {
             return Ok(None);
         }
+        let r = SpoolRow(row);
         self.check_cut(table, row)?;
         self.check_change(table, row)?;
+        if table == "folder_heads" {
+            self.observe_folder_tree(
+                r.text(const { col("folder_heads", "space_id") })?,
+                r.text(const { col("folder_heads", "folder_id") })?,
+                r.opt_text(const { col("folder_heads", "parent_folder_id") })?,
+                r.int(const { col("folder_heads", "is_root") })?,
+                r.int(const { col("folder_heads", "is_project") })?,
+            )?;
+        }
         if table == "chat_pending_inputs" {
-            let space = string(&row[0])?;
-            let owner = string(&row[1])?;
+            let space = r.text(const { col("chat_pending_inputs", "space_id") })?;
+            let owner = r.text(const { col("chat_pending_inputs", "thread_id") })?;
             let id = key(&[space, "thread", owner]);
-            let consumed = match &row[12] {
-                PostgresSpoolValue::Null => None,
-                value => Some(int(value)?),
-            };
+            let consumed = r.opt_int(const { col("chat_pending_inputs", "consumed_entry_seq") })?;
             if self.includes(&id) {
                 let thread = self
                     .history
@@ -1081,16 +1347,17 @@ impl Partition<'_> {
                     .get_mut(&id)
                     .ok_or_else(invalid_history)?;
                 let input = chat::QueuedInput {
-                    id: string(&row[2])?,
-                    ordinal: int(&row[3])?,
-                    author: string(&row[4])?,
-                    inline: optional(&row[5])?,
-                    base: int(&row[7])?,
-                    run: string(&row[8])?,
-                    status: string(&row[10])?,
-                    enqueued: int(&row[11])?,
+                    id: r.text(const { col("chat_pending_inputs", "input_id") })?,
+                    ordinal: r.int(const { col("chat_pending_inputs", "ordinal") })?,
+                    author: r.text(const { col("chat_pending_inputs", "author_id") })?,
+                    inline: r.opt_text(const { col("chat_pending_inputs", "inline_text") })?,
+                    base: r.int(const { col("chat_pending_inputs", "queued_base_leaf_seq") })?,
+                    run: r.text(const { col("chat_pending_inputs", "in_flight_run_id") })?,
+                    status: r.text(const { col("chat_pending_inputs", "status") })?,
+                    enqueued: r.int(const { col("chat_pending_inputs", "enqueued_seq") })?,
                     consumed,
-                    cancelled_by: optional(&row[13])?,
+                    cancelled_by: r
+                        .opt_text(const { col("chat_pending_inputs", "cancelled_by_run_id") })?,
                 };
                 input.check(thread.next)?;
                 if input.status == "pending" {
@@ -1110,7 +1377,11 @@ impl Partition<'_> {
                 }
                 self.domain_key(
                     "consumed_input",
-                    &[space, owner, string(&row[4])?],
+                    &[
+                        space,
+                        owner,
+                        r.text(const { col("chat_pending_inputs", "author_id") })?,
+                    ],
                     &seq.to_be_bytes(),
                     REQUIRED | UNIQUE,
                 );
@@ -1118,15 +1389,20 @@ impl Partition<'_> {
             return Ok(None);
         }
         if table == "space_field_schemas" {
-            let id = sequence_key(string(&row[0])?, int(&row[6])?);
+            let created_seq = r.int(const { col("space_field_schemas", "created_seq") })?;
+            let visibility_seq = r.int(const { col("space_field_schemas", "visibility_seq") })?;
+            let id = sequence_key(
+                r.text(const { col("space_field_schemas", "space_id") })?,
+                created_seq,
+            );
             if self.includes(&id) {
                 let schema = schema_descriptor(
-                    string(&row[1])?,
-                    string(&row[2])?,
-                    bytes(&row[4])?,
-                    bytes(&row[5])?,
+                    r.text(const { col("space_field_schemas", "schema_rev_id") })?,
+                    r.text(const { col("space_field_schemas", "schema_note_id") })?,
+                    r.bytes(const { col("space_field_schemas", "descriptor_msgpack") })?,
+                    r.bytes(const { col("space_field_schemas", "descriptor_fingerprint") })?,
                 )?;
-                if row[6] != row[7]
+                if created_seq != visibility_seq
                     || self
                         .history
                         .schemas
@@ -1139,40 +1415,47 @@ impl Partition<'_> {
             return Ok(None);
         }
         if table == "change_commands"
-            && row[3] == row[4]
+            && r.int(const { col("change_commands", "first_seq") })?
+                == r.int(const { col("change_commands", "last_seq") })?
             && (!self.history.schemas.is_empty() || !self.history.thread_changes.is_empty())
         {
-            match string(&row[5])? {
+            let space = r.text(const { col("change_commands", "space_id") })?;
+            let last_seq = r.int(const { col("change_commands", "last_seq") })?;
+            match r.text(const { col("change_commands", "command_kind") })? {
                 "update_space_schema" => {
-                    let id = sequence_key(string(&row[0])?, int(&row[4])?);
+                    let id = sequence_key(space, last_seq);
                     if let Some(SchemaWitness::Command(history)) = self.history.schemas.get(&id)
-                        && history.as_slice() == bytes(&row[1])?
+                        && history.as_slice()
+                            == r.bytes(const { col("change_commands", "history_incarnation") })?
                     {
                         self.history.schemas.remove(&id);
                     }
                 }
                 kind @ ("append_chat" | "consume_chat_input") => {
-                    let id = sequence_key(string(&row[0])?, int(&row[4])?);
+                    let id = sequence_key(space, last_seq);
                     if let Some(change) = self.history.thread_changes.get_mut(&id) {
                         change.consume = kind == "consume_chat_input";
-                        change.event = ChatEvent::AppendCommand(key(&[string(&row[2])?]));
+                        change.event = ChatEvent::AppendCommand(key(&[
+                            r.text(const { col("change_commands", "command_id") })?
+                        ]));
                     }
                 }
                 _ => {}
             }
         }
         if table == "change_log"
-            && row[4] == row[5]
-            && string(&row[6])? == "thread"
-            && string(&row[8])? == "edit"
+            && r.int(const { col("change_log", "command_first_seq") })?
+                == r.int(const { col("change_log", "command_last_seq") })?
+            && r.text(const { col("change_log", "entity_type") })? == "thread"
+            && r.text(const { col("change_log", "op_kind") })? == "edit"
         {
-            let space = string(&row[0])?;
-            let thread = string(&row[7])?;
-            let id = sequence_key(space, int(&row[1])?);
+            let space = r.text(const { col("change_log", "space_id") })?;
+            let thread = r.text(const { col("change_log", "entity_id") })?;
+            let id = sequence_key(space, r.int(const { col("change_log", "space_seq") })?);
             if let Some(change) = self.history.thread_changes.get_mut(&id)
                 && let ChatEvent::AppendCommand(command) = &change.event
-                && *command == key(&[string(&row[3])?])
-                && change.revision == key(&[thread, string(&row[9])?])
+                && *command == key(&[r.text(const { col("change_log", "command_id") })?])
+                && change.revision == key(&[thread, r.text(const { col("change_log", "rev_id") })?])
             {
                 change.event = ChatEvent::LoggedThread(key(&[space, "thread", thread]));
             }
@@ -1181,38 +1464,51 @@ impl Partition<'_> {
             table,
             "collab_sessions" | "collab_checkpoints" | "collab_update_log"
         ) {
-            let id = key(&[string(&row[0])?, "collab", string(&row[1])?]);
+            let id = key(&[r.text(0)?, "collab", r.text(1)?]);
             if self.includes(&id) {
                 let bounds = self.history.collab.entry(id).or_default();
-                let lease = int(&row[2])?;
+                let lease = r.int(2)?;
                 if table == "collab_sessions" {
-                    bounds.session = Some((lease, matches!(row[5], PostgresSpoolValue::Bytes(_))));
+                    let has_snapshot = matches!(
+                        r.value(const { col("collab_sessions", "yrs_snapshot_blake3") })?,
+                        PostgresSpoolValue::Bytes(_)
+                    );
+                    bounds.session = Some((lease, has_snapshot));
                 } else {
                     bounds.wal_or_snapshot_lease = bounds.wal_or_snapshot_lease.max(lease);
-                    bounds.has_coverage |= table == "collab_checkpoints" && int(&row[3])? != 0;
+                    if table == "collab_checkpoints" {
+                        let snap_seq =
+                            r.int(const { col("collab_checkpoints", "snapshot_update_seq") })?;
+                        if lease == 0 && snap_seq != 0 {
+                            return Err(invalid_history());
+                        }
+                        bounds.has_coverage |= lease > 0 || snap_seq != 0;
+                    }
                 }
             }
         }
         // The spool orders thread revisions, heads and entries. Accumulate
         // taint first, then check the tip and allocation boundary.
         if table == "chat_entries" {
-            let space = string(&row[0])?;
-            let owner = string(&row[1])?;
-            let rev = string(&row[4])?;
+            let space = r.text(const { col("chat_entries", "space_id") })?;
+            let owner = r.text(const { col("chat_entries", "thread_id") })?;
+            let rev = r.text(const { col("chat_entries", "revision_id") })?;
             let id = key(&[space, "thread", owner]);
-            let seq = int(&row[2])?;
+            let seq = r.int(const { col("chat_entries", "entry_seq") })?;
             self.chat_branch(row)?;
-            let created = int(&row[17])?;
+            let created = r.int(const { col("chat_entries", "created_space_seq") })?;
             // Handoff reads the consumed human entry under the run that
             // processed it, which can differ from the run at enqueue.
-            let kind = string(&row[5])?;
-            let handoff = matches!(row[8], PostgresSpoolValue::Text(_))
-                && (kind == "human"
-                    || (kind == "redacted" && matches!(row[20], PostgresSpoolValue::Int(1))));
+            let kind = r.text(const { col("chat_entries", "kind") })?;
+            let human_origin = r.int(const { col("chat_entries", "human_origin") })?;
+            let agent_run = r.opt_text(const { col("chat_entries", "agent_run_id") })?;
+            let author = r.text(const { col("chat_entries", "author_id") })?;
+            let handoff = agent_run.is_some()
+                && (kind == "human" || (kind == "redacted" && human_origin == 1));
             if handoff {
                 self.domain_key(
                     "consumed_input",
-                    &[space, owner, string(&row[7])?],
+                    &[space, owner, author],
                     &seq.to_be_bytes(),
                     PRESENT,
                 );
@@ -1233,7 +1529,7 @@ impl Partition<'_> {
                 }
                 self.branches.check_scope(
                     space,
-                    optional(&row[23])?,
+                    r.opt_text(const { col("chat_entries", "branch_egress_json") })?,
                     change.consume,
                     change.keeper,
                 )?;
@@ -1252,21 +1548,22 @@ impl Partition<'_> {
                     .ok_or_else(invalid_history)?;
                 chat_entry(
                     rev,
-                    string(&row[7])?,
-                    optional(&row[8])?,
-                    optional(&row[6])?,
-                    int(&row[12])? != 0,
+                    author,
+                    agent_run,
+                    r.opt_text(const { col("chat_entries", "tool_call_id") })?,
+                    r.int(const { col("chat_entries", "ext_space_tainted") })? != 0,
                     thread.live_mask,
                 )?;
-                let origin = match &row[20] {
-                    PostgresSpoolValue::Null => None,
-                    value => Some(int(value)?),
-                };
-                chat_content(string(&row[5])?, int(&row[21])?, optional(&row[9])?, origin)?;
+                chat_content(
+                    kind,
+                    r.int(const { col("chat_entries", "body_format") })?,
+                    r.opt_text(const { col("chat_entries", "inline_text") })?,
+                    human_origin,
+                )?;
                 if created <= thread.created
                     || created > thread.updated
-                    || matches!(&row[18], PostgresSpoolValue::Int(redacted)
-                        if *redacted <= created || *redacted > thread.updated)
+                    || r.opt_int(const { col("chat_entries", "redacted_at_seq") })?
+                        .is_some_and(|redacted| redacted <= created || redacted > thread.updated)
                 {
                     return Err(invalid_history());
                 }
@@ -1278,12 +1575,12 @@ impl Partition<'_> {
             return Ok(None);
         }
         if table == "revisions" {
-            let (space, rev, kind, owner) = (
-                string(&row[0])?,
-                string(&row[2])?,
-                string(&row[3])?,
-                string(&row[4])?,
-            );
+            let space = r.text(const { col("revisions", "space_id") })?;
+            let rev = r.text(const { col("revisions", "rev_id") })?;
+            let kind = r.text(const { col("revisions", "entity_type") })?;
+            let owner = r.text(const { col("revisions", "entity_key") })?;
+            let space_seq = r.int(const { col("revisions", "space_seq") })?;
+            let visibility_seq = r.int(const { col("revisions", "visibility_seq") })?;
             if kind == "rank" {
                 // A purge erases all rank history at either endpoint. Check the
                 // note partitions even when this rank belongs to another one.
@@ -1308,31 +1605,33 @@ impl Partition<'_> {
                 // A rollback may restore a tombstone. Use event order within
                 // the command, since multiple events share a visibility cut.
                 // The earliest incoming link suffices regardless of spool order.
-                let seq = int(&row[5])?;
                 let source = key(&[space, owner, rev]);
                 if self.includes(&source) {
                     self.history
                         .note_revisions
                         .entry(source)
                         .or_default()
-                        .sequence = Some(seq);
+                        .sequence = Some(space_seq);
                 }
-                for target in [optional(&row[7])?, optional(&row[9])?]
-                    .into_iter()
-                    .flatten()
+                for target in [
+                    r.opt_text(const { col("revisions", "parent_rev_id") })?,
+                    r.opt_text(const { col("revisions", "restored_from_rev_id") })?,
+                ]
+                .into_iter()
+                .flatten()
                 {
                     let id = key(&[space, owner, target]);
                     if self.includes(&id) {
                         let revision = self.history.note_revisions.entry(id).or_default();
                         revision.first_reference =
-                            Some(revision.first_reference.unwrap_or(seq).min(seq));
+                            Some(revision.first_reference.unwrap_or(space_seq).min(space_seq));
                     }
                 }
             }
             let id = key(&[space, kind, owner]);
             let included = self.includes(&id);
-            let change = if kind == "thread" && row[5] == row[6] {
-                let sequence = sequence_key(space, int(&row[5])?);
+            let change = if kind == "thread" && space_seq == visibility_seq {
+                let sequence = sequence_key(space, space_seq);
                 self.includes(&sequence).then_some(sequence)
             } else {
                 None
@@ -1340,19 +1639,26 @@ impl Partition<'_> {
             let carrier = if kind == "note" && !self.history.schemas.is_empty() {
                 self.history
                     .schemas
-                    .get_mut(&sequence_key(space, int(&row[5])?))
+                    .get_mut(&sequence_key(space, space_seq))
             } else {
                 None
             };
             if included || carrier.is_some() || change.is_some() {
-                timestamp(int(&row[17])?, int(&row[18])?)?;
+                timestamp(
+                    r.int(const { col("revisions", "created_at_sec") })?,
+                    r.int(const { col("revisions", "created_at_nsec") })?,
+                )?;
                 stored_ids(
                     rev,
-                    string(&row[13])?,
-                    optional(&row[15])?,
-                    optional(&row[9])?,
+                    r.text(const { col("revisions", "actor_id") })?,
+                    r.opt_text(const { col("revisions", "agent_run_id") })?,
+                    r.opt_text(const { col("revisions", "restored_from_rev_id") })?,
                 )?;
-                let value = metadata(kind, owner, bytes(&row[11])?)?;
+                let value = metadata(
+                    kind,
+                    owner,
+                    r.bytes(const { col("revisions", "metadata_msgpack") })?,
+                )?;
                 if let Some(sequence) = change
                     && let RevisionMetadataPayload::Thread(t) = &value
                 {
@@ -1376,12 +1682,14 @@ impl Partition<'_> {
                     let SchemaWitness::Carrier(schema) = carrier else {
                         return Err(invalid_history());
                     };
-                    if row[5] != row[6] {
+                    if space_seq != visibility_seq {
                         return Err(invalid_history());
                     }
                     schema_carrier(&value, schema)?;
                     *carrier = SchemaWitness::Command(
-                        bytes(&row[1])?.try_into().map_err(|_| invalid_history())?,
+                        r.bytes(const { col("revisions", "history_incarnation") })?
+                            .try_into()
+                            .map_err(|_| invalid_history())?,
                     );
                 }
                 if !included {
@@ -1402,8 +1710,11 @@ impl Partition<'_> {
                     thread.tainted |= t.tainted;
                 }
                 let state = self.history.entities.entry(id).or_default();
-                state.requires_note_head |=
-                    kind == "note" && !matches!(row[10], PostgresSpoolValue::Null);
+                state.requires_note_head |= kind == "note"
+                    && !matches!(
+                        r.value(const { col("revisions", "content_blake3") })?,
+                        PostgresSpoolValue::Null
+                    );
                 if let RevisionMetadataPayload::Folder(f) = &value
                     && state
                         .folder_is_root
@@ -1412,7 +1723,7 @@ impl Partition<'_> {
                 {
                     return Err(invalid_history());
                 }
-                let order = (int(&row[6])?, int(&row[5])?);
+                let order = (visibility_seq, space_seq);
                 if order == (0, 0)
                     && matches!(value, RevisionMetadataPayload::Folder(ref f) if f.is_root)
                 {
@@ -1434,74 +1745,97 @@ impl Partition<'_> {
             match table {
                 "folder_heads" => (
                     "folder",
-                    string(&row[1])?.into(),
-                    string(&row[15])?,
-                    optional(&row[2])?,
+                    r.text(const { col("folder_heads", "folder_id") })?.into(),
+                    r.text(const { col("folder_heads", "head_rev_id") })?,
+                    r.opt_text(const { col("folder_heads", "parent_folder_id") })?,
                 ),
                 "note_heads" => (
                     "note",
-                    string(&row[1])?.into(),
-                    string(&row[8])?,
-                    Some(string(&row[2])?),
+                    r.text(const { col("note_heads", "note_id") })?.into(),
+                    r.text(const { col("note_heads", "head_rev_id") })?,
+                    Some(r.text(const { col("note_heads", "parent_folder_id") })?),
                 ),
                 "chat_threads" => (
                     "thread",
-                    string(&row[2])?.into(),
-                    string(&row[8])?,
-                    optional(&row[5])?,
+                    r.text(const { col("chat_threads", "thread_id") })?.into(),
+                    r.text(const { col("chat_threads", "head_rev_id") })?,
+                    r.opt_text(const { col("chat_threads", "project_folder_id") })?,
                 ),
                 "view_rank_overlays" => (
                     "rank",
                     format!(
                         "{}:{}:{}",
-                        string(&row[1])?,
-                        string(&row[2])?,
-                        string(&row[3])?
+                        r.text(const { col("view_rank_overlays", "view_note_id") })?,
+                        r.text(const { col("view_rank_overlays", "view_key") })?,
+                        r.text(const { col("view_rank_overlays", "target_note_id") })?
                     )
                     .into(),
-                    string(&row[7])?,
+                    r.text(const { col("view_rank_overlays", "rank_rev_id") })?,
                     None,
                 ),
-                "agent_run_heads" => ("agent_run", string(&row[2])?.into(), string(&row[3])?, None),
+                "agent_run_heads" => (
+                    "agent_run",
+                    r.text(const { col("agent_run_heads", "run_id") })?.into(),
+                    r.text(const { col("agent_run_heads", "run_revision") })?,
+                    None,
+                ),
                 _ => return Ok(None),
             };
-        let space = string(&row[0])?;
+        let space = r.text(0)?;
         let id = key(&[space, kind, &owner]);
         if self.includes(&id) {
             if table == "chat_threads" {
-                timestamp(int(&row[14])?, int(&row[15])?)?;
-                timestamp(int(&row[16])?, int(&row[17])?)?;
-                stored_ids(rev, string(&row[4])?, None, None)?;
+                timestamp(
+                    r.int(const { col("chat_threads", "created_at_sec") })?,
+                    r.int(const { col("chat_threads", "created_at_nsec") })?,
+                )?;
+                timestamp(
+                    r.int(const { col("chat_threads", "updated_at_sec") })?,
+                    r.int(const { col("chat_threads", "updated_at_nsec") })?,
+                )?;
+                stored_ids(
+                    rev,
+                    r.text(const { col("chat_threads", "owner_id") })?,
+                    None,
+                    None,
+                )?;
                 let thread = self
                     .history
                     .threads
                     .get_mut(&id)
                     .ok_or_else(invalid_history)?;
-                thread.live_mask = int(&row[11])?;
+                thread.live_mask =
+                    r.int(const { col("chat_threads", "ext_space_tainted_mask") })?;
                 check_taint(thread.live_mask, thread.required_mask, thread.tainted)?;
-                thread.created = int(&row[12])?;
-                thread.updated = int(&row[13])?;
-                thread.missing_tip = int(&row[7])?;
-                thread.next = int(&row[9])?;
+                thread.created = r.int(const { col("chat_threads", "created_seq") })?;
+                thread.updated = r.int(const { col("chat_threads", "updated_seq") })?;
+                thread.missing_tip = r.int(const { col("chat_threads", "head_leaf_seq") })?;
+                thread.next = r.int(const { col("chat_threads", "next_entry_seq") })?;
             }
             let state = self.history.entities.entry(id).or_default();
             if table == "note_heads" {
                 note_head(
                     &owner,
-                    string(&row[2])?,
+                    r.text(const { col("note_heads", "parent_folder_id") })?,
                     rev,
-                    string(&row[20])?,
-                    optional(&row[13])?,
-                    (int(&row[16])?, int(&row[17])?),
-                    (int(&row[18])?, int(&row[19])?),
+                    r.text(const { col("note_heads", "last_actor_id") })?,
+                    r.opt_text(const { col("note_heads", "settlement_successor_id") })?,
+                    (
+                        r.int(const { col("note_heads", "created_at_sec") })?,
+                        r.int(const { col("note_heads", "created_at_nsec") })?,
+                    ),
+                    (
+                        r.int(const { col("note_heads", "updated_at_sec") })?,
+                        r.int(const { col("note_heads", "updated_at_nsec") })?,
+                    ),
                 )?;
-                let purged = string(&row[11])? == "purged";
+                let purged = r.text(const { col("note_heads", "lifecycle_state") })? == "purged";
                 note_lookup_keys(
                     &owner,
-                    string(&row[3])?,
-                    string(&row[4])?,
-                    string(&row[5])?,
-                    string(&row[6])?,
+                    r.text(const { col("note_heads", "slug") })?,
+                    r.text(const { col("note_heads", "slug_fold") })?,
+                    r.text(const { col("note_heads", "title") })?,
+                    r.text(const { col("note_heads", "title_fold") })?,
                     purged,
                 )?;
                 // A purge tombstone can outlive all of its revisions.
@@ -1513,43 +1847,63 @@ impl Partition<'_> {
             let parent = link.unwrap_or("");
             state.head = Some(match table {
                 "folder_heads" => {
-                    timestamp(int(&row[18])?, int(&row[19])?)?;
+                    timestamp(
+                        r.int(const { col("folder_heads", "updated_at_sec") })?,
+                        r.int(const { col("folder_heads", "updated_at_nsec") })?,
+                    )?;
                     let fields = FolderFields {
-                        lifecycle: string(&row[13])?,
-                        slug: string(&row[4])?,
-                        slug_fold: string(&row[5])?,
-                        display_name: string(&row[6])?,
-                        project_slug: optional(&row[8])?,
-                        description: optional(&row[10])?,
-                        cover: optional(&row[11])?,
-                        write_locked: optional(&row[12])?.is_some(),
+                        lifecycle: r.text(const { col("folder_heads", "lifecycle_state") })?,
+                        slug: r.text(const { col("folder_heads", "slug") })?,
+                        slug_fold: r.text(const { col("folder_heads", "slug_fold") })?,
+                        display_name: r.text(const { col("folder_heads", "display_name") })?,
+                        project_slug: r.opt_text(const { col("folder_heads", "project_slug") })?,
+                        description: r.opt_text(const { col("folder_heads", "description") })?,
+                        cover: r.opt_text(const { col("folder_heads", "cover_note_id") })?,
+                        write_locked: r
+                            .opt_text(const { col("folder_heads", "write_lock_json") })?
+                            .is_some(),
                     };
-                    fields.check_paths(optional(&row[9])?)?;
-                    fields.witness(rev, parent, int(&row[17])?)
+                    fields.check_paths(
+                        r.opt_text(const { col("folder_heads", "project_slug_fold") })?,
+                    )?;
+                    fields.witness(
+                        rev,
+                        parent,
+                        r.int(const { col("folder_heads", "updated_seq") })?,
+                    )
                 }
                 "note_heads" => key(&[
                     rev,
                     parent,
-                    string(&row[7])?,
-                    string(&row[11])?,
-                    &int(&row[10])?.to_string(),
-                    &int(&row[12])?.to_string(),
-                    string(&row[3])?,
-                    string(&row[4])?,
-                    string(&row[5])?,
-                    &int(&row[15])?.to_string(),
+                    r.text(const { col("note_heads", "doc_class") })?,
+                    r.text(const { col("note_heads", "lifecycle_state") })?,
+                    &r.int(const { col("note_heads", "byte_size") })?.to_string(),
+                    &r.int(const { col("note_heads", "visibility_mask") })?
+                        .to_string(),
+                    r.text(const { col("note_heads", "slug") })?,
+                    r.text(const { col("note_heads", "slug_fold") })?,
+                    r.text(const { col("note_heads", "title") })?,
+                    &r.int(const { col("note_heads", "updated_seq") })?
+                        .to_string(),
                 ]),
                 "chat_threads" => key(&[
                     rev,
                     parent,
-                    string(&row[3])?,
-                    string(&row[4])?,
-                    &int(&row[7])?.to_string(),
-                    string(&row[6])?,
-                    &int(&row[13])?.to_string(),
+                    r.text(const { col("chat_threads", "kind") })?,
+                    r.text(const { col("chat_threads", "owner_id") })?,
+                    &r.int(const { col("chat_threads", "head_leaf_seq") })?
+                        .to_string(),
+                    r.text(const { col("chat_threads", "title") })?,
+                    &r.int(const { col("chat_threads", "updated_seq") })?
+                        .to_string(),
                 ]),
                 "view_rank_overlays" => ranks::postgres(row)?,
-                "agent_run_heads" => key(&[rev, parent, &int(&row[4])?.to_string()]),
+                "agent_run_heads" => key(&[
+                    rev,
+                    parent,
+                    &r.int(const { col("agent_run_heads", "last_seq") })?
+                        .to_string(),
+                ]),
                 _ => return Err(invalid_history()),
             });
             state.root = kind == "folder" && link.is_none();
@@ -1557,7 +1911,8 @@ impl Partition<'_> {
         Ok(None)
     }
 
-    pub(super) fn check_histories(&self) -> Result<(), PortError> {
+    pub(super) fn check_histories(&mut self) -> Result<(), PortError> {
+        self.history.folders.resolve_in_memory()?;
         if self.history.cuts.values().any(|cut| !cut.valid())
             || self.history.note_revisions.values().any(|r| {
                 r.sequence
@@ -1616,12 +1971,12 @@ mod tests {
              INSERT INTO chat_entries
                 (space_id,thread_id,entry_seq,parent_seq,revision_id,kind,author_id,inline_text,
                  referenced_notes_json,ext_space_tainted,is_chain_node,branch_depth,
-                 anc_16_seq,anc_256_seq,created_space_seq)
+                 anc_16_seq,anc_256_seq,created_space_seq,human_origin)
              SELECT 's','t',i,nullif(i-1,0),'legacyEntry1','human','legacyActor1','text','[]',0,1,
-                    i-1,CASE WHEN i>16 THEN i-16 END,CASE WHEN i>256 THEN i-256 END,i+1 FROM seq
-             UNION ALL SELECT 's','t',258,16,'legacyEntry1','human','legacyActor1','text','[]',0,1,16,1,NULL,259
+                    i-1,CASE WHEN i>16 THEN i-16 END,CASE WHEN i>256 THEN i-256 END,i+1,1 FROM seq
+             UNION ALL SELECT 's','t',258,16,'legacyEntry1','human','legacyActor1','text','[]',0,1,16,1,NULL,259,1
              UNION ALL SELECT 's','t',258+i,nullif(257+i,258),'legacyEntry1','human','legacyActor1','text','[]',0,1,
-                    i-1,CASE WHEN i>16 THEN 258+i-16 END,CASE WHEN i>256 THEN 258+i-256 END,259+i FROM seq;
+                    i-1,CASE WHEN i>16 THEN 258+i-16 END,CASE WHEN i>256 THEN 258+i-256 END,259+i,1 FROM seq;
              INSERT INTO revisions
                 (space_id,history_incarnation,rev_id,entity_type,entity_key,space_seq,visibility_seq,
                  metadata_msgpack,actor_id,created_at_sec,created_at_nsec)
@@ -1667,7 +2022,7 @@ mod tests {
         check(true, "valid branches");
         db.execute_batch(
             "SAVEPOINT compact;
-            UPDATE chat_entries SET kind='compaction',compacts_through=259 WHERE entry_seq=515;",
+            UPDATE chat_entries SET kind='compaction',compacts_through=259,human_origin=0 WHERE entry_seq=515;",
         )
         .unwrap();
         check(true, "checkpoint at the root of this branch");
@@ -1818,7 +2173,7 @@ mod tests {
     }
 
     #[test]
-    fn note_lookup_keys_follow_the_writer_for_historical_titles() {
+    fn note_lookup_keys_enforce_title_limit_and_canonical_folding() {
         let note = NoteId::from_bytes([1; 16]);
         let check = |title: &str, folded: &str| {
             note_lookup_keys(note.as_str(), "Straße", "strasse", title, folded, false)
@@ -1829,11 +2184,13 @@ mod tests {
             note_lookup_keys(note.as_str(), "Doc", "other", "Report", "report", false).is_err()
         );
 
-        // Check the entire key beyond the indexed prefix, including case-fold expansion.
-        let count = notarium_canonical::codec::MAX_MSGPACK_DECODE_BYTES / 2 + 1;
-        let title = "İ".repeat(count);
-        let folded = "i\u{307}".repeat(count);
+        // Enforce MAX_NOTE_TITLE_BYTES strictly, including case-fold expansion within the limit.
+        let max_chars = MAX_NOTE_TITLE_BYTES / "İ".len();
+        let title = "İ".repeat(max_chars);
+        let folded = "i\u{307}".repeat(max_chars);
         check(&title, &folded).unwrap();
+        let oversized = "x".repeat(MAX_NOTE_TITLE_BYTES + 1);
+        assert!(check(&oversized, &oversized).is_err());
         assert!(check(&"İ".repeat(257), &"i\u{307}".repeat(256)).is_err());
     }
 
@@ -1904,5 +2261,130 @@ mod tests {
         fields.description = None;
         fields.write_locked = false;
         assert_ne!(original, fields.witness("revision", "parent", 7));
+    }
+
+    #[test]
+    fn folder_tree_rejects_two_node_cycle_excess_depth_and_project_placement() {
+        let check_both = |db: &Connection, valid: bool, case: &str| {
+            let cancel = Cancellation::default();
+            let sqlite = sqlite_folder_tree_and_covers(db, &cancel);
+            assert_eq!(sqlite.is_ok(), valid, "SQLite {case}: {sqlite:?}");
+            for force_replay in [false, true] {
+                let spool = Relations::default().verify(&cancel, |partition| {
+                    if !partition.replay {
+                        if force_replay {
+                            partition.history.folders.known_complete = false;
+                        }
+                        let root_key = key(&["s", "folder_tree", "root"]);
+                        partition
+                            .history
+                            .folders
+                            .roots
+                            .insert(key(&["s"]), root_key);
+                        partition.history.folders.known_roots.insert(root_key);
+                    }
+                    let mut stmt = db
+                        .prepare(
+                            "SELECT space_id, folder_id, parent_folder_id, is_root, is_project
+                             FROM folder_heads ORDER BY space_id, folder_id",
+                        )
+                        .unwrap();
+                    let mut rows = stmt.query([]).unwrap();
+                    while let Some(row) = rows.next().unwrap() {
+                        let space: String = row.get(0).unwrap();
+                        let folder: String = row.get(1).unwrap();
+                        let parent: Option<String> = row.get(2).unwrap();
+                        let is_root: i64 = row.get(3).unwrap();
+                        let is_project: i64 = row.get(4).unwrap();
+                        if !partition.replay {
+                            partition.observe_folder_tree(
+                                &space,
+                                &folder,
+                                parent.as_deref(),
+                                is_root,
+                                is_project,
+                            )?;
+                        } else {
+                            partition.history.folders.advance_replay_row(
+                                &space,
+                                &folder,
+                                parent.as_deref(),
+                                is_root,
+                            )?;
+                        }
+                    }
+                    Ok(())
+                });
+                assert_eq!(
+                    spool.is_ok(),
+                    valid,
+                    "PG spool (replay={force_replay}) {case}: {:?}",
+                    spool.err()
+                );
+            }
+        };
+
+        let db = trusted(true).unwrap();
+        db.pragma_update(None, "foreign_keys", false).unwrap();
+        let insert_folder = |id: &str, parent: Option<&str>, is_root: i64, is_project: i64| {
+            let pslug = (is_project == 1).then_some(id);
+            db.execute(
+                "INSERT INTO folder_heads
+                    (space_id,folder_id,parent_folder_id,is_root,slug,slug_fold,display_name,
+                     is_project,project_slug,project_slug_fold,lifecycle_state,rev_seq,head_rev_id,
+                     created_seq,updated_seq,updated_at_sec,updated_at_nsec)
+                 VALUES('s',?1,?2,?3,?1,?1,?1,?4,?5,?5,'active',0,'rev',0,0,0,0)",
+                rusqlite::params![id, parent, is_root, is_project, pslug],
+            )
+            .unwrap();
+        };
+        db.execute(
+            "INSERT INTO spaces
+                (space_id,history_incarnation,slug,slug_fold,space_kind,root_folder_id,owner_id,
+                 lifecycle_state,active_epoch,last_seq,erasure_batch_seq,settings_json,
+                 created_at_sec,created_at_nsec)
+             VALUES('s',zeroblob(16),'s','s','personal','root','owner','active',1,0,0,'{}',0,0)",
+            [],
+        )
+        .unwrap();
+        insert_folder("root", None, 1, 0);
+        // Valid chain of depth MAX_FOLDER_DEPTH (256 hops from root).
+        let mut prev = "root".to_owned();
+        for depth in 1..=MAX_FOLDER_DEPTH {
+            let next = format!("f{depth:03}");
+            insert_folder(&next, Some(&prev), 0, i64::from(depth == 1));
+            prev = next;
+        }
+        check_both(
+            &db,
+            true,
+            "depth == MAX_FOLDER_DEPTH with root-child project",
+        );
+
+        // Depth MAX_FOLDER_DEPTH + 1 (257) must fail.
+        db.execute_batch("SAVEPOINT deep").unwrap();
+        insert_folder("too_deep", Some(&prev), 0, 0);
+        check_both(&db, false, "depth == MAX_FOLDER_DEPTH + 1");
+        db.execute_batch("ROLLBACK TO deep; RELEASE deep").unwrap();
+
+        // 2-node cycle A <-> B must fail.
+        db.execute_batch("SAVEPOINT cycle2").unwrap();
+        insert_folder("cyc_a", Some("cyc_b"), 0, 0);
+        insert_folder("cyc_b", Some("cyc_a"), 0, 0);
+        check_both(&db, false, "two-node cycle A <-> B");
+        db.execute_batch("ROLLBACK TO cycle2; RELEASE cycle2")
+            .unwrap();
+
+        // Nested project (parent != root) must fail.
+        db.execute_batch("SAVEPOINT nested_proj").unwrap();
+        db.execute(
+            "UPDATE folder_heads SET is_project=1,project_slug='f002',project_slug_fold='f002'
+             WHERE folder_id='f002'",
+            [],
+        )
+        .unwrap();
+        check_both(&db, false, "project outside root folder");
+        db.execute_batch("ROLLBACK TO nested_proj; RELEASE nested_proj")
+            .unwrap();
     }
 }

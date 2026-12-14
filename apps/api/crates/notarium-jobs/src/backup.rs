@@ -1,7 +1,7 @@
 use std::{
     fs::{File, OpenOptions},
     future::Future,
-    io::{BufReader, BufWriter, Seek, SeekFrom, Write},
+    io::{BufWriter, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::Arc,
     time::Instant,
@@ -13,13 +13,14 @@ use notarium_canonical::{
     CanonicalStore,
     backup::{
         BackupPreparation, PairedBackupCut, PostgresSpoolValue,
-        scan_postgres_spool_v1_with_checkpoints,
+        scan_postgres_spool_v1_with_checkpoints, verify_schema_witness,
     },
     codec,
 };
-use notarium_control::backup::{ControlBackup, SpoolReader};
+use notarium_control::backup::ControlBackup;
 use notarium_core::{
     DomainError,
+    epoch::SUPPORTED_V1_EPOCH,
     error::{BudgetKind, PortError, ValidationReason},
     ids::{BackupId, ContentDigest, SpaceId},
     model::HistoryScope,
@@ -30,18 +31,15 @@ use notarium_core::{
     receipt::ChangeCursor,
 };
 use tokio::sync::{Semaphore, SemaphorePermit, mpsc, oneshot};
-use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
+use zip::{CompressionMethod, DateTime, ZipWriter, write::SimpleFileOptions};
 
 use crate::{
     backup_format::{
-        CANONICAL, CAS_DATA, CAS_INDEX, CAS_INDEX_MAGIC, CONTROL, CasRecord, MANIFEST, Manifest,
-        Payload, WorkDirectory, authenticated_payload, check_history_count, copy_hash, invalid,
+        CANONICAL, CAS_DATA, CAS_INDEX, CAS_INDEX_MAGIC, CONTROL, CasRecord, CountingHasher,
+        MANIFEST, Manifest, Payload, WorkDirectory, check_history_count, copy_hash, invalid,
         io_error, measure_file,
     },
-    db_integrity::{
-        SpaceIdentities,
-        chat::{ChatCheck, SqliteChatChecks},
-    },
+    db_integrity::chat::{ChatCheck, SpoolChatChecks, SqliteChatChecks},
     export::{LimitedFile, zip_error},
     import::check_cancelled,
     maintenance::MaintenanceDeadline,
@@ -79,6 +77,7 @@ impl BackupOptions {
         {
             return Err(invalid(ValidationReason::InvalidLimit));
         }
+        self.sqlite_verifier.validate()?;
         Ok(())
     }
 }
@@ -94,14 +93,13 @@ pub struct BackupArchive {
 
 pub(crate) struct Pair {
     pub(crate) id: BackupId,
-    pub(crate) control: SpoolResource<File>,
-    pub(crate) canonical: SpoolResource<File>,
-    pub(crate) control_spool: SpoolResource<TemporaryBackupSpool>,
-    pub(crate) canonical_spool: SpoolResource<TemporaryBackupSpool>,
+    pub(crate) control: File,
+    pub(crate) canonical: File,
+    pub(crate) control_spool: TemporaryBackupSpool,
+    pub(crate) canonical_spool: TemporaryBackupSpool,
     pub(crate) pause: PairedPause,
-    pub(crate) spool_io: SpoolIo,
-    identities: SpaceIdentities,
-    cleanup: BackupWorker<()>,
+    pub(crate) workers: BackupWorkers,
+    identities: crate::db_integrity::SpaceIdentities,
     control_hold: Box<dyn BackupHold>,
     canonical_hold: Box<dyn BackupHold>,
 }
@@ -110,6 +108,7 @@ pub(crate) struct Pair {
 // work does not consume the caller's blocking pool or the external-source slots.
 static BACKUP_SLOTS: Semaphore = Semaphore::const_new(4);
 
+#[derive(Clone)]
 pub(crate) struct BackupWorkers(Arc<SemaphorePermit<'static>>);
 
 pub(crate) struct BackupWorker<T>(oneshot::Receiver<Result<T, PortError>>);
@@ -152,101 +151,6 @@ impl<T> BackupWorker<T> {
 
     pub(crate) async fn wait(self, cancellation: &Cancellation) -> Result<T, PortError> {
         crate::maintenance::wait_for_io(cancellation, self.settle()).await
-    }
-}
-
-// Reuse the scanner thread for opening the snapshots and reclaiming them.
-// Each lease keeps its queue open, even if a participant fails or a waiter
-// disappears before taking a reply. The worker exits after the last drop.
-#[derive(Clone)]
-pub(crate) struct SpoolIo(std::sync::mpsc::Sender<SpoolTask>);
-
-type SpoolTask = Box<dyn FnOnce() + Send>;
-type SpoolLease = SpoolResource<TemporaryBackupSpool>;
-
-impl SpoolIo {
-    fn start(workers: &BackupWorkers) -> Result<(Self, BackupWorker<()>), PortError> {
-        let (send, queue) = std::sync::mpsc::channel::<SpoolTask>();
-        let finished = workers.spawn(move || {
-            let mut result = Ok(());
-            for task in queue {
-                // A failed reader must still drain the outstanding leases.
-                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(task)).is_err() {
-                    result = Err(codec::internal_not_committed(
-                        "backup_io_worker",
-                        "spool worker panicked",
-                    ));
-                }
-            }
-            result
-        })?;
-        Ok((Self(send), finished))
-    }
-
-    pub(crate) fn run<T: Send + 'static>(
-        &self,
-        work: impl FnOnce() -> Result<T, PortError> + Send + 'static,
-    ) -> Result<BackupWorker<T>, PortError> {
-        let (reply, result) = oneshot::channel();
-        self.0
-            .send(Box::new(move || {
-                let _ = reply.send(work());
-            }))
-            .map_err(|error| {
-                codec::internal_not_committed("backup_io_worker", error.to_string())
-            })?;
-        Ok(BackupWorker(result))
-    }
-
-    fn own<T: Send + 'static>(&self, value: T) -> SpoolResource<T> {
-        SpoolResource {
-            value: Some(value),
-            io: self.clone(),
-        }
-    }
-
-    async fn spool(
-        &self,
-        phase: impl Future<Output = Result<TemporaryBackupSpool, PortError>>,
-    ) -> Result<SpoolLease, PortError> {
-        Ok(self.own(phase.await?))
-    }
-
-    async fn capture(
-        &self,
-        cancellation: &Cancellation,
-        control: impl Future<Output = Result<TemporaryBackupSpool, PortError>>,
-        canonical: impl Future<Output = Result<TemporaryBackupSpool, PortError>>,
-    ) -> Result<(SpoolLease, SpoolLease), PortError> {
-        let spools = join_phases(cancellation, self.spool(control), self.spool(canonical)).await;
-        acknowledge_pair(
-            spools,
-            |_| std::future::ready(Ok(())),
-            |_| std::future::ready(Ok(())),
-        )
-        .await
-    }
-}
-
-#[derive(Clone)]
-pub(crate) struct SpoolResource<T: Send + 'static> {
-    value: Option<T>,
-    io: SpoolIo,
-}
-
-impl<T: Send + 'static> std::ops::Deref for SpoolResource<T> {
-    type Target = T;
-
-    fn deref(&self) -> &T {
-        self.value.as_ref().expect("only taken during drop")
-    }
-}
-
-impl<T: Send + 'static> Drop for SpoolResource<T> {
-    fn drop(&mut self) {
-        if let Some(value) = self.value.take() {
-            let _ = self.io.0.send(Box::new(move || drop(value)));
-        }
     }
 }
 
@@ -337,43 +241,55 @@ impl ArchiveWriter {
 }
 
 impl Pair {
-    fn scan_references(
-        &mut self,
+    fn scan_backup_references(
+        &self,
         options: BackupOptions,
         cancellation: Cancellation,
-        references: mpsc::Sender<(SpaceId, ContentDigest, ChatCheck)>,
-        require_rotation: bool,
+        references: mpsc::Sender<(SpaceId, ContentDigest)>,
     ) -> Result<BackupWorker<()>, PortError> {
         let spool = self.canonical_spool.clone();
-        let identities = std::mem::take(&mut self.identities);
-        self.spool_io.run(move || {
-            snapshot_references(
-                &spool,
-                options,
-                references,
-                &cancellation,
-                require_rotation,
-                identities,
-            )
+        let identities = self.identities.clone();
+        self.workers.spawn(move || {
+            scan_backup_cas_references(&spool, identities, options, references, &cancellation)
         })
     }
 
-    pub(crate) async fn release(self, cancellation: &Cancellation) -> Result<(), PortError> {
-        drop((
-            self.control,
-            self.canonical,
-            self.control_spool,
-            self.canonical_spool,
-            self.spool_io,
-        ));
-        let (control, canonical, cleanup) = tokio::join!(
-            self.control_hold.release(),
-            self.canonical_hold.release(),
-            self.cleanup.wait(cancellation),
+    fn scan_live_fsck_references(
+        &self,
+        options: BackupOptions,
+        cancellation: Cancellation,
+        references: mpsc::Sender<(SpaceId, ContentDigest, ChatCheck)>,
+        chats: Option<SpoolChatChecks>,
+    ) -> Result<BackupWorker<()>, PortError> {
+        let spool = self.canonical_spool.clone();
+        self.workers.spawn(move || {
+            scan_live_cas_references(&spool, options, references, chats, &cancellation)
+        })
+    }
+
+    pub(crate) async fn release(self, _cancellation: &Cancellation) -> Result<(), PortError> {
+        let Pair {
+            control,
+            canonical,
+            control_spool,
+            canonical_spool,
+            control_hold,
+            canonical_hold,
+            workers,
+            ..
+        } = self;
+        drop((control, canonical));
+        let (ctrl_hold, canon_hold, ctrl_spool, canon_spool) = tokio::join!(
+            control_hold.release(),
+            canonical_hold.release(),
+            control_spool.close(),
+            canonical_spool.close(),
         );
-        control?;
-        canonical?;
-        cleanup
+        drop(workers);
+        ctrl_hold?;
+        canon_hold?;
+        ctrl_spool?;
+        canon_spool
     }
 }
 
@@ -492,12 +408,17 @@ async fn write_archive(
             let mut index = File::open(files.path("cas.index")).map_err(io_error)?;
             let mut data = File::open(files.path("cas.data")).map_err(io_error)?;
             let mut archive = new_file(&files.path("backup.zip"))?;
-            let mut zip = ZipWriter::new(LimitedFile::new(
-                archive.try_clone().map_err(io_error)?,
-                options.max_archive_bytes,
-            ));
+            let buffered = BufWriter::with_capacity(
+                256 * 1024,
+                LimitedFile::new(
+                    archive.try_clone().map_err(io_error)?,
+                    options.max_archive_bytes,
+                ),
+            );
+            let mut zip = ZipWriter::new(buffered);
             let opts = SimpleFileOptions::default()
                 .compression_method(CompressionMethod::Stored)
+                .last_modified_time(DateTime::default())
                 .large_file(true);
             zip.start_file(MANIFEST, opts).map_err(zip_error)?;
             serde_json::to_writer(&mut zip, &manifest)
@@ -514,8 +435,10 @@ async fn write_archive(
                     return Err(invalid(ValidationReason::InvalidDigest));
                 }
             }
-            zip.finish()
-                .map_err(zip_error)?
+            let buffered = zip.finish().map_err(zip_error)?;
+            buffered
+                .into_inner()
+                .map_err(|err| io_error(err.into_error()))?
                 .file
                 .sync_all()
                 .map_err(io_error)?;
@@ -543,7 +466,6 @@ pub(crate) async fn capture_pair(
     let mut nb = canonical.default_backup_budget();
     cb.deadline = cb.deadline.min(ctx.budget.remaining);
     nb.deadline = nb.deadline.min(ctx.budget.remaining);
-    let (spool_io, cleanup) = SpoolIo::start(&workers)?;
     // A participant failure stops its peer. Only an external cancellation
     // or the maintenance deadline may interrupt cleanup of either worker.
     let external = ctx.budget.cancellation.clone();
@@ -572,57 +494,55 @@ pub(crate) async fn capture_pair(
         .min(nb.deadline)
         .saturating_sub(started.elapsed());
     let captured = async {
-        let (control_spool, canonical_spool, pause) = capture_spools(
-            &ctx,
-            canonical,
-            ctrl,
-            &mut canon,
-            held_histories,
-            (cb, nb),
-            &spool_io,
-        )
-        .await?;
+        let (control_spool, canonical_spool, pause) =
+            capture_spools(&ctx, canonical, ctrl, &mut canon, held_histories, (cb, nb)).await?;
         if control_spool.receipt().kind != canonical_spool.receipt().kind
             || control_spool.receipt().witness.installation
                 != canonical_spool.receipt().witness.installation
         {
+            let _ = tokio::join!(control_spool.close(), canonical_spool.close());
             return Err(invalid(ValidationReason::ScopeMismatch));
         }
         let cancellation = ctx.budget.cancellation.clone();
-        let io = spool_io.clone();
-        spool_io
-            .run(move || {
-                // Live fsck checks operations against the decoded databases itself.
-                let mut identities = SpaceIdentities::default();
+        let ctrl_open = control_spool.clone();
+        let canon_open = canonical_spool.clone();
+        let opened = workers
+            .spawn(move || {
+                let mut identities = crate::db_integrity::SpaceIdentities::default();
                 let histories = for_archive.then_some((
-                    canonical_spool.receipt().witness.histories.as_slice(),
+                    canon_open.receipt().witness.histories.as_slice(),
                     &mut identities,
                 ));
-                let control_file = open_temporary_spool(&control_spool, histories, &cancellation)?;
-                let canonical_file = open_temporary_spool(&canonical_spool, None, &cancellation)?;
-                Ok((
-                    io.own(control_file),
-                    io.own(canonical_file),
-                    control_spool,
-                    canonical_spool,
-                    identities,
-                    pause,
-                ))
+                let control_file = open_temporary_spool(&ctrl_open, histories, &cancellation)?;
+                let canonical_file = open_temporary_spool(&canon_open, None, &cancellation)?;
+                Ok((control_file, canonical_file, identities))
             })?
             .wait(&ctx.budget.cancellation)
-            .await
+            .await;
+        match opened {
+            Ok((control_file, canonical_file, identities)) => Ok((
+                control_file,
+                canonical_file,
+                control_spool,
+                canonical_spool,
+                identities,
+                pause,
+            )),
+            Err(error) => {
+                let _ = tokio::join!(control_spool.close(), canonical_spool.close());
+                Err(error)
+            }
+        }
     }
     .await;
     let (control_file, canonical_file, control_spool, canonical_spool, identities, pause) =
         match captured {
             Ok(pair) => pair,
             Err(error) => {
-                drop(spool_io);
                 let _ = tokio::join!(
                     canon.abort(),
                     control_hold.release(),
                     canonical_hold.release(),
-                    cleanup.wait(&external),
                 );
                 return Err(error);
             }
@@ -633,10 +553,9 @@ pub(crate) async fn capture_pair(
         canonical: canonical_file,
         control_spool,
         canonical_spool,
-        identities,
         pause,
-        spool_io,
-        cleanup,
+        workers,
+        identities,
         control_hold,
         canonical_hold,
     })
@@ -644,7 +563,7 @@ pub(crate) async fn capture_pair(
 
 fn open_temporary_spool(
     spool: &TemporaryBackupSpool,
-    control_histories: Option<(&[ChangeCursor], &mut SpaceIdentities)>,
+    control_histories: Option<(&[ChangeCursor], &mut crate::db_integrity::SpaceIdentities)>,
     cancellation: &Cancellation,
 ) -> Result<File, PortError> {
     check_cancelled(cancellation)?;
@@ -664,30 +583,54 @@ fn open_temporary_spool(
     if receipt.kind == BackupArtifactKind::PostgresSpoolV1
         && let Some((histories, identities)) = control_histories
     {
-        // Check links in the authenticated stream. Only large sets of
-        // distinct keys need additional passes, after both writers resumed.
-        crate::db_integrity::Relations::default().verify(cancellation, |partition| {
-            file.rewind().map_err(io_error)?;
-            let input = authenticated_payload(BufReader::new(&mut file), expected);
-            let mut reader = SpoolReader::open(input)?;
-            while let Some(row) = reader.next_record()? {
-                check_cancelled(cancellation)?;
-                partition.control_links(row, histories, identities)?;
+        // Authenticate the PG control spool and verify Control creation
+        // receipts and Space identities against Canonical histories in one pass.
+        let input = crate::backup_format::authenticated_payload(
+            std::io::BufReader::with_capacity(128 * 1024, &mut file),
+            expected,
+        );
+        let mut reader = notarium_control::backup::SpoolReader::open(input)?;
+        while let Some(record) = reader.next_record()? {
+            check_cancelled(cancellation)?;
+            if matches!(
+                record,
+                notarium_control::store::TargetRecord::ControlOperations { .. }
+            ) {
+                let links = record.verify_backup_operation(histories)?;
+                identities.observe(
+                    links.history_index,
+                    crate::db_integrity::SpaceIdentity::from_control(links.kind, &links.owner),
+                )?;
             }
-            Ok(())
-        })?;
+        }
     } else {
         if measure_file(&mut file, receipt.bytes, cancellation)? != expected {
             return Err(invalid(ValidationReason::InvalidDigest));
         }
-        if let Some((histories, identities)) = control_histories {
+        if let Some((histories, identities)) = control_histories
+            && receipt.kind == BackupArtifactKind::SqliteSnapshotV1
+        {
             with_database(
                 file.try_clone().map_err(io_error)?,
                 receipt.bytes,
                 cancellation,
                 |db| {
                     crate::fsck::verify_sqlite_control_snapshot(db, &receipt.witness.installation)?;
-                    crate::fsck::verify_sqlite_operations(db, histories, identities, cancellation)
+                    notarium_control::store::TargetTable::ControlOperations.visit_sqlite_snapshot(
+                        db,
+                        |record| {
+                            check_cancelled(cancellation)?;
+                            let links = record.verify_backup_operation(histories)?;
+                            identities.observe(
+                                links.history_index,
+                                crate::db_integrity::SpaceIdentity::from_control(
+                                    links.kind,
+                                    &links.owner,
+                                ),
+                            )?;
+                            Ok(())
+                        },
+                    )
                 },
             )?;
         }
@@ -744,8 +687,7 @@ async fn capture_spools(
     canon: &mut BackupPreparation,
     held_histories: &[ChangeCursor],
     (cb, nb): (BackupBudget, BackupBudget),
-    io: &SpoolIo,
-) -> Result<(SpoolLease, SpoolLease, PairedPause), PortError> {
+) -> Result<(TemporaryBackupSpool, TemporaryBackupSpool, PairedPause), PortError> {
     let PairedBackupCut {
         control: mut control_cut,
         canonical: mut canonical_cut,
@@ -771,41 +713,29 @@ async fn capture_spools(
         }
         Ok(())
     });
-    // A participant can send a temporary file immediately before the
-    // receiver times out. Even an unread reply must be dropped off-runtime.
-    let runtime = tokio::runtime::Handle::current();
     let cancellation = ctx.budget.cancellation.clone();
-    let scanner = io.clone();
-    io.run(move || {
-        runtime.block_on(async move {
-            let result = match validation {
-                Ok(()) => {
-                    scanner
-                        .capture(
-                            &cancellation,
-                            control_cut.spool_temporary(cb, cancellation.clone()),
-                            canonical_cut.spool_temporary(nb, cancellation.clone()),
-                        )
-                        .await
-                }
-                Err(error) => Err(error),
-            };
-            let (control_close, canonical_close) =
-                tokio::join!(control_cut.close(), canonical_cut.close());
-            let (control, canonical) = result?;
-            control_close?;
-            canonical_close?;
-            Ok((control, canonical, pause))
-        })
-    })?
-    .settle()
-    .await
+    let result = match validation {
+        Ok(()) => {
+            let spools = join_phases(
+                &cancellation,
+                control_cut.spool(cb, cancellation.clone()),
+                canonical_cut.spool(nb, cancellation.clone()),
+            )
+            .await;
+            acknowledge_pair(spools, |s| s.close(), |s| s.close()).await
+        }
+        Err(error) => Err(error),
+    };
+    let (control_close, canonical_close) = tokio::join!(control_cut.close(), canonical_cut.close());
+    let (control, canonical) = result?;
+    control_close?;
+    canonical_close?;
+    Ok((control, canonical, pause))
 }
 
 struct CasInput {
     scope: HistoryScope,
     digest: ContentDigest,
-    chat: ChatCheck,
     bytes: mpsc::Receiver<Bytes>,
 }
 
@@ -816,7 +746,7 @@ async fn pack_cas(
     writer: &ArchiveWriter,
     options: BackupOptions,
 ) -> Result<(Payload, Payload), PortError> {
-    let (cas_tx, cas_rx) = mpsc::channel(1);
+    let (cas_tx, cas_rx) = mpsc::channel(2);
     let writer = writer.write({
         let cancellation = budget.cancellation.clone();
         let options = options.clone();
@@ -830,11 +760,11 @@ async fn pack_cas(
             )
         }
     })?;
-    let (references, mut ref_rx) = mpsc::channel(16);
-    let reader = pair.scan_references(options, budget.cancellation.clone(), references, true)?;
+    let (references, mut ref_rx) = mpsc::channel(32);
+    let reader = pair.scan_backup_references(options, budget.cancellation.clone(), references)?;
     let histories = &pair.canonical_spool.receipt().witness.histories;
     let produce = async {
-        while let Some((space, digest, chat)) = ref_rx.recv().await {
+        while let Some((space, digest)) = ref_rx.recv().await {
             check_cancelled(&budget.cancellation)?;
             let scope = history_for(histories, &space)?;
             let (raw, bytes) = mpsc::channel(2);
@@ -842,7 +772,6 @@ async fn pack_cas(
                 .send(CasInput {
                     scope: scope.clone(),
                     digest,
-                    chat,
                     bytes,
                 })
                 .await
@@ -879,13 +808,14 @@ pub(crate) async fn verify_live_cas(
     budget: &CallBudget,
     pair: &mut Pair,
     options: BackupOptions,
+    chats: Option<SpoolChatChecks>,
 ) -> Result<(u64, u64), PortError> {
-    let (references, mut rx) = mpsc::channel(16);
-    let reader = pair.scan_references(
+    let (references, mut rx) = mpsc::channel(32);
+    let reader = pair.scan_live_fsck_references(
         options.clone(),
         budget.cancellation.clone(),
         references,
-        false,
+        chats,
     )?;
     let history = &pair.canonical_spool.receipt().witness.histories;
     let verify = async {
@@ -928,21 +858,40 @@ pub(crate) async fn verify_live_cas(
     Ok(verified)
 }
 
-fn snapshot_references(
+fn blob_ref_key(space: &str, digest: &[u8]) -> blake3::Hash {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&(space.len() as u64).to_le_bytes());
+    hasher.update(space.as_bytes());
+    hasher.update(digest);
+    hasher.finalize()
+}
+
+/// Fast single-pass CAS-reference and witness scan for online `run_backup`.
+/// Full domain-level `db_integrity` verification runs in `run_fsck` and pre-restore.
+fn scan_backup_cas_references(
     spool: &TemporaryBackupSpool,
+    mut identities: crate::db_integrity::SpaceIdentities,
     options: BackupOptions,
-    output: mpsc::Sender<(SpaceId, ContentDigest, ChatCheck)>,
+    output: mpsc::Sender<(SpaceId, ContentDigest)>,
     cancellation: &Cancellation,
-    require_rotation: bool,
-    mut identities: SpaceIdentities,
 ) -> Result<(), PortError> {
     check_cancelled(cancellation)?;
     let path = spool.path();
     let receipt = spool.receipt();
     let bytes = receipt.bytes;
-    // Live fsck has already checked these rows. For a new archive, check
-    // restore's increments and compare each Space to the pinned cut in order.
     let mut expected = receipt.witness.histories.iter().enumerate();
+    let mut nonzero_pg_cuts: std::collections::BTreeMap<&str, ([u8; 16], i64)> = receipt
+        .witness
+        .histories
+        .iter()
+        .filter(|cut| cut.after.get() > 0)
+        .map(|cut| {
+            (
+                cut.scope.space_id.as_str(),
+                (*cut.scope.incarnation.as_bytes(), cut.after.get() as i64),
+            )
+        })
+        .collect();
     let mut check_cut = |cut: ChangeCursor, _epoch: i64, identity| {
         let Some((index, cursor)) = expected.next() else {
             return Err(invalid(ValidationReason::InvalidState));
@@ -952,6 +901,168 @@ fn snapshot_references(
         }
         identities.observe(index, identity)
     };
+    let push = |space: &str, digest: &[u8]| -> Result<(), PortError> {
+        check_cancelled(cancellation)?;
+        let space = SpaceId::parse(space)?;
+        let digest = ContentDigest::from_bytes(
+            digest
+                .try_into()
+                .map_err(|_| invalid(ValidationReason::InvalidDigest))?,
+        );
+        output
+            .blocking_send((space, digest))
+            .map_err(|_| invalid(ValidationReason::InvalidState))
+    };
+    match receipt.kind {
+        BackupArtifactKind::SqliteSnapshotV1 => with_database(
+            File::open(path).map_err(io_error)?,
+            bytes,
+            cancellation,
+            |db| {
+                crate::fsck::verify_sqlite_canonical_snapshot(db, &receipt.witness.installation)?;
+                crate::fsck::verify_sqlite_spaces(db, true, &mut check_cut)?;
+                crate::fsck::verify_sqlite_cas_refs(db, cancellation)?;
+                let mut query = db
+                    .prepare(
+                        "SELECT space_id,content_blake3 FROM blob_catalog WHERE ref_count>0
+                         ORDER BY space_id,content_blake3",
+                    )
+                    .map_err(sql_error)?;
+                let mut rows = query.query([]).map_err(sql_error)?;
+                while let Some(row) = rows.next().map_err(sql_error)? {
+                    let space: String = row.get(0).map_err(sql_error)?;
+                    let digest: Vec<u8> = row.get(1).map_err(sql_error)?;
+                    push(&space, &digest)?;
+                }
+                Ok(())
+            },
+        )?,
+        BackupArtifactKind::PostgresSpoolV1 => {
+            use PostgresSpoolValue::{Bytes, Int, Null, Text};
+            let mut schema_version = 0_u32;
+            let mut pg_blob_refs: std::collections::HashMap<blake3::Hash, i64> =
+                std::collections::HashMap::new();
+            scan_postgres_spool_v1_with_checkpoints(
+                std::io::BufReader::with_capacity(128 * 1024, File::open(path).map_err(io_error)?),
+                bytes,
+                options.max_archive_bytes,
+                options.max_pg_row_bytes,
+                |table, row| {
+                    check_cancelled(cancellation)?;
+                    match (table.name, row) {
+                        (
+                            "schema_meta",
+                            [
+                                Int(1),
+                                Int(version),
+                                Int(epoch),
+                                Text(installation),
+                                Text(state),
+                                Bytes(checksum),
+                                ..,
+                            ],
+                        ) => {
+                            if schema_version != 0
+                                || *epoch != i64::from(SUPPORTED_V1_EPOCH)
+                                || installation != receipt.witness.installation.as_str()
+                                || state != "ready"
+                            {
+                                return Err(invalid(ValidationReason::InvalidState));
+                            }
+                            schema_version = u32::try_from(*version)
+                                .map_err(|_| invalid(ValidationReason::InvalidState))?;
+                            verify_schema_witness(schema_version, checksum)?;
+                        }
+                        (
+                            "blob_catalog",
+                            [
+                                Text(space),
+                                Bytes(digest),
+                                _,
+                                _,
+                                Int(refs),
+                                Text(_publication),
+                                Text(admission),
+                                Text(state),
+                                _,
+                                Null,
+                            ],
+                        ) if *refs > 0 => {
+                            if admission != "open" || state != "active" {
+                                return Err(invalid(ValidationReason::InvalidState));
+                            }
+                            if pg_blob_refs
+                                .insert(blob_ref_key(space, digest), *refs)
+                                .is_some()
+                            {
+                                return Err(invalid(ValidationReason::InvalidArchive));
+                            }
+                            push(space, digest)?;
+                        }
+                        ("blob_catalog", [_, _, _, _, Int(refs), ..]) if *refs != 0 => {
+                            return Err(invalid(ValidationReason::InvalidState));
+                        }
+                        ("blob_references", [Text(space), _, _, _, _, Bytes(digest), ..]) => {
+                            let key = blob_ref_key(space, digest);
+                            let Some(remaining) = pg_blob_refs.get_mut(&key) else {
+                                return Err(invalid(ValidationReason::InvalidArchive));
+                            };
+                            *remaining -= 1;
+                            if *remaining == 0 {
+                                pg_blob_refs.remove(&key);
+                            }
+                        }
+                        (
+                            "change_commands",
+                            [Text(space), Bytes(incarnation), _, _, Int(end_seq), ..],
+                        ) => {
+                            if nonzero_pg_cuts.get(space.as_str()).is_some_and(
+                                |(expected_inc, expected_end)| {
+                                    incarnation.as_slice() == expected_inc.as_slice()
+                                        && *end_seq == *expected_end
+                                },
+                            ) {
+                                nonzero_pg_cuts.remove(space.as_str());
+                            }
+                        }
+                        _ => crate::fsck::verify_postgres_space_row(
+                            table.name,
+                            row,
+                            true,
+                            &mut check_cut,
+                        )?,
+                    }
+                    Ok(())
+                },
+                |_, _| check_cancelled(cancellation),
+            )?;
+            if schema_version == 0 || schema_version != receipt.witness.schema_version {
+                return Err(invalid(ValidationReason::InvalidState));
+            }
+            if !nonzero_pg_cuts.is_empty() || !pg_blob_refs.is_empty() {
+                return Err(invalid(ValidationReason::InvalidArchive));
+            }
+        }
+    }
+    if expected.next().is_some() {
+        return Err(invalid(ValidationReason::InvalidState));
+    }
+    Ok(())
+}
+
+/// Enumerate active CAS catalog rows for `fsck::verify_live` after
+/// `verify_databases` has already validated schema and domain integrity.
+fn scan_live_cas_references(
+    spool: &TemporaryBackupSpool,
+    options: BackupOptions,
+    output: mpsc::Sender<(SpaceId, ContentDigest, ChatCheck)>,
+    chats: Option<SpoolChatChecks>,
+    cancellation: &Cancellation,
+) -> Result<(), PortError> {
+    check_cancelled(cancellation)?;
+    let path = spool.path();
+    let receipt = spool.receipt();
+    let bytes = receipt.bytes;
     let push = |space: &str, digest: &[u8], raw: i64, chat: ChatCheck| -> Result<(), PortError> {
         check_cancelled(cancellation)?;
         chat.check_size(u64::try_from(raw).map_err(|_| invalid(ValidationReason::InvalidDigest))?)?;
@@ -971,22 +1082,11 @@ fn snapshot_references(
             bytes,
             cancellation,
             |db| {
-                if require_rotation {
-                    crate::fsck::verify_sqlite_canonical_snapshot(
-                        db,
-                        &receipt.witness.installation,
-                    )?;
-                    crate::fsck::verify_sqlite_spaces(db, true, &mut check_cut)?;
-                }
-                let verified =
-                    crate::fsck::verify_sqlite_references(db, None, require_rotation, cancellation);
-                check_cancelled(cancellation)?;
-                verified?;
                 let mut chats = SqliteChatChecks::new(db)?;
                 let mut query = db
                     .prepare(
                         "SELECT space_id,content_blake3,raw_size FROM blob_catalog WHERE ref_count>0
-                 ORDER BY space_id,content_blake3",
+                         ORDER BY space_id,content_blake3",
                     )
                     .map_err(sql_error)?;
                 let mut rows = query.query([]).map_err(sql_error)?;
@@ -1004,22 +1104,7 @@ fn snapshot_references(
             },
         )?,
         BackupArtifactKind::PostgresSpoolV1 => {
-            let mut checks = crate::db_integrity::PgRowChecks::new(true)?;
-            let chats =
-                crate::db_integrity::Relations::new(true)?.verify(cancellation, |keys| {
-                    scan_postgres_spool_v1_with_checkpoints(
-                        File::open(path).map_err(io_error)?,
-                        bytes,
-                        options.max_archive_bytes,
-                        options.max_pg_row_bytes,
-                        |table, row| {
-                            check_cancelled(cancellation)?;
-                            keys.canonical(&mut checks, table, row)
-                        },
-                        |_, _| check_cancelled(cancellation),
-                    )?;
-                    Ok(())
-                })?;
+            let chats = chats.unwrap_or_default();
             let mut ordinal = 0;
             scan_postgres_spool_v1_with_checkpoints(
                 File::open(path).map_err(io_error)?,
@@ -1028,15 +1113,6 @@ fn snapshot_references(
                 options.max_pg_row_bytes,
                 |table, row| {
                     check_cancelled(cancellation)?;
-                    checks.check(table, row, None)?;
-                    if require_rotation {
-                        crate::fsck::verify_postgres_space_row(
-                            table.name,
-                            row,
-                            true,
-                            &mut check_cut,
-                        )?;
-                    }
                     if table.name == "blob_catalog" {
                         let [
                             PostgresSpoolValue::Text(space),
@@ -1060,9 +1136,6 @@ fn snapshot_references(
             )?;
         }
     }
-    if require_rotation && expected.next().is_some() {
-        return Err(invalid(ValidationReason::InvalidState));
-    }
     Ok(())
 }
 
@@ -1085,11 +1158,13 @@ fn write_cas(
     cancellation: &Cancellation,
 ) -> Result<(Payload, Payload), PortError> {
     check_cancelled(cancellation)?;
-    let mut index = BufWriter::new(new_file(index_path)?);
-    let mut data = BufWriter::new(LimitedFile::new(
-        new_file(data_path)?,
-        options.max_archive_bytes,
+    let mut index = BufWriter::with_capacity(128 * 1024, new_file(index_path)?);
+    let mut data = CountingHasher::new(BufWriter::with_capacity(
+        256 * 1024,
+        LimitedFile::new(new_file(data_path)?, options.max_archive_bytes),
     ));
+    let mut compressor = zstd::bulk::Compressor::new(3).map_err(io_error)?;
+    let mut zstd_buf = Vec::new();
     index.write_all(CAS_INDEX_MAGIC).map_err(io_error)?;
     index.write_all(&0_u64.to_be_bytes()).map_err(io_error)?;
     let mut entries = 0_u64;
@@ -1104,11 +1179,12 @@ fn write_cas(
         if entries >= options.max_index_records {
             return Err(invalid(ValidationReason::BudgetExceeded));
         }
-        let offset = data.stream_position().map_err(io_error)?;
+        let offset = data.bytes();
         let (raw, hash) = compress_blob(
             &mut data,
             &mut item.bytes,
-            item.chat,
+            &mut compressor,
+            &mut zstd_buf,
             raw_left,
             cancellation,
         )?;
@@ -1116,7 +1192,7 @@ fn write_cas(
         if hash != item.digest {
             return Err(invalid(ValidationReason::InvalidDigest));
         }
-        let compressed = data.stream_position().map_err(io_error)? - offset;
+        let compressed = data.bytes() - offset;
         CasRecord {
             space: item.scope.space_id,
             digest: item.digest,
@@ -1138,38 +1214,74 @@ fn write_cas(
     let mut index = index
         .into_inner()
         .map_err(|err| io_error(err.into_error()))?;
-    let mut data = data
+    let (data_buf, data_payload) = data.finish();
+    data_buf
         .into_inner()
         .map_err(|err| io_error(err.into_error()))?
-        .file;
+        .file
+        .sync_all()
+        .map_err(io_error)?;
     Ok((
         measure_file(&mut index, options.max_archive_bytes, cancellation)?,
-        measure_file(&mut data, options.max_archive_bytes, cancellation)?,
+        data_payload,
     ))
 }
 
 fn compress_blob(
     output: &mut impl Write,
     bytes: &mut mpsc::Receiver<Bytes>,
-    chat: ChatCheck,
+    compressor: &mut zstd::bulk::Compressor<'static>,
+    zstd_buf: &mut Vec<u8>,
     limit: u64,
     cancellation: &Cancellation,
 ) -> Result<(u64, ContentDigest), PortError> {
+    check_cancelled(cancellation)?;
+    let Some(first) = bytes.blocking_recv() else {
+        // Empty blob: encode an empty Zstd frame with the reusable compressor.
+        zstd_buf.clear();
+        zstd_buf.resize(zstd::zstd_safe::compress_bound(0), 0);
+        let written = compressor
+            .compress_to_buffer(&[], zstd_buf)
+            .map_err(io_error)?;
+        output.write_all(&zstd_buf[..written]).map_err(io_error)?;
+        return Ok((0, ContentDigest::from_bytes(*blake3::hash(&[]).as_bytes())));
+    };
+    let first_len = first.len() as u64;
+    if first_len > limit {
+        return Err(invalid(ValidationReason::BudgetExceeded));
+    }
+    check_cancelled(cancellation)?;
+    let Some(second) = bytes.blocking_recv() else {
+        // Fast path for single-chunk blobs (<= 64 KiB): reuse the persistent
+        // Zstd CCtx and scratch buffer without per-blob encoder allocation.
+        let hash = ContentDigest::from_bytes(*blake3::hash(&first).as_bytes());
+        let bound = zstd::zstd_safe::compress_bound(first.len());
+        if zstd_buf.len() < bound {
+            zstd_buf.resize(bound, 0);
+        }
+        let written = compressor
+            .compress_to_buffer(&first, zstd_buf)
+            .map_err(io_error)?;
+        output.write_all(&zstd_buf[..written]).map_err(io_error)?;
+        return Ok((first_len, hash));
+    };
     let mut writer = zstd::stream::write::Encoder::new(output, 3).map_err(io_error)?;
-    let mut raw = 0_u64;
-    let mut body = Vec::new();
     let mut hash = blake3::Hasher::new();
-    while let Some(chunk) = bytes.blocking_recv() {
+    let mut raw = first_len;
+    hash.update(&first);
+    writer.write_all(&first).map_err(io_error)?;
+
+    let mut next = Some(second);
+    while let Some(chunk) = next {
         check_cancelled(cancellation)?;
         raw = raw
             .checked_add(chunk.len() as u64)
             .filter(|size| *size <= limit)
             .ok_or_else(|| invalid(ValidationReason::BudgetExceeded))?;
-        chat.append(&mut body, &chunk)?;
         hash.update(&chunk);
         writer.write_all(&chunk).map_err(io_error)?;
+        next = bytes.blocking_recv();
     }
-    chat.verify(&body)?;
     writer.finish().map_err(io_error)?;
     Ok((raw, ContentDigest::from_bytes(*hash.finalize().as_bytes())))
 }
@@ -1187,7 +1299,7 @@ mod phase_tests {
     use super::*;
     use notarium_core::{
         ids::{ArtifactId, InstallationId, RequestId},
-        ports::{BackupSpool, BackupWitness, ChatInputBody, PortFuture, ServiceAuthority},
+        ports::{BackupSpool, BackupWitness, PortFuture, ServiceAuthority, TemporaryBackupOwner},
     };
     use std::{fs, time::Duration};
 
@@ -1211,19 +1323,54 @@ mod phase_tests {
 
     type CleanupGate = mpsc::UnboundedSender<(PathBuf, std::sync::mpsc::Sender<()>)>;
 
-    struct SlowSpool(PathBuf, CleanupGate);
+    struct SlowSpool {
+        path: PathBuf,
+        events: CleanupGate,
+        cleaned: bool,
+    }
+
+    impl SlowSpool {
+        fn new(path: PathBuf, events: CleanupGate) -> Self {
+            Self {
+                path,
+                events,
+                cleaned: false,
+            }
+        }
+
+        fn cleanup_blocking(&mut self) {
+            if self.cleaned {
+                return;
+            }
+            self.cleaned = true;
+            let (resume, gate) = std::sync::mpsc::channel();
+            if self.events.send((self.path.clone(), resume)).is_ok() {
+                let _ = gate.recv_timeout(Duration::from_secs(5));
+            }
+            let _ = fs::remove_file(&self.path);
+            if let Some(parent) = self.path.parent()
+                && let Ok(dir) = File::open(parent)
+            {
+                let _ = dir.sync_all();
+            }
+        }
+    }
 
     impl Drop for SlowSpool {
         fn drop(&mut self) {
-            let (resume, gate) = std::sync::mpsc::channel();
-            if self.1.send((self.0.clone(), resume)).is_ok() {
-                let _ = gate.recv_timeout(Duration::from_secs(5));
-            }
-            fs::remove_file(&self.0).unwrap();
-            File::open(self.0.parent().unwrap())
-                .unwrap()
-                .sync_all()
-                .unwrap();
+            self.cleanup_blocking();
+        }
+    }
+
+    impl TemporaryBackupOwner for SlowSpool {
+        fn close(mut self: Box<Self>) -> PortFuture<'static, ()> {
+            Box::pin(async move {
+                tokio::task::spawn_blocking(move || {
+                    self.cleanup_blocking();
+                })
+                .await
+                .map_err(|err| codec::internal_not_committed("slow_spool_close", err.to_string()))
+            })
         }
     }
 
@@ -1245,7 +1392,7 @@ mod phase_tests {
                 canaries: Vec::new(),
             },
         };
-        TemporaryBackupSpool::new(receipt, path.clone(), SlowSpool(path, events.clone()))
+        TemporaryBackupSpool::new(receipt, path.clone(), SlowSpool::new(path, events.clone()))
     }
 
     struct Hold(BackupWitness, Arc<Semaphore>);
@@ -1281,20 +1428,23 @@ mod phase_tests {
                 let run = crate::maintenance::bounded(ctx, "backup", |ctx, deadline| async move {
                     let stop = &ctx.budget.cancellation;
                     let workers = BackupWorkers(Arc::new(CAPACITY.try_acquire().unwrap()));
-                    let (spool_io, cleanup) = SpoolIo::start(&workers)?;
-                    let (control_spool, canonical_spool) = spool_io
-                        .capture(
+                    let (control_spool, canonical_spool) = acknowledge_pair(
+                        join_phases(
                             &stop.child(),
                             async { Ok(temporary(path.with_extension("control"), kind, &events)) },
                             async {
                                 Ok(temporary(path.with_extension("canonical"), kind, &events))
                             },
                         )
-                        .await?;
+                        .await,
+                        |s| s.close(),
+                        |s| s.close(),
+                    )
+                    .await?;
                     let pair = Pair {
                         id: BackupId::from_bytes([1; 16]),
-                        control: spool_io.own(File::open(control_spool.path()).unwrap()),
-                        canonical: spool_io.own(File::open(canonical_spool.path()).unwrap()),
+                        control: File::open(control_spool.path()).unwrap(),
+                        canonical: File::open(canonical_spool.path()).unwrap(),
                         control_hold: Box::new(Hold(
                             control_spool.receipt().witness.clone(),
                             acks.clone(),
@@ -1305,8 +1455,7 @@ mod phase_tests {
                         )),
                         control_spool,
                         canonical_spool,
-                        spool_io,
-                        cleanup,
+                        workers: workers.clone(),
                         identities: Default::default(),
                         pause: PairedPause {
                             confirmed: Duration::ZERO,
@@ -1344,11 +1493,16 @@ mod phase_tests {
                         .await
                 });
                 let mut run = std::pin::pin!(run);
-                let (control, resume) = tokio::select! {
+                let (first, resume_first) = tokio::select! {
                     result = &mut run => panic!("cleanup skipped: {result:?}"),
                     event = paused.recv() => event.unwrap(),
                 };
-                assert!(control.exists());
+                let (second, resume_second) = tokio::select! {
+                    result = &mut run => panic!("cleanup skipped: {result:?}"),
+                    event = paused.recv() => event.unwrap(),
+                };
+                assert!(first.exists());
+                assert!(second.exists());
                 if cancel {
                     caller.cancel();
                 }
@@ -1359,43 +1513,32 @@ mod phase_tests {
                         .is_err()
                 );
                 holds.add_permits(1);
-                if cancel {
-                    assert!(matches!(
-                        tokio::time::timeout(Duration::from_secs(2), &mut run)
-                            .await
-                            .unwrap(),
-                        Err(PortError::Cancelled(_))
-                    ));
-                }
                 assert!(CAPACITY.try_acquire().is_err());
-                resume.send(()).unwrap();
-                let (canonical, resume) = paused.recv().await.unwrap();
-                assert!(!control.exists());
-                assert!(canonical.exists());
-                if !cancel {
-                    assert!(
-                        tokio::time::timeout(Duration::from_millis(10), &mut run)
-                            .await
-                            .is_err()
-                    );
-                }
+                resume_first.send(()).unwrap();
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(10), &mut run)
+                        .await
+                        .is_err()
+                );
                 assert!(!target.exists());
                 assert!(CAPACITY.try_acquire().is_err());
-                resume.send(()).unwrap();
-                if !cancel {
-                    let expected = if fail_pack {
-                        Err(invalid(ValidationReason::BudgetExceeded))
-                    } else {
-                        Ok(())
-                    };
-                    assert_eq!(run.await, expected);
-                    assert!(!canonical.exists());
+                resume_second.send(()).unwrap();
+                let outcome = tokio::time::timeout(Duration::from_secs(2), &mut run)
+                    .await
+                    .unwrap();
+                if cancel {
+                    assert!(matches!(outcome, Err(PortError::Cancelled(_))));
+                } else if fail_pack {
+                    assert_eq!(outcome, Err(invalid(ValidationReason::BudgetExceeded)));
+                } else {
+                    assert_eq!(outcome, Ok(()));
                 }
                 let _slot = tokio::time::timeout(Duration::from_secs(2), CAPACITY.acquire())
                     .await
                     .unwrap()
                     .unwrap();
-                assert!(!canonical.exists());
+                assert!(!first.exists());
+                assert!(!second.exists());
                 assert_eq!(target.exists(), !fail_pack && !cancel);
                 fs::remove_dir_all(target.parent().unwrap()).unwrap();
             }
@@ -1417,7 +1560,6 @@ mod phase_tests {
                     let stop = &ctx.budget.cancellation;
                     let phase = stop.child();
                     let workers = BackupWorkers::reserve()?;
-                    let (spool_io, cleanup) = SpoolIo::start(&workers)?;
                     let output = path.clone();
                     let writer = ArchiveWriter::open(&workers, stop, deadline, move |cancel| {
                         WorkDirectory::sibling(
@@ -1438,18 +1580,19 @@ mod phase_tests {
                             ))
                         }
                     };
-                    let archive = spool_io
-                        .capture(&phase, participant(true), participant(false))
-                        .await
-                        .map(drop);
+                    let archive = acknowledge_pair(
+                        join_phases(&phase, participant(true), participant(false)).await,
+                        |s| s.close(),
+                        |s| s.close(),
+                    )
+                    .await
+                    .map(drop);
                     assert!(phase.is_cancelled());
-                    drop(spool_io);
-                    cleanup.wait(stop).await?;
                     // Leave an outstanding write so finish must await its cleanup.
                     let _pending = writer.write(move |files| {
                         let scratch = files.path("cas.data");
                         fs::write(&scratch, b"private").map_err(io_error)?;
-                        drop(SlowSpool(scratch, events));
+                        drop(SlowSpool::new(scratch, events));
                         Ok(())
                     })?;
                     writer.finish(archive, stop, WorkDirectory::publish).await
@@ -1617,43 +1760,6 @@ mod phase_tests {
         }
     }
 
-    #[test]
-    fn packing_checks_complete_chat_bytes_across_chunk_boundaries() {
-        let pack = |chat, first: Bytes, second: Bytes| {
-            let (tx, mut rx) = mpsc::channel(2);
-            tx.try_send(first).unwrap();
-            tx.try_send(second).unwrap();
-            drop(tx);
-            compress_blob(
-                &mut std::io::sink(),
-                &mut rx,
-                chat,
-                u64::MAX,
-                &Cancellation::default(),
-            )
-        };
-        let mut start = vec![b'a'; ChatInputBody::MAX_ENTRY_BYTES - 2];
-        start.push(0xc3);
-        let start = Bytes::from(start);
-        let end = Bytes::from_static(&[0xa9]);
-        let (bytes, _) = pack(ChatCheck::Text, start.clone(), end.clone()).unwrap();
-        assert_eq!(bytes as usize, ChatInputBody::MAX_ENTRY_BYTES);
-        assert_eq!(
-            pack(ChatCheck::Model, start.clone(), end),
-            Err(invalid(ValidationReason::InvalidArchive))
-        );
-        assert_eq!(
-            pack(ChatCheck::Text, start.clone(), Bytes::new()),
-            Err(invalid(ValidationReason::InvalidArchive))
-        );
-        let over = Bytes::from_static(&[0xa9, b'x']);
-        assert_eq!(
-            pack(ChatCheck::Text, start.clone(), over.clone()),
-            Err(invalid(ValidationReason::BudgetExceeded))
-        );
-        pack(ChatCheck::Skip, start, over).unwrap();
-    }
-
     #[tokio::test]
     async fn a_cancelled_waiter_leaves_capacity_and_the_lease_with_its_worker() {
         static CAPACITY: Semaphore = Semaphore::const_new(1);
@@ -1743,5 +1849,21 @@ mod phase_tests {
         )
         .await;
         assert_eq!(result, Err(failure));
+    }
+
+    #[test]
+    fn backup_options_validate_checks_sqlite_verifier_heap_bounds() {
+        let mut opts = BackupOptions::default();
+        assert!(opts.validate().is_ok());
+        opts.sqlite_verifier.heap_bytes = crate::SqliteVerifier::MIN_HEAP_BYTES - 1;
+        assert_eq!(
+            opts.validate(),
+            Err(invalid(ValidationReason::InvalidLimit))
+        );
+        opts.sqlite_verifier.heap_bytes = crate::SqliteVerifier::MAX_HEAP_BYTES + 1;
+        assert_eq!(
+            opts.validate(),
+            Err(invalid(ValidationReason::InvalidLimit))
+        );
     }
 }

@@ -1,5 +1,5 @@
 use std::{
-    io::{self, Read, Seek, SeekFrom},
+    io::{self, BufReader, Read, Seek, SeekFrom},
     path::Path,
 };
 
@@ -37,7 +37,7 @@ use crate::{
     },
     db_integrity::{
         Partition, PgRowChecks, Relations, SpaceIdentities, SpaceIdentity,
-        chat::{ChatCheck, SqliteChatChecks},
+        chat::{ChatCheck, SpoolChatChecks, SqliteChatChecks},
         check_rotation_counter, check_space_record, check_sqlite_blob_owners,
         check_sqlite_canonical, check_sqlite_control,
     },
@@ -193,6 +193,7 @@ pub(crate) fn verify_archive(
     if zip.len() != ZIP_NAMES.len() || !zip.comment().is_empty() {
         return Err(invalid(ValidationReason::InvalidArchive));
     }
+    let mut expected_crc32 = [0_u32; 4];
     for (index, name) in ZIP_NAMES.into_iter().enumerate() {
         let entry = zip
             .by_index_data(index)
@@ -205,6 +206,9 @@ pub(crate) fn verify_archive(
             || !entry.comment().is_empty()
         {
             return Err(invalid(ValidationReason::InvalidArchive));
+        }
+        if index > 0 {
+            expected_crc32[index - 1] = entry.crc32();
         }
     }
     let mut manifest_file = zip
@@ -221,33 +225,31 @@ pub(crate) fn verify_archive(
         return Err(invalid(ValidationReason::UnsupportedContainer));
     }
     drop(manifest_file);
-    for (offset, expected) in [
-        manifest.control,
-        manifest.canonical,
-        manifest.index,
-        manifest.cas,
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let mut file = zip
-            .by_index(offset + 1)
-            .map_err(|_| invalid(ValidationReason::InvalidArchive))?;
-        if file.size() != expected.bytes
-            || copy_hash(
-                &mut file,
-                &mut io::sink(),
-                expected.bytes,
-                &budget.cancellation,
-            )? != expected
-        {
-            return Err(invalid(ValidationReason::InvalidDigest));
-        }
-    }
     drop(zip);
     let spans: [EntrySpan; 5] = spans
         .try_into()
         .map_err(|_| invalid(ValidationReason::InvalidArchive))?;
+    let expected_payloads = [
+        manifest.control,
+        manifest.canonical,
+        manifest.index,
+        manifest.cas,
+    ];
+    for (i, expected) in expected_payloads.iter().enumerate() {
+        if spans[i + 1].len != expected.bytes {
+            return Err(invalid(ValidationReason::InvalidDigest));
+        }
+    }
+    // Hash the entire archive and verify all four Stored entry BLAKE3 digests
+    // and ZIP CRC-32 checksums in a single sequential pass.
+    let archive_digest = hash_archive_and_entries(
+        &source,
+        &spans,
+        &expected_payloads,
+        &expected_crc32,
+        options.max_archive_bytes,
+        &budget.cancellation,
+    )?;
     let view = |index: usize| {
         source
             .view(spans[index].offset, spans[index].len)
@@ -264,14 +266,6 @@ pub(crate) fn verify_archive(
         &options,
         Some(&mut index),
     )?;
-    let mut whole = source.clone();
-    let archive_digest = copy_hash(
-        &mut whole,
-        &mut io::sink(),
-        options.max_archive_bytes,
-        &budget.cancellation,
-    )?
-    .digest;
     let report = FsckReport {
         installation: manifest.installation.clone(),
         backend: manifest.backend,
@@ -311,11 +305,108 @@ impl SpaceCuts {
     }
 }
 
+fn hash_archive_and_entries(
+    source: &ArchiveRange,
+    spans: &[EntrySpan; 5],
+    expected_payloads: &[Payload; 4],
+    expected_crc32: &[u32; 4],
+    max_archive_bytes: u64,
+    cancellation: &Cancellation,
+) -> Result<ContentDigest, PortError> {
+    let total = source.len();
+    if total > max_archive_bytes {
+        return Err(invalid(ValidationReason::BudgetExceeded));
+    }
+    let mut order = [0usize, 1, 2, 3];
+    order.sort_by_key(|&i| spans[i + 1].offset);
+    let mut prev_end = 0_u64;
+    for &i in &order {
+        let span = spans[i + 1];
+        let end = span
+            .offset
+            .checked_add(span.len)
+            .ok_or_else(|| invalid(ValidationReason::InvalidArchive))?;
+        if span.offset < prev_end || end > total {
+            return Err(invalid(ValidationReason::InvalidArchive));
+        }
+        prev_end = end;
+    }
+
+    let mut whole = source.clone();
+    let mut whole_hasher = blake3::Hasher::new();
+    let mut entry_hashers = [
+        blake3::Hasher::new(),
+        blake3::Hasher::new(),
+        blake3::Hasher::new(),
+        blake3::Hasher::new(),
+    ];
+    let mut entry_crcs = [0xffff_ffff_u32; 4];
+    let mut buf = vec![0_u8; 128 * 1024];
+    let mut pos = 0_u64;
+    let mut cursor = 0_usize;
+
+    loop {
+        check_cancelled(cancellation)?;
+        let read = whole.read(&mut buf).map_err(io_error)?;
+        if read == 0 {
+            break;
+        }
+        let chunk = &buf[..read];
+        let chunk_start = pos;
+        pos = pos
+            .checked_add(read as u64)
+            .ok_or_else(|| invalid(ValidationReason::BudgetExceeded))?;
+        if pos > max_archive_bytes {
+            return Err(invalid(ValidationReason::BudgetExceeded));
+        }
+        whole_hasher.update(chunk);
+
+        while cursor < order.len() {
+            let idx = order[cursor];
+            let span = spans[idx + 1];
+            let span_end = span.offset + span.len;
+            if pos <= span.offset {
+                break;
+            }
+            if chunk_start >= span_end {
+                cursor += 1;
+                continue;
+            }
+            let lo = (span.offset.max(chunk_start) - chunk_start) as usize;
+            let hi = (span_end.min(pos) - chunk_start) as usize;
+            let slice = &chunk[lo..hi];
+            entry_hashers[idx].update(slice);
+            entry_crcs[idx] = crate::import::crc32_ieee_update(entry_crcs[idx], slice);
+            if pos >= span_end {
+                cursor += 1;
+            } else {
+                break;
+            }
+        }
+    }
+    if pos != total {
+        return Err(invalid(ValidationReason::InvalidDigest));
+    }
+    for i in 0..4 {
+        let digest = ContentDigest::from_bytes(*entry_hashers[i].finalize().as_bytes());
+        if digest != expected_payloads[i].digest {
+            return Err(invalid(ValidationReason::InvalidDigest));
+        }
+        if !entry_crcs[i] != expected_crc32[i] {
+            return Err(invalid(ValidationReason::InvalidArchive));
+        }
+    }
+    Ok(ContentDigest::from_bytes(
+        *whole_hasher.finalize().as_bytes(),
+    ))
+}
+
 struct Databases {
     cuts: SpaceCuts,
     revisions: u64,
     keys: Vec<KeyCanary>,
     native_peak: Option<u64>,
+    chats: Option<SpoolChatChecks>,
 }
 
 fn verify_databases(
@@ -331,6 +422,7 @@ fn verify_databases(
         return Err(invalid(ValidationReason::InvalidDigest));
     }
     let mut native_peak = None;
+    let mut chats = None;
     let (keys, cuts, revisions) = match manifest.backend {
         BackupArtifactKind::SqliteSnapshotV1 => {
             let (facts, peak) = crate::sqlite_process::verify_sqlite(
@@ -350,8 +442,9 @@ fn verify_databases(
         }
         BackupArtifactKind::PostgresSpoolV1 => {
             let mut identities = SpaceIdentities::default();
-            let (cuts, revisions) =
+            let (cuts, revisions, spool_chats) =
                 verify_canonical_spool(canonical, manifest, budget, options, cas, &mut identities)?;
+            chats = Some(spool_chats);
             let keys = verify_control_spool(
                 control,
                 manifest,
@@ -368,6 +461,7 @@ fn verify_databases(
         revisions,
         keys,
         native_peak,
+        chats,
     })
 }
 
@@ -581,6 +675,34 @@ pub(crate) fn verify_sqlite_spaces(
             SpaceIdentity::canonical(text(10)?, text(4)?)?,
         )?;
     }
+    if require_rotation {
+        let mut rooms = db
+            .prepare("SELECT lease_epoch FROM collab_sessions WHERE room_state='active'")
+            .map_err(sql_error)?;
+        let mut rows = rooms.query([]).map_err(sql_error)?;
+        while let Some(row) = rows.next().map_err(sql_error)? {
+            check_rotation_counter(row.get(0).map_err(sql_error)?, true)?;
+        }
+        let missing_cut: bool = db
+            .query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM spaces s
+                    WHERE s.last_seq > 0
+                      AND NOT EXISTS(
+                        SELECT 1 FROM change_commands c
+                        WHERE c.space_id = s.space_id
+                          AND c.history_incarnation = s.history_incarnation
+                          AND c.last_seq = s.last_seq
+                      )
+                )",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(sql_error)?;
+        if missing_cut {
+            return Err(invalid(ValidationReason::InvalidArchive));
+        }
+    }
     Ok(())
 }
 
@@ -620,7 +742,7 @@ fn check_integrity(db: &Connection) -> Result<(), PortError> {
     Ok(())
 }
 
-fn check_foreign_keys(db: &Connection) -> Result<(), PortError> {
+pub(crate) fn check_foreign_keys(db: &Connection) -> Result<(), PortError> {
     let mut foreign_keys = db.prepare("PRAGMA foreign_key_check").map_err(sql_error)?;
     if foreign_keys.column_count() != 4
         || foreign_keys
@@ -631,6 +753,55 @@ fn check_foreign_keys(db: &Connection) -> Result<(), PortError> {
             .is_some()
     {
         return Err(invalid(ValidationReason::InvalidArchive));
+    }
+    Ok(())
+}
+
+fn check_sqlite_blob_references_consistency(db: &Connection) -> Result<(), PortError> {
+    let lost: bool = db.query_row(
+        "SELECT EXISTS (SELECT 1 FROM blob_references r
+            LEFT JOIN blob_catalog c ON c.space_id=r.space_id AND c.content_blake3=r.content_blake3
+            LEFT JOIN blob_publications p ON p.space_id=r.space_id AND p.publication_id=r.publication_id
+            WHERE c.content_blake3 IS NULL OR p.publication_id IS NULL OR p.content_blake3<>r.content_blake3
+               OR c.admission_state<>'open' OR c.blob_state<>'active' OR c.quarantined_at_ms IS NOT NULL
+               OR p.codec<>'local_zstd_v1' OR p.part_count<>1
+               OR p.state<>'active' OR p.manifest_sealed<>1 OR p.raw_size<>c.raw_size
+               OR c.current_publication_id IS DISTINCT FROM p.publication_id)",
+        [], |row| row.get(0),
+    ).map_err(sql_error)?;
+    if lost {
+        return Err(invalid(ValidationReason::InvalidState));
+    }
+    Ok(())
+}
+
+/// Lightweight CAS reference and publication check used by online `run_backup`.
+pub(crate) fn verify_sqlite_cas_refs(
+    db: &Connection,
+    cancellation: &Cancellation,
+) -> Result<(), PortError> {
+    check_sqlite_blob_references_consistency(db)?;
+    let mut query = db
+        .prepare(
+            "SELECT c.ref_count,
+                (SELECT count(*) FROM blob_references r WHERE r.space_id=c.space_id AND r.content_blake3=c.content_blake3),
+                c.current_publication_id
+             FROM blob_catalog c",
+        )
+        .map_err(sql_error)?;
+    let mut rows = query.query([]).map_err(sql_error)?;
+    while let Some(row) = rows.next().map_err(sql_error)? {
+        check_cancelled(cancellation)?;
+        let ref_count: i64 = row.get(0).map_err(sql_error)?;
+        let count: i64 = row.get(1).map_err(sql_error)?;
+        if ref_count != count {
+            return Err(invalid(ValidationReason::InvalidState));
+        }
+        if count == 0 {
+            continue;
+        }
+        let publication: String = row.get(2).map_err(sql_error)?;
+        check_local_publication_id(&publication)?;
     }
     Ok(())
 }
@@ -666,20 +837,7 @@ pub(crate) fn verify_sqlite_references(
         return Err(invalid(ValidationReason::InvalidState));
     }
     let revisions = check_sqlite_blob_owners(db, require_rotation, cancellation)?;
-    let lost: bool = db.query_row(
-        "SELECT EXISTS (SELECT 1 FROM blob_references r
-            LEFT JOIN blob_catalog c ON c.space_id=r.space_id AND c.content_blake3=r.content_blake3
-            LEFT JOIN blob_publications p ON p.space_id=r.space_id AND p.publication_id=r.publication_id
-            WHERE c.content_blake3 IS NULL OR p.publication_id IS NULL OR p.content_blake3<>r.content_blake3
-               OR c.admission_state<>'open' OR c.blob_state<>'active' OR c.quarantined_at_ms IS NOT NULL
-               OR p.codec<>'local_zstd_v1' OR p.part_count<>1
-               OR p.state<>'active' OR p.manifest_sealed<>1 OR p.raw_size<>c.raw_size
-               OR c.current_publication_id IS DISTINCT FROM p.publication_id)",
-        [], |row| row.get(0),
-    ).map_err(sql_error)?;
-    if lost {
-        return Err(invalid(ValidationReason::InvalidState));
-    }
+    check_sqlite_blob_references_consistency(db)?;
     // The catalog has one row per digest. Probe its verified owners in place
     // so shared bodies are decoded once without sorting or buffering chat rows.
     let mut chats = SqliteChatChecks::new(db)?;
@@ -725,7 +883,7 @@ fn verify_control_spool(
     histories: &[ChangeCursor],
     identities: &mut SpaceIdentities,
 ) -> Result<Vec<KeyCanary>, PortError> {
-    let mut reader = SpoolReader::open(input.clone())?;
+    let mut reader = SpoolReader::open(BufReader::with_capacity(128 * 1024, input.clone()))?;
     let witness = reader.witness().clone();
     if witness.installation != manifest.installation
         || witness.schema_version != TARGET_SCHEMA_VERSION
@@ -795,7 +953,7 @@ fn verify_control_spool(
         return Err(invalid(ValidationReason::InvalidDigest));
     }
     Relations::new(false)?.verify(&budget.cancellation, |keys| {
-        let mut scan = SpoolReader::open(input.clone())?;
+        let mut scan = SpoolReader::open(BufReader::with_capacity(128 * 1024, input.clone()))?;
         while let Some(record) = scan.next_record()? {
             check_cancelled(&budget.cancellation)?;
             checks.check_control(&record, Some(keys))?;
@@ -868,7 +1026,7 @@ fn verify_canonical_spool(
     options: &BackupOptions,
     mut index: Option<&mut CasIndex>,
     identities: &mut SpaceIdentities,
-) -> Result<(SpaceCuts, u64), PortError> {
+) -> Result<(SpaceCuts, u64, SpoolChatChecks), PortError> {
     use PostgresSpoolValue::{Bytes, Int, Text};
     let mut cuts = SpaceCuts::default();
     let mut revisions = 0;
@@ -940,6 +1098,7 @@ fn verify_canonical_spool(
         return Err(invalid(ValidationReason::InvalidState));
     }
     let chats = Relations::new(true)?.verify(&budget.cancellation, |keys| {
+        let mut cas_ordinal = 0_u64;
         scan_postgres_spool_v1_with_checkpoints(
             canonical.clone(),
             manifest.canonical.bytes,
@@ -952,19 +1111,23 @@ fn verify_canonical_spool(
                     [
                         Text(space),
                         Bytes(hash),
-                        _,
+                        Int(raw),
                         _,
                         Int(refs),
                         Text(publication),
                         ..,
                     ],
-                    Some(index),
-                ) = (table.name, row, index.as_deref_mut())
+                ) = (table.name, row)
                     && *refs > 0
-                    && keys.includes_publication(space, publication)
                 {
-                    let record = index.find(space, hash)?;
-                    note_archived_parts(keys, &index.data, record, publication, budget)?;
+                    let current = cas_ordinal;
+                    cas_ordinal += 1;
+                    if let Some(index) = index.as_deref_mut()
+                        && keys.includes_publication(space, publication)
+                    {
+                        let record = index.expect(current, space, hash, *raw)?;
+                        note_archived_parts(keys, &index.data, record, publication, budget)?;
+                    }
                 }
                 keys.canonical(&mut checks, table, row)
             },
@@ -979,7 +1142,7 @@ fn verify_canonical_spool(
             index.verify_chat(&record, chat, &budget.cancellation)?;
         }
     }
-    Ok((cuts, revisions))
+    Ok((cuts, revisions, chats))
 }
 
 fn note_archived_parts(
@@ -1033,10 +1196,15 @@ fn note_archived_parts(
     Ok(())
 }
 
+const CAS_INDEX_PREFETCH_RECORDS: u64 = 1024;
+
 pub(crate) struct CasIndex {
     records: ArchiveRange,
     data: ArchiveRange,
     pub(crate) count: u64,
+    buffer: Vec<u8>,
+    buffered_from: u64,
+    buffered_count: u64,
 }
 
 impl CasIndex {
@@ -1053,6 +1221,9 @@ impl CasIndex {
             records,
             data,
             count,
+            buffer: Vec::new(),
+            buffered_from: 0,
+            buffered_count: 0,
         })
     }
 
@@ -1064,12 +1235,24 @@ impl CasIndex {
         if ordinal >= self.count {
             return Err(invalid(ValidationReason::InvalidDigest));
         }
-        self.records
-            .seek(SeekFrom::Start(
-                CAS_HEADER_BYTES + ordinal * CAS_RECORD_BYTES,
-            ))
-            .map_err(io_error)?;
-        CasRecord::read(&mut self.records)
+        if ordinal < self.buffered_from || ordinal >= self.buffered_from + self.buffered_count {
+            let chunk = (self.count - ordinal).min(CAS_INDEX_PREFETCH_RECORDS);
+            let byte_len = (chunk * CAS_RECORD_BYTES) as usize;
+            self.buffer.resize(byte_len, 0);
+            self.records
+                .seek(SeekFrom::Start(
+                    CAS_HEADER_BYTES + ordinal * CAS_RECORD_BYTES,
+                ))
+                .map_err(io_error)?;
+            self.records
+                .read_exact(&mut self.buffer)
+                .map_err(io_error)?;
+            self.buffered_from = ordinal;
+            self.buffered_count = chunk;
+        }
+        let start = ((ordinal - self.buffered_from) * CAS_RECORD_BYTES) as usize;
+        let mut slice = &self.buffer[start..start + CAS_RECORD_BYTES as usize];
+        CasRecord::read(&mut slice)
     }
 
     fn expect(
@@ -1087,22 +1270,6 @@ impl CasIndex {
             return Err(invalid(ValidationReason::InvalidDigest));
         }
         Ok(found)
-    }
-
-    fn find(&mut self, space: &str, hash: &[u8]) -> Result<CasRecord, PortError> {
-        let mut low = 0;
-        let mut high = self.count;
-        while low < high {
-            let mid = low + (high - low) / 2;
-            let row = self.read(mid)?;
-            let key = (row.space.as_str(), row.digest.as_bytes().as_slice());
-            match key.cmp(&(space, hash)) {
-                std::cmp::Ordering::Less => low = mid + 1,
-                std::cmp::Ordering::Equal => return Ok(row),
-                std::cmp::Ordering::Greater => high = mid,
-            }
-        }
-        Err(invalid(ValidationReason::InvalidDigest))
     }
 
     fn verify_chat(
@@ -1191,9 +1358,10 @@ pub(crate) fn verify_frame(
     cancellation: &Cancellation,
 ) -> Result<(), PortError> {
     chat.check_size(record.raw)?;
-    let mut decoder = zstd::stream::read::Decoder::new(input)
-        .map_err(io_error)?
-        .single_frame();
+    let mut decoder =
+        zstd::stream::read::Decoder::with_buffer(BufReader::with_capacity(64 * 1024, input))
+            .map_err(io_error)?
+            .single_frame();
     decoder.window_log_max(23).map_err(io_error)?;
     let mut body = Vec::with_capacity(if chat == ChatCheck::Skip {
         0
@@ -1258,8 +1426,8 @@ async fn verify_live(
         let verify_options = options.clone();
         let spools = (pair.control_spool.clone(), pair.canonical_spool.clone());
         let databases = pair
-            .spool_io
-            .run(move || {
+            .workers
+            .spawn(move || {
                 let _spools = spools;
                 check_cancelled(&database_budget.cancellation)?;
                 verify_databases(
@@ -1275,7 +1443,8 @@ async fn verify_live(
             .wait(&budget.cancellation)
             .await?;
         let (blobs, raw_blob_bytes) =
-            crate::backup::verify_live_cas(canonical, &budget, &mut pair, options).await?;
+            crate::backup::verify_live_cas(canonical, &budget, &mut pair, options, databases.chats)
+                .await?;
         Ok(FsckReport {
             installation,
             backend,

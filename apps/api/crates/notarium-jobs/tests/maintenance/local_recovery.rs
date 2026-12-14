@@ -229,24 +229,25 @@ async fn creation_receipts_must_match_the_archive_and_unpublished_installation()
     }
     let db = rusqlite::Connection::open(source.control()).unwrap();
     db.execute_batch(SAVE_CREATION_ROWS).unwrap();
-    let invalid = scratch.0.join("invalid-control.zip");
     for (fault, repair) in CREATION_FAULTS {
         change(&db, fault);
         assert!(
             matches!(
-                run_backup(
-                    authority(ServicePurpose::Backup),
-                    &store,
-                    &backup,
-                    &invalid,
+                run_fsck(
+                    authority(ServicePurpose::Fsck),
+                    FsckInput::Live {
+                        canonical: &store,
+                        control: &backup,
+                    },
+                    &source.keyring(),
                     sqlite_backup_options(),
-                ).await,
+                )
+                .await,
                 Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
                     if diagnostic.reason == ValidationReason::InvalidArchive
             ),
             "{fault}"
         );
-        assert!(!invalid.exists());
         change(&db, repair);
     }
     change(&db, EXPIRE_CREATION_COMMAND);

@@ -9,6 +9,33 @@ pub enum BackendConn<'a> {
     Postgres(&'a mut PgConnection),
 }
 
+macro_rules! on_backend {
+    ($tx:expr, |$conn:ident| $body:expr) => {
+        match $tx {
+            crate::sql_exec::BackendConn::Sqlite($conn) => $body,
+            crate::sql_exec::BackendConn::Postgres($conn) => $body,
+        }
+    };
+}
+
+macro_rules! on_backend_sql {
+    ($tx:expr, sqlite: $sq:expr, postgres: $pg:expr, |$conn:ident, $sql:ident| $body:expr) => {
+        match $tx {
+            crate::sql_exec::BackendConn::Sqlite($conn) => {
+                let $sql = $sq;
+                $body
+            }
+            crate::sql_exec::BackendConn::Postgres($conn) => {
+                let $sql = $pg;
+                $body
+            }
+        }
+    };
+}
+
+pub(crate) use on_backend;
+pub(crate) use on_backend_sql;
+
 /// PostgreSQL may already have opened the transaction when its BEGIN future is dropped.
 pub(crate) struct PgTransactionLease<C: std::borrow::BorrowMut<StorePgConnection>> {
     pooled: Option<C>,

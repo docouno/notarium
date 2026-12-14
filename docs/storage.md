@@ -44,7 +44,8 @@ combinations such as PostgreSQL with local CAS or SQLite with S3):
   based on provisional data. Its own guard refusal still takes precedence.
 
 `CanonicalRuntime::open` acquires lifetime `DataRootOwnerLock` guards where
-local storage is used, verifies local SQLite/CAS pairing (`blobs/.pairing.json`)
+local storage is used, verifies local SQLite/CAS pairing (`blobs/.pairing.json`,
+failing closed if a populated local CAS is missing its pairing identity)
 before bootstrapping or running orphan cleanup, verifies or bootstraps the
 schema transactionally and reconciles interrupted collaboration room fences.
 SQLite resumes pending blob retirements and sweeps only local CAS publications
@@ -393,13 +394,13 @@ retirements and re-uploads never collide:
   `x-amz-content-sha256`. Multipart upload APIs and `CopyObject` are never used.
   On `412 Precondition Failed` or ambiguous transport EOF, the adapter performs
   an origin `GET` and cryptographically verifies the stored frame before sealing.
-  In an `Enabled` bucket a new part needs an exact version from the write
-  response or a verified origin read. A rejected create (`412`) can reuse a
-  pre-versioning part only after an explicit `GET ?versionId=null` returns the
-  same bytes.
-- Two bucket modes are supported (`NeverVersioned` and `Enabled`); `Suspended`
-  bucket versioning is rejected fail-closed, and startup runs a conditional
-  write conformance probe (`If-None-Match: *` duplicate `PUT` must reject).
+  In an `Enabled` bucket a new part needs an exact non-null version ID from the
+  write response or a verified origin read.
+- Two immutable v1 bucket modes are supported (`NeverVersioned` and `Enabled`);
+  `Suspended` bucket versioning and live `NeverVersioned -> Enabled` mode drift
+  are rejected fail-closed (explicit `versionId=null` object deletes are never
+  issued), and startup runs a conditional write conformance probe
+  (`If-None-Match: *` duplicate `PUT` must reject).
   Startup and part reconciliation send each conditional write once. If the
   following origin read encounters a transient transport error, the adapter
   can repeat that GET once within the original timeout. A received status or
@@ -408,8 +409,9 @@ retirements and re-uploads never collide:
   part registrations or reference binds, writes a permanent nonsecret normal
   object (`NOTARIUM_RETIRED_BLOB_V1`) over every registered part key (including
   registered-but-unsent keys) instead of relying on S3 `DeleteMarker`s, and—on
-  `Enabled` buckets—enumerates `ListObjectVersions` to issue exact `versionId`
-  `DELETE` calls for prior data versions while preserving the terminal marker.
+  `Enabled` buckets—enumerates `ListObjectVersions` to issue exact non-null
+  `versionId` `DELETE` calls for prior data versions while preserving the
+  terminal marker.
   A retry in a versioned bucket reuses an existing current marker for the
   same Space, publication and part, even across retirement plans. If recovery
   and a command replay overlap, a data version can disappear between
@@ -418,13 +420,12 @@ retirements and re-uploads never collide:
   writer verifies that every remaining version is a terminal marker, including
   the latest version.
 
-If versioning changes during retirement, the operation stays pending. After a
-restart with the detected `Enabled` mode, the writer resumes from the durable
-retirement record and verifies removal of every data version. Objects written
-before versioning was enabled can have the explicit S3 version ID `null`; their
-removal uses `DELETE ?versionId=null` and preserves the terminal marker.
-An explicit never-versioned policy requires reconfiguration before takeover of
-a bucket that has since enabled versioning.
+Bucket versioning mode is fixed for the lifetime of a v1 bucket. If a bucket's
+versioning state drifts mid-flight (such as enabling versioning over existing
+unversioned `versionId=null` objects or suspending versioning), retirement fails
+closed rather than issuing ambiguous `DELETE ?versionId=null` calls.
+An explicit never-versioned policy likewise rejects a bucket that has enabled
+versioning.
 
 ### `Purge` and `MintAndPurge`
 

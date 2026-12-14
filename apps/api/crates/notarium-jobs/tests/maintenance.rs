@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use std::{
     collections::BTreeMap,
     fs::{self, File},
@@ -86,6 +88,42 @@ fn authority(purpose: ServicePurpose) -> MaintenanceContext {
 
 fn auth(scope: &HistoryScope, owner: &PrincipalId) -> SpaceContext {
     human_context(scope, owner, false)
+}
+
+#[derive(Default)]
+struct TestArchiveLease;
+
+impl RevocationLease for TestArchiveLease {
+    fn check(&self) -> Result<(), notarium_core::error::PortError> {
+        Ok(())
+    }
+}
+
+impl ArchiveRevocationLease for TestArchiveLease {
+    fn revalidate_archive(&self) -> PortFuture<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+fn archive_auth(scope: &HistoryScope, owner: &PrincipalId) -> SpaceContext {
+    let human = VerifiedHuman::attest(
+        owner.clone(),
+        GrantId::from_bytes([1; 16]),
+        BTreeMap::from([(
+            scope.space_id.clone(),
+            SpaceGrant {
+                role: SpaceRole::Owner,
+                read_classes: DocClass::all(),
+                write_classes: DocClass::all(),
+                project_root: None,
+            },
+        )]),
+        false,
+    )
+    .with_credential(notarium_core::auth::AuthenticatedCredential::Session(
+        AuthSessionId::from_bytes([1; 16]),
+    ));
+    SpaceContext::new(EngineAuthContext::for_human(human), scope.clone(), budget()).unwrap()
 }
 
 fn human_context(
@@ -371,17 +409,42 @@ fn change_sqlite_archive(
     database: &str,
     change: impl FnOnce(&rusqlite::Connection),
 ) -> Cursor<Vec<u8>> {
+    change_sqlite_archive_mode(path, scratch, database, false, change)
+}
+
+fn change_sqlite_archive_unchecked(
+    path: &Path,
+    scratch: &Path,
+    database: &str,
+    change: impl FnOnce(&rusqlite::Connection),
+) -> Cursor<Vec<u8>> {
+    change_sqlite_archive_mode(path, scratch, database, true, change)
+}
+
+fn change_sqlite_archive_mode(
+    path: &Path,
+    scratch: &Path,
+    database: &str,
+    ignore_checks: bool,
+    change: impl FnOnce(&rusqlite::Connection),
+) -> Cursor<Vec<u8>> {
     repackage_database(path, database, |payload| {
         let image = scratch.join(codec::new_prefixed_hex_id("forged_sqlite_").unwrap());
         fs::write(&image, &*payload).unwrap();
         let db = rusqlite::Connection::open(&image).unwrap();
         db.execute_batch("PRAGMA foreign_keys=OFF;").unwrap();
+        if ignore_checks {
+            db.execute_batch("PRAGMA ignore_check_constraints=ON;")
+                .unwrap();
+        }
         change(&db);
-        assert_eq!(
-            db.query_row("PRAGMA integrity_check", [], |row| row.get::<_, String>(0))
-                .unwrap(),
-            "ok"
-        );
+        if !ignore_checks {
+            assert_eq!(
+                db.query_row("PRAGMA integrity_check", [], |row| row.get::<_, String>(0))
+                    .unwrap(),
+                "ok"
+            );
+        }
         drop(db);
         *payload = fs::read(image).unwrap();
     })
@@ -502,9 +565,9 @@ async fn held_export(
     scope: &HistoryScope,
     owner: &PrincipalId,
 ) -> ExportCut {
-    let ctx = auth(scope, owner);
+    let ctx = archive_auth(scope, owner);
     store
-        .create_job(
+        .create_archive_job(
             ctx.clone(),
             Mutation {
                 identity: CommandIdentity {
@@ -516,6 +579,7 @@ async fn held_export(
                 preconditions: Preconditions::default(),
                 input: ContentJobKind::ExportSpace { encrypted: false },
             },
+            Box::new(TestArchiveLease),
         )
         .await
         .unwrap();
@@ -1245,7 +1309,7 @@ async fn sqlite_archive_verification_restore_and_rejection() {
         assert_eq!(keys, "job_kind,space_id,created_seq,job_id");
         let clearing_triggers: i64 = db.query_row(
             "SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND name GLOB 'archive_privacy_*'
-             AND instr(sql, 'DELETE FROM archive_export_cuts WHERE space_id=NEW.space_id') > 0",
+             AND instr(sql, 'DELETE FROM archive_export_cuts WHERE space_id = NEW.space_id') > 0",
             [], |row| row.get(0),
         ).unwrap();
         assert_eq!(clearing_triggers, 5);
@@ -1319,10 +1383,6 @@ async fn sqlite_archive_verification_restore_and_rejection() {
     for (target, existing) in [("absent", false), ("existing", true)] {
         Box::pin(check_restore(target, existing)).await;
     }
-    Box::pin(paired_load::capture_under_load(
-        &canonical, &binding, &root, &scope, &owner, "sqlite",
-    ))
-    .await;
     Box::pin(large_checkpoint_round_trip(
         &canonical,
         &binding,
@@ -1334,6 +1394,10 @@ async fn sqlite_archive_verification_restore_and_rejection() {
             root: DataRoot::new(scratch.0.join("with-large-checkpoint")),
             keyring: RestoreKeyring::External(root.keyring()),
         },
+    ))
+    .await;
+    Box::pin(paired_load::capture_under_load(
+        &canonical, &control, &binding, &root, &scope, &owner, None, "sqlite",
     ))
     .await;
     drop(binding);
@@ -1350,7 +1414,7 @@ async fn sqlite_archive_verification_restore_and_rejection() {
             ),
             (
                 false,
-                "unmarked local CAS is missing live publications referenced by canonical SQLite",
+                "populated local CAS is missing its required .pairing.json identity",
             ),
         ] {
             if !marked {
@@ -1370,8 +1434,22 @@ async fn sqlite_archive_verification_restore_and_rejection() {
             assert_eq!(marker.exists(), marked);
         }
 
-        // Losing a marker on transfer must still allow the matching database
-        // to reclaim its own CAS and read the shared carrier.
+        // Clean-slate v1 fails closed even when the matching database opens a
+        // populated CAS without `.pairing.json`; restoring the marker allows open.
+        let missing_same_db = CanonicalRuntime::open(CanonicalConfig::local_default(
+            installation.clone(),
+            cas.clone(),
+        ))
+        .await
+        .expect_err("populated local CAS without .pairing.json must fail closed");
+        assert_eq!(
+            missing_same_db,
+            codec::internal_not_committed(
+                "local_cas_pairing_mismatch",
+                "populated local CAS is missing its required .pairing.json identity",
+            )
+        );
+        fs::write(&marker, &original).unwrap();
         let (store, runtime) = CanonicalRuntime::open(CanonicalConfig::local_default(
             installation.clone(),
             cas.clone(),
@@ -2573,10 +2651,6 @@ async fn cloud_archive_verification_and_restore_to_an_independent_namespace() {
     };
     Box::pin(verify_restored_namespace).await;
     eprintln!("Verified restored cloud namespace");
-    Box::pin(paired_load::capture_under_load(
-        &store, &adapter, &root, &scope, &owner, "postgres",
-    ))
-    .await;
     Box::pin(large_checkpoint_round_trip(
         &store,
         &adapter,
@@ -2609,6 +2683,17 @@ async fn cloud_archive_verification_and_restore_to_an_independent_namespace() {
         &installation,
         &bucket,
         &scratch.0,
+    ))
+    .await;
+    Box::pin(paired_load::capture_under_load(
+        &store,
+        &control,
+        &adapter,
+        &root,
+        &scope,
+        &owner,
+        Some(PrincipalId::from_bytes([90; 16])),
+        "postgres",
     ))
     .await;
     drop(adapter);

@@ -2,16 +2,33 @@
 //! Updates preserve only the first pre-image per cut. Removing the scoped CAS
 //! hold also removes its cut and retained rows.
 
-use std::collections::HashMap;
+use std::{
+    collections::{BTreeMap, HashMap},
+    time::Instant,
+};
 
-use notarium_core::ids::LeaseEpoch;
+use notarium_core::{
+    auth::SpaceKind,
+    classes::DocClass,
+    ids::{FolderId, LeaseEpoch},
+    ports::{ContentJobKind, SpaceContext},
+};
 use serde::de::DeserializeOwned;
 use sqlx::AssertSqlSafe;
 
-use super::*;
+use super::{
+    capture::{
+        ChatRow, SCHEMA_CARRIER, charge_path, chat_entry, chat_rows_select, insert_chat_header,
+    },
+    *,
+};
 use crate::{
+    ClaimedContentJob,
     blobs::lock_and_check_space_tx,
+    codec::{MAX_MSGPACK_DECODE_BYTES, doc_class_from_db},
+    peers::{authorize_full_space_export, require_active_job_lease_tx},
     schema::archive_versions::{VERSIONED, Versioned},
+    sql_exec::on_backend,
 };
 
 const PAGE: i64 = 256;
@@ -143,22 +160,15 @@ async fn register(
     let schema = read_schema(tx, &scope).await?;
     const INSERT: &str =
         "INSERT INTO archive_export_cuts(backup_id,space_id,cutoff_seq) VALUES($1,$2,$3)";
-    match tx {
-        BackendConn::Sqlite(conn) => sqlx::query(INSERT)
+    on_backend!(tx, |conn| {
+        sqlx::query(INSERT)
             .bind(hold.as_str())
             .bind(scope.space_id.as_str())
             .bind(space.last_seq.get() as i64)
             .execute(&mut **conn)
             .await
-            .map(|_| ()),
-        BackendConn::Postgres(conn) => sqlx::query(INSERT)
-            .bind(hold.as_str())
-            .bind(scope.space_id.as_str())
-            .bind(space.last_seq.get() as i64)
-            .execute(&mut **conn)
-            .await
-            .map(|_| ()),
-    }
+            .map(|_| ())
+    })
     .map_err(sql_error)?;
     Ok((
         VersionedCut {
@@ -181,22 +191,16 @@ async fn check_cut(tx: &mut BackendConn<'_>, cut: &VersionedCut) -> Result<(), P
         LEFT JOIN archive_privacy p ON p.space_id=c.space_id
         WHERE c.backup_id=$1 AND c.space_id=$2 AND c.cutoff_seq=$3 AND COALESCE(p.generation,0)=$4
         AND s.history_incarnation=$5 AND s.lifecycle_state='active')";
-    macro_rules! query {
-        ($conn:expr) => {
-            sqlx::query_scalar(EXISTS)
-                .bind(cut.hold.as_str())
-                .bind(cut.scope.space_id.as_str())
-                .bind(cut.seq.get() as i64)
-                .bind(cut.generation as i64)
-                .bind(cut.scope.incarnation.as_bytes().as_slice())
-                .fetch_one(&mut **$conn)
-                .await
-        };
-    }
-    let current: bool = match tx {
-        BackendConn::Sqlite(conn) => query!(conn),
-        BackendConn::Postgres(conn) => query!(conn),
-    }
+    let current: bool = on_backend!(tx, |conn| {
+        sqlx::query_scalar(EXISTS)
+            .bind(cut.hold.as_str())
+            .bind(cut.scope.space_id.as_str())
+            .bind(cut.seq.get() as i64)
+            .bind(cut.generation as i64)
+            .bind(cut.scope.incarnation.as_bytes().as_slice())
+            .fetch_one(&mut **conn)
+            .await
+    })
     .map_err(sql_error)?;
     if current {
         Ok(())
@@ -265,9 +269,6 @@ fn title_pages_count_raw_bytes_at_the_cut_and_advance_past_a_large_title() {
     let db = Connection::open_in_memory().unwrap();
     db.execute_batch(crate::schema::SQLITE_BASELINE_DDL)
         .unwrap();
-    for sql in crate::schema::sqlite_archive_versions_ddl() {
-        db.execute_batch(&sql).unwrap();
-    }
     db.execute_batch(
         "PRAGMA foreign_keys=OFF; INSERT INTO archive_export_cuts VALUES ('cut','s',1);",
     )
@@ -392,19 +393,13 @@ async fn last_key(
         table = spec.table,
         kind = spec.kind,
     );
-    macro_rules! read {
-        ($conn:expr) => {
-            sqlx::query_scalar(AssertSqlSafe(sql))
-                .bind(cut.scope.space_id.as_str())
-                .bind(cut.hold.as_str())
-                .fetch_optional(&mut **$conn)
-                .await
-        };
-    }
-    match tx {
-        BackendConn::Sqlite(conn) => read!(conn),
-        BackendConn::Postgres(conn) => read!(conn),
-    }
+    on_backend!(tx, |conn| {
+        sqlx::query_scalar(AssertSqlSafe(sql))
+            .bind(cut.scope.space_id.as_str())
+            .bind(cut.hold.as_str())
+            .fetch_optional(&mut **conn)
+            .await
+    })
     .map_err(sql_error)
 }
 
@@ -460,22 +455,16 @@ async fn visit_pages<T: DeserializeOwned>(
                 // Read at most one page of raw keys from each peer index. Apply the
                 // as-of filter after choosing which keys this page visits.
                 let select = page_sql(spec, tx.is_postgres());
-                macro_rules! read {
-                    ($conn:expr) => {
-                        sqlx::query_as::<_, PageRow>(AssertSqlSafe(select))
-                            .bind(cut.scope.space_id.as_str())
-                            .bind(cut.seq.get() as i64)
-                            .bind(cut.hold.as_str())
-                            .bind(from)
-                            .bind(&limit)
-                            .fetch_all(&mut **$conn)
-                            .await
-                    };
-                }
-                let rows = match tx {
-                    BackendConn::Sqlite(conn) => read!(conn),
-                    BackendConn::Postgres(conn) => read!(conn),
-                }
+                let rows = on_backend!(tx, |conn| {
+                    sqlx::query_as::<_, PageRow>(AssertSqlSafe(select))
+                        .bind(cut.scope.space_id.as_str())
+                        .bind(cut.seq.get() as i64)
+                        .bind(cut.hold.as_str())
+                        .bind(from)
+                        .bind(&limit)
+                        .fetch_all(&mut **conn)
+                        .await
+                })
                 .map_err(sql_error)?;
                 Ok((Some(limit), rows))
             })
@@ -556,19 +545,13 @@ async fn read_schema(
     tx: &mut BackendConn<'_>,
     scope: &HistoryScope,
 ) -> Result<Option<SchemaCarrier>, PortError> {
-    macro_rules! read {
-        ($conn:expr) => {
-            sqlx::query_as(SCHEMA_CARRIER)
-                .bind(scope.space_id.as_str())
-                .bind(scope.incarnation.as_bytes().as_slice())
-                .fetch_optional(&mut **$conn)
-                .await
-        };
-    }
-    let row: Option<(Option<String>, Option<Vec<u8>>)> = match tx {
-        BackendConn::Sqlite(conn) => read!(conn),
-        BackendConn::Postgres(conn) => read!(conn),
-    }
+    let row: Option<(Option<String>, Option<Vec<u8>>)> = on_backend!(tx, |conn| {
+        sqlx::query_as(SCHEMA_CARRIER)
+            .bind(scope.space_id.as_str())
+            .bind(scope.incarnation.as_bytes().as_slice())
+            .fetch_optional(&mut **conn)
+            .await
+    })
     .map_err(sql_error)?;
     let Some((duplicate_note_id, bytes)) = row else {
         return Ok(None);
@@ -666,6 +649,11 @@ async fn read_chats(
         cut,
         "thread",
         |id, (owner, kind, project, taint, head, next), title| {
+            // Skip threads belonging to another member or Keeper before
+            // charging item or metadata budgets.
+            if kind != "space_group" && owner != auth.principal().as_str() {
+                return Ok(());
+            }
             let title = title.ok_or_else(|| invalid(ValidationReason::InvalidState))?;
             insert_chat_header(
                 space,
@@ -704,7 +692,8 @@ pub struct VersionedChatEntries {
 
 // A fork can move the selected leaf behind other exported branches. The
 // allocator's high-water mark bounds all branches, including the final page.
-const CHAT_PAGE: &str = chat_rows!(
+const CHAT_PAGE: &str = chat_rows_select!(
+    "",
     "AND e.thread_id=$2 AND e.entry_seq>$3 AND e.entry_seq<$4 AND e.created_space_seq<=$5
      ORDER BY e.entry_seq LIMIT $6"
 );
@@ -721,8 +710,8 @@ fn empty_chat_page_does_not_scan_post_cut_appends() {
         "PRAGMA foreign_keys=OFF;
          WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<10000)
          INSERT INTO chat_entries(space_id,thread_id,entry_seq,revision_id,kind,author_id,
-           inline_text,referenced_notes_json,ext_space_tainted,is_chain_node,branch_depth,created_space_seq)
-         SELECT 's','t',i,'r','human','a','text','[]',0,1,0,i FROM seq;",
+           inline_text,referenced_notes_json,ext_space_tainted,human_origin,is_chain_node,branch_depth,created_space_seq)
+         SELECT 's','t',i,'r','human','a','text','[]',0,1,1,0,i FROM seq;",
     )
     .unwrap();
     for analyzed in [false, true] {
@@ -752,23 +741,17 @@ impl VersionedChatEntries {
         read_page(store, budget, move |tx| {
             Box::pin(async move {
                 check_cut(tx, &cut).await?;
-                macro_rules! read {
-                    ($conn:expr) => {
-                        sqlx::query_as::<_, ChatRow>(CHAT_PAGE)
-                            .bind(cut.scope.space_id.as_str())
-                            .bind(thread)
-                            .bind(after)
-                            .bind(next_entry_seq)
-                            .bind(cut.seq.get() as i64)
-                            .bind(PAGE)
-                            .fetch_all(&mut **$conn)
-                            .await
-                    };
-                }
-                let rows = match tx {
-                    BackendConn::Sqlite(conn) => read!(conn),
-                    BackendConn::Postgres(conn) => read!(conn),
-                }
+                let rows = on_backend!(tx, |conn| {
+                    sqlx::query_as::<_, ChatRow>(CHAT_PAGE)
+                        .bind(cut.scope.space_id.as_str())
+                        .bind(thread)
+                        .bind(after)
+                        .bind(next_entry_seq)
+                        .bind(cut.seq.get() as i64)
+                        .bind(PAGE)
+                        .fetch_all(&mut **conn)
+                        .await
+                })
                 .map_err(sql_error)?;
                 rows.into_iter()
                     .map(|row| chat_entry(row, space_kind))

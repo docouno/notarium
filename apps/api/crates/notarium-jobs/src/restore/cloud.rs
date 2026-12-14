@@ -34,8 +34,8 @@ use notarium_core::{
     },
     receipt::ChangeCursor,
 };
-use sqlx::{Connection, PgConnection, Postgres, Transaction};
-use tokio::sync::mpsc;
+use sqlx::{Connection, PgConnection};
+use tokio::{sync::mpsc, task::JoinSet};
 
 use super::{RestoreReport, rotated_epoch, same_cuts, verify_revision_count};
 use crate::{
@@ -134,7 +134,7 @@ async fn restore_inner(
         let recover = async {
             if !gate.canonical_loaded {
                 restore_control_rows(&mut database, &control, &ctx, &archive).await?;
-                let s3 = S3BlobStore::open(target.object_store.clone(), None).await?;
+                let s3 = Arc::new(S3BlobStore::open(target.object_store.clone(), None).await?);
                 restore_canonical_rows(&mut database, &gate, &s3, &ctx, &archive, &options).await?;
             }
             rotate(
@@ -404,10 +404,11 @@ async fn restore_control_rows(
         }
     } else {
         let input = authenticated_payload(archive.control()?, archive.manifest.control);
-        let (send, mut rows) = mpsc::channel(1);
+        let (send, mut rows) = mpsc::channel(64);
         let cancellation = &ctx.budget.cancellation;
         let parsing = read_source(cancellation, move || {
-            let mut decoder = SpoolReader::open(input)?;
+            let mut decoder =
+                SpoolReader::open(std::io::BufReader::with_capacity(128 * 1024, input))?;
             while let Some(record) = decoder.next_record()? {
                 send.blocking_send(record).map_err(|_| {
                     codec::cancelled_not_committed(
@@ -420,6 +421,7 @@ async fn restore_control_rows(
         });
         let mut transaction = control.begin_target_import(ctx.clone()).await?;
         let writing = async {
+            let mut batch = Vec::with_capacity(64);
             while let Some(mut record) = rows.recv().await {
                 check_cancelled(cancellation)?;
                 if let TargetRecord::V1StorageEpoch {
@@ -433,7 +435,28 @@ async fn restore_control_rows(
                     *receipt_json = None;
                     *receipt_sha256 = None;
                 }
-                transaction.append(&[record]).await?;
+                batch.push(record);
+                while batch.len() < 64 {
+                    match rows.try_recv() {
+                        Ok(mut next) => {
+                            if let TargetRecord::V1StorageEpoch {
+                                state,
+                                receipt_json,
+                                receipt_sha256,
+                                ..
+                            } = &mut next
+                            {
+                                "migrating".clone_into(state);
+                                *receipt_json = None;
+                                *receipt_sha256 = None;
+                            }
+                            batch.push(next);
+                        }
+                        Err(_) => break,
+                    }
+                }
+                transaction.append(&batch).await?;
+                batch.clear();
             }
             Ok::<_, PortError>(())
         };
@@ -451,14 +474,307 @@ async fn restore_control_rows(
     Ok(())
 }
 
+const CLOUD_RESTORE_S3_CONCURRENCY: usize = 8;
+const PART_FLUSH_BATCH: usize = 32;
+
+struct StagedPartUpload {
+    space_id: String,
+    content_blake3: [u8; 32],
+    publication_id: String,
+    part_count: i32,
+    blob_raw_size: i64,
+    part: PreparedBlobPart,
+}
+
+struct StagedPartRow {
+    space_id: String,
+    content_blake3: Vec<u8>,
+    publication_id: String,
+    part_count: i32,
+    blob_raw_size: i64,
+    part_index: i32,
+    part_raw_size: i64,
+    part_compressed_size: i64,
+    part_blake3: Vec<u8>,
+    physical_key: String,
+    observed_version_id: Option<String>,
+}
+
+async fn flush_staged_parts(
+    conn: &mut PgConnection,
+    batch: &mut Vec<StagedPartRow>,
+) -> Result<(), PortError> {
+    if batch.is_empty() {
+        return Ok(());
+    }
+    let len = batch.len();
+    let mut space_ids = Vec::with_capacity(len);
+    let mut content_hashes = Vec::with_capacity(len);
+    let mut pub_ids = Vec::with_capacity(len);
+    let mut part_counts = Vec::with_capacity(len);
+    let mut blob_raw_sizes = Vec::with_capacity(len);
+    let mut part_indices = Vec::with_capacity(len);
+    let mut part_raw_sizes = Vec::with_capacity(len);
+    let mut part_compressed_sizes = Vec::with_capacity(len);
+    let mut part_hashes = Vec::with_capacity(len);
+    let mut physical_keys = Vec::with_capacity(len);
+    let mut observed_versions = Vec::with_capacity(len);
+    for row in batch.drain(..) {
+        space_ids.push(row.space_id);
+        content_hashes.push(row.content_blake3);
+        pub_ids.push(row.publication_id);
+        part_counts.push(row.part_count);
+        blob_raw_sizes.push(row.blob_raw_size);
+        part_indices.push(row.part_index);
+        part_raw_sizes.push(row.part_raw_size);
+        part_compressed_sizes.push(row.part_compressed_size);
+        part_hashes.push(row.part_blake3);
+        physical_keys.push(row.physical_key);
+        observed_versions.push(row.observed_version_id);
+    }
+    sqlx::query(
+        "INSERT INTO pg_temp.notarium_restored_parts(
+             space_id, content_blake3, publication_id, part_count, blob_raw_size,
+             part_index, part_raw_size, part_compressed_size, part_blake3,
+             physical_key, observed_version_id
+         )
+         SELECT * FROM UNNEST(
+             $1::text[], $2::bytea[], $3::text[], $4::int4[], $5::int8[],
+             $6::int4[], $7::int8[], $8::int8[], $9::bytea[],
+             $10::text[], $11::text[]
+         )",
+    )
+    .persistent(false)
+    .bind(&space_ids)
+    .bind(&content_hashes)
+    .bind(&pub_ids)
+    .bind(&part_counts)
+    .bind(&blob_raw_sizes)
+    .bind(&part_indices)
+    .bind(&part_raw_sizes)
+    .bind(&part_compressed_sizes)
+    .bind(&part_hashes)
+    .bind(&physical_keys)
+    .bind(&observed_versions)
+    .execute(conn)
+    .await
+    .map_err(pg_error)?;
+    Ok(())
+}
+
+/// Upload and reconcile all S3 parts outside any PostgreSQL transaction with
+/// bounded concurrency, staging compact part metadata in `notarium_restore.restored_parts`.
+async fn stage_restored_s3_parts(
+    conn: &mut PgConnection,
+    gate: &Gate,
+    store: &Arc<S3BlobStore>,
+    archive: &Arc<VerifiedArchive>,
+    cancellation: &Cancellation,
+) -> Result<(), PortError> {
+    sqlx::raw_sql(
+        "CREATE TEMP TABLE IF NOT EXISTS notarium_restored_parts (
+             space_id TEXT NOT NULL,
+             content_blake3 BYTEA NOT NULL,
+             publication_id TEXT NOT NULL,
+             part_count INTEGER NOT NULL,
+             blob_raw_size BIGINT NOT NULL,
+             part_index INTEGER NOT NULL,
+             part_raw_size BIGINT NOT NULL,
+             part_compressed_size BIGINT NOT NULL,
+             part_blake3 BYTEA NOT NULL,
+             physical_key TEXT NOT NULL,
+             observed_version_id TEXT,
+             PRIMARY KEY (space_id, publication_id, part_index)
+         );
+         TRUNCATE pg_temp.notarium_restored_parts;",
+    )
+    .execute(&mut *conn)
+    .await
+    .map_err(pg_error)?;
+
+    let (tx, mut rx) = mpsc::channel::<StagedPartUpload>(CLOUD_RESTORE_S3_CONCURRENCY);
+    let producer = read_source(cancellation, {
+        let archive = Arc::clone(archive);
+        let namespace_owner = gate.namespace_owner.clone();
+        let archive_digest = gate.archive;
+        let cancel = cancellation.clone();
+        move || {
+            let (records, mut index) = archive.restore_index()?;
+            let mut compressor = zstd::bulk::Compressor::new(3).map_err(io_error)?;
+            let mut buffer = Vec::new();
+            for _ in 0..records {
+                check_cancelled(&cancel)?;
+                let record = CasRecord::read(&mut index)?;
+                let mut identity = blake3::Hasher::new();
+                identity.update(b"notarium-restored-publication-v1\0");
+                identity.update(&namespace_owner);
+                identity.update(archive_digest.as_bytes());
+                identity.update(record.space.as_str().as_bytes());
+                identity.update(record.digest.as_bytes());
+                let pub_hash = identity.finalize();
+                let publication_id = format!(
+                    "pub_{:032x}",
+                    u128::from_be_bytes(pub_hash.as_bytes()[..16].try_into().unwrap())
+                );
+                let count = record.raw.div_ceil(S3_MAX_RAW_CHUNK_BYTES as u64).max(1);
+                let part_count =
+                    i32::try_from(count).map_err(|_| invalid(ValidationReason::BudgetExceeded))?;
+                let mut input = zstd::stream::read::Decoder::new(archive.blob(&record)?)
+                    .map_err(io_error)?
+                    .single_frame();
+                input.window_log_max(23).map_err(io_error)?;
+                let mut remaining = record.raw;
+                let mut hash = blake3::Hasher::new();
+                for part_index in 0..part_count {
+                    check_cancelled(&cancel)?;
+                    let size = remaining.min(S3_MAX_RAW_CHUNK_BYTES as u64) as usize;
+                    buffer.resize(size, 0);
+                    input.read_exact(&mut buffer).map_err(io_error)?;
+                    hash.update(&buffer);
+                    remaining -= size as u64;
+                    if remaining == 0
+                        && (input.read(&mut [0]).map_err(io_error)? != 0
+                            || input.get_mut().stream_position().map_err(io_error)?
+                                != record.compressed
+                            || hash.finalize().as_bytes() != record.digest.as_bytes())
+                    {
+                        return Err(invalid(ValidationReason::InvalidDigest));
+                    }
+                    let encoded = compressor.compress(&buffer).map_err(io_error)?;
+                    let part = PreparedBlobPart {
+                        part_index: part_index as u32,
+                        raw_size: size as u64,
+                        part_blake3: ContentDigest::from_bytes(*blake3::hash(&buffer).as_bytes()),
+                        compressed: Bytes::from(encoded),
+                    };
+                    tx.blocking_send(StagedPartUpload {
+                        space_id: record.space.as_str().to_owned(),
+                        content_blake3: *record.digest.as_bytes(),
+                        publication_id: publication_id.clone(),
+                        part_count,
+                        blob_raw_size: record.raw as i64,
+                        part,
+                    })
+                    .map_err(|_| {
+                        codec::cancelled_not_committed(
+                            "cloud_restore_cas_parts",
+                            "S3 restore consumer closed",
+                        )
+                    })?;
+                }
+            }
+            Ok(())
+        }
+    });
+
+    let upload_and_stage = async {
+        let mut inflight: JoinSet<Result<StagedPartRow, PortError>> = JoinSet::new();
+        let mut batch = Vec::with_capacity(PART_FLUSH_BATCH);
+        let mut closed = false;
+        loop {
+            check_cancelled(cancellation)?;
+            while !closed && inflight.len() < CLOUD_RESTORE_S3_CONCURRENCY {
+                match rx.try_recv() {
+                    Ok(item) => {
+                        let s3 = Arc::clone(store);
+                        inflight.spawn(async move { upload_staged_part(s3, item).await });
+                    }
+                    Err(mpsc::error::TryRecvError::Empty) => break,
+                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                        closed = true;
+                        break;
+                    }
+                }
+            }
+            if inflight.is_empty() {
+                if closed {
+                    break;
+                }
+                match rx.recv().await {
+                    Some(item) => {
+                        let s3 = Arc::clone(store);
+                        inflight.spawn(async move { upload_staged_part(s3, item).await });
+                    }
+                    None => break,
+                }
+                continue;
+            }
+            let finished = if closed || inflight.len() >= CLOUD_RESTORE_S3_CONCURRENCY {
+                inflight.join_next().await
+            } else {
+                tokio::select! {
+                    biased;
+                    done = inflight.join_next() => done,
+                    next = rx.recv() => {
+                        match next {
+                            Some(item) => {
+                                let s3 = Arc::clone(store);
+                                inflight.spawn(async move { upload_staged_part(s3, item).await });
+                            }
+                            None => closed = true,
+                        }
+                        continue;
+                    }
+                }
+            };
+            let Some(joined) = finished else { continue };
+            let row = joined.map_err(|err| {
+                codec::internal_not_committed("cloud_restore_s3_join", err.to_string())
+            })??;
+            batch.push(row);
+            if batch.len() >= PART_FLUSH_BATCH {
+                flush_staged_parts(conn, &mut batch).await?;
+            }
+        }
+        flush_staged_parts(conn, &mut batch).await?;
+        Ok::<_, PortError>(())
+    };
+
+    tokio::try_join!(producer, upload_and_stage)?;
+    Ok(())
+}
+
+async fn upload_staged_part(
+    store: Arc<S3BlobStore>,
+    item: StagedPartUpload,
+) -> Result<StagedPartRow, PortError> {
+    let key = format!(
+        "{}spaces/{}/cas-v1/{}/{}",
+        store.application_prefix(),
+        item.space_id,
+        item.publication_id,
+        item.part.part_index
+    );
+    let observed = store
+        .put_part_if_absent_or_reconcile(&key, &item.part)
+        .await?;
+    Ok(StagedPartRow {
+        space_id: item.space_id,
+        content_blake3: item.content_blake3.to_vec(),
+        publication_id: item.publication_id,
+        part_count: item.part_count,
+        blob_raw_size: item.blob_raw_size,
+        part_index: item.part.part_index as i32,
+        part_raw_size: item.part.raw_size as i64,
+        part_compressed_size: item.part.compressed.len() as i64,
+        part_blake3: item.part.part_blake3.as_bytes().to_vec(),
+        physical_key: key,
+        observed_version_id: observed,
+    })
+}
+
 async fn restore_canonical_rows(
     conn: &mut PgConnection,
     gate: &Gate,
-    store: &S3BlobStore,
+    store: &Arc<S3BlobStore>,
     ctx: &MaintenanceContext,
     archive: &Arc<VerifiedArchive>,
     options: &BackupOptions,
 ) -> Result<(), PortError> {
+    let cancellation = &ctx.budget.cancellation;
+    // Upload and reconcile all S3 parts before opening the canonical PostgreSQL
+    // transaction so no PG transaction is ever held open across S3 network I/O.
+    stage_restored_s3_parts(conn, gate, store, archive, cancellation).await?;
     notarium_canonical::schema::bootstrap_postgres_schema(
         conn,
         CLOUD_CANONICAL_SCHEMA,
@@ -470,7 +786,6 @@ async fn restore_canonical_rows(
         .execute(&mut *tx)
         .await
         .map_err(pg_error)?;
-    let cancellation = &ctx.budget.cancellation;
     let witness = import_postgres_spool(
         authenticated_payload(archive.canonical()?, archive.manifest.canonical),
         archive.manifest.canonical.bytes,
@@ -487,168 +802,75 @@ async fn restore_canonical_rows(
          DELETE FROM blob_parts;
          DELETE FROM blob_publications;
          DELETE FROM blob_catalog WHERE ref_count=0;
-         UPDATE content_jobs SET lease_owner=NULL, lease_until_ms=NULL, claim_space_epoch=NULL, artifacts_json='[]',result_msgpack=NULL,
-           state=CASE WHEN state IN ('queued','running') THEN 'failed' ELSE state END;",
-    ).execute(&mut *tx).await.map_err(pg_error)?;
-    let (mut remaining, mut index) = read_source(cancellation, {
-        let archive = Arc::clone(archive);
-        move || archive.restore_index()
-    })
-    .await?;
-    while remaining > 0 {
-        let count = remaining.min(128);
-        let (decoded, remainder) = read_source(cancellation, move || {
-            let decoded = (0..count)
-                .map(|_| CasRecord::read(&mut index))
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok((decoded, index))
-        })
-        .await?;
-        index = remainder;
-        remaining -= count;
-        for record in decoded {
-            check_cancelled(cancellation)?;
-            restore_publication(&mut tx, gate, store, archive, record, cancellation).await?;
-        }
-    }
+         UPDATE content_jobs SET lease_owner=NULL, lease_until_ms=NULL, claim_space_epoch=NULL,
+             import_plan_digest=NULL, import_plan_msgpack=NULL, artifacts_json='[]', result_msgpack=NULL,
+             state=CASE WHEN state IN ('queued','running') THEN 'failed' ELSE state END;",
+    )
+    .execute(&mut *tx)
+    .await
+    .map_err(pg_error)?;
+    let now = codec::now_unix_ms()?;
+    sqlx::query(
+        "INSERT INTO blob_publications(
+             space_id, publication_id, content_blake3, owner_epoch, codec, state,
+             manifest_sealed, part_count, raw_size, compressed_size, created_at_ms, updated_at_ms
+         )
+         SELECT s.space_id, p.publication_id, p.content_blake3, s.active_epoch,
+                's3_chunked_v1', 'active', 1, p.part_count, p.blob_raw_size,
+                SUM(p.part_compressed_size)::BIGINT, $1, $1
+         FROM pg_temp.notarium_restored_parts p
+         JOIN spaces s ON s.space_id = p.space_id
+         GROUP BY s.space_id, s.active_epoch, p.publication_id, p.content_blake3,
+                  p.part_count, p.blob_raw_size",
+    )
+    .bind(now)
+    .execute(&mut *tx)
+    .await
+    .map_err(pg_error)?;
+    sqlx::raw_sql(
+        "INSERT INTO blob_parts(
+             space_id, publication_id, part_index, raw_size, compressed_size,
+             part_blake3, physical_key, observed_version_id, upload_confirmed
+         )
+         SELECT space_id, publication_id, part_index, part_raw_size, part_compressed_size,
+                part_blake3, physical_key, observed_version_id, 1
+         FROM pg_temp.notarium_restored_parts;
+         UPDATE blob_catalog c
+         SET current_publication_id = p.publication_id,
+             compressed_size = p.compressed_size,
+             quarantined_at_ms = NULL
+         FROM blob_publications p
+         WHERE c.space_id = p.space_id
+           AND c.content_blake3 = p.content_blake3
+           AND c.ref_count > 0;
+         UPDATE blob_references r
+         SET publication_id = p.publication_id
+         FROM blob_publications p
+         WHERE r.space_id = p.space_id
+           AND r.content_blake3 = p.content_blake3;",
+    )
+    .execute(&mut *tx)
+    .await
+    .map_err(pg_error)?;
     let missing: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM blob_references r
           LEFT JOIN blob_publications p ON p.space_id=r.space_id AND p.publication_id=r.publication_id
           WHERE p.publication_id IS NULL OR p.content_blake3<>r.content_blake3)",
-    ).fetch_one(&mut *tx).await.map_err(pg_error)?;
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(pg_error)?;
     if missing {
         return Err(invalid(ValidationReason::InvalidDigest));
     }
-    sqlx::query("UPDATE notarium_restore.readiness SET canonical_loaded=true WHERE singleton=1")
-        .execute(&mut *tx)
-        .await
-        .map_err(pg_error)?;
+    sqlx::raw_sql(
+        "DROP TABLE IF EXISTS pg_temp.notarium_restored_parts;
+         UPDATE notarium_restore.readiness SET canonical_loaded=true WHERE singleton=1;",
+    )
+    .execute(&mut *tx)
+    .await
+    .map_err(pg_error)?;
     tx.commit().await.map_err(pg_error)
-}
-
-async fn restore_publication(
-    tx: &mut Transaction<'_, Postgres>,
-    gate: &Gate,
-    store: &S3BlobStore,
-    source: &VerifiedArchive,
-    record: CasRecord,
-    cancellation: &Cancellation,
-) -> Result<(), PortError> {
-    let mut identity = blake3::Hasher::new();
-    identity.update(b"notarium-restored-publication-v1\0");
-    identity.update(&gate.namespace_owner);
-    identity.update(gate.archive.as_bytes());
-    identity.update(record.space.as_str().as_bytes());
-    identity.update(record.digest.as_bytes());
-    let digest = identity.finalize();
-    let publication = format!(
-        "pub_{:032x}",
-        u128::from_be_bytes(digest.as_bytes()[..16].try_into().unwrap())
-    );
-    let count = record.raw.div_ceil(S3_MAX_RAW_CHUNK_BYTES as u64).max(1);
-    let part_count = i32::try_from(count).map_err(|_| invalid(ValidationReason::BudgetExceeded))?;
-    let now = codec::now_unix_ms()?;
-    sqlx::query(
-        "INSERT INTO blob_publications(space_id,publication_id,content_blake3,owner_epoch,codec,state,
-              manifest_sealed,part_count,raw_size,compressed_size,created_at_ms,updated_at_ms)
-         SELECT space_id,$2,$3,active_epoch,'s3_chunked_v1','active',1,$4,$5,0,$6,$6 FROM spaces WHERE space_id=$1",
-    ).bind(record.space.as_str()).bind(&publication).bind(record.digest.as_bytes().as_slice())
-        .bind(part_count).bind(record.raw as i64).bind(now)
-        .execute(&mut **tx).await.map_err(pg_error)?;
-    let mut next = Box::new(part_reader(source.blob(&record)?, record.clone())?);
-    let mut compressed = 0_i64;
-    for position in 0..part_count {
-        // Release the blocking worker before S3 reconciliation. A duplicate
-        // PUT may need that same worker to verify the existing compressed part.
-        let (part, reader) = read_source(cancellation, move || {
-            let part = next(position as u32)?;
-            Ok((part, next))
-        })
-        .await?;
-        next = reader;
-        check_cancelled(cancellation)?;
-        let key = format!(
-            "{}spaces/{}/cas-v1/{publication}/{}",
-            store.application_prefix(),
-            record.space,
-            part.part_index
-        );
-        let observed = store.put_part_if_absent_or_reconcile(&key, &part).await?;
-        sqlx::query(
-            "INSERT INTO blob_parts(space_id,publication_id,part_index,raw_size,compressed_size,
-                 part_blake3,physical_key,observed_version_id,upload_confirmed)
-             VALUES($1,$2,$3,$4,$5,$6,$7,$8,1)",
-        )
-        .bind(record.space.as_str())
-        .bind(&publication)
-        .bind(part.part_index as i32)
-        .bind(part.raw_size as i64)
-        .bind(part.compressed.len() as i64)
-        .bind(part.part_blake3.as_bytes().as_slice())
-        .bind(key)
-        .bind(observed)
-        .execute(&mut **tx)
-        .await
-        .map_err(pg_error)?;
-        compressed += part.compressed.len() as i64;
-    }
-    sqlx::query(
-        "UPDATE blob_publications SET compressed_size=$1 WHERE space_id=$2 AND publication_id=$3",
-    )
-    .bind(compressed)
-    .bind(record.space.as_str())
-    .bind(&publication)
-    .execute(&mut **tx)
-    .await
-    .map_err(pg_error)?;
-    sqlx::query("UPDATE blob_catalog SET current_publication_id=$1,compressed_size=$2,quarantined_at_ms=NULL
-        WHERE space_id=$3 AND content_blake3=$4 AND ref_count>0")
-        .bind(&publication).bind(compressed).bind(record.space.as_str()).bind(record.digest.as_bytes().as_slice())
-        .execute(&mut **tx).await.map_err(pg_error)?;
-    sqlx::query(
-        "UPDATE blob_references SET publication_id=$1 WHERE space_id=$2 AND content_blake3=$3",
-    )
-    .bind(publication)
-    .bind(record.space.as_str())
-    .bind(record.digest.as_bytes().as_slice())
-    .execute(&mut **tx)
-    .await
-    .map_err(pg_error)?;
-    Ok(())
-}
-
-fn part_reader(
-    reader: impl Read + Seek,
-    record: CasRecord,
-) -> Result<impl FnMut(u32) -> Result<PreparedBlobPart, PortError>, PortError> {
-    let mut input = zstd::stream::read::Decoder::new(reader)
-        .map_err(io_error)?
-        .single_frame();
-    input.window_log_max(23).map_err(io_error)?;
-    let mut buffer = Vec::new();
-    let mut remaining = record.raw;
-    let mut hash = blake3::Hasher::new();
-    Ok(move |part_index| {
-        let size = remaining.min(S3_MAX_RAW_CHUNK_BYTES as u64) as usize;
-        buffer.resize(size, 0);
-        input.read_exact(&mut buffer).map_err(io_error)?;
-        hash.update(&buffer);
-        remaining -= size as u64;
-        if remaining == 0
-            && (input.read(&mut [0]).map_err(io_error)? != 0
-                || input.get_mut().stream_position().map_err(io_error)? != record.compressed
-                || hash.finalize().as_bytes() != record.digest.as_bytes())
-        {
-            return Err(invalid(ValidationReason::InvalidDigest));
-        }
-        let encoded = zstd::stream::encode_all(buffer.as_slice(), 3).map_err(io_error)?;
-        Ok(PreparedBlobPart {
-            part_index,
-            raw_size: size as u64,
-            part_blake3: ContentDigest::from_bytes(*blake3::hash(&buffer).as_bytes()),
-            compressed: Arc::from(encoded),
-        })
-    })
 }
 
 async fn rotate(
@@ -840,7 +1062,7 @@ async fn verify_witnesses(conn: &mut PgConnection, gate: &Gate) -> Result<(), Po
         u32::try_from(version).map_err(|_| invalid(ValidationReason::InvalidState))?,
         &checksum,
     )?;
-    if !postgres_migrations_applied(conn).await.map_err(pg_error)? {
+    if !postgres_migrations_applied(conn).await? {
         return Err(invalid(ValidationReason::InvalidState));
     }
     Ok(())

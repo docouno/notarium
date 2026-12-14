@@ -2869,7 +2869,7 @@ mod tests {
     use crate::codec::{MAX_MSGPACK_DECODE_BYTES, decode_msgpack_bounded};
 
     #[test]
-    fn restored_timestamp_keeps_a_large_revision_readable() {
+    fn restored_timestamp_round_trips_and_enforces_metadata_limits() {
         let mut source = NoteRevisionMetadata {
             folder_page: false,
             note_id: NoteId::from_bytes([1; 16]),
@@ -2877,11 +2877,11 @@ mod tests {
             is_root_child: true,
             slug: "a".into(),
             slug_fold: "a".into(),
-            title: "x".repeat(MAX_MSGPACK_DECODE_BYTES),
+            title: "x".repeat(notarium_core::document::MAX_NOTE_TITLE_BYTES),
             doc_class: DocClass::UserDoc,
             lifecycle: Lifecycle::Active,
             visibility_mask: 0,
-            byte_size: MAX_MSGPACK_DECODE_BYTES as u64 + 2,
+            byte_size: notarium_core::document::MAX_NOTE_TITLE_BYTES as u64 + 2,
             content_digest: Some(ContentDigest::from_bytes([3; 32])),
             schema_revision: None,
             raw_fields: Some(BTreeMap::new()),
@@ -2899,24 +2899,23 @@ mod tests {
                     logical_updated_at: at,
                 },
             )
-            .unwrap()
         };
-        // Size the original snapshot to exactly the generic message limit.
-        let overhead = encode(&source, None).len() - source.title.len();
-        source.title.truncate(MAX_MSGPACK_DECODE_BYTES - overhead);
-        source.byte_size = source.title.len() as u64 + 2;
-        let original = encode(&source, None);
-        assert_eq!(original.len(), MAX_MSGPACK_DECODE_BYTES);
-        let source = decode_rollback_note(&original, &source.note_id).unwrap();
+        let original = encode(&source, None).unwrap();
+        assert!(original.len() <= MAX_MSGPACK_DECODE_BYTES);
+        let decoded_source = decode_rollback_note(&original, &source.note_id).unwrap();
         let at = Some(Timestamp::parse("2026-03-01T07:30:00Z").unwrap());
-        let restored = encode(&source, at);
-        assert!(restored.len() > MAX_MSGPACK_DECODE_BYTES);
+        let restored = encode(&decoded_source, at).unwrap();
+        assert!(restored.len() <= MAX_MSGPACK_DECODE_BYTES);
         assert!(
             decode_msgpack_bounded::<RevisionMetadataEnvelope>(&restored, MAX_MSGPACK_DECODE_BYTES)
-                .is_err()
+                .is_ok()
         );
         let decoded = decode_rollback_note(&restored, &source.note_id).unwrap();
         assert_eq!(decoded.logical_updated_at, at);
-        assert!(decoded.title == source.title);
+        assert_eq!(decoded.title, source.title);
+
+        // Oversized title above MAX_NOTE_TITLE_BYTES is rejected.
+        source.title.push('x');
+        assert!(encode(&source, at).is_err());
     }
 }

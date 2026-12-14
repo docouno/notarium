@@ -40,7 +40,7 @@ async fn measure(pg: bool, count: usize) {
         let mut pause = prepared.pause_writes().await.unwrap();
         let mut snapshot = pause.open_cut().await.unwrap();
         pause.resume().await.unwrap();
-        let receipt = snapshot
+        let spool = snapshot
             .spool(limits, Cancellation::default())
             .await
             .unwrap();
@@ -48,7 +48,7 @@ async fn measure(pg: bool, count: usize) {
         drop(prepared);
         hold.release().await.unwrap();
         let metrics = participant.last_metrics().unwrap();
-        assert_eq!(metrics.bytes, receipt.bytes);
+        assert_eq!(metrics.bytes, spool.receipt().bytes);
         assert!(metrics.drain <= metrics.pause);
         if index >= 10 {
             samples.push(serde_json::json!({
@@ -56,16 +56,7 @@ async fn measure(pg: bool, count: usize) {
                 "pause_us":metrics.pause.as_micros(),"spool_us":metrics.spool.as_micros(),"bytes":metrics.bytes,
             }));
         }
-        // This fixture is the packaging consumer and owns the accepted artifacts.
-        // Removing them keeps repeated measurements from accumulating payloads.
-        for suffix in ["data", "ready"] {
-            std::fs::remove_file(
-                data.staging()
-                    .join("control")
-                    .join(format!("{}.{suffix}", receipt.artifact)),
-            )
-            .unwrap();
-        }
+        spool.close().await.unwrap();
     }
     stopped.store(true, Ordering::SeqCst);
     let commits = writer.await.unwrap();
