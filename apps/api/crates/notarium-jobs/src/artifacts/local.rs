@@ -147,6 +147,52 @@ mod tests {
         time::Duration,
     };
 
+    #[tokio::test]
+    async fn cleanup_retries_after_cancelled_publication_leaves_scratch() {
+        let root = DataRoot::new(
+            std::env::temp_dir().join(codec::new_prefixed_hex_id("publish_race_").unwrap()),
+        );
+        fs::create_dir(root.root()).unwrap();
+        let storage = ArchiveStorage::local(&root, InstallationId::from_bytes([1; 16])).unwrap();
+        let cancel = Cancellation::default();
+        let pool = Arc::new(Semaphore::new(1));
+        let io = BlockingIo::Pool(&pool, &cancel);
+        let scratch = storage.scratch().unwrap();
+        scratch
+            .open_new("zip")
+            .unwrap()
+            .write_all(b"payload")
+            .unwrap();
+        let layout = storage
+            .measure_upload(scratch.clone(), "zip", 7, io)
+            .await
+            .unwrap();
+        let upload = AbandonedArchiveUpload {
+            scope: HistoryScope {
+                space_id: SpaceId::from_bytes([2; 16]),
+                incarnation: HistoryIncarnation::from_bytes([3; 16]),
+            },
+            id: layout.id.clone(),
+            kind: ArchiveObjectKind::Export,
+            bytes: 7,
+            namespace: storage.namespace,
+        };
+        // The job was cancelled in SQL before the worker learned of it.
+        assert!(!storage.retire_abandoned(&upload, &cancel).await.unwrap());
+        let sealed = storage
+            .seal(&upload.scope, upload.kind.clone(), layout, io, None)
+            .await
+            .unwrap();
+        let key = crate::artifacts::base_key(&sealed);
+        assert!(storage.local.objects.exists(&key));
+        drop(scratch);
+        storage.reap_scratch(&cancel).await.unwrap();
+        assert!(storage.retire_abandoned(&upload, &cancel).await.unwrap());
+        assert!(!storage.local.objects.exists(&key));
+        drop(storage);
+        fs::remove_dir_all(root.root()).unwrap();
+    }
+
     #[test]
     fn local_publication_and_cleanup_leave_timers_runnable_and_retain_admission() {
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -193,7 +239,7 @@ mod tests {
                 let io = BlockingIo::Upload(&permit, &cancel);
                 tokio::select! {
                     biased;
-                    result = storage.seal(&scope, ArchiveObjectKind::Source, layout, io) =>
+                    result = storage.seal(&scope, ArchiveObjectKind::Source, layout, io, None) =>
                         panic!("seal bypassed the blocking pool: {result:?}"),
                     () = std::future::ready(()) => {}
                 }
@@ -277,7 +323,7 @@ mod tests {
             incarnation: HistoryIncarnation::from_bytes([3; 16]),
         };
         let object = storage
-            .seal(&scope, ArchiveObjectKind::ImportPlan, layout, io)
+            .seal(&scope, ArchiveObjectKind::ImportPlan, layout, io, None)
             .await
             .unwrap();
         let stopped = Cancellation::default();
@@ -336,7 +382,7 @@ mod tests {
             incarnation: HistoryIncarnation::from_bytes([3; 16]),
         };
         let object = storage
-            .seal(&scope, ArchiveObjectKind::Export, layout, io)
+            .seal(&scope, ArchiveObjectKind::Export, layout, io, None)
             .await
             .unwrap();
         assert_eq!(object.segments.len(), 2);

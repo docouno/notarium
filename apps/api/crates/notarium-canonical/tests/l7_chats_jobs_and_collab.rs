@@ -3066,7 +3066,13 @@ async fn run_jobs_and_collab_lifecycle_suite(store: &CanonicalStore, sqlite: boo
 
     let listed_for = async |class| {
         store
-            .archive_job_scopes(&make_budget(), class, None, PageLimit::new(64).unwrap())
+            .archive_job_scopes(
+                &make_budget(),
+                class,
+                None,
+                None,
+                PageLimit::new(64).unwrap(),
+            )
             .await
             .unwrap()
             .scopes
@@ -3129,6 +3135,7 @@ async fn run_jobs_and_collab_lifecycle_suite(store: &CanonicalStore, sqlite: boo
                 &make_budget(),
                 ArchiveJobClass::Export,
                 Some(&scope.space_id),
+                None,
                 PageLimit::new(1).unwrap()
             )
             .await
@@ -9819,28 +9826,42 @@ async fn oversized_export_jobs_are_rejected_and_hidden_exports_preserve_paginati
                 .await
                 .unwrap()
         };
-        let claimed = claim().await.unwrap().job;
-        assert_eq!(claimed.id, healthy.id);
-        assert_eq!(claimed.state, JobState::Running);
-        // A live lease consumes one visited Space even when there is no runnable job.
-        // The worker must advance before polling the next page.
-        let poll = async |after: Option<&SpaceId>| {
+        let poll = async |after: Option<&SpaceId>, through: Option<&SpaceId>| {
             store
                 .archive_job_scopes(
                     &make_budget(),
                     ArchiveJobClass::Export,
                     after,
+                    through,
                     PageLimit::new(1).unwrap(),
                 )
                 .await
                 .unwrap()
         };
-        let visited = poll(None).await;
+        // After wrapping, a drained Space still bounds discovery. A Space
+        // exactly at the boundary can be claimed, even on a full page.
+        let drained = sample_space_id(0xd2);
+        let wrapped = poll(None, Some(&drained)).await;
+        assert!(wrapped.scopes.is_empty());
+        assert!(wrapped.next.is_none());
+        let inclusive = poll(None, Some(&scope.space_id)).await;
+        assert_eq!(inclusive.scopes, std::slice::from_ref(&scope));
+        assert!(inclusive.next.is_none());
+
+        let claimed = claim().await.unwrap().job;
+        assert_eq!(claimed.id, healthy.id);
+        assert_eq!(claimed.state, JobState::Running);
+        // A live lease consumes one visited Space even when there is no runnable job.
+        // The worker must advance before polling the next page.
+        let visited = poll(None, None).await;
         assert!(visited.scopes.is_empty());
         assert_eq!(visited.next.as_ref(), Some(&scope.space_id));
-        let end = poll(visited.next.as_ref()).await;
+        let end = poll(visited.next.as_ref(), None).await;
         assert!(end.scopes.is_empty());
         assert!(end.next.is_none());
+        let wrapped = poll(None, Some(&drained)).await;
+        assert!(wrapped.scopes.is_empty());
+        assert!(wrapped.next.is_none());
 
         if postgres {
             let enqueue = async || {
@@ -10865,6 +10886,7 @@ async fn paged_archive_export_keeps_chat_appends_out_of_the_cut() {
                 .archive_job_scopes(
                     &make_budget(),
                     ArchiveJobClass::Export,
+                    None,
                     None,
                     PageLimit::new(64).unwrap()
                 )

@@ -489,13 +489,11 @@ fn temporary_spool_close_completes_with_occupied_blocking_pool() {
             let (started, occupied) = oneshot::channel();
             let blocker = tokio::task::spawn_blocking(move || {
                 started.send(()).unwrap();
-                wait.recv_timeout(Duration::from_secs(10))
+                wait.recv_timeout(Duration::from_secs(20))
             });
             occupied.await.unwrap();
 
-            // Full prepare -> hold -> pause -> cut -> resume -> spool -> close -> abort
-            // must complete while the caller's single Tokio blocking slot is occupied.
-            tokio::time::timeout(Duration::from_secs(5), async {
+            let capture = || async {
                 let mut prepared = store
                     .prepare(
                         maintenance_ctx(ServicePurpose::Backup),
@@ -512,16 +510,49 @@ fn temporary_spool_close_completes_with_occupied_blocking_pool() {
                     .spool(budget, Cancellation::default())
                     .await
                     .unwrap();
-                assert!(spool.path().is_file());
-                spool.close().await.unwrap();
                 snapshot.close().await.unwrap();
                 hold.release().await.unwrap();
                 prepared.abort().await.unwrap();
-            })
-            .await
-            .expect("backup spool and close must not block on caller Tokio blocking pool");
-
-            assert!(fs::read_dir(&dir).unwrap().next().is_none());
+                spool
+            };
+            for explicit in [true, false] {
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    let spool = capture().await;
+                    let path = spool.path().to_owned();
+                    let marker = File::open(path.with_extension("pending")).unwrap();
+                    let (waiting, resume) = super::ownership::stall_cleanup(&dir);
+                    let closing = if explicit {
+                        let mut closing = Box::pin(spool.close());
+                        assert!(futures_util::poll!(&mut closing).is_pending());
+                        Some(closing)
+                    } else {
+                        drop(spool);
+                        None
+                    };
+                    waiting.await.unwrap();
+                    assert!(path.is_file());
+                    assert!(matches!(
+                        marker.try_lock(),
+                        Err(fs::TryLockError::WouldBlock)
+                    ));
+                    resume.send(()).unwrap();
+                    if let Some(closing) = closing {
+                        closing.await.unwrap();
+                    } else {
+                        // The detached worker releases the marker after its final sync.
+                        loop {
+                            match marker.try_lock() {
+                                Ok(()) => break,
+                                Err(fs::TryLockError::WouldBlock) => tokio::task::yield_now().await,
+                                Err(fs::TryLockError::Error(err)) => panic!("marker lock: {err}"),
+                            }
+                        }
+                    }
+                    assert!(fs::read_dir(&dir).unwrap().next().is_none());
+                })
+                .await
+                .expect("spool cleanup must not use the caller's Tokio blocking pool");
+            }
             release.send(()).unwrap();
             blocker.await.unwrap().unwrap();
             runtime.shutdown().await.unwrap();

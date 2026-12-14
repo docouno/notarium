@@ -509,18 +509,13 @@ pub(super) async fn create_job_impl(
     let deadline = crate::domain::common::CommandDeadline::start(&ctx.budget, "create_job");
     validate_mutation_identity(&ctx, &request.identity)?;
     crate::domain::common::require_empty_preconditions(&request.preconditions)?;
-    if matches!(
-        &request.input,
-        ContentJobKind::Backup | ContentJobKind::Restore { .. }
-    ) {
-        return Err(DomainError::AccessDenied.into());
-    }
     let space_rec = deadline
         .prepare(&ctx.budget, || {
             store.read_space_fast_or_pool(&ctx.scope().space_id, Some(&ctx.budget))
         })
         .await?;
     space_rec.scope.check(ctx.scope())?;
+    authorize_job_write_on_space(ctx.auth(), &space_rec.space, Some(&request.input))?;
 
     let payload_wire = StoredJobPayloadV1::from(request.input);
     let is_archive = matches!(

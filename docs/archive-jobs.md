@@ -68,8 +68,10 @@ applying the note size limit or decoding the file. A carrier can have
 up to 4,096 internal link candidates. Exceeding that limit fails the whole
 preflight. The byte limits apply independently to the original files and
 the final files after link replacement. Link and file order do not affect
-the available budget. For links within the archive, the importer checks the target folder
-for a filename, title and authored slug in that order. Unqualified links can
+the available budget. A bare folder ID remains a folder reference even if a
+note has the same name. A path to that note still resolves by name. For
+links within the archive, the importer checks the target folder for a
+filename, title and authored slug in that order. Unqualified links can
 then match globally by the same keys or an authored alias. A tie at the first
 matching level fails preflight. Links starting with `//` or a URI scheme
 followed by a nonempty, whitespace-free value remain external. Titles such as
@@ -87,7 +89,9 @@ In Cloud, a missing segment during materialization of a pinned source
 or plan leaves the job eligible to retry with the same object and progress.
 A malformed ZIP or a CRC mismatch fails validation. The submitting
 credential can read the validation reason and normalized relative entry path
-through `get_job`. Invalid names and archive-wide failures omit the path. Job
+through `get_job` once ZIP layout validation has established a file name.
+Invalid names, archive-wide failures and layout errors such as unsupported
+compression methods omit the path. Job
 lists and change notifications carry only the shared job summary.
 The worker reads at most 200 notes from the plan at a time. It yields between
 writer groups of at most four notes on Local and 32 on Cloud. The smaller
@@ -139,7 +143,8 @@ choosing the row at the cut. If a
 once within the caller's remaining budget. Both attempts check the same cut.
 Schema lookups use the Space history and installation sequence. The writer
 preserves a row's first pre-image while the cut is active. Chat pages account
-for up to 1 MiB of title bytes or one larger title before loading the rows.
+for up to 1 MiB of visible title bytes or one larger title before loading
+the rows. Hidden threads advance the cursor without consuming that budget.
 The ZIP writer escapes titles and messages as it writes each JSONL record.
 It caps individual writes at 64 KiB and never queues expanded JSON lines.
 The writer reads large chat threads one page at a time. When the current
@@ -218,6 +223,13 @@ independently. If a stage fails, it runs the remaining stages unless
 cancelled and returns the first error. Each pass fixes the expiry cutoff
 for exports and the end of the upload queue when it reads the first page.
 Cleanup still rechecks the current lease before claiming an upload.
+Local cleanup retains the journal entry until the attempt directory is gone.
+This covers a queued hard link that outlives its caller. Before each Cloud
+segment write, the worker verifies the pending attempt in a short transaction.
+It allows two request timeouts for the conditional PUT and a confirmation
+GET. Cleanup waits one additional request timeout for a lost reply. The
+storage service must settle accepted writes within this window. A subsequent
+segment needs a fresh admission. Sealing the generation clears the wait.
 Before deleting an expired export,
 cleanup matches its descriptor against the registry Space, artifact ID and
 namespace. Both cleanup queues continue past malformed records and leave

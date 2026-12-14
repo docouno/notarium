@@ -37,7 +37,8 @@ pub(super) fn write_install_journal(
         "version": 1, "installation": report.installation, "digest": report.archive_digest,
         "existing": existing.then(|| identity(root.root())), "external_keyring": !existing,
         "histories": report.histories, "stage": stage.root().file_name().unwrap().to_str().unwrap(),
-        "phase": {"name": "Install", "directory": identity(stage.root()), "components": components}
+        "phase": {"name": "Install", "directory": identity(stage.root()), "components": components},
+        "published_manifest": null
     });
     let key = blake3::hash(root.root().file_name().unwrap().as_encoded_bytes());
     let parent = root.root().parent().unwrap();
@@ -168,7 +169,12 @@ async fn creation_receipts_must_match_the_archive_and_unpublished_installation()
         } else {
             RestoreKeyring::External(source.keyring())
         };
-        let report = restore(open(&archive), &root, keyring).await.unwrap();
+        let result = restore(open(&archive), &root, keyring).await;
+        if !LOCAL_RESTORE_SUPPORTED {
+            assert_unsupported_local_restore(result, &root, existing);
+            continue;
+        }
+        let report = result.unwrap();
         let rotated = receipt(&root);
         assert_ne!(rotated, original);
         let (stage, keyring, journal) =
@@ -332,6 +338,28 @@ pub(super) async fn interrupted_install(
             sqlite_backup_options(),
         )
     };
+    // Both installation paths persist explicit null identities. An incomplete
+    // journal must fail before replay can publish or discard any component.
+    let mut incomplete: serde_json::Value = serde_json::from_slice(&install_journal).unwrap();
+    assert_eq!(
+        incomplete
+            .as_object_mut()
+            .unwrap()
+            .remove("published_manifest"),
+        Some(serde_json::Value::Null)
+    );
+    let incomplete = serde_json::to_vec(&incomplete).unwrap();
+    write_private_file(&journal, &incomplete);
+    assert!(matches!(
+        retry().await,
+        Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+            if diagnostic.reason == ValidationReason::InvalidState
+    ));
+    assert_eq!(fs::read(&journal).unwrap(), incomplete);
+    assert!(!root.manifest().exists());
+    assert_eq!(root.restore_guard().exists(), existing);
+    write_private_file(&journal, &install_journal);
+
     let expected = fs::read(stage.manifest()).unwrap();
     let mut stale: notarium_core::epoch::EpochManifestV1 =
         serde_json::from_slice(&expected).unwrap();

@@ -919,6 +919,7 @@ CREATE TABLE IF NOT EXISTS archive_uploads (
     state TEXT NOT NULL CHECK (state IN ('pending', 'pinned', 'retiring')),
     created_at_ms BIGINT NOT NULL,
     object_namespace BYTEA NOT NULL CHECK (octet_length(object_namespace) = 32),
+    put_until_ms BIGINT CHECK (put_until_ms >= 0),
     source_deadline_ms BIGINT,
     source_owner TEXT,
     source_object BYTEA,

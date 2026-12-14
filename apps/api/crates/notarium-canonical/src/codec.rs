@@ -570,6 +570,7 @@ pub struct FolderRevisionMetadata {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ThreadRevisionMetadata {
     pub thread_id: ChatThreadId,
     pub kind: ChatThreadKind,
@@ -796,22 +797,36 @@ mod tests {
         assert!(verify_schema_descriptor(&bytes, digest.as_bytes()).is_err());
     }
 
-    fn thread_revision(size: usize) -> RevisionMetadataEnvelope {
-        let envelope = |title| {
-            RevisionMetadataEnvelope::v1(RevisionMetadataPayload::Thread(ThreadRevisionMetadata {
-                thread_id: ChatThreadId::from_bytes([1; 16]),
-                kind: ChatThreadKind::Personal,
-                owner_id: PrincipalId::from_bytes([2; 16]),
-                project_folder_id: None,
-                title,
-                head_leaf_seq: ThreadEntrySeq::ZERO,
-                taint_mask: 0,
-            }))
+    fn thread_envelope(title: String) -> RevisionMetadataEnvelope {
+        RevisionMetadataEnvelope::v1(RevisionMetadataPayload::Thread(ThreadRevisionMetadata {
+            thread_id: ChatThreadId::from_bytes([1; 16]),
+            kind: ChatThreadKind::Personal,
+            owner_id: PrincipalId::from_bytes([2; 16]),
+            project_folder_id: None,
+            title,
+            head_leaf_seq: ThreadEntrySeq::ZERO,
+            taint_mask: 0,
+        }))
+    }
+
+    #[test]
+    fn thread_revision_rejects_a_second_taint_field() {
+        let current = thread_envelope("Thread".into());
+        let mut map = serde_json::to_value(&current).unwrap();
+        let decode = |map: &serde_json::Value| {
+            let bytes = encode_msgpack(map).unwrap();
+            RevisionMetadataEnvelope::decode(&bytes)
         };
+        assert_eq!(decode(&map).unwrap(), current);
+        map["payload"]["data"]["tainted"] = true.into();
+        assert!(matches!(decode(&map), Err(PortError::Internal(_))));
+    }
+
+    fn thread_revision(size: usize) -> RevisionMetadataEnvelope {
         // Both strings use a str32 prefix, so only their content length changes.
-        let probe = encode_msgpack(&envelope("x".repeat(size))).unwrap();
+        let probe = encode_msgpack(&thread_envelope("x".repeat(size))).unwrap();
         let overhead = probe.len() - size;
-        envelope("x".repeat(size - overhead))
+        thread_envelope("x".repeat(size - overhead))
     }
 
     #[test]

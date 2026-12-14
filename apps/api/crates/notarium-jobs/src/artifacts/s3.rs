@@ -554,7 +554,8 @@ mod tests {
             .measure_upload(scratch.clone(), "zip", 1, io)
             .await
             .unwrap();
-        assert_cancelled(storage.seal(&object.scope, ArchiveObjectKind::Export, layout, io)).await;
+        assert_cancelled(storage.seal(&object.scope, ArchiveObjectKind::Export, layout, io, None))
+            .await;
         assert_cancelled(storage.materialize(
             &object,
             &scratch,

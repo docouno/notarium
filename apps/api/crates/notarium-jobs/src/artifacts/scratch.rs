@@ -13,6 +13,7 @@ use cap_std::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use notarium_canonical::codec;
 use notarium_core::{
     error::{PortError, ValidationReason},
+    ids::ArtifactId,
     ports::Cancellation,
 };
 
@@ -35,6 +36,7 @@ impl Drop for FileLock {
 }
 
 pub(crate) struct ScratchDirectory {
+    pub(super) attempt: ArtifactId,
     dir: Option<Dir>,
     path: PathBuf,
     lock: Option<FileLock>,
@@ -42,8 +44,27 @@ pub(crate) struct ScratchDirectory {
 }
 
 impl ScratchDirectory {
+    fn attempt_name(id: &ArtifactId) -> Result<String, PortError> {
+        let suffix = id
+            .as_str()
+            .strip_prefix(ArtifactId::PREFIX)
+            .ok_or_else(|| invalid(ValidationReason::InvalidId))?;
+        Ok(format!("attempt_{suffix}"))
+    }
+
+    // The attempt directory exists before journal admission. It outlives
+    // every queued or in-flight hard link, even when its waiter is dropped.
+    pub(super) fn attempt_exists(work: &Dir, id: &ArtifactId) -> Result<bool, PortError> {
+        match work.symlink_metadata(Self::attempt_name(id)?) {
+            Ok(_) => Ok(true),
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(storage_io(err)),
+        }
+    }
+
     pub(crate) fn create_in(work: &Dir, path: &std::path::Path) -> Result<Self, PortError> {
-        let name = codec::new_prefixed_hex_id("attempt_")?;
+        let attempt = ArtifactId::from_bytes(codec::csprng_16()?);
+        let name = Self::attempt_name(&attempt)?;
         work.create_dir_with(&name, &archive_dir_builder())
             .map_err(storage_io)?;
         let dir = work.open_dir_nofollow(&name).map_err(storage_io)?;
@@ -53,6 +74,7 @@ impl ScratchDirectory {
         // A newly created lock is empty until the owner holds it. Recovery
         // may take a marked, unlocked file immediately after process exit.
         let mut scratch = Self {
+            attempt,
             dir: Some(dir),
             path: path.join(name),
             lock: Some(FileLock(lock)),

@@ -20,6 +20,7 @@ use std::{
     path::PathBuf,
     sync::{Arc, Condvar, Mutex},
 };
+use tokio::sync::oneshot;
 
 struct CloseWorkerPool {
     queue: Mutex<VecDeque<Box<dyn FnOnce() + Send>>>,
@@ -89,37 +90,37 @@ struct OwnedArtifact {
 }
 
 struct TemporaryArtifact {
-    root: Option<Dir>,
-    id: ArtifactId,
-    marker: Option<File>,
+    pool: Arc<CloseWorkerPool>,
+    files: Option<(Dir, OwnedArtifact)>,
+}
+
+impl TemporaryArtifact {
+    fn queue_cleanup(&mut self, reply: Option<oneshot::Sender<Result<(), PortError>>>) {
+        let Some((root, owned)) = self.files.take() else {
+            return;
+        };
+        // Keep the marker locked even while waiting behind another spool's sync.
+        self.pool.execute(Box::new(move || {
+            let result = remove_owned_files(&root, &owned.id);
+            drop(owned.marker);
+            if let Some(reply) = reply {
+                let _ = reply.send(result);
+            }
+        }));
+    }
 }
 
 impl TemporaryBackupOwner for TemporaryArtifact {
     fn close(mut self: Box<Self>) -> PortFuture<'static, ()> {
-        Box::pin(async move {
-            let Some(root) = self.root.take() else {
-                return Ok(());
-            };
-            let id = self.id.clone();
-            let marker = self.marker.take();
-            let pool = CloseWorkerPool::global()?;
-            let (reply, done) = tokio::sync::oneshot::channel();
-            pool.execute(Box::new(move || {
-                let result = remove_owned_files(&root, &id);
-                drop(marker);
-                let _ = reply.send(result);
-            }));
-            done.await.map_err(|_| failure())?
-        })
+        let (reply, done) = oneshot::channel();
+        self.queue_cleanup(Some(reply));
+        Box::pin(async move { done.await.map_err(|_| failure())? })
     }
 }
 
 impl Drop for TemporaryArtifact {
     fn drop(&mut self) {
-        if let Some(root) = self.root.take() {
-            let _ = remove_owned_files(&root, &self.id);
-            drop(self.marker.take());
-        }
+        self.queue_cleanup(None);
     }
 }
 #[cfg(unix)]
@@ -381,6 +382,8 @@ impl Artifacts {
         &mut self,
         receipt: BackupSpool,
     ) -> Result<TemporaryBackupSpool, PortError> {
+        // Fail on the participant worker while abort still owns the files.
+        let pool = CloseWorkerPool::global()?;
         let root = self.root.try_clone().map_err(|_| failure())?;
         let owned = self.owned.take().ok_or_else(failure)?;
         let path = self.path.join(name(&owned.id, ".partial"));
@@ -388,11 +391,33 @@ impl Artifacts {
             receipt,
             path,
             TemporaryArtifact {
-                root: Some(root),
-                id: owned.id,
-                marker: Some(owned.marker),
+                pool,
+                files: Some((root, owned)),
             },
         ))
+    }
+}
+
+#[cfg(test)]
+pub(super) fn stall_spool_cleanup() -> impl Future<Output = ()> {
+    use std::time::Duration;
+
+    let pool = CloseWorkerPool::global().unwrap();
+    let (release, wait) = std::sync::mpsc::channel();
+    pool.execute(Box::new(move || {
+        let _ = wait.recv_timeout(Duration::from_secs(10));
+    }));
+    async move {
+        // The single FIFO worker reaches this fence after all queued removals.
+        let (finished, done) = oneshot::channel();
+        pool.execute(Box::new(move || {
+            let _ = finished.send(());
+        }));
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), done)
+            .await
+            .unwrap()
+            .unwrap();
     }
 }
 

@@ -192,7 +192,12 @@ async fn temporary_spool_outlives_its_worker_and_is_reclaimed_by_the_last_reader
             .unwrap();
         assert_eq!(fs::metadata(&path).unwrap().len(), reader.receipt().bytes);
         next.abort().await.unwrap();
-        reader.close().await.unwrap();
+        let resume = artifacts::stall_spool_cleanup();
+        let mut closing = Box::pin(reader.close());
+        assert!(futures_util::poll!(&mut closing).is_pending());
+        assert!(path.exists());
+        resume.await;
+        closing.await.unwrap();
         assert!(!path.exists());
         assert_eq!(incomplete(&data), 0);
         drop(participant);
@@ -739,8 +744,7 @@ async fn faults(pg: bool) {
         assert_eq!(fixture.observer.count("SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND state='idle in transaction'").await, 0);
     }
 
-    // A completed temporary spool left unread in the reply channel is dropped
-    // and cleaned up automatically when the pending future is dropped.
+    // Dropping an unread spool reply queues cleanup without waiting for it.
     let mut prepared = participant
         .prepare(
             context(ServicePurpose::Backup),
@@ -763,7 +767,12 @@ async fn faults(pg: bool) {
         );
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
+    let resume = artifacts::stall_spool_cleanup();
     drop(spool);
+    // Recovery must not claim the files while the close worker is still busy.
+    drop(artifacts::Artifacts::open(&data, || Ok(())).unwrap());
+    assert_eq!(incomplete(&data), 2);
+    resume.await;
     snapshot.close().await.unwrap();
     drop(prepared);
     hold.release().await.unwrap();

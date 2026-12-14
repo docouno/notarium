@@ -2849,8 +2849,7 @@ impl EngineAuthContext {
         Ok(())
     }
 
-    /// Exhaustive positive allowlist for Space-level content jobs (`Export`,
-    /// `Import`, `Backup`, `Restore`, `Reindex`, `Reembed`): only an interactive
+    /// Exhaustive positive allowlist for Space-level content jobs. Only an interactive
     /// `DirectHuman` (never `Pat`, `OAuth`, `Keeper`, `AgentRun`, `SearchIndexing`,
     /// `InAppProvider`, `proposal_read`, or `inactive_management_space`) may read
     /// or mutate Space-level content jobs.
@@ -2935,11 +2934,10 @@ impl EngineAuthContext {
         self.check_chat_read(space, None, false)
     }
 
-    /// Authorizes creating or cancelling a Space-level content job using an
-    /// exhaustive positive allowlist: only an interactive `DirectHuman` with
-    /// whole-Space corpus write authority (`DocClass::UserDoc`, unpinned) may
-    /// mutate Space jobs; `Backup`/`Restore` require `SpaceRole::Owner`;
-    /// encrypted `Export` requires `DocClass::EncryptedNote` read access.
+    /// Only an interactive `DirectHuman` with unpinned `DocClass::UserDoc` write
+    /// access may create or cancel Space jobs. Encrypted exports also require
+    /// `DocClass::EncryptedNote` read access. Backup and restore use separate
+    /// installation maintenance authority, even for a Space owner.
     pub fn authorize_job_write(
         &self,
         space: &Space,
@@ -2965,9 +2963,7 @@ impl EngineAuthContext {
         if let Some(job_kind) = kind {
             match job_kind {
                 ContentJobKind::Backup | ContentJobKind::Restore { .. } => {
-                    if grant.role != SpaceRole::Owner {
-                        return Err(DomainError::AccessDenied);
-                    }
+                    return Err(DomainError::AccessDenied);
                 }
                 ContentJobKind::ExportSpace { .. } => {
                     if grant.read_classes != DocClass::all() {

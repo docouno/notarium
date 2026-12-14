@@ -666,7 +666,9 @@ fn rebind_links(
                 else {
                     continue;
                 };
-                if leaf_key.is_empty() {
+                // Folder IDs also arrive as NamePath. Check the full token
+                // so a path to a note named after a folder ID still resolves.
+                if leaf_key.is_empty() || FolderId::parse_v1(&link.raw).is_ok() {
                     continue;
                 }
                 let Some(id) = resolve_link(tx, &parent, absolute, &directory, &leaf_key)? else {
@@ -963,12 +965,19 @@ mod tests {
             .unwrap();
         let source = storage
             .stage_source(
-                &scope,
                 bytes.as_slice(),
                 limits.compressed_bytes,
                 &request,
                 io,
-                |_, _| async { Ok(()) },
+                |layout| {
+                    storage.seal(
+                        &scope,
+                        notarium_canonical::peers::archive_import::ArchiveObjectKind::Source,
+                        layout,
+                        io,
+                        None,
+                    )
+                },
             )
             .await
             .unwrap();
@@ -1352,10 +1361,13 @@ mod tests {
         let scratch = Scratch::new();
         let plan = scratch.0.join("plan.sqlite");
         let external = NoteId::from_bytes([31; 16]);
+        let folder = FolderId::from_bytes([32; 16]);
+        let filename = format!("P/{folder}.md");
         let links = format!(
             "[[Guide]] [[./Guide.MD]] [[/P/Launch]] [[Architecture]] [[Other]] \
              [[../Q/Guide]] [[Global]] [[Topic]] [[Autumn]] [[Piano]] \
-             [[./Autumn]] [[../Q/Architecture]] [[{external}]]"
+             [[./Autumn]] [[../Q/Architecture]] [[{external}]] \
+             [[{folder}]] [[ {folder} |Folder]] [[./{folder}.md]]"
         );
         prepare(
             zip(&[
@@ -1374,6 +1386,7 @@ mod tests {
                 ),
                 ("Q/Piano.md", "# Title\n"),
                 (&format!("P/{external}.md"), "# Not the external target\n"),
+                (&filename, "# Named after a folder\n"),
             ]),
             &plan,
         )
@@ -1391,6 +1404,7 @@ mod tests {
         let guide = id("Q/Guide.md");
         let c = id("Q/C.md");
         let piano = id("Q/Piano.md");
+        let named = id(&filename);
         let carrier: String = db
             .query_row(
                 "SELECT carrier FROM entries WHERE path='P/Start.md'",
@@ -1403,7 +1417,8 @@ mod tests {
             format!(
                 "[[{a}]] [[{a}]] [[{a}]] [[{b}]] [[{other}]] \
                  [[{guide}]] [[{guide}]] [[{c}]] [[{a}]] [[{piano}]] \
-                 [[./Autumn]] [[../Q/Architecture]] [[{external}]]"
+                 [[./Autumn]] [[../Q/Architecture]] [[{external}]] \
+                 [[{folder}]] [[ {folder} |Folder]] [[{named}]]"
             )
         );
     }

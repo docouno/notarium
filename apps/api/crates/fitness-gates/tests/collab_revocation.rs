@@ -1517,8 +1517,23 @@ async fn restored_room_replays_valid_yrs_wal_after_checkpoint() {
         },
         options,
     )
-    .await
-    .unwrap();
+    .await;
+    if !cfg!(any(
+        target_os = "linux",
+        target_os = "android",
+        target_vendor = "apple",
+        target_os = "redox"
+    )) {
+        assert!(matches!(restored,
+            Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+                if diagnostic.reason == notarium_core::error::ValidationReason::UnsupportedContainer
+        ));
+        assert!(!target.root().exists());
+        runtime.shutdown().await.unwrap();
+        control.close().await;
+        return;
+    }
+    let restored = restored.unwrap();
     let (restored_store, restored_runtime) =
         CanonicalRuntime::open(CanonicalConfig::local_default(install, target))
             .await

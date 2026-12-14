@@ -112,9 +112,9 @@ ZIP import and export, and CAS quarantine. See
 `notarium-http` owns code-first OpenAPI 3.1 declarations, emitted into
 `packages/api-contract`. Starter TypeScript interfaces are consumed through that
 package. Because `notarium-http` cannot directly depend on `notarium-jobs`,
-streaming archive upload and download HTTP routes define narrow transport traits
-in `notarium-http` and `notarium-bin` wires `ArchiveJobs` into those traits at
-composition time. Product SDK generation and transport APIs come later.
+the planned streaming upload and download routes will define narrow transport
+traits in `notarium-http`. The composition root in `notarium-bin` will connect
+them to `ArchiveJobs`. These routes and product SDK generation are pending.
 
 The shared React client has no Electron privileges. Main/preload/renderer belong
 to one desktop app, which packages the Rust sidecar as an external resource.

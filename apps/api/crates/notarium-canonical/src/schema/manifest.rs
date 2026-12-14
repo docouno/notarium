@@ -861,6 +861,7 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
             col("state", Text, false),
             col("created_at_ms", Int, false),
             col("object_namespace", Bytes, false),
+            col("put_until_ms", Int, true),
             col("source_deadline_ms", Int, true),
             col("source_owner", Text, true),
             col("source_object", Bytes, true),

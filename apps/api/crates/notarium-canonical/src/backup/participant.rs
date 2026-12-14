@@ -468,15 +468,16 @@ struct TemporaryArtifact(Option<ArtifactLease>);
 
 impl TemporaryBackupOwner for TemporaryArtifact {
     fn close(mut self: Box<Self>) -> PortFuture<'static, ()> {
-        let lease = self.0.take();
-        Box::pin(async move { ArtifactLease::discard(lease).await })
+        Box::pin(async move { ArtifactLease::discard(self.0.take()).await })
     }
 }
 
 impl Drop for TemporaryArtifact {
     fn drop(&mut self) {
         if let Some(lease) = self.0.take() {
-            let _ = lease.remove();
+            // Preparation already started this pool. The queued task keeps the
+            // marker locked even if the caller's runtime is going away.
+            let _ = pool::spawn_io("discard_backup_stage", move || lease.remove());
         }
     }
 }

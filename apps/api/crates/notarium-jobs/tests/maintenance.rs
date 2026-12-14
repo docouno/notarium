@@ -15,7 +15,7 @@ use notarium_canonical::{
 use notarium_control::{
     backup::{BackupConfig, ControlBackup},
     keyring::{FreshLocalInitializer, Keyring, KeyringLocation},
-    store::ControlStore,
+    store::{ControlStore, TargetRecord},
 };
 use notarium_core::{
     auth::{EngineAuthContext, SpaceGrant, SpaceKind, SpaceRole, VerifiedHuman},
@@ -52,6 +52,13 @@ mod rank_history;
 mod revision_integrity;
 #[path = "maintenance/source_isolation.rs"]
 mod source_isolation;
+
+const LOCAL_RESTORE_SUPPORTED: bool = cfg!(any(
+    target_os = "linux",
+    target_os = "android",
+    target_vendor = "apple",
+    target_os = "redox"
+));
 
 struct Scratch(PathBuf);
 
@@ -782,17 +789,12 @@ fn invalid_receipts(original: &str) -> [(String, notarium_core::error::Validatio
     ]
 }
 
-async fn local_backup_fixture(
+async fn local_control_fixture(
     root: &DataRoot,
-) -> (
-    InstallationId,
-    ControlStore,
-    ControlBackup,
-    CanonicalStore,
-    CanonicalRuntime,
-) {
+    installation: &InstallationId,
+    rows: &[TargetRecord],
+) -> (ControlStore, ControlBackup) {
     fs::create_dir_all(root.root().join("v1")).unwrap();
-    let installation = InstallationId::from_bytes([2; 16]);
     let control = ControlStore::sqlite(root).await.unwrap();
     let empty = EmptyRootAuthorization::from_classification(
         installation.clone(),
@@ -805,6 +807,12 @@ async fn local_backup_fixture(
     let keyring = FreshLocalInitializer::initialize(control.clone(), root.clone(), empty, budget())
         .await
         .unwrap();
+    if !rows.is_empty() {
+        control
+            .import_target_batch(authority(ServicePurpose::Restore), rows)
+            .await
+            .unwrap();
+    }
     rusqlite::Connection::open(root.control())
         .unwrap()
         .execute("UPDATE v1_storage_epoch SET state='ready'", [])
@@ -816,6 +824,20 @@ async fn local_backup_fixture(
         BackupConfig::default(),
     )
     .unwrap();
+    (control, binding)
+}
+
+async fn local_backup_fixture(
+    root: &DataRoot,
+) -> (
+    InstallationId,
+    ControlStore,
+    ControlBackup,
+    CanonicalStore,
+    CanonicalRuntime,
+) {
+    let installation = InstallationId::from_bytes([2; 16]);
+    let (control, binding) = local_control_fixture(root, &installation, &[]).await;
     let (canonical, runtime) = CanonicalRuntime::open(CanonicalConfig::local_default(
         installation.clone(),
         root.clone(),
@@ -1225,8 +1247,17 @@ async fn sqlite_archive_verification_restore_and_rejection() {
             },
             sqlite_backup_options(),
         )
-        .await
-        .unwrap();
+        .await;
+        #[cfg(unix)]
+        if let Some(initial) = initial {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(fs::metadata(restored.root()).unwrap().ino(), initial);
+        }
+        if !LOCAL_RESTORE_SUPPORTED {
+            assert_unsupported_local_restore(result, &restored, existing);
+            return;
+        }
+        let result = result.unwrap();
         assert_ne!(result.histories[0].scope.incarnation, scope.incarnation);
         assert_eq!(result.histories[0].scope.space_id, scope.space_id);
         assert!(!restored.restore_guard().exists());
@@ -1237,11 +1268,6 @@ async fn sqlite_archive_verification_restore_and_rejection() {
                 .to_string_lossy()
                 .starts_with(".notarium-restore-generation-")
         }));
-        #[cfg(unix)]
-        if let Some(initial) = initial {
-            use std::os::unix::fs::MetadataExt;
-            assert_eq!(fs::metadata(restored.root()).unwrap().ino(), initial);
-        }
         // A ready restore must carry the SQLite/CAS pairing before the first
         // external open. The catalog determines each physical publication path.
         let db = rusqlite::Connection::open(restored.canonical()).unwrap();
@@ -1396,13 +1422,22 @@ async fn sqlite_archive_verification_restore_and_rejection() {
         },
     ))
     .await;
+    let paired = DataRoot::new(scratch.0.join("paired"));
+    let (paired_store, paired_backup) =
+        local_control_fixture(&paired, &installation, &[paired_load::admin()]).await;
     Box::pin(paired_load::capture_under_load(
-        &canonical, &control, &binding, &root, &scope, &owner, None, "sqlite",
+        CanonicalConfig::local_default(installation.clone(), paired.clone()),
+        paired_store,
+        paired_backup,
+        &paired,
     ))
     .await;
     drop(binding);
     control.close().await;
     runtime.shutdown().await.unwrap();
+    if !LOCAL_RESTORE_SUPPORTED {
+        return;
+    }
     let restored = DataRoot::new(scratch.0.join("absent"));
     for (database, cas) in [(&root, &restored), (&restored, &root)] {
         let marker = cas.root().join("blobs/.pairing.json");
@@ -1465,6 +1500,23 @@ async fn sqlite_archive_verification_restore_and_rejection() {
         assert_eq!(bytes, body.as_bytes());
         drop(store);
         runtime.shutdown().await.unwrap();
+    }
+}
+
+fn assert_unsupported_local_restore(
+    result: Result<notarium_jobs::RestoreReport, notarium_core::error::PortError>,
+    root: &DataRoot,
+    existing: bool,
+) {
+    assert!(matches!(
+        result,
+        Err(notarium_core::error::PortError::Domain(notarium_core::DomainError::ValidationFailed { diagnostic }))
+            if diagnostic.reason == notarium_core::error::ValidationReason::UnsupportedContainer
+    ));
+    if existing {
+        assert_eq!(fs::read_dir(root.root()).unwrap().count(), 0);
+    } else {
+        assert!(!root.root().try_exists().unwrap());
     }
 }
 
@@ -1950,8 +2002,14 @@ async fn large_checkpoint_round_trip(
         target.clone(),
         options,
     )
-    .await
-    .unwrap();
+    .await;
+    if let RestoreTarget::Local { root, .. } = &target
+        && !LOCAL_RESTORE_SUPPORTED
+    {
+        assert_unsupported_local_restore(restored, root, false);
+        return;
+    }
+    let restored = restored.unwrap();
     let config = restored_config(restored.installation, target);
     let (cold, runtime) = CanonicalRuntime::open(config).await.unwrap();
     let history = restored
@@ -2131,10 +2189,57 @@ fn cloud_config(
     }
 }
 
+async fn cloud_control_fixture(
+    root: &DataRoot,
+    installation: &InstallationId,
+    source_options: sqlx::postgres::PgConnectOptions,
+    key: TargetRecord,
+    rows: &[TargetRecord],
+) -> (ControlStore, ControlBackup, sqlx::PgConnection) {
+    use notarium_control::store::PostgresConfig;
+    use sqlx::{Connection, PgConnection};
+
+    let control =
+        ControlStore::postgres(PostgresConfig::from_connect_options(source_options.clone()))
+            .await
+            .unwrap();
+    let mut records = vec![
+        TargetRecord::V1StorageEpoch {
+            singleton: 1,
+            epoch_version: 1,
+            state: "migrating".into(),
+            installation_id: installation.to_string(),
+            receipt_sha256: None,
+            receipt_json: None,
+        },
+        key,
+    ];
+    records.extend_from_slice(rows);
+    control
+        .import_target_batch(authority(ServicePurpose::Restore), &records)
+        .await
+        .unwrap();
+    let mut src_sql = PgConnection::connect_with(&source_options).await.unwrap();
+    sqlx::query("UPDATE v1_control.v1_storage_epoch SET state='ready'")
+        .execute(&mut src_sql)
+        .await
+        .unwrap();
+    let keys = Keyring::open(
+        control.clone(),
+        KeyringLocation::External(root.keyring()),
+        budget(),
+    )
+    .await
+    .unwrap();
+    let adapter =
+        ControlBackup::new(control.clone(), keys, root.clone(), BackupConfig::default()).unwrap();
+    (control, adapter, src_sql)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cloud_archive_verification_and_restore_to_an_independent_namespace() {
     use notarium_canonical::{blobs::s3::admin_ensure_bucket, build_pg_connect_options};
-    use notarium_control::store::{PostgresConfig, TargetRecord};
+    use notarium_control::store::PostgresConfig;
     use notarium_jobs::CloudRestoreTarget;
     use sqlx::{Connection, PgConnection, Postgres, QueryBuilder};
 
@@ -2193,6 +2298,8 @@ async fn cloud_archive_verification_and_restore_to_an_independent_namespace() {
     source.database = codec::new_prefixed_hex_id("jobs_src_").unwrap();
     target.database = codec::new_prefixed_hex_id("jobs_dst_").unwrap();
     competing.database = codec::new_prefixed_hex_id("jobs_compete_").unwrap();
+    let mut paired = target.clone();
+    paired.database = codec::new_prefixed_hex_id("jobs_paired_").unwrap();
     let mut checkpoint_target = target.clone();
     checkpoint_target.database = codec::new_prefixed_hex_id("jobs_checkpoint_").unwrap();
     let mut ability_target = target.clone();
@@ -2203,6 +2310,7 @@ async fn cloud_archive_verification_and_restore_to_an_independent_namespace() {
     receipt_target.database = codec::new_prefixed_hex_id("jobs_receipts_").unwrap();
     for database in [
         &source.database,
+        &paired.database,
         &checkpoint_target.database,
         &target.database,
         &competing.database,
@@ -2224,41 +2332,8 @@ async fn cloud_archive_verification_and_restore_to_an_independent_namespace() {
         .await
         .unwrap();
     let source_options = build_pg_connect_options(&source);
-    let control =
-        ControlStore::postgres(PostgresConfig::from_connect_options(source_options.clone()))
-            .await
-            .unwrap();
-    control
-        .import_target_batch(
-            authority(ServicePurpose::Restore),
-            &[
-                TargetRecord::V1StorageEpoch {
-                    singleton: 1,
-                    epoch_version: 1,
-                    state: "migrating".into(),
-                    installation_id: installation.to_string(),
-                    receipt_sha256: None,
-                    receipt_json: None,
-                },
-                key,
-            ],
-        )
-        .await
-        .unwrap();
-    let mut src_sql = PgConnection::connect_with(&source_options).await.unwrap();
-    sqlx::query("UPDATE v1_control.v1_storage_epoch SET state='ready'")
-        .execute(&mut src_sql)
-        .await
-        .unwrap();
-    let keys = Keyring::open(
-        control.clone(),
-        KeyringLocation::External(root.keyring()),
-        budget(),
-    )
-    .await
-    .unwrap();
-    let adapter =
-        ControlBackup::new(control.clone(), keys, root.clone(), BackupConfig::default()).unwrap();
+    let (control, adapter, mut src_sql) =
+        cloud_control_fixture(&root, &installation, source_options, key.clone(), &[]).await;
     let (store, runtime) = CanonicalRuntime::open(cloud_config(
         installation.clone(),
         source.clone(),
@@ -2685,15 +2760,24 @@ async fn cloud_archive_verification_and_restore_to_an_independent_namespace() {
         &scratch.0,
     ))
     .await;
-    Box::pin(paired_load::capture_under_load(
-        &store,
-        &control,
-        &adapter,
+    let (paired_store, paired_backup, paired_sql) = cloud_control_fixture(
         &root,
-        &scope,
-        &owner,
-        Some(PrincipalId::from_bytes([90; 16])),
-        "postgres",
+        &installation,
+        build_pg_connect_options(&paired),
+        key,
+        &[paired_load::admin()],
+    )
+    .await;
+    paired_sql.close().await.unwrap();
+    Box::pin(paired_load::capture_under_load(
+        cloud_config(
+            installation.clone(),
+            paired.clone(),
+            fixture.s3("paired-content", bucket.clone()),
+        ),
+        paired_store,
+        paired_backup,
+        &root,
     ))
     .await;
     drop(adapter);
@@ -2702,6 +2786,7 @@ async fn cloud_archive_verification_and_restore_to_an_independent_namespace() {
     src_sql.close().await.unwrap();
     for database in [
         &source.database,
+        &paired.database,
         &checkpoint_target.database,
         &target.database,
         &competing.database,

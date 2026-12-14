@@ -33,7 +33,7 @@ pub struct ArchiveUploadCleanupPage {
 }
 
 const UPLOAD_CLEANUP_PAGE: usize = 16;
-const UPLOAD_CAN_RETIRE: &str = "a.state='retiring'
+const UPLOAD_ABANDONED: &str = "a.state='retiring'
     OR (a.source_deadline_ms<=$1 AND NOT EXISTS (
         SELECT 1 FROM archive_import_sources r
         WHERE r.space_id=a.space_id AND r.artifact_id=a.artifact_id))
@@ -120,7 +120,7 @@ impl AbandonedArchiveUpload {
         }
         Ok(Self {
             scope,
-            id: ArtifactId::parse(&cursor.artifact)?,
+            id: ArtifactId::parse_v1(&cursor.artifact)?,
             kind,
             bytes,
             namespace,
@@ -203,7 +203,7 @@ impl CanonicalStore {
                 let space = lock_peer_space(tx, &inner, &scope).await?;
                 super::authorize_job_write_on_space(&auth, &space.space, None)?;
                 let now = job_clock_ms(tx).await?;
-                const READY: &str = "UPDATE archive_uploads SET state='pinned', source_deadline_ms=$5, source_object=$6
+                const READY: &str = "UPDATE archive_uploads SET state='pinned', put_until_ms=NULL, source_deadline_ms=$5, source_object=$6
                     WHERE space_id=$1 AND artifact_id=$2 AND history_incarnation=$3 AND object_kind='input'
                     AND state='pending' AND source_deadline_ms>$4 AND object_namespace=$7
                     AND object_bytes=$8 AND source_owner=$9";
@@ -244,7 +244,7 @@ impl CanonicalStore {
         if !(1..=MAX_BYTES).contains(&bytes) {
             return Err(invalid(ValidationReason::InvalidLimit));
         }
-        let kind = kind_name(&kind)?;
+        let kind = kind_name(&kind);
         let scope = ctx.scope().clone();
         let auth = ctx.auth().clone();
         let inner = self.inner.clone();
@@ -280,6 +280,69 @@ impl CanonicalStore {
         }).await
     }
 
+    /// Protect one conditional PUT and its possible confirmation GET.
+    /// Admission and cleanup serialize on the same row. The caller starts
+    /// its two-request timer before admission, and retirement leaves another
+    /// request interval for a lost reply. No SQL lock spans network I/O.
+    pub async fn admit_archive_put(
+        &self,
+        budget: &CallBudget,
+        object: &ArchiveObject,
+        timeout: std::time::Duration,
+    ) -> Result<(), PortError> {
+        let window = i64::try_from(timeout.saturating_mul(3).as_nanos().div_ceil(1_000_000))
+            .map_err(|_| invalid(ValidationReason::InvalidLimit))?;
+        if window == 0 || object.installation != *self.installation_id() {
+            return Err(invalid(ValidationReason::InvalidAuthority));
+        }
+        let deadline = CommandDeadline::start(budget, "admit_archive_put");
+        let scope = object.scope.clone();
+        let id = object.id.clone();
+        let namespace = object.namespace;
+        let kind = kind_name(&object.kind);
+        let bytes =
+            i64::try_from(object.bytes).map_err(|_| invalid(ValidationReason::InvalidLimit))?;
+        self.with_standalone_command(
+            scope.space_id.clone(),
+            Some((budget, deadline)),
+            Ok,
+            move |tx| {
+                Box::pin(async move {
+                    let now = job_clock_ms(tx).await?;
+                    let until = now
+                        .checked_add(window)
+                        .ok_or_else(|| invalid(ValidationReason::InvalidTimestamp))?;
+                    let sql = format!(
+                        "UPDATE archive_uploads AS a SET put_until_ms=$2
+                     WHERE space_id=$3 AND artifact_id=$4 AND history_incarnation=$5
+                       AND object_namespace=$6 AND object_kind=$7 AND object_bytes=$8
+                       AND state='pending' AND ({UPLOAD_ABANDONED}) IS NOT TRUE"
+                    );
+                    let changed = on_backend!(tx, |conn| {
+                        sqlx::query(sqlx::AssertSqlSafe(sql))
+                            .bind(now)
+                            .bind(until)
+                            .bind(scope.space_id.as_str())
+                            .bind(id.as_str())
+                            .bind(scope.incarnation.as_bytes().as_slice())
+                            .bind(namespace.as_bytes().as_slice())
+                            .bind(kind)
+                            .bind(bytes)
+                            .execute(&mut **conn)
+                            .await
+                            .map(|result| result.rows_affected())
+                    })
+                    .map_err(sql_error)?;
+                    if changed != 1 {
+                        return Err(invalid(ValidationReason::InvalidAuthority));
+                    }
+                    Ok(())
+                })
+            },
+        )
+        .await
+    }
+
     /// Visit a bounded storage page. Take the writer only when that page has
     /// an eligible generation, and recheck those exact keys before marking it.
     pub async fn take_abandoned_archive_uploads(
@@ -308,7 +371,7 @@ impl CanonicalStore {
                         "created_at_ms<=$7"
                     };
                     let scan = format!(
-                        "SELECT created_at_ms,space_id,artifact_id,({UPLOAD_CAN_RETIRE}) IS TRUE,
+                        "SELECT created_at_ms,space_id,artifact_id,((a.put_until_ms IS NULL OR a.put_until_ms<=$1) AND ({UPLOAD_ABANDONED})) IS TRUE,
                                 history_incarnation,object_kind,object_bytes
                          FROM (SELECT * FROM archive_uploads WHERE object_namespace=$2
                                AND (created_at_ms,space_id,artifact_id)>($3,$4,$5) AND {upper}
@@ -409,7 +472,7 @@ impl CanonicalStore {
                         "UPDATE archive_uploads AS a SET state='retiring'
                      WHERE object_namespace=$2 AND space_id=$3 AND artifact_id=$4
                        AND history_incarnation=$5 AND object_kind=$6 AND object_bytes=$7
-                       AND ({UPLOAD_CAN_RETIRE})"
+                       AND ((a.put_until_ms IS NULL OR a.put_until_ms<=$1) AND ({UPLOAD_ABANDONED}))"
                     );
                     let mut uploads = Vec::new();
                     for (kind, upload) in eligible {
@@ -450,10 +513,7 @@ impl CanonicalStore {
         let deadline = CommandDeadline::start(budget, "finish_archive_storage_cleanup");
         self.with_standalone_command(upload.scope.space_id.clone(), Some((budget, deadline)), Ok, move |tx| {
             Box::pin(async move {
-                let kind = match &upload.kind {
-                    ArchiveObjectKind::Source => "input",
-                    other => kind_name(other)?,
-                };
+                let kind = kind_name(&upload.kind);
                 const DELETE: &str = "DELETE FROM archive_uploads
                     WHERE space_id=$1 AND artifact_id=$2 AND history_incarnation=$3
                     AND object_namespace=$4 AND object_kind=$5 AND object_bytes=$6 AND state='retiring'";
@@ -522,11 +582,14 @@ pub(super) async fn consume_archive_upload_tx(
     job: &notarium_core::ids::JobId,
     lease: notarium_core::ids::LeaseEpoch,
 ) -> Result<(), PortError> {
-    let kind = kind_name(&object.kind)?;
+    if object.kind == ArchiveObjectKind::Source {
+        return Err(invalid(ValidationReason::InvalidAuthority));
+    }
+    let kind = kind_name(&object.kind);
     const PREDICATE: &str = " WHERE space_id=$1 AND artifact_id=$2 AND job_id=$3 AND history_incarnation=$4
                         AND lease_epoch=$5 AND object_kind=$6 AND object_bytes=$7 AND object_namespace=$8 AND state='pending'";
     let mutation = if object.kind == ArchiveObjectKind::ImportPlan {
-        "UPDATE archive_uploads SET state='pinned'"
+        "UPDATE archive_uploads SET state='pinned', put_until_ms=NULL"
     } else {
         "DELETE FROM archive_uploads"
     };
@@ -553,11 +616,11 @@ pub(super) async fn consume_archive_upload_tx(
     }
 }
 
-fn kind_name(kind: &ArchiveObjectKind) -> Result<&'static str, PortError> {
+fn kind_name(kind: &ArchiveObjectKind) -> &'static str {
     match kind {
-        ArchiveObjectKind::ImportPlan => Ok("plan"),
-        ArchiveObjectKind::Export => Ok("export"),
-        ArchiveObjectKind::Source => Err(invalid(ValidationReason::InvalidAuthority)),
+        ArchiveObjectKind::ImportPlan => "plan",
+        ArchiveObjectKind::Export => "export",
+        ArchiveObjectKind::Source => "input",
     }
 }
 

@@ -448,15 +448,18 @@ pub struct ArchiveScopePage {
 }
 
 impl CanonicalStore {
-    /// The next bounded page of visited Spaces, with currently runnable scopes.
+    /// Visit Spaces in database order over the interval `(after, through]`.
+    /// Ineligible Spaces count toward the page limit but have no runnable scope.
     pub async fn archive_job_scopes(
         &self,
         budget: &CallBudget,
         class: ArchiveJobClass,
         after: Option<&SpaceId>,
+        through: Option<&SpaceId>,
         limit: PageLimit,
     ) -> Result<ArchiveScopePage, PortError> {
         let after = after.map_or("", SpaceId::as_str).to_owned();
+        let through = through.map(|space| space.as_str().to_owned());
         self.with_read_tx_budget(Some(budget), |tx| {
             Box::pin(async move {
                 let now = job_clock_ms(tx).await?;
@@ -467,12 +470,14 @@ impl CanonicalStore {
                             .bind(i64::from(limit.get()))
                             .bind(class.as_db())
                             .bind(now)
+                            .bind(through.as_deref())
                             .fetch_all(&mut **conn)
                             .await
                     })
                     .map_err(|err| crate::runtime::pg_read_error("archive_job_scopes", err))?;
                 let next = if rows.len() == usize::from(limit.get()) {
                     rows.last()
+                        .filter(|(space, _)| Some(space) != through.as_ref())
                         .map(|(space, _)| SpaceId::parse(space))
                         .transpose()?
                 } else {

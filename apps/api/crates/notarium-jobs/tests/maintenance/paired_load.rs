@@ -4,7 +4,7 @@ use std::{
     collections::BTreeSet,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicUsize, Ordering},
     },
 };
 
@@ -47,15 +47,58 @@ pub(super) fn check_rated_volume(path: &Path) {
     );
 }
 
-#[allow(clippy::too_many_arguments)]
+fn admin_id() -> PrincipalId {
+    PrincipalId::from_bytes([94; 16])
+}
+
+// A Control-only account keeps the benchmark independent of the Personal
+// and Instance spaces that a full installation bootstrap would also create.
+pub(super) fn admin() -> TargetRecord {
+    TargetRecord::Users {
+        user_id: admin_id().to_string(),
+        username: "paired-load-admin".into(),
+        email: None,
+        display_name: "Paired Load Admin".into(),
+        password_hash: None,
+        is_admin: 1,
+        disabled_at: None,
+        personal_space_id: None,
+        revision: 0,
+        metadata_revision: 0,
+        auth_version: 0,
+        created_at: 0,
+    }
+}
+
 pub(super) async fn capture_under_load(
+    config: CanonicalConfig,
+    control_store: ControlStore,
+    control: ControlBackup,
+    data: &DataRoot,
+) {
+    use notarium_canonical::SqlBackendConfig;
+    let backend = match &config.sql {
+        SqlBackendConfig::Sqlite { .. } => "sqlite",
+        SqlBackendConfig::Postgres { .. } => "postgres",
+    };
+    let (canonical, runtime) = CanonicalRuntime::open(config).await.unwrap();
+    Box::pin(measure(&canonical, &control_store, &control, data, backend)).await;
+    drop(control);
+    control_store.close().await;
+    runtime.shutdown().await.unwrap();
+}
+
+// Each measured capture increments the counter on entry and exit. A write
+// overlaps if it started during a capture or crossed either boundary.
+fn overlap(before: usize, after: usize) -> u64 {
+    u64::from(before & 1 == 1 || before != after)
+}
+
+async fn measure(
     canonical: &CanonicalStore,
     control_store: &ControlStore,
     control: &ControlBackup,
     data: &DataRoot,
-    scope: &HistoryScope,
-    owner: &PrincipalId,
-    control_admin: Option<PrincipalId>,
     backend: &'static str,
 ) {
     use notarium_control::{
@@ -73,21 +116,20 @@ pub(super) async fn capture_under_load(
         });
     let tier = std::env::var("NOTARIUM_ARCHIVE_BENCH_TIER").unwrap_or_else(|_| "unrated".into());
     assert!(matches!(tier.as_str(), "high" | "medium" | "unrated"));
+    if tier != "unrated" {
+        assert_eq!(
+            configured,
+            Some(1000),
+            "rated profiles require NOTARIUM_PAIRED_ARCHIVE_CAPTURES=1000"
+        );
+    }
     let (captures, space_counts): (usize, &[usize]) = match configured {
-        Some(count) => {
-            if tier != "unrated" {
-                assert_eq!(count, 1000);
-            }
-            (count, &[1, 64])
-        }
-        // Always run a fast 3-capture paired-load smoke check in default test
-        // runs to prove concurrent Control + Canonical writes overlap backups.
+        Some(count) => (count, &[1, 64]),
+        // Always run the single-Space smoke test in ordinary test runs.
         None => (3, &[1]),
     };
 
-    let admin_id = control_admin
-        .clone()
-        .unwrap_or_else(|| PrincipalId::from_bytes([94; 16]));
+    let admin_id = admin_id();
     let control_service = Arc::new(
         ControlService::open(
             control_store.clone(),
@@ -107,28 +149,6 @@ pub(super) async fn capture_under_load(
         .await
         .unwrap(),
     );
-    if control_admin.is_none() {
-        control_service
-            .bootstrap(
-                EmptyRootAuthorization::from_classification(
-                    canonical.installation_id().clone(),
-                    EpochClassification {
-                        state: StorageEpochState::EmptyRoot,
-                        reason: EpochReason::ConfirmedEmpty,
-                    },
-                )
-                .unwrap(),
-                budget(),
-                BootstrapAccount {
-                    username: "paired-load-admin".into(),
-                    email: None,
-                    display_name: "Paired Load Admin".into(),
-                    password: None,
-                },
-            )
-            .await
-            .unwrap();
-    }
     let admin_auth = control_service
         .trusted_none(
             PerimeterAttestation::attest_checked().with_human_management(),
@@ -152,54 +172,48 @@ pub(super) async fn capture_under_load(
     let existing_control = artifact_files(&control_spools);
     let existing_canonical = BTreeSet::new();
 
-    let mut targets = vec![write_target(canonical, scope.clone(), owner).await];
+    let mut targets = Vec::new();
     let mut under_limit = true;
     for &spaces in space_counts {
-        if spaces > targets.len() {
-            for ordinal in targets.len()..spaces {
-                let space = canonical
-                    .create_space(CreateSpaceSpec {
-                        space_id: SpaceId::from_bytes(codec::ordered_id_16().unwrap()),
-                        incarnation: HistoryIncarnation::from_bytes(
-                            codec::ordered_id_16().unwrap(),
-                        ),
-                        root_folder_id: FolderId::from_bytes(codec::ordered_id_16().unwrap()),
-                        slug: format!("paired-load-{ordinal}"),
-                        kind: SpaceKind::Shared,
-                        owner: owner.clone(),
-                        active_epoch: LeaseEpoch::new(1).unwrap(),
-                        initial_last_seq: SpaceSeq::ZERO,
-                        created_at: None,
-                    })
-                    .await
-                    .unwrap();
-                targets.push(write_target(canonical, space.scope, owner).await);
-            }
+        for ordinal in targets.len()..spaces {
+            let space = canonical
+                .create_space(CreateSpaceSpec {
+                    space_id: SpaceId::from_bytes(codec::ordered_id_16().unwrap()),
+                    incarnation: HistoryIncarnation::from_bytes(codec::ordered_id_16().unwrap()),
+                    root_folder_id: FolderId::from_bytes(codec::ordered_id_16().unwrap()),
+                    slug: format!("paired-load-{ordinal}"),
+                    kind: SpaceKind::Shared,
+                    owner: admin_id.clone(),
+                    active_epoch: LeaseEpoch::new(1).unwrap(),
+                    initial_last_seq: SpaceSeq::ZERO,
+                    created_at: None,
+                })
+                .await
+                .unwrap();
+            targets.push(write_target(canonical, space.scope, &admin_id).await);
         }
 
-        let stop = Arc::new(AtomicBool::new(false));
-        let in_capture = Arc::new(AtomicBool::new(false));
-        let control_total = Arc::new(AtomicU64::new(0));
-        let control_overlap = Arc::new(AtomicU64::new(0));
-        let canonical_total = Arc::new(AtomicU64::new(0));
-        let canonical_overlap = Arc::new(AtomicU64::new(0));
+        let boundaries = Arc::new(AtomicUsize::new(0));
+        // Each writer signals its first commit. Dropping the receiver stops
+        // the writer, including when a peer fails or a capture panics.
+        let (ctl_started, mut control_ready) = tokio::sync::watch::channel(false);
+        let (can_started, mut canonical_ready) = tokio::sync::watch::channel(false);
 
         // Continuous ControlStore transactional writer exercising Control's
         // write barrier and WAL commits concurrently with paired backups.
         let ctl_service = control_service.clone();
         let ctl_auth = admin_auth.clone();
         let ctl_admin = admin_id.clone();
-        let ctl_stop = stop.clone();
-        let ctl_in_capture = in_capture.clone();
-        let ctl_total = control_total.clone();
-        let ctl_overlap = control_overlap.clone();
+        let ctl_boundaries = boundaries.clone();
         let ctl_rev_in = account_rev;
         let ctl_settings_in = telemetry.clone();
         let control_task = tokio::spawn(async move {
+            let mut commits = 0u64;
+            let mut overlapping = 0u64;
             let mut rev = ctl_rev_in;
             let mut settings = ctl_settings_in;
-            while !ctl_stop.load(Ordering::Relaxed) {
-                let before = ctl_in_capture.load(Ordering::Acquire);
+            while !ctl_started.is_closed() {
+                let before = ctl_boundaries.load(Ordering::Acquire);
                 let next = TelemetrySettings {
                     detailed_enabled: !settings.detailed_enabled,
                     ..settings
@@ -222,28 +236,27 @@ pub(super) async fn capture_under_load(
                     .unwrap();
                 rev = committed.revision;
                 settings = committed.value;
-                ctl_total.fetch_add(1, Ordering::Relaxed);
-                if before || ctl_in_capture.load(Ordering::Acquire) {
-                    ctl_overlap.fetch_add(1, Ordering::Relaxed);
+                commits += 1;
+                overlapping += overlap(before, ctl_boundaries.load(Ordering::Acquire));
+                if commits == 1 {
+                    ctl_started.send(true).unwrap();
                 }
                 tokio::task::yield_now().await;
             }
-            (rev, settings)
+            (rev, settings, commits, overlapping)
         });
 
         // Continuous CanonicalStore foreground writer rotating note and chat
         // writes across all active Spaces for the entire capture series.
         let can_store = canonical.clone();
-        let can_owner = owner.clone();
-        let can_stop = stop.clone();
-        let can_in_capture = in_capture.clone();
-        let can_total = canonical_total.clone();
-        let can_overlap = canonical_overlap.clone();
+        let can_owner = admin_id.clone();
+        let can_boundaries = boundaries.clone();
         let mut can_targets = std::mem::take(&mut targets);
         let canonical_task = tokio::spawn(async move {
+            let mut overlapping = 0u64;
             let mut pair = 0usize;
-            while !can_stop.load(Ordering::Relaxed) {
-                let before = can_in_capture.load(Ordering::Acquire);
+            while !can_started.is_closed() {
+                let before = can_boundaries.load(Ordering::Acquire);
                 let index = pair % can_targets.len();
                 let target = &mut can_targets[index];
                 let scope = &target.scope;
@@ -267,34 +280,43 @@ pub(super) async fn capture_under_load(
                     )
                     .await
                     .unwrap();
+                let between = can_boundaries.load(Ordering::Acquire);
                 append_chat(&can_store, &can_owner, target, Vec::new()).await;
+                overlapping += overlap(before, between);
+                overlapping += overlap(between, can_boundaries.load(Ordering::Acquire));
                 pair += 1;
-                can_total.fetch_add(2, Ordering::Relaxed);
-                if before || can_in_capture.load(Ordering::Acquire) {
-                    can_overlap.fetch_add(2, Ordering::Relaxed);
+                if pair == 1 {
+                    can_started.send(true).unwrap();
                 }
                 tokio::task::yield_now().await;
             }
-            can_targets
+            (can_targets, pair as u64 * 2, overlapping)
         });
 
-        // Ensure both continuous writers are actively committing before the
-        // first capture begins so backup pauses never run in a quiet window.
-        while control_total.load(Ordering::Relaxed) == 0
-            || canonical_total.load(Ordering::Relaxed) == 0
-        {
-            tokio::task::yield_now().await;
-        }
+        tokio::time::timeout(Duration::from_secs(60), async {
+            tokio::try_join!(control_ready.changed(), canonical_ready.changed())
+        })
+        .await
+        .expect("writers must start within one minute")
+        .expect("both writers must commit before the first capture");
 
         let mut confirmed = Vec::with_capacity(captures);
         let mut drained = Vec::with_capacity(captures);
         let mut writer_wait = Vec::with_capacity(captures);
         let mut total = Vec::with_capacity(captures);
+        let mut last_backup = None;
         for iteration in 0..=captures {
+            assert!(!control_task.is_finished(), "Control writer stopped early");
+            assert!(
+                !canonical_task.is_finished(),
+                "Canonical writer stopped early"
+            );
             let path = data
                 .root()
                 .join(format!("{backend}-{spaces}-{iteration}.zip"));
-            in_capture.store(true, Ordering::Release);
+            if iteration > 0 {
+                boundaries.fetch_add(1, Ordering::Release);
+            }
             let started = std::time::Instant::now();
             let result = run_backup(
                 authority(ServicePurpose::Backup),
@@ -305,7 +327,9 @@ pub(super) async fn capture_under_load(
             )
             .await;
             let elapsed = started.elapsed();
-            in_capture.store(false, Ordering::Release);
+            if iteration > 0 {
+                boundaries.fetch_add(1, Ordering::Release);
+            }
             if let Err(err) = &result {
                 eprintln!("paired capture {iteration} of {backend}/{spaces} failed: {err:?}");
             }
@@ -316,21 +340,38 @@ pub(super) async fn capture_under_load(
                 writer_wait.push(backup.pause.writer_wait.as_nanos() as u64);
                 total.push(elapsed.as_nanos() as u64);
             }
-            fs::remove_file(path).unwrap();
+            if iteration == captures {
+                last_backup = Some(backup);
+            } else {
+                fs::remove_file(path).unwrap();
+            }
             assert_eq!(artifact_files(&control_spools), existing_control);
             assert_eq!(artifact_files(&canonical_spools), existing_canonical);
         }
 
-        stop.store(true, Ordering::Release);
-        let (next_rev, next_telemetry) = control_task.await.unwrap();
+        drop((control_ready, canonical_ready));
+        let ((next_rev, next_telemetry, ctl_commits, ctl_overlapping), canonical_result) =
+            tokio::try_join!(control_task, canonical_task).unwrap();
         account_rev = next_rev;
         telemetry = next_telemetry;
-        targets = canonical_task.await.unwrap();
+        let (next_targets, can_commits, can_overlapping) = canonical_result;
+        targets = next_targets;
 
-        let ctl_commits = control_total.load(Ordering::Relaxed);
-        let ctl_overlapping = control_overlap.load(Ordering::Relaxed);
-        let can_commits = canonical_total.load(Ordering::Relaxed);
-        let can_overlapping = canonical_overlap.load(Ordering::Relaxed);
+        // No writer changes the set of Spaces during a series. Check the last
+        // measured archive after stopping the load, outside all timed intervals.
+        let backup = last_backup.unwrap();
+        let report = Box::pin(run_fsck(
+            authority(ServicePurpose::Fsck),
+            FsckInput::Archive(open(&backup.path)),
+            &data.keyring(),
+            sqlite_backup_options(),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(report.archive_digest, Some(backup.digest));
+        assert_eq!(report.spaces, spaces);
+        fs::remove_file(backup.path).unwrap();
+
         assert!(
             ctl_overlapping > 0,
             "{backend}/{spaces}: Control writer must commit concurrently during paired captures (total={ctl_commits})"
@@ -352,7 +393,7 @@ pub(super) async fn capture_under_load(
             serde_json::json!({
                 "backend": backend,
                 "tier": tier,
-                "spaces": spaces,
+                "spaces": report.spaces,
                 "captures": captures,
                 "control_commits": ctl_commits,
                 "control_during_capture": ctl_overlapping,

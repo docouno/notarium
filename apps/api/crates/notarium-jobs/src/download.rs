@@ -211,12 +211,18 @@ impl ArchiveDownload {
         let mut handoff_budget = request.remaining()?;
         handoff_budget.cancellation = caller_cancel.clone();
         let revocation_cancel = self.revocation_cancel.clone();
-        let lease = std::sync::Arc::clone(&self.readers.lease);
         let delivered = data.len();
         self.jobs
             .store()
             .handoff_export_chunk(&handoff_budget, permit, move || {
-                check_revocation(lease.as_ref(), &revocation_cancel)?;
+                // Canonical checked the registration just before the ZIP
+                // expiry. Never wait on the registry again after that cut.
+                if revocation_cancel.is_cancelled() {
+                    return Err(notarium_canonical::codec::cancelled_not_committed(
+                        "archive_download",
+                        "reader registration ended",
+                    ));
+                }
                 request.check()?;
                 output(data)
             })

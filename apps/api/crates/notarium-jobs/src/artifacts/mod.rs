@@ -133,28 +133,22 @@ impl ArchiveStorage {
     ) -> Result<T, PortError> {
         let storage = self.clone();
         let scratch = io.run(move |_| storage.scratch()).await?;
-        Self::run_with_scratch(scratch, io, work).await
+        let result = work(scratch.clone()).await;
+        let _ = Self::remove_scratch(scratch, io).await;
+        result
     }
 
-    async fn run_with_scratch<T, F: Future<Output = Result<T, PortError>>>(
+    async fn remove_scratch(
         scratch: Arc<ScratchDirectory>,
         io: BlockingIo<'_>,
-        work: impl FnOnce(Arc<ScratchDirectory>) -> F,
-    ) -> Result<T, PortError> {
-        let result = work(scratch.clone()).await;
-        // Run cleanup under an uncancelled token while preserving blocking
-        // admission so cancelled/revoked operations remove scratch immediately.
-        let uncancelled = Cancellation::default();
-        let cleanup_io = io.with_cancellation(&uncancelled);
-        let _ = cleanup_io
-            .run(move |_| {
-                if let Some(scratch) = Arc::into_inner(scratch) {
-                    scratch.remove();
-                }
-                Ok(())
-            })
-            .await;
-        result
+    ) -> Result<(), PortError> {
+        io.run(move |_| {
+            if let Some(scratch) = Arc::into_inner(scratch) {
+                scratch.remove();
+            }
+            Ok(())
+        })
+        .await
     }
 
     fn cleanup<'a>(&'a self, cancellation: &'a Cancellation) -> BlockingIo<'a> {
@@ -168,14 +162,13 @@ impl ArchiveStorage {
             .await
     }
 
-    pub(crate) async fn stage_source<F: std::future::Future<Output = Result<(), PortError>>>(
+    pub(crate) async fn stage_source<F: Future<Output = Result<ArchiveObject, PortError>>>(
         &self,
-        scope: &HistoryScope,
         input: impl AsyncRead + Unpin,
         max_bytes: u64,
         request: &crate::request_deadline::RequestDeadline,
         io: BlockingIo<'_>,
-        reserve: impl FnOnce(ArtifactId, u64) -> F,
+        publish: impl FnOnce(UploadLayout) -> F,
     ) -> Result<ArchiveObject, PortError> {
         request.check()?;
         let io_cancel = io.cancellation();
@@ -198,7 +191,7 @@ impl ArchiveStorage {
                 }),
             )
             .await?;
-        Self::run_with_scratch(scratch, io, |scratch| async move {
+        let result = async {
             request
                 .run_io(
                     io_cancel,
@@ -208,20 +201,18 @@ impl ArchiveStorage {
             let layout = request
                 .run_io(
                     io_cancel,
-                    self.measure_upload(scratch, "source.zip", max_bytes, io),
+                    self.measure_upload(scratch.clone(), "source.zip", max_bytes, io),
                 )
                 .await?;
-            // Run the canonical reservation directly without racing on the
-            // registration's revocation token so it settles on caller_cancel.
-            reserve(layout.id.clone(), layout.bytes).await?;
-            request
-                .run_io(
-                    io_cancel,
-                    self.seal(scope, ArchiveObjectKind::Source, layout, io),
-                )
-                .await
-        })
-        .await
+            publish(layout).await
+        }
+        .await;
+        // A queued file operation keeps the lock and admission until it
+        // exits. A cancelled wait leaves any remaining files to the reaper.
+        let _ = request
+            .run_io(io_cancel, Self::remove_scratch(scratch, io))
+            .await;
+        result
     }
 
     async fn write_source(
@@ -265,6 +256,7 @@ impl ArchiveStorage {
         kind: ArchiveObjectKind,
         layout: UploadLayout,
         io: BlockingIo<'_>,
+        cloud_journal: Option<&CanonicalStore>,
     ) -> Result<ArchiveObject, PortError> {
         let cancellation = io.cancellation();
         check_cancelled(cancellation)?;
@@ -342,7 +334,30 @@ impl ArchiveStorage {
             if let Some(digest) = hash {
                 let version = if let Some(remote) = &self.remote {
                     let key = segment_key(&base, object.segments.len());
-                    put_segment(remote, &key, data, digest, cancellation).await?
+                    // Start the monotonic timer before journal admission. If
+                    // cleanup won, this attempt must never start another PUT.
+                    let timeout = remote.request_timeout();
+                    let deadline = tokio::time::Instant::now()
+                        .checked_add(timeout.saturating_mul(2))
+                        .ok_or_else(|| invalid(ValidationReason::InvalidLimit))?;
+                    cloud_journal
+                        .ok_or_else(|| invalid(ValidationReason::InvalidState))?
+                        .admit_archive_put(
+                            &crate::worker::command_budget(cancellation)?,
+                            &object,
+                            timeout,
+                        )
+                        .await?;
+                    check_cancelled(cancellation)?;
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err(remote_error());
+                    }
+                    tokio::time::timeout_at(
+                        deadline,
+                        put_segment(remote, &key, data, digest, cancellation),
+                    )
+                    .await
+                    .map_err(|_| remote_error())??
                 } else {
                     None
                 };
@@ -378,7 +393,7 @@ impl ArchiveStorage {
                 return Err(invalid(ValidationReason::BudgetExceeded));
             }
             Ok(UploadLayout {
-                id: ArtifactId::from_bytes(codec::csprng_16()?),
+                id: scratch.attempt.clone(),
                 bytes,
                 scratch,
                 name,
@@ -582,7 +597,7 @@ impl ArchiveStorage {
         &self,
         upload: &AbandonedArchiveUpload,
         cancellation: &Cancellation,
-    ) -> Result<(), PortError> {
+    ) -> Result<bool, PortError> {
         if upload.namespace != self.namespace {
             return Err(invalid(ValidationReason::InvalidAuthority));
         }
@@ -590,16 +605,23 @@ impl ArchiveStorage {
         let base = namespace_key(&self.installation, &upload.scope, &upload.id, &upload.kind);
         let Some(remote) = &self.remote else {
             let local = self.local.clone();
+            let id = upload.id.clone();
             return self
                 .cleanup(cancellation)
-                .run(move |_| retire_local(&local, &base))
+                .run(move |_| {
+                    if ScratchDirectory::attempt_exists(&local.work, &id)? {
+                        return Ok(false);
+                    }
+                    retire_local(&local, &base)?;
+                    Ok(true)
+                })
                 .await;
         };
         await_s3(cancellation, remote.verify_runtime_bucket_mode()).await?;
         for index in 0..upload.bytes.div_ceil(SEGMENT_BYTES as u64) as usize {
             delete_abandoned_segment(remote, &segment_key(&base, index), cancellation).await?;
         }
-        Ok(())
+        Ok(true)
     }
 
     fn check_object(&self, object: &ArchiveObject) -> Result<(), PortError> {

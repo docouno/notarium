@@ -49,7 +49,6 @@ use crate::{
     import::check_cancelled,
     maintenance::MaintenanceDeadline,
     sqlite_process::{SqliteVerifier, verify_sqlite},
-    sqlite_range::sql_error,
 };
 
 const LOCAL_MANIFEST: &str = "v1-epoch.json";
@@ -158,17 +157,21 @@ async fn run_restore_inner(
     }
 }
 
+// Every journal field is written, including null identities. Explicit
+// deserializers keep Serde from treating a missing field as null.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Journal {
     version: u32,
     installation: InstallationId,
     digest: ContentDigest,
+    #[serde(deserialize_with = "Option::deserialize")]
     existing: Option<Identity>,
     external_keyring: bool,
     histories: Vec<ChangeCursor>,
     stage: String,
     phase: Phase,
+    #[serde(deserialize_with = "Option::deserialize")]
     published_manifest: Option<Identity>,
 }
 
@@ -176,6 +179,7 @@ struct Journal {
 #[serde(tag = "name", deny_unknown_fields)]
 enum Phase {
     Build {
+        #[serde(deserialize_with = "Option::deserialize")]
         directory: Option<Identity>,
     },
     Install {
@@ -191,6 +195,7 @@ fn component_names(external_keyring: bool) -> impl Iterator<Item = &'static str>
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Identity {
     device: u64,
     inode: u64,
@@ -248,7 +253,9 @@ async fn run_publish_io(
             entered.store(false, Ordering::SeqCst);
             return Err(err);
         }
-        sync_after().map_err(after_local_publication)
+        // The receiver also handles panics caught by the pool, so it classifies
+        // all failures after entering publication in one place.
+        sync_after()
     })?;
     match rx.await {
         Ok(Ok(())) => Ok(()),
@@ -492,9 +499,9 @@ async fn restore_local(
                     let read_flags =
                         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW;
                     let control = Connection::open_with_flags(pending.control(), read_flags)
-                        .map_err(sql_error)?;
+                        .map_err(target_sql_error)?;
                     let db = Connection::open_with_flags(pending.canonical(), read_flags)
-                        .map_err(sql_error)?;
+                        .map_err(target_sql_error)?;
                     let mut identities = crate::db_integrity::SpaceIdentities::default();
                     let mut expected = histories.iter().enumerate();
                     verify_sqlite_spaces(&db, false, |cut, _, identity| {
@@ -517,7 +524,7 @@ async fn restore_local(
                     )?;
                     let count = db
                         .query_row("SELECT count(*) FROM revisions", [], |row| row.get(0))
-                        .map_err(sql_error)?;
+                        .map_err(target_sql_error)?;
                     verify_revision_count(count, expected_revisions)?;
                     Some(db)
                 };
@@ -578,6 +585,27 @@ fn verify_revision_count(count: i64, expected: u64) -> Result<(), PortError> {
         return Err(invalid(ValidationReason::InvalidDigest));
     }
     Ok(())
+}
+
+// These connections use the target filesystem. An I/O error here describes
+// the local installation, even when the same result code in the archive VFS
+// would indicate a truncated image.
+fn target_sql_error(error: rusqlite::Error) -> PortError {
+    use rusqlite::ErrorCode;
+    match error.sqlite_error_code() {
+        Some(
+            ErrorCode::DiskFull
+            | ErrorCode::SystemIoFailure
+            | ErrorCode::CannotOpen
+            | ErrorCode::ReadOnly
+            | ErrorCode::PermissionDenied
+            | ErrorCode::DatabaseBusy
+            | ErrorCode::DatabaseLocked
+            | ErrorCode::FileLockingProtocolFailed
+            | ErrorCode::NoLargeFileSupport,
+        ) => codec::internal_not_committed("local_restore_sqlite", error.to_string()),
+        _ => crate::sqlite_range::sql_error(error),
+    }
 }
 
 fn discard_interrupted_stage(
@@ -643,12 +671,12 @@ fn materialize_local(
         root.canonical(),
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )
-    .map_err(sql_error)?;
-    let tx = canonical.transaction().map_err(sql_error)?;
+    .map_err(target_sql_error)?;
+    let tx = canonical.transaction().map_err(target_sql_error)?;
     // Physical parts belong to the source publication and may reference its
     // primary key. Local files are complete frames and need no part rows.
     tx.execute("DELETE FROM blob_parts", [])
-        .map_err(sql_error)?;
+        .map_err(target_sql_error)?;
     // `cas/index` is sorted by `(space_id, digest)`, so tracking created shard
     // directories per active Space stays O(1) (256 bools) regardless of how
     // many Spaces exist in the archive.
@@ -737,8 +765,10 @@ fn materialize_local(
         rekey_publication(&tx, &record, &publication)?;
     }
     flush_space(active_space.take())?;
-    tx.commit().map_err(sql_error)?;
-    canonical.close().map_err(|(_, error)| sql_error(error))?;
+    tx.commit().map_err(target_sql_error)?;
+    canonical
+        .close()
+        .map_err(|(_, error)| target_sql_error(error))?;
     sync_dir(&root.root().join("v1"))?;
     sync_dir(&root.root().join("blobs"))?;
     if let RestoreKeyring::ProvisionDefault { separately_saved } = keyring {
@@ -764,27 +794,27 @@ fn rekey_publication(
                AND ref_count>0 AND blob_state='active' AND raw_size=?5
              RETURNING ref_count",
         )
-        .map_err(sql_error)?
+        .map_err(target_sql_error)?
         .query_row((space, digest, publication, compressed, raw), |row| {
             row.get(0)
         })
-        .map_err(sql_error)?;
+        .map_err(target_sql_error)?;
     let active = db
         .prepare_cached(
             "UPDATE blob_publications SET publication_id=?3, compressed_size=?4
              WHERE space_id=?1 AND content_blake3=?2 AND state='active' AND raw_size=?5",
         )
-        .map_err(sql_error)?
+        .map_err(target_sql_error)?
         .execute((space, digest, publication, compressed, raw))
-        .map_err(sql_error)?;
+        .map_err(target_sql_error)?;
     let rebound = db
         .prepare_cached(
             "UPDATE blob_references SET publication_id=?3
              WHERE space_id=?1 AND content_blake3=?2",
         )
-        .map_err(sql_error)?
+        .map_err(target_sql_error)?
         .execute((space, digest, publication))
-        .map_err(sql_error)?;
+        .map_err(target_sql_error)?;
     if active != 1 || usize::try_from(owners).ok() != Some(rebound) {
         return Err(invalid(ValidationReason::InvalidState));
     }
@@ -805,7 +835,7 @@ fn publication_by_digest(db: &Connection) -> Result<rusqlite::Statement<'_>, Por
     db.prepare(&format!(
         "{RESTORED_PUBLICATION} AND p.content_blake3=?3 AND p.raw_size=?4"
     ))
-    .map_err(sql_error)
+    .map_err(target_sql_error)
 }
 
 fn current_publication(
@@ -823,7 +853,7 @@ fn current_publication(
             ],
             |row| row.get(0),
         )
-        .map_err(sql_error)?;
+        .map_err(target_sql_error)?;
     crate::fsck::check_local_publication_id(&publication)?;
     Ok(publication)
 }
@@ -941,10 +971,10 @@ fn clear_operational_rows(
         stage.canonical(),
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )
-    .map_err(sql_error)?;
+    .map_err(target_sql_error)?;
     db.execute_batch("PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;")
-        .map_err(sql_error)?;
-    let tx = db.transaction().map_err(sql_error)?;
+        .map_err(target_sql_error)?;
+    let tx = db.transaction().map_err(target_sql_error)?;
     // The local CAS pairing includes the SQLite initialization time. Even
     // on a coarse clock the restored database must get a distinct identity.
     let source = verify_sqlite_canonical_epoch(&tx, installation)?;
@@ -959,7 +989,7 @@ fn clear_operational_rows(
          WHERE singleton_id=1",
         (sec, nsec),
     )
-    .map_err(sql_error)?;
+    .map_err(target_sql_error)?;
     tx.execute_batch(
         "DELETE FROM archive_artifacts;
          DELETE FROM archive_uploads;
@@ -973,9 +1003,10 @@ fn clear_operational_rows(
          UPDATE content_jobs SET lease_owner=NULL, lease_until_ms=NULL, claim_space_epoch=NULL,
              import_plan_digest=NULL, import_plan_msgpack=NULL, artifacts_json='[]',
              result_msgpack=NULL, state=CASE WHEN state IN ('queued','running') THEN 'failed' ELSE state END;",
-    ).map_err(sql_error)?;
-    tx.execute(PRUNE_PUBLICATIONS, []).map_err(sql_error)?;
-    tx.commit().map_err(sql_error)?;
+    ).map_err(target_sql_error)?;
+    tx.execute(PRUNE_PUBLICATIONS, [])
+        .map_err(target_sql_error)?;
+    tx.commit().map_err(target_sql_error)?;
     drop(db);
     let pairing = LocalCasPairingIdentity {
         version: 1,
@@ -1001,10 +1032,10 @@ fn sync_database_files(
             &path,
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )
-        .map_err(sql_error)?;
+        .map_err(target_sql_error)?;
         let mode: String = db
             .query_row("PRAGMA journal_mode=DELETE", [], |row| row.get(0))
-            .map_err(sql_error)?;
+            .map_err(target_sql_error)?;
         if !mode.eq_ignore_ascii_case("delete") {
             return Err(invalid(ValidationReason::InvalidState));
         }
@@ -1120,13 +1151,13 @@ fn verify_pending(
         root.canonical(),
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )
-    .map_err(sql_error)?;
+    .map_err(target_sql_error)?;
     verify_local_pairing(&blobs, &db, &archive.report.installation)?;
     let verify_blobs = (|| -> Result<(), PortError> {
         let (records, mut index) = archive.restore_index()?;
         let count: i64 = db
             .query_row("SELECT count(*) FROM blob_catalog", [], |row| row.get(0))
-            .map_err(sql_error)?;
+            .map_err(target_sql_error)?;
         if u64::try_from(count).ok() != Some(records) {
             return Err(invalid(ValidationReason::InvalidState));
         }
@@ -1599,8 +1630,9 @@ fn verify_installed(
     check()?;
     verify_manifest(root, &journal.installation)?;
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW;
-    let canonical = Connection::open_with_flags(root.canonical(), flags).map_err(sql_error)?;
-    let control = Connection::open_with_flags(root.control(), flags).map_err(sql_error)?;
+    let canonical =
+        Connection::open_with_flags(root.canonical(), flags).map_err(target_sql_error)?;
+    let control = Connection::open_with_flags(root.control(), flags).map_err(target_sql_error)?;
     let blobs = Dir::open_ambient_dir(root.root(), ambient_authority())
         .and_then(|dir| dir.open_dir_nofollow("blobs"))
         .map_err(io_error)?;
@@ -1615,14 +1647,14 @@ fn verify_installed(
     }
     let mut read = canonical
         .prepare("SELECT history_incarnation,last_seq,active_epoch FROM spaces WHERE space_id=?1")
-        .map_err(sql_error)?;
+        .map_err(target_sql_error)?;
     for (cursor, &source) in journal.histories.iter().zip(epochs) {
         check()?;
         let (history, seq, epoch): (Vec<u8>, i64, i64) = read
             .query_row([cursor.scope.space_id.as_str()], |row| {
                 Ok((row.get(0)?, row.get(1)?, row.get(2)?))
             })
-            .map_err(sql_error)?;
+            .map_err(target_sql_error)?;
         let cutoff = cursor.after.get() as i64;
         if history != cursor.scope.incarnation.as_bytes()
             || seq < cutoff
@@ -1779,6 +1811,12 @@ fn read_journal(path: &Path) -> Result<Journal, PortError> {
     }
     let journal: Journal =
         serde_json::from_slice(&bytes).map_err(|_| invalid(ValidationReason::InvalidState))?;
+    // Only a guarded installation journals the manifest before stage cleanup.
+    if journal.published_manifest.is_some()
+        && (journal.existing.is_none() || matches!(journal.phase, Phase::Build { .. }))
+    {
+        return Err(invalid(ValidationReason::InvalidState));
+    }
     if let Phase::Install { components, .. } = &journal.phase
         && components
             .iter()
@@ -1873,6 +1911,84 @@ pub use cloud::CloudRestoreTarget;
 #[cfg(test)]
 mod journal_tests {
     use super::*;
+    use notarium_core::error::CommitEffect;
+
+    #[tokio::test]
+    async fn sync_failure_after_publication_is_classified_once() {
+        use notarium_core::{ids::RequestId, ports::ServiceAuthority};
+
+        let path = std::env::temp_dir().join(codec::new_prefixed_hex_id("restore-lock-").unwrap());
+        let lock = acquire_lock(&path).unwrap();
+        let ctx = MaintenanceContext {
+            authority: ServiceAuthority::admit(ServicePurpose::Restore),
+            budget: CallBudget {
+                request: RequestId::from_bytes([1; 16]),
+                cancellation: Default::default(),
+                remaining: std::time::Duration::from_secs(30),
+            },
+        };
+        let failure = io_error(std::io::ErrorKind::StorageFull.into());
+        let expected = after_local_publication(failure.clone());
+        let result = crate::maintenance::bounded(ctx, "restore", |ctx, deadline| async move {
+            run_publish_io(
+                &lock,
+                deadline,
+                &ctx.budget.cancellation,
+                || Ok(()),
+                move || Err(failure),
+            )
+            .await
+        })
+        .await;
+        fs::remove_file(path).unwrap();
+        assert_eq!(result, Err(expected));
+    }
+
+    #[test]
+    fn build_journal_requires_explicit_identities_and_no_publication() {
+        let path = std::env::temp_dir().join(codec::new_prefixed_hex_id("restore-json-").unwrap());
+        let journal = Journal {
+            version: 1,
+            installation: InstallationId::from_bytes([1; 16]),
+            digest: ContentDigest::from_bytes([2; 32]),
+            existing: None,
+            external_keyring: true,
+            histories: Vec::new(),
+            stage: codec::new_prefixed_hex_id(".notarium-restore-generation-").unwrap(),
+            phase: Phase::Build { directory: None },
+            published_manifest: None,
+        };
+        let mut data = serde_json::to_value(&journal).unwrap();
+        let read = |value: &serde_json::Value| {
+            write_new(&path, &serde_json::to_vec(value).unwrap()).unwrap();
+            let result = read_journal(&path);
+            fs::remove_file(&path).unwrap();
+            result
+        };
+        read(&data).unwrap();
+        for field in ["existing", "published_manifest", "directory"] {
+            let mut partial = data.clone();
+            let object = if field == "directory" {
+                &mut partial["phase"]
+            } else {
+                &mut partial
+            };
+            assert_eq!(
+                object.as_object_mut().unwrap().remove(field),
+                Some(serde_json::Value::Null)
+            );
+            assert_eq!(
+                read(&partial).unwrap_err(),
+                invalid(ValidationReason::InvalidState)
+            );
+        }
+        data["existing"] = serde_json::json!({"device": 1, "inode": 2});
+        data["published_manifest"] = serde_json::json!({"device": 1, "inode": 3});
+        assert_eq!(
+            read(&data).unwrap_err(),
+            invalid(ValidationReason::InvalidState)
+        );
+    }
 
     #[test]
     fn interrupted_build_preserves_unexpected_entries_before_retry() {
@@ -1969,6 +2085,76 @@ mod journal_tests {
         }
         retry().unwrap();
         assert!(!stage.root().exists());
+    }
+
+    #[test]
+    fn publication_rekey_reports_target_storage_failures() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch(notarium_canonical::schema::SQLITE_BASELINE_DDL)
+            .unwrap();
+        let record = CasRecord {
+            space: SpaceId::from_bytes([1; 16]),
+            digest: ContentDigest::from_bytes([0; 32]),
+            offset: 0,
+            compressed: 2,
+            raw: 1,
+        };
+        db.execute(
+            "INSERT INTO blob_publications VALUES
+             (?1,'p',zeroblob(32),1,'local_zstd_v1','active',1,1,1,2,0,0)",
+            [record.space.as_str()],
+        )
+        .unwrap();
+        // Expanding every reference to a full publication ID needs more pages.
+        db.execute_batch(
+            "INSERT INTO blob_catalog
+             SELECT space_id,content_blake3,1,2,512,publication_id,'open','active',1,NULL
+             FROM blob_publications;
+             WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<512)
+             INSERT INTO blob_references
+             SELECT space_id,'note_revision',printf('note%d',i),'rev','body',
+                    content_blake3,publication_id,1 FROM blob_publications CROSS JOIN n;",
+        )
+        .unwrap();
+        let publication = codec::new_prefixed_hex_id("pub_").unwrap();
+        let limit: i64 = db
+            .pragma_update_and_check(None, "max_page_count", 1, |row| row.get(0))
+            .unwrap();
+        for read_only in [true, false] {
+            db.pragma_update(None, "query_only", read_only).unwrap();
+            let tx = db.transaction().unwrap();
+            assert!(matches!(
+                rekey_publication(&tx, &record, &publication),
+                Err(PortError::Internal(failure)) if failure.effect() == CommitEffect::NotCommitted
+            ));
+        }
+        let integrity: String = db
+            .pragma_query_value(None, "integrity_check", |row| row.get(0))
+            .unwrap();
+        assert_eq!(integrity, "ok");
+        db.pragma_update_and_check(None, "max_page_count", limit + 1024, |row| {
+            row.get::<_, i64>(0)
+        })
+        .unwrap();
+        rekey_publication(&db, &record, &publication).unwrap();
+    }
+
+    #[test]
+    fn sqlite_io_failure_depends_on_the_backing_storage() {
+        let io = || {
+            rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_IOERR_WRITE),
+                None,
+            )
+        };
+        assert!(matches!(
+            target_sql_error(io()),
+            PortError::Internal(failure) if failure.effect() == CommitEffect::NotCommitted
+        ));
+        assert_eq!(
+            crate::sqlite_range::sql_error(io()),
+            invalid(ValidationReason::InvalidArchive)
+        );
     }
 
     #[test]

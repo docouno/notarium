@@ -420,6 +420,10 @@ impl S3BlobStore {
                 || other.normalized_prefix.starts_with(&self.normalized_prefix))
     }
 
+    pub fn request_timeout(&self) -> std::time::Duration {
+        self.config.request_timeout
+    }
+
     pub fn bucket_mode(&self) -> S3BucketMode {
         self.bucket_mode
     }

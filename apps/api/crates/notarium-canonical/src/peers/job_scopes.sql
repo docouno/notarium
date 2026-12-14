@@ -13,6 +13,9 @@ WITH RECURSIVE walk(space_id, visited) AS (
                 AND j.job_kind=$3 AND j.space_id>w.space_id
                 ORDER BY j.space_id,j.claim_space_epoch,j.lease_until_ms,j.created_seq,j.job_id LIMIT 1)
         ) AS successors
+        -- Stop a wrapped scan in the index's sort order even if the last
+        -- claimed Space has left the queue. Only compare the two seek results.
+        HAVING CAST($5 AS TEXT) IS NULL OR min(next_space)<=$5
     ), w.visited+1
     FROM walk w WHERE w.space_id IS NOT NULL AND w.visited<$2
 )

@@ -312,17 +312,21 @@ impl ArchiveRunner {
         let limit = PageLimit::new(SCOPE_PAGE_SIZE)?;
         // A saved cursor follows the last successful claim. Work may still be
         // waiting in that Space or before it. Wrap once before polling idle.
-        let start = cursor.clone();
-        let mut wrapped = false;
+        let mut start = cursor.clone();
+        let mut through = None;
         let mut claim_error = None;
-        'scan: while !shutdown.is_cancelled() {
+        while !shutdown.is_cancelled() {
             let page = self
                 .store
-                .archive_job_scopes(&command_budget(shutdown)?, class, cursor.as_ref(), limit)
+                .archive_job_scopes(
+                    &command_budget(shutdown)?,
+                    class,
+                    cursor.as_ref(),
+                    through.as_ref(),
+                    limit,
+                )
                 .await?;
             for scope in page.scopes {
-                let reached_start = wrapped && start.as_ref() == Some(&scope.space_id);
-                *cursor = Some(scope.space_id.clone());
                 let claim = self
                     .store
                     .claim_next_archive_job(
@@ -337,28 +341,23 @@ impl ArchiveRunner {
                 // leadership or time out after admission. Try its neighbors
                 // before reporting a claim failure for this round.
                 match claim {
-                    Ok(Some(claim)) => return Ok(Some((scope, claim))),
+                    Ok(Some(claim)) => {
+                        *cursor = Some(scope.space_id.clone());
+                        return Ok(Some((scope, claim)));
+                    }
                     Ok(None) | Err(PortError::Domain(_)) | Err(PortError::Unavailable(_)) => {}
                     Err(error) if shutdown.is_cancelled() => return Err(error),
                     Err(error) => {
                         claim_error.get_or_insert(error);
                     }
                 }
-                if reached_start {
-                    break 'scan;
-                }
             }
-            if let Some(next) = page.next {
-                if wrapped && start.as_ref() == Some(&next) {
+            *cursor = page.next;
+            if cursor.is_none() {
+                let Some(last_claim) = start.take() else {
                     break;
-                }
-                *cursor = Some(next);
-            } else {
-                if wrapped || start.is_none() {
-                    break;
-                }
-                wrapped = true;
-                *cursor = None;
+                };
+                through = Some(last_claim);
             }
         }
         claim_error.map_or(Ok(None), Err)

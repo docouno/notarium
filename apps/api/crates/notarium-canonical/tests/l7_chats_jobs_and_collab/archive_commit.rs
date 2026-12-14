@@ -402,6 +402,23 @@ async fn archive_cleanup_preserves_a_renewed_upload_and_reclaims_its_neighbor() 
         };
         let (scope, claim, id) = reserve(1).await;
         let (other, _, abandoned) = reserve(2).await;
+        let (put_scope, _, put_id) = reserve(3).await;
+        let publishing = ArchiveObject {
+            installation: store.installation_id().clone(),
+            namespace,
+            scope: put_scope,
+            id: put_id,
+            kind: ArchiveObjectKind::Export,
+            digest: ContentDigest::from_bytes([46; 32]),
+            bytes: 1,
+            segments: Vec::new(),
+        };
+        let admit = async || {
+            store
+                .admit_archive_put(&make_budget(), &publishing, Duration::from_secs(30))
+                .await
+        };
+        admit().await.unwrap();
         let sweep = async || {
             let mut budget = make_budget();
             budget.remaining = Duration::from_secs(2);
@@ -441,8 +458,9 @@ async fn archive_cleanup_preserves_a_renewed_upload_and_reclaims_its_neighbor() 
             sweep().await;
             heartbeat.commit().await.unwrap();
         } else {
-            sqlx::query("UPDATE content_jobs SET lease_until_ms=0 WHERE space_id=$1")
+            sqlx::query("UPDATE content_jobs SET lease_until_ms=0 WHERE space_id IN ($1,$2)")
                 .bind(other.space_id.as_str())
+                .bind(publishing.scope.space_id.as_str())
                 .execute(&mut local.open_raw_sqlite().await)
                 .await
                 .unwrap();
@@ -489,6 +507,40 @@ async fn archive_cleanup_preserves_a_renewed_upload_and_reclaims_its_neighbor() 
             .await
             .unwrap();
         assert_eq!(completed.value.artifacts, [id]);
+        // The expired worker cannot start another PUT. Cleanup has to
+        // preserve the journal for a request that was already admitted.
+        assert!(admit().await.is_err());
+        sweep().await;
+        if cloud {
+            let mut db = fixtures.open_raw_pg().await;
+            sqlx::query(AssertSqlSafe(format!(
+                "UPDATE \"{schema}\".archive_uploads SET put_until_ms=0"
+            )))
+            .execute(&mut db)
+            .await
+            .unwrap();
+        } else {
+            sqlx::query("UPDATE archive_uploads SET put_until_ms=0")
+                .execute(&mut local.open_raw_sqlite().await)
+                .await
+                .unwrap();
+        }
+        let page = store
+            .take_abandoned_archive_uploads(&make_budget(), namespace, None)
+            .await
+            .unwrap();
+        assert_eq!(page.uploads.len(), 2);
+        let upload = page
+            .uploads
+            .into_iter()
+            .find(|upload| upload.id == publishing.id)
+            .unwrap();
+        assert!(admit().await.is_err());
+        store
+            .finish_archive_upload_cleanup(&make_budget(), upload)
+            .await
+            .unwrap();
+        assert!(admit().await.is_err());
         runtime.shutdown().await.unwrap();
     }
     fixtures.drop_pg_schema(&schema).await;

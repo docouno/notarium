@@ -301,6 +301,10 @@ impl ChildWindow {
         }
     }
 
+    fn read_size(remaining: u64) -> usize {
+        remaining.min(MAX_READ as u64) as usize
+    }
+
     fn fetch_exact(
         channel: &Mutex<(io::Stdin, io::Stdout)>,
         id: u8,
@@ -336,13 +340,13 @@ impl Read for ChildWindow {
             self.position += copy as u64;
             return Ok(copy);
         }
-        let amount = bytes.len().min(MAX_READ).min(remaining as usize);
+        let fetch = Self::read_size(remaining);
+        let amount = bytes.len().min(fetch);
         if amount == MAX_READ {
             Self::fetch_exact(&self.channel, self.id, self.position, &mut bytes[..amount])?;
             self.position += amount as u64;
             return Ok(amount);
         }
-        let fetch = MAX_READ.min(remaining as usize);
         self.buf_len = 0;
         if self.buf.len() < fetch {
             self.buf.resize(fetch, 0);
@@ -355,10 +359,9 @@ impl Read for ChildWindow {
         )?;
         self.buf_start = self.position;
         self.buf_len = fetch;
-        let copy = amount.min(fetch);
-        bytes[..copy].copy_from_slice(&self.buf[..copy]);
-        self.position += copy as u64;
-        Ok(copy)
+        bytes[..amount].copy_from_slice(&self.buf[..amount]);
+        self.position += amount as u64;
+        Ok(amount)
     }
 }
 
@@ -420,6 +423,14 @@ mod tests {
         ids::KeyId,
         ports::{MAX_BACKUP_KEYS, MAX_BACKUP_SPACES},
     };
+
+    #[test]
+    fn read_window_is_bounded_before_narrowing_to_pointer_width() {
+        for remaining in [1_u64 << 32, (1_u64 << 32) + 1, 10_u64 << 30] {
+            assert_eq!(ChildWindow::read_size(remaining), MAX_READ);
+        }
+        assert_eq!(ChildWindow::read_size(7), 7);
+    }
 
     #[test]
     fn full_history_and_key_report_round_trips() {

@@ -100,6 +100,7 @@ use submission::{StoredQueuedChatMetadataV1, StoredUserChatSubmissionV1, UserInp
 pub const PENDING_CHAT_QUEUE_LIMIT: u8 = 16;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct StoredChatThreadV1 {
     id: ChatThreadId,
     space: SpaceId,
@@ -5536,6 +5537,33 @@ mod tests {
         receipt::CommandIdentity,
     };
     use std::time::Duration;
+
+    #[test]
+    fn stored_thread_rejects_a_second_taint_field() {
+        use crate::codec::{MAX_MSGPACK_DECODE_BYTES, decode_msgpack_bounded, encode_msgpack};
+
+        let mut map = serde_json::to_value(StoredChatThreadV1 {
+            id: ChatThreadId::from_bytes([1; 16]),
+            space: SpaceId::from_bytes([2; 16]),
+            kind: ChatThreadKind::Personal,
+            owner: PrincipalId::from_bytes([3; 16]),
+            project_folder: None,
+            head: ThreadEntrySeq::ZERO,
+            revision: RevisionId::from_bytes([4; 16]),
+            updated_seq: SpaceSeq::ZERO,
+            taint_mask: 0,
+            title: "Thread".into(),
+            active_run: None,
+        })
+        .unwrap();
+        let decode = |map: &serde_json::Value| {
+            let bytes = encode_msgpack(map).unwrap();
+            decode_msgpack_bounded::<StoredChatThreadV1>(&bytes, MAX_MSGPACK_DECODE_BYTES)
+        };
+        assert!(!ChatThread::from(decode(&map).unwrap()).tainted);
+        map["tainted"] = true.into();
+        assert!(matches!(decode(&map), Err(PortError::Internal(_))));
+    }
 
     #[tokio::test]
     async fn thread_access_batch_reads_only_admission_fields() {

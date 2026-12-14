@@ -4287,11 +4287,6 @@ fn job_kind_and_ability_mute_ssot_guards_fail_closed() {
         Ok(())
     );
     assert_eq!(
-        human_with_enc.authorize_job_write(&space, Some(&ContentJobKind::Backup)),
-        Ok(())
-    );
-
-    assert_eq!(
         human_no_enc.can_view_job_kind(&space, &enc_export),
         Err(DomainError::ResourceNotFound)
     );
@@ -4312,8 +4307,7 @@ fn job_kind_and_ability_mute_ssot_guards_fail_closed() {
         Ok(())
     );
 
-    // Autonomous runs (Keeper, AgentRun, InAppProvider), external PATs, memory-only grants,
-    // and non-Owner Editors for Backup/Restore are rejected by positive allowlist.
+    // Autonomous runs, external PATs and memory-only grants cannot mutate Space jobs.
     assert_eq!(
         iap_run.can_view_job_kind(&space, &enc_export),
         Err(DomainError::ResourceNotFound)
@@ -4368,10 +4362,19 @@ fn job_kind_and_ability_mute_ssot_guards_fail_closed() {
         editor_human.authorize_job_write(&space, Some(&ContentJobKind::Reindex)),
         Ok(())
     );
-    assert_eq!(
-        editor_human.authorize_job_write(&space, Some(&ContentJobKind::Backup)),
-        Err(DomainError::AccessDenied)
-    );
+    for maintenance in [
+        ContentJobKind::Backup,
+        ContentJobKind::Restore {
+            artifact: ArtifactId::from_bytes([0xE6; 16]),
+        },
+    ] {
+        for actor in [&human_with_enc, &editor_human] {
+            assert_eq!(
+                actor.authorize_job_write(&space, Some(&maintenance)),
+                Err(DomainError::AccessDenied)
+            );
+        }
+    }
     let mem_only_human = EngineAuthContext::for_human(VerifiedHuman::attest(
         principal.clone(),
         grant_id.clone(),

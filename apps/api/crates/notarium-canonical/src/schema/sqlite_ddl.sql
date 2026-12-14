@@ -920,6 +920,7 @@ CREATE TABLE IF NOT EXISTS archive_uploads (
     state TEXT NOT NULL CHECK (state IN ('pending', 'pinned', 'retiring')),
     created_at_ms INTEGER NOT NULL,
     object_namespace BLOB NOT NULL CHECK (length(object_namespace) = 32),
+    put_until_ms INTEGER CHECK (put_until_ms >= 0),
     source_deadline_ms INTEGER,
     source_owner TEXT,
     source_object BLOB,

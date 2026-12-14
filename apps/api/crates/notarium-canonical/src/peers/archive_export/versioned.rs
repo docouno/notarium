@@ -10,7 +10,7 @@ use std::{
 use notarium_core::{
     auth::SpaceKind,
     classes::DocClass,
-    ids::{FolderId, LeaseEpoch},
+    ids::{FolderId, LeaseEpoch, PrincipalId},
     ports::{ContentJobKind, SpaceContext},
 };
 use serde::de::DeserializeOwned;
@@ -227,22 +227,40 @@ fn page_sql(spec: &Versioned, pg: bool) -> String {
         )
     };
     let payload = as_of("old.payload", &spec.payload("live", pg));
-    // Measure indexed candidates before fetching large fields. Keep a prefix
-    // of keys, always advancing through at least one full-size thread title.
-    let (page, title) = if spec.kind == "thread" {
+    let (page, payload, title) = if spec.kind == "thread" {
+        // A hidden pre-image must win over a visible live row. Resolve the
+        // boolean at the cut before measuring or fetching either title.
+        let old = if pg {
+            "old.payload::json"
+        } else {
+            "old.payload"
+        };
+        let visible = as_of(
+            &format!("{old}->>0=$6 OR {old}->>1='space_group'"),
+            "live.owner_id=$6 OR live.kind='space_group'",
+        );
         let length = as_of("octet_length(old.thread_title)", "octet_length(live.title)");
         let title = as_of("old.thread_title", "live.title");
+        // NULL sizes advance the cursor without consuming title bytes. Allow
+        // the first nonempty visible title even if it exceeds the page limit.
         (
             format!(
-                "(SELECT id, bytes FROM (
-                    SELECT id, bytes, SUM(bytes) OVER (ORDER BY id) AS total
-                    FROM (SELECT k.id, COALESCE({length},0) AS bytes FROM keys k) sizes
+                "(WITH sizes AS MATERIALIZED (
+                    SELECT k.id, CASE WHEN {visible} THEN {length} END AS bytes FROM keys k
+                  )
+                  SELECT id, bytes FROM (
+                    SELECT id, bytes, SUM(COALESCE(bytes,0)) OVER (ORDER BY id) AS total FROM sizes
                   ) measured WHERE total <= {TITLE_PAGE_BYTES} OR total = bytes)"
             ),
+            format!("CASE WHEN k.bytes IS NOT NULL THEN {payload} END"),
             format!("CASE WHEN k.bytes <= {MAX_MSGPACK_DECODE_BYTES} THEN {title} END"),
         )
     } else {
-        ("keys".to_string(), "CAST(NULL AS TEXT)".to_string())
+        (
+            "keys".to_string(),
+            payload,
+            "CAST(NULL AS TEXT)".to_string(),
+        )
     };
     format!(
         "WITH keys(id) AS MATERIALIZED (
@@ -274,23 +292,25 @@ fn title_pages_count_raw_bytes_at_the_cut_and_advance_past_a_large_title() {
     )
     .unwrap();
     let half = TITLE_PAGE_BYTES / 2;
-    for (id, bytes) in [
-        ("a", half),
-        ("b", half),
-        ("c", 1),
-        ("d", 4 * half),
-        ("e", 3),
+    for (id, owner, kind, bytes) in [
+        ("a", "owner", "personal", half),
+        ("a1", "peer", "personal", TITLE_PAGE_BYTES + 1),
+        ("a2", "keeper", "keeper_log", TITLE_PAGE_BYTES + 1),
+        ("b", "peer", "space_group", half),
+        ("c", "owner", "personal", 1),
+        ("d", "owner", "personal", 4 * half),
+        ("e", "peer", "space_group", 3),
     ] {
         db.execute(
             "INSERT INTO chat_threads(space_id,history_incarnation,thread_id,kind,owner_id,title,
               head_leaf_seq,head_rev_id,next_entry_seq,ext_space_tainted_mask,created_seq,updated_seq,
               created_at_sec,created_at_nsec,updated_at_sec,updated_at_nsec)
-             VALUES ('s',zeroblob(16),?1,'personal','owner',?2,0,'r',1,0,1,1,0,0,0,0)",
-            params![id, "\u{1}".repeat(bytes)],
+             VALUES ('s',zeroblob(16),?1,?2,?3,?4,0,'r',1,0,1,1,0,0,0,0)",
+            params![id, kind, owner, "\u{1}".repeat(bytes)],
         ).unwrap();
     }
     db.execute_batch(
-        "UPDATE chat_threads SET title='short' WHERE thread_id IN ('a','d');
+        "UPDATE chat_threads SET title='short' WHERE thread_id IN ('a','a1','b','d');
          DELETE FROM chat_threads WHERE thread_id='d';",
     )
     .unwrap();
@@ -299,20 +319,25 @@ fn title_pages_count_raw_bytes_at_the_cut_and_advance_past_a_large_title() {
     let mut page = |after: &str| {
         statement
             .query_map(
-                named_params! {"$1": "s", "$2": 1, "$3": "cut", "$4": after, "$5": "e"},
+                named_params! {
+                    "$1": "s", "$2": 1, "$3": "cut", "$4": after, "$5": "e", "$6": "owner"
+                },
                 |row| {
-                    assert!(row.get::<_, String>(1)?.len() < 1024);
-                    Ok(row.get::<_, String>(2)?.len())
+                    let payload = row.get::<_, Option<String>>(1)?;
+                    let title = row.get::<_, Option<String>>(2)?;
+                    assert_eq!(payload.is_some(), title.is_some());
+                    assert!(payload.is_none_or(|value| value.len() < 1024));
+                    Ok(title.map(|value| value.len()))
                 },
             )
             .unwrap()
             .collect::<Result<Vec<_>, _>>()
             .unwrap()
     };
-    assert_eq!(page(""), [half, half]);
-    assert_eq!(page("b"), [1]);
-    assert_eq!(page("c"), [4 * half]);
-    assert_eq!(page("d"), [3]);
+    assert_eq!(page(""), [Some(half), None, None, Some(half)]);
+    assert_eq!(page("b"), [Some(1)]);
+    assert_eq!(page("c"), [Some(4 * half)]);
+    assert_eq!(page("d"), [Some(3)]);
 }
 
 #[cfg(test)]
@@ -429,6 +454,7 @@ async fn visit_pages<T: DeserializeOwned>(
     budget: ExportBudget<'_>,
     cut: &VersionedCut,
     kind: &str,
+    caller: Option<&PrincipalId>,
     mut visit: impl FnMut(String, T, Option<String>) -> Result<(), PortError>,
 ) -> Result<(), PortError> {
     let spec = VERSIONED
@@ -442,6 +468,7 @@ async fn visit_pages<T: DeserializeOwned>(
         let from = after.clone();
         let upper = last.clone();
         let cut = cut.clone();
+        let caller = caller.cloned();
         let (bound, rows) = read_page(store, budget, move |tx| {
             Box::pin(async move {
                 check_cut(tx, &cut).await?;
@@ -456,14 +483,16 @@ async fn visit_pages<T: DeserializeOwned>(
                 // as-of filter after choosing which keys this page visits.
                 let select = page_sql(spec, tx.is_postgres());
                 let rows = on_backend!(tx, |conn| {
-                    sqlx::query_as::<_, PageRow>(AssertSqlSafe(select))
+                    let mut query = sqlx::query_as::<_, PageRow>(AssertSqlSafe(select))
                         .bind(cut.scope.space_id.as_str())
                         .bind(cut.seq.get() as i64)
                         .bind(cut.hold.as_str())
                         .bind(from)
-                        .bind(&limit)
-                        .fetch_all(&mut **conn)
-                        .await
+                        .bind(&limit);
+                    if let Some(caller) = &caller {
+                        query = query.bind(caller.as_str());
+                    }
+                    query.fetch_all(&mut **conn).await
                 })
                 .map_err(sql_error)?;
                 Ok((Some(limit), rows))
@@ -497,7 +526,7 @@ async fn read_folders(
     cut: &VersionedCut,
 ) -> Result<HashMap<String, FolderRow>, PortError> {
     let mut folders = HashMap::new();
-    visit_pages(store, budget, cut, "folder", |id, row, _| {
+    visit_pages(store, budget, cut, "folder", None, |id, row, _| {
         if folders.len() >= MAX_EXPORT_FOLDERS {
             return Err(invalid(ValidationReason::BudgetExceeded));
         }
@@ -589,6 +618,7 @@ async fn read_notes(
         budget,
         cut,
         "note",
+        None,
         |id, (folder, name, class, hash, lifecycle), _| {
             if lifecycle != "active" {
                 return Ok(());
@@ -648,9 +678,9 @@ async fn read_chats(
         budget,
         cut,
         "thread",
+        Some(auth.principal()),
         |id, (owner, kind, project, taint, head, next), title| {
-            // Skip threads belonging to another member or Keeper before
-            // charging item or metadata budgets.
+            // Recheck the decoded header before charging export budgets.
             if kind != "space_group" && owner != auth.principal().as_str() {
                 return Ok(());
             }

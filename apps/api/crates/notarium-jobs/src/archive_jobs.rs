@@ -41,13 +41,9 @@ const CONCURRENT_SOURCE_UPLOADS: usize = 2;
 /// delegating non-archive job kinds and job queries directly to
 /// [`CanonicalStore`].
 ///
-/// Transport boundary for HTTP adapters: `notarium-http` does not depend on
-/// `notarium-jobs`; HTTP defines narrow streaming upload/download transport
-/// traits over `ArtifactId`, its own download metadata DTO (mapped from
-/// `ArchiveDownloadMetadata` in `notarium-bin`), and bounded chunks, and
-/// `notarium-bin` wires `ArchiveJobs` (`stage_import`, `open_export`,
-/// `ContentJobPort`) into those traits without exposing storage paths or
-/// object keys.
+/// Future HTTP adapters can expose bounded uploads and downloads through
+/// transport traits in `notarium-http`. The composition root in `notarium-bin`
+/// can then map the metadata without exposing paths or object keys.
 #[derive(Clone)]
 pub struct ArchiveJobs(Arc<ArchiveJobsInner>);
 
@@ -126,124 +122,138 @@ impl ArchiveJobs {
 
     async fn reap_exports(&self, shutdown: &Cancellation) -> Result<(), PortError> {
         let mut cleanup_error = None;
-        let mut after = None;
-        loop {
-            let expired = self
-                .0
-                .store
-                .expired_export_objects(
-                    &command_budget(shutdown)?,
-                    self.0.artifacts.namespace,
-                    after.as_ref(),
-                )
-                .await?;
-            if expired.is_empty() {
-                return cleanup_error.map_or(Ok(()), Err);
-            }
-            for (cursor, descriptor) in expired {
-                after = Some(cursor);
-                let cleanup = async {
-                    let descriptor = descriptor?;
-                    self.0
-                        .artifacts
-                        .retire_export(&descriptor.object, shutdown)
-                        .await?;
-                    self.0
-                        .store
-                        .forget_expired_export(&command_budget(shutdown)?, &descriptor)
-                        .await
-                };
-                if let Err(err) = cleanup.await {
-                    cleanup_error.get_or_insert(err);
+        let pages = async {
+            let mut after = None;
+            loop {
+                let expired = self
+                    .0
+                    .store
+                    .expired_export_objects(
+                        &command_budget(shutdown)?,
+                        self.0.artifacts.namespace,
+                        after.as_ref(),
+                    )
+                    .await?;
+                if expired.is_empty() {
+                    return Ok(());
+                }
+                for (cursor, descriptor) in expired {
+                    after = Some(cursor);
+                    let cleanup = async {
+                        let descriptor = descriptor?;
+                        self.0
+                            .artifacts
+                            .retire_export(&descriptor.object, shutdown)
+                            .await?;
+                        self.0
+                            .store
+                            .forget_expired_export(&command_budget(shutdown)?, &descriptor)
+                            .await
+                    };
+                    if let Err(err) = cleanup.await {
+                        cleanup_error.get_or_insert(err);
+                    }
                 }
             }
         }
+        .await;
+        cleanup_error.map_or(pages, Err)
     }
 
     async fn reap_uploads(&self, shutdown: &Cancellation) -> Result<(), PortError> {
         let mut cleanup_error = None;
-        let mut after = None;
-        loop {
-            let page = self
-                .0
-                .store
-                .take_abandoned_archive_uploads(
-                    &command_budget(shutdown)?,
-                    self.0.artifacts.namespace,
-                    after.as_ref(),
-                )
-                .await?;
-            if let Some(error) = page.failure {
-                cleanup_error.get_or_insert(error);
-            }
-            for upload in page.uploads {
-                let cleanup = async {
-                    self.0.artifacts.retire_abandoned(&upload, shutdown).await?;
-                    self.0
-                        .store
-                        .finish_archive_upload_cleanup(&command_budget(shutdown)?, upload)
-                        .await
-                };
-                if let Err(err) = cleanup.await {
-                    cleanup_error.get_or_insert(err);
+        let pages = async {
+            let mut after = None;
+            loop {
+                let page = self
+                    .0
+                    .store
+                    .take_abandoned_archive_uploads(
+                        &command_budget(shutdown)?,
+                        self.0.artifacts.namespace,
+                        after.as_ref(),
+                    )
+                    .await?;
+                if let Some(error) = page.failure {
+                    cleanup_error.get_or_insert(error);
                 }
+                for upload in page.uploads {
+                    let cleanup = async {
+                        if !self.0.artifacts.retire_abandoned(&upload, shutdown).await? {
+                            return Ok(());
+                        }
+                        self.0
+                            .store
+                            .finish_archive_upload_cleanup(&command_budget(shutdown)?, upload)
+                            .await
+                    };
+                    if let Err(err) = cleanup.await {
+                        cleanup_error.get_or_insert(err);
+                    }
+                }
+                let Some(next) = page.next else {
+                    return Ok(());
+                };
+                after = Some(next);
             }
-            let Some(next) = page.next else {
-                return cleanup_error.map_or(Ok(()), Err);
-            };
-            after = Some(next);
         }
+        .await;
+        cleanup_error.map_or(pages, Err)
     }
 
     async fn sweep_spaces(&self, shutdown: &Cancellation) -> Result<(), PortError> {
         let mut cleanup_error = None;
-        let mut after = None;
-        let s3_timeout = self.0.store.s3_request_timeout().unwrap_or_default();
-        loop {
-            let scopes = self
-                .0
-                .store
-                .archive_gc_scopes(
-                    &command_budget(shutdown)?,
-                    after.as_ref(),
-                    PageLimit::new(64)?,
-                )
-                .await?;
-            if scopes.is_empty() {
-                return cleanup_error.map_or(Ok(()), Err);
-            }
-            for scope in scopes {
-                after = Some(scope.space_id.clone());
-                let budget = command_budget(shutdown)?;
-                let sweep = async {
-                    let space = self
-                        .0
-                        .store
-                        .read_space_with_budget(&scope.space_id, &budget)
-                        .await?;
-                    let mut next = None;
-                    loop {
-                        let mut gc_budget = command_budget(shutdown)?;
-                        gc_budget.remaining = gc_budget.remaining.saturating_add(s3_timeout);
-                        let page = self
+        let pages = async {
+            let mut after = None;
+            let s3_timeout = self.0.store.s3_request_timeout().unwrap_or_default();
+            loop {
+                let scopes = self
+                    .0
+                    .store
+                    .archive_gc_scopes(
+                        &command_budget(shutdown)?,
+                        after.as_ref(),
+                        PageLimit::new(64)?,
+                    )
+                    .await?;
+                if scopes.is_empty() {
+                    return Ok(());
+                }
+                for scope in scopes {
+                    after = Some(scope.space_id.clone());
+                    let budget = command_budget(shutdown)?;
+                    let sweep = async {
+                        let space = self
                             .0
                             .store
-                            .sweep_blob_gc(&gc_budget, &scope, space.active_epoch, next)
+                            .read_space_with_budget(&scope.space_id, &budget)
                             .await?;
-                        if let Some(error) = page.failure {
-                            cleanup_error.get_or_insert(error);
+                        let mut next = None;
+                        loop {
+                            let mut gc_budget = command_budget(shutdown)?;
+                            gc_budget.remaining = gc_budget.remaining.saturating_add(s3_timeout);
+                            let page = self
+                                .0
+                                .store
+                                .sweep_blob_gc(&gc_budget, &scope, space.active_epoch, next)
+                                .await?;
+                            if let Some(error) = page.failure {
+                                cleanup_error.get_or_insert(error);
+                            }
+                            next = page.next;
+                            if next.is_none() {
+                                return Ok::<(), PortError>(());
+                            }
                         }
-                        next = page.next;
-                        if next.is_none() {
-                            return Ok::<(), PortError>(());
-                        }
+                    };
+                    if let Err(err) = sweep.await {
+                        cleanup_error.get_or_insert(err);
                     }
-                };
-                if let Err(err) = sweep.await {
-                    cleanup_error.get_or_insert(err);
                 }
             }
         }
+        .await;
+        cleanup_error.map_or(pages, Err)
     }
 
     /// Seal an upload before it can be named by a runnable import. The returned
@@ -265,38 +275,44 @@ impl ArchiveJobs {
             .map_err(|_| invalid(ValidationReason::BudgetExceeded))?;
         let io_cancel = request.budget.cancellation.child();
         let _stop_io = crate::worker::StopOnDrop(io_cancel.clone());
+        let io = BlockingIo::Upload(&upload, &io_cancel);
         let staged = self
             .0
             .artifacts
             .stage_source(
-                verified.scope(),
                 input,
                 self.0.import_limits.compressed_bytes,
                 &request,
-                BlockingIo::Upload(&upload, &io_cancel),
-                |id, bytes| {
-                    let mut verified = verified.clone();
-                    let request = &request;
-                    let registration = &registration;
-                    let reserve_cancel = caller_cancel.clone();
-                    async move {
-                        registration.check()?;
-                        verified.budget = request.remaining().map_err(|err| {
-                            map_registration_cancel(err, &reserve_cancel, registration.as_ref())
-                        })?;
-                        // Keep the standalone reservation wait isolated from the
-                        // registration's child token so revocation settles cleanly.
-                        verified.budget.cancellation = reserve_cancel;
-                        self.0
-                            .store
-                            .reserve_archive_source_upload(
-                                &verified,
-                                id,
-                                bytes,
-                                self.0.artifacts.namespace,
-                            )
-                            .await
-                    }
+                io,
+                |layout| async {
+                    registration.check()?;
+                    verified.budget = request.remaining().map_err(|err| {
+                        map_registration_cancel(err, &caller_cancel, registration.as_ref())
+                    })?;
+                    // Wait for settlement on caller cancellation, independently
+                    // of revocation of the registration's child token.
+                    verified.budget.cancellation = caller_cancel.clone();
+                    self.0
+                        .store
+                        .reserve_archive_source_upload(
+                            &verified,
+                            layout.id.clone(),
+                            layout.bytes,
+                            self.0.artifacts.namespace,
+                        )
+                        .await?;
+                    request
+                        .run_io(
+                            &io_cancel,
+                            self.0.artifacts.seal(
+                                verified.scope(),
+                                ArchiveObjectKind::Source,
+                                layout,
+                                io,
+                                Some(&self.0.store),
+                            ),
+                        )
+                        .await
                 },
             )
             .await;
@@ -412,7 +428,10 @@ impl ArchiveJobs {
                 self.0.artifacts.namespace,
             )
             .await?;
-        self.0.artifacts.seal(job.scope(), kind, layout, io).await
+        self.0
+            .artifacts
+            .seal(job.scope(), kind, layout, io, Some(&self.0.store))
+            .await
     }
 
     async fn import(

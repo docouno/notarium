@@ -55,9 +55,9 @@ not establish consistency of the two-store pair.
 A dedicated owner thread holds all native handles. Its own Tokio runtime drives
 PostgreSQL I/O independently of the caller's runtime. Dropping an active phase or
 in-flight operation signals cancellation independently of the bounded command
-queue. Stale completed phase handles cannot cancel their successor. An unread
-spool reply remains participant-owned and is cleaned up directly when the
-reply channel is dropped without being received.
+queue. Stale completed phase handles cannot cancel their successor. Dropping an unread spool reply
+or the last spool handle hands cleanup to a dedicated worker without waiting.
+Explicitly closing the last handle waits for cleanup to finish.
 The owner reports the cleanup result after closing native resources and its
 runtime, using the session's completion signal.
 

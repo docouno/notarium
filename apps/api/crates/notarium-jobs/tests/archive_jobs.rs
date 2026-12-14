@@ -1967,8 +1967,12 @@ async fn source_upload_admission_precedes_read(
                 let (mut first, first_input) = tokio::io::duplex(1);
                 let (mut second, second_input) = tokio::io::duplex(1);
                 let mut blocking = tokio::task::JoinSet::new();
+                let mut first_ctx = ctx.clone();
+                first_ctx.budget.cancellation = Cancellation::default();
+                let cancel_first = first_ctx.budget.cancellation.clone();
+                let mut first_job = Box::pin(jobs.stage_import(first_ctx, first_input));
                 tokio::select! {
-                    result = jobs.stage_import(ctx.clone(), first_input) => panic!("first ended early: {result:?}"),
+                    result = &mut first_job => panic!("first ended early: {result:?}"),
                     result = jobs.stage_import(ctx.clone(), second_input) => panic!("second ended early: {result:?}"),
                     () = async {
                         while std::fs::read_dir(&work).unwrap()
@@ -1984,6 +1988,12 @@ async fn source_upload_admission_precedes_read(
                         second.write_all(b"ab").await.unwrap();
                     } => (),
                 };
+                // Drop the second request and explicitly cancel the first.
+                // Neither path can wait for cleanup on the occupied thread.
+                cancel_first.cancel();
+                let result = tokio::time::timeout(Duration::from_secs(2), first_job)
+                    .await.expect("cancellation waited for blocked scratch cleanup");
+                assert!(matches!(result, Err(PortError::Cancelled(_))));
                 dropped.send(()).unwrap();
                 blocking.join_all().await;
             });
@@ -2023,13 +2033,20 @@ async fn stage_import_shares_the_upload_deadline(
     let stream = async {
         // The second byte cannot enter the pipe until the worker has polled
         // the first read, after its initial authority check.
-        if sender.write_all(b"ab").await.is_ok() {
-            tokio::time::sleep(Duration::from_millis(300)).await;
-            clock.delay_once_ms.store(300, Ordering::SeqCst);
-            let _ = sender.shutdown().await;
-        }
+        sender
+            .write_all(b"ab")
+            .await
+            .expect("upload reached the input");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        clock.delay_once_ms.store(300, Ordering::SeqCst);
+        sender.shutdown().await.unwrap();
     };
     let (result, ()) = tokio::join!(jobs.stage_import(ctx, input), stream);
+    assert_eq!(
+        clock.delay_once_ms.load(Ordering::SeqCst),
+        0,
+        "the second authority check must run"
+    );
     assert!(matches!(result, Err(PortError::DeadlineExceeded(_))));
     let db = rusqlite::Connection::open(root.canonical()).unwrap();
     let pinned: i64 = db
