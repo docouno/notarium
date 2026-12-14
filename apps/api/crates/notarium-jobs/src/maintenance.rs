@@ -1,7 +1,4 @@
-use std::{
-    future::Future,
-    sync::{Arc, Mutex},
-};
+use std::{future::Future, num::NonZeroUsize};
 
 use notarium_canonical::{backup::BoundedIoPool, codec};
 use notarium_core::{
@@ -15,21 +12,21 @@ use tokio::{
 
 use crate::{backup_format::invalid, import::check_cancelled};
 
-const SOURCE_WORKERS: usize = 4;
-const BACKUP_IO_WORKERS: usize = 8;
-static SOURCE_SLOTS: Semaphore = Semaphore::const_new(SOURCE_WORKERS);
+const SOURCE_WORKERS: NonZeroUsize = NonZeroUsize::new(4).unwrap();
+const BACKUP_IO_WORKERS: NonZeroUsize = NonZeroUsize::new(8).unwrap();
+static SOURCE_SLOTS: Semaphore = Semaphore::const_new(SOURCE_WORKERS.get());
+static BACKUP_POOL: BoundedIoPool =
+    BoundedIoPool::new("notarium-jobs-backup", BACKUP_IO_WORKERS, "spawn_backup_io");
+static SOURCE_POOL: BoundedIoPool = BoundedIoPool::new(
+    "notarium-jobs-source",
+    SOURCE_WORKERS,
+    "spawn_archive_source",
+);
 
 pub(crate) fn spawn_backup_io<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, PortError> + Send + 'static,
 ) -> Result<oneshot::Receiver<Result<T, PortError>>, PortError> {
-    static BACKUP_POOL: Mutex<Option<Arc<BoundedIoPool>>> = Mutex::new(None);
-    let pool = BoundedIoPool::get_or_init(
-        &BACKUP_POOL,
-        "notarium-jobs-backup",
-        BACKUP_IO_WORKERS,
-        "spawn_backup_io",
-    )?;
-    Ok(pool.spawn("backup_io_worker", work))
+    BACKUP_POOL.spawn("backup_io_worker", work)
 }
 
 /// Run a potentially stalled external archive source read on a dedicated,
@@ -39,7 +36,6 @@ pub(crate) async fn read_source<T: Send + 'static>(
     cancellation: &Cancellation,
     work: impl FnOnce() -> Result<T, PortError> + Send + 'static,
 ) -> Result<T, PortError> {
-    static SOURCE_POOL: Mutex<Option<Arc<BoundedIoPool>>> = Mutex::new(None);
     if cancellation.is_cancelled() {
         return Err(source_cancelled());
     }
@@ -51,16 +47,10 @@ pub(crate) async fn read_source<T: Send + 'static>(
     if cancellation.is_cancelled() {
         return Err(source_cancelled());
     }
-    let pool = BoundedIoPool::get_or_init(
-        &SOURCE_POOL,
-        "notarium-jobs-source",
-        SOURCE_WORKERS,
-        "spawn_archive_source",
-    )?;
-    let rx = pool.spawn("read_archive_source", move || {
+    let rx = SOURCE_POOL.spawn("read_archive_source", move || {
         let _permit = permit;
         work()
-    });
+    })?;
     wait_for_io(cancellation, async move {
         rx.await.map_err(|_| {
             codec::internal_not_committed(

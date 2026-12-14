@@ -59,19 +59,14 @@ impl RequestDeadline {
         io_cancel: &notarium_core::ports::Cancellation,
         operation: impl Future<Output = Result<T, PortError>>,
     ) -> Result<T, PortError> {
-        self.check()?;
-        tokio::select! {
-            biased;
-            () = self.budget.cancellation.cancelled() => {
-                io_cancel.cancel();
-                Err(codec::cancelled_not_committed("archive_request", "archive request cancelled"))
-            }
-            () = tokio::time::sleep_until(self.ends) => {
-                io_cancel.cancel();
-                Err(deadline_error())
-            }
-            result = operation => result,
+        let result = self.wait(operation).await;
+        if matches!(
+            result,
+            Err(PortError::Cancelled(_) | PortError::DeadlineExceeded(_))
+        ) {
+            io_cancel.cancel();
         }
+        result
     }
 }
 
@@ -100,5 +95,12 @@ mod tests {
             request.remaining(),
             Err(PortError::DeadlineExceeded(_))
         ));
+        // An already-expired deadline must still cancel `io_cancel` inside `run_io`.
+        let io_cancel = request.budget.cancellation.child();
+        let expired = request
+            .run_io(&io_cancel, std::future::pending::<Result<(), PortError>>())
+            .await;
+        assert!(matches!(expired, Err(PortError::DeadlineExceeded(_))));
+        assert!(io_cancel.is_cancelled());
     }
 }

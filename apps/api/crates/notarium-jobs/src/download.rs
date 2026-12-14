@@ -72,23 +72,13 @@ impl ArchiveJobs {
             .map_err(|err| {
                 if matches!(err, PortError::Cancelled(_))
                     && !request.budget.cancellation.is_cancelled()
-                    && revocation_cancel.is_cancelled()
                 {
                     DomainError::AuthenticationFailed.into()
                 } else {
                     err
                 }
             })?;
-        if revocation_cancel.is_cancelled() {
-            return Err(DomainError::AuthenticationFailed.into());
-        }
-        readers.lease.check().map_err(|err| {
-            if matches!(err, PortError::Cancelled(_)) {
-                DomainError::AuthenticationFailed.into()
-            } else {
-                err
-            }
-        })?;
+        check_revocation(readers.lease.as_ref(), &revocation_cancel)?;
         let file = request
             .wait(
                 self.artifacts()
@@ -96,9 +86,7 @@ impl ArchiveJobs {
             )
             .await?;
         request.check()?;
-        if revocation_cancel.is_cancelled() {
-            return Err(DomainError::AuthenticationFailed.into());
-        }
+        check_revocation(readers.lease.as_ref(), &revocation_cancel)?;
         Ok(ArchiveDownload {
             jobs: self.clone(),
             pointer,
@@ -187,6 +175,7 @@ impl ArchiveDownload {
         let permit = tokio::select! {
             biased;
             () = self.revocation_cancel.cancelled() => {
+                self.check_not_revoked()?;
                 return Err(DomainError::AuthenticationFailed.into());
             }
             result = request.wait(self.jobs.store().authorize_export_chunk(
@@ -201,6 +190,7 @@ impl ArchiveDownload {
             biased;
             () = self.revocation_cancel.cancelled() => {
                 io_cancel.cancel();
+                self.check_not_revoked()?;
                 return Err(DomainError::AuthenticationFailed.into());
             }
             result = request.wait(async {
@@ -221,13 +211,12 @@ impl ArchiveDownload {
         let mut handoff_budget = request.remaining()?;
         handoff_budget.cancellation = caller_cancel.clone();
         let revocation_cancel = self.revocation_cancel.clone();
+        let lease = std::sync::Arc::clone(&self.readers.lease);
         let delivered = data.len();
         self.jobs
             .store()
             .handoff_export_chunk(&handoff_budget, permit, move || {
-                if revocation_cancel.is_cancelled() {
-                    return Err(DomainError::AuthenticationFailed.into());
-                }
+                check_revocation(lease.as_ref(), &revocation_cancel)?;
                 request.check()?;
                 output(data)
             })
@@ -237,26 +226,88 @@ impl ArchiveDownload {
     }
 
     fn map_revocation_err(&self, err: PortError, caller_cancel: &Cancellation) -> PortError {
-        if matches!(err, PortError::Cancelled(_))
-            && !caller_cancel.is_cancelled()
-            && (self.revocation_cancel.is_cancelled() || self.readers.lease.check().is_err())
-        {
-            DomainError::AuthenticationFailed.into()
+        if matches!(err, PortError::Cancelled(_)) && !caller_cancel.is_cancelled() {
+            self.check_not_revoked().err().unwrap_or(err)
         } else {
             err
         }
     }
 
     fn check_not_revoked(&self) -> Result<(), PortError> {
-        if self.revocation_cancel.is_cancelled() {
-            return Err(DomainError::AuthenticationFailed.into());
+        check_revocation(self.readers.lease.as_ref(), &self.revocation_cancel)
+    }
+}
+
+/// Classify the active revocation registration before checking the raw token so
+/// transient authority loss (`PortError::Unavailable`) is never misclassified
+/// as `DomainError::AuthenticationFailed`.
+fn check_revocation(
+    lease: &dyn notarium_core::ports::ArchiveRevocationLease,
+    revocation_cancel: &Cancellation,
+) -> Result<(), PortError> {
+    lease.check().map_err(|err| {
+        if matches!(err, PortError::Cancelled(_)) {
+            DomainError::AuthenticationFailed.into()
+        } else {
+            err
         }
-        self.readers.lease.check().map_err(|err| {
-            if matches!(err, PortError::Cancelled(_)) {
-                DomainError::AuthenticationFailed.into()
-            } else {
-                err
-            }
-        })
+    })?;
+    if revocation_cancel.is_cancelled() {
+        return Err(DomainError::AuthenticationFailed.into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use notarium_canonical::codec::{cancelled_not_committed, unavailable_retryable};
+    use notarium_core::ports::{ArchiveRevocationLease, PortFuture, RevocationLease};
+    use std::time::Duration;
+
+    struct StubLease(fn() -> Result<(), PortError>);
+
+    impl RevocationLease for StubLease {
+        fn check(&self) -> Result<(), PortError> {
+            (self.0)()
+        }
+    }
+
+    impl ArchiveRevocationLease for StubLease {
+        fn revalidate_archive(&self) -> PortFuture<'_, ()> {
+            Box::pin(async { self.check() })
+        }
+    }
+
+    #[test]
+    fn check_revocation_preserves_unavailable_on_authority_loss_and_maps_revocation() {
+        let cancel = Cancellation::default();
+        let live = StubLease(|| Ok(()));
+        assert!(check_revocation(&live, &cancel).is_ok());
+
+        // Real revocation checked before token flips still maps to AuthenticationFailed.
+        let revoked = StubLease(|| Err(cancelled_not_committed("revoked", "session revoked")));
+        assert!(matches!(
+            check_revocation(&revoked, &cancel),
+            Err(PortError::Domain(DomainError::AuthenticationFailed))
+        ));
+
+        // Transient authority loss cancels the token AND marks the lease Unavailable.
+        cancel.cancel();
+        let lost = StubLease(|| {
+            Err(unavailable_retryable(
+                "authority_lost",
+                "revocation authority lost",
+                Duration::from_millis(50),
+            ))
+        });
+        assert!(matches!(
+            check_revocation(&lost, &cancel),
+            Err(PortError::Unavailable(_))
+        ));
+        assert!(matches!(
+            check_revocation(&revoked, &cancel),
+            Err(PortError::Domain(DomainError::AuthenticationFailed))
+        ));
     }
 }

@@ -127,6 +127,14 @@ impl ArchiveStorage {
     ) -> Result<T, PortError> {
         let storage = self.clone();
         let scratch = io.run(move |_| storage.scratch()).await?;
+        Self::run_with_scratch(scratch, io, work).await
+    }
+
+    async fn run_with_scratch<T, F: Future<Output = Result<T, PortError>>>(
+        scratch: Arc<ScratchDirectory>,
+        io: BlockingIo<'_>,
+        work: impl FnOnce(Arc<ScratchDirectory>) -> F,
+    ) -> Result<T, PortError> {
         let result = work(scratch.clone()).await;
         // Run cleanup under an uncancelled token while preserving blocking
         // admission so cancelled/revoked operations remove scratch immediately.
@@ -168,7 +176,26 @@ impl ArchiveStorage {
     ) -> Result<ArchiveObject, PortError> {
         request.check()?;
         let io_cancel = io.cancellation();
-        self.with_scratch(io, |scratch| async move {
+        let storage = self.clone();
+        let scratch = request
+            .run_io(
+                io_cancel,
+                io.run(move |cancel| {
+                    let scratch = storage.scratch()?;
+                    if cancel.is_cancelled() {
+                        if let Some(scratch) = Arc::into_inner(scratch) {
+                            scratch.remove();
+                        }
+                        return Err(codec::cancelled_not_committed(
+                            "archive_scratch",
+                            "archive scratch cancelled",
+                        ));
+                    }
+                    Ok(scratch)
+                }),
+            )
+            .await?;
+        Self::run_with_scratch(scratch, io, |scratch| async move {
             request
                 .run_io(
                     io_cancel,

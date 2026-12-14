@@ -2933,6 +2933,11 @@ async fn postgres_catalog_rejects_tampered_triggers_and_function_attributes() {
             format!("ALTER FUNCTION \"{schema}\".notarium_bump_archive_privacy() SECURITY INVOKER"),
         ),
         (
+            "non-volatile STABLE trigger function",
+            format!("ALTER FUNCTION \"{schema}\".notarium_bump_archive_privacy() STABLE"),
+            format!("ALTER FUNCTION \"{schema}\".notarium_bump_archive_privacy() VOLATILE"),
+        ),
+        (
             "DISABLE TRIGGER",
             format!(
                 "ALTER TABLE \"{schema}\".folder_heads DISABLE TRIGGER archive_privacy_folder_heads"

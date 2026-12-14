@@ -5,6 +5,7 @@ pub use materialize::import_postgres_spool;
 mod ownership;
 mod phase;
 mod pool;
+#[doc(hidden)]
 pub use pool::BoundedIoPool;
 mod restore;
 // A provisional upload owns its immutable part keys under a publication ID.
@@ -470,11 +471,17 @@ fn validate_backup_budget(budget: BackupBudget) -> Result<(), PortError> {
 
 pub(crate) async fn recover_backup_state(store: &CanonicalStore) -> Result<(), PortError> {
     ownership::recover_holds(store).await?;
-    let dir = resolve_spool_dir(&store.inner)?;
+    // Hold the local CAS/data-root operation gate so an interrupted
+    // `CanonicalRuntime::open` drains spool recovery before releasing
+    // `DataRootOwnerLock`.
+    let guard = crate::blobs::acquire_local_cas_read_gate(&store.inner.local_cas_op_gate).await?;
     let store = store.clone();
-    tokio::task::spawn_blocking(move || ownership::recover_directory(&store, &dir))
-        .await
-        .map_err(|err| internal_not_committed("recover_backup_dir_join", err.to_string()))?
+    pool::run_io("recover_backup_dir", move || {
+        let _guard = guard;
+        let dir = resolve_spool_dir(&store.inner)?;
+        ownership::recover_directory(&store, &dir)
+    })
+    .await
 }
 
 impl CanonicalStore {

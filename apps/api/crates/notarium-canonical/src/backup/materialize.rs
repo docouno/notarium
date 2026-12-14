@@ -13,7 +13,10 @@ use tokio::sync::{Semaphore, mpsc};
 const RESTORE_BATCH_MAX_ROWS: usize = 128;
 const RESTORE_BATCH_MAX_BINDS: usize = 8_000;
 const RESTORE_BATCH_MAX_BYTES: usize = 512 * 1024;
-const RESTORE_CHANNEL_CAPACITY: usize = 64;
+// Bound in-flight restore payloads to at most two pre-assembled batches (or
+// single oversized rows/slices) so a fast parser cannot pile up gigabytes of
+// multi-MiB rows ahead of PostgreSQL inserts.
+const RESTORE_CHANNEL_CAPACITY: usize = 2;
 
 static SOURCE_WORKERS: Semaphore = Semaphore::const_new(2);
 
@@ -59,11 +62,14 @@ pub async fn import_postgres_spool(
     target: &mut Transaction<'_, Postgres>,
 ) -> Result<BackupWitness, PortError> {
     use crate::schema::manifest::TableSpec;
+    use std::cell::RefCell;
+
     enum Event {
-        Row(TableSpec, Vec<PostgresSpoolValue>),
+        Batch(TableSpec, Vec<Vec<PostgresSpoolValue>>),
+        StreamedRow(TableSpec, Vec<PostgresSpoolValue>),
         Slice(u64, Vec<u8>),
     }
-    let (sender, mut rows) = mpsc::channel::<Event>(RESTORE_CHANNEL_CAPACITY);
+    let (sender, mut events) = mpsc::channel::<Event>(RESTORE_CHANNEL_CAPACITY);
     let parser_cancel = cancellation.clone();
     let parser = run_spool_parser(&cancellation, move || {
         let check = || {
@@ -80,7 +86,22 @@ pub async fn import_postgres_spool(
                 .blocking_send(event)
                 .map_err(|_| cancelled_not_committed("pg_spool_import", "restore receiver closed"))
         };
-        super::read_postgres_spool(
+        let pending = RefCell::new((None::<TableSpec>, RowBatch::default()));
+        let flush_pending = || -> Result<(), PortError> {
+            let queued = {
+                let mut state = pending.borrow_mut();
+                if state.1.rows.is_empty() {
+                    None
+                } else {
+                    state.0.map(|table| (table, state.1.take()))
+                }
+            };
+            if let Some((table, batch)) = queued {
+                send(Event::Batch(table, batch))?;
+            }
+            Ok(())
+        };
+        let witness = super::read_postgres_spool(
             input,
             bytes,
             bytes,
@@ -103,27 +124,48 @@ pub async fn import_postgres_spool(
                 ) {
                     return Ok(());
                 }
-                send(Event::Row(table, std::mem::take(row)))
+                let table_changed = pending
+                    .borrow()
+                    .0
+                    .is_some_and(|previous| previous.name != table.name);
+                if table_changed {
+                    flush_pending()?;
+                }
+                let streamed = matches!(row.last(), Some(PostgresSpoolValue::StreamedSnapshot(_)));
+                if streamed {
+                    flush_pending()?;
+                    return send(Event::StreamedRow(table, std::mem::take(row)));
+                }
+                let ready = {
+                    let mut state = pending.borrow_mut();
+                    state.0 = Some(table);
+                    state.1.push(std::mem::take(row))
+                };
+                for batch in ready.into_iter().flatten() {
+                    send(Event::Batch(table, batch))?;
+                }
+                Ok(())
             },
             |offset, slice| {
                 check()?;
+                // Flush any queued rows before staging checkpoint slices so
+                // slice order stays tightly paired with its owning row.
+                flush_pending()?;
                 send(Event::Slice(offset, std::mem::take(slice)))
             },
         )
-        .map(|spool| spool.witness)
+        .map(|spool| spool.witness)?;
+        flush_pending()?;
+        Ok(witness)
     });
     let insert_rows = async {
         let mut have_slice_table = false;
         let mut current: Option<TableSpec> = None;
         let mut columns = String::new();
         let mut statement = String::new();
-        let mut batch = RowBatch::default();
-        while let Some(event) = rows.recv().await {
-            let (table, row) = match event {
+        while let Some(event) = events.recv().await {
+            match event {
                 Event::Slice(offset, bytes) => {
-                    // Flush any queued rows before staging checkpoint slices so
-                    // slice order stays tightly paired with its owning row.
-                    batch.flush(target, &statement).await?;
                     // Stage one checkpoint at a time in the unpublished target.
                     // Assemble once in PostgreSQL, avoiding quadratic bytea appends.
                     if !have_slice_table {
@@ -143,53 +185,23 @@ pub async fn import_postgres_spool(
                         .execute(&mut **target)
                         .await
                         .map_err(import_error)?;
-                    continue;
                 }
-                Event::Row(table, row) => (table, row),
-            };
-            if current.is_none_or(|previous| previous.name != table.name) {
-                batch.flush(target, &statement).await?;
-                if let Some(previous) = current {
-                    finish_staged_table(target, previous.name, &columns).await?;
+                Event::Batch(table, batch) => {
+                    switch_restore_table(target, &mut current, &mut columns, &mut statement, table)
+                        .await?;
+                    insert_row_batch(target, &statement, batch).await?;
                 }
-                current = Some(table);
-                columns = table
-                    .columns
-                    .iter()
-                    .map(|col| col.name)
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let dest = if self_referencing(table.name) {
-                    let create = format!(
-                        "CREATE TEMP TABLE notarium_restore_rows ON COMMIT DROP AS SELECT {columns}
-                         FROM {} WITH NO DATA",
-                        table.name,
-                    );
-                    sqlx::raw_sql(sqlx::AssertSqlSafe(create))
+                Event::StreamedRow(table, row) => {
+                    switch_restore_table(target, &mut current, &mut columns, &mut statement, table)
+                        .await?;
+                    insert_row_batch(target, &statement, std::iter::once(row)).await?;
+                    sqlx::query("TRUNCATE pg_temp.notarium_restore_slices")
                         .execute(&mut **target)
                         .await
                         .map_err(import_error)?;
-                    "pg_temp.notarium_restore_rows"
-                } else {
-                    table.name
-                };
-                statement = format!("INSERT INTO {dest} ({columns}) ");
-            }
-            let streamed = matches!(row.last(), Some(PostgresSpoolValue::StreamedSnapshot(_)));
-            if streamed {
-                batch.flush(target, &statement).await?;
-                insert_row_batch(target, &statement, std::iter::once(row)).await?;
-                sqlx::query("TRUNCATE pg_temp.notarium_restore_slices")
-                    .execute(&mut **target)
-                    .await
-                    .map_err(import_error)?;
-            } else {
-                batch
-                    .push_and_flush_if_full(target, &statement, row)
-                    .await?;
+                }
             }
         }
-        batch.flush(target, &statement).await?;
         if let Some(table) = current {
             finish_staged_table(target, table.name, &columns).await?;
         }
@@ -237,28 +249,37 @@ impl RowBatch {
         (binds, bytes)
     }
 
+    fn push(&mut self, row: Vec<PostgresSpoolValue>) -> [Option<Vec<Vec<PostgresSpoolValue>>>; 2] {
+        let (row_binds, row_bytes) = Self::measure(&row);
+        let before = (!self.rows.is_empty()
+            && (self.rows.len() >= RESTORE_BATCH_MAX_ROWS
+                || self.binds + row_binds > RESTORE_BATCH_MAX_BINDS
+                || self.bytes + row_bytes > RESTORE_BATCH_MAX_BYTES))
+            .then(|| self.take());
+        self.binds += row_binds;
+        self.bytes += row_bytes;
+        self.rows.push(row);
+        let after = (self.rows.len() >= RESTORE_BATCH_MAX_ROWS
+            || self.binds >= RESTORE_BATCH_MAX_BINDS
+            || self.bytes >= RESTORE_BATCH_MAX_BYTES)
+            .then(|| self.take());
+        [before, after]
+    }
+
+    fn take(&mut self) -> Vec<Vec<PostgresSpoolValue>> {
+        self.binds = 0;
+        self.bytes = 0;
+        std::mem::take(&mut self.rows)
+    }
+
     async fn push_and_flush_if_full(
         &mut self,
         target: &mut Transaction<'_, Postgres>,
         statement: &str,
         row: Vec<PostgresSpoolValue>,
     ) -> Result<(), PortError> {
-        let (row_binds, row_bytes) = Self::measure(&row);
-        if !self.rows.is_empty()
-            && (self.rows.len() >= RESTORE_BATCH_MAX_ROWS
-                || self.binds + row_binds > RESTORE_BATCH_MAX_BINDS
-                || self.bytes + row_bytes > RESTORE_BATCH_MAX_BYTES)
-        {
-            self.flush(target, statement).await?;
-        }
-        self.binds += row_binds;
-        self.bytes += row_bytes;
-        self.rows.push(row);
-        if self.rows.len() >= RESTORE_BATCH_MAX_ROWS
-            || self.binds >= RESTORE_BATCH_MAX_BINDS
-            || self.bytes >= RESTORE_BATCH_MAX_BYTES
-        {
-            self.flush(target, statement).await?;
+        for batch in self.push(row).into_iter().flatten() {
+            insert_row_batch(target, statement, batch).await?;
         }
         Ok(())
     }
@@ -271,11 +292,47 @@ impl RowBatch {
         if self.rows.is_empty() {
             return Ok(());
         }
-        let rows = std::mem::take(&mut self.rows);
-        self.binds = 0;
-        self.bytes = 0;
+        let rows = self.take();
         insert_row_batch(target, statement, rows).await
     }
+}
+
+async fn switch_restore_table(
+    target: &mut Transaction<'_, Postgres>,
+    current: &mut Option<crate::schema::manifest::TableSpec>,
+    columns: &mut String,
+    statement: &mut String,
+    table: crate::schema::manifest::TableSpec,
+) -> Result<(), PortError> {
+    if current.is_some_and(|previous| previous.name == table.name) {
+        return Ok(());
+    }
+    if let Some(previous) = *current {
+        finish_staged_table(target, previous.name, columns).await?;
+    }
+    *current = Some(table);
+    *columns = table
+        .columns
+        .iter()
+        .map(|col| col.name)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let dest = if self_referencing(table.name) {
+        let create = format!(
+            "CREATE TEMP TABLE notarium_restore_rows ON COMMIT DROP AS SELECT {columns}
+             FROM {} WITH NO DATA",
+            table.name,
+        );
+        sqlx::raw_sql(sqlx::AssertSqlSafe(create))
+            .execute(&mut **target)
+            .await
+            .map_err(import_error)?;
+        "pg_temp.notarium_restore_rows"
+    } else {
+        table.name
+    };
+    *statement = format!("INSERT INTO {dest} ({columns}) ");
+    Ok(())
 }
 
 fn self_referencing(table: &str) -> bool {
@@ -401,4 +458,50 @@ impl DecodedPostgresSpoolV1 {
 
 fn import_error(error: sqlx::Error) -> PortError {
     internal_not_committed("pg_import_spool_rows", error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn row_batch_groups_small_rows_and_isolates_oversized_rows() {
+        let mut batch = RowBatch::default();
+        let mut emitted = Vec::new();
+
+        // Two small rows accumulate in one batch, then an oversized row flushes
+        // the prior batch and emits itself as an isolated single-row batch.
+        for i in 0..2 {
+            emitted.extend(
+                batch
+                    .push(vec![PostgresSpoolValue::Int(i)])
+                    .into_iter()
+                    .flatten(),
+            );
+        }
+        assert!(emitted.is_empty());
+
+        let big = vec![PostgresSpoolValue::Bytes(vec![
+            7u8;
+            RESTORE_BATCH_MAX_BYTES + 1
+        ])];
+        emitted.extend(batch.push(big).into_iter().flatten());
+        assert_eq!(emitted.len(), 2);
+        assert_eq!(emitted[0].len(), 2);
+        assert_eq!(emitted[1].len(), 1);
+        assert!(batch.rows.is_empty());
+
+        // Exact row cap flushes immediately without waiting for the next row.
+        for i in 0..RESTORE_BATCH_MAX_ROWS as i64 {
+            emitted.extend(
+                batch
+                    .push(vec![PostgresSpoolValue::Int(i)])
+                    .into_iter()
+                    .flatten(),
+            );
+        }
+        assert_eq!(emitted.len(), 3);
+        assert_eq!(emitted[2].len(), RESTORE_BATCH_MAX_ROWS);
+        assert!(batch.rows.is_empty());
+    }
 }

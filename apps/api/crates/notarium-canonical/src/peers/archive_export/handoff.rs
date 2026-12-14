@@ -304,10 +304,11 @@ impl CanonicalStore {
                 // commit concurrently, while emitting zero WAL writes and
                 // leaving all other Spaces and concurrent readers unblocked.
                 let spaces = BTreeSet::from([scope.space_id.clone()]);
-                let _pin = wait_for_handoff(budget, deadline, &revoked, async {
-                    Ok(disclosures.pin(&spaces).await)
-                })
-                .await?;
+                let _pin =
+                    wait_for_handoff(budget, deadline, &revoked, registration.as_ref(), async {
+                        Ok(disclosures.pin(&spaces).await)
+                    })
+                    .await?;
                 self.ensure_open()?;
                 registration.check()?;
                 let remaining = deadline.remaining(budget)?;
@@ -326,7 +327,7 @@ impl CanonicalStore {
                             .verify_handoff_tx(tx, &scope, &binding, &access)
                             .await?;
                         if revoked_check.is_cancelled() {
-                            return Err(DomainError::AuthenticationFailed.into());
+                            return Err(revoked_error(registration.as_ref()));
                         }
                         finish_handoff(
                             &state,
@@ -345,29 +346,31 @@ impl CanonicalStore {
                 hold_for_share_sem,
                 ..
             } => {
-                let _permit = wait_for_handoff(budget, deadline, &revoked, async {
-                    hold_for_share_sem
-                        .clone()
-                        .acquire_owned()
-                        .await
-                        .map_err(|_| {
-                            internal_not_committed(
-                                "handoff_hold_sem_closed",
-                                "PostgreSQL handoff semaphore closed",
+                let _permit =
+                    wait_for_handoff(budget, deadline, &revoked, registration.as_ref(), async {
+                        hold_for_share_sem
+                            .clone()
+                            .acquire_owned()
+                            .await
+                            .map_err(|_| {
+                                internal_not_committed(
+                                    "handoff_hold_sem_closed",
+                                    "PostgreSQL handoff semaphore closed",
+                                )
+                            })
+                    })
+                    .await?;
+                let mut pooled =
+                    wait_for_handoff(budget, deadline, &revoked, registration.as_ref(), async {
+                        pool.acquire().await.map_err(|err| {
+                            unavailable_retryable(
+                                "pg_acquire_handoff",
+                                err.to_string(),
+                                Duration::from_millis(50),
                             )
                         })
-                })
-                .await?;
-                let mut pooled = wait_for_handoff(budget, deadline, &revoked, async {
-                    pool.acquire().await.map_err(|err| {
-                        unavailable_retryable(
-                            "pg_acquire_handoff",
-                            err.to_string(),
-                            Duration::from_millis(50),
-                        )
                     })
-                })
-                .await?;
+                    .await?;
                 let millis = deadline
                     .remaining(budget)?
                     .as_millis()
@@ -380,44 +383,57 @@ impl CanonicalStore {
                      SET LOCAL idle_in_transaction_session_timeout = '{millis}ms'; \
                      SET LOCAL client_connection_check_interval = '20ms'"
                 );
-                let mut tx = wait_for_handoff(budget, deadline, &revoked, async {
-                    lease
-                        .conn()
-                        .begin_with(sqlx::AssertSqlSafe(begin_sql))
-                        .await
-                        .map_err(sql_error)
-                })
-                .await?;
+                let mut tx =
+                    wait_for_handoff(budget, deadline, &revoked, registration.as_ref(), async {
+                        lease
+                            .conn()
+                            .begin_with(sqlx::AssertSqlSafe(begin_sql))
+                            .await
+                            .map_err(sql_error)
+                    })
+                    .await?;
                 // Acquire the shared Space privacy lock first, then the global
                 // revocation fence, matching privacy triggers and Control settlement.
-                let locked = wait_for_handoff_step(budget, deadline, &revoked, async {
-                    sqlx::query(
-                        "WITH privacy AS MATERIALIZED (
-                            SELECT pg_advisory_xact_lock_shared(
-                                hashtextextended(current_schema() || ':' || $1, 7311231))
-                         )
-                         SELECT pg_advisory_xact_lock_shared($2) FROM privacy",
-                    )
-                    .bind(scope.space_id.as_str())
-                    .bind(notarium_core::ports::ARCHIVE_REVOCATION_FENCE)
-                    .execute(&mut *tx)
-                    .await
-                    .map(|_| ())
-                    .map_err(sql_error)
-                })
+                let locked = wait_for_handoff_step(
+                    budget,
+                    deadline,
+                    &revoked,
+                    registration.as_ref(),
+                    async {
+                        sqlx::query(
+                            "WITH privacy AS MATERIALIZED (
+                                SELECT pg_advisory_xact_lock_shared(
+                                    hashtextextended(current_schema() || ':' || $1, 7311231))
+                             )
+                             SELECT pg_advisory_xact_lock_shared($2) FROM privacy",
+                        )
+                        .bind(scope.space_id.as_str())
+                        .bind(notarium_core::ports::ARCHIVE_REVOCATION_FENCE)
+                        .execute(&mut *tx)
+                        .await
+                        .map(|_| ())
+                        .map_err(sql_error)
+                    },
+                )
                 .await;
                 let (tx_result, conn_clean) = match locked {
                     HandoffStep::Done(Ok(())) => {
-                        let verified = wait_for_handoff_step(budget, deadline, &revoked, async {
-                            let mut conn = BackendConn::Postgres(&mut tx);
-                            let expires = self
-                                .verify_handoff_tx(&mut conn, &scope, &binding, &access)
-                                .await?;
-                            // Cross-node revocation notifications may still be in flight.
-                            // Re-read Control authority while the settlement fence is held.
-                            registration.revalidate_archive().await?;
-                            Ok(expires)
-                        })
+                        let verified = wait_for_handoff_step(
+                            budget,
+                            deadline,
+                            &revoked,
+                            registration.as_ref(),
+                            async {
+                                let mut conn = BackendConn::Postgres(&mut tx);
+                                let expires = self
+                                    .verify_handoff_tx(&mut conn, &scope, &binding, &access)
+                                    .await?;
+                                // Cross-node revocation notifications may still be in flight.
+                                // Re-read Control authority while the settlement fence is held.
+                                registration.revalidate_archive().await?;
+                                Ok(expires)
+                            },
+                        )
                         .await;
                         match verified {
                             HandoffStep::Done(Ok(expires)) => (
@@ -446,11 +462,17 @@ impl CanonicalStore {
                 // by deadline/cancellation so a stalled TCP socket drops immediately.
                 if conn_clean
                     && matches!(
-                        wait_for_handoff_step(budget, deadline, &revoked, async {
-                            tx.rollback().await.map_err(|err| {
-                                internal_not_committed("handoff_rollback", err.to_string())
-                            })
-                        })
+                        wait_for_handoff_step(
+                            budget,
+                            deadline,
+                            &revoked,
+                            registration.as_ref(),
+                            async {
+                                tx.rollback().await.map_err(|err| {
+                                    internal_not_committed("handoff_rollback", err.to_string())
+                                })
+                            },
+                        )
                         .await,
                         HandoffStep::Done(Ok(()))
                     )
@@ -833,21 +855,29 @@ enum HandoffStep<T> {
     Aborted(PortError),
 }
 
+fn revoked_error(registration: &dyn ArchiveRevocationLease) -> PortError {
+    match registration.check() {
+        Ok(()) | Err(PortError::Cancelled(_)) => DomainError::AuthenticationFailed.into(),
+        Err(err) => err,
+    }
+}
+
 async fn wait_for_handoff_step<T>(
     budget: &CallBudget,
     deadline: CommandDeadline,
     revoked: &Cancellation,
+    registration: &dyn ArchiveRevocationLease,
     op: impl Future<Output = Result<T, PortError>>,
 ) -> HandoffStep<T> {
     if revoked.is_cancelled() {
-        return HandoffStep::Aborted(DomainError::AuthenticationFailed.into());
+        return HandoffStep::Aborted(revoked_error(registration));
     }
     if let Err(err) = deadline.remaining(budget) {
         return HandoffStep::Aborted(err);
     }
     tokio::select! {
         biased;
-        () = revoked.cancelled() => HandoffStep::Aborted(DomainError::AuthenticationFailed.into()),
+        () = revoked.cancelled() => HandoffStep::Aborted(revoked_error(registration)),
         () = budget.cancellation.cancelled() => HandoffStep::Aborted(cancelled_not_committed(
             "handoff_archive_chunk",
             "download cancelled before handoff",
@@ -864,24 +894,12 @@ async fn wait_for_handoff<T>(
     budget: &CallBudget,
     deadline: CommandDeadline,
     revoked: &Cancellation,
+    registration: &dyn ArchiveRevocationLease,
     op: impl Future<Output = Result<T, PortError>>,
 ) -> Result<T, PortError> {
-    if revoked.is_cancelled() {
-        return Err(DomainError::AuthenticationFailed.into());
-    }
-    deadline.remaining(budget)?;
-    tokio::select! {
-        biased;
-        () = revoked.cancelled() => Err(DomainError::AuthenticationFailed.into()),
-        () = budget.cancellation.cancelled() => Err(cancelled_not_committed(
-            "handoff_archive_chunk",
-            "download cancelled before handoff",
-        )),
-        () = tokio::time::sleep_until(deadline.at) => Err(deadline_not_committed(
-            "handoff_archive_chunk",
-            "download handoff deadline exceeded",
-        )),
-        result = op => result,
+    match wait_for_handoff_step(budget, deadline, revoked, registration, op).await {
+        HandoffStep::Done(result) => result,
+        HandoffStep::Aborted(err) => Err(err),
     }
 }
 

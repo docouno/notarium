@@ -26,7 +26,7 @@ struct PgArchiveAuthority {
 impl PgArchiveAuthority {
     /// One fresh statement via the dedicated read pool. No Control writer
     /// gates or row locks may be acquired under the canonical settlement lock.
-    async fn revalidate(&self, now: i64) -> Result<(), PortError> {
+    async fn revalidate(&self, now: i64, registry: &dyn RevocationLease) -> Result<(), PortError> {
         let read = sqlx::query_scalar::<_, bool>(
             "SELECT EXISTS (
                 SELECT 1 FROM v1_control.users u
@@ -50,7 +50,15 @@ impl PgArchiveAuthority {
         .fetch_one(&self.readers);
         let valid = tokio::select! {
             biased;
-            () = self.cancellation.cancelled() => return Err(denied()),
+            () = self.cancellation.cancelled() => {
+                // Distinguish transient authority loss (`Unavailable`) from real revocation.
+                if let Err(err) = registry.check()
+                    && !matches!(err, PortError::Cancelled(_))
+                {
+                    return Err(err);
+                }
+                return Err(denied());
+            }
             result = tokio::time::timeout(std::time::Duration::from_millis(100), read) => {
                 result.map_err(|_| crate::error::unavailable(
                     "archive authority read", CommitEffect::NotCommitted,
@@ -79,8 +87,16 @@ impl RevocationLease for ArchiveLease {
 impl ArchiveRevocationLease for ArchiveLease {
     fn revalidate_archive(&self) -> PortFuture<'_, ()> {
         Box::pin(async move {
+            if let Err(err) = self.registry.check() {
+                if matches!(err, PortError::Cancelled(_)) {
+                    return Err(denied());
+                }
+                return Err(err);
+            }
             if let Some(postgres) = &self.postgres {
-                postgres.revalidate(self.clock.now_ms()?).await?;
+                postgres
+                    .revalidate(self.clock.now_ms()?, self.registry.as_ref())
+                    .await?;
             }
             Ok(())
         })
@@ -195,9 +211,15 @@ impl ControlService {
                 CommitEffect::NotCommitted,
             )
             .await?;
-        operation
+        if let Err(err) = operation
             .run(tx.rollback(), CommitEffect::NotCommitted)
-            .await?;
+            .await
+        {
+            if matches!(err, PortError::Cancelled(_)) {
+                lease.check()?;
+            }
+            return Err(err);
+        }
         lease.check()?;
         let budget = operation.context(budget.request);
         let scope = caller.scope();

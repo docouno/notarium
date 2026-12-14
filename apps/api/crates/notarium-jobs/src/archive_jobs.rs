@@ -281,7 +281,9 @@ impl ArchiveJobs {
                     let reserve_cancel = caller_cancel.clone();
                     async move {
                         registration.check()?;
-                        verified.budget = request.remaining()?;
+                        verified.budget = request.remaining().map_err(|err| {
+                            map_registration_cancel(err, &reserve_cancel, registration.as_ref())
+                        })?;
                         // Keep the standalone reservation wait isolated from the
                         // registration's child token so revocation settles cleanly.
                         verified.budget.cancellation = reserve_cancel;
@@ -298,17 +300,12 @@ impl ArchiveJobs {
                 },
             )
             .await;
-        let artifact = match staged {
-            Ok(artifact) => artifact,
-            Err(err) => {
-                if matches!(err, PortError::Cancelled(_)) && !caller_cancel.is_cancelled() {
-                    registration.check()?;
-                }
-                return Err(err);
-            }
-        };
+        let artifact = staged
+            .map_err(|err| map_registration_cancel(err, &caller_cancel, registration.as_ref()))?;
         registration.check()?;
-        verified.budget = request.remaining()?;
+        verified.budget = request
+            .remaining()
+            .map_err(|err| map_registration_cancel(err, &caller_cancel, registration.as_ref()))?;
         // A revocation cancels the registration's child token. Keep waiting
         // for the writer's rollback unless the caller itself stops waiting.
         verified.budget.cancellation = caller_cancel;
@@ -369,15 +366,23 @@ impl ArchiveJobs {
             .await?;
         // Keep the original branch's live taint through the writer handoff.
         let auth = ctx.auth().intersect_current(current.auth())?;
+        let caller_cancel = &ctx.budget.cancellation;
+        let read_budget = deadline
+            .remaining()
+            .map_err(|err| map_registration_cancel(err, caller_cancel, registration.as_ref()))?;
         let space = self
             .0
             .store
-            .read_space_with_budget(&ctx.scope().space_id, &deadline.remaining()?)
-            .await?;
+            .read_space_with_budget(&ctx.scope().space_id, &read_budget)
+            .await
+            .map_err(|err| map_registration_cancel(err, caller_cancel, registration.as_ref()))?;
         space.scope.check(ctx.scope())?;
         registration.check()?;
         auth.authorize_job_write(&space.space, None)?;
-        let verified = SpaceContext::new(auth, space.scope, deadline.remaining()?)?;
+        let verified_budget = deadline
+            .remaining()
+            .map_err(|err| map_registration_cancel(err, caller_cancel, registration.as_ref()))?;
+        let verified = SpaceContext::new(auth, space.scope, verified_budget)?;
         Ok((verified, registration))
     }
 
@@ -704,6 +709,18 @@ impl ArchiveOperation for ArchiveJobs {
             }
             Ok(())
         })
+    }
+}
+
+fn map_registration_cancel(
+    err: PortError,
+    caller_cancel: &Cancellation,
+    registration: &dyn ArchiveRevocationLease,
+) -> PortError {
+    if matches!(err, PortError::Cancelled(_)) && !caller_cancel.is_cancelled() {
+        registration.check().err().unwrap_or(err)
+    } else {
+        err
     }
 }
 

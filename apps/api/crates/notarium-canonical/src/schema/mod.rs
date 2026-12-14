@@ -862,6 +862,7 @@ pub async fn verify_postgres_catalog(
         tgnargs: i16,
         lanname: String,
         prosecdef: bool,
+        provolatile: String,
         proconfig: Option<Vec<String>>,
         prosrc: String,
         tgdef: String,
@@ -940,7 +941,7 @@ pub async fn verify_postgres_catalog(
     let trigger_rows: Vec<PgTriggerRow> = sqlx::query_as(
         "SELECT c.relname, t.tgname, pn.nspname AS func_schema, p.proname,
                 t.tgenabled::text AS tgenabled, t.tgnargs, l.lanname,
-                p.prosecdef, p.proconfig, p.prosrc,
+                p.prosecdef, p.provolatile::text AS provolatile, p.proconfig, p.prosrc,
                 pg_catalog.pg_get_triggerdef(t.oid) AS tgdef,
                 pg_catalog.quote_ident($1) AS quoted_schema
          FROM pg_catalog.pg_trigger t
@@ -994,6 +995,7 @@ pub async fn verify_postgres_catalog(
             || row.tgnargs != 0
             || row.lanname != "plpgsql"
             || row.prosecdef
+            || row.provolatile != "v"
             || !config_matches
             || !body_matches
             || !def_matches
