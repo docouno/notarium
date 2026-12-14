@@ -24,6 +24,7 @@ tooling are needed.
 ```sh
 git clone --branch v1 git@github.com:docouno/notarium.git
 cd notarium
+# On the #30 feature branch, run make setup-unica before preflight.
 sh .devkit/runtime/devkit.sh cli doctor .
 make setup
 make doctor

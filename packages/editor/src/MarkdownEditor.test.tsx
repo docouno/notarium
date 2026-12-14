@@ -1,5 +1,5 @@
 import { useState, type ReactElement } from 'react';
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { UnicaProvider } from '@docouno/unica';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -84,7 +84,7 @@ describe('MarkdownEditor', () => {
     render(<ControlledHarness initialValue="" onCancel={onCancel} />);
     const field = screen.getByTestId('note-editor-textarea');
     fireEvent.change(field, { target: { value: '/xyz', selectionStart: 4, selectionEnd: 4 } });
-    expect(screen.getByText('No commands found')).toBeTruthy();
+    expect(screen.getByRole('status').textContent).toBe('No commands found');
     expect(field.hasAttribute('aria-activedescendant')).toBe(false);
     fireEvent.keyDown(field, { key: 'Escape' });
     expect(screen.queryByTestId('editor-slash-menu')).toBeNull();
@@ -102,15 +102,35 @@ describe('MarkdownEditor', () => {
     const menu = screen.getByTestId('editor-slash-menu');
     expect(menu.getAttribute('popover')).toBe('manual');
     expect(menu.getAttribute('data-surface')).toBe('overlay');
-    expect(menu.getAttribute('data-unica-scrollbar')).toBe('always');
+    expect(menu.querySelector('[data-unica-scrollbar="always"]')).not.toBeNull();
     expect(textarea.hasAttribute('aria-expanded')).toBe(false);
     const listboxId = textarea.getAttribute('aria-controls');
     expect(listboxId).toBeTruthy();
-    expect(textarea.getAttribute('aria-activedescendant')).toBe(`${listboxId}-opt-callout`);
+    // jsdom keeps native popovers hidden. Resolve both ID references in the DOM.
+    const listbox = screen.getByRole('listbox', { hidden: true });
+    expect(listbox.id).toBe(listboxId);
+    const option = screen.getByRole('option', { hidden: true });
+    expect(listbox.contains(option)).toBe(true);
+    expect(textarea.getAttribute('aria-activedescendant')).toBe(option.id);
 
-    fireEvent.click(screen.getByTestId('editor-slash-callout'));
+    fireEvent.click(option);
     expect(textarea.value).toContain('> [!NOTE] Title');
     expect(screen.queryByTestId('editor-slash-menu')).toBeNull();
+  });
+
+  it('wraps slash navigation, ignores composing keys and accepts with Tab', () => {
+    render(<ControlledHarness initialValue="" />);
+    const field = screen.getByTestId<HTMLTextAreaElement>('note-editor-textarea');
+    fireEvent.change(field, { target: { value: '/', selectionStart: 1, selectionEnd: 1 } });
+    const options = screen.getAllByRole('option', { hidden: true });
+    fireEvent.keyDown(field, { key: 'ArrowUp' });
+    expect(field.getAttribute('aria-activedescendant')).toBe(options.at(-1)?.id);
+    fireEvent.keyDown(field, { key: 'Enter', isComposing: true });
+    fireEvent.keyDown(field, { key: 'Tab', shiftKey: true });
+    expect(field.value).toBe('/');
+    fireEvent.keyDown(field, { key: 'Tab' });
+    expect(field.value).toBe('---\n');
+    expect(field.hasAttribute('aria-controls')).toBe(false);
   });
 
   it('triggers formatting and save via event.code regardless of keyboard layout', () => {
@@ -127,6 +147,97 @@ describe('MarkdownEditor', () => {
     // Russian layout Ctrl+Ы (physical KeyS) invokes onSave.
     fireEvent.keyDown(textarea, { key: 'ы', code: 'KeyS', ctrlKey: true });
     expect(onSave).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['KeyI', '*'],
+    ['KeyB', '**'],
+    ['KeyE', '`'],
+    ['KeyX', '~~'],
+  ])('toggles existing formatting off with %s', (code, mark) => {
+    render(<ControlledHarness initialValue={mark + 'text' + mark} />);
+    const field = screen.getByTestId<HTMLTextAreaElement>('note-editor-textarea');
+    field.setSelectionRange(mark.length, mark.length + 4);
+    fireEvent.select(field);
+    fireEvent.keyDown(field, { code, ctrlKey: true, shiftKey: code === 'KeyX' });
+    expect(field.value).toBe('text');
+  });
+
+  it.each([
+    ['KeyE', '```js\na=3\n```', 'js\na=3\n'],
+    ['KeyE', '# Note\n```js\na=3\n```', '``js\na=3\n``'],
+    ['KeyE', '```js\nconst x = `abc`;\n```', 'abc'],
+    ['KeyI', '```js\na*b*c\n```', 'b'],
+    ['KeyI', '# Note\n* One\n* Two', ' One\n'],
+    ['KeyB', '# Note\n***\n\nBody\n\n***', '\n\nBody\n\n'],
+    ['KeyI', '# Note\n***\n\nBody\n\n***', '\n\nBody\n\n'],
+    ['KeyI', 'See `a*b*c` here', 'b'],
+    ['KeyI', '# Note\nExample `x +\na*b*c` here', 'b'],
+    ['KeyI', 'See ``a*b*c`` here', 'b'],
+    ['KeyI', '~~~js\na*b*c\n~~~', 'b'],
+    ['KeyI', '[link](https://app.test/*sub*/guide)', 'sub'],
+    ['KeyI', 'https://app.test/*sub*/guide', 'sub'],
+    ['KeyI', 'http://localhost:3000/api/*sub*/x', 'sub'],
+    ['KeyI', 'https://example.test?b=*sub*&c=2', 'sub'],
+    ['KeyI', 'HTTPS://example.test#/*sub*/x', 'sub'],
+    ['KeyB', 'http://[::1]:5173/**sub**/x', 'sub'],
+    ['KeyB', 'https://app.test/**sub**/x', 'sub'],
+    ['KeyX', 'https://app.test/~~sub~~/x', 'sub'],
+    ['KeyI', '    ```js\na*sub*c\n    ```', 'sub'],
+    ['KeyB', '**one**and**two**', 'and'],
+    ['KeyE', '`one`+`two`', '+'],
+    ['KeyB', '**one** and **two**', 'one** and **two'],
+  ])('preserves structural or literal delimiters for %s in %s', (code, source, selected) => {
+    render(<ControlledHarness initialValue={source} />);
+    const field = screen.getByTestId<HTMLTextAreaElement>('note-editor-textarea');
+    const start = source.indexOf(selected);
+    field.setSelectionRange(start, start + selected.length);
+    fireEvent.select(field);
+    fireEvent.keyDown(field, { code, ctrlKey: true, shiftKey: code === 'KeyX' });
+    expect(field.value).toBe(source);
+  });
+
+  it.each([
+    ['# Note\n*****', 9, 10, 'KeyB', '# Note\n*****'],
+    ['**~~word~~**', 4, 8, 'KeyB', '~~word~~'],
+    ['~~**word**~~', 4, 8, 'KeyX', '**word**'],
+    ['**`word`**', 3, 7, 'KeyB', '`word`'],
+    ['***word***', 3, 7, 'KeyB', '*word*'],
+    ['***word***', 3, 7, 'KeyI', '**word**'],
+    ['**word**', 2, 6, 'KeyI', '***word***'],
+    ['```\nx\n```\n**end**', 12, 15, 'KeyB', '```\nx\n```\nend'],
+  ] as const)(
+    'handles structural and nested delimiters for %s at %i–%i with %s',
+    (source, start, end, code, expected) => {
+      render(<ControlledHarness initialValue={source} />);
+      const field = screen.getByTestId<HTMLTextAreaElement>('note-editor-textarea');
+      field.setSelectionRange(start, end);
+      fireEvent.select(field);
+      fireEvent.keyDown(field, { code, ctrlKey: true, shiftKey: code === 'KeyX' });
+      expect(field.value).toBe(expected);
+    },
+  );
+
+  it.each([
+    ['KeyB', '**'],
+    ['KeyI', '*'],
+    ['KeyX', '~~'],
+  ])('keeps selected word spacing outside %s and toggles it back', async (code, mark) => {
+    const source = '# Note\n hello world';
+    render(<ControlledHarness initialValue={source} />);
+    const field = screen.getByTestId<HTMLTextAreaElement>('note-editor-textarea');
+    field.setSelectionRange(7, 14);
+    const command = () =>
+      fireEvent.keyDown(field, { code, ctrlKey: true, shiftKey: code === 'KeyX' });
+    fireEvent.select(field);
+    command();
+    expect(field.value).toBe('# Note\n ' + mark + 'hello' + mark + ' world');
+    await waitFor(() =>
+      expect(field.value.slice(field.selectionStart, field.selectionEnd)).toBe('hello'),
+    );
+    fireEvent.select(field);
+    command();
+    expect(field.value).toBe(source);
   });
 
   it('does not show missing-title alert on a fresh "# " stub, only on body without title', () => {

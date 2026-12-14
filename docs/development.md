@@ -18,6 +18,13 @@ automatically launches and tears down isolated Unix-domain-socket PostgreSQL 16
 and MinIO Community fixtures for `apps/api` without network access; integration
 tests fail closed if fixtures are absent (see [canonical storage](storage.md)).
 
+On #30, run `make setup-unica` before the first Devkit preflight, including
+API-only checkouts. Devkit validates local files across the whole workspace.
+Setup also runs this prerequisite and builds a pinned revision on a cache miss.
+For a local clone, set `UNICA_REPOSITORY` to its absolute path. The
+generated archive is ignored and checked by SHA-256. See the [public beta
+migration checklist](../packages/client/vendor/README.md) before merging #30.
+
 | Command | Purpose |
 | --- | --- |
 | `sh .devkit/runtime/devkit.sh cli doctor .` | Lock-free preflight of host, Docker, Compose, cgroups and checkout (before `make setup`) |

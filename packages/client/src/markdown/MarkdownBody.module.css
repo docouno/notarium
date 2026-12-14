@@ -377,49 +377,6 @@
   text-decoration-color: var(--border-strong);
 }
 
-.codeFrame {
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--surface-s-radius, 8px);
-  background: var(--bg-aside);
-  overflow: hidden;
-}
-
-.codeHeader {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-8);
-  padding: var(--space-4) var(--space-8) var(--space-4) var(--space-12);
-  border-block-end: 1px solid var(--border-subtle);
-}
-
-.codeLang {
-  color: var(--fg-muted);
-  font-family: var(--font-family-mono);
-  font-size: var(--text-size-caption-l);
-  line-height: var(--text-size-caption-l-lh);
-}
-
-.codePre {
-  margin: 0;
-  padding: 0.8em 1em;
-  overflow-x: auto;
-  color: var(--fg-primary);
-  font-family: var(--font-family-mono);
-  font-size: 0.85em;
-  line-height: 1.6;
-  tab-size: 2;
-}
-
-.codePre:focus-visible {
-  outline: 2px solid var(--focus-ring-color);
-  outline-offset: -2px;
-}
-
-.codePre > code {
-  font: inherit;
-}
-
 @media (prefers-reduced-motion: reduce) {
   .wikiLink,
   .externalLink,

@@ -1,18 +1,10 @@
-import {
-  useMemo,
-  useRef,
-  useState,
-  type ComponentType,
-  type ReactElement,
-  type ReactNode,
-} from 'react';
+import { useMemo, useRef, type ComponentType, type ReactElement, type ReactNode } from 'react';
 import { Link } from 'react-router';
-import { Code, Divider, IconButton, Tooltip } from '@docouno/unica';
+import { CodeBlock, Code, Divider, Tooltip } from '@docouno/unica';
 import {
   AlertTriangle,
   Check,
   CheckCircle2,
-  Copy,
   Info,
   OctagonAlert,
   type LucideProps,
@@ -47,45 +39,21 @@ function resolveWikiNote(target: string, notes: readonly NoteSummary[]): NoteSum
 
 export function CodeBlockFrame({
   language,
+  copyLabel,
   code,
 }: {
   readonly language?: string | undefined;
+  readonly copyLabel?: string | undefined;
   readonly code: string;
 }): ReactElement {
-  const { t } = useI18n();
-  const [copied, setCopied] = useState(false);
-
-  const handleCopy = (): void => {
-    const clipboard = navigator.clipboard;
-    if (clipboard) {
-      clipboard.writeText(code).catch(() => {});
-    }
-    setCopied(true);
-    window.setTimeout(() => setCopied(false), 1600);
-  };
-
   return (
-    <div className={styles.codeFrame} data-testid="markdown-code-block">
-      <div className={styles.codeHeader}>
-        <span className={styles.codeLang}>{language || 'text'}</span>
-        <Tooltip label={copied ? t('reader.note.copiedCode') : t('reader.note.copyCode')}>
-          <IconButton
-            size="s"
-            variant="ghost"
-            icon={copied ? Check : Copy}
-            aria-label={copied ? t('reader.note.copiedCode') : t('reader.note.copyCode')}
-            onClick={handleCopy}
-          />
-        </Tooltip>
-      </div>
-      <pre
-        className={`${styles.codePre} unica-scrollbar unica-scrollbar--compact`}
-        dir="ltr"
-        tabIndex={0}
-      >
-        <code>{code}</code>
-      </pre>
-    </div>
+    <CodeBlock
+      source={code}
+      language={language}
+      data-testid="markdown-code-block"
+      copyLabel={copyLabel}
+      lineNumbers={code.split('\n').length >= 6}
+    />
   );
 }
 

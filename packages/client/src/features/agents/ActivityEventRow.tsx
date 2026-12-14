@@ -117,7 +117,14 @@ export function ActivityEventRow({
           {blocks.map(
             ([label, value]) =>
               value !== null &&
-              value !== undefined && <CodeBlockFrame key={label} language={label} code={value} />,
+              value !== undefined && (
+                <CodeBlockFrame
+                  key={label}
+                  language={label}
+                  code={value}
+                  copyLabel={t('reader.note.copyListing', { label })}
+                />
+              ),
           )}
           {blocks.every(([, value]) => value === null || value === undefined) && (
             <Text as="span" size="body-xs" color="muted">

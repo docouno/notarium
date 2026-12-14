@@ -14,6 +14,16 @@
     "resizeNavigation": "Resize navigation sidebar",
     "resizeInspector": "Resize inspector panel"
   },
+  "copyButton": {
+    "label": "Copy",
+    "pending": "Copying…",
+    "success": "Copied",
+    "error": "Copy failed"
+  },
+  "codeBlock": {
+    "copy": "Copy code",
+    "listing": "Code listing"
+  },
   "commandPalette": {
     "dialogLabel": "Quick switcher",
     "clearSearch": "Clear search",

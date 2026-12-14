@@ -18,7 +18,7 @@
   },
   "devDependencies": {
     "@docouno/env": "0.5.1",
-    "@docouno/unica": "file:../client/vendor/docouno-unica-0.1.0-dev.336d4957abfb.tgz",
+    "@docouno/unica": "file:../client/vendor/docouno-unica-0.1.0-dev.9ea1dbaa005d.tgz",
     "@testing-library/dom": "10.4.2",
     "@testing-library/react": "16.3.3",
     "@types/node": "24.19.2",
@@ -71,5 +71,8 @@
   },
   "sideEffects": [
     "**/*.css"
-  ]
+  ],
+  "dependencies": {
+    "@lezer/markdown": "^1.8.3"
+  }
 }

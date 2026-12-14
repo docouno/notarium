@@ -24,12 +24,12 @@ import {
   EmptyTitle,
   Kbd,
   KbdGroup,
+  HighlightText,
 } from '@docouno/unica';
 import { FileText, Search } from 'lucide-react';
 import { effectiveSlug, noteRoute } from '../../app/routePaths.js';
 import { useDataPort } from '../../data/ports.js';
 import { formatCompactDate, useI18n } from '../../i18n/index.js';
-import { highlightText } from './highlightText.js';
 import { SpotlightContext, type SpotlightContextValue } from './spotlightContext.js';
 import styles from './Spotlight.module.css';
 
@@ -64,6 +64,15 @@ interface SpotlightSection {
   readonly key: string;
   readonly label: string;
   readonly items: readonly SpotlightRow[];
+}
+
+function resultMeta(date: string, folder?: string | null) {
+  return (
+    <span className={styles.resultMeta}>
+      <span>{date}</span>
+      {folder && <bdi>{folder}</bdi>}
+    </span>
+  );
 }
 
 export function SpotlightProvider({
@@ -143,27 +152,16 @@ export function SpotlightProvider({
       };
 
     if (trimmed) {
+      const terms = trimmed.split(/\s+/u);
       const hits = port.searchNotes(space, trimmed);
       const items: SpotlightRow[] = hits.map((hit) => {
         const typeLabel = visibleNoteType(hit.noteType);
         const dateText = formatCompactDate(hit.createdAt || hit.modifiedAt, bcp47, port.nowMs());
         return {
           id: hit.id,
-          title: highlightText(hit.title, trimmed),
-          meta: (
-            <>
-              <span>{dateText}</span>
-              {hit.folderPath && (
-                <>
-                  <span className={styles.metaSeparator} aria-hidden="true">
-                    ·
-                  </span>
-                  <span>{hit.folderPath}</span>
-                </>
-              )}
-            </>
-          ),
-          snippet: highlightText(hit.snippet, trimmed),
+          title: <HighlightText text={hit.title} query={terms} />,
+          meta: resultMeta(dateText, hit.folderPath),
+          snippet: <HighlightText text={hit.snippet} query={terms} />,
           trailing: typeLabel ? (
             <Badge size="s" status="neutral">
               {typeLabel}
@@ -182,19 +180,7 @@ export function SpotlightProvider({
       return {
         id: item.id,
         title: item.title,
-        meta: (
-          <>
-            <span>{dateText}</span>
-            {item.folderPath && (
-              <>
-                <span className={styles.metaSeparator} aria-hidden="true">
-                  ·
-                </span>
-                <span>{item.folderPath}</span>
-              </>
-            )}
-          </>
-        ),
+        meta: resultMeta(dateText, item.folderPath),
         trailing: typeLabel ? (
           <Badge size="s" status="neutral">
             {typeLabel}

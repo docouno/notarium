@@ -14,38 +14,17 @@
 }
 
 .items {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-2);
+  margin-inline: var(--space-4);
 }
 
 .item {
-  inline-size: 100%;
-  display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
-  grid-template-rows: auto auto;
-  column-gap: var(--space-8);
-  row-gap: var(--space-2);
-  padding: var(--space-8);
-  border: 0;
-  border-radius: var(--radius-xs);
-  background: transparent;
-  text-align: start;
-  cursor: pointer;
-  transition: background-color 120ms ease;
+  font-weight: normal;
+  line-height: var(--text-size-body-s-lh);
 }
 
-.item:hover {
-  background: var(--neutral-hover-bg);
-}
-
-.item[data-active] {
-  background: var(--bg-surface);
-}
-
-.item:focus-visible {
-  outline: 2px solid var(--focus-ring-color);
-  outline-offset: -2px;
+.item:is(:hover, :active, [aria-pressed='true']) :is(.who, .when, .noChange) {
+  color: var(--neutral-hover-fg);
 }
 
 .version {
@@ -93,14 +72,22 @@
 }
 
 .who {
+  display: flex;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 0 var(--space-8);
   color: var(--fg-muted);
   font-size: var(--text-size-caption-l);
   line-height: var(--text-size-caption-l-lh);
   text-align: end;
-  white-space: nowrap;
+  max-inline-size: 90px;
+  overflow-wrap: anywhere;
+}
+
+.who > bdi {
   overflow: hidden;
   text-overflow: ellipsis;
-  max-inline-size: 112px;
+  white-space: nowrap;
 }
 
 .when {

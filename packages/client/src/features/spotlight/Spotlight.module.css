@@ -5,7 +5,18 @@
   color: var(--accent-soft-fg);
 }
 
-.metaSeparator {
-  margin-inline: 0.35em;
-  color: var(--fg-subtle);
+.resultMeta {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-8);
+}
+
+.resultMeta > span {
+  flex: none;
+}
+
+.resultMeta > bdi {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }

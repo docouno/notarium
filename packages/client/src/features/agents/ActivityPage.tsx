@@ -2,6 +2,7 @@ import { ActivityRow } from './ActivityRow.js';
 import { useRef, useMemo, useState, type ReactElement } from 'react';
 import { Link, Navigate, useNavigate, useParams, useSearchParams } from 'react-router';
 import {
+  StatusDot,
   ActiveFilterBar,
   Badge,
   Button,
@@ -140,13 +141,12 @@ function SessionEpisodeRow({
       session
       data-testid={`activity-session-${session.id}`}
       media={
-        <span
-          role="img"
-          className={styles.sessionState}
-          aria-hidden={session.status === 'archived' || undefined}
-          aria-label={state}
+        <StatusDot
+          active={active}
+          status={active ? 'success' : 'neutral'}
+          className={active ? undefined : styles.inactiveState}
+          label={session.status === 'archived' ? undefined : state}
           title={state}
-          data-active={active}
         />
       }
       label={<bdi>{session.name}</bdi>}
@@ -667,9 +667,10 @@ function SessionDetail({ sessionId }: { sessionId: string }): ReactElement {
           </Text>
           <div className={styles.episodeTitleRow}>
             {session.status === 'active' && (
-              <span
+              <StatusDot
+                status="success"
                 className={styles.activeDot}
-                aria-label={t('agents.activity.badgeActive')}
+                label={t('agents.activity.badgeActive')}
                 title={t('agents.activity.badgeActive')}
               />
             )}

@@ -16,3 +16,6 @@
 !.env.example
 
 .artifacts/
+
+# Local design system builds are generated during setup.
+docouno-unica-*.tgz

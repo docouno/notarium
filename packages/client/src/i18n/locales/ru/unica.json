@@ -14,6 +14,16 @@
     "resizeNavigation": "Изменить ширину панели навигации",
     "resizeInspector": "Изменить ширину инспектора"
   },
+  "copyButton": {
+    "label": "Скопировать",
+    "pending": "Копирование…",
+    "success": "Скопировано",
+    "error": "Ошибка копирования"
+  },
+  "codeBlock": {
+    "copy": "Скопировать код",
+    "listing": "Блок кода"
+  },
   "commandPalette": {
     "dialogLabel": "Быстрый переход",
     "clearSearch": "Очистить поиск",

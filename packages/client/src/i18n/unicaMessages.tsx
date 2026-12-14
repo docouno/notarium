@@ -27,6 +27,13 @@ export function useUnicaMessages(): UnicaMessages {
         resizeNavigation: t('unica.appShell.resizeNavigation'),
         resizeInspector: t('unica.appShell.resizeInspector'),
       },
+      copyButton: {
+        label: t('unica.copyButton.label'),
+        pending: t('unica.copyButton.pending'),
+        success: t('unica.copyButton.success'),
+        error: t('unica.copyButton.error'),
+      },
+      codeBlock: { copy: t('unica.codeBlock.copy'), listing: t('unica.codeBlock.listing') },
       commandPalette: {
         dialogLabel: t('unica.commandPalette.dialogLabel'),
         clearSearch: t('unica.commandPalette.clearSearch'),

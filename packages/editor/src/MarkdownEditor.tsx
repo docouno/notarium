@@ -1,8 +1,8 @@
+import { textareaCaret } from './textareaCaret.js';
 import {
   forwardRef,
   useEffect,
   useLayoutEffect,
-  useId,
   useImperativeHandle,
   useMemo,
   useRef,
@@ -11,7 +11,15 @@ import {
   type KeyboardEvent,
   type ReactElement,
 } from 'react';
-import { Alert, AlertDescription, Button, Icon, IconButton, Text, Tooltip } from '@docouno/unica';
+import {
+  FloatingToolbar,
+  SuggestionMenu,
+  useSuggestionNavigation,
+  Alert,
+  AlertDescription,
+  Button,
+  Text,
+} from '@docouno/unica';
 import {
   Bold,
   Code,
@@ -32,6 +40,7 @@ import {
   computeDocumentStats,
   detectSlashTrigger,
   extractDocumentTitle,
+  inlineActions,
   prefixCurrentLine,
   wrapTextSelection,
 } from './markdownText.js';
@@ -42,7 +51,6 @@ import {
   type MarkdownEditorHandle,
   type MarkdownEditorProps,
 } from './types.js';
-import { positionCommands } from './slashPosition.js';
 import styles from './MarkdownEditor.module.css';
 
 function buildDefaultSlashItems(messages: EditorMessages): readonly EditorSlashItem[] {
@@ -184,19 +192,21 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
     );
 
     const textareaRef = useRef<HTMLTextAreaElement>(null);
-    const toolbarRef = useRef<HTMLDivElement>(null);
-    const slashPopoverRef = useRef<HTMLDivElement>(null);
-    const slashOptionRefs = useRef<Array<HTMLButtonElement | null>>([]);
+    const [bar, setBar] = useState<HTMLDivElement | null>(null);
+    const [editor, setEditor] = useState<HTMLTextAreaElement | null>(null);
+    const mirror = useRef<HTMLDivElement>(null);
+    const [dismissed, setDismissed] = useState<string | null>(null);
+    const [enterBar, setEnterBar] = useState(false);
+    useLayoutEffect(() => {
+      setEditor(textareaRef.current);
+    }, [preview]);
     const [selection, setSelection] = useState<{ readonly start: number; readonly end: number }>({
       start: 0,
       end: 0,
     });
     const [focused, setFocused] = useState(false);
-    const [slashIndex, setSlashIndex] = useState(0);
-    const [slashDismissedAt, setSlashDismissedAt] = useState<number | null>(null);
 
-    const slashListId = useId();
-    const slashHeadingId = useId();
+    const [slashDismissedAt, setSlashDismissedAt] = useState<number | null>(null);
 
     const commands = useMemo<readonly EditorSlashItem[]>(() => {
       const base = slashItems ?? buildDefaultSlashItems(msg);
@@ -246,8 +256,19 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
       if (!el || preview) {
         return;
       }
+      // Preserve the canvas extent while measuring. Shrinking a live scroll
+      // owner to the minimum textarea height can discard its scroll position.
+      const canvas = el.parentElement;
+      if (!canvas) {
+        return;
+      }
+      const previousMin = canvas.style.minBlockSize;
+      canvas.style.minBlockSize = `${canvas.offsetHeight}px`;
+      el.style.flex = 'none';
       el.style.height = 'auto';
       el.style.height = `${Math.max(el.scrollHeight, 380)}px`;
+      el.style.removeProperty('flex');
+      canvas.style.minBlockSize = previousMin;
     }, [value, preview]);
 
     const extracted = useMemo(() => extractDocumentTitle(value), [value]);
@@ -278,37 +299,26 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
       slashTriggerPos !== null &&
       slashDismissedAt !== slashTriggerPos &&
       commands.length > 0;
-    const safeSlashIdx = slashIndex < filteredSlash.length ? slashIndex : 0;
-    const activeSlashItem = slashOpen ? filteredSlash[safeSlashIdx] : undefined;
-
-    useLayoutEffect(() => {
-      const field = textareaRef.current;
-      const menu = slashPopoverRef.current;
-      if (slashOpen && slashTriggerPos !== null && menu && field) {
-        return positionCommands(field, menu, slashTriggerPos, () =>
-          setSlashDismissedAt(slashTriggerPos),
-        );
+    const options = filteredSlash.map((item) => ({
+      key: item.id,
+      label: item.label,
+      icon: item.icon,
+      hint: item.hint,
+    }));
+    const dismissSlash = () => setSlashDismissedAt(slashTriggerPos);
+    const choose = (key: string) => {
+      const item = filteredSlash.find((item) => item.id === key);
+      if (item) {
+        commitSlashItem(item);
       }
-    }, [slashOpen, slashTriggerPos, filteredSlash.length]);
-
-    // Keep the keyboard-selected slash item scrolled into view.
-    useEffect(() => {
-      if (!slashOpen) {
-        return;
-      }
-      const optionEl = slashOptionRefs.current[safeSlashIdx];
-      const menu = slashPopoverRef.current;
-      if (!optionEl || !menu) {
-        return;
-      }
-      const top = optionEl.getBoundingClientRect().top - menu.getBoundingClientRect().top;
-      if (top < 0) {
-        menu.scrollTop += top;
-      } else if (top + optionEl.offsetHeight > menu.clientHeight) {
-        menu.scrollTop += top + optionEl.offsetHeight - menu.clientHeight;
-      }
-    }, [safeSlashIdx, slashOpen]);
-
+    };
+    const navigation = useSuggestionNavigation({
+      open: slashOpen,
+      options,
+      onChoose: choose,
+      onDismiss: dismissSlash,
+      loop: true,
+    });
     const onSaveRef = useRef(onSave);
     const onCancelRef = useRef(onCancel);
     const slashOpenRef = useRef(slashOpen);
@@ -341,7 +351,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
         if (
           event.key === 'Escape' &&
           !slashOpenRef.current &&
-          !isOpenMenuOrListboxPresent(slashPopoverRef.current) &&
+          !isOpenMenuOrListboxPresent() &&
           onCancelRef.current
         ) {
           event.preventDefault();
@@ -364,17 +374,21 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
       requestAnimationFrame(() => {
         const el = textareaRef.current;
         if (el) {
-          el.focus();
+          el.focus({ preventScroll: true });
           el.setSelectionRange(caretStart, caretEnd);
         }
       });
     };
 
     const runWrap = (before: string, after = before, placeholder = 'text'): void => {
+      // A word selected with the keyboard often includes a space. Markdown
+      // emphasis needs both delimiters against the text they format.
+      const trim = hasSelection && before === after && before !== '`';
+      const text = trim ? value.slice(selection.start, selection.end) : '';
       const res = wrapTextSelection(
         value,
-        selection.start,
-        selection.end,
+        selection.start + text.length - text.trimStart().length,
+        selection.end - text.length + text.trimEnd().length,
         before,
         after,
         placeholder,
@@ -400,34 +414,63 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
       );
       commitEdit(res.content, res.selectionStart, res.selectionEnd);
       setSlashDismissedAt(null);
-      setSlashIndex(0);
+    };
+
+    const actionsAt = useMemo(
+      () => (hasSelection ? inlineActions(value) : null),
+      [hasSelection, value],
+    );
+    const inlineAction = actionsAt?.(selection.start, selection.end) ?? (() => 'wrap' as const);
+    const toggleWrap = (mark: string): void => {
+      const action = inlineAction(mark);
+      if (action === 'disabled') {
+        return;
+      }
+      if (action === 'wrap') {
+        runWrap(mark);
+        return;
+      }
+      const { from, to } = action;
+      commitEdit(
+        value.slice(0, from) + value.slice(from + mark.length, to - mark.length) + value.slice(to),
+        selection.start - mark.length,
+        selection.end - mark.length,
+      );
     };
 
     const handleTextareaKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>): void => {
       if (event.nativeEvent.isComposing || event.keyCode === 229) {
         return;
       }
-      if (slashOpen) {
-        if (activeSlashItem && event.key === 'ArrowDown') {
-          event.preventDefault();
-          setSlashIndex((prev) => (prev + 1) % filteredSlash.length);
-          return;
-        }
-        if (activeSlashItem && event.key === 'ArrowUp') {
-          event.preventDefault();
-          setSlashIndex((prev) => (prev - 1 + filteredSlash.length) % filteredSlash.length);
-          return;
-        }
-        if (activeSlashItem && (event.key === 'Enter' || event.key === 'Tab')) {
-          event.preventDefault();
-          commitSlashItem(activeSlashItem);
-          return;
-        }
-        if (event.key === 'Escape') {
-          event.preventDefault();
-          setSlashDismissedAt(slashTriggerPos);
-          return;
-        }
+      if (navigation.handleKey(event.nativeEvent)) {
+        event.preventDefault();
+        return;
+      }
+      // Tab confirms the current command in this editor. Shift+Tab leaves the field.
+      const { activeKey } = navigation.menuProps;
+      if (
+        activeKey !== undefined &&
+        event.key === 'Tab' &&
+        !event.shiftKey &&
+        !event.ctrlKey &&
+        !event.altKey &&
+        !event.metaKey
+      ) {
+        event.preventDefault();
+        navigation.menuProps.onChoose(activeKey);
+        return;
+      }
+      if (hasSelection && event.key === 'F8') {
+        event.preventDefault();
+        setDismissed(null);
+        setEnterBar(true);
+        return;
+      }
+      if (barOpen && event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        setDismissed(rangeKey);
+        return;
       }
 
       const mod = event.metaKey || event.ctrlKey;
@@ -447,17 +490,17 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
       }
       if (mod && event.code === 'KeyB') {
         event.preventDefault();
-        runWrap('**');
+        toggleWrap('**');
         return;
       }
       if (mod && event.code === 'KeyI') {
         event.preventDefault();
-        runWrap('*');
+        toggleWrap('*');
         return;
       }
       if (mod && event.code === 'KeyE') {
         event.preventDefault();
-        runWrap('`');
+        toggleWrap('`');
         return;
       }
       if (mod && event.code === 'KeyK') {
@@ -467,7 +510,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
       }
       if (mod && event.shiftKey && event.code === 'KeyX') {
         event.preventDefault();
-        runWrap('~~');
+        toggleWrap('~~');
       }
     };
 
@@ -487,14 +530,58 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
 
     const handleSurfaceBlur = (event: FocusEvent<HTMLTextAreaElement>): void => {
       const nextTarget = event.relatedTarget as Node | null;
-      if (
-        nextTarget &&
-        (toolbarRef.current?.contains(nextTarget) || slashPopoverRef.current?.contains(nextTarget))
-      ) {
+      if (nextTarget && bar?.contains(nextTarget)) {
         return;
       }
       setFocused(false);
     };
+
+    const rangeKey = selection.start + '-' + selection.end;
+    const barOpen = hasSelection && dismissed !== rangeKey;
+    useLayoutEffect(() => {
+      if (dismissed !== rangeKey) {
+        setDismissed(null);
+      }
+    }, [rangeKey, dismissed]);
+    useLayoutEffect(() => {
+      if (enterBar && barOpen && bar) {
+        bar
+          .querySelector<HTMLButtonElement>('button[tabindex="0"]')
+          ?.focus({ preventScroll: true });
+        setEnterBar(false);
+      }
+    }, [bar, barOpen, enterBar]);
+    const wrappers = [
+      ['bold', msg.formatBold, Bold, '**'],
+      ['italic', msg.formatItalic, Italic, '*'],
+      ['strike', msg.formatStrike, Strikethrough, '~~'],
+      ['code', msg.formatCode, Code, '`'],
+    ] as const;
+    const actions = [
+      ...wrappers.map(([id, label, icon, mark]) => ({
+        id,
+        label,
+        icon,
+        pressed: typeof inlineAction(mark) === 'object',
+        disabled: inlineAction(mark) === 'disabled',
+        apply: () => toggleWrap(mark),
+      })),
+      {
+        id: 'link',
+        label: msg.formatLink,
+        icon: Link2,
+        apply: () => runWrap('[', '](https://)', 'link'),
+      },
+      {
+        id: 'heading',
+        separatorBefore: true,
+        label: msg.formatHeading,
+        icon: Heading,
+        apply: () => runPrefixLine('## '),
+      },
+      { id: 'list', label: msg.formatBullet, icon: List, apply: () => runPrefixLine('- ') },
+      { id: 'quote', label: msg.formatQuote, icon: Quote, apply: () => runPrefixLine('> ') },
+    ];
 
     const shouldWarnMissingTitle =
       showMissingTitleWarning && !preview && !extracted.title && extracted.body.trim().length > 0;
@@ -511,97 +598,25 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
             </Alert>
           )}
 
-          {hasSelection && (
+          <div
+            aria-hidden="true"
+            style={{
+              position: 'absolute',
+              inset: 0,
+              visibility: 'hidden',
+              overflow: 'clip',
+              pointerEvents: 'none',
+            }}
+          >
             <div
-              ref={toolbarRef}
-              className={styles.floatingBar}
-              role="toolbar"
-              aria-label={msg.formattingToolbar}
-              data-testid="editor-format-bar"
-            >
-              <Tooltip label={msg.formatBold}>
-                <IconButton
-                  size="s"
-                  variant="ghost"
-                  icon={Bold}
-                  aria-label={msg.formatBold}
-                  onMouseDown={(event) => event.preventDefault()}
-                  onClick={() => runWrap('**')}
-                />
-              </Tooltip>
-              <Tooltip label={msg.formatItalic}>
-                <IconButton
-                  size="s"
-                  variant="ghost"
-                  icon={Italic}
-                  aria-label={msg.formatItalic}
-                  onMouseDown={(event) => event.preventDefault()}
-                  onClick={() => runWrap('*')}
-                />
-              </Tooltip>
-              <Tooltip label={msg.formatStrike}>
-                <IconButton
-                  size="s"
-                  variant="ghost"
-                  icon={Strikethrough}
-                  aria-label={msg.formatStrike}
-                  onMouseDown={(event) => event.preventDefault()}
-                  onClick={() => runWrap('~~')}
-                />
-              </Tooltip>
-              <Tooltip label={msg.formatCode}>
-                <IconButton
-                  size="s"
-                  variant="ghost"
-                  icon={Code}
-                  aria-label={msg.formatCode}
-                  onMouseDown={(event) => event.preventDefault()}
-                  onClick={() => runWrap('`')}
-                />
-              </Tooltip>
-              <Tooltip label={msg.formatLink}>
-                <IconButton
-                  size="s"
-                  variant="ghost"
-                  icon={Link2}
-                  aria-label={msg.formatLink}
-                  onMouseDown={(event) => event.preventDefault()}
-                  onClick={() => runWrap('[', '](https://)', 'link')}
-                />
-              </Tooltip>
-              <span className={styles.barSep} aria-hidden="true" />
-              <Tooltip label={msg.formatHeading}>
-                <IconButton
-                  size="s"
-                  variant="ghost"
-                  icon={Heading}
-                  aria-label={msg.formatHeading}
-                  onMouseDown={(event) => event.preventDefault()}
-                  onClick={() => runPrefixLine('## ')}
-                />
-              </Tooltip>
-              <Tooltip label={msg.formatBullet}>
-                <IconButton
-                  size="s"
-                  variant="ghost"
-                  icon={List}
-                  aria-label={msg.formatBullet}
-                  onMouseDown={(event) => event.preventDefault()}
-                  onClick={() => runPrefixLine('- ')}
-                />
-              </Tooltip>
-              <Tooltip label={msg.formatQuote}>
-                <IconButton
-                  size="s"
-                  variant="ghost"
-                  icon={Quote}
-                  aria-label={msg.formatQuote}
-                  onMouseDown={(event) => event.preventDefault()}
-                  onClick={() => runPrefixLine('> ')}
-                />
-              </Tooltip>
-            </div>
-          )}
+              ref={mirror}
+              style={{
+                boxSizing: 'border-box',
+                whiteSpace: 'pre-wrap',
+                overflowWrap: 'break-word',
+              }}
+            />
+          </div>
 
           {preview ? (
             renderPreview ? (
@@ -622,7 +637,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
                   const pos = event.currentTarget.selectionStart;
                   onChange(next);
                   setSelection({ start: pos, end: event.currentTarget.selectionEnd });
-                  setSlashIndex(0);
+
                   const nextTrigger = detectSlashTrigger(
                     next,
                     pos,
@@ -641,63 +656,48 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
                 placeholder={msg.placeholder}
                 aria-label={msg.editorAriaLabel}
                 aria-haspopup="listbox"
-                aria-controls={slashOpen ? slashListId : undefined}
-                aria-activedescendant={
-                  activeSlashItem ? `${slashListId}-opt-${activeSlashItem.id}` : undefined
-                }
+                aria-keyshortcuts="F8"
+                {...navigation.editorProps}
                 data-testid="note-editor-textarea"
               />
 
-              {slashOpen && (
-                <div
-                  popover="manual"
-                  data-surface="overlay"
-                  ref={slashPopoverRef}
-                  className={`${styles.slashPopover} unica-overlay-surface unica-scrollbar unica-scrollbar--compact`}
-                  data-unica-scrollbar="always"
-                  data-testid="editor-slash-menu"
-                >
-                  <div id={slashHeadingId} className={styles.slashHeading}>
-                    {msg.slashTitle}
-                  </div>
-                  <div
-                    id={slashListId}
-                    role="listbox"
-                    aria-labelledby={slashHeadingId}
-                    className={styles.slashList}
-                  >
-                    {filteredSlash.map((item, idx) => (
-                      <button
-                        key={item.id}
-                        ref={(node) => {
-                          slashOptionRefs.current[idx] = node;
-                        }}
-                        id={`${slashListId}-opt-${item.id}`}
-                        type="button"
-                        role="option"
-                        tabIndex={-1}
-                        aria-selected={idx === safeSlashIdx}
-                        className={styles.slashItem}
-                        data-active={idx === safeSlashIdx ? 'true' : undefined}
-                        onMouseDown={(event) => event.preventDefault()}
-                        onClick={() => commitSlashItem(item)}
-                        data-testid={`editor-slash-${item.id}`}
-                      >
-                        <span className={styles.slashItemLeft}>
-                          <Icon icon={item.icon} size="s" color="muted" usage="slot" />
-                          <span>{item.label}</span>
-                        </span>
-                        <span className={styles.slashHint}>{item.hint}</span>
-                      </button>
-                    ))}
-                  </div>
-                  {!activeSlashItem && (
-                    <div role="status" className={styles.slashHeading}>
-                      {msg.slashEmpty}
-                    </div>
-                  )}
-                </div>
+              {barOpen && (
+                <FloatingToolbar
+                  label={msg.formattingToolbar}
+                  ref={setBar}
+                  anchor={{
+                    editor,
+                    getAnchor: () =>
+                      editor && mirror.current ? textareaCaret(editor, mirror.current, true) : null,
+                  }}
+                  actions={actions}
+                  data-testid="editor-format-bar"
+                  onAction={(key) => actions.find((action) => action.id === key)?.apply()}
+                  onExit={() => {
+                    setDismissed(rangeKey);
+                    if (document.activeElement !== editor) {
+                      setFocused(false);
+                    }
+                  }}
+                  onEscape={() => {
+                    setDismissed(rangeKey);
+                    editor?.focus({ preventScroll: true });
+                  }}
+                />
               )}
+              <SuggestionMenu
+                {...navigation.menuProps}
+                data-testid={slashOpen ? 'editor-slash-menu' : undefined}
+                label={msg.slashTitle}
+                anchor={{
+                  editor,
+                  getAnchor: () =>
+                    editor && mirror.current
+                      ? textareaCaret(editor, mirror.current, false, slashTriggerPos ?? undefined)
+                      : null,
+                }}
+                emptyMessage={msg.slashEmpty}
+              />
             </>
           )}
         </div>
@@ -723,9 +723,16 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
             <div className={styles.statusRight}>
               <Text as="span" size="caption-l" color="muted" className={styles.tabular}>
                 {hasSelection ? `${msg.selectionPrefix}: ` : ''}
-                {msg.formatWords(stats.words)} · {msg.formatChars(stats.chars)}
-                {!hasSelection && stats.minutes > 0 ? ` · ${msg.formatMinutes(stats.minutes)}` : ''}
+                {msg.formatWords(stats.words)}
               </Text>
+              <Text as="span" size="caption-l" color="muted" className={styles.tabular}>
+                {msg.formatChars(stats.chars)}
+              </Text>
+              {!hasSelection && stats.minutes > 0 && (
+                <Text as="span" size="caption-l" color="muted" className={styles.tabular}>
+                  {msg.formatMinutes(stats.minutes)}
+                </Text>
+              )}
             </div>
           </footer>
         )}

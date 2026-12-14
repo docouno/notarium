@@ -1,3 +1,8 @@
+/* Keep action and metadata columns fixed as records expand in the workspace. */
+main:has(.page) {
+  scrollbar-gutter: stable;
+}
+
 .page {
   display: flex;
   flex-direction: column;
@@ -31,11 +36,6 @@
 }
 
 .activeDot {
-  flex: none;
-  inline-size: 7px;
-  block-size: 7px;
-  border-radius: var(--radius-circular);
-  background: var(--status-success-signal);
   margin-inline: 3px;
 }
 
@@ -228,6 +228,7 @@
 .entry {
   --row-size: var(--size-m-height);
   --action: var(--size-m-height);
+  --action-size: var(--size-s-height);
   --inset: var(--space-12);
   --icon: var(--size-m-icon);
   --step: calc(var(--inset) + var(--icon) + var(--size-m-gap));
@@ -235,6 +236,10 @@
   --line: var(--text-size-body-xs-lh);
   --top: calc((var(--row-size) - var(--line)) / 2);
   --branch-color: var(--border-default);
+  --head-radius: min(
+    var(--surface-s-radius),
+    max(var(--radius-xs), var(--surface-s-radius) - 1px - var(--edge))
+  );
   position: relative;
   display: flow-root;
   min-inline-size: 0;
@@ -242,6 +247,14 @@
   overflow-wrap: anywhere;
 }
 .records > .entry + .entry {
+  margin-block-start: 1px;
+}
+.records > .entry + .entry::before {
+  content: '';
+  position: absolute;
+  pointer-events: none;
+  inset-block-start: -1px;
+  inset-inline: var(--space-16);
   border-block-start: 1px solid var(--border-subtle);
 }
 .activityHead {
@@ -249,7 +262,7 @@
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
   margin: var(--edge);
-  border-radius: var(--size-m-radius);
+  border-radius: var(--head-radius);
 }
 .toggle {
   position: absolute;
@@ -350,18 +363,10 @@
   font-size: var(--text-size-body-s);
   font-weight: 550;
 }
-.sessionState {
-  inline-size: 8px;
-  block-size: 8px;
-  flex: none;
-  border-radius: var(--radius-full);
-  color: var(--fg-muted);
-  border: 1px solid currentColor;
-  box-sizing: border-box;
-}
-.sessionState[data-active='true'] {
-  color: var(--status-success-signal);
-  background: currentColor;
+@media (forced-colors: none) {
+  .inactiveState {
+    color: var(--fg-muted);
+  }
 }
 .menu {
   grid-area: 1/2/3;
@@ -377,6 +382,12 @@
 .menu > * {
   pointer-events: auto;
 }
+.menu > button {
+  border-radius: min(
+    var(--head-radius),
+    max(var(--radius-xs), var(--head-radius) - (var(--action) - var(--action-size)) / 2)
+  );
+}
 @media (hover: hover) and (forced-colors: none) {
   .activityHead:has(.toggle):hover {
     background: var(--neutral-hover-bg);
@@ -385,6 +396,9 @@
     color: var(--fg-primary);
     text-decoration-line: none;
   }
+}
+.activityHead:has(.menu [aria-expanded='true']) {
+  background: var(--neutral-hover-bg);
 }
 .details {
   padding: var(--edge);
@@ -406,12 +420,13 @@
 .branch > .entry::before {
   inset-block: 0 auto;
   block-size: calc(var(--edge) + var(--row-size) / 2);
-  inline-size: calc(var(--step) - var(--inset) - var(--icon) / 2);
+  inline-size: calc(var(--step) - var(--inset) - var(--icon) / 2 - var(--space-2));
   border-block-end: 1px solid var(--branch-color);
+  border-end-start-radius: var(--size-s-radius);
 }
 .branch > .entry:not(:last-child)::after {
   inset-block-end: 0;
-  inset-block-start: calc(var(--edge) + var(--row-size) / 2);
+  inset-block-start: calc(var(--edge) + var(--row-size) / 2 - var(--size-s-radius));
 }
 .activityHead:has(.menu) .toggle[aria-expanded='true']::after {
   content: '';
@@ -485,7 +500,8 @@
 @media (any-pointer: coarse) {
   .entry {
     --row-size: max(44px, var(--size-m-height));
-    --action: calc(44px + 2 * var(--edge));
+    --action-size: 44px;
+    --action: calc(var(--action-size) + 2 * var(--edge));
   }
   .entry[data-session] {
     --row-size: var(--action);
@@ -503,8 +519,8 @@
     pointer-events: auto;
   }
   .menu > button {
-    min-inline-size: 44px;
-    min-block-size: 44px;
+    min-inline-size: var(--action-size);
+    min-block-size: var(--action-size);
   }
   .activityHead :is(.sessionLink, a.target) {
     display: inline-flex;
@@ -521,11 +537,6 @@
 @media (forced-colors: active) {
   .entry {
     --branch-color: CanvasText;
-  }
-  .sessionState,
-  .sessionState[data-active='true'] {
-    forced-color-adjust: none;
-    color: CanvasText;
   }
   .toggle:focus-visible {
     outline-color: Highlight;
