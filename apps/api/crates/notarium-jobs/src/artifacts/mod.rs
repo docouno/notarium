@@ -28,6 +28,7 @@ use tokio::{
     sync::Semaphore,
 };
 
+pub(super) use crate::backup_format::invalid;
 use crate::{import::check_cancelled, worker::BlockingIo};
 
 mod local;
@@ -90,10 +91,16 @@ impl ArchiveStorage {
         if remote.application_prefix().is_empty() {
             return Err(invalid(ValidationReason::InvalidPathComponent));
         }
+        let root = root.clone();
+        let local = tokio::task::spawn_blocking(move || open_local(&root))
+            .await
+            .map_err(|err| {
+                codec::internal_not_committed("open_archive_storage", err.to_string())
+            })??;
         Ok(Self {
             namespace,
             installation,
-            local: Arc::new(open_local(root)?),
+            local: Arc::new(local),
             remote: Some(Arc::new(remote)),
         })
     }
@@ -138,10 +145,7 @@ impl ArchiveStorage {
         // Run cleanup under an uncancelled token while preserving blocking
         // admission so cancelled/revoked operations remove scratch immediately.
         let uncancelled = Cancellation::default();
-        let cleanup_io = match io {
-            BlockingIo::Pool(pool, _) => BlockingIo::Pool(pool, &uncancelled),
-            BlockingIo::Upload(permit, _) => BlockingIo::Upload(permit, &uncancelled),
-        };
+        let cleanup_io = io.with_cancellation(&uncancelled);
         let _ = cleanup_io
             .run(move |_| {
                 if let Some(scratch) = Arc::into_inner(scratch) {
@@ -671,10 +675,6 @@ pub(super) fn segment_key(base: &str, index: usize) -> String {
 
 pub(super) fn digest(bytes: &[u8]) -> ContentDigest {
     ContentDigest::from_bytes(*blake3::hash(bytes).as_bytes())
-}
-
-pub(super) fn invalid(reason: ValidationReason) -> PortError {
-    DomainError::validation(reason).into()
 }
 
 pub(super) fn storage_io(error: std::io::Error) -> PortError {

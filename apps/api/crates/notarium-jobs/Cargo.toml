@@ -26,11 +26,13 @@ zstd.workspace = true
 rusqlite = { workspace = true, features = ["blob"] }
 cap-std.workspace = true
 cap-fs-ext.workspace = true
-rustix.workspace = true
 bytes.workspace = true
 http.workspace = true
 libsqlite3-sys.workspace = true
 sqlx.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true
 
 [dev-dependencies]
 notarium-canonical = { workspace = true, features = ["test-support"] }

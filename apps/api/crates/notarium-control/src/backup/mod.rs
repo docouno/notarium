@@ -186,7 +186,7 @@ impl BackupParticipantPort for ControlBackup {
                 session: session.clone(),
                 complete: false,
             };
-            session.check()?;
+            session.check_async_caller()?;
             // Inspect/decrypt key canaries before pausing writers. Only validated metadata
             // crosses into the worker; the pinned cut must match this complete key set.
             let mut key_budget = ctx.budget.clone();
@@ -195,7 +195,7 @@ impl BackupParticipantPort for ControlBackup {
                 .operation
                 .run(self.keyring.inspect(key_budget), CommitEffect::NotCommitted)
                 .await?;
-            session.check()?;
+            session.check_async_caller()?;
             // The worker watchdog has not started yet. Observe the caller's
             // cancellation directly while reading the installation witness.
             let mut preparation_budget = ctx.budget;

@@ -130,14 +130,7 @@ impl ArchiveJobs {
         };
         let work = async {
             let result = self
-                .write_export(
-                    job,
-                    &export_budget,
-                    &export_cancel,
-                    source,
-                    entries,
-                    scratch,
-                )
+                .write_export(job, &export_budget, source, entries, scratch)
                 .await;
             stop_monitor.cancel();
             result
@@ -150,7 +143,6 @@ impl ArchiveJobs {
         &self,
         job: &JobExecution,
         budget: &CallBudget,
-        export_cancel: &Cancellation,
         source: &ExportSource,
         entries: Vec<ExportEntry>,
         scratch: Arc<ScratchDirectory>,
@@ -158,30 +150,18 @@ impl ArchiveJobs {
         let pool = job.blocking_pool();
         // Isolate internal pipeline cancellation so a producer/writer failure
         // stops only its sibling and never cancels the parent privacy monitor.
-        let pipeline_cancel = export_cancel.child();
+        let pipeline_cancel = budget.cancellation.child();
         let _stop_pipeline = StopOnDrop(pipeline_cancel.clone());
         let mut pipeline_budget = budget.clone();
         pipeline_budget.cancellation = pipeline_cancel.clone();
         let pipeline_io = BlockingIo::Pool(&pool, &pipeline_cancel);
-        let chat_taint_mask = run_export_pipeline(
-            &scratch,
-            pipeline_io,
-            &pipeline_cancel,
-            MAX_EXPORT_BYTES,
-            async |commands| {
-                self.produce_zip(
-                    job,
-                    &pipeline_budget,
-                    &pipeline_cancel,
-                    source,
-                    entries,
-                    commands,
-                )
-                .await
-            },
-        )
-        .await?;
-        let export_io = BlockingIo::Pool(&pool, export_cancel);
+        let chat_taint_mask =
+            run_export_pipeline(&scratch, pipeline_io, MAX_EXPORT_BYTES, async |commands| {
+                self.produce_zip(job, &pipeline_budget, source, entries, commands)
+                    .await
+            })
+            .await?;
+        let export_io = BlockingIo::Pool(&pool, &budget.cancellation);
         let object = self
             .seal_attempt(
                 job,
@@ -202,7 +182,6 @@ impl ArchiveJobs {
         &self,
         job: &JobExecution,
         budget: &CallBudget,
-        export_cancel: &Cancellation,
         source: &ExportSource,
         entries: Vec<ExportEntry>,
         commands: &mpsc::Sender<ZipCommand>,
@@ -213,7 +192,7 @@ impl ArchiveJobs {
             if index % 128 == 0 {
                 job.authorize().await?;
             }
-            check_cancelled(export_cancel)?;
+            check_cancelled(&budget.cancellation)?;
             let slot = commands.reserve().await.map_err(|_| cancelled())?;
             match entry.data {
                 ExportData::Blob(digest) => {
@@ -419,7 +398,7 @@ async fn write_zip_error_is_not_masked_by_producer_cancellation() {
     // 1. Writer hits LimitedFile::max (BudgetExceeded) and drops the command
     // channel while the producer is still trying to send entries. The pipeline
     // must surface BudgetExceeded instead of the producer's secondary Cancelled.
-    let err = run_export_pipeline(&scratch, io, &cancel, 128, async |commands| {
+    let err = run_export_pipeline(&scratch, io, 128, async |commands| {
         // Incompressible pseudo-random bytes so Deflate cannot shrink them below 128 B.
         let payload: Vec<u8> = (0..65_536_u32)
             .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
@@ -451,16 +430,10 @@ async fn write_zip_error_is_not_masked_by_producer_cancellation() {
     let scratch2 = Arc::new(ScratchDirectory::create_in(&work, &dir).unwrap());
     let cancel2 = Cancellation::default();
     let io2 = BlockingIo::Pool(&pool, &cancel2);
-    let err2 = run_export_pipeline(
-        &scratch2,
-        io2,
-        &cancel2,
-        MAX_EXPORT_BYTES,
-        async |_commands| {
-            cancel2.cancel();
-            Err(cancelled())
-        },
-    )
+    let err2 = run_export_pipeline(&scratch2, io2, MAX_EXPORT_BYTES, async |_commands| {
+        cancel2.cancel();
+        Err(cancelled())
+    })
     .await
     .unwrap_err();
     assert!(
@@ -511,26 +484,20 @@ async fn cancelled_or_over_budget_export_writes_no_zip_eocd() {
     let scratch_budget = Arc::new(ScratchDirectory::create_in(&work, &dir).unwrap());
     let cancel_budget = Cancellation::default();
     let io_budget = BlockingIo::Pool(&pool, &cancel_budget);
-    let err = run_export_pipeline(
-        &scratch_budget,
-        io_budget,
-        &cancel_budget,
-        128,
-        async |cmds| {
-            let payload: Vec<u8> = (0..65_536_u32)
-                .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
-                .collect();
-            let slot = cmds.reserve().await.map_err(|_| cancelled())?;
-            let (tx, rx) = mpsc::channel(2);
-            slot.send(ZipCommand::Blob("big.md".into(), rx));
-            for chunk in payload.chunks(16 * 1024) {
-                tx.send(chunk.to_vec().into())
-                    .await
-                    .map_err(|_| cancelled())?;
-            }
-            Ok(0)
-        },
-    )
+    let err = run_export_pipeline(&scratch_budget, io_budget, 128, async |cmds| {
+        let payload: Vec<u8> = (0..65_536_u32)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
+            .collect();
+        let slot = cmds.reserve().await.map_err(|_| cancelled())?;
+        let (tx, rx) = mpsc::channel(2);
+        slot.send(ZipCommand::Blob("big.md".into(), rx));
+        for chunk in payload.chunks(16 * 1024) {
+            tx.send(chunk.to_vec().into())
+                .await
+                .map_err(|_| cancelled())?;
+        }
+        Ok(0)
+    })
     .await
     .unwrap_err();
     assert!(matches!(
@@ -830,13 +797,13 @@ impl Drop for AbortGuard<'_> {
 async fn run_export_pipeline<F>(
     scratch: &Arc<ScratchDirectory>,
     export_io: BlockingIo<'_>,
-    export_cancel: &Cancellation,
     max_bytes: u64,
     produce: F,
 ) -> Result<u32, PortError>
 where
     F: AsyncFnOnce(&mpsc::Sender<ZipCommand>) -> Result<u32, PortError>,
 {
+    let export_cancel = export_io.cancellation();
     let aborted = Arc::new(AtomicBool::new(false));
     let aborted_open = Arc::clone(&aborted);
     // Open `export.zip` before starting CAS transfers so open failures return
@@ -961,10 +928,7 @@ where
         {
             aborted.store(true, Ordering::Release);
             let uncancelled = Cancellation::default();
-            let cleanup_io = match export_io {
-                BlockingIo::Pool(pool, _) => BlockingIo::Pool(pool, &uncancelled),
-                BlockingIo::Upload(permit, _) => BlockingIo::Upload(permit, &uncancelled),
-            };
+            let cleanup_io = export_io.with_cancellation(&uncancelled);
             let slot = Arc::clone(&state_slot);
             let _ = scratch
                 .run(cleanup_io, move |_, _| {

@@ -161,6 +161,16 @@ impl<'a> BlockingIo<'a> {
         }
     }
 
+    pub(crate) fn with_cancellation<'b>(self, cancel: &'b Cancellation) -> BlockingIo<'b>
+    where
+        'a: 'b,
+    {
+        match self {
+            Self::Pool(pool, _) => BlockingIo::Pool(pool, cancel),
+            Self::Upload(permit, _) => BlockingIo::Upload(permit, cancel),
+        }
+    }
+
     pub(crate) async fn run<T: Send + 'static>(
         self,
         work: impl FnOnce(&Cancellation) -> Result<T, PortError> + Send + 'static,

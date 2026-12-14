@@ -2857,7 +2857,7 @@ async fn check_mint_slug_limits(store: &CanonicalStore, ctx: &SpaceContext) {
         .await;
     assert_validation_err(&rejected, ValidationReason::FilenameTooLong);
 
-    // Simulate a legacy head whose slug fits only without the Markdown extension.
+    // Simulate a corrupted head whose slug fits only without the Markdown extension.
     let changed = store
         .execute_diagnostic_write_sql_for_test(&format!(
             "UPDATE note_heads SET slug='{too_long}', slug_fold='{too_long}'

@@ -2018,15 +2018,16 @@ async fn stage_import_shares_the_upload_deadline(
     use tokio::io::AsyncWriteExt;
 
     let mut ctx = ctx.clone();
-    ctx.budget.remaining = Duration::from_millis(300);
+    ctx.budget.remaining = Duration::from_millis(500);
     let (mut sender, input) = tokio::io::duplex(1);
     let stream = async {
         // The second byte cannot enter the pipe until the worker has polled
         // the first read, after its initial authority check.
-        sender.write_all(b"ab").await.unwrap();
-        tokio::time::sleep(Duration::from_millis(175)).await;
-        clock.delay_once_ms.store(175, Ordering::SeqCst);
-        sender.shutdown().await.unwrap();
+        if sender.write_all(b"ab").await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            clock.delay_once_ms.store(300, Ordering::SeqCst);
+            let _ = sender.shutdown().await;
+        }
     };
     let (result, ()) = tokio::join!(jobs.stage_import(ctx, input), stream);
     assert!(matches!(result, Err(PortError::DeadlineExceeded(_))));

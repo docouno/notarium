@@ -109,6 +109,7 @@ fn check_header(source: &mut (impl Read + Seek), bytes: u64, limit: u64) -> Resu
     let pages = u64::from(u32::from_be_bytes(header[28..32].try_into().unwrap()));
     if &header[..16] != b"SQLite format 3\0"
         || header[18..20] != [1, 1]
+        || header[56..60] != [0, 0, 0, 1]
         || !(512..=65_536).contains(&page_size)
         || !page_size.is_power_of_two()
         || pages == 0
@@ -434,5 +435,45 @@ pub(crate) fn sql_error(error: rusqlite::Error) -> PortError {
             invalid(ValidationReason::BudgetExceeded)
         }
         _ => invalid(ValidationReason::InvalidArchive),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn sqlite_image_with_encoding(encoding: &str) -> Vec<u8> {
+        let path = std::env::temp_dir().join(format!(
+            "notarium-encoding-{}-{}.sqlite",
+            encoding,
+            codec::new_prefixed_hex_id("db_").unwrap()
+        ));
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(&format!(
+            "PRAGMA encoding = '{encoding}'; CREATE TABLE t(x TEXT);"
+        ))
+        .unwrap();
+        drop(conn);
+        let bytes = std::fs::read(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        bytes
+    }
+
+    #[test]
+    fn check_header_requires_utf8_sqlite_text_encoding() {
+        let utf8 = sqlite_image_with_encoding("UTF-8");
+        assert!(check_header(&mut Cursor::new(&utf8), utf8.len() as u64, 1024 * 1024).is_ok());
+
+        for encoding in ["UTF-16le", "UTF-16be"] {
+            let image = sqlite_image_with_encoding(encoding);
+            let err = check_header(&mut Cursor::new(&image), image.len() as u64, 1024 * 1024)
+                .unwrap_err();
+            assert_eq!(
+                err,
+                invalid(ValidationReason::InvalidArchive),
+                "expected {encoding} SQLite header to be rejected"
+            );
+        }
     }
 }

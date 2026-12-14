@@ -11,6 +11,8 @@ const LOCATOR_SIZE: usize = 20;
 const ZIP64_END_SIZE: usize = 56;
 const CENTRAL_SIZE: usize = 46;
 const LOCAL_SIZE: usize = 30;
+const MAX_EXTRA_FIELDS_PER_HEADER: usize = 32;
+const MAX_TOTAL_EXTRA_FIELDS: usize = 256_000;
 
 const END: u32 = 0x0605_4b50;
 const END64: u32 = 0x0606_4b50;
@@ -170,8 +172,13 @@ fn read_layout(
     let mut order = Vec::with_capacity(directory.entries);
     let mut entries = Vec::with_capacity(directory.entries);
     let mut position = directory.start;
+    let mut total_central_extra = 0usize;
     for index in 0..directory.entries {
-        let (entry, next) = central_entry(source, directory.end, position)?;
+        let (entry, next, extra_count) = central_entry(source, directory.end, position)?;
+        total_central_extra = total_central_extra.saturating_add(extra_count);
+        if total_central_extra > MAX_TOTAL_EXTRA_FIELDS {
+            return Err(limit_exceeded());
+        }
         position = next;
         order.push((entry.local, index));
         entries.push(entry);
@@ -203,7 +210,7 @@ fn central_entry(
     source: &mut (impl Read + Seek),
     limit: u64,
     position: u64,
-) -> Result<(CentralEntry, u64), PortError> {
+) -> Result<(CentralEntry, u64, usize), PortError> {
     bounded_end(position, CENTRAL_SIZE as u64, limit)?;
     let mut header = [0; CENTRAL_SIZE];
     read_at(source, position, &mut header)?;
@@ -227,7 +234,7 @@ fn central_entry(
     source.read_exact(&mut name).map_err(|_| invalid_zip())?;
     source.read_exact(&mut extra).map_err(|_| invalid_zip())?;
     source.read_exact(&mut comment).map_err(|_| invalid_zip())?;
-    let [expanded, stored, local] = validate_extra_fields(
+    let ([expanded, stored, local], extra_count) = validate_extra_fields(
         [le32(&header, 24), le32(&header, 20), le32(&header, 42)],
         &extra,
         &name,
@@ -247,6 +254,7 @@ fn central_entry(
             name,
         },
         next,
+        extra_count,
     ))
 }
 
@@ -277,7 +285,7 @@ fn local_entry(
     }
     let payload_end = bounded_end(offset, entry.stored, stop)?;
     let local_crc = le32(&header, 14);
-    let [expanded, stored] =
+    let ([expanded, stored], _) =
         validate_extra_fields([le32(&header, 22), le32(&header, 18)], &extra, &name, None)?;
     if entry.flags & 8 == 0 {
         if stop != payload_end
@@ -336,12 +344,17 @@ fn validate_extra_fields<const N: usize>(
     extra: &[u8],
     name: &[u8],
     comment: Option<&[u8]>,
-) -> Result<[u64; N], PortError> {
+) -> Result<([u64; N], usize), PortError> {
     let mut fields = extra;
+    let mut count = 0usize;
     let mut zip64 = None;
     let mut unicode_path = false;
     let mut unicode_comment = false;
     while !fields.is_empty() {
+        if count >= MAX_EXTRA_FIELDS_PER_HEADER {
+            return Err(limit_exceeded());
+        }
+        count += 1;
         if fields.len() < 4 {
             return Err(invalid_zip());
         }
@@ -381,7 +394,7 @@ fn validate_extra_fields<const N: usize>(
             values = rest;
         }
     }
-    Ok(output)
+    Ok((output, count))
 }
 
 fn read_at(
@@ -611,6 +624,67 @@ mod tests {
         assert_eq!(
             open_zip(Cursor::new(local_bad), limits()).err(),
             Some(invalid_zip())
+        );
+    }
+
+    #[test]
+    fn rejects_excessive_extra_field_records_before_zip_allocation() {
+        let mut base = Vec::new();
+        {
+            let mut zip = ZipWriter::new(Cursor::new(&mut base));
+            zip.start_file("note.md", SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(b"# ok\n").unwrap();
+            zip.finish().unwrap();
+        }
+        let footer = base.len() - END_SIZE;
+        let cd_size = le32(&base, footer + 12) as usize;
+        let cd_start = le32(&base, footer + 16) as usize;
+        let name_len = usize::from(le16(&base, cd_start + 28));
+        let orig_extra_len = usize::from(le16(&base, cd_start + 30));
+        let orig_extra_count = validate_extra_fields(
+            [0u32],
+            &base[cd_start + CENTRAL_SIZE + name_len
+                ..cd_start + CENTRAL_SIZE + name_len + orig_extra_len],
+            b"note.md",
+            Some(b""),
+        )
+        .unwrap()
+        .1;
+
+        let build_with_custom_extras = |extra_records: usize| {
+            let mut custom = Vec::with_capacity(extra_records * 4);
+            for _ in 0..extra_records {
+                custom.extend_from_slice(&0x9999_u16.to_le_bytes());
+                custom.extend_from_slice(&0_u16.to_le_bytes());
+            }
+            let mut out = base[..cd_start].to_vec();
+            let mut cdfh =
+                base[cd_start..cd_start + CENTRAL_SIZE + name_len + orig_extra_len].to_vec();
+            let new_extra_len = (orig_extra_len + custom.len()) as u16;
+            cdfh[30..32].copy_from_slice(&new_extra_len.to_le_bytes());
+            cdfh.extend_from_slice(&custom);
+            out.extend_from_slice(&cdfh);
+            let mut eocd = base[footer..].to_vec();
+            let new_cd_size = (cd_size + custom.len()) as u32;
+            eocd[12..16].copy_from_slice(&new_cd_size.to_le_bytes());
+            out.extend_from_slice(&eocd);
+            out
+        };
+
+        let limits = || ZipLimits {
+            bytes: 1024 * 1024,
+            metadata_bytes: 1024 * 1024,
+            entries: 16,
+        };
+
+        let at_cap = build_with_custom_extras(MAX_EXTRA_FIELDS_PER_HEADER - orig_extra_count);
+        assert!(open_zip(Cursor::new(at_cap), limits()).is_ok());
+
+        let over_cap = build_with_custom_extras(MAX_EXTRA_FIELDS_PER_HEADER - orig_extra_count + 1);
+        assert_eq!(
+            open_zip(Cursor::new(over_cap), limits()).err(),
+            Some(limit_exceeded())
         );
     }
 }

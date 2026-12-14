@@ -383,10 +383,20 @@ mod tests {
         let cancel = Cancellation::default();
         let reap = |grace| ScratchDirectory::reap(&work, &cancel, grace);
         let age = |path: &std::path::Path| {
-            fs::File::open(path)
-                .unwrap()
-                .set_modified(std::time::UNIX_EPOCH)
-                .unwrap();
+            #[cfg(windows)]
+            let file = {
+                use std::os::windows::fs::OpenOptionsExt;
+                const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+                const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+                fs::OpenOptions::new()
+                    .access_mode(FILE_WRITE_ATTRIBUTES)
+                    .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                    .open(path)
+                    .unwrap()
+            };
+            #[cfg(not(windows))]
+            let file = fs::File::open(path).unwrap();
+            file.set_modified(std::time::UNIX_EPOCH).unwrap();
         };
         let foreign = root.join("attempt_00000000000000000000000000000000");
         fs::create_dir(&foreign).unwrap();

@@ -42,7 +42,7 @@ impl Client {
             session: self.session.clone(),
             complete: false,
         };
-        self.session.check()?;
+        self.session.check_async_caller()?;
         let (tx, rx) = oneshot::channel();
         self.commands.try_send(command(tx)).map_err(|_| failure())?;
         let value = self
@@ -128,7 +128,7 @@ impl PreparedBackup for Prepared {
             if !self.owns || self.hold_acquired {
                 return Err(failure());
             }
-            self.client.session.check()?;
+            self.client.session.check_async_caller()?;
             self.hold_acquired = true;
             // Control owns no CAS references. This hold is only validated metadata;
             // releasing it cannot release another phase's writer lock or source cut.

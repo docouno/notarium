@@ -83,12 +83,14 @@ fn sync_directory(_root: &Dir) -> Result<(), PortError> {
 fn create(root: &Path, budget: &OperationBudget) -> Result<SecretKeyringRow, PortError> {
     budget.check(CommitEffect::Unknown)?;
     let root = Dir::open_ambient_dir(root, ambient_authority()).map_err(|_| failed())?;
-    let mut builder = DirBuilder::new();
+    let builder = DirBuilder::new();
     #[cfg(unix)]
-    {
+    let builder = {
         use cap_std::fs::DirBuilderExt;
+        let mut builder = builder;
         builder.mode(0o700);
-    }
+        builder
+    };
     // Exclusive mkdir rejects existing files, directories and symlinks. There
     // is deliberately no cleanup, replacement, resume or regeneration path.
     root.create_dir_with("secret-keyring", &builder)

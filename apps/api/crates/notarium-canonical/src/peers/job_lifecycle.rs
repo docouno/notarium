@@ -533,7 +533,7 @@ pub(super) async fn require_active_job_lease_tx(
 fn claim_artifacts(
     id: &JobId,
     seq: SpaceSeq,
-    claim: Option<StoredClaimedJobV1>,
+    claim: StoredClaimedJobV1,
 ) -> Result<ItemCommitArtifacts, PortError> {
     let response_bytes = CanonicalStore::encode_command_outcome(&claim)?;
     Ok(ItemCommitArtifacts {
@@ -697,12 +697,12 @@ pub(super) async fn claim_next_job_impl(
                     attempts: new_attempts,
                     payload_erased_by_purge: erased,
                 };
-                claim_artifacts(&jid, seq, Some(wire))
+                claim_artifacts(&jid, seq, wire)
             })
         }),
     };
 
-    let result: Result<Option<StoredClaimedJobV1>, _> = if let Some(class) = class {
+    let result: Result<StoredClaimedJobV1, _> = if let Some(class) = class {
         store
             .submit_archive_claim(budget, deadline, class, intent)
             .await
@@ -710,8 +710,7 @@ pub(super) async fn claim_next_job_impl(
         deadline.submit(store, budget, intent).await
     };
     match result {
-        Ok(None) => Ok(None),
-        Ok(Some(claimed)) => Ok(Some(ClaimedContentJob {
+        Ok(claimed) => Ok(Some(ClaimedContentJob {
             job: claimed.job.into(),
             lease_owner: claimed.lease_owner,
             lease_until_ms: claimed.lease_until_ms,

@@ -169,7 +169,7 @@ impl Session {
         self.watch_notify.notify_waiters();
         self.check()
     }
-    pub(crate) fn check(&self) -> Result<(), PortError> {
+    fn check_common(&self) -> Result<(BackupBudget, Option<Instant>), PortError> {
         if let Some(error) = self.failure.lock().map_err(|_| failure())?.clone() {
             return Err(error);
         }
@@ -186,6 +186,33 @@ impl Session {
         self.operation.check(CommitEffect::NotCommitted)?;
         let limits = *self.limits.lock().map_err(|_| failure())?;
         let pinned = *self.pinned.lock().map_err(|_| failure())?;
+        Ok((limits, pinned))
+    }
+    /// Non-blocking caller-side check for async Tokio worker threads.
+    /// Full filesystem retention and spool-size checks run on the dedicated
+    /// `control-backup` OS thread via `check()`.
+    pub(crate) fn check_async_caller(&self) -> Result<(), PortError> {
+        let (limits, pinned) = self.check_common()?;
+        let bytes = if self.in_memory_spool_bytes.load(Ordering::SeqCst) {
+            self.spool_bytes.load(Ordering::SeqCst)
+        } else {
+            self.final_bytes.load(Ordering::SeqCst)
+        };
+        let retention = match &self.wal {
+            Some(_) => BackupRetentionProgress::SqliteWal { pinned_bytes: 0 },
+            None => BackupRetentionProgress::PostgresSnapshot {
+                age: pinned.map(|at| at.elapsed()).unwrap_or_default(),
+            },
+        };
+        limits.check(BackupProgress {
+            elapsed: self.started.elapsed(),
+            retention,
+            spool_bytes: bytes,
+        })?;
+        Ok(())
+    }
+    pub(crate) fn check(&self) -> Result<(), PortError> {
+        let (limits, pinned) = self.check_common()?;
         let bytes = if self.in_memory_spool_bytes.load(Ordering::SeqCst) {
             self.spool_bytes.load(Ordering::SeqCst)
         } else {

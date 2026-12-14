@@ -1830,13 +1830,15 @@ fn live_inputs(
         index: empty,
         cas: empty,
     };
+    let control_bytes = manifest.control.bytes;
+    let canonical_bytes = manifest.canonical.bytes;
     let control: Box<dyn SeekRead> = Box::new(ctrl);
     let canonical: Box<dyn SeekRead> = Box::new(canon);
     Ok((
         manifest,
         (
-            RangeSource::new(control).map_err(io_error)?,
-            RangeSource::new(canonical).map_err(io_error)?,
+            RangeSource::with_length(control, control_bytes),
+            RangeSource::with_length(canonical, canonical_bytes),
         ),
     ))
 }

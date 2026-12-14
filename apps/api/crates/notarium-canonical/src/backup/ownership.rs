@@ -362,7 +362,7 @@ fn fs_error(err: std::io::Error) -> PortError {
 pub(super) struct ArtifactLease {
     directory: PathBuf,
     id: ArtifactId,
-    _lock: Option<File>,
+    _lock: File,
 }
 
 // Only the preparation worker may clean up synchronously on early return.
@@ -425,7 +425,7 @@ impl ArtifactLease {
         Ok(PreparingArtifact(Some(Self {
             directory: dir.to_owned(),
             id: id.clone(),
-            _lock: Some(lock),
+            _lock: lock,
         })))
     }
 

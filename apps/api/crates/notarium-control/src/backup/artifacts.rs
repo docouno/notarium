@@ -224,12 +224,14 @@ impl Artifacts {
         check()?;
         let data_dir =
             Dir::open_ambient_dir(data.root(), ambient_authority()).map_err(|_| failure())?;
-        let mut builder = DirBuilder::new();
+        let builder = DirBuilder::new();
         #[cfg(unix)]
-        {
+        let builder = {
             use cap_std::fs::DirBuilderExt;
+            let mut builder = builder;
             builder.mode(0o700);
-        }
+            builder
+        };
         let mut dir = data_dir;
         for part in ["staging", "artifacts", "control"] {
             match dir.create_dir_with(part, &builder) {

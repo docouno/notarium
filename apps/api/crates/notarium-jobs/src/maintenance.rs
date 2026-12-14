@@ -62,8 +62,6 @@ pub(crate) async fn read_source<T: Send + 'static>(
     .await
 }
 
-struct CancelOnDrop(Cancellation);
-
 pub(crate) async fn wait_for_io<T>(
     cancellation: &Cancellation,
     work: impl Future<Output = Result<T, PortError>>,
@@ -77,12 +75,6 @@ pub(crate) async fn wait_for_io<T>(
 
 fn source_cancelled() -> PortError {
     codec::cancelled_not_committed("read_archive_source", "archive source read cancelled")
-}
-
-impl Drop for CancelOnDrop {
-    fn drop(&mut self) {
-        self.0.cancel();
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -128,7 +120,7 @@ pub(crate) async fn bounded<T, F: Future<Output = Result<T, PortError>>>(
     deadline.check(&ctx.budget.cancellation)?;
     let cancellation = ctx.budget.cancellation.child();
     let external = std::mem::replace(&mut ctx.budget.cancellation, cancellation.clone());
-    let _cancel_on_drop = CancelOnDrop(cancellation.clone());
+    let _cancel_on_drop = crate::worker::StopOnDrop(cancellation.clone());
     // Keep the storage pipeline out of its caller's future. A single
     // allocation per maintenance operation covers all phases and retries.
     let mut work = Box::pin(work(ctx, deadline));

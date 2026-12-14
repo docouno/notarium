@@ -6,7 +6,6 @@ use notarium_canonical::{
 };
 use notarium_control::service::ControlService;
 use notarium_core::{
-    DomainError,
     auth::JobDelegation,
     error::{PortError, ValidationReason},
     ids::{ArtifactId, FolderId, JobId},
@@ -21,6 +20,7 @@ use tokio::{io::AsyncRead, sync::Semaphore};
 use crate::{
     ArchiveRunner, ArchiveStorage, ImportLimits, JobWorkerConfig,
     artifacts::ScratchDirectory,
+    backup_format::invalid,
     import::{ImportBatch, bind_paths, prepare_import, read_batch, validate_plan},
     request_deadline::RequestDeadline,
     worker::{ArchiveOperation, BlockingIo, JobExecution, command_budget},
@@ -722,8 +722,4 @@ fn map_registration_cancel(
     } else {
         err
     }
-}
-
-fn invalid(reason: ValidationReason) -> PortError {
-    DomainError::validation(reason).into()
 }

@@ -2,7 +2,10 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Write},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use cap_fs_ext::{DirExt, FollowSymlinks, MetadataExt, OpenOptionsFollowExt, OpenOptionsSyncExt};
@@ -206,7 +209,7 @@ async fn run_locked_io<T: Send + 'static>(
     .await
 }
 
-async fn run_commit_io<T: Send + 'static>(
+async fn run_post_publication_io<T: Send + 'static>(
     lock: &Arc<RestoreLock>,
     work: impl FnOnce() -> Result<T, PortError> + Send + 'static,
 ) -> Result<T, PortError> {
@@ -214,10 +217,51 @@ async fn run_commit_io<T: Send + 'static>(
     let rx = crate::maintenance::spawn_backup_io(move || {
         let _lock = worker_lock;
         work()
+    })
+    .map_err(after_local_publication)?;
+    rx.await
+        .map_err(|_| {
+            after_local_publication(codec::internal_not_committed(
+                "local_restore_io",
+                "local restore io worker dropped reply",
+            ))
+        })?
+        .map_err(after_local_publication)
+}
+
+async fn run_publish_io(
+    lock: &Arc<RestoreLock>,
+    deadline: MaintenanceDeadline,
+    cancellation: &notarium_core::ports::Cancellation,
+    publish: impl FnOnce() -> Result<(), PortError> + Send + 'static,
+    sync_after: impl FnOnce() -> Result<(), PortError> + Send + 'static,
+) -> Result<(), PortError> {
+    let worker_lock = Arc::clone(lock);
+    let cancel = cancellation.clone();
+    let entered_publish = Arc::new(AtomicBool::new(false));
+    let entered = Arc::clone(&entered_publish);
+    let rx = crate::maintenance::spawn_backup_io(move || {
+        let _lock = worker_lock;
+        deadline.check(&cancel)?;
+        entered.store(true, Ordering::SeqCst);
+        if let Err(err) = publish() {
+            entered.store(false, Ordering::SeqCst);
+            return Err(err);
+        }
+        sync_after().map_err(after_local_publication)
     })?;
-    rx.await.map_err(|_| {
-        codec::internal_not_committed("local_restore_io", "local restore io worker dropped reply")
-    })?
+    match rx.await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(err)) => Err(if entered_publish.load(Ordering::SeqCst) {
+            after_local_publication(err)
+        } else {
+            err
+        }),
+        Err(_) => Err(after_local_publication(codec::internal_not_committed(
+            "local_restore_io",
+            "local restore io worker dropped reply",
+        ))),
+    }
 }
 
 async fn restore_local(
@@ -244,8 +288,10 @@ async fn restore_local(
     let source_histories = verified.cuts.histories.clone();
     let keyring_source = keyring.source().to_path_buf();
     let keyring_provisioned = keyring.is_provisioned();
+    let init_cancel = ctx.budget.cancellation.clone();
     let (parent, root, journal_path, lock, mut journal) =
         crate::maintenance::read_source(&ctx.budget.cancellation, move || {
+            deadline.check(&init_cancel)?;
             let parent_path = root
                 .root()
                 .parent()
@@ -257,9 +303,11 @@ async fn restore_local(
                 .file_name()
                 .ok_or_else(|| invalid(ValidationReason::InvalidPathComponent))?;
             let root = DataRoot::new(parent.join(target_name));
+            let keyring_source = fs::canonicalize(&keyring_source).map_err(io_error)?;
             if keyring_source.starts_with(root.root()) {
                 return Err(invalid(ValidationReason::ScopeMismatch));
             }
+            deadline.check(&init_cancel)?;
             let lock_key = blake3::hash(target_name.as_encoded_bytes());
             let journal_path = parent.join(format!(".notarium-restore-{lock_key}.json"));
             let lock = acquire_lock(&parent.join(format!(".notarium-restore-{lock_key}.lock")))?;
@@ -286,9 +334,13 @@ async fn restore_local(
                     return Err(invalid(ValidationReason::InvalidState));
                 }
                 let mut histories = source_histories;
-                for cursor in &mut histories {
+                for (index, cursor) in histories.iter_mut().enumerate() {
+                    if index % 256 == 0 {
+                        deadline.check(&init_cancel)?;
+                    }
                     cursor.scope.incarnation = HistoryIncarnation::from_bytes(codec::csprng_16()?);
                 }
+                deadline.check(&init_cancel)?;
                 let journal = Journal {
                     version: 1,
                     installation: expected_installation,
@@ -437,16 +489,12 @@ async fn restore_local(
                 } else {
                     // Recovery checks receipts inside the isolated verifier.
                     // Check the fresh generation after rotation, before publication.
-                    let control = Connection::open_with_flags(
-                        pending.control(),
-                        OpenFlags::SQLITE_OPEN_READ_ONLY,
-                    )
-                    .map_err(sql_error)?;
-                    let db = Connection::open_with_flags(
-                        pending.canonical(),
-                        OpenFlags::SQLITE_OPEN_READ_ONLY,
-                    )
-                    .map_err(sql_error)?;
+                    let read_flags =
+                        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+                    let control = Connection::open_with_flags(pending.control(), read_flags)
+                        .map_err(sql_error)?;
+                    let db = Connection::open_with_flags(pending.canonical(), read_flags)
+                        .map_err(sql_error)?;
                     let mut identities = crate::db_integrity::SpaceIdentities::default();
                     let mut expected = histories.iter().enumerate();
                     verify_sqlite_spaces(&db, false, |cut, _, identity| {
@@ -500,16 +548,16 @@ async fn restore_local(
         })
         .await
         .map_err(after_local_publication)?;
-    let journal = run_commit_io(&lock, move || {
+    let journal = run_post_publication_io(&lock, move || {
         let mut journal = journal;
         if journal.existing.is_some() {
             if journal.published_manifest.is_none() {
                 journal.published_manifest = Some(manifest);
-                save_journal(&journal_path, &journal).map_err(after_local_publication)?;
+                save_journal(&journal_path, &journal)?;
             }
-            cleanup_local_stage(&parent, &journal).map_err(after_local_publication)?;
+            cleanup_local_stage(&parent, &journal)?;
         }
-        fs::remove_file(&journal_path).map_err(|err| after_local_publication(io_error(err)))?;
+        fs::remove_file(&journal_path).map_err(io_error)?;
         // Publication and stage cleanup have already been fsynced. A crash may
         // resurrect this last journal entry, whose replay is read-only on the target.
         let _ = sync_dir(&parent);
@@ -591,7 +639,11 @@ fn materialize_local(
         }
         output.sync_all().map_err(io_error)?;
     }
-    let mut canonical = Connection::open(root.canonical()).map_err(sql_error)?;
+    let mut canonical = Connection::open_with_flags(
+        root.canonical(),
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(sql_error)?;
     let tx = canonical.transaction().map_err(sql_error)?;
     // Physical parts belong to the source publication and may reference its
     // primary key. Local files are complete frames and need no part rows.
@@ -800,8 +852,18 @@ fn provision_keys(
     private_dir(&destination.join("keys"))?;
     let mut files = vec!["active.json".to_owned()];
     files.extend(keys.iter().map(|key| format!("keys/{}.json", key.key)));
+    let mut options = CapOpenOptions::new();
+    options.read(true).nonblock(true);
     for name in files {
-        let mut input = source.open(&name).map_err(io_error)?;
+        let mut input = source.open_with(&name, &options).map_err(io_error)?;
+        let meta = input.metadata().map_err(io_error)?;
+        if !meta.is_file() {
+            return Err(invalid(ValidationReason::InvalidPathComponent));
+        }
+        #[cfg(unix)]
+        if cap_std::fs::PermissionsExt::mode(&meta.permissions()) & 0o002 != 0 {
+            return Err(invalid(ValidationReason::InvalidAuthority));
+        }
         let mut output = create_file(&destination.join(name))?;
         copy_hash(&mut input, &mut output, 16 * 1024, &budget.cancellation)?;
         output.sync_all().map_err(io_error)?;
@@ -875,7 +937,11 @@ fn clear_operational_rows(
     stage: &DataRoot,
     installation: &InstallationId,
 ) -> Result<(), PortError> {
-    let mut db = Connection::open(stage.canonical()).map_err(sql_error)?;
+    let mut db = Connection::open_with_flags(
+        stage.canonical(),
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(sql_error)?;
     db.execute_batch("PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;")
         .map_err(sql_error)?;
     let tx = db.transaction().map_err(sql_error)?;
@@ -931,8 +997,11 @@ fn sync_database_files(
     // is interrupted. Both owners enable WAL on their next normal open.
     for path in [stage.canonical(), stage.control()] {
         check_cancelled(cancellation)?;
-        let db = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_WRITE)
-            .map_err(sql_error)?;
+        let db = Connection::open_with_flags(
+            &path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .map_err(sql_error)?;
         let mode: String = db
             .query_row("PRAGMA journal_mode=DELETE", [], |row| row.get(0))
             .map_err(sql_error)?;
@@ -969,10 +1038,14 @@ fn pending_file_len(dir: &Dir, name: &str) -> Result<u64, PortError> {
 }
 
 fn pending_file(dir: &Dir, name: &str) -> Result<File, PortError> {
-    pending_file_len(dir, name)?;
     let mut options = CapOpenOptions::new();
-    options.read(true).follow(FollowSymlinks::No);
-    Ok(dir.open_with(name, &options).map_err(io_error)?.into_std())
+    options.read(true).nonblock(true).follow(FollowSymlinks::No);
+    let file = dir.open_with(name, &options).map_err(io_error)?;
+    let meta = file.metadata().map_err(io_error)?;
+    if !meta.is_file() || meta.nlink() != 1 {
+        return Err(invalid(ValidationReason::InvalidPathComponent));
+    }
+    Ok(file.into_std())
 }
 
 fn verify_local_pairing(
@@ -1043,8 +1116,11 @@ fn verify_pending(
     }
 
     let blobs = dir.open_dir_nofollow("blobs").map_err(io_error)?;
-    let db = Connection::open_with_flags(root.canonical(), OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .map_err(sql_error)?;
+    let db = Connection::open_with_flags(
+        root.canonical(),
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(sql_error)?;
     verify_local_pairing(&blobs, &db, &archive.report.installation)?;
     let verify_blobs = (|| -> Result<(), PortError> {
         let (records, mut index) = archive.restore_index()?;
@@ -1183,9 +1259,9 @@ async fn install_local(
         };
         if already_published {
             let root_cl = root.clone();
-            return run_commit_io(lock, move || {
-                sync_dir(root_cl.root()).map_err(after_local_publication)?;
-                sync_dir(&parent).map_err(after_local_publication)
+            return run_post_publication_io(lock, move || {
+                sync_dir(root_cl.root())?;
+                sync_dir(&parent)
             })
             .await;
         }
@@ -1219,14 +1295,18 @@ async fn install_local(
             .await?;
         }
         deadline.check(cancellation)?;
-        let root_cl = root.clone();
-        let cancel = cancellation.clone();
-        run_commit_io(lock, move || {
-            deadline.check(&cancel)?;
-            fs::remove_file(root_cl.restore_guard()).map_err(io_error)?;
-            sync_dir(root_cl.root()).map_err(after_local_publication)?;
-            sync_dir(&parent).map_err(after_local_publication)
-        })
+        let publish_root = root.clone();
+        let sync_root = root.clone();
+        run_publish_io(
+            lock,
+            deadline,
+            cancellation,
+            move || fs::remove_file(publish_root.restore_guard()).map_err(io_error),
+            move || {
+                sync_dir(sync_root.root())?;
+                sync_dir(&parent)
+            },
+        )
         .await
     } else {
         let needs_install = {
@@ -1269,18 +1349,16 @@ async fn install_local(
             }
             deadline.check(cancellation)?;
             let root_cl = root.clone();
-            let cancel = cancellation.clone();
-            run_commit_io(lock, move || {
-                deadline.check(&cancel)?;
-                rename_noreplace(&stage, root_cl.root())?;
-                sync_dir(&parent).map_err(after_local_publication)
-            })
+            run_publish_io(
+                lock,
+                deadline,
+                cancellation,
+                move || rename_noreplace(&stage, root_cl.root()),
+                move || sync_dir(&parent),
+            )
             .await
         } else {
-            run_commit_io(lock, move || {
-                sync_dir(&parent).map_err(after_local_publication)
-            })
-            .await
+            run_post_publication_io(lock, move || sync_dir(&parent)).await
         }
     }
 }
@@ -1756,9 +1834,13 @@ fn write_new(path: &Path, data: &[u8]) -> Result<(), PortError> {
 }
 
 fn private_dir(path: &Path) -> Result<(), PortError> {
-    let mut builder = fs::DirBuilder::new();
+    let builder = fs::DirBuilder::new();
     #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    let builder = {
+        let mut builder = builder;
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder
+    };
     builder.create(path).map_err(io_error)
 }
 

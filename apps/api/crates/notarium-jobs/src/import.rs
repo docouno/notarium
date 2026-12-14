@@ -22,6 +22,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
 
 use crate::{
     ArchiveStorage,
+    backup_format::invalid,
     range_source::RangeSource,
     zip_layout::{ZipLimits, open_zip},
 };
@@ -792,10 +793,6 @@ pub(crate) fn sync_plan(path: &Path) -> Result<(), PortError> {
         .parent()
         .ok_or_else(|| invalid(ValidationReason::InvalidPathComponent))?;
     crate::artifacts::sync_dir_path(parent).map_err(io_error)
-}
-
-fn invalid(reason: ValidationReason) -> PortError {
-    DomainError::validation(reason).into()
 }
 
 pub(crate) fn check_cancelled(cancellation: &Cancellation) -> Result<(), PortError> {

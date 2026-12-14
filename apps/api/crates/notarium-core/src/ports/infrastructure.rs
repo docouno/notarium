@@ -971,7 +971,7 @@ pub struct TemporaryBackupSpool {
 struct TemporaryBackupFile {
     receipt: BackupSpool,
     path: PathBuf,
-    owner: Option<Box<dyn TemporaryBackupOwner>>,
+    owner: Box<dyn TemporaryBackupOwner>,
 }
 
 impl std::fmt::Debug for TemporaryBackupSpool {
@@ -991,7 +991,7 @@ impl TemporaryBackupSpool {
             inner: Arc::new(TemporaryBackupFile {
                 receipt,
                 path,
-                owner: Some(Box::new(owner)),
+                owner: Box::new(owner),
             }),
         }
     }
@@ -1007,10 +1007,8 @@ impl TemporaryBackupSpool {
     /// Release this handle. If it is the last live handle, asynchronously
     /// reclaim the temporary spool file and await participant cleanup.
     pub async fn close(self) -> Result<(), crate::error::PortError> {
-        if let Some(mut file) = Arc::into_inner(self.inner)
-            && let Some(owner) = file.owner.take()
-        {
-            owner.close().await?;
+        if let Some(file) = Arc::into_inner(self.inner) {
+            file.owner.close().await?;
         }
         Ok(())
     }
