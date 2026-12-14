@@ -329,6 +329,18 @@ pub(super) async fn exercise(
             "ALTER TABLE v1_control.v1_storage_epoch RENAME COLUMN missing TO state",
         ),
         (
+            "ALTER TABLE v1_control._sqlx_migrations RENAME COLUMN checksum TO missing",
+            "ALTER TABLE v1_control._sqlx_migrations RENAME COLUMN missing TO checksum",
+        ),
+        (
+            "ALTER TABLE v1_control.secret_keyring RENAME COLUMN canary TO missing",
+            "ALTER TABLE v1_control.secret_keyring RENAME COLUMN missing TO canary",
+        ),
+        (
+            "ALTER TABLE v1_control.secret_keyring RENAME COLUMN retired_at TO missing",
+            "ALTER TABLE v1_control.secret_keyring RENAME COLUMN missing TO retired_at",
+        ),
+        (
             "ALTER TABLE v1_canonical.schema_meta RENAME COLUMN manifest_checksum TO missing",
             "ALTER TABLE v1_canonical.schema_meta RENAME COLUMN missing TO manifest_checksum",
         ),

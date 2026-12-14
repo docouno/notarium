@@ -346,7 +346,8 @@ accessed strictly through capability-confined `cap-std` directory handles
    file data (`fdatasync` / `F_FULLFSYNC`).
 2. Create a session-scoped crash-intent marker
    `blobs/.staging/pub.<space_id>.<publication_id>.inflight` recording the
-   opened SQLite database's `schema_meta.open_session_id`. Hard-link the
+   opened SQLite database's `schema_meta.open_session_id`. Sync the marker file
+   and, on Unix, the staging directory before publishing. Hard-link the
    synced inode to `blobs/<space_id>/<shard>/<publication_id>.zst` without
    replacing an existing file, then remove the temporary name. If that
    removal fails, abort publication and undo the new link. Keep the crash

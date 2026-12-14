@@ -209,13 +209,11 @@ impl Worker {
         Ok(())
     }
     async fn close_source(&mut self) -> Result<(), PortError> {
-        let result = match self.source.take() {
+        match self.source.take() {
             Some(Source::Sqlite(source)) => source.close(&self.session),
-            Some(Source::Postgres(source)) => source.close().await,
+            Some(Source::Postgres(source)) => source.close(&self.session).await,
             None => Ok(()),
-        };
-        self.session.unpin();
-        result
+        }
     }
     async fn spool(
         &mut self,

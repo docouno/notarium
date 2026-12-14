@@ -170,6 +170,8 @@ pub struct DeferredLocalTempFile {
     tmp_unlinked: bool,
     #[cfg(test)]
     pub(super) fail_staging_unlink: bool,
+    #[cfg(test)]
+    pub(super) fail_marker_sync: bool,
     space_id: SpaceId,
     publication_id: String,
     file_name: String,
@@ -202,6 +204,19 @@ impl DeferredLocalTempFile {
         self.staging_dir.dir.remove_file(&self.tmp_name)
     }
 
+    fn persist_marker(&self, mut marker: cap_std::fs::File) -> io::Result<()> {
+        if let Some(session_id) = self.open_session_id.as_deref() {
+            marker.write_all(session_id.as_bytes())?;
+        }
+        #[cfg(test)]
+        if self.fail_marker_sync {
+            return Err(io::Error::other("injected marker sync failure"));
+        }
+        // Startup can only reclaim an uncatalogued link with a durable owner.
+        marker.sync_all()?;
+        self.staging_dir.sync()
+    }
+
     /// Wave A2: records a positive crash-intent marker in `blobs/.staging` and
     /// links the synced inode without clobbering an existing publication.
     /// Only a new link belongs to this batch if it later rolls back.
@@ -213,22 +228,18 @@ impl DeferredLocalTempFile {
         let inflight_name = inflight_marker_name(self.space_id.as_str(), &self.publication_id);
         let mut opts = cap_std::fs::OpenOptions::new();
         opts.write(true).create_new(true).follow(FollowSymlinks::No);
-        let mut marker = self
+        let marker = self
             .staging_dir
             .dir
             .open_with(&inflight_name, &opts)
             .map_err(|err| internal_not_committed("local_cas_inflight_create", err.to_string()))?;
-        if let Some(session_id) = self.open_session_id.as_deref()
-            && let Err(err) = marker.write_all(session_id.as_bytes())
-        {
-            drop(marker);
+        if let Err(err) = self.persist_marker(marker) {
             let _ = self.staging_dir.dir.remove_file(&inflight_name);
             return Err(internal_not_committed(
                 "local_cas_inflight_write",
                 err.to_string(),
             ));
         }
-        drop(marker);
         if let Err(err) =
             self.staging_dir
                 .dir
@@ -1017,6 +1028,8 @@ impl LocalBlobStore {
                 tmp_unlinked: false,
                 #[cfg(test)]
                 fail_staging_unlink: false,
+                #[cfg(test)]
+                fail_marker_sync: false,
                 space_id: space_id.clone(),
                 publication_id: publication_id.to_owned(),
                 file_name,

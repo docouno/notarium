@@ -381,15 +381,15 @@ retries the recorded deletion with backoff.
   generation ID. Keep this object with the restored CAS. A retry checks the
   same ID before resuming. HTTP 408, 429 and 5xx responses while listing
   the prefix or reading or creating its owner allow a retry on the same target.
-  Concurrent restores into different databases that
-  select the same empty prefix can publish at most one installation. A ready
+  Concurrent restores into different databases that select the same empty
+  prefix can publish at most one installation. A ready
   installation retains its namespace owner. On replay, missing installation
   state in PostgreSQL produces `InvalidState`. Both stores check the same
   persistent readiness table and require a 16-byte namespace owner before
-  opening a restored installation. Both check that the required epoch,
-  schema and history columns exist with their expected types and nullability. A missing S3 owner object
-  produces `InvalidAuthority`. Use a fresh database and prefix for another
-  restore.
+  opening a restored installation. Both check the names, types and nullability
+  of the columns used to verify the epoch, schema, histories, migration ledger
+  and active keys. A missing S3 owner object produces `InvalidAuthority`.
+  Use a fresh database and prefix for another restore.
 
 Paired backup and live verification use private temporary database spools. The
 coordinator releases them when their last reader finishes, including cancelled

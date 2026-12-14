@@ -5743,6 +5743,23 @@ async fn local_rollback_removes_only_links_created_by_the_failed_wave() {
     let frame = encode_zstd_level3(b"staged").unwrap();
     let original = encode_zstd_level3(b"concurrent publication").unwrap();
 
+    // Marker persistence must succeed before the final link can become visible.
+    let id = new_prefixed_hex_id("pub_").unwrap();
+    let (_, temp) = local
+        .stage_physical_file_deferred(&space, &id, &frame)
+        .unwrap();
+    let mut temp = temp.unwrap();
+    temp.fail_marker_sync = true;
+    assert!(temp.publish_into_place().is_err());
+    assert!(!root.blob(&space, &id).exists());
+    assert!(local.list_inflight_publications().unwrap().is_empty());
+    assert_eq!(
+        std::fs::read_dir(path.join("blobs/.staging"))
+            .unwrap()
+            .count(),
+        0
+    );
+
     // Cover a serial partial failure and concurrent chunks finishing after a failure.
     for (count, fail_unlink) in [(2, false), (2, true), (17, false), (17, true)] {
         let mut entries = Vec::new();

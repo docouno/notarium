@@ -225,6 +225,7 @@ impl SqliteCut {
                     }
                 }
             }
+            session.unpin();
             self.pinned = false;
         }
         if self.barrier.close().is_err() {

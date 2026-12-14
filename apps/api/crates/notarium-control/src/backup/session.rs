@@ -108,6 +108,11 @@ impl Session {
         }
     }
     pub(crate) fn unpin(&self) {
+        // ROLLBACK and the age timer can wake in the same scheduler turn.
+        // Save a missed deadline at the ACK, before forgetting the pin time.
+        if self.wal.is_none() {
+            self.should_interrupt();
+        }
         if let Ok(mut at) = self.pinned.lock() {
             *at = None;
         }

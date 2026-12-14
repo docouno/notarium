@@ -1101,6 +1101,29 @@ async fn postgres_prepare_observes_cancellation_before_worker_launch() {
     assert!(cancelled, "prepare must preserve the cancellation outcome");
 }
 
+#[test]
+fn postgres_snapshot_age_is_checked_at_rollback_without_the_watchdog() {
+    let limits = BackupBudget {
+        deadline: Duration::from_secs(30),
+        retention: BackupRetentionBudget::PostgresSnapshot {
+            max_age: Duration::from_millis(5),
+        },
+        max_spool_bytes: 1024,
+    };
+    let session = session::Session::new(budget(), limits, None);
+    session.check().unwrap();
+    session.mark_pinned().unwrap();
+    // Model a delayed ROLLBACK reply with no progress from the watchdog.
+    std::thread::sleep(Duration::from_millis(10));
+    session.unpin();
+    session.finish_tracking().unwrap();
+    assert_eq!(
+        session.check(),
+        Err(invalid(ValidationReason::BudgetExceeded))
+    );
+    assert_eq!(session.check_async_caller(), session.check());
+}
+
 #[tokio::test]
 async fn sqlite_integrity_scan_interrupts_with_the_original_budget_error() {
     use rusqlite::hooks::{AuthAction, AuthContext, Authorization};

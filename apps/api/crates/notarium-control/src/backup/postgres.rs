@@ -54,7 +54,7 @@ impl PostgresCut {
         };
         let result = value.prepare_connections(session, expected).await;
         if let Err(error) = result {
-            value.close().await?;
+            value.close(session).await?;
             return Err(error);
         }
         Ok(value)
@@ -325,8 +325,8 @@ impl PostgresCut {
         }
         outcome
     }
-    pub(crate) async fn close(mut self) -> Result<(), PortError> {
-        let outcome = tokio::time::timeout(CLEANUP_GRACE, self.release())
+    pub(crate) async fn close(mut self, session: &Session) -> Result<(), PortError> {
+        let outcome = tokio::time::timeout(CLEANUP_GRACE, self.release(session))
             .await
             .unwrap_or_else(|_| Err(failure()));
         // Timeout drops owned query/rollback futures. Any remaining handles are
@@ -338,13 +338,14 @@ impl PostgresCut {
         self.pool.close().await;
         outcome
     }
-    async fn release(&mut self) -> Result<(), PortError> {
+    async fn release(&mut self, session: &Session) -> Result<(), PortError> {
         let mut outcome = self.release_lock_connection().await;
         if let Some(tx) = self.tx.take() {
             let rollback = match tx {
                 Transaction::Postgres(tx) => tx.rollback().await.map_err(database),
                 Transaction::Sqlite(_) => Err(failure()),
             };
+            session.unpin();
             if outcome.is_ok() && rollback.is_err() {
                 outcome = rollback;
             }

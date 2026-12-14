@@ -13,6 +13,15 @@ WITH required(relation_name, column_name, type_name) AS (VALUES
     ('v1_control.v1_storage_epoch', 'epoch_version', 'int8'),
     ('v1_control.v1_storage_epoch', 'state', 'text'),
     ('v1_control.v1_storage_epoch', 'installation_id', 'text'),
+    ('v1_control._sqlx_migrations', 'version', 'int8'),
+    ('v1_control._sqlx_migrations', 'success', 'bool'),
+    ('v1_control._sqlx_migrations', 'checksum', 'bytea'),
+    ('v1_control.secret_keyring', 'key_id', 'text'),
+    ('v1_control.secret_keyring', 'key_hash', 'text'),
+    ('v1_control.secret_keyring', 'generation', 'int8'),
+    ('v1_control.secret_keyring', 'state', 'text'),
+    ('v1_control.secret_keyring', 'canary', 'text'),
+    ('v1_control.secret_keyring', 'retired_at', 'int8'),
     ('v1_canonical.schema_meta', 'singleton_id', 'int4'),
     ('v1_canonical.schema_meta', 'schema_version', 'int4'),
     ('v1_canonical.schema_meta', 'epoch_version', 'int4'),
@@ -31,7 +40,8 @@ WITH required(relation_name, column_name, type_name) AS (VALUES
            AND c.relkind = 'r' AND c.relpersistence = 'p'
       LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid
            AND a.attname = r.column_name::name AND a.atttypid = r.type_name::regtype
-           AND a.attnotnull AND NOT a.attisdropped
+           AND a.attnotnull = (r.column_name <> 'retired_at')
+           AND NOT a.attisdropped
 )
 SELECT to_regnamespace('notarium_restore') IS NOT NULL AS reserved,
        bool_and(present) FILTER (WHERE is_journal) AS journal,

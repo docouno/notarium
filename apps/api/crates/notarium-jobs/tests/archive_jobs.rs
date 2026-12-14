@@ -3355,7 +3355,7 @@ async fn resumed_import_skips_source_zip_materialization_when_plan_is_pinned() {
     );
 
     // Expire the lease immediately so the second runner reclaims right away,
-    // and delete the physical `source.zip` object so any attempt to materialize
+    // and move the read-only source object so any attempt to materialize
     // it would fail.
     db.execute(
         "UPDATE content_jobs SET lease_until_ms=0 WHERE space_id=?1 AND job_id=?2",
@@ -3368,7 +3368,7 @@ async fn resumed_import_skips_source_zip_materialization_when_plan_is_pinned() {
     for entry in std::fs::read_dir(&objects_dir).unwrap().flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         if name.contains(source_artifact.as_str()) {
-            std::fs::remove_file(entry.path()).unwrap();
+            std::fs::rename(entry.path(), root.0.root().join(entry.file_name())).unwrap();
             removed_source += 1;
         }
     }
