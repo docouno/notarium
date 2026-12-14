@@ -451,3 +451,66 @@ async fn pg_restore_lock_and_commit_interruption_report_distinct_effects() {
     }
     case.shutdown().await;
 }
+
+#[tokio::test]
+async fn shutdown_bounded_aborts_stalled_pg_gates_and_preserves_sqlite_drain() {
+    // 1. PostgreSQL: a stalled background cleanup holding visibility, writer
+    //    commit gate, and backup hold workers must not hang `shutdown_bounded`,
+    //    must be aborted during Phase 2, and late cleanup registrations must
+    //    be closed under the mutex and aborted immediately.
+    let mut pg_case = BackendCase::open_pg_s3().await;
+    let space = pg_case
+        .store
+        .create_space(backup_test_space(0xe5))
+        .await
+        .unwrap();
+    let stalled_aborted = pg_case
+        .store
+        .stall_shutdown_gates_for_test(&space.scope.space_id)
+        .await;
+    let started = Instant::now();
+    pg_case
+        .runtime
+        .take()
+        .expect("pg runtime")
+        .shutdown_bounded(Duration::from_millis(80))
+        .await
+        .unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "bounded PG shutdown must not hang on stalled Phase 1 gates: elapsed={:?}",
+        started.elapsed()
+    );
+    tokio::time::timeout(Duration::from_secs(2), stalled_aborted)
+        .await
+        .expect("stalled cleanup task must be aborted on bounded shutdown timeout")
+        .unwrap_err();
+    let (late_completed, late_dropped) = pg_case
+        .store
+        .register_delayed_cleanup_for_test(Duration::from_secs(60));
+    tokio::time::timeout(Duration::from_secs(2), late_dropped)
+        .await
+        .expect("cleanup task registered after bounded shutdown must be aborted immediately")
+        .unwrap_err();
+    assert!(!late_completed.load(Ordering::Acquire));
+    pg_case.shutdown().await;
+
+    // 2. SQLite: `shutdown_bounded` ignores the timeout so in-flight cleanup
+    //    tasks always drain before `DataRootOwnerLock` is released.
+    let mut sqlite_case = BackendCase::open_sqlite().await;
+    let (sqlite_completed, _sqlite_dropped) = sqlite_case
+        .store
+        .register_delayed_cleanup_for_test(Duration::from_millis(120));
+    sqlite_case
+        .runtime
+        .take()
+        .expect("sqlite runtime")
+        .shutdown_bounded(Duration::from_millis(20))
+        .await
+        .unwrap();
+    assert!(
+        sqlite_completed.load(Ordering::Acquire),
+        "SQLite bounded shutdown must drain cleanup tasks before releasing DataRootOwnerLock"
+    );
+    sqlite_case.shutdown().await;
+}

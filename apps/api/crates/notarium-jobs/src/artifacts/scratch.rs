@@ -196,27 +196,13 @@ impl ScratchDirectory {
         open_file(self.dir()?, name)
     }
 
-    /// Flush a writable scratch file before sealing or linking. Windows
-    /// requires `GENERIC_WRITE` for `FlushFileBuffers` (`sync_all`).
-    pub(super) fn sync_file(&self, name: &'static str) -> Result<(), PortError> {
-        let dir = self.dir()?;
-        if !dir.symlink_metadata(name).map_err(storage_io)?.is_file() {
-            return Err(invalid(ValidationReason::InvalidAuthority));
-        }
-        let mut options = OpenOptions::new();
-        options.read(true).follow(FollowSymlinks::No);
-        #[cfg(not(unix))]
-        options.write(true);
-        let file = dir.open_with(name, &options).map_err(storage_io)?;
-        let metadata = file.metadata().map_err(storage_io)?;
-        if !metadata.is_file() {
-            return Err(invalid(ValidationReason::InvalidAuthority));
-        }
-        #[cfg(unix)]
-        if metadata.permissions().mode() & 0o077 != 0 {
-            return Err(invalid(ValidationReason::InvalidAuthority));
-        }
-        file.into_std().sync_all().map_err(storage_io)
+    /// Open, validate, and flush a writable scratch file before sealing or
+    /// linking. Windows requires `GENERIC_WRITE` for `FlushFileBuffers`
+    /// (`sync_all`).
+    pub(super) fn sync_file(&self, name: &'static str) -> Result<fs::File, PortError> {
+        let file = open_file_with(self.dir()?, name, cfg!(not(unix)))?;
+        file.sync_all().map_err(storage_io)?;
+        Ok(file)
     }
 
     pub(super) fn remove(mut self) {
@@ -352,9 +338,12 @@ pub(crate) fn child_dir(parent: &Dir, name: &str, private: bool) -> Result<Dir, 
     Ok(dir)
 }
 
-pub(super) fn open_file(parent: &Dir, name: &str) -> Result<fs::File, PortError> {
+fn open_file_with(parent: &Dir, name: &str, write: bool) -> Result<fs::File, PortError> {
     let mut options = OpenOptions::new();
     options.read(true).follow(FollowSymlinks::No);
+    if write {
+        options.write(true);
+    }
     if !parent.symlink_metadata(name).map_err(storage_io)?.is_file() {
         return Err(invalid(ValidationReason::InvalidAuthority));
     }
@@ -368,6 +357,10 @@ pub(super) fn open_file(parent: &Dir, name: &str) -> Result<fs::File, PortError>
         return Err(invalid(ValidationReason::InvalidAuthority));
     }
     Ok(file.into_std())
+}
+
+pub(super) fn open_file(parent: &Dir, name: &str) -> Result<fs::File, PortError> {
+    open_file_with(parent, name, false)
 }
 
 #[cfg(test)]

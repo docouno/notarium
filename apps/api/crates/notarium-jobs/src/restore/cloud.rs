@@ -92,23 +92,6 @@ fn ctx_with_remaining(
     }
 }
 
-fn pre_publication_error(
-    err: PortError,
-    deadline: MaintenanceDeadline,
-    cancellation: &Cancellation,
-) -> PortError {
-    match err {
-        PortError::Cancelled(_) | PortError::DeadlineExceeded(_) => {
-            if cancellation.is_cancelled() {
-                restore_cancelled()
-            } else {
-                deadline.expired()
-            }
-        }
-        other => other,
-    }
-}
-
 async fn cancellable<T, F: std::future::Future<Output = Result<T, PortError>>>(
     cancellation: &Cancellation,
     fut: F,
@@ -209,7 +192,9 @@ async fn restore_locked(
             &control_budget,
         )
         .await
-        .map_err(|err| pre_publication_error(err, deadline, &cancellation))?;
+        .map_err(|err| {
+            super::pre_publication_error(err, deadline, &cancellation, "cloud_restore")
+        })?;
         let recover = async {
             check_cancelled(&cancellation)?;
             if !gate.canonical_loaded {
@@ -240,7 +225,7 @@ async fn restore_locked(
             .await
         }
         .await
-        .map_err(|err| pre_publication_error(err, deadline, &cancellation));
+        .map_err(|err| super::pre_publication_error(err, deadline, &cancellation, "cloud_restore"));
         control.close_bounded(Duration::from_millis(500)).await;
         recover?;
         deadline.check(&ctx.budget.cancellation)?;

@@ -264,6 +264,16 @@ fn sqlite_backup_worker_loop(
                 || start.elapsed() >= *lifetime
                 || guard.is_aborted_by_coordinator()
             {
+                drain_queued_worker_cmds(&cmd_rx, || {
+                    if shutdown.is_cancelled() {
+                        cancelled_not_committed(
+                            "sqlite_backup_shutdown",
+                            "SQLite backup worker stopped by runtime shutdown",
+                        )
+                    } else {
+                        DomainError::validation(ValidationReason::BudgetExceeded).into()
+                    }
+                });
                 break;
             }
             match cmd_rx.recv_timeout(
@@ -275,6 +285,12 @@ fn sqlite_backup_worker_loop(
             }
         } else {
             if backup_shutdown.is_cancelled() {
+                drain_queued_worker_cmds(&cmd_rx, || {
+                    cancelled_not_committed(
+                        "sqlite_backup_shutdown",
+                        "SQLite backup worker stopped by runtime shutdown",
+                    )
+                });
                 break;
             }
             match cmd_rx.recv_timeout(Duration::from_millis(5)) {
@@ -378,6 +394,27 @@ fn sqlite_backup_worker_loop(
     }
     if let Some(dst_conn) = dst_opt.take() {
         let _ = dst_conn.close();
+    }
+}
+
+fn drain_queued_worker_cmds(
+    cmd_rx: &mpsc::Receiver<SqliteWorkerCmd>,
+    make_err: impl Fn() -> PortError,
+) {
+    while let Ok(queued) = cmd_rx.try_recv() {
+        match queued {
+            SqliteWorkerCmd::OpenCut { reply, .. } => {
+                let _ = reply.send(Err(make_err()));
+            }
+            SqliteWorkerCmd::Spool { reply, .. } => {
+                let _ = reply.send(Err(make_err()));
+            }
+            SqliteWorkerCmd::Abort { reply } => {
+                if let Some(r) = reply {
+                    let _ = r.send(());
+                }
+            }
+        }
     }
 }
 

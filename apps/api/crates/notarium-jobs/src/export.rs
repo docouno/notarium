@@ -346,48 +346,36 @@ struct BufferedJsonlWriter<'a, W> {
     written: usize,
 }
 
-impl<W: Write> BufferedJsonlWriter<'_, W> {
-    fn write_chunked(&mut self, data: &[u8]) -> io::Result<()> {
-        let mut offset = 0;
-        while offset < data.len() {
-            if self.cancellation.is_cancelled() {
-                return Err(io::Error::other("archive export cancelled"));
-            }
-            let chunk_end = (offset + JSONL_CHUNK).min(data.len());
-            let n = self.output.write(&data[offset..chunk_end])?;
-            if n == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::WriteZero,
-                    "failed to write whole buffer",
-                ));
-            }
-            offset += n;
-            self.written += n;
+fn write_chunked_bytes(
+    output: &mut impl Write,
+    data: &[u8],
+    cancellation: &Cancellation,
+    written: &mut usize,
+) -> io::Result<()> {
+    let mut offset = 0;
+    while offset < data.len() {
+        if cancellation.is_cancelled() {
+            return Err(io::Error::other("archive export cancelled"));
         }
-        Ok(())
+        let chunk_end = (offset + JSONL_CHUNK).min(data.len());
+        let n = output.write(&data[offset..chunk_end])?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "failed to write whole buffer",
+            ));
+        }
+        offset += n;
+        *written += n;
     }
+    Ok(())
+}
 
+impl<W: Write> BufferedJsonlWriter<'_, W> {
     fn flush_buf(&mut self) -> io::Result<()> {
-        let mut offset = 0;
-        while offset < self.buf.len() {
-            if self.cancellation.is_cancelled() {
-                self.buf.clear();
-                return Err(io::Error::other("archive export cancelled"));
-            }
-            let chunk_end = (offset + JSONL_CHUNK).min(self.buf.len());
-            let n = self.output.write(&self.buf[offset..chunk_end])?;
-            if n == 0 {
-                self.buf.clear();
-                return Err(io::Error::new(
-                    io::ErrorKind::WriteZero,
-                    "failed to write whole buffer",
-                ));
-            }
-            offset += n;
-            self.written += n;
-        }
+        let res = write_chunked_bytes(self.output, self.buf, self.cancellation, &mut self.written);
         self.buf.clear();
-        Ok(())
+        res
     }
 }
 
@@ -398,7 +386,7 @@ impl<W: Write> Write for BufferedJsonlWriter<'_, W> {
         }
         if data.len() >= JSONL_CHUNK {
             self.flush_buf()?;
-            self.write_chunked(data)?;
+            write_chunked_bytes(self.output, data, self.cancellation, &mut self.written)?;
             return Ok(data.len());
         }
         if self.buf.len() + data.len() > JSONL_CHUNK {
@@ -501,6 +489,149 @@ async fn write_zip_error_is_not_masked_by_producer_cancellation() {
     ));
     drop(scratch);
     drop(scratch2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn cancelled_or_over_budget_export_writes_no_zip_eocd() {
+    use std::io::Read;
+
+    let has_sig = |bytes: &[u8], sig: &[u8; 4]| bytes.windows(4).any(|w| w == sig);
+    let dir = std::env::temp_dir().join(format!(
+        "notarium-export-eocd-{}",
+        codec::new_prefixed_hex_id("t").unwrap()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let work = cap_std::fs::Dir::open_ambient_dir(&dir, cap_std::ambient_authority()).unwrap();
+    let pool = Arc::new(tokio::sync::Semaphore::new(2));
+
+    // 1. Over-budget export (`LimitedFile::max` exceeded) latches `aborted`
+    //    inside `LimitedFile` and disarms `ZipWriter::drop` so no EOCD is written.
+    let scratch_budget = Arc::new(ScratchDirectory::create_in(&work, &dir).unwrap());
+    let cancel_budget = Cancellation::default();
+    let io_budget = BlockingIo::Pool(&pool, &cancel_budget);
+    let err = run_export_pipeline(
+        &scratch_budget,
+        io_budget,
+        &cancel_budget,
+        128,
+        async |cmds| {
+            let payload: Vec<u8> = (0..65_536_u32)
+                .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
+                .collect();
+            let slot = cmds.reserve().await.map_err(|_| cancelled())?;
+            let (tx, rx) = mpsc::channel(2);
+            slot.send(ZipCommand::Blob("big.md".into(), rx));
+            for chunk in payload.chunks(16 * 1024) {
+                tx.send(chunk.to_vec().into())
+                    .await
+                    .map_err(|_| cancelled())?;
+            }
+            Ok(0)
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        err,
+        PortError::Domain(DomainError::ValidationFailed { diagnostic })
+            if diagnostic.reason == ValidationReason::BudgetExceeded
+    ));
+    let mut budget_bytes = Vec::new();
+    scratch_budget
+        .open("export.zip")
+        .unwrap()
+        .read_to_end(&mut budget_bytes)
+        .unwrap();
+    assert!(budget_bytes.len() <= 128);
+    assert!(
+        !has_sig(&budget_bytes, b"PK\x05\x06"),
+        "over-budget export must not emit ZIP EOCD"
+    );
+
+    // 2. Pre-finish cancellation inside `finish_zip` arms `aborted` before
+    //    `ZipWriter` drops, leaving the file completely empty (zero EOCD/CD).
+    let scratch_finish = Arc::new(ScratchDirectory::create_in(&work, &dir).unwrap());
+    let aborted_finish = Arc::new(AtomicBool::new(false));
+    let file_finish = scratch_finish.open_new("export.zip").unwrap();
+    let zip_finish = Box::new(ZipWriter::new(std::io::BufWriter::with_capacity(
+        256 * 1024,
+        LimitedFile::new_abortable(file_finish, MAX_EXPORT_BYTES, Arc::clone(&aborted_finish)),
+    )));
+    let cancelled_finish = Cancellation::default();
+    cancelled_finish.cancel();
+    let err = finish_zip(zip_finish, &cancelled_finish, &aborted_finish).unwrap_err();
+    assert!(matches!(err, PortError::Cancelled(_)));
+    assert!(aborted_finish.load(Ordering::Acquire));
+    let mut finish_bytes = Vec::new();
+    scratch_finish
+        .open("export.zip")
+        .unwrap()
+        .read_to_end(&mut finish_bytes)
+        .unwrap();
+    assert!(
+        finish_bytes.is_empty(),
+        "cancelled finish_zip must not flush EOCD/CD to disk (got {} bytes)",
+        finish_bytes.len()
+    );
+
+    // 3. Mid-slice cancellation after starting a ZIP entry arms `aborted`
+    //    before `state.zip` drops so neither Central Directory nor EOCD lands.
+    let scratch_slice = Arc::new(ScratchDirectory::create_in(&work, &dir).unwrap());
+    let aborted_slice = Arc::new(AtomicBool::new(false));
+    let file_slice = scratch_slice.open_new("export.zip").unwrap();
+    let zip_slice = Box::new(ZipWriter::new(std::io::BufWriter::with_capacity(
+        256 * 1024,
+        LimitedFile::new_abortable(file_slice, MAX_EXPORT_BYTES, Arc::clone(&aborted_slice)),
+    )));
+    let slice_cancel = Cancellation::default();
+    let (_cmd_tx, mut cmd_rx) = mpsc::channel(1);
+    let (body_tx, body_rx) = mpsc::channel(1);
+    body_tx
+        .try_send(Bytes::from_static(b"partial note"))
+        .unwrap();
+    let mut active_body = None;
+    let slice_err = {
+        let mut state = ZipWriterState {
+            zip: zip_slice,
+            pending_entries: VecDeque::new(),
+            jsonl_buf: Vec::with_capacity(JSONL_CHUNK),
+        };
+        let _guard = AbortGuard::new(&aborted_slice);
+        let outcome = write_zip_slice(
+            &mut state,
+            &mut cmd_rx,
+            &mut active_body,
+            NextZipItem::Command(ZipCommand::Blob("partial.md".into(), body_rx)),
+            &slice_cancel,
+        )
+        .unwrap();
+        assert!(matches!(outcome, SliceOutcome::Continue));
+        slice_cancel.cancel();
+        write_zip_slice(
+            &mut state,
+            &mut cmd_rx,
+            &mut active_body,
+            NextZipItem::Chunk(Bytes::from_static(b"more bytes")),
+            &slice_cancel,
+        )
+        .unwrap_err()
+    };
+    assert!(matches!(slice_err, PortError::Cancelled(_)));
+    assert!(aborted_slice.load(Ordering::Acquire));
+    let mut slice_bytes = Vec::new();
+    scratch_slice
+        .open("export.zip")
+        .unwrap()
+        .read_to_end(&mut slice_bytes)
+        .unwrap();
+    assert!(!has_sig(&slice_bytes, b"PK\x05\x06"));
+    assert!(!has_sig(&slice_bytes, b"PK\x01\x02"));
+
+    drop(scratch_budget);
+    drop(scratch_finish);
+    drop(scratch_slice);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -660,8 +791,6 @@ const ZIP_SLICE_ITEMS: usize = 64;
 
 struct ZipWriterState {
     zip: ExportZip,
-    commands: Option<mpsc::Receiver<ZipCommand>>,
-    active_body: Option<mpsc::Receiver<Bytes>>,
     pending_entries: VecDeque<ExportChatEntry>,
     jsonl_buf: Vec<u8>,
 }
@@ -672,11 +801,29 @@ enum NextZipItem {
     PendingEntries,
 }
 
-struct AbortOnDrop(Arc<AtomicBool>);
+#[derive(Debug)]
+enum SliceOutcome {
+    Continue,
+    Finish,
+}
 
-impl Drop for AbortOnDrop {
+struct AbortGuard<'a>(Option<&'a AtomicBool>);
+
+impl<'a> AbortGuard<'a> {
+    fn new(flag: &'a AtomicBool) -> Self {
+        Self(Some(flag))
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for AbortGuard<'_> {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::Release);
+        if let Some(flag) = self.0 {
+            flag.store(true, Ordering::Release);
+        }
     }
 }
 
@@ -708,70 +855,48 @@ where
     // the async task and runs only bounded non-blocking write slices on the
     // blocking pool so it never deadlocks with `stream_export_blob` on a
     // single-blocking-thread runtime or hoards permits across S3 latency.
-    let (commands, receiver) = mpsc::channel(1);
+    let (commands, mut commands_rx) = mpsc::channel(1);
     let writer = async {
-        // Store the writer state behind a mutex slot so cancelled `BlockingIo`
-        // permit acquisition never drops `ZipWriter`/`File` on the async thread.
+        // Store only the file-owning writer state behind a mutex slot so
+        // cancelled `BlockingIo` permit acquisition never drops
+        // `ZipWriter`/`File` on the async thread.
         let state_slot = Arc::new(std::sync::Mutex::new(Some(ZipWriterState {
             zip,
-            commands: Some(receiver),
-            active_body: None,
             pending_entries: VecDeque::new(),
             jsonl_buf: Vec::with_capacity(JSONL_CHUNK),
         })));
         // Declared after `state_slot` so even an external future drop arms
         // `aborted` before `ZipWriter::drop` can touch disk.
-        let _abort_on_drop = AbortOnDrop(Arc::clone(&aborted));
+        let _abort_on_drop = AbortGuard::new(&aborted);
+        let mut active_body: Option<mpsc::Receiver<Bytes>> = None;
+        let mut has_pending = false;
         let write_result: Result<(), PortError> = async {
             loop {
                 check_cancelled(export_cancel)?;
-                let (has_pending, mut active_body, mut commands_rx) = {
-                    let mut guard = state_slot.lock().unwrap_or_else(|e| e.into_inner());
-                    let state = guard.as_mut().ok_or_else(|| {
-                        codec::internal_not_committed("export_zip_state", "missing writer state")
-                    })?;
-                    if !state.pending_entries.is_empty() {
-                        (true, None, None)
-                    } else if let Some(body) = state.active_body.take() {
-                        (false, Some(body), None)
-                    } else {
-                        (false, None, state.commands.take())
-                    }
-                };
                 let next_item = if has_pending {
                     tokio::task::yield_now().await;
                     NextZipItem::PendingEntries
-                } else if let Some(mut body) = active_body.take() {
+                } else if let Some(body) = active_body.as_mut() {
                     let received = tokio::select! {
                         biased;
                         () = export_cancel.cancelled() => return Err(cancelled()),
                         chunk = body.recv() => chunk,
                     };
                     match received {
-                        Some(data) => {
-                            let mut guard = state_slot.lock().unwrap_or_else(|e| e.into_inner());
-                            if let Some(state) = guard.as_mut() {
-                                state.active_body = Some(body);
-                            }
-                            NextZipItem::Chunk(data)
+                        Some(data) => NextZipItem::Chunk(data),
+                        None => {
+                            active_body = None;
+                            continue;
                         }
-                        None => continue,
                     }
                 } else {
-                    let mut rx = commands_rx.take().expect("command receiver taken");
                     let received = tokio::select! {
                         biased;
                         () = export_cancel.cancelled() => return Err(cancelled()),
-                        command = rx.recv() => command,
+                        command = commands_rx.recv() => command,
                     };
                     match received {
-                        Some(command) => {
-                            let mut guard = state_slot.lock().unwrap_or_else(|e| e.into_inner());
-                            if let Some(state) = guard.as_mut() {
-                                state.commands = Some(rx);
-                            }
-                            NextZipItem::Command(command)
-                        }
+                        Some(command) => NextZipItem::Command(command),
                         None => {
                             let slot = Arc::clone(&state_slot);
                             let aborted_finish = Arc::clone(&aborted);
@@ -782,11 +907,7 @@ where
                                     else {
                                         return Ok(());
                                     };
-                                    let res = finish_zip(state.zip, cancel);
-                                    if res.is_err() {
-                                        aborted_finish.store(true, Ordering::Release);
-                                    }
-                                    res
+                                    finish_zip(state.zip, cancel, &aborted_finish)
                                 })
                                 .await;
                         }
@@ -794,25 +915,35 @@ where
                 };
                 let slot = Arc::clone(&state_slot);
                 let aborted_slice = Arc::clone(&aborted);
-                let done = scratch
+                let mut rx = commands_rx;
+                let mut body = active_body;
+                let (next_rx, next_body, next_pending, done) = scratch
                     .run(export_io, move |_, cancel| {
-                        let Some(state) = slot.lock().unwrap_or_else(|e| e.into_inner()).take()
+                        let Some(mut state) = slot.lock().unwrap_or_else(|e| e.into_inner()).take()
                         else {
                             return Err(cancelled());
                         };
-                        match write_zip_slice(state, next_item, cancel) {
-                            Ok(Some(next_state)) => {
-                                *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(next_state);
-                                Ok(false)
+                        // Declared after `state` so on any error or panic it
+                        // arms `aborted` before `state.zip` drops.
+                        let mut slice_abort = AbortGuard::new(&aborted_slice);
+                        match write_zip_slice(&mut state, &mut rx, &mut body, next_item, cancel)? {
+                            SliceOutcome::Continue => {
+                                slice_abort.disarm();
+                                let pending = !state.pending_entries.is_empty();
+                                *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(state);
+                                Ok((rx, body, pending, false))
                             }
-                            Ok(None) => Ok(true),
-                            Err(err) => {
-                                aborted_slice.store(true, Ordering::Release);
-                                Err(err)
+                            SliceOutcome::Finish => {
+                                finish_zip(state.zip, cancel, &aborted_slice)?;
+                                slice_abort.disarm();
+                                Ok((rx, body, false, true))
                             }
                         }
                     })
                     .await?;
+                commands_rx = next_rx;
+                active_body = next_body;
+                has_pending = next_pending;
                 if done {
                     return Ok(());
                 }
@@ -870,10 +1001,12 @@ where
 }
 
 fn write_zip_slice(
-    mut state: ZipWriterState,
+    state: &mut ZipWriterState,
+    commands: &mut mpsc::Receiver<ZipCommand>,
+    active_body: &mut Option<mpsc::Receiver<Bytes>>,
     first: NextZipItem,
     cancellation: &Cancellation,
-) -> Result<Option<ZipWriterState>, PortError> {
+) -> Result<SliceOutcome, PortError> {
     let options = SimpleFileOptions::default()
         .compression_method(CompressionMethod::Deflated)
         .last_modified_time(zip::DateTime::default())
@@ -899,7 +1032,7 @@ fn write_zip_slice(
             items += 1;
             continue;
         }
-        if let Some(mut body) = state.active_body.take() {
+        if let Some(body) = active_body.as_mut() {
             let chunk = match first_chunk.take() {
                 Some(data) => Ok(data),
                 None => body.try_recv(),
@@ -909,28 +1042,25 @@ fn write_zip_slice(
                     state.zip.write_all(&data).map_err(zip_io)?;
                     written_bytes += data.len();
                     items += 1;
-                    state.active_body = Some(body);
                 }
                 Err(mpsc::error::TryRecvError::Empty) => {
-                    state.active_body = Some(body);
-                    return Ok(Some(state));
+                    return Ok(SliceOutcome::Continue);
                 }
-                Err(mpsc::error::TryRecvError::Disconnected) => {}
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    *active_body = None;
+                }
             }
             continue;
         }
         let command = match first_command.take() {
             Some(cmd) => Ok(cmd),
-            None => match state.commands.as_mut() {
-                Some(rx) => rx.try_recv(),
-                None => Err(mpsc::error::TryRecvError::Disconnected),
-            },
+            None => commands.try_recv(),
         };
         match command {
             Ok(ZipCommand::Blob(path, body)) => {
                 state.zip.start_file(path, options).map_err(zip_error)?;
                 items += 1;
-                state.active_body = Some(body);
+                *active_body = Some(body);
             }
             Ok(ZipCommand::Chat(path, header)) => {
                 state.zip.start_file(path, options).map_err(zip_error)?;
@@ -946,26 +1076,33 @@ fn write_zip_slice(
                 state.pending_entries.extend(entries);
             }
             Err(mpsc::error::TryRecvError::Empty) => {
-                return Ok(Some(state));
+                return Ok(SliceOutcome::Continue);
             }
             Err(mpsc::error::TryRecvError::Disconnected) => {
-                finish_zip(state.zip, cancellation)?;
-                return Ok(None);
+                return Ok(SliceOutcome::Finish);
             }
         }
     }
-    Ok(Some(state))
+    Ok(SliceOutcome::Continue)
 }
 
-fn finish_zip(zip: ExportZip, cancellation: &Cancellation) -> Result<(), PortError> {
+fn finish_zip(
+    zip: ExportZip,
+    cancellation: &Cancellation,
+    aborted: &AtomicBool,
+) -> Result<(), PortError> {
+    // Declared inside the body so it drops before parameter `zip` on any early
+    // error or panic, disarming `ZipWriter::drop` disk I/O.
+    let mut guard = AbortGuard::new(aborted);
     check_cancelled(cancellation)?;
-    zip.finish()
+    let file = zip
+        .finish()
         .map_err(zip_error)?
         .into_inner()
         .map_err(|err| zip_io(err.into_error()))?
-        .file
-        .sync_all()
-        .map_err(zip_io)
+        .file;
+    guard.disarm();
+    file.sync_all().map_err(zip_io)
 }
 
 pub(crate) struct LimitedFile {
@@ -997,21 +1134,35 @@ impl Write for LimitedFile {
         }
         let remaining = self.max.saturating_sub(self.position);
         if data.len() as u64 > remaining {
+            self.aborted.store(true, Ordering::Release);
             return Err(io::Error::new(
                 io::ErrorKind::FileTooLarge,
                 "archive size ceiling",
             ));
         }
-        let written = self.file.write(data)?;
-        self.position += written as u64;
-        Ok(written)
+        match self.file.write(data) {
+            Ok(written) => {
+                self.position += written as u64;
+                Ok(written)
+            }
+            Err(err) => {
+                if err.kind() != io::ErrorKind::Interrupted {
+                    self.aborted.store(true, Ordering::Release);
+                }
+                Err(err)
+            }
+        }
     }
 
     fn flush(&mut self) -> io::Result<()> {
         if self.aborted.load(Ordering::Acquire) {
             return Err(io::Error::other("archive export aborted"));
         }
-        self.file.flush()
+        self.file.flush().inspect_err(|err| {
+            if err.kind() != io::ErrorKind::Interrupted {
+                self.aborted.store(true, Ordering::Release);
+            }
+        })
     }
 }
 
@@ -1020,9 +1171,18 @@ impl Seek for LimitedFile {
         if self.aborted.load(Ordering::Acquire) {
             return Err(io::Error::other("archive export aborted"));
         }
-        let position = self.file.seek(pos)?;
-        self.position = position;
-        Ok(position)
+        match self.file.seek(pos) {
+            Ok(position) => {
+                self.position = position;
+                Ok(position)
+            }
+            Err(err) => {
+                if err.kind() != io::ErrorKind::Interrupted {
+                    self.aborted.store(true, Ordering::Release);
+                }
+                Err(err)
+            }
+        }
     }
 }
 

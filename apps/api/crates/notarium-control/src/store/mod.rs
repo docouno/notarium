@@ -383,6 +383,16 @@ impl ControlStore {
         Self::open_postgres(config, None).await
     }
 
+    /// Open a PostgreSQL control store against an unpublished restore target.
+    ///
+    /// Caller preconditions:
+    /// - Must hold the exclusive PostgreSQL session advisory lock
+    ///   (`CLOUD_RESTORE_LOCK`) so normal live openers are fenced out; this
+    ///   skips the shared-lock readiness check performed by [`Self::postgres`].
+    /// - PostgreSQL-only restore entry point; bounds connect, migration, and
+    ///   failed-open teardown by `budget` (remaining time and cancellation) so
+    ///   the caller's restore lock is never pinned indefinitely on a stalled
+    ///   socket.
     pub async fn postgres_for_restore(
         config: PostgresConfig,
         authority: &notarium_core::ports::ServiceAuthority,
@@ -706,8 +716,10 @@ impl ControlStore {
         }
     }
 
-    /// Close PostgreSQL pools with an upper bound so cloud restore teardown
-    /// cannot pin `CLOUD_RESTORE_LOCK` indefinitely on a stalled socket.
+    /// Close PostgreSQL pools with a wall-clock upper bound so unpublished
+    /// cloud restore teardown cannot pin `CLOUD_RESTORE_LOCK` indefinitely on a
+    /// stalled socket. On SQLite backends the timeout is ignored and pools
+    /// close cleanly.
     pub async fn close_bounded(self, timeout: Duration) {
         match self.backend {
             Backend::Sqlite {

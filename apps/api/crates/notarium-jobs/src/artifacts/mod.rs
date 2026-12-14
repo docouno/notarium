@@ -280,7 +280,13 @@ impl ArchiveStorage {
         let mut hasher = Box::new(blake3::Hasher::new());
         let bytes = layout.bytes;
         let mut remaining = bytes;
-        let segmented = self.remote.is_some() || object.kind == ArchiveObjectKind::Export;
+        let is_remote = self.remote.is_some();
+        let segmented = is_remote || object.kind == ArchiveObjectKind::Export;
+        let mut local_buf = if is_remote {
+            Vec::new()
+        } else {
+            vec![0u8; 128 * 1024]
+        };
         if let Some(remote) = &self.remote {
             await_s3(cancellation, remote.verify_runtime_bucket_mode()).await?;
         }
@@ -288,20 +294,45 @@ impl ArchiveStorage {
             check_cancelled(cancellation)?;
             let len = remaining.min(SEGMENT_BYTES as u64) as usize;
             let (data, hash);
-            (file, hasher, data, hash) = layout
+            (file, hasher, local_buf, data, hash) = layout
                 .scratch
-                .run(io, move |_, _| {
+                .run(io, move |_, cancel| {
                     if remaining == bytes && file.metadata().map_err(storage_io)?.len() != bytes {
                         return Err(invalid(ValidationReason::InvalidDigest));
                     }
-                    let mut buffer = vec![0; len];
-                    file.read_exact(&mut buffer).map_err(storage_io)?;
-                    if remaining == len as u64 && file.read(&mut [0]).map_err(storage_io)? != 0 {
-                        return Err(invalid(ValidationReason::InvalidDigest));
-                    }
-                    hasher.update(&buffer);
-                    let hash = segmented.then(|| digest(&buffer));
-                    Ok((file, hasher, Bytes::from(buffer), hash))
+                    let (data, hash) = if is_remote {
+                        let mut buffer = vec![0; len];
+                        file.read_exact(&mut buffer).map_err(storage_io)?;
+                        if remaining == len as u64 && file.read(&mut [0]).map_err(storage_io)? != 0
+                        {
+                            return Err(invalid(ValidationReason::InvalidDigest));
+                        }
+                        hasher.update(&buffer);
+                        let hash = segmented.then(|| digest(&buffer));
+                        (Bytes::from(buffer), hash)
+                    } else {
+                        let mut segment_hasher = segmented.then(blake3::Hasher::new);
+                        let mut left = len;
+                        while left > 0 {
+                            check_cancelled(cancel)?;
+                            let chunk_len = left.min(local_buf.len());
+                            file.read_exact(&mut local_buf[..chunk_len])
+                                .map_err(storage_io)?;
+                            hasher.update(&local_buf[..chunk_len]);
+                            if let Some(seg) = segment_hasher.as_mut() {
+                                seg.update(&local_buf[..chunk_len]);
+                            }
+                            left -= chunk_len;
+                        }
+                        if remaining == len as u64 && file.read(&mut [0]).map_err(storage_io)? != 0
+                        {
+                            return Err(invalid(ValidationReason::InvalidDigest));
+                        }
+                        let hash = segment_hasher
+                            .map(|seg| ContentDigest::from_bytes(*seg.finalize().as_bytes()));
+                        (Bytes::new(), hash)
+                    };
+                    Ok((file, hasher, local_buf, data, hash))
                 })
                 .await?;
             if let Some(digest) = hash {
@@ -337,8 +368,7 @@ impl ArchiveStorage {
         io: BlockingIo<'_>,
     ) -> Result<UploadLayout, PortError> {
         io.run(move |_| {
-            scratch.sync_file(name)?;
-            let file = scratch.open(name)?;
+            let file = scratch.sync_file(name)?;
             let bytes = file.metadata().map_err(storage_io)?.len();
             if bytes == 0 || bytes > limit.min(MAX_OBJECT_BYTES) {
                 return Err(invalid(ValidationReason::BudgetExceeded));

@@ -607,17 +607,29 @@ impl CanonicalBackupSnapshot {
                             })
                         });
 
+                    let classify_worker_exit = |fallback: PortError| -> PortError {
+                        if cancellation.is_cancelled()
+                            || self.store.inner.backup_shutdown.is_cancelled()
+                        {
+                            cancelled_not_committed(
+                                "sqlite_backup_spool_cancelled",
+                                "SQLite backup spool cancelled",
+                            )
+                        } else if abort_flag.load(Ordering::Acquire)
+                            || tokio::time::Instant::now() >= deadline
+                        {
+                            DomainError::validation(ValidationReason::BudgetExceeded).into()
+                        } else {
+                            fallback
+                        }
+                    };
+
                     if let Err(err) = send_res {
                         cancel_bridge_stop.store(true, Ordering::SeqCst);
                         stop_notify.notify_one();
                         let _ = watcher.await;
                         worker.abort_and_join().await;
-                        if abort_flag.load(Ordering::Acquire) {
-                            return Err(
-                                DomainError::validation(ValidationReason::BudgetExceeded).into()
-                            );
-                        }
-                        return Err(err);
+                        return Err(classify_worker_exit(err));
                     }
 
                     let outcome = reply_rx.await;
@@ -632,7 +644,10 @@ impl CanonicalBackupSnapshot {
                     // raced a coordinator abort before the pin was released.
                     // The artifact lease removes any unaccepted file.
                     let ok = outcome.map_err(|err| {
-                        internal_not_committed("sqlite_backup_spool_eof", err.to_string())
+                        classify_worker_exit(internal_not_committed(
+                            "sqlite_backup_spool_eof",
+                            err.to_string(),
+                        ))
                     })??;
                     if abort_flag.load(Ordering::Acquire) {
                         return Err(

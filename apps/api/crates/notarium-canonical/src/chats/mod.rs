@@ -108,12 +108,9 @@ struct StoredChatThreadV1 {
     project_folder: Option<FolderId>,
     head: ThreadEntrySeq,
     revision: RevisionId,
-    #[serde(default)]
     updated_seq: SpaceSeq,
     taint_mask: u32,
-    #[serde(default)]
     title: String,
-    #[serde(default)]
     active_run: Option<AgentRunId>,
 }
 

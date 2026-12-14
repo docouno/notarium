@@ -320,7 +320,9 @@ async fn restore_local(
         rebind_ctx.budget.remaining = deadline.remaining();
         rebind_local(&stage, &journal, &keyring, &rebind_ctx)
             .await
-            .map_err(|err| pre_publication_error(err, deadline, &ctx.budget.cancellation))?;
+            .map_err(|err| {
+                pre_publication_error(err, deadline, &ctx.budget.cancellation, "local_restore")
+            })?;
         write_new(&stage.manifest(), &epoch_manifest(&journal.installation)?)?;
         if journal.existing.is_some() {
             write_new(&stage.restore_guard(), journal.digest.to_hex().as_bytes())?;
@@ -1563,14 +1565,12 @@ fn pre_publication_error(
     err: PortError,
     deadline: MaintenanceDeadline,
     cancellation: &notarium_core::ports::Cancellation,
+    op: &'static str,
 ) -> PortError {
     match err {
         PortError::Cancelled(_) | PortError::DeadlineExceeded(_) => {
             if cancellation.is_cancelled() {
-                codec::cancelled_not_committed(
-                    "local_restore",
-                    "restore stopped before publication",
-                )
+                codec::cancelled_not_committed(op, "restore stopped before publication")
             } else {
                 deadline.expired()
             }

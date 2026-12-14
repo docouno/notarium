@@ -71,7 +71,7 @@ pub(super) async fn publish_local(
             file.sync_all().map_err(storage_io)?;
         }
         #[cfg(not(unix))]
-        scratch.sync_file(name)?;
+        drop(scratch.sync_file(name)?);
         check_cancelled(&stop)?;
         scratch
             .dir()?

@@ -806,6 +806,19 @@ impl CanonicalRuntime {
         Self::open_internal(config, custom_s3_transport, None).await
     }
 
+    /// Open a PostgreSQL canonical runtime against an unpublished restore
+    /// target.
+    ///
+    /// Caller preconditions:
+    /// - Must hold the exclusive PostgreSQL session advisory lock
+    ///   (`CLOUD_RESTORE_LOCK`) so live writers and readers cannot open the
+    ///   target database concurrently; this skips the shared-lock readiness
+    ///   probe performed by [`Self::open`].
+    /// - Supports only [`SqlBackendConfig::Postgres`] (local SQLite configs
+    ///   fail with [`ValidationReason::ScopeMismatch`]).
+    /// - Bounds every bootstrap and recovery phase by `budget` (remaining
+    ///   wall-clock time and cancellation) and uses bounded teardown on open
+    ///   failure so the caller's restore lock is never pinned indefinitely.
     pub async fn open_for_restore(
         config: CanonicalConfig,
         authority: &notarium_core::ports::ServiceAuthority,
@@ -1121,9 +1134,16 @@ impl CanonicalRuntime {
             .map_err(|error| internal_not_committed("canonical_shutdown_join", error.to_string()))?
     }
 
-    /// Tear down an unpublished restore runtime with a wall-clock bound on
-    /// background backup cleanups and pool closing so an advisory restore lock
-    /// is never pinned indefinitely on a stalled database socket.
+    /// Tear down an unpublished PostgreSQL restore runtime with a wall-clock
+    /// bound across writer/visibility draining, background cleanup tasks, and
+    /// pool closing so `CLOUD_RESTORE_LOCK` is never pinned indefinitely on a
+    /// stalled database socket.
+    ///
+    /// Timed-out background cleanup tasks are aborted and cleanup registration
+    /// is atomically closed under the cleanup mutex. On local SQLite backends
+    /// the timeout is ignored and this behaves identically to [`Self::shutdown`]
+    /// so local `DataRootOwnerLock` exclusivity is always preserved before
+    /// release.
     pub async fn shutdown_bounded(self, timeout: Duration) -> Result<(), PortError> {
         self.start_shutdown_bounded(Some(timeout))
             .await
@@ -1131,14 +1151,31 @@ impl CanonicalRuntime {
     }
 
     async fn drain_shutdown_bounded(self, bound: Option<Duration>) -> Result<(), PortError> {
-        let deadline = bound.map(|limit| deadline_after(tokio::time::Instant::now(), limit));
+        let deadline = match (&self.inner.sql, bound) {
+            (SqlDriverState::Postgres { .. }, Some(limit)) => {
+                Some(deadline_after(tokio::time::Instant::now(), limit))
+            }
+            _ => None,
+        };
         // Phase 1: Stop admission and drain writers, visibility gates, and backup-hold workers.
         let _draining = self.inner.yield_pg_writer();
-        self.inner.live_visibility.close_and_drain().await;
-        if let Some(coord) = self.inner.writer_coord.get() {
-            coord.drain_and_shutdown().await;
+        if await_bounded(deadline, self.inner.live_visibility.close_and_drain())
+            .await
+            .is_none()
+        {
+            tracing::warn!("bounded canonical shutdown timed out draining live visibility gates");
         }
-        let _holds_drained = self.inner.backup_hold_workers.write().await;
+        if let Some(coord) = self.inner.writer_coord.get()
+            && await_bounded(deadline, coord.drain_and_shutdown())
+                .await
+                .is_none()
+        {
+            tracing::warn!("bounded canonical shutdown timed out draining writer coordinator");
+        }
+        let _holds_drained = await_bounded(deadline, self.inner.backup_hold_workers.write()).await;
+        if _holds_drained.is_none() {
+            tracing::warn!("bounded canonical shutdown timed out draining backup hold workers");
+        }
 
         // Phase 2: Drain all background backup/retirement cleanup tasks and atomically close admission.
         loop {
@@ -1157,13 +1194,19 @@ impl CanonicalRuntime {
                 std::mem::take(&mut *tasks)
             };
             let mut timed_out = false;
-            for task in pending {
+            let mut iter = pending.into_iter();
+            while let Some(task) = iter.next() {
                 match deadline {
                     Some(ends) => {
+                        let abort = task.abort_handle();
                         if tokio::time::timeout_at(ends, task).await.is_err() {
                             tracing::warn!(
                                 "bounded canonical shutdown timed out waiting for backup cleanup"
                             );
+                            abort.abort();
+                            for remaining in iter {
+                                remaining.abort();
+                            }
                             timed_out = true;
                             break;
                         }
@@ -1174,16 +1217,24 @@ impl CanonicalRuntime {
                 }
             }
             if timed_out {
+                let mut tasks = self
+                    .inner
+                    .backup_cleanups
+                    .lock()
+                    .expect("backup cleanups mutex");
                 self.inner
                     .backup_cleanups_closed
                     .store(true, Ordering::SeqCst);
+                for remaining in tasks.drain(..) {
+                    remaining.abort();
+                }
                 break;
             }
         }
 
         // Phase 3: Stop WAL maintenance, close SQL pools, and release data-root ownership.
         if let Some(wal) = self.inner.wal_coord.get() {
-            wal.shutdown().await;
+            let _ = await_bounded(deadline, wal.shutdown()).await;
         }
         self.inner.shutting_down.store(true, Ordering::SeqCst);
         match &self.inner.sql {
@@ -1214,28 +1265,39 @@ impl CanonicalRuntime {
                     .expect("pg fast_read_conn mutex")
                     .take();
                 drop(cached_r);
-                match deadline {
-                    Some(ends) => {
-                        let _ = tokio::time::timeout_at(ends, pool.close()).await;
-                    }
-                    None => pool.close().await,
-                }
+                let _ = await_bounded(deadline, pool.close()).await;
             }
         }
         // Drain any in-flight local CAS blocking operations (including startup
         // staging/orphan sweeps if `open` was cancelled), permanently close the
         // gate so late callers cannot enter after shutdown, drop cached CAS
         // directory descriptors, and then release the exclusive `DataRootOwnerLock`.
-        let mut cas_closed = self.inner.local_cas_op_gate.write().await;
-        *cas_closed = true;
-        if let BlobBackendDriver::Local(local) = &self.inner.blobs {
-            local.clear_cached_dirs();
+        if let Some(mut cas_closed) =
+            await_bounded(deadline, self.inner.local_cas_op_gate.write()).await
+        {
+            *cas_closed = true;
+            if let BlobBackendDriver::Local(local) = &self.inner.blobs {
+                local.clear_cached_dirs();
+            }
+            let mut locks = self.inner.owner_locks.lock().await;
+            locks.clear();
+            drop(locks);
+            drop(cas_closed);
+        } else {
+            let mut locks = self.inner.owner_locks.lock().await;
+            locks.clear();
         }
-        let mut locks = self.inner.owner_locks.lock().await;
-        locks.clear();
-        drop(locks);
-        drop(cas_closed);
         Ok(())
+    }
+}
+
+async fn await_bounded<F: std::future::Future>(
+    deadline: Option<tokio::time::Instant>,
+    fut: F,
+) -> Option<F::Output> {
+    match deadline {
+        Some(ends) => tokio::time::timeout_at(ends, fut).await.ok(),
+        None => Some(fut.await),
     }
 }
 
@@ -1281,6 +1343,49 @@ impl CanonicalStore {
         self.inner
             .downward_compaction_fallback_hits
             .load(Ordering::Acquire)
+    }
+
+    #[cfg(feature = "test-support")]
+    pub async fn stall_shutdown_gates_for_test(
+        &self,
+        space: &SpaceId,
+    ) -> tokio::sync::oneshot::Receiver<()> {
+        let inner = Arc::clone(&self.inner);
+        let space = space.clone();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let (aborted_tx, aborted_rx) = tokio::sync::oneshot::channel();
+        let task = self.inner.backup_executor.spawn(async move {
+            let _aborted_signal = aborted_tx;
+            let _vis = inner.live_visibility.for_write(vec![space]).await;
+            let _commit_gate = if let Some(writer) = inner.writer_coord.get() {
+                Some(writer.acquire_commit_read_guard().await)
+            } else {
+                None
+            };
+            let _hold = inner.backup_hold_workers.clone().read_owned().await;
+            let _ = ready_tx.send(());
+            std::future::pending::<()>().await;
+        });
+        crate::backup::register_cleanup_task(&self.inner, task);
+        ready_rx.await.expect("stalled shutdown gates acquired");
+        aborted_rx
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn register_delayed_cleanup_for_test(
+        &self,
+        delay: Duration,
+    ) -> (Arc<AtomicBool>, tokio::sync::oneshot::Receiver<()>) {
+        let completed = Arc::new(AtomicBool::new(false));
+        let completed_bg = Arc::clone(&completed);
+        let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel();
+        let task = self.inner.backup_executor.spawn(async move {
+            let _dropped = dropped_tx;
+            tokio::time::sleep(delay).await;
+            completed_bg.store(true, Ordering::Release);
+        });
+        crate::backup::register_cleanup_task(&self.inner, task);
+        (completed, dropped_rx)
     }
 
     pub(crate) async fn run_local_cas_blocking<T, F>(
