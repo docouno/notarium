@@ -14,6 +14,20 @@ use notarium_core::{
 use notarium_jobs::CloudRestoreTarget;
 use sqlx::{Connection, PgConnection};
 
+pub(super) async fn assert_openers_blocked(
+    options: &sqlx::postgres::PgConnectOptions,
+    config: &CanonicalConfig,
+) {
+    assert!(matches!(
+        ControlStore::postgres(PostgresConfig::from_connect_options(options.clone())).await,
+        Err(PortError::Domain(DomainError::MigrationInProgress))
+    ));
+    assert!(matches!(
+        CanonicalRuntime::open(config.clone()).await,
+        Err(PortError::Domain(DomainError::MigrationInProgress))
+    ));
+}
+
 pub(super) async fn exercise(
     store: &CanonicalStore,
     control: &ControlBackup,
@@ -45,14 +59,7 @@ pub(super) async fn exercise(
         .execute(&mut db)
         .await
         .unwrap();
-    assert!(matches!(
-        ControlStore::postgres(PostgresConfig::from_connect_options(options.clone())).await,
-        Err(PortError::Domain(DomainError::MigrationInProgress))
-    ));
-    assert!(matches!(
-        CanonicalRuntime::open(config.clone()).await,
-        Err(PortError::Domain(DomainError::MigrationInProgress))
-    ));
+    assert_openers_blocked(&options, &config).await;
     sqlx::query("SELECT pg_advisory_unlock($1)")
         .bind(CLOUD_RESTORE_LOCK)
         .execute(&mut db)
@@ -135,14 +142,7 @@ pub(super) async fn exercise(
         .execute(&mut db)
         .await
         .unwrap();
-    assert!(matches!(
-        ControlStore::postgres(PostgresConfig::from_connect_options(options.clone())).await,
-        Err(PortError::Domain(DomainError::MigrationInProgress))
-    ));
-    assert!(matches!(
-        CanonicalRuntime::open(config.clone()).await,
-        Err(PortError::Domain(DomainError::MigrationInProgress))
-    ));
+    assert_openers_blocked(&options, &config).await;
     sqlx::query("ALTER TABLE notarium_restore.saved_readiness RENAME TO readiness")
         .execute(&mut db)
         .await
@@ -154,14 +154,7 @@ pub(super) async fn exercise(
         .execute(&mut db)
         .await
         .unwrap();
-    assert!(matches!(
-        ControlStore::postgres(PostgresConfig::from_connect_options(options.clone())).await,
-        Err(PortError::Domain(DomainError::MigrationInProgress))
-    ));
-    assert!(matches!(
-        CanonicalRuntime::open(config.clone()).await,
-        Err(PortError::Domain(DomainError::MigrationInProgress))
-    ));
+    assert_openers_blocked(&options, &config).await;
     sqlx::query("ALTER TABLE v1_canonical.saved_schema_meta RENAME TO schema_meta")
         .execute(&mut db)
         .await
@@ -296,18 +289,21 @@ pub(super) async fn exercise(
     // The rows remain readable, but crash recovery would clear an unlogged
     // table. Both publication and replay must reject it without rotating again.
     for phase in ["loading", "ready"] {
-        for (unlog, repair) in [
+        for (unlog, repair, is_journal) in [
             (
                 "ALTER TABLE v1_control.control_operations SET UNLOGGED",
                 "ALTER TABLE v1_control.control_operations SET LOGGED",
+                false,
             ),
             (
                 "ALTER TABLE v1_canonical.revisions SET UNLOGGED",
                 "ALTER TABLE v1_canonical.revisions SET LOGGED",
+                false,
             ),
             (
                 "ALTER TABLE notarium_restore.readiness SET UNLOGGED",
                 "ALTER TABLE notarium_restore.readiness SET LOGGED",
+                true,
             ),
         ] {
             sqlx::query(unlog).execute(&mut db).await.unwrap();
@@ -318,6 +314,9 @@ pub(super) async fn exercise(
                 "{phase} after {unlog}: {error:?}",
             );
             assert_eq!(journal(&mut db, phase, true).await, histories);
+            if phase == "ready" && is_journal {
+                assert_openers_blocked(&options, &config).await;
+            }
             sqlx::query(repair).execute(&mut db).await.unwrap();
         }
         assert_eq!(retry().await.unwrap().histories, histories);
@@ -352,12 +351,12 @@ pub(super) async fn exercise(
         .execute(&mut db)
         .await
         .unwrap();
-    assert!(
-        ControlStore::postgres(PostgresConfig::from_connect_options(options))
-            .await
-            .is_err()
-    );
-    assert!(CanonicalRuntime::open(config).await.is_err());
+    assert!(matches!(
+        retry().await,
+        Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+            if diagnostic.reason == ValidationReason::InvalidState
+    ));
+    assert_openers_blocked(&options, &config).await;
     let absent: bool = sqlx::query_scalar(
         "SELECT NOT EXISTS(SELECT 1 FROM pg_namespace WHERE nspname IN ('other_canonical','v1_canonical'))",
     )

@@ -313,11 +313,16 @@ unsafe extern "C" fn read(
             let Ok(mut source) = window.source.lock() else {
                 return ffi::SQLITE_IOERR_READ;
             };
-            if source
+            if let Err(error) = source
                 .seek(SeekFrom::Start(offset as u64))
                 .and_then(|_| source.read_exact(&mut dest[..count]))
-                .is_err()
             {
+                // read_exact may have consumed a partial page. SQLite requires
+                // zero padding on a short read, never stale output bytes.
+                if error.kind() == std::io::ErrorKind::UnexpectedEof {
+                    dest.fill(0);
+                    return ffi::SQLITE_IOERR_SHORT_READ;
+                }
                 return ffi::SQLITE_IOERR_READ;
             }
         }
@@ -428,15 +433,7 @@ unsafe extern "C" fn julian_time(_: *mut ffi::sqlite3_vfs, time: *mut f64) -> c_
     0
 }
 
-pub(crate) fn sql_error(error: rusqlite::Error) -> PortError {
-    use rusqlite::ErrorCode;
-    match error.sqlite_error_code() {
-        Some(ErrorCode::OperationInterrupted | ErrorCode::OutOfMemory | ErrorCode::TooBig) => {
-            invalid(ValidationReason::BudgetExceeded)
-        }
-        _ => invalid(ValidationReason::InvalidArchive),
-    }
-}
+pub(crate) use notarium_control::store::sqlite_snapshot_error as sql_error;
 
 #[cfg(test)]
 mod tests {
@@ -458,6 +455,43 @@ mod tests {
         let bytes = std::fs::read(&path).unwrap();
         let _ = std::fs::remove_file(&path);
         bytes
+    }
+
+    #[test]
+    fn spool_read_failure_after_header_is_operational() {
+        use notarium_core::error::CommitEffect;
+        use std::io;
+
+        struct FailingSpool(Cursor<Vec<u8>>);
+        impl Seek for FailingSpool {
+            fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+                self.0.seek(pos)
+            }
+        }
+        impl Read for FailingSpool {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.0.position() >= 4096 {
+                    return Err(io::Error::other("spool read failed"));
+                }
+                self.0.read(buf)
+            }
+        }
+
+        let image = sqlite_image_with_encoding("UTF-8");
+        let bytes = image.len() as u64;
+        let result = with_database(
+            FailingSpool(Cursor::new(image)),
+            bytes,
+            &Cancellation::default(),
+            |db| {
+                db.query_row("SELECT count(*) FROM t", [], |row| row.get::<_, i64>(0))
+                    .map_err(sql_error)
+            },
+        );
+        assert!(matches!(
+            result,
+            Err(PortError::Internal(failure)) if failure.effect() == CommitEffect::NotCommitted
+        ));
     }
 
     #[test]

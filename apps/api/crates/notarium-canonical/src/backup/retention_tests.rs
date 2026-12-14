@@ -36,7 +36,10 @@ struct Pause {
 
 static PAUSES: Mutex<Vec<Pause>> = Mutex::new(Vec::new());
 
-fn stall(directory: &Path, point: Point) -> (oneshot::Receiver<PathBuf>, mpsc::Sender<()>) {
+pub(super) fn stall(
+    directory: &Path,
+    point: Point,
+) -> (oneshot::Receiver<PathBuf>, mpsc::Sender<()>) {
     let (arrived, waiting) = oneshot::channel();
     let (release, resume) = mpsc::channel();
     PAUSES.lock().unwrap().push(Pause {

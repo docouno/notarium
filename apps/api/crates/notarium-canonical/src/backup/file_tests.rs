@@ -468,6 +468,78 @@ fn postgres_spool_keeps_writes_and_timers_live_and_settles_after_cancel() {
 }
 
 #[test]
+fn caller_cancellation_drains_active_copies_before_releasing_holds() {
+    use super::retention_tests::{Point, stall};
+
+    executor().block_on(async {
+        let fixtures = StorageTestFixtures::load_required();
+        let schema = fixtures.fresh_pg_schema();
+        let root = TempDataRoot::new("cancel-active-copy");
+        let installation = sample_installation_id(8);
+        for (config, point) in [
+            (
+                CanonicalConfig::local_default(installation.clone(), root.data_root()),
+                Point::Synced,
+            ),
+            (
+                fixtures.open_pg_s3_config(installation, &schema).await,
+                Point::PostgresFlushed,
+            ),
+        ] {
+            let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
+            let dir = root.path().join("cancel-active-copy");
+            store.set_backup_spool_dir(dir.clone());
+            write_space(&store, 1).await;
+            let ctx = maintenance_ctx(ServicePurpose::Backup);
+            let cancel = ctx.budget.cancellation.clone();
+            let budget = store.default_backup_budget();
+            let mut prepared = store
+                .prepare(ctx, BackupId::from_bytes([1; 16]), budget)
+                .await
+                .unwrap();
+            let hold = prepared.acquire_hold().await.unwrap();
+            let mut pause = prepared.pause_writes().await.unwrap();
+            let mut snapshot = pause.open_cut().await.unwrap();
+            pause.resume().await.unwrap();
+            drop(prepared);
+
+            let (waiting, resume) = stall(&dir, point);
+            let (result, ()) =
+                tokio::join!(snapshot.spool(budget, Cancellation::default()), async {
+                    tokio::time::timeout(Duration::from_secs(5), waiting)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    cancel.cancel();
+                    let mut releasing = hold.release();
+                    assert!(
+                        tokio::time::timeout(Duration::from_millis(25), &mut releasing)
+                            .await
+                            .is_err()
+                    );
+                    assert_eq!(
+                        store
+                            .execute_diagnostic_read_sql_for_test(
+                                None,
+                                "SELECT COUNT(*) FROM backup_holds"
+                            )
+                            .await
+                            .unwrap(),
+                        1,
+                    );
+                    resume.send(()).unwrap();
+                    releasing.await.unwrap();
+                });
+            assert!(matches!(result, Err(PortError::Cancelled(_))));
+            snapshot.close().await.unwrap();
+            assert!(fs::read_dir(dir).unwrap().next().is_none());
+            runtime.shutdown().await.unwrap();
+        }
+        fixtures.drop_pg_schema(&schema).await;
+    });
+}
+
+#[test]
 fn temporary_spool_close_completes_with_occupied_blocking_pool() {
     executor().block_on(async {
         let fixtures = StorageTestFixtures::load_required();

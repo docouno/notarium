@@ -76,8 +76,9 @@ Provider checks also retain only the fields needed to verify each source.
 Checking a search candidate for provider access does not load the note body.
 
 When linking by stable ID, `link` and `link_many` can add the target title
-as a display label. If a historical title exceeds 64 KiB after trimming,
-a new link uses the ID alone. Retries preserve the original decision.
+as a display label. Titles must fit the current 64 KiB limit. If a title
+contains invalid label markup, the link uses the ID alone. Retries preserve
+the original decision.
 
 `create_note` creates missing intermediate folders atomically with the note in
 one canonical command (`create_note_at`), requires an unused destination and

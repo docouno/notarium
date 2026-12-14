@@ -287,14 +287,15 @@ async fn test_trashed_and_active_folder_path_uniqueness(store: &DerivedStore) {
 }
 
 async fn test_preview_card_byte_budget(store: &DerivedStore) {
-    use notarium_core::document::MAX_BATCH_METADATA_BYTES;
+    use notarium_core::document::MAX_NOTE_TITLE_BYTES;
 
     let history = scope(0x97, 0x98);
     let mut row = note(&history, "short", 1);
-    // Historical titles can predate today's write limit. One physical
-    // row expands to 200 result slots, counting UTF-8 bytes, not characters.
-    row.title = "界".repeat(MAX_BATCH_METADATA_BYTES / 200 / 3 + 1);
+    // One physical row expands to repeated result slots. Charge every
+    // UTF-8 byte in each slot, including the path and preview.
+    row.title = "ж".repeat(MAX_NOTE_TITLE_BYTES / 2);
     row.title_fold.clone_from(&row.title);
+    let one = row.title.len() + "note.md".len() + row.preview.len();
     store
         .apply(&SpaceApply {
             expected: None,
@@ -307,8 +308,6 @@ async fn test_preview_card_byte_budget(store: &DerivedStore) {
         .await
         .unwrap();
 
-    let one =
-        (MAX_BATCH_METADATA_BYTES / 200 / 3 + 1) * 3 + "note.md".len() + "preview short".len();
     let mut remaining = one * 2;
     let rows = store
         .hydrate_card_rows(
@@ -324,8 +323,17 @@ async fn test_preview_card_byte_budget(store: &DerivedStore) {
     assert_eq!(rows[0].as_ref().unwrap().preview, "preview short");
     assert!(rows[1].is_none());
     assert_eq!(rows[2].as_ref().unwrap().path, "note.md");
+    let mut remaining = one * 200 - 1;
     assert!(matches!(
-        store.hydrate_current_cards(&history, seq(1), &[1; 200]).await,
+        store
+            .hydrate_card_rows(
+                &history,
+                seq(1),
+                &[1; 200],
+                &mut remaining,
+                super::CardFields::Preview,
+            )
+            .await,
         Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
             if diagnostic.reason == ValidationReason::BudgetExceeded
     ));
@@ -387,19 +395,46 @@ async fn test_list_card_byte_budget(store: &DerivedStore) {
 }
 
 async fn test_notes_page_byte_budget(store: &DerivedStore) {
+    use notarium_core::{
+        document::{MAX_NOTE_TITLE_BYTES, ViewBlock, ViewState},
+        span::ByteSpan,
+        value::YamlValue,
+    };
+
     let history = scope(0x91, 0x92);
     let mut watermark = water(&history, seq(1));
     watermark.next_dense_id = 15;
     let mut mutations = Vec::new();
-    // Both title columns count in bytes. Two 9 MiB rows cannot share a
-    // page, and the 16.5 MiB row must still advance a sparse dense cursor.
-    for (id, blocks) in [(0u8, 0), (2, 6), (5, 6), (8, 11), (11, 0), (14, 0)] {
+    // Eight view blocks leave about 96 KiB below half a page. Two such
+    // rows exceed one page only when both 64 KiB title columns count in
+    // bytes. Seventeen blocks force a single row to advance on its own.
+    for (id, blocks) in [(0u8, 0), (2, 8), (5, 8), (8, 17), (11, 0), (14, 0)] {
         let mut row = note(&history, "short", 1);
         row.dense_id = u32::from(id);
         row.note_id = NoteId::from_bytes([id + 1; 16]);
         if blocks > 0 {
-            row.title = "界".repeat(blocks * 256 * 1024);
+            row.title = "ж".repeat(MAX_NOTE_TITLE_BYTES / 2);
             row.title_fold.clone_from(&row.title);
+            let views: Vec<_> = (0..blocks)
+                .map(|index| {
+                    let id = ViewKey::from_bytes([index; 16]);
+                    let description = YamlValue::String("x".repeat(1012 * 1024));
+                    let config = [
+                        ("id".to_owned(), YamlValue::String(id.to_string())),
+                        ("type".to_owned(), YamlValue::String("table".to_owned())),
+                        ("description".to_owned(), description),
+                    ];
+                    crate::nota::ViewInput::from(ViewBlock {
+                        span: ByteSpan::new(0, 1).unwrap(),
+                        state: ViewState::Ready,
+                        id: Some(id),
+                        raw_yaml: String::new(),
+                        config: Some(YamlValue::Mapping(config.into())),
+                        diagnostics: Vec::new(),
+                    })
+                })
+                .collect();
+            row.view_blocks_msgpack = encode(&views).unwrap();
         }
         mutations.push(DerivedMutation::UpsertNote(Box::new(row)));
     }
@@ -422,8 +457,9 @@ async fn test_notes_page_byte_budget(store: &DerivedStore) {
         let ids: Vec<_> = page.iter().map(|row| row.dense_id).collect();
         assert_eq!(ids, expected);
         if ids == [8] {
-            assert_eq!(page[0].title.len(), 11 * 3 * 256 * 1024);
+            assert_eq!(page[0].title.len(), MAX_NOTE_TITLE_BYTES);
             assert_eq!(page[0].title_fold, page[0].title);
+            assert!(page[0].view_blocks_msgpack.len() > super::MAX_STAGE_BYTES);
         }
         after = ids.last().copied();
     }

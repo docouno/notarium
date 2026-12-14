@@ -118,8 +118,11 @@ const MAX_PG_SNAPSHOT_BYTES: u64 = (1 << 30) - 8;
 const PG_WITNESS_BYTES: usize = 256 + MAX_BACKUP_SPACES * 128;
 
 fn encode_pg_witness(witness: &BackupWitness) -> Result<Vec<u8>, PortError> {
+    // Even the largest named MessagePack cursor occupies only 116 bytes.
+    // Cap geometric growth of the encoded buffer while the writer is active.
+    const ENCODE_BYTES: usize = 8 * 1024 * 1024 - pg_spool::PG_SPOOL_WRITER_BYTES;
     check_pg_witness(witness)?;
-    encode_msgpack_bounded::<PG_WITNESS_BYTES>(witness, "pg_spool_witness")?
+    encode_msgpack_bounded::<ENCODE_BYTES>(witness, "pg_spool_witness")?
         .ok_or_else(|| DomainError::validation(ValidationReason::BudgetExceeded).into())
 }
 

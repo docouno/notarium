@@ -46,14 +46,33 @@ pub fn sqlite_target_ddl() -> impl Iterator<Item = &'static str> {
     sqlite_migrations().map(|migration| migration.sql.as_ref())
 }
 
-/// Classify SQLite errors from an offline snapshot reader so budget and
-/// cancellation limits surface as `BudgetExceeded` instead of archive corruption.
-pub(super) fn sqlite_snapshot_error(error: rusqlite::Error) -> PortError {
+/// Shared by the snapshot reader and local restore. An incomplete image
+/// is invalid data. Storage failures and lock contention are operational.
+pub fn sqlite_snapshot_error(error: rusqlite::Error) -> PortError {
     use rusqlite::ErrorCode;
+    if matches!(&error, rusqlite::Error::SqliteFailure(code, _)
+        if code.extended_code == rusqlite::ffi::SQLITE_IOERR_SHORT_READ)
+    {
+        return invalid(ValidationReason::InvalidArchive);
+    }
     match error.sqlite_error_code() {
         Some(ErrorCode::OutOfMemory | ErrorCode::TooBig | ErrorCode::OperationInterrupted) => {
             invalid(ValidationReason::BudgetExceeded)
         }
+        Some(
+            ErrorCode::DiskFull
+            | ErrorCode::SystemIoFailure
+            | ErrorCode::CannotOpen
+            | ErrorCode::ReadOnly
+            | ErrorCode::PermissionDenied
+            | ErrorCode::DatabaseBusy
+            | ErrorCode::DatabaseLocked
+            | ErrorCode::FileLockingProtocolFailed
+            | ErrorCode::NoLargeFileSupport,
+        ) => PortError::Internal(crate::error::failure(
+            "sqlite snapshot storage",
+            CommitEffect::NotCommitted,
+        )),
         _ => invalid(ValidationReason::InvalidArchive),
     }
 }
@@ -223,35 +242,21 @@ async fn check_postgres_restore(conn: &mut sqlx::PgConnection) -> Result<(), Por
     if !acquired {
         return Err(notarium_core::DomainError::MigrationInProgress.into());
     }
-    // The reserved schema survives a lost journal table and exists before
-    // `v1_control` / `v1_canonical` bootstrap finishes. Neither store can open
-    // a partially restored database without all three readiness tables ready.
-    let (reserved, ready_tables): (bool, bool) = sqlx::query_as(
-        "SELECT to_regnamespace('notarium_restore') IS NOT NULL,
-                to_regclass('notarium_restore.readiness') IS NOT NULL
-                  AND to_regclass('v1_control.v1_storage_epoch') IS NOT NULL
-                  AND to_regclass('v1_canonical.schema_meta') IS NOT NULL",
-    )
-    .fetch_one(&mut *conn)
-    .await
-    .map_err(database_not_committed)?;
+    let (reserved, journal, witnesses): (bool, bool, bool) =
+        sqlx::query_as(include_str!("../../../../sql/restore_catalog.sql"))
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(database_not_committed)?;
     if reserved {
-        if !ready_tables {
+        if !journal || !witnesses {
             return Err(notarium_core::DomainError::MigrationInProgress.into());
         }
-        let ready: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM notarium_restore.readiness r
-               JOIN v1_control.v1_storage_epoch e ON e.installation_id=r.installation_id
-               JOIN v1_canonical.schema_meta c ON c.installation_id=r.installation_id
-               WHERE r.singleton=1 AND r.canonical_loaded AND r.phase='ready'
-                 AND e.singleton=1 AND e.state='ready' AND e.epoch_version=$1
-                 AND c.singleton_id=1 AND c.migration_state='ready' AND c.epoch_version=$1)",
-        )
-        .bind(SUPPORTED_V1_EPOCH as i32)
-        .fetch_one(conn)
-        .await
-        .map_err(database_not_committed)?;
-        if !ready {
+        let ready = sqlx::query(include_str!("../../../../sql/ready_installation.sql"))
+            .bind(SUPPORTED_V1_EPOCH as i32)
+            .fetch_optional(conn)
+            .await
+            .map_err(database_not_committed)?;
+        if ready.is_none() {
             return Err(notarium_core::DomainError::MigrationInProgress.into());
         }
     }

@@ -226,8 +226,11 @@ fn index_zip<R: Read + Seek>(
         }
         let directory = name.ends_with('/');
         let name = name.strip_suffix('/').unwrap_or(name);
-        let components = valid_path(name, limits.depth)?;
+        let components = valid_path(name)?;
         PreflightError::for_entry(name, || {
+            if components.len() > limits.depth {
+                return Err(invalid(ValidationReason::BudgetExceeded));
+            }
             let ext = entry.external_attributes();
             let unix_type = entry.unix_mode().unwrap_or(0) & 0o170000;
             // Also inspect the upper 16-bit Unix mode bits regardless of
@@ -430,11 +433,11 @@ fn create_plan(
     Ok(plan)
 }
 
-fn valid_path(path: &str, max_depth: usize) -> Result<Vec<&str>, PortError> {
+fn valid_path(path: &str) -> Result<Vec<&str>, PortError> {
     let mut components = Vec::new();
     for part in path.split('/') {
         PortableFilename::parse(part)?;
-        if components.len() == max_depth {
+        if components.len() == ImportDiagnostic::MAX_PATH_DEPTH {
             return Err(invalid(ValidationReason::BudgetExceeded));
         }
         components.push(part);
@@ -666,9 +669,7 @@ fn rebind_links(
                 else {
                     continue;
                 };
-                // Folder IDs also arrive as NamePath. Check the full token
-                // so a path to a note named after a folder ID still resolves.
-                if leaf_key.is_empty() || FolderId::parse_v1(&link.raw).is_ok() {
+                if leaf_key.is_empty() {
                     continue;
                 }
                 let Some(id) = resolve_link(tx, &parent, absolute, &directory, &leaf_key)? else {
@@ -1626,6 +1627,41 @@ mod tests {
             .query_row("SELECT count(*) FROM entries", [], |row| row.get(0))
             .unwrap();
         assert_eq!(entries, 0);
+    }
+
+    #[test]
+    fn depth_limit_reports_only_valid_portable_paths() {
+        let scratch = Scratch::new();
+        let limits = ImportLimits {
+            depth: 1,
+            ..ImportLimits::default()
+        };
+        let too_deep = format!("{}b.md", "a/".repeat(ImportDiagnostic::MAX_PATH_DEPTH));
+        for (case, name, reason, path) in [
+            (
+                "configured",
+                "a/Cafe\u{301}.md",
+                ValidationReason::BudgetExceeded,
+                Some("a/Café.md"),
+            ),
+            (
+                "hard",
+                too_deep.as_str(),
+                ValidationReason::BudgetExceeded,
+                None,
+            ),
+            (
+                "unsafe",
+                "a/../b.md",
+                ValidationReason::InvalidPathComponent,
+                None,
+            ),
+        ] {
+            let failure = prepare_with_limits(zip(&[(name, "# B")]), &scratch.0.join(case), limits)
+                .unwrap_err();
+            assert_eq!(failure.error, invalid(reason), "{case}");
+            assert_eq!(failure.path.as_deref(), path, "{case}");
+        }
     }
 
     #[test]

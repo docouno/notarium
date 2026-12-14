@@ -1,5 +1,5 @@
 //! A backup handle can outlive the caller's executor or the store itself.
-//! Keep the database resources on the store executor until release or shutdown.
+//! Keep the database resources on the store executor until release, cancellation or shutdown.
 
 use super::{
     BackupBudget, BackupHold, BackupSnapshot, BackupWitness, Cancellation, CanonicalInner,
@@ -48,6 +48,7 @@ async fn deliver<R, F>(
     reply: oneshot::Sender<Result<PhaseReply<R>, PortError>>,
     result: Result<R, PortError>,
     shutdown: &Cancellation,
+    cancellation: &Cancellation,
     dispose: impl FnOnce(R) -> F,
 ) -> Result<(), PortError>
 where
@@ -69,6 +70,7 @@ where
     if reply.send(Ok(offer)).is_ok() {
         let claimed = tokio::select! {
             () = shutdown.cancelled() => false,
+            () = cancellation.cancelled() => false,
             result = acknowledged => result.is_ok(),
         };
         if claimed {
@@ -281,7 +283,7 @@ pub(super) fn prepare(
                 Ok(raw) => Phase::new(
                     &store.inner,
                     raw,
-                    cancellation,
+                    cancellation.clone(),
                     CanonicalPreparedBackup::abort,
                 )
                 .await
@@ -289,7 +291,14 @@ pub(super) fn prepare(
                 Err(error) => Err(error),
             };
             let shutdown = &store.inner.backup_shutdown;
-            let _ = deliver(reply, handle, shutdown, BackupPreparation::abort).await;
+            let _ = deliver(
+                reply,
+                handle,
+                shutdown,
+                &cancellation,
+                BackupPreparation::abort,
+            )
+            .await;
         })
         .map_err(|()| closed())?;
         result.await.map_err(|_| closed())??.claim()
@@ -331,21 +340,23 @@ impl<T: Send + 'static> Phase<T> {
         let (done, finished) = oneshot::channel();
         let shutdown = inner.backup_shutdown.clone();
         let owner_shutdown = shutdown.clone();
+        let owner_cancel = cancellation.clone();
         spawn_owner(inner, resource, |mut resource| async move {
             let settled = loop {
                 let command = tokio::select! {
                     biased;
                     () = owner_shutdown.cancelled() => break Ok(()),
+                    () = owner_cancel.cancelled() => break Ok(()),
                     command = queue.recv() => command,
                 };
                 let Some(call) = command else { break Ok(()) };
+                // Only interrupt the idle wait. An admitted copy must drain
+                // before the owner can close its source and acknowledge cleanup.
                 if let Err(error) = call(&mut resource).await {
                     break Err(error);
                 }
             };
             drop(queue);
-            // Shutdown, explicit close, and a dropped handle all use the
-            // same resource owner and await the same database cleanup.
             let _ = done.send(settled.and(close(Box::new(resource)).await));
         })?;
         Ok(Self {
@@ -385,7 +396,7 @@ impl<T: Send + 'static> Phase<T> {
                             operation.await
                         },
                     };
-                    deliver(reply, result, &shutdown, dispose).await
+                    deliver(reply, result, &shutdown, &cancellation, dispose).await
                 })
             });
             commands.send(command).await.map_err(|_| closed())?;
@@ -552,11 +563,12 @@ mod tests {
     #[tokio::test]
     async fn an_unclaimed_reply_waits_for_resource_disposal() {
         let shutdown = Cancellation::default();
+        let cancellation = Cancellation::default();
         let (reply, response) = oneshot::channel();
         let (started, observed) = oneshot::channel();
         let (release, wait) = oneshot::channel();
         let worker = tokio::spawn(async move {
-            deliver(reply, Ok(()), &shutdown, |()| async move {
+            deliver(reply, Ok(()), &shutdown, &cancellation, |()| async move {
                 started.send(()).unwrap();
                 wait.await.unwrap();
                 Err(closed())
@@ -572,24 +584,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn shutdown_reclaims_a_reply_whose_receiver_has_stopped_polling() {
-        let shutdown = Cancellation::default();
-        let (reply, response) = oneshot::channel();
-        let (cleanup, cleaned) = oneshot::channel();
-        let worker = tokio::spawn({
-            let shutdown = shutdown.clone();
-            async move {
-                deliver(reply, Ok(()), &shutdown, |()| async move {
+    async fn cancellation_or_shutdown_reclaims_a_reply_whose_receiver_has_stopped_polling() {
+        for stop_store in [false, true] {
+            let shutdown = Cancellation::default();
+            let cancellation = Cancellation::default();
+            let stop = if stop_store { &shutdown } else { &cancellation }.clone();
+            let (reply, response) = oneshot::channel();
+            let (cleanup, cleaned) = oneshot::channel();
+            let worker = tokio::spawn(async move {
+                deliver(reply, Ok(()), &shutdown, &cancellation, |()| async move {
                     cleanup.send(()).unwrap();
                     Ok(())
                 })
                 .await
-            }
-        });
-        let offered = response.await.unwrap().unwrap();
-        shutdown.cancel();
-        cleaned.await.unwrap();
-        assert_eq!(offered.claim(), Err(closed()));
-        worker.await.unwrap().unwrap();
+            });
+            let offered = response.await.unwrap().unwrap();
+            stop.cancel();
+            tokio::time::timeout(Duration::from_secs(2), cleaned)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(offered.claim(), Err(closed()));
+            worker.await.unwrap().unwrap();
+        }
     }
 }

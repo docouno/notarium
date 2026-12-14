@@ -2692,6 +2692,91 @@ async fn external_wikilinks_matching_local_paths_and_titles_create_no_graph_edge
 }
 
 #[tokio::test]
+async fn bare_folder_ids_never_resolve_to_notes_during_cold_build_or_replay() {
+    let scratch = Scratch::new();
+    let root = scratch.root();
+    let (store, canonical) = CanonicalRuntime::open(CanonicalConfig::local_default(
+        InstallationId::from_bytes(rand16()),
+        root.clone(),
+    ))
+    .await
+    .unwrap();
+    let (scope, owner) = open_space(&store, SpaceKind::Personal).await;
+    let (folder, _) = create_folder(&store, &owner, None, "p", false).await;
+    let target = create_note(
+        &store,
+        &owner,
+        Some(folder.clone()),
+        folder.as_str(),
+        DocClass::UserDoc,
+        "# Named after a folder\n".into(),
+    )
+    .await;
+    let qualified = format!("./{folder}");
+    let create_source = async |slug: &str| {
+        create_note(
+            &store,
+            &owner,
+            Some(folder.clone()),
+            slug,
+            DocClass::UserDoc,
+            format!("[[ {folder} |Folder]] [[{qualified}|Note]]\n"),
+        )
+        .await
+    };
+    let cold = create_source("cold").await;
+    let runtime = ProjectorRuntime::start_sqlite(
+        store.clone(),
+        projection_ctx(),
+        root,
+        ProjectionGeneration::new(1).unwrap(),
+        ProjectionConfig::default(),
+    )
+    .await
+    .unwrap();
+    let engine = runtime.engine();
+    let check = async |source: NoteRevision, expected_backlinks: usize| {
+        sync(&store, &runtime, &scope).await;
+        let outgoing = engine
+            .note_links(
+                owner.clone(),
+                &source.note,
+                NoteLinkDirection::Outgoing,
+                None,
+                PageLimit::new(8).unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(outgoing.links.len(), 2);
+        assert_eq!(outgoing.links[0].raw_target, folder.as_str());
+        assert_eq!(outgoing.links[0].target, None);
+        assert_eq!(outgoing.links[1].raw_target, qualified);
+        assert_eq!(outgoing.links[1].target.as_ref(), Some(&target.note));
+        let incoming = engine
+            .note_links(
+                owner.clone(),
+                &target.note,
+                NoteLinkDirection::Incoming,
+                None,
+                PageLimit::new(8).unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(incoming.links.len(), expected_backlinks);
+        assert!(
+            incoming
+                .links
+                .iter()
+                .all(|link| link.raw_target == qualified)
+        );
+    };
+    check(cold, 1).await;
+    check(create_source("replay").await, 2).await;
+    runtime.shutdown().await.unwrap();
+    canonical.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn live_single_purge_recovers_incrementally_without_reading_surviving_blobs() {
     let scratch = Scratch::new();
     let root = scratch.root();
@@ -3108,8 +3193,10 @@ async fn root_non_recursive_listing_supercluster_csprng_and_standalone_purge() {
 
 #[tokio::test]
 async fn structural_card_budget_counts_visible_repeats_at_current_lagging_and_retained_cuts() {
-    use notarium_canonical::changes::SyntheticNoteSpec;
-    use notarium_core::error::ValidationReason;
+    use notarium_core::{
+        document::{MAX_BATCH_METADATA_BYTES, MAX_NOTE_TITLE_BYTES},
+        error::ValidationReason,
+    };
 
     let scratch = Scratch::new();
     let root = scratch.root();
@@ -3144,27 +3231,20 @@ async fn structural_card_budget_counts_visible_repeats_at_current_lagging_and_re
     .await;
     let expected_preview: String = body.chars().take(320).collect();
     let missing = NoteId::from_bytes(rand16());
-    // A heading predating the write limit fits once but takes 150 MiB in 200 cards.
-    let note = NoteId::from_bytes(rand16());
-    let title = "x".repeat(768 * 1024);
-    let (batch, _) = store
-        .commit_synthetic_note_batch_for_test(
-            &scope,
-            LeaseEpoch::new(1).unwrap(),
-            owner.auth().principal(),
-            vec![SyntheticNoteSpec {
-                note_id: note.clone(),
-                parent_folder: Some(folder.clone()),
-                slug: "old".into(),
-                carrier: format!("# {title}\n"),
-                title,
-                doc_class: DocClass::UserDoc,
-                lifecycle: Lifecycle::Active,
-                fields: BTreeMap::new(),
-            }],
-        )
-        .await
-        .unwrap();
+    // The repeated titles alone fill the budget across multiple hydration
+    // batches. Visible cards also charge the path and preview.
+    let repeats = MAX_BATCH_METADATA_BYTES / MAX_NOTE_TITLE_BYTES;
+    let title = "ж".repeat(MAX_NOTE_TITLE_BYTES / 2);
+    let note = create_note(
+        &store,
+        &owner,
+        Some(folder.clone()),
+        "old",
+        DocClass::UserDoc,
+        format!("Intro\n\n# {title}\n"),
+    )
+    .await
+    .note;
     let runtime = ProjectorRuntime::start_sqlite(
         store.clone(),
         projection_ctx(),
@@ -3175,26 +3255,27 @@ async fn structural_card_budget_counts_visible_repeats_at_current_lagging_and_re
     .await
     .unwrap();
     let engine = runtime.engine();
+    let head = store.read_space(&scope.space_id).await.unwrap().last_seq;
     let cut = engine
-        .wait_for_projected(&scope, batch.last_seq, &budget())
+        .wait_for_projected(&scope, head, &budget())
         .await
         .unwrap();
     let check_cut = async |phase: &str| {
         let hidden = engine
-            .hydrate(reader.clone(), cut.clone(), vec![note.clone(); 200])
+            .hydrate(reader.clone(), cut.clone(), vec![note.clone(); repeats])
             .await
             .unwrap_or_else(|error| panic!("{phase}: hidden slots failed: {error:?}"));
-        assert_eq!(hidden.len(), 200, "{phase}");
+        assert_eq!(hidden.len(), repeats, "{phase}");
         assert!(hidden.iter().all(Option::is_none), "{phase}");
-        // An oversized hidden neighbor must not change the visible card.
+        // Repeated hidden neighbors must not change the visible card.
         for neighbor in [&missing, &note] {
-            let mut ids = vec![neighbor.clone(); 200];
+            let mut ids = vec![neighbor.clone(); repeats];
             ids[0] = visible_note.note.clone();
             let mixed = engine
                 .hydrate(reader.clone(), cut.clone(), ids)
                 .await
                 .unwrap();
-            assert_eq!(mixed.len(), 200);
+            assert_eq!(mixed.len(), repeats);
             let card = mixed[0].as_ref().unwrap();
             assert_eq!(card.title, "Label", "{phase}");
             assert_eq!(card.path, "project/visible.md", "{phase}");
@@ -3202,7 +3283,7 @@ async fn structural_card_budget_counts_visible_repeats_at_current_lagging_and_re
             assert!(mixed[1..].iter().all(Option::is_none), "{phase}");
         }
         let visible = engine
-            .hydrate(owner.clone(), cut.clone(), vec![note.clone(); 200])
+            .hydrate(owner.clone(), cut.clone(), vec![note.clone(); repeats])
             .await;
         assert!(
             matches!(
@@ -3244,7 +3325,7 @@ async fn structural_card_budget_counts_visible_repeats_at_current_lagging_and_re
     let one = engine.hydrate(reader, current, vec![note]).await.unwrap();
     let card = one[0].as_ref().unwrap();
     assert_eq!(card.path, "project/archive/old.md");
-    assert_eq!(card.title.len(), 768 * 1024);
+    assert!(card.title == title);
 
     runtime.shutdown().await.unwrap();
     canonical.shutdown().await.unwrap();

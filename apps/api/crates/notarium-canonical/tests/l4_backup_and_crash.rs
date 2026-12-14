@@ -1323,6 +1323,66 @@ async fn pg_transaction_ended(sql: &mut sqlx::PgConnection, pid: i32) -> bool {
 }
 
 #[tokio::test]
+async fn caller_cancellation_after_resume_closes_idle_source_and_hold_with_live_handles() {
+    for case in [
+        BackendCase::open_sqlite().await,
+        BackendCase::open_pg_s3_with_pool(1).await,
+    ] {
+        let store = &case.store;
+        store.create_space(backup_test_space(0xC9)).await.unwrap();
+        let budget = store.default_backup_budget();
+        let ctx = maintenance_ctx(ServicePurpose::Backup);
+        let cancel = ctx.budget.cancellation.clone();
+        let mut prepared = store
+            .prepare(ctx, BackupId::from_bytes([0xC9; 16]), budget)
+            .await
+            .unwrap();
+        let hold = prepared.acquire_hold().await.unwrap();
+        let mut pause = prepared.pause_writes().await.unwrap();
+        let mut snapshot = pause.open_cut().await.unwrap();
+        pause.resume().await.unwrap();
+        let holds = || {
+            store.execute_diagnostic_read_sql_for_test(None, "SELECT COUNT(*) FROM backup_holds")
+        };
+        assert_eq!(holds().await.unwrap(), 1);
+        let pinned = if let Some((fixtures, schema)) = &case.pg_cleanup {
+            let mut probe = fixtures.open_raw_pg().await;
+            let pid = pinned_backend(&mut probe, schema).await;
+            Some((probe, pid))
+        } else {
+            assert_eq!(store.wal_telemetry().unwrap().active_backups, 1);
+            None
+        };
+        assert!(fs::read_dir(&case.spool_dir).unwrap().next().is_some());
+
+        // No spool, explicit close or Drop can wake the owners during this wait.
+        cancel.cancel();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while fs::read_dir(&case.spool_dir).unwrap().next().is_some()
+                || holds().await.unwrap() != 0
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("cancellation must reclaim both resources before their deadline");
+        if let Some((mut probe, pid)) = pinned {
+            assert!(pg_transaction_ended(&mut probe, pid).await);
+        } else {
+            assert_eq!(store.wal_telemetry().unwrap().active_backups, 0);
+        }
+        assert!(matches!(
+            snapshot.spool(budget, Cancellation::default()).await,
+            Err(PortError::Cancelled(_))
+        ));
+        snapshot.close().await.unwrap();
+        hold.release().await.unwrap();
+        prepared.abort().await.unwrap();
+        case.shutdown().await;
+    }
+}
+
+#[tokio::test]
 async fn disconnected_pg_hold_cannot_confirm_or_release_its_successor() {
     let case = BackendCase::open_pg_s3_with_pool(1).await;
     case.store

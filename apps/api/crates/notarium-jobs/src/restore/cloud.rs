@@ -339,27 +339,28 @@ async fn open_gate(
         return Err(invalid(ValidationReason::InvalidPathComponent));
     }
     let location = namespace_fingerprint(s3)?;
-    let (has_gate, valid_gate): (bool, bool) = sqlx::query_as(
-        "SELECT gate IS NOT NULL, EXISTS(
-            SELECT 1 FROM pg_catalog.pg_class c
-            JOIN pg_catalog.pg_attribute a ON a.attrelid=c.oid
-            WHERE c.oid=gate AND c.relkind='r' AND c.relpersistence='p'
-              AND a.attname='namespace_owner' AND NOT a.attisdropped)
-         FROM (SELECT to_regclass('notarium_restore.readiness') AS gate) r",
-    )
-    .fetch_one(&mut *conn)
-    .await
-    .map_err(pg_error)?;
-    if has_gate {
-        if !valid_gate {
+    let (reserved, journal, witnesses): (bool, bool, bool) =
+        sqlx::query_as(include_str!("../../../../sql/restore_catalog.sql"))
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(pg_error)?;
+    if reserved {
+        if !journal {
             return Err(invalid(ValidationReason::InvalidState));
         }
         type GateRow = (String, Vec<u8>, Vec<u8>, String, bool, String, Vec<u8>);
         let (install, saved, target, histories, canonical_loaded, phase, namespace_owner): GateRow = sqlx::query_as(
              "SELECT installation_id,archive_digest,object_namespace,histories,canonical_loaded,phase,namespace_owner
-              FROM notarium_restore.readiness WHERE singleton=1 AND octet_length(histories) <= $1",
+              FROM notarium_restore.readiness WHERE singleton=1 AND octet_length(histories) BETWEEN 1 AND $1
+                AND octet_length(namespace_owner)=16 AND octet_length(archive_digest)=32
+                AND octet_length(object_namespace)=32",
         ).bind(super::MAX_BACKUP_METADATA_JSON_BYTES as i32).fetch_optional(&mut *conn).await.map_err(pg_error)?
          .ok_or_else(|| invalid(ValidationReason::InvalidState))?;
+        // After the load committed, missing witnesses are installation damage.
+        // Never bootstrap replacement schemas or query a missing Spaces table.
+        if canonical_loaded && !witnesses {
+            return Err(invalid(ValidationReason::InvalidState));
+        }
         let histories: Vec<ChangeCursor> = serde_json::from_str(&histories)
             .map_err(|_| invalid(ValidationReason::InvalidState))?;
         if install != installation.as_str()
@@ -368,7 +369,6 @@ async fn open_gate(
             || !same_cuts(&histories, &archive.cuts.histories)
             || !matches!(phase.as_str(), "reserving" | "loading" | "ready")
             || (phase == "ready" && !canonical_loaded)
-            || namespace_owner.len() != 16
         {
             return Err(invalid(ValidationReason::InvalidAuthority));
         }

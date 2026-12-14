@@ -44,7 +44,7 @@ pub(crate) use scratch::{ScratchDirectory, child_dir, sync_dir_path, sync_file_p
 
 pub(super) const SEGMENT_BYTES: usize = 4 * 1024 * 1024;
 pub(super) const MAX_SEGMENTS: usize = 16_384;
-pub(super) const MAX_OBJECT_BYTES: u64 = (MAX_SEGMENTS * SEGMENT_BYTES) as u64;
+pub(super) const MAX_OBJECT_BYTES: u64 = MAX_SEGMENTS as u64 * SEGMENT_BYTES as u64;
 static LOCAL_DOWNLOAD_OPENS: Semaphore = Semaphore::const_new(16);
 
 /// Private operational artifacts bound to an installation. Cloud staging and

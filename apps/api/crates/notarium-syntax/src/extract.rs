@@ -299,10 +299,14 @@ fn scan_links(
     ))
 }
 
-/// Canonical leaf lookup key for a wikilink target: takes the final path
-/// component, normalizes via `lookup_key`, strips trailing `.md`, and rejects
-/// empty or dot-traversal names (`""`, `"."`, `".."`).
+/// Canonical note lookup key for a wikilink target. A bare v1 folder ID
+/// identifies a folder, but a path can name a note with that same stem.
+/// Normalize the final component, strip a trailing `.md` and reject empty
+/// or dot-traversal names (`""`, `"."`, `".."`).
 pub fn normalize_wikilink_leaf(raw: &str) -> Option<String> {
+    if FolderId::parse_v1(raw).is_ok() {
+        return None;
+    }
     let leaf = lookup_key(raw.rsplit('/').next().unwrap_or_default());
     let leaf = leaf.strip_suffix(".md").unwrap_or(&leaf);
     (!matches!(leaf, "" | "." | "..")).then(|| leaf.to_owned())

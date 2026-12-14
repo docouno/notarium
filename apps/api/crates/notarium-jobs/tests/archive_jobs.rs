@@ -1405,6 +1405,11 @@ async fn import_documents(
     } else {
         None
     };
+    let baseline_notes = if baseline.is_some() {
+        note_count(root, scope)
+    } else {
+        0
+    };
     let started = std::time::Instant::now();
     let input = jobs
         .stage_import(ctx.clone(), zip(valid()).as_slice())
@@ -1421,37 +1426,43 @@ async fn import_documents(
         .await
         .unwrap()
         .value;
-    let baseline_notes = if baseline.is_some() {
-        note_count(root, scope)
-    } else {
-        0
-    };
     let foreground = if baseline.is_some() {
-        // Start the paired sample after the first durable batch so the active
-        // run measures foreground work during import writes.
-        tokio::time::timeout(Duration::from_secs(120), async {
-            loop {
-                match store.get_job(ctx.clone(), accepted_job.id.clone()).await {
-                    Ok(job) if job.state == JobState::Running && job.completed_units > 1 => break,
-                    Ok(job) => assert!(matches!(job.state, JobState::Queued | JobState::Running)),
-                    Err(PortError::DeadlineExceeded(_) | PortError::Unavailable(_)) => {}
-                    Err(err) => panic!("cannot observe active import: {err:?}"),
+        // Bracket all 1,000 pairs with committed import progress. A sample
+        // that runs into idle time cannot represent foreground load.
+        let running = async |minimum| {
+            tokio::time::timeout(Duration::from_secs(120), async {
+                loop {
+                    match store.get_job(ctx.clone(), accepted_job.id.clone()).await {
+                        Ok(job)
+                            if job.state == JobState::Running && job.completed_units >= minimum =>
+                        {
+                            break job.completed_units;
+                        }
+                        Ok(job) => assert!(
+                            matches!(job.state, JobState::Queued | JobState::Running),
+                            "import ended outside the measurement window: {:?}",
+                            job.state
+                        ),
+                        Err(PortError::DeadlineExceeded(_) | PortError::Unavailable(_)) => {}
+                        Err(err) => panic!("cannot observe active import: {err:?}"),
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
                 }
-                tokio::time::sleep(Duration::from_millis(25)).await;
-            }
-        })
-        .await
-        .unwrap();
-        Some(tokio::spawn(sample_foreground(
-            store.clone(),
-            ctx.clone(),
-            1000,
-        )))
+            })
+            .await
+            .expect("import must reach the measurement window")
+        };
+        let before = running(2).await;
+        let during = sample_foreground(store.clone(), ctx.clone(), 1000).await;
+        let after = running(0).await;
+        assert!(after > before, "import made no progress during the sample");
+        Some(during)
     } else {
         None
     };
     let accepted = terminal(store, ctx, &accepted_job).await;
-    eprintln!("import of {entries} linked notes: {:?}", started.elapsed());
+    let elapsed = started.elapsed();
+    eprintln!("import of {entries} linked notes: {elapsed:?}");
     assert_eq!(accepted.state, JobState::Succeeded);
     let remaining: i64 = rusqlite::Connection::open(root.canonical())
         .unwrap()
@@ -1462,8 +1473,7 @@ async fn import_documents(
         )
         .unwrap();
     assert_eq!(remaining, 0);
-    if let (Some(baseline), Some(foreground)) = (baseline, foreground) {
-        let during = foreground.await.unwrap();
+    if let (Some(baseline), Some(during)) = (baseline, foreground) {
         let memory = std::fs::read_to_string("/proc/self/status")
             .ok()
             .and_then(|status| {
@@ -1486,7 +1496,7 @@ async fn import_documents(
             "{}",
             serde_json::json!({
                 "import_notes": entries, "baseline": baseline, "during_import": during,
-                "memory": memory, "restart_checkpoint": wal, "seconds": started.elapsed().as_secs_f64(),
+                "memory": memory, "restart_checkpoint": wal, "seconds": elapsed.as_secs_f64(),
             })
         );
         assert_eq!(baseline["errors"], 0);

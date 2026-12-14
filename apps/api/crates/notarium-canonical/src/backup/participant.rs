@@ -148,6 +148,9 @@ pub(super) struct CanonicalPausedBackup {
 
 impl CanonicalPausedBackup {
     fn validate_cut(&self, witness: &BackupWitness) -> Result<(), PortError> {
+        if self.caller_cancel.is_cancelled() {
+            return Err(phase::closed());
+        }
         if self.locks.lock().expect("backup pause").is_none() {
             return Err(DomainError::validation(ValidationReason::BudgetExceeded).into());
         }
@@ -974,6 +977,9 @@ impl CanonicalPreparedBackup {
                         .saturating_sub(self.prepared_at.elapsed()),
             )
             .await?;
+            // The backup call also owns the hold after resume and snapshot
+            // close. Request release through the same drain as explicit release.
+            self.caller_cancel.link_child(&hold.proof.release);
             self.held_histories = Some((hold.proof.clone(), hold.witness.histories.clone()));
             Ok(Box::new(hold) as Box<dyn BackupHold>)
         })
@@ -987,6 +993,9 @@ impl CanonicalPreparedBackup {
                 .ok_or_else(|| DomainError::validation(ValidationReason::InvalidState))?;
             let hold_release = hold.release.clone();
             if hold_release.is_cancelled() {
+                if self.caller_cancel.is_cancelled() {
+                    return Err(phase::closed());
+                }
                 return Err(DomainError::validation(ValidationReason::InvalidState).into());
             }
 

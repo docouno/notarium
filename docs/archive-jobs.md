@@ -379,7 +379,9 @@ retries the recorded deletion with backoff.
   same ID before resuming. Concurrent restores into different databases that
   select the same empty prefix can publish at most one installation. A ready
   installation retains its namespace owner. On replay, missing installation
-  state in PostgreSQL produces `InvalidState`. A missing S3 owner object
+  state in PostgreSQL produces `InvalidState`. Both stores check the same
+  persistent readiness table and require a 16-byte namespace owner before
+  opening a restored installation. A missing S3 owner object
   produces `InvalidAuthority`. Use a fresh database and prefix for another
   restore.
 
@@ -401,7 +403,9 @@ row and SQLite materialized value are each 32 MiB. A larger ordinary value can
 prevent backup or verification even when canonical storage accepts it. Both
 profiles require the current schema witness.
 SQLite verifier reports and Local and Cloud restore journals allow up to
-32 MiB of JSON metadata.
+32 MiB of JSON metadata. A truncated SQLite image fails validation. File
+I/O errors and lock contention while reading a spool or writing and checking
+a local installation are operational failures.
 Paired backup reserves capacity before creating its working directory.
 The same reservation covers publication and cleanup. The scanner checks
 the spool digests and reclaims the two database files after their last use.
@@ -506,5 +510,7 @@ The `archive_jobs` integration test runs the Local worker with 201 entries by
 default. Set `NOTARIUM_LOCAL_ARCHIVE_ENTRIES=10000` for the linked-note import
 and export workload. Set it to `50000` to compare foreground save and verified
 read latency before and during Local import and record memory and checkpoint
-observations. Pass the variable to the same container with
+observations. The test verifies that the import is running and advances
+across the 1,000 foreground pairs. It records elapsed time when the job
+finishes, before the checkpoint. Pass the variable to the same container with
 `cargo test --locked --offline -p notarium-jobs --test archive_jobs -- --test-threads=1 --nocapture`.

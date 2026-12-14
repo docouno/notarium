@@ -2240,6 +2240,10 @@ async fn cloud_control_fixture(
 async fn cloud_archive_verification_and_restore_to_an_independent_namespace() {
     use notarium_canonical::{blobs::s3::admin_ensure_bucket, build_pg_connect_options};
     use notarium_control::store::PostgresConfig;
+    use notarium_core::{
+        DomainError,
+        error::{PortError, ValidationReason},
+    };
     use notarium_jobs::CloudRestoreTarget;
     use sqlx::{Connection, PgConnection, Postgres, QueryBuilder};
 
@@ -2683,9 +2687,9 @@ async fn cloud_archive_verification_and_restore_to_an_independent_namespace() {
             .await
             .unwrap();
         restored_runtime.shutdown().await.unwrap();
-        let mut damaged = PgConnection::connect_with(&build_pg_connect_options(&target))
-            .await
-            .unwrap();
+        let options = build_pg_connect_options(&target);
+        let config = cloud_config(installation.clone(), target.clone(), target_s3);
+        let mut damaged = PgConnection::connect_with(&options).await.unwrap();
         Box::pin(check_ready_cloud_witnesses(
             &mut damaged,
             &path,
@@ -2693,36 +2697,26 @@ async fn cloud_archive_verification_and_restore_to_an_independent_namespace() {
             &restored,
         ))
         .await;
-        sqlx::query("ALTER TABLE notarium_restore.readiness DROP COLUMN namespace_owner")
-            .execute(&mut damaged)
-            .await
-            .unwrap();
+        for damage in [
+            "ALTER TABLE notarium_restore.readiness DROP COLUMN namespace_owner",
+            "ALTER TABLE notarium_restore.readiness ADD COLUMN namespace_owner BYTEA NOT NULL DEFAULT ''",
+        ] {
+            sqlx::query(damage).execute(&mut damaged).await.unwrap();
+            let damaged_retry = run_restore(
+                authority(ServicePurpose::Restore),
+                open(&path),
+                target_spec.clone(),
+                BackupOptions::default(),
+            )
+            .await;
+            assert!(matches!(
+                damaged_retry,
+                Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+                    if diagnostic.reason == ValidationReason::InvalidState
+            ));
+            cloud_recovery::assert_openers_blocked(&options, &config).await;
+        }
         damaged.close().await.unwrap();
-        let damaged_retry = run_restore(
-            authority(ServicePurpose::Restore),
-            open(&path),
-            target_spec,
-            BackupOptions::default(),
-        )
-        .await;
-        assert!(matches!(damaged_retry,
-            Err(notarium_core::error::PortError::Domain(notarium_core::DomainError::ValidationFailed { diagnostic }))
-                if diagnostic.reason == notarium_core::error::ValidationReason::InvalidState));
-        let (damaged_store, damaged_runtime) = CanonicalRuntime::open(cloud_config(
-            installation.clone(),
-            target.clone(),
-            target_s3,
-        ))
-        .await
-        .unwrap();
-        assert_eq!(
-            damaged_store
-                .read_verified_blob(live_scope, content)
-                .await
-                .unwrap(),
-            carrier.as_bytes()
-        );
-        damaged_runtime.shutdown().await.unwrap();
     };
     Box::pin(verify_restored_namespace).await;
     eprintln!("Verified restored cloud namespace");
