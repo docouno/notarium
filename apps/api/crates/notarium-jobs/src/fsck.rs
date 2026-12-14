@@ -133,7 +133,7 @@ impl VerifiedArchive {
     ) -> Result<impl Read + Seek + Send + 'static, PortError> {
         self.view(4)?
             .view(record.offset, record.compressed)
-            .map_err(io_error)
+            .map_err(|_| invalid(ValidationReason::InvalidDigest))
     }
 
     fn view(&self, index: usize) -> Result<ArchiveRange, PortError> {
@@ -1316,7 +1316,7 @@ fn note_archived_parts(
     }
     let compressed = data
         .view(record.offset, record.compressed)
-        .map_err(io_error)?;
+        .map_err(|_| invalid(ValidationReason::InvalidDigest))?;
     let mut decoder = zstd::stream::read::Decoder::new(compressed).map_err(io_error)?;
     decoder.window_log_max(23).map_err(io_error)?;
     let mut left = record.raw;
@@ -1434,7 +1434,7 @@ impl CasIndex {
         let slice = self
             .data
             .view(record.offset, record.compressed)
-            .map_err(io_error)?;
+            .map_err(|_| invalid(ValidationReason::InvalidDigest))?;
         verify_frame(slice, record, chat, cancellation)
     }
 }

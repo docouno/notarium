@@ -160,15 +160,16 @@ async fn restore_locked(
             // Both schemas had committed. A missing one must not be bootstrapped anew.
             cancellable(&cancellation, verify_witnesses(database, &gate)).await?;
         }
-        let control = cancellable(
-            &cancellation,
-            ControlStore::postgres_for_restore(
-                PostgresConfig::from_connect_options(options_pg),
-                &ctx.authority,
-            ),
+        check_cancelled(&cancellation)?;
+        // Await bootstrap to completion under `CLOUD_RESTORE_LOCK` so its owned
+        // pool/migration worker is never detached while releasing the lock.
+        let control = ControlStore::postgres_for_restore(
+            PostgresConfig::from_connect_options(options_pg),
+            &ctx.authority,
         )
         .await?;
         let recover = async {
+            check_cancelled(&cancellation)?;
             if !gate.canonical_loaded {
                 restore_control_rows(database, &control, &ctx, &archive).await?;
                 let s3 = Arc::new(
@@ -195,21 +196,43 @@ async fn restore_locked(
         control.close().await;
         recover?;
         deadline.check(&ctx.budget.cancellation)?;
-        // Once the bounded readiness UPDATE is dispatched, let PostgreSQL report
-        // its actual commit outcome instead of aborting the acknowledgement.
-        let changed = sqlx::query(
+        let remaining_ms = deadline.remaining().as_millis().clamp(1, i32::MAX as u128) as i32;
+        cancellable(&cancellation, async {
+            sqlx::query(
+                "SELECT set_config('statement_timeout', $1, false), set_config('lock_timeout', $1, false)",
+            )
+            .bind(format!("{remaining_ms}ms"))
+            .execute(&mut *database)
+            .await
+            .map_err(pg_error)
+        })
+        .await?;
+        deadline.check(&ctx.budget.cancellation)?;
+        // Once the bounded readiness UPDATE is dispatched, wait up to the
+        // remaining wall-clock budget for PostgreSQL's actual commit outcome
+        // instead of aborting on cooperative cancellation; any timeout or
+        // transport error after dispatch leaves the commit outcome Unknown.
+        let update = sqlx::query(
             "UPDATE notarium_restore.readiness r SET phase='ready'
              FROM pg_catalog.pg_class c
              WHERE c.oid=r.tableoid AND c.relkind='r' AND c.relpersistence='p'
                AND r.singleton=1 AND r.canonical_loaded AND r.phase='loading' AND r.archive_digest=$1",
         )
         .bind(gate.archive.as_bytes().as_slice())
-        .execute(&mut *database)
-        .await
-        .map_err(|err| {
-            codec::unknown_commit_non_idempotent("cloud_restore_ready", err.to_string())
-        })?
-        .rows_affected();
+        .execute(&mut *database);
+        let changed =
+            tokio::time::timeout(deadline.remaining().max(Duration::from_millis(1)), update)
+                .await
+                .map_err(|_| {
+                    codec::unknown_commit_non_idempotent(
+                        "cloud_restore_ready",
+                        "readiness publication timed out waiting for commit acknowledgement",
+                    )
+                })?
+                .map_err(|err| {
+                    codec::unknown_commit_non_idempotent("cloud_restore_ready", err.to_string())
+                })?
+                .rows_affected();
         if changed != 1 {
             return Err(invalid(ValidationReason::InvalidState));
         }
@@ -1124,12 +1147,12 @@ async fn rotate(
         default_backup_budget: notarium_canonical::config::default_postgres_backup_budget(),
     };
     let cancellation = &ctx.budget.cancellation;
-    let (store, runtime) = cancellable(
-        cancellation,
-        CanonicalRuntime::open_for_restore(config, &ctx.authority),
-    )
-    .await?;
+    check_cancelled(cancellation)?;
+    // Await runtime bootstrap to completion under `CLOUD_RESTORE_LOCK` so
+    // background shutdown never outlives lock release on cancellation.
+    let (store, runtime) = CanonicalRuntime::open_for_restore(config, &ctx.authority).await?;
     let result = async {
+        check_cancelled(cancellation)?;
         let current = cancellable(cancellation, read_histories(conn, None)).await?;
         if !matches_restored(&current, gate, &archive.cuts.epochs, true) {
             if current.histories != archive.cuts.histories || current.epochs != archive.cuts.epochs
@@ -1139,16 +1162,15 @@ async fn rotate(
             let rotated = store
                 .restore_cursors(ctx.clone(), gate.histories.clone())
                 .await;
-            if rotated.is_err()
-                && (cancellation.is_cancelled()
-                    || !matches_restored(
-                        &cancellable(cancellation, read_histories(conn, None)).await?,
-                        gate,
-                        &archive.cuts.epochs,
-                        true,
-                    ))
-            {
-                rotated?;
+            if rotated.is_err() {
+                let already_rotated = !cancellation.is_cancelled()
+                    && matches!(
+                        cancellable(cancellation, read_histories(conn, None)).await,
+                        Ok(actual) if matches_restored(&actual, gate, &archive.cuts.epochs, true)
+                    );
+                if !already_rotated {
+                    rotated?;
+                }
             }
         }
         let keyring = Keyring::open(

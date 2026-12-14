@@ -74,7 +74,7 @@ pub(super) async fn publish_local(
         file.sync_all().map_err(storage_io)?;
         check_cancelled(&stop)?;
         scratch
-            .dir
+            .dir()?
             .hard_link(name, &local.objects, &key)
             .map_err(storage_io)?;
         local

@@ -23,10 +23,21 @@ pub(super) const SCRATCH_GRACE: Duration = Duration::from_secs(3600);
 const SCRATCH_LOCK: &str = ".owner";
 const SCRATCH_MARKER: &[u8] = b"notarium-archive-scratch-v1\n";
 
+struct FileLock(fs::File);
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        // Release the lock explicitly before closing the descriptor so a
+        // concurrent fork/exec in another thread cannot pin the flock open
+        // until the child completes exec.
+        let _ = self.0.unlock();
+    }
+}
+
 pub(crate) struct ScratchDirectory {
-    pub(super) dir: Dir,
+    dir: Option<Dir>,
     path: PathBuf,
-    lock: fs::File,
+    lock: Option<FileLock>,
     remove_on_drop: bool,
 }
 
@@ -42,13 +53,25 @@ impl ScratchDirectory {
         // A newly created lock is empty until the owner holds it. Recovery
         // may take a marked, unlocked file immediately after process exit.
         let mut scratch = Self {
-            dir,
+            dir: Some(dir),
             path: path.join(name),
-            lock,
+            lock: Some(FileLock(lock)),
             remove_on_drop: true,
         };
-        scratch.lock.write_all(SCRATCH_MARKER).map_err(storage_io)?;
+        scratch
+            .lock
+            .as_mut()
+            .expect("new scratch holds owner lock")
+            .0
+            .write_all(SCRATCH_MARKER)
+            .map_err(storage_io)?;
         Ok(scratch)
+    }
+
+    pub(super) fn dir(&self) -> Result<&Dir, PortError> {
+        self.dir
+            .as_ref()
+            .ok_or_else(|| invalid(ValidationReason::InvalidState))
     }
 
     pub(super) fn set_remove_on_drop(&mut self, value: bool) {
@@ -110,13 +133,7 @@ impl ScratchDirectory {
                     if (!marked && !unfinished) || lock.try_lock().is_err() {
                         continue;
                     }
-                    struct LockGuard<'a>(&'a fs::File);
-                    impl Drop for LockGuard<'_> {
-                        fn drop(&mut self) {
-                            let _ = self.0.unlock();
-                        }
-                    }
-                    let _guard = LockGuard(&lock);
+                    let lock = FileLock(lock);
                     // A creator that died before writing the marker cannot
                     // have admitted any payload. Leave other files alone.
                     if unfinished
@@ -127,7 +144,7 @@ impl ScratchDirectory {
                     {
                         continue;
                     }
-                    match Self::remove_locked(dir, &lock) {
+                    match Self::remove_locked(dir, lock) {
                         Ok(()) => removed += 1,
                         Err(err) if err.kind() == ErrorKind::NotFound => {}
                         Err(err) => return Err(storage_io(err)),
@@ -169,25 +186,30 @@ impl ScratchDirectory {
             .follow(FollowSymlinks::No);
         #[cfg(unix)]
         options.mode(0o600);
-        self.dir
+        self.dir()?
             .open_with(name, &options)
             .map(|file| file.into_std())
             .map_err(storage_io)
     }
 
     pub(crate) fn open(&self, name: &'static str) -> Result<fs::File, PortError> {
-        open_file(&self.dir, name)
+        open_file(self.dir()?, name)
     }
 
-    pub(super) fn remove(&self) {
-        if let Ok(dir) = self.dir.try_clone() {
-            let _ = Self::remove_locked(dir, &self.lock);
-        }
+    pub(super) fn remove(mut self) {
+        self.remove_mut();
+    }
+
+    fn remove_mut(&mut self) {
+        let (Some(dir), Some(lock)) = (self.dir.take(), self.lock.take()) else {
+            return;
+        };
+        let _ = Self::remove_locked(dir, lock);
     }
 
     // Scratch files are flat. Keep the locked marker until the last unlink
     // so an interrupted cleanup is still recognizable to the next reaper.
-    fn remove_locked(dir: Dir, _owner: &fs::File) -> std::io::Result<()> {
+    fn remove_locked(dir: Dir, lock: FileLock) -> std::io::Result<()> {
         for entry in dir.entries()? {
             let name = entry?.file_name();
             if name != SCRATCH_LOCK {
@@ -200,19 +222,23 @@ impl ScratchDirectory {
             }
         }
         dir.remove_file(SCRATCH_LOCK)?;
-        dir.remove_open_dir()
+        // Windows keeps an unlinked file in delete-pending state until its
+        // last handle closes, so release `.owner` before removing the empty
+        // directory. On Unix, keep the advisory lock held across `remove_open_dir`.
+        #[cfg(not(unix))]
+        drop(lock);
+        let removed = dir.remove_open_dir();
+        #[cfg(unix)]
+        drop(lock);
+        removed
     }
 }
 
 impl Drop for ScratchDirectory {
     fn drop(&mut self) {
         if self.remove_on_drop {
-            self.remove();
+            self.remove_mut();
         }
-        // Release the flock explicitly before closing the descriptor so a
-        // concurrent fork/exec in another thread cannot pin the lock open
-        // until the child completes exec.
-        let _ = self.lock.unlock();
     }
 }
 

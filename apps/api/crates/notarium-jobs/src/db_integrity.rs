@@ -1193,12 +1193,17 @@ fn check_proposal(envelope: &str, digest: &[u8]) -> Result<(), PortError> {
     Ok(())
 }
 
-#[derive(Default)]
-struct ProjectionSet {
-    candidates: Vec<(usize, Vec<String>)>,
-    references: Vec<(usize, Vec<String>)>,
-    candidates_idx: Vec<(usize, Vec<usize>)>,
-    references_idx: Vec<(usize, Vec<usize>)>,
+type ProjectionList<K> = Vec<(usize, Vec<K>)>;
+
+enum ProjectionSet {
+    Named {
+        candidates: ProjectionList<String>,
+        references: ProjectionList<String>,
+    },
+    Indexed {
+        candidates: ProjectionList<usize>,
+        references: ProjectionList<usize>,
+    },
 }
 
 #[derive(Default)]
@@ -1208,23 +1213,24 @@ impl Relations {
     pub(crate) fn new(canonical: bool) -> Result<Self, PortError> {
         let db = trusted(canonical)?;
         let mut targets = BTreeMap::new();
-        let mut projections: BTreeMap<String, ProjectionSet> = BTreeMap::new();
+        let mut named: BTreeMap<String, (ProjectionList<String>, ProjectionList<String>)> =
+            BTreeMap::new();
         let mut add = |table: &String, key: ForeignKey| {
             let next = targets.len();
             let index = *targets
                 .entry((key.target.clone(), key.target_columns.clone()))
                 .or_insert(next);
             if next == index {
-                projections
+                named
                     .entry(key.target)
                     .or_default()
-                    .candidates
+                    .0
                     .push((index, key.target_columns));
             }
-            projections
+            named
                 .entry(table.clone())
                 .or_default()
-                .references
+                .1
                 .push((index, key.columns));
         };
         for table in tables(&db)? {
@@ -1232,7 +1238,7 @@ impl Relations {
                 add(&table, key);
             }
         }
-        if canonical {
+        let projections = if canonical {
             // Logical CAS references use owner checks in place of a SQL constraint.
             for (table, target, columns, target_columns) in [
                 (
@@ -1258,30 +1264,55 @@ impl Relations {
                 );
             }
             // Precompute canonical FK column indices against CANONICAL_TABLES.
-            for (table_name, set) in &mut projections {
-                let spec = CANONICAL_TABLES
-                    .iter()
-                    .find(|t| t.name == table_name.as_str())
-                    .ok_or_else(|| invalid(ValidationReason::InvalidState))?;
-                let resolve = |names: &[String]| -> Result<Vec<usize>, PortError> {
-                    names
+            named
+                .into_iter()
+                .map(|(table_name, (raw_candidates, raw_references))| {
+                    let spec = CANONICAL_TABLES
                         .iter()
-                        .map(|name| {
-                            spec.columns
-                                .iter()
-                                .position(|c| c.name == name.as_str())
-                                .ok_or_else(|| invalid(ValidationReason::InvalidState))
-                        })
-                        .collect()
-                };
-                for (target, names) in &set.candidates {
-                    set.candidates_idx.push((*target, resolve(names)?));
-                }
-                for (target, names) in &set.references {
-                    set.references_idx.push((*target, resolve(names)?));
-                }
-            }
-        }
+                        .find(|t| t.name == table_name.as_str())
+                        .ok_or_else(|| invalid(ValidationReason::InvalidState))?;
+                    let resolve = |names: &[String]| -> Result<Vec<usize>, PortError> {
+                        names
+                            .iter()
+                            .map(|name| {
+                                spec.columns
+                                    .iter()
+                                    .position(|c| c.name == name.as_str())
+                                    .ok_or_else(|| invalid(ValidationReason::InvalidState))
+                            })
+                            .collect()
+                    };
+                    let candidates = raw_candidates
+                        .into_iter()
+                        .map(|(target, names)| Ok((target, resolve(&names)?)))
+                        .collect::<Result<Vec<_>, PortError>>()?;
+                    let references = raw_references
+                        .into_iter()
+                        .map(|(target, names)| Ok((target, resolve(&names)?)))
+                        .collect::<Result<Vec<_>, PortError>>()?;
+                    Ok((
+                        table_name,
+                        ProjectionSet::Indexed {
+                            candidates,
+                            references,
+                        },
+                    ))
+                })
+                .collect::<Result<BTreeMap<_, _>, PortError>>()?
+        } else {
+            named
+                .into_iter()
+                .map(|(table_name, (candidates, references))| {
+                    (
+                        table_name,
+                        ProjectionSet::Named {
+                            candidates,
+                            references,
+                        },
+                    )
+                })
+                .collect()
+        };
         Ok(Self(projections))
     }
 
@@ -1498,47 +1529,34 @@ impl Partition<'_> {
         checks.check(table, row, Some(self))?;
         let metadata = self.history_row(table.name, row)?;
         self.full |= self.key_count() > MAX_KEYS_PER_PARTITION;
-        self.record_indexed(table.name, row)?;
+        self.record_canonical(table.name, row)?;
         if table.name != "blob_parts" {
             self.finish_parts();
         }
         self.record_blob_owners(table.name, row, metadata)
     }
 
-    fn record_indexed(&mut self, table: &str, row: &[PostgresSpoolValue]) -> Result<(), PortError> {
-        let Some(relation) = self.relations.0.get(table) else {
-            return Ok(());
-        };
-        for (projections, flag) in [(&relation.references_idx, 1), (&relation.candidates_idx, 2)] {
-            for (target, indices) in projections {
-                if self.full {
-                    return Ok(());
-                }
-                let mut hasher = blake3::Hasher::new();
-                hasher.update(&(*target as u64).to_be_bytes());
-                let mut nonnull = true;
-                for &idx in indices {
-                    let value = row
-                        .get(idx)
-                        .ok_or_else(|| invalid(ValidationReason::InvalidArchive))?;
-                    if !canonical_scalar(value, &mut hasher) {
-                        nonnull = false;
-                        break;
-                    }
-                }
-                if !nonnull {
-                    continue;
-                }
-                self.full = Self::record_key(
-                    &mut self.keys,
-                    self.bits,
-                    self.prefix,
-                    *hasher.finalize().as_bytes(),
-                    flag,
-                ) || self.key_count() > MAX_KEYS_PER_PARTITION;
+    fn record_canonical(
+        &mut self,
+        table: &str,
+        row: &[PostgresSpoolValue],
+    ) -> Result<(), PortError> {
+        let (references, candidates) = match self.relations.0.get(table) {
+            None => return Ok(()),
+            Some(ProjectionSet::Indexed {
+                references,
+                candidates,
+            }) => (references, candidates),
+            Some(ProjectionSet::Named { .. }) => {
+                return Err(invalid(ValidationReason::InvalidState));
             }
-        }
-        Ok(())
+        };
+        self.record_projections(references, candidates, |&idx, hasher| {
+            let value = row
+                .get(idx)
+                .ok_or_else(|| invalid(ValidationReason::InvalidArchive))?;
+            Ok(canonical_scalar(value, hasher))
+        })
     }
 
     fn note_chat_occurrence(
@@ -2067,29 +2085,37 @@ impl Partition<'_> {
     }
 
     pub(crate) fn control(&mut self, row: &TargetRecord) -> Result<(), PortError> {
-        self.record(row.table().name(), |name, digest| {
+        let (references, candidates) = match self.relations.0.get(row.table().name()) {
+            None => return Ok(()),
+            Some(ProjectionSet::Named {
+                references,
+                candidates,
+            }) => (references, candidates),
+            Some(ProjectionSet::Indexed { .. }) => {
+                return Err(invalid(ValidationReason::InvalidState));
+            }
+        };
+        self.record_projections(references, candidates, |name, digest| {
             Ok(value_key(target_value(row.relational_value(name)?), digest))
         })
     }
 
-    fn record(
+    fn record_projections<K>(
         &mut self,
-        table: &str,
-        mut column: impl FnMut(&str, &mut blake3::Hasher) -> Result<bool, PortError>,
+        references: &[(usize, Vec<K>)],
+        candidates: &[(usize, Vec<K>)],
+        mut column: impl FnMut(&K, &mut blake3::Hasher) -> Result<bool, PortError>,
     ) -> Result<(), PortError> {
-        let Some(relation) = self.relations.0.get(table) else {
-            return Ok(());
-        };
-        for (projections, flag) in [(&relation.references, 1), (&relation.candidates, 2)] {
-            for (target, names) in projections {
+        for (projections, flag) in [(references, 1), (candidates, 2)] {
+            for (target, keys) in projections {
                 if self.full {
                     return Ok(());
                 }
                 let mut hasher = blake3::Hasher::new();
                 hasher.update(&(*target as u64).to_be_bytes());
                 let mut nonnull = true;
-                for name in names {
-                    if !column(name, &mut hasher)? {
+                for key in keys {
+                    if !column(key, &mut hasher)? {
                         nonnull = false;
                         break;
                     }

@@ -202,10 +202,11 @@ fn remove_owned_files(root: &Dir, id: &ArtifactId) -> Result<(), PortError> {
         ".partial-journal",
         ".partial-wal",
         ".partial-shm",
-        ".pending",
     ] {
         remove(root, &name(id, suffix))?;
     }
+    sync(root)?;
+    remove(root, &name(id, ".pending"))?;
     sync(root)
 }
 
