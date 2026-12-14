@@ -3004,13 +3004,15 @@ VALUES (1, 'oversized', 1, zeroblob(40000000), 1);",
             "expected BudgetExceeded on oversized _sqlx_migrations checksum, got {too_big:?}"
         );
 
-        // 2. Truncated image (SQLITE_IOERR_SHORT_READ / SystemIoFailure) returns InvalidArchive.
+        // 2. Truncated image (keeping full declared `image_bytes` so header
+        // validation passes and `sqlite_migrations_applied` itself observes
+        // SQLITE_IOERR_SHORT_READ / SystemIoFailure) returns InvalidArchive.
         let mut raw = std::fs::read(&db_path).unwrap();
         let truncated_len = 8192_usize.min(raw.len() / 2);
         raw.truncate(truncated_len);
         let truncated = crate::sqlite_range::with_database(
             std::io::Cursor::new(raw),
-            truncated_len as u64,
+            bytes,
             &Cancellation::default(),
             notarium_control::store::sqlite_migrations_applied,
         );
@@ -3021,6 +3023,47 @@ VALUES (1, 'oversized', 1, zeroblob(40000000), 1);",
                     if diagnostic.reason == ValidationReason::InvalidArchive
             ),
             "expected InvalidArchive on truncated SQLite image, got {truncated:?}"
+        );
+
+        // 3. `TargetTable::visit_sqlite_snapshot` maps SQLITE_TOOBIG (>32 MiB)
+        // to BudgetExceeded rather than InvalidArchive.
+        let oversized_path = dir.join("ctrl_table.sqlite");
+        let db2 = rusqlite::Connection::open(&oversized_path).unwrap();
+        for sql in notarium_control::store::sqlite_target_ddl() {
+            db2.execute_batch(sql).unwrap();
+        }
+        db2.execute(
+            "INSERT INTO provider_call_log(
+                call_id, owner_id, principal, run_id, scope_id, intent_key,
+                request_hash, resource_id, credential_id, policy_epochs,
+                participating_spaces, model_id, reserved_tokens, bucket_keys,
+                delivery_state, outcome, usage_source, input_tokens, output_tokens,
+                diagnostic, dispatch_owner, created_at, settled_at
+             ) VALUES (
+                'oversized', 'usr_01010101010101010101010101010101', 'usr_01010101010101010101010101010101',
+                NULL, 'spc_01010101010101010101010101010101', 'intent',
+                zeroblob(32), 'prv_01010101010101010101010101010101', NULL, '{}',
+                '[]', NULL, 0, '[]', 'settled', 'completed', 'exact', 0, 0,
+                printf('%.*c', 40000000, 'x'), NULL, 1, 2
+             )",
+            [],
+        )
+        .unwrap();
+        drop(db2);
+        let bytes2 = std::fs::metadata(&oversized_path).unwrap().len();
+        let file2 = std::fs::File::open(&oversized_path).unwrap();
+        let table_too_big =
+            crate::sqlite_range::with_database(file2, bytes2, &Cancellation::default(), |conn| {
+                notarium_control::store::TargetTable::ProviderCallLog
+                    .visit_sqlite_snapshot(conn, |_| Ok(()))
+            });
+        assert!(
+            matches!(
+                table_too_big,
+                Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                    if diagnostic.reason == ValidationReason::BudgetExceeded
+            ),
+            "expected BudgetExceeded on oversized Control row in visit_sqlite_snapshot, got {table_too_big:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

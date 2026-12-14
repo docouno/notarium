@@ -1,12 +1,9 @@
 use std::{
-    collections::VecDeque,
     future::Future,
-    panic::{AssertUnwindSafe, catch_unwind},
-    sync::{Arc, Condvar, Mutex},
-    thread,
+    sync::{Arc, Mutex},
 };
 
-use notarium_canonical::codec;
+use notarium_canonical::{backup::BoundedIoPool, codec};
 use notarium_core::{
     error::{CommitEffect, PortError, ValidationReason},
     ports::{Cancellation, MaintenanceContext},
@@ -22,112 +19,17 @@ const SOURCE_WORKERS: usize = 4;
 const BACKUP_IO_WORKERS: usize = 8;
 static SOURCE_SLOTS: Semaphore = Semaphore::const_new(SOURCE_WORKERS);
 
-type IoTask = Box<dyn FnOnce() + Send>;
-
-struct IoQueue {
-    tasks: VecDeque<IoTask>,
-    closed: bool,
-}
-
-/// Fallible, fixed-size worker pool isolated from Tokio's blocking pool.
-/// If any worker thread fails to spawn during lazy initialization, already
-/// spawned threads are torn down and an error is returned without installing
-/// an empty pool or panicking.
-pub(crate) struct BoundedIoPool {
-    queue: Mutex<IoQueue>,
-    ready: Condvar,
-}
-
-impl BoundedIoPool {
-    fn get_or_init(
-        slot: &'static Mutex<Option<Arc<Self>>>,
-        prefix: &'static str,
-        threads: usize,
-        op: &'static str,
-    ) -> Result<Arc<Self>, PortError> {
-        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(pool) = guard.as_ref() {
-            return Ok(Arc::clone(pool));
-        }
-        let pool = Arc::new(Self {
-            queue: Mutex::new(IoQueue {
-                tasks: VecDeque::new(),
-                closed: false,
-            }),
-            ready: Condvar::new(),
-        });
-        let mut spawned = Vec::with_capacity(threads);
-        for index in 0..threads {
-            let worker_pool = Arc::clone(&pool);
-            match thread::Builder::new()
-                .name(format!("{prefix}-{index}"))
-                .spawn(move || worker_pool.worker_loop())
-            {
-                Ok(handle) => spawned.push(handle),
-                Err(error) => {
-                    {
-                        let mut queue = pool.queue.lock().unwrap_or_else(|e| e.into_inner());
-                        queue.closed = true;
-                        pool.ready.notify_all();
-                    }
-                    for handle in spawned {
-                        let _ = handle.join();
-                    }
-                    return Err(codec::internal_not_committed(op, error.to_string()));
-                }
-            }
-        }
-        *guard = Some(Arc::clone(&pool));
-        Ok(pool)
-    }
-
-    fn worker_loop(&self) {
-        loop {
-            let task = {
-                let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-                loop {
-                    if let Some(task) = queue.tasks.pop_front() {
-                        break task;
-                    }
-                    if queue.closed {
-                        return;
-                    }
-                    queue = self.ready.wait(queue).unwrap_or_else(|e| e.into_inner());
-                }
-            };
-            let _ = catch_unwind(AssertUnwindSafe(task));
-        }
-    }
-
-    fn submit(&self, task: IoTask) {
-        let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-        queue.tasks.push_back(task);
-        self.ready.notify_one();
-    }
-}
-
 pub(crate) fn spawn_backup_io<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, PortError> + Send + 'static,
 ) -> Result<oneshot::Receiver<Result<T, PortError>>, PortError> {
     static BACKUP_POOL: Mutex<Option<Arc<BoundedIoPool>>> = Mutex::new(None);
     let pool = BoundedIoPool::get_or_init(
         &BACKUP_POOL,
-        "notarium-backup-io",
+        "notarium-jobs-backup",
         BACKUP_IO_WORKERS,
         "spawn_backup_io",
     )?;
-    let (tx, rx) = oneshot::channel();
-    pool.submit(Box::new(move || {
-        let result = match catch_unwind(AssertUnwindSafe(work)) {
-            Ok(outcome) => outcome,
-            Err(_) => Err(codec::internal_not_committed(
-                "backup_io_worker",
-                "backup I/O worker panicked",
-            )),
-        };
-        let _ = tx.send(result);
-    }));
-    Ok(rx)
+    Ok(pool.spawn("backup_io_worker", work))
 }
 
 /// Run a potentially stalled external archive source read on a dedicated,
@@ -151,22 +53,14 @@ pub(crate) async fn read_source<T: Send + 'static>(
     }
     let pool = BoundedIoPool::get_or_init(
         &SOURCE_POOL,
-        "notarium-archive-src",
+        "notarium-jobs-source",
         SOURCE_WORKERS,
         "spawn_archive_source",
     )?;
-    let (tx, rx) = oneshot::channel();
-    pool.submit(Box::new(move || {
+    let rx = pool.spawn("read_archive_source", move || {
         let _permit = permit;
-        let result = match catch_unwind(AssertUnwindSafe(work)) {
-            Ok(outcome) => outcome,
-            Err(_) => Err(codec::internal_not_committed(
-                "read_archive_source",
-                "archive source reader panicked",
-            )),
-        };
-        let _ = tx.send(result);
-    }));
+        work()
+    });
     wait_for_io(cancellation, async move {
         rx.await.map_err(|_| {
             codec::internal_not_committed(

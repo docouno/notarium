@@ -322,26 +322,15 @@ async fn held_publication(
         WHERE c.space_id=$1 AND c.content_blake3=$2
           AND h.backup_id=$3 AND h.history_incarnation=$4
           AND (p.state='active' OR (p.state='retiring' AND h.scoped_export=0))";
-    let result: Option<(String, i64, i64, i64)> = match tx {
-        BackendConn::Sqlite(conn) => {
-            sqlx::query_as(SELECT)
-                .bind(scope.space_id.as_str())
-                .bind(digest.as_bytes().as_slice())
-                .bind(hold.as_str())
-                .bind(scope.incarnation.as_bytes().as_slice())
-                .fetch_optional(&mut **conn)
-                .await
-        }
-        BackendConn::Postgres(conn) => {
-            sqlx::query_as(SELECT)
-                .bind(scope.space_id.as_str())
-                .bind(digest.as_bytes().as_slice())
-                .bind(hold.as_str())
-                .bind(scope.incarnation.as_bytes().as_slice())
-                .fetch_optional(&mut **conn)
-                .await
-        }
-    }
+    let result: Option<(String, i64, i64, i64)> = crate::sql_exec::on_backend!(tx, |conn| {
+        sqlx::query_as(SELECT)
+            .bind(scope.space_id.as_str())
+            .bind(digest.as_bytes().as_slice())
+            .bind(hold.as_str())
+            .bind(scope.incarnation.as_bytes().as_slice())
+            .fetch_optional(&mut **conn)
+            .await
+    })
     .map_err(|err| crate::runtime::pg_read_error("held_cas_publication", err))?;
     let Some((publication, raw, compressed, count)) = result else {
         return Err(DomainError::ResourceNotFound.into());

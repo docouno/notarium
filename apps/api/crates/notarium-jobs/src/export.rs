@@ -139,8 +139,7 @@ impl ArchiveJobs {
             result
         };
         let (written, monitored) = tokio::join!(work, monitor);
-        monitored?;
-        written
+        reconcile_monitored_export(written, monitored)
     }
 
     async fn write_export(
@@ -153,18 +152,32 @@ impl ArchiveJobs {
         scratch: Arc<ScratchDirectory>,
     ) -> Result<StoredExport, PortError> {
         let pool = job.blocking_pool();
-        let export_io = BlockingIo::Pool(&pool, export_cancel);
+        // Isolate internal pipeline cancellation so a producer/writer failure
+        // stops only its sibling and never cancels the parent privacy monitor.
+        let pipeline_cancel = export_cancel.child();
+        let _stop_pipeline = StopOnDrop(pipeline_cancel.clone());
+        let mut pipeline_budget = budget.clone();
+        pipeline_budget.cancellation = pipeline_cancel.clone();
+        let pipeline_io = BlockingIo::Pool(&pool, &pipeline_cancel);
         let chat_taint_mask = run_export_pipeline(
             &scratch,
-            export_io,
-            export_cancel,
+            pipeline_io,
+            &pipeline_cancel,
             MAX_EXPORT_BYTES,
             async |commands| {
-                self.produce_zip(job, budget, export_cancel, source, entries, commands)
-                    .await
+                self.produce_zip(
+                    job,
+                    &pipeline_budget,
+                    &pipeline_cancel,
+                    source,
+                    entries,
+                    commands,
+                )
+                .await
             },
         )
         .await?;
+        let export_io = BlockingIo::Pool(&pool, export_cancel);
         let object = self
             .seal_attempt(
                 job,
@@ -376,9 +389,41 @@ async fn write_zip_error_is_not_masked_by_producer_cancellation() {
         matches!(err2, PortError::Cancelled(_)),
         "expected Cancelled on caller cancellation, got {err2:?}"
     );
+
+    // 3. Monitored export reconciliation: secondary monitor cancellation never
+    // masks a terminal writer error, while real monitor invalidation wins over
+    // secondary writer cancellation.
+    let budget_err =
+        || -> PortError { DomainError::validation(ValidationReason::BudgetExceeded).into() };
+    let monitor_err = || -> PortError { DomainError::ResourceNotFound.into() };
+    assert!(matches!(
+        reconcile_monitored_export::<()>(Err(budget_err()), Err(cancelled())),
+        Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+            if diagnostic.reason == ValidationReason::BudgetExceeded
+    ));
+    assert!(matches!(
+        reconcile_monitored_export::<()>(Err(cancelled()), Err(monitor_err())),
+        Err(PortError::Domain(DomainError::ResourceNotFound))
+    ));
+    assert!(matches!(
+        reconcile_monitored_export::<()>(Ok(()), Err(cancelled())),
+        Err(PortError::Cancelled(_))
+    ));
     drop(scratch);
     drop(scratch2);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn reconcile_monitored_export<T>(
+    written: Result<T, PortError>,
+    monitored: Result<(), PortError>,
+) -> Result<T, PortError> {
+    match (written, monitored) {
+        (Ok(stored), Ok(())) => Ok(stored),
+        (Err(err), Err(PortError::Cancelled(_))) => Err(err),
+        (_, Err(err)) => Err(err),
+        (Err(err), Ok(())) => Err(err),
+    }
 }
 
 #[cfg(test)]

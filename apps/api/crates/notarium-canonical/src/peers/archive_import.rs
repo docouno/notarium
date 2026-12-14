@@ -387,21 +387,26 @@ impl ImportFence {
     ) -> Result<i64, PortError> {
         let ordinal =
             i64::try_from(ordinal).map_err(|_| invalid(ValidationReason::InvalidRange))?;
-        macro_rules! advance {
-            ($clock:literal) => {
-                concat!(
-                    "UPDATE content_jobs SET completed_units=$1
-                    WHERE space_id=$2 AND job_id=$3 AND lease_owner=$4 AND lease_epoch=$5
-                      AND import_plan_digest=$6 AND completed_units=$1-1
-                      AND state='running' AND job_kind='import' AND payload_erased_by_purge=0
-                      AND claim_space_epoch=(SELECT active_epoch FROM spaces WHERE space_id=$2)
-                      AND total_units >= $1 AND lease_until_ms>", $clock, " RETURNING lease_until_ms",
-                )
-            };
-        }
-        let rows = match tx {
-            BackendConn::Sqlite(conn) => {
-                sqlx::query_scalar(advance!("CAST(unixepoch('subsec')*1000 AS INTEGER)"))
+        const SQLITE_ADVANCE: &str = "UPDATE content_jobs SET completed_units=$1
+            WHERE space_id=$2 AND job_id=$3 AND lease_owner=$4 AND lease_epoch=$5
+              AND import_plan_digest=$6 AND completed_units=$1-1
+              AND state='running' AND job_kind='import' AND payload_erased_by_purge=0
+              AND claim_space_epoch=(SELECT active_epoch FROM spaces WHERE space_id=$2)
+              AND total_units >= $1 AND lease_until_ms>CAST(unixepoch('subsec')*1000 AS INTEGER)
+            RETURNING lease_until_ms";
+        const PG_ADVANCE: &str = "UPDATE content_jobs SET completed_units=$1
+            WHERE space_id=$2 AND job_id=$3 AND lease_owner=$4 AND lease_epoch=$5
+              AND import_plan_digest=$6 AND completed_units=$1-1
+              AND state='running' AND job_kind='import' AND payload_erased_by_purge=0
+              AND claim_space_epoch=(SELECT active_epoch FROM spaces WHERE space_id=$2)
+              AND total_units >= $1 AND lease_until_ms>floor(extract(epoch from clock_timestamp())*1000)::BIGINT
+            RETURNING lease_until_ms";
+        let rows: Option<i64> = crate::sql_exec::on_backend_sql!(
+            tx,
+            sqlite: SQLITE_ADVANCE,
+            postgres: PG_ADVANCE,
+            |conn, sql| {
+                sqlx::query_scalar(sql)
                     .bind(ordinal)
                     .bind(self.scope.space_id.as_str())
                     .bind(self.job.as_str())
@@ -411,20 +416,7 @@ impl ImportFence {
                     .fetch_optional(&mut **conn)
                     .await
             }
-            BackendConn::Postgres(conn) => {
-                sqlx::query_scalar(advance!(
-                    "floor(extract(epoch from clock_timestamp())*1000)::BIGINT"
-                ))
-                .bind(ordinal)
-                .bind(self.scope.space_id.as_str())
-                .bind(self.job.as_str())
-                .bind(&self.owner)
-                .bind(self.epoch.get() as i64)
-                .bind(self.plan.as_bytes().as_slice())
-                .fetch_optional(&mut **conn)
-                .await
-            }
-        }
+        )
         .map_err(|err| internal_not_committed("import_progress", err.to_string()))?;
         rows.ok_or_else(|| invalid(ValidationReason::InvalidAuthority))
     }

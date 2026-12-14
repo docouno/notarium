@@ -561,24 +561,14 @@ impl CanonicalStore {
                 let sql = "SELECT delegation_msgpack FROM content_jobs
                     WHERE space_id = $1 AND job_id = $2 AND payload_erased_by_purge = 0
                       AND job_kind IN ('import', 'export')";
-                let bytes: Option<Vec<u8>> = match tx {
-                    BackendConn::Sqlite(conn) => sqlx::query_scalar(sql)
+                let bytes: Option<Vec<u8>> = crate::sql_exec::on_backend!(tx, |conn| {
+                    sqlx::query_scalar::<_, Option<Vec<u8>>>(sql)
                         .bind(scope.space_id.as_str())
                         .bind(id.as_str())
                         .fetch_optional(&mut **conn)
                         .await
-                        .map_err(|err| {
-                            internal_not_committed("sqlite_archive_job_delegation", err.to_string())
-                        })?,
-                    BackendConn::Postgres(conn) => sqlx::query_scalar(sql)
-                        .bind(scope.space_id.as_str())
-                        .bind(id.as_str())
-                        .fetch_optional(&mut **conn)
-                        .await
-                        .map_err(|err| {
-                            crate::runtime::pg_read_error("pg_archive_job_delegation", err)
-                        })?,
-                }
+                })
+                .map_err(|err| crate::runtime::pg_read_error("archive_job_delegation", err))?
                 .flatten();
                 let Some(bytes) = bytes else {
                     return Ok(None);

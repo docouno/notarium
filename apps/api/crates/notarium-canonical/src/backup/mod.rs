@@ -5,6 +5,7 @@ pub use materialize::import_postgres_spool;
 mod ownership;
 mod phase;
 mod pool;
+pub use pool::BoundedIoPool;
 mod restore;
 // A provisional upload owns its immutable part keys under a publication ID.
 // Its discard never touches the live generation included in the cut.
@@ -46,11 +47,6 @@ use sql::{
 use sqlite_worker::{
     AbortBackupWatcher, SQLITE_CUT_RETIREMENTS, SQLITE_SPACE_RETIREMENTS, SqliteBackupWorkerHandle,
     SqliteWorkerCmd, pending_retirement_at_cut,
-};
-#[cfg(test)]
-use sqlite_worker::{
-    SQLITE_CUT_HISTORIES, SQLITE_CUT_SCHEMA, open_sqlite_backup_destination,
-    warm_sqlite_backup_schema,
 };
 #[cfg(test)]
 mod retention_tests;
@@ -158,9 +154,18 @@ fn is_large_spool_column(name: &str) -> bool {
                 | "description"
                 | "payload"
                 | "thread_title"
-                | "error_message"
                 | "quarantine_reason"
+                | "last_safe_error"
+                | "rel_path"
         )
+}
+
+fn pg_spool_inline_limit(name: &str) -> usize {
+    if is_large_spool_column(name) {
+        PG_SPOOL_INLINE_BYTES
+    } else {
+        PG_SPOOL_SHORT_COL_BUDGET_BYTES
+    }
 }
 
 fn pg_spool_page_rows(table: TableSpec) -> usize {
@@ -169,11 +174,7 @@ fn pg_spool_page_rows(table: TableSpec) -> usize {
         match column.kind {
             LogicalColKind::Int => max_row_inline += 8,
             LogicalColKind::Text | LogicalColKind::Bytes => {
-                if is_large_spool_column(column.name) {
-                    max_row_inline += PG_SPOOL_INLINE_BYTES + 16;
-                } else {
-                    max_row_inline += PG_SPOOL_SHORT_COL_BUDGET_BYTES + 16;
-                }
+                max_row_inline += pg_spool_inline_limit(column.name) + 16;
             }
         }
     }

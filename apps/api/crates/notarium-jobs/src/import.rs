@@ -955,11 +955,19 @@ mod tests {
         let limits = ImportLimits::default();
         let pool = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
         let io = crate::worker::BlockingIo::Pool(&pool, &cancel);
+        let request =
+            crate::request_deadline::RequestDeadline::new(notarium_core::ports::CallBudget {
+                request: notarium_core::ids::RequestId::from_bytes([5; 16]),
+                cancellation: cancel.clone(),
+                remaining: std::time::Duration::from_secs(30),
+            })
+            .unwrap();
         let source = storage
             .stage_source(
                 &scope,
                 bytes.as_slice(),
                 limits.compressed_bytes,
+                &request,
                 io,
                 |_, _| async { Ok(()) },
             )

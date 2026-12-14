@@ -101,6 +101,9 @@ async fn get_segment(
     limit: usize,
     cancellation: &Cancellation,
 ) -> Result<S3RawResponse, PortError> {
+    if version.is_some_and(|id| id.is_empty() || id == "null") {
+        return Err(invalid(ValidationReason::InvalidAuthority));
+    }
     let response = s3_request(
         store,
         S3RawRequest {

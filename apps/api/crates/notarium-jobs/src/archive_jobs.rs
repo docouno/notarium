@@ -263,12 +263,17 @@ impl ArchiveJobs {
             .try_acquire_owned()
             .map(Arc::new)
             .map_err(|_| invalid(ValidationReason::BudgetExceeded))?;
-        let artifact = request
-            .wait(self.0.artifacts.stage_source(
+        let io_cancel = request.budget.cancellation.child();
+        let _stop_io = crate::worker::StopOnDrop(io_cancel.clone());
+        let staged = self
+            .0
+            .artifacts
+            .stage_source(
                 verified.scope(),
                 input,
                 self.0.import_limits.compressed_bytes,
-                BlockingIo::Upload(&upload, &request.budget.cancellation),
+                &request,
+                BlockingIo::Upload(&upload, &io_cancel),
                 |id, bytes| {
                     let mut verified = verified.clone();
                     let request = &request;
@@ -291,8 +296,17 @@ impl ArchiveJobs {
                             .await
                     }
                 },
-            ))
-            .await?;
+            )
+            .await;
+        let artifact = match staged {
+            Ok(artifact) => artifact,
+            Err(err) => {
+                if matches!(err, PortError::Cancelled(_)) && !caller_cancel.is_cancelled() {
+                    registration.check()?;
+                }
+                return Err(err);
+            }
+        };
         registration.check()?;
         verified.budget = request.remaining()?;
         // A revocation cancels the registration's child token. Keep waiting

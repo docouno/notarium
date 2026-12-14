@@ -822,3 +822,172 @@ fn witnesses_equal(a: &BackupWitness, b: &BackupWitness) -> bool {
         && a.histories == b.histories
         && a.canaries.len() == b.canaries.len()
 }
+
+#[cfg(test)]
+mod sqlite_sync_tests {
+    use super::*;
+    use crate::dialect::sqlite::{
+        open_rusqlite_checkpoint_connection, open_sqlite_writer_connection,
+    };
+
+    #[test]
+    fn backup_probes_skip_completed_retirements_and_private_upload_discards() {
+        for spaces in [1, 64] {
+            let db = rusqlite::Connection::open_in_memory().unwrap();
+            db.execute_batch(crate::schema::SQLITE_BASELINE_DDL)
+                .unwrap();
+            db.execute(
+                "WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i+1<?1)
+                 INSERT INTO spaces SELECT 's'||i,zeroblob(16),'root','s'||i,'s'||i,
+                    'shared','owner','active',1,0,0,'{}',0,0 FROM n",
+                [spaces],
+            )
+            .unwrap();
+            db.execute(
+                "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<100000)
+                 INSERT INTO blob_retirements SELECT 's'||(i%?1),'ret_'||i,zeroblob(16),
+                    1,'gc',NULL,'completed',0,1 FROM n",
+                [spaces],
+            )
+            .unwrap();
+            if spaces > 1 {
+                db.execute_batch(
+                    "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<10000)
+                     INSERT INTO blob_retirements SELECT 's0','pub_'||i,zeroblob(16),
+                        1,'gc',NULL,'pending',0,NULL FROM n",
+                )
+                .unwrap();
+            }
+            for analyzed in [false, true] {
+                if analyzed {
+                    db.execute_batch("ANALYZE").unwrap();
+                }
+                let check = |pending| {
+                    for (sql, space, expected) in [
+                        (SQLITE_CUT_RETIREMENTS, None, pending),
+                        (SQLITE_SPACE_RETIREMENTS, Some("s0"), pending),
+                        (SQLITE_SPACE_RETIREMENTS, Some("s1"), false),
+                    ] {
+                        let mut probe = db.prepare(sql).unwrap();
+                        let found: bool = probe
+                            .query_row(rusqlite::params_from_iter(space), |row| row.get(0))
+                            .unwrap();
+                        assert_eq!(found, expected);
+                        let steps = probe.get_status(rusqlite::StatementStatus::VmStep);
+                        assert!(
+                            steps < 100,
+                            "{steps} steps for {space:?}, {spaces} Spaces, analyzed={analyzed}"
+                        );
+                    }
+                };
+                check(false);
+                for (id, reason) in [("ret_live", "gc"), ("pub_purge", "purge")] {
+                    db.execute(
+                        "INSERT INTO blob_retirements VALUES
+                         ('s0',?1,zeroblob(16),1,?2,NULL,'pending',0,NULL)",
+                        [id, reason],
+                    )
+                    .unwrap();
+                    check(true);
+                    db.execute(
+                        "DELETE FROM blob_retirements WHERE space_id='s0' AND retirement_id=?1",
+                        [id],
+                    )
+                    .unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn schema_warm_returns_while_an_exclusive_writer_owns_the_file() {
+        let root =
+            std::env::temp_dir().join(crate::codec::new_prefixed_hex_id("schema-warm-").unwrap());
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("main.sqlite");
+        let writer = rusqlite::Connection::open(&path).unwrap();
+        writer
+            .execute_batch(
+                "PRAGMA journal_mode=WAL; CREATE TABLE data(v INTEGER);
+             PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE; INSERT INTO data VALUES(1);",
+            )
+            .unwrap();
+
+        let reader = rusqlite::Connection::open_with_flags(
+            &path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        reader.busy_timeout(Duration::ZERO).unwrap();
+        let blocked = reader
+            .query_row("SELECT 1 FROM main.sqlite_schema LIMIT 1", [], |_| Ok(()))
+            .unwrap_err();
+        assert_eq!(
+            blocked.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::DatabaseBusy)
+        );
+        let initial_timeout_ms = 30_000_u32;
+        reader
+            .busy_timeout(Duration::from_millis(initial_timeout_ms.into()))
+            .unwrap();
+
+        let (started, start) = mpsc::sync_channel(0);
+        let (finished, finish) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            started.send(()).unwrap();
+            let result = warm_sqlite_backup_schema(
+                &reader,
+                &[
+                    SQLITE_CUT_SCHEMA,
+                    SQLITE_CUT_HISTORIES,
+                    SQLITE_CUT_RETIREMENTS,
+                ],
+            );
+            let restored: u32 = reader
+                .pragma_query_value(None, "busy_timeout", |row| row.get(0))
+                .unwrap();
+            finished
+                .send((result, restored, reader.is_autocommit()))
+                .unwrap();
+        });
+        start.recv().unwrap();
+        let observed = finish.recv_timeout(Duration::from_secs(3));
+        // An unguarded schema read may still be waiting. Release its writer before joining.
+        drop(writer);
+        let joined = worker.join();
+        std::fs::remove_dir_all(root).unwrap();
+        joined.unwrap();
+        let (result, timeout_ms, autocommit) = observed.expect("schema warm waited for the writer");
+        result.unwrap();
+        assert_eq!(timeout_ms, initial_timeout_ms);
+        assert!(autocommit);
+    }
+
+    #[tokio::test]
+    async fn disk_writers_and_checkpoint_request_full_hardware_sync() {
+        let root = std::env::temp_dir().join(format!(
+            "notarium-sync-{}",
+            hex::encode(crate::codec::csprng_16().unwrap())
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("main.sqlite");
+        let mut sql = open_sqlite_writer_connection(&path).await.unwrap();
+        const FLAGS: &str =
+            "SELECT synchronous, fullfsync FROM pragma_synchronous, pragma_fullfsync";
+        let flags: (i64, i64) = sqlx::query_as(FLAGS).fetch_one(&mut sql).await.unwrap();
+        assert_eq!(flags, (2, 1));
+        let target = root.join("backup.sqlite");
+        std::fs::File::create(&target).unwrap();
+        for conn in [
+            open_rusqlite_checkpoint_connection(&path).unwrap(),
+            open_sqlite_backup_destination(&target).unwrap(),
+        ] {
+            let flags: (i64, i64) = conn
+                .query_row(FLAGS, [], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap();
+            assert_eq!(flags, (2, 1));
+        }
+        sqlx::Connection::close(sql).await.unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}

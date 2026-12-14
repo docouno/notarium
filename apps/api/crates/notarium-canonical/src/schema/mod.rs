@@ -305,7 +305,7 @@ pub async fn bootstrap_postgres_schema(
     let schema_name = crate::config::validate_pg_schema_name(schema_name)?;
     let expected_checksum = manifest_checksum();
 
-    sqlx::query("BEGIN")
+    sqlx::query("BEGIN ISOLATION LEVEL READ COMMITTED")
         .execute(&mut *conn)
         .await
         .map_err(|err| internal_not_committed("pg_bootstrap_begin", err.to_string()))?;
@@ -852,65 +852,104 @@ pub async fn verify_postgres_catalog(
         }
     }
 
-    const EXPECTED_PG_TRIGGERS: &[(&str, &str, &str, &str)] = &[
+    #[derive(sqlx::FromRow)]
+    struct PgTriggerRow {
+        relname: String,
+        tgname: String,
+        func_schema: String,
+        proname: String,
+        tgenabled: String,
+        tgnargs: i16,
+        lanname: String,
+        prosecdef: bool,
+        proconfig: Option<Vec<String>>,
+        prosrc: String,
+        tgdef: String,
+        quoted_schema: String,
+    }
+
+    const EXPECTED_PG_TRIGGERS: &[(&str, &str, &str, &str, Option<&str>)] = &[
         (
             "chat_entries",
             "archive_privacy_chat_entries",
             "notarium_bump_archive_privacy",
-            "AFTER UPDATE OF kind, checkpoint_stale, ext_space_tainted ON ",
+            "AFTER UPDATE OF kind, checkpoint_stale, ext_space_tainted",
+            Some(
+                "(((old.kind <> 'redacted'::text) AND (new.kind = 'redacted'::text)) OR ((old.checkpoint_stale = 0) AND (new.checkpoint_stale <> 0)) OR ((old.ext_space_tainted = 0) AND (new.ext_space_tainted <> 0)))",
+            ),
         ),
         (
             "chat_threads",
             "archive_cut_chat_threads",
             "notarium_archive_copy_chat_threads",
-            "BEFORE DELETE OR UPDATE OF owner_id, kind, title, project_folder_id, ext_space_tainted_mask, head_leaf_seq, next_entry_seq ON ",
+            "BEFORE DELETE OR UPDATE OF owner_id, kind, title, project_folder_id, ext_space_tainted_mask, head_leaf_seq, next_entry_seq",
+            None,
         ),
         (
             "chat_threads",
             "archive_privacy_chat_threads",
             "notarium_bump_archive_privacy",
-            "AFTER UPDATE OF ext_space_tainted_mask, project_folder_id, kind, owner_id ON ",
+            "AFTER UPDATE OF ext_space_tainted_mask, project_folder_id, kind, owner_id",
+            Some(
+                "((old.ext_space_tainted_mask <> new.ext_space_tainted_mask) OR (old.kind <> new.kind) OR (old.owner_id <> new.owner_id) OR (COALESCE(old.project_folder_id, ''::text) <> COALESCE(new.project_folder_id, ''::text)))",
+            ),
         ),
         (
             "folder_heads",
             "archive_cut_folder_heads",
             "notarium_archive_copy_folder_heads",
-            "BEFORE DELETE OR UPDATE OF parent_folder_id, is_root, slug, lifecycle_state ON ",
+            "BEFORE DELETE OR UPDATE OF parent_folder_id, is_root, slug, lifecycle_state",
+            None,
         ),
         (
             "folder_heads",
             "archive_privacy_folder_heads",
             "notarium_bump_archive_privacy",
-            "AFTER UPDATE OF lifecycle_state ON ",
+            "AFTER UPDATE OF lifecycle_state",
+            Some(
+                "((old.lifecycle_state = 'active'::text) AND (new.lifecycle_state <> 'active'::text))",
+            ),
         ),
         (
             "note_heads",
             "archive_cut_note_heads",
             "notarium_archive_copy_note_heads",
-            "BEFORE DELETE OR UPDATE OF parent_folder_id, slug, doc_class, content_blake3, lifecycle_state ON ",
+            "BEFORE DELETE OR UPDATE OF parent_folder_id, slug, doc_class, content_blake3, lifecycle_state",
+            None,
         ),
         (
             "note_heads",
             "archive_privacy_note_heads",
             "notarium_bump_archive_privacy",
-            "AFTER UPDATE OF lifecycle_state, doc_class, visibility_mask ON ",
+            "AFTER UPDATE OF lifecycle_state, doc_class, visibility_mask",
+            Some(
+                "(((old.lifecycle_state <> 'purged'::text) AND (new.lifecycle_state = 'purged'::text)) OR ((old.lifecycle_state = 'active'::text) AND ((new.lifecycle_state <> 'active'::text) OR (old.doc_class <> new.doc_class) OR (old.visibility_mask <> new.visibility_mask))))",
+            ),
         ),
         (
             "spaces",
             "archive_privacy_spaces",
             "notarium_bump_archive_privacy",
-            "AFTER UPDATE OF lifecycle_state, history_incarnation ON ",
+            "AFTER UPDATE OF lifecycle_state, history_incarnation",
+            Some(
+                "(((old.lifecycle_state = 'active'::text) AND (new.lifecycle_state <> 'active'::text)) OR (old.history_incarnation <> new.history_incarnation))",
+            ),
         ),
     ];
     let expected_fn_bodies = expected_postgres_trigger_functions();
-    let trigger_rows: Vec<(String, String, String, String, String, String)> = sqlx::query_as(
-        "SELECT c.relname, t.tgname, p.proname, t.tgenabled::text, p.prosrc, pg_catalog.pg_get_triggerdef(t.oid)
+    let trigger_rows: Vec<PgTriggerRow> = sqlx::query_as(
+        "SELECT c.relname, t.tgname, pn.nspname AS func_schema, p.proname,
+                t.tgenabled::text AS tgenabled, t.tgnargs, l.lanname,
+                p.prosecdef, p.proconfig, p.prosrc,
+                pg_catalog.pg_get_triggerdef(t.oid) AS tgdef,
+                pg_catalog.quote_ident($1) AS quoted_schema
          FROM pg_catalog.pg_trigger t
          JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid
          JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
          JOIN pg_catalog.pg_proc p ON p.oid = t.tgfoid
          JOIN pg_catalog.pg_namespace pn ON pn.oid = p.pronamespace
-         WHERE n.nspname = $1 AND pn.nspname = $1 AND NOT t.tgisinternal
+         JOIN pg_catalog.pg_language l ON l.oid = p.prolang
+         WHERE n.nspname = $1 AND NOT t.tgisinternal
          ORDER BY c.relname, t.tgname",
     )
     .bind(schema_name)
@@ -927,23 +966,44 @@ pub async fn verify_postgres_catalog(
             ),
         ));
     }
-    for ((table, trigger, func, enabled, prosrc, tgdef), (exp_t, exp_tg, exp_fn, exp_clause)) in
+    for (row, (exp_t, exp_tg, exp_fn, exp_events, exp_when)) in
         trigger_rows.iter().zip(EXPECTED_PG_TRIGGERS.iter())
     {
         let body_matches = expected_fn_bodies
-            .get(exp_fn.to_owned())
-            .is_some_and(|expected| prosrc.trim() == expected.as_str());
-        if table != exp_t
-            || trigger != exp_tg
-            || func != exp_fn
-            || enabled != "O"
+            .get(*exp_fn)
+            .is_some_and(|expected| row.prosrc.trim() == expected.as_str());
+        let expected_search_path = format!("search_path={}", row.quoted_schema);
+        let config_matches = row
+            .proconfig
+            .as_deref()
+            .is_some_and(|cfg| cfg == [expected_search_path.as_str()]);
+        let when_fragment = exp_when.map_or_else(String::new, |cond| format!("WHEN ({cond}) "));
+        let qualified_table = format!("{}.{exp_t}", row.quoted_schema);
+        let qualified_fn = format!("{}.{exp_fn}", row.quoted_schema);
+        let def_matches = [*exp_fn, qualified_fn.as_str()].iter().any(|fn_ref| {
+            let expected_def = format!(
+                "CREATE TRIGGER {exp_tg} {exp_events} ON {qualified_table} FOR EACH ROW {when_fragment}EXECUTE FUNCTION {fn_ref}()"
+            );
+            row.tgdef == expected_def
+        });
+        if row.relname != *exp_t
+            || row.tgname != *exp_tg
+            || row.func_schema != schema_name
+            || row.proname != *exp_fn
+            || row.tgenabled != "O"
+            || row.tgnargs != 0
+            || row.lanname != "plpgsql"
+            || row.prosecdef
+            || !config_matches
             || !body_matches
-            || !tgdef.contains(exp_clause)
-            || !tgdef.contains(" FOR EACH ROW ")
+            || !def_matches
         {
             return Err(internal_not_committed(
                 "pg_trigger_mismatch",
-                format!("trigger {table}.{trigger} does not match canonical baseline DDL: {tgdef}"),
+                format!(
+                    "trigger {}.{} does not match canonical baseline DDL: {}",
+                    row.relname, row.tgname, row.tgdef
+                ),
             ));
         }
     }

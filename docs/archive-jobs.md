@@ -291,7 +291,7 @@ retries the recorded deletion with backoff.
   consumed and cancelled inputs. A message added by consuming an input
   must have exactly one matching consumed row. An entry without a new
   branch scope inherits its parent's anchor. A new Keeper run can reset it.
-  Backup, live verification and recovery use the captured body format
+  Archive verification, live verification and recovery use the captured body format
   when checking the CAS bytes. They buffer at most one chat body at a time
   (up to 256 KiB). A PostgreSQL spool with chat bodies uses two bits per
   CAS record (up to 5,000,000 bytes) to track the required checks.

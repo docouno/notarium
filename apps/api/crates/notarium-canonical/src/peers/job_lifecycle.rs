@@ -1,5 +1,6 @@
 use super::*;
 
+#[cfg(any(test, feature = "test-support"))]
 impl CanonicalStore {
     /// Returns the joined `EXPLAIN QUERY PLAN` (SQLite) or `EXPLAIN (COSTS OFF)`
     /// (PostgreSQL, with `SET LOCAL enable_seqscan = off`) output for the exact
@@ -249,7 +250,6 @@ impl CanonicalStore {
     /// Explains the production `collab_sessions` recovery/takeover SQL constants on
     /// SQLite (all 4 queries) or PostgreSQL (all 3 dual-DB queries) so tests assert
     /// `idx_collab_sessions_unclosed` usage against the real SQL strings.
-    #[cfg(any(test, feature = "test-support"))]
     pub async fn explain_collab_unclosed_plans_for_test(
         &self,
         space_id: &SpaceId,
@@ -402,51 +402,44 @@ async fn next_claimable_job(
     let epoch = active_epoch.get() as i64;
     let mut after = (0_i64, String::new());
     loop {
-        macro_rules! head {
-            ($conn:expr, $sqlite:expr) => {
-                sqlx::query_as::<_, (String, i64)>(candidate_sql(class, $sqlite, lock))
-                    .bind(scope.space_id.as_str())
-                    .bind(now)
-                    .bind(after.0)
-                    .bind(&after.1)
-                    .bind(epoch)
-                    .fetch_optional(&mut **$conn)
-                    .await
-            };
-        }
         let head = if class.is_none() && after.0 == 0 {
             // Keep the generic adaptive FIFO path for backlog recovery.
             // A lease from another Space epoch can also be reclaimed before its deadline.
             let ordinary = select_claim_next_job_tx(tx, &scope.space_id, now, !lock).await?;
-            let stale = match tx {
-                BackendConn::Sqlite(conn) => {
-                    sqlx::query_as(job_queue::stale_epoch_sql(true))
+            let stale: Option<(String, i64)> = crate::sql_exec::on_backend_sql!(
+                tx,
+                sqlite: job_queue::stale_epoch_sql(true),
+                postgres: job_queue::stale_epoch_sql(false),
+                |conn, sql| {
+                    sqlx::query_as(sql)
                         .bind(scope.space_id.as_str())
                         .bind(epoch)
                         .fetch_optional(&mut **conn)
                         .await
                 }
-                BackendConn::Postgres(conn) => {
-                    sqlx::query_as(job_queue::stale_epoch_sql(false))
-                        .bind(scope.space_id.as_str())
-                        .bind(epoch)
-                        .fetch_optional(&mut **conn)
-                        .await
-                }
-            }
+            )
             .map_err(|err| crate::runtime::pg_read_error("job_epoch_probe", err))?;
             [ordinary, stale]
                 .into_iter()
                 .flatten()
                 .min_by(|(ja, sa), (jb, sb)| sa.cmp(sb).then_with(|| ja.cmp(jb)))
         } else {
-            match tx {
-                BackendConn::Sqlite(conn) => head!(conn, true).map_err(|e| {
-                    internal_not_committed("sqlite_select_claim_job", e.to_string())
-                })?,
-                BackendConn::Postgres(conn) => head!(conn, false)
-                    .map_err(|e| crate::runtime::pg_read_error("pg_select_claim_job", e))?,
-            }
+            crate::sql_exec::on_backend_sql!(
+                tx,
+                sqlite: candidate_sql(class, true, lock),
+                postgres: candidate_sql(class, false, lock),
+                |conn, sql| {
+                    sqlx::query_as::<_, (String, i64)>(sql)
+                        .bind(scope.space_id.as_str())
+                        .bind(now)
+                        .bind(after.0)
+                        .bind(&after.1)
+                        .bind(epoch)
+                        .fetch_optional(&mut **conn)
+                        .await
+                }
+            )
+            .map_err(|err| crate::runtime::pg_read_error("select_claim_job", err))?
         };
         let Some((id, seq)) = head else {
             return Ok(None);

@@ -156,6 +156,10 @@ async fn postgres_archive_registration_reads_committed_under_repeatable_read_def
     let Observer::Postgres(observer) = &mut fixture.observer else {
         unreachable!()
     };
+    let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *observer)
+        .await
+        .unwrap();
     sqlx::query("SELECT pg_advisory_lock($1)")
         .bind(0x4e54_4354_524c_i64)
         .execute(&mut *observer)
@@ -169,7 +173,23 @@ async fn postgres_archive_registration_reads_committed_under_repeatable_read_def
                 .await
         }
     });
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let blocked: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)))",
+            )
+            .bind(blocker_pid)
+            .fetch_one(&mut *observer)
+            .await
+            .unwrap();
+            if blocked {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("register_archive_readers must block on the advisory fence before revoking");
     sqlx::query("UPDATE v1_control.sessions SET revoked_at = 1")
         .execute(&mut *observer)
         .await

@@ -29,7 +29,7 @@ async fn run_spool_parser<T: Send + 'static>(
             .await
             .expect("source worker limit is never closed");
         let worker_cancel = cancellation.clone();
-        let result = pool::spawn_io("read_archive_source", move || {
+        let result = pool::spawn_stream_io("read_archive_source", move || {
             let _permit = permit;
             if worker_cancel.is_cancelled() {
                 Err(cancelled())

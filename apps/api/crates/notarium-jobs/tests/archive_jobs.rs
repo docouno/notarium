@@ -3278,9 +3278,10 @@ async fn resumed_import_skips_source_zip_materialization_when_plan_is_pinned() {
         .unwrap()
         .value;
 
-    // Deterministically halt the writer immediately after the 2nd durable
-    // archive commit (1 = install_import_plan, 2 = apply_import_folder), so the
-    // first worker stops mid-import with a pinned plan and 40 unapplied notes.
+    // Deterministically halt the writer after 2 batched archive commits
+    // (`apply_import_folder` plus the first `apply_import_notes` batch;
+    // `install_import_plan` is standalone and already durable), so the first
+    // worker stops mid-import with a pinned plan and unapplied notes remaining.
     let gate = Arc::new(notarium_canonical::writer::ArchiveAckGate::new(2));
     let faults = store.writer_faults().unwrap();
     *faults.archive_ack.lock().await = Some(gate.clone());

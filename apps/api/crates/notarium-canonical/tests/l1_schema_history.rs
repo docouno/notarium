@@ -2879,3 +2879,88 @@ async fn sqlite_space_projects_budget_preserves_the_public_proof() {
 
     runtime.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn postgres_catalog_rejects_tampered_triggers_and_function_attributes() {
+    let fixtures = StorageTestFixtures::load_required();
+    let schema = fixtures.fresh_pg_schema();
+    let cfg = fixtures
+        .open_pg_s3_config(sample_installation_id(54), &schema)
+        .await;
+    let (_, runtime) = CanonicalRuntime::open(cfg.clone()).await.unwrap();
+    runtime.shutdown().await.unwrap();
+
+    let mut admin = fixtures.open_raw_pg().await;
+    let rogue_fn = format!("rogue_trigger_fn_{schema}");
+    let cases: &[(&str, String, String)] = &[
+        (
+            "cross-schema rogue trigger",
+            format!(
+                "CREATE FUNCTION public.\"{rogue_fn}\"() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END; $$;
+                 CREATE TRIGGER rogue_cross_schema AFTER INSERT ON \"{schema}\".note_heads
+                 FOR EACH ROW EXECUTE FUNCTION public.\"{rogue_fn}\"();"
+            ),
+            format!(
+                "DROP TRIGGER rogue_cross_schema ON \"{schema}\".note_heads;
+                 DROP FUNCTION public.\"{rogue_fn}\"();"
+            ),
+        ),
+        (
+            "disabled WHEN (false) clause",
+            format!(
+                "CREATE OR REPLACE TRIGGER archive_privacy_folder_heads
+                 AFTER UPDATE OF lifecycle_state ON \"{schema}\".folder_heads
+                 FOR EACH ROW WHEN (false)
+                 EXECUTE FUNCTION \"{schema}\".notarium_bump_archive_privacy();"
+            ),
+            format!(
+                "CREATE OR REPLACE TRIGGER archive_privacy_folder_heads
+                 AFTER UPDATE OF lifecycle_state ON \"{schema}\".folder_heads
+                 FOR EACH ROW WHEN (OLD.lifecycle_state = 'active' AND NEW.lifecycle_state <> 'active')
+                 EXECUTE FUNCTION \"{schema}\".notarium_bump_archive_privacy();"
+            ),
+        ),
+        (
+            "RESET search_path on trigger function",
+            format!("ALTER FUNCTION \"{schema}\".notarium_bump_archive_privacy() RESET search_path"),
+            format!(
+                "ALTER FUNCTION \"{schema}\".notarium_bump_archive_privacy() SET search_path = \"{schema}\""
+            ),
+        ),
+        (
+            "SECURITY DEFINER on trigger function",
+            format!("ALTER FUNCTION \"{schema}\".notarium_bump_archive_privacy() SECURITY DEFINER"),
+            format!("ALTER FUNCTION \"{schema}\".notarium_bump_archive_privacy() SECURITY INVOKER"),
+        ),
+        (
+            "DISABLE TRIGGER",
+            format!(
+                "ALTER TABLE \"{schema}\".folder_heads DISABLE TRIGGER archive_privacy_folder_heads"
+            ),
+            format!(
+                "ALTER TABLE \"{schema}\".folder_heads ENABLE TRIGGER archive_privacy_folder_heads"
+            ),
+        ),
+    ];
+
+    for (label, tamper_sql, restore_sql) in cases {
+        sqlx::raw_sql(sqlx::AssertSqlSafe(tamper_sql.clone()))
+            .execute(&mut admin)
+            .await
+            .unwrap();
+        let rejected = CanonicalRuntime::open(cfg.clone()).await;
+        assert!(
+            rejected.is_err(),
+            "verify_postgres_catalog must reject {label}"
+        );
+        sqlx::raw_sql(sqlx::AssertSqlSafe(restore_sql.clone()))
+            .execute(&mut admin)
+            .await
+            .unwrap();
+    }
+
+    // Confirm catalog re-opens cleanly once restored.
+    let (_, runtime) = CanonicalRuntime::open(cfg).await.unwrap();
+    runtime.shutdown().await.unwrap();
+    fixtures.drop_pg_schema(&schema).await;
+}

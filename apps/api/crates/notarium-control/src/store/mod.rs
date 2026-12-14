@@ -43,16 +43,21 @@ pub fn sqlite_target_ddl() -> impl Iterator<Item = &'static str> {
     sqlite_migrations().map(|migration| migration.sql.as_ref())
 }
 
-/// Verify that the SQLite snapshot can reopen with this store's pinned migrator.
-pub fn sqlite_migrations_applied(snapshot: &rusqlite::Connection) -> Result<bool, PortError> {
-    use rusqlite::{ErrorCode, types::ValueRef};
-
-    let map_err = |error: rusqlite::Error| match error.sqlite_error_code() {
+/// Classify SQLite errors from an offline snapshot reader so budget and
+/// cancellation limits surface as `BudgetExceeded` instead of archive corruption.
+pub(super) fn sqlite_snapshot_error(error: rusqlite::Error) -> PortError {
+    use rusqlite::ErrorCode;
+    match error.sqlite_error_code() {
         Some(ErrorCode::OutOfMemory | ErrorCode::TooBig | ErrorCode::OperationInterrupted) => {
             invalid(ValidationReason::BudgetExceeded)
         }
         _ => invalid(ValidationReason::InvalidArchive),
-    };
+    }
+}
+
+/// Verify that the SQLite snapshot can reopen with this store's pinned migrator.
+pub fn sqlite_migrations_applied(snapshot: &rusqlite::Connection) -> Result<bool, PortError> {
+    use rusqlite::types::ValueRef;
 
     // The catalog stores the pinned SQLx SQLite driver's table definition.
     const LEDGER: &str = "CREATE TABLE _sqlx_migrations (
@@ -69,26 +74,26 @@ pub fn sqlite_migrations_applied(snapshot: &rusqlite::Connection) -> Result<bool
             [LEDGER],
             |row| row.get(0),
         )
-        .map_err(map_err)?;
+        .map_err(sqlite_snapshot_error)?;
     if !expected_table {
         return Ok(false);
     }
     let mut query = snapshot
         .prepare("SELECT version,success,checksum FROM _sqlx_migrations ORDER BY version")
-        .map_err(map_err)?;
-    let mut rows = query.query([]).map_err(map_err)?;
+        .map_err(sqlite_snapshot_error)?;
+    let mut rows = query.query([]).map_err(sqlite_snapshot_error)?;
     for migration in sqlite_migrations() {
-        let Some(row) = rows.next().map_err(map_err)? else {
+        let Some(row) = rows.next().map_err(sqlite_snapshot_error)? else {
             return Ok(false);
         };
-        if row.get_ref(0).map_err(map_err)? != ValueRef::Integer(migration.version)
-            || row.get_ref(1).map_err(map_err)? != ValueRef::Integer(1)
-            || row.get_ref(2).map_err(map_err)? != ValueRef::Blob(&migration.checksum)
+        if row.get_ref(0).map_err(sqlite_snapshot_error)? != ValueRef::Integer(migration.version)
+            || row.get_ref(1).map_err(sqlite_snapshot_error)? != ValueRef::Integer(1)
+            || row.get_ref(2).map_err(sqlite_snapshot_error)? != ValueRef::Blob(&migration.checksum)
         {
             return Ok(false);
         }
     }
-    Ok(rows.next().map_err(map_err)?.is_none())
+    Ok(rows.next().map_err(sqlite_snapshot_error)?.is_none())
 }
 
 /// Compare the installed Cloud ledger with the pinned migrator without running it.

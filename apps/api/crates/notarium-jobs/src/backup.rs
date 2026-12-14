@@ -967,7 +967,7 @@ fn scan_backup_cas_references(
                 std::collections::HashMap::new();
             let mut pg_blob_refs_overflow = false;
             scan_postgres_spool_v1_with_checkpoints(
-                std::io::BufReader::with_capacity(128 * 1024, File::open(path).map_err(io_error)?),
+                File::open(path).map_err(io_error)?,
                 bytes,
                 options.max_archive_bytes,
                 options.max_pg_row_bytes,
@@ -1277,15 +1277,21 @@ fn verify_pg_blob_refs_partitioned(
         let mut refs_map: std::collections::HashMap<blake3::Hash, i64> =
             std::collections::HashMap::new();
         let mut full = false;
-        scan_postgres_spool_v1_with_checkpoints(
-            std::io::BufReader::with_capacity(128 * 1024, File::open(path).map_err(io_error)?),
+        let stopped_early = std::cell::Cell::new(false);
+        let mut seen_blob_refs = false;
+        let scan_result = scan_postgres_spool_v1_with_checkpoints(
+            File::open(path).map_err(io_error)?,
             bytes,
             options.max_archive_bytes,
             options.max_pg_row_bytes,
             |table, row| {
                 check_cancelled(cancellation)?;
-                if full {
-                    return Ok(());
+                if seen_blob_refs && table.name != "blob_references" {
+                    stopped_early.set(true);
+                    return Err(codec::cancelled_not_committed(
+                        "pg_blob_refs_partition_done",
+                        "partition scan finished blob_references",
+                    ));
                 }
                 match (table.name, row) {
                     (
@@ -1311,13 +1317,19 @@ fn verify_pg_blob_refs_partitioned(
                         }
                         if refs_map.len() >= max_keys {
                             full = true;
-                            return Ok(());
+                            stopped_early.set(true);
+                            refs_map.clear();
+                            return Err(codec::cancelled_not_committed(
+                                "pg_blob_refs_partition_split",
+                                "partition full; splitting",
+                            ));
                         }
                         if refs_map.insert(key, *refs).is_some() {
                             return Err(invalid(ValidationReason::InvalidArchive));
                         }
                     }
                     ("blob_references", [Text(space), _, _, _, _, Bytes(digest), ..]) => {
+                        seen_blob_refs = true;
                         let key = blob_ref_key(space, digest);
                         let key_prefix = u16::from_be_bytes([key.as_bytes()[0], key.as_bytes()[1]])
                             >> (16 - bits);
@@ -1336,8 +1348,23 @@ fn verify_pg_blob_refs_partitioned(
                 }
                 Ok(())
             },
-            |_, _| check_cancelled(cancellation),
-        )?;
+            |_, _| {
+                check_cancelled(cancellation)?;
+                // Checkpoints follow all SQL tables; pass 1 already verified
+                // full spool framing and BLAKE3 trailer.
+                stopped_early.set(true);
+                Err(codec::cancelled_not_committed(
+                    "pg_blob_refs_partition_done",
+                    "partition scan reached checkpoints",
+                ))
+            },
+        );
+        match scan_result {
+            Ok(_) => {}
+            Err(PortError::Cancelled(_)) if stopped_early.get() && !cancellation.is_cancelled() => {
+            }
+            Err(err) => return Err(err),
+        }
         if full {
             if bits >= 16 {
                 return Err(invalid(ValidationReason::BudgetExceeded));

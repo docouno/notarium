@@ -1317,6 +1317,12 @@ fn check_index_and_data(
     if index.count > options.max_index_records {
         return Err(invalid(ValidationReason::BudgetExceeded));
     }
+    const MAX_BUFFERED_FRAME_BYTES: u64 = 4 * 1024 * 1024;
+    let mut data_reader = BufReader::with_capacity(128 * 1024, index.data.clone());
+    data_reader.seek(SeekFrom::Start(0)).map_err(io_error)?;
+    let mut dctx = zstd::stream::raw::Decoder::new().map_err(io_error)?;
+    let mut out_scratch = vec![0_u8; 64 * 1024];
+    let mut frame_buf = Vec::new();
     let mut offset = 0_u64;
     let mut total_raw = 0_u64;
     let mut previous = None;
@@ -1341,11 +1347,26 @@ fn check_index_and_data(
             .checked_add(record.raw)
             .filter(|size| *size <= crate::backup_format::raw_cas_limit(options.max_archive_bytes))
             .ok_or_else(|| invalid(ValidationReason::BudgetExceeded))?;
-        let slice = index
-            .data
-            .view(record.offset, record.compressed)
-            .map_err(io_error)?;
-        verify_frame(slice, &record, ChatCheck::Skip, &budget.cancellation)?;
+        if record.compressed <= MAX_BUFFERED_FRAME_BYTES {
+            frame_buf.resize(record.compressed as usize, 0);
+            data_reader.read_exact(&mut frame_buf).map_err(io_error)?;
+            verify_frame_slice(
+                &mut dctx,
+                &mut out_scratch,
+                &frame_buf,
+                &record,
+                &budget.cancellation,
+            )?;
+        } else {
+            let slice = index
+                .data
+                .view(record.offset, record.compressed)
+                .map_err(io_error)?;
+            verify_frame(slice, &record, ChatCheck::Skip, &budget.cancellation)?;
+            data_reader
+                .seek(SeekFrom::Start(offset + record.compressed))
+                .map_err(io_error)?;
+        }
         offset += record.compressed;
         previous = Some(key);
     }

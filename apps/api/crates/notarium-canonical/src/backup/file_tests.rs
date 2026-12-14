@@ -515,3 +515,39 @@ fn temporary_spool_close_completes_with_occupied_blocking_pool() {
         fixtures.drop_pg_schema(&schema).await;
     });
 }
+
+#[tokio::test]
+async fn sqlite_prepare_spawn_failure_returns_error_without_panicking() {
+    let root = TempDataRoot::new("prepare-spawn-fail");
+    let data_root = root.data_root();
+    let (store, runtime) = CanonicalRuntime::open(CanonicalConfig::local_default(
+        sample_installation_id(0x77),
+        data_root.clone(),
+    ))
+    .await
+    .unwrap();
+    let dir = root.path().join("spool-spawn-fail");
+    store.set_backup_spool_dir(dir.clone());
+    // Unlink the underlying canonical.sqlite file so SqliteBackupWorkerHandle::spawn
+    // fails cleanly instead of panicking on a double-polled init_rx oneshot.
+    fs::remove_file(data_root.canonical()).unwrap();
+
+    let err = store
+        .prepare(
+            maintenance_ctx(ServicePurpose::Backup),
+            BackupId::from_bytes([0x77; 16]),
+            store.default_backup_budget(),
+        )
+        .await
+        .err()
+        .expect("prepare must fail when canonical.sqlite is missing");
+    assert!(
+        matches!(err, PortError::Internal(_)),
+        "expected clean Internal error from sqlite worker spawn failure, got {err:?}"
+    );
+    assert!(
+        fs::read_dir(&dir).unwrap().next().is_none(),
+        "failed prepare must clean up its .pending/.tmp files"
+    );
+    runtime.shutdown().await.unwrap();
+}

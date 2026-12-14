@@ -193,27 +193,32 @@ async fn load_hold_spaces(
                        FROM spaces ORDER BY space_id LIMIT $1";
     const PG_ALL: &str = "SELECT space_id, history_incarnation, last_seq
                           FROM spaces ORDER BY space_id LIMIT $1 FOR UPDATE";
+    const ONE: &str = include_str!("hold_space.sql");
+    const PG_ONE: &str = concat!(include_str!("hold_space.sql"), " FOR UPDATE");
     let limit = MAX_BACKUP_SPACES as i64 + 1;
-    match tx {
-        BackendConn::Sqlite(conn) => {
-            let query = match scope {
-                Some(scope) => {
-                    sqlx::query_as(include_str!("hold_space.sql")).bind(scope.space_id.as_str())
-                }
-                None => sqlx::query_as(ALL).bind(limit),
-            };
-            query.fetch_all(&mut **conn).await
-        }
-        BackendConn::Postgres(conn) => {
-            let query = match scope {
-                Some(scope) => {
-                    sqlx::query_as(concat!(include_str!("hold_space.sql"), " FOR UPDATE"))
-                        .bind(scope.space_id.as_str())
-                }
-                None => sqlx::query_as(PG_ALL).bind(limit),
-            };
-            query.fetch_all(&mut **conn).await
-        }
+    match scope {
+        Some(scope) => crate::sql_exec::on_backend_sql!(
+            tx,
+            sqlite: ONE,
+            postgres: PG_ONE,
+            |conn, sql| {
+                sqlx::query_as(sql)
+                    .bind(scope.space_id.as_str())
+                    .fetch_all(&mut **conn)
+                    .await
+            }
+        ),
+        None => crate::sql_exec::on_backend_sql!(
+            tx,
+            sqlite: ALL,
+            postgres: PG_ALL,
+            |conn, sql| {
+                sqlx::query_as(sql)
+                    .bind(limit)
+                    .fetch_all(&mut **conn)
+                    .await
+            }
+        ),
     }
     .map_err(|err| internal_not_committed("backup_hold_spaces", err.to_string()))
 }
@@ -733,172 +738,8 @@ pub(super) async fn load_restored_room_fences(
 }
 
 #[cfg(test)]
-mod witness_tests {
+mod hold_sql_tests {
     use super::*;
-    use notarium_core::ids::SpaceSeq;
-
-    fn spool_with_witness(wire: &[u8], include_clear: bool) -> Vec<u8> {
-        let mut spool = POSTGRES_SPOOL_V1_MAGIC.to_vec();
-        spool.extend_from_slice(&CANONICAL_SCHEMA_VERSION.to_be_bytes());
-        spool.extend_from_slice(manifest_checksum().as_bytes());
-        spool.extend_from_slice(&(wire.len() as u32).to_be_bytes());
-        spool.extend_from_slice(wire);
-        spool.extend_from_slice(&(CANONICAL_TABLES.len() as u32).to_be_bytes());
-        for table in CANONICAL_TABLES {
-            spool.extend_from_slice(&(table.name.len() as u16).to_be_bytes());
-            spool.extend_from_slice(table.name.as_bytes());
-            spool.extend_from_slice(&(table.columns.len() as u16).to_be_bytes());
-            let clear = table.name == "space_schema_clears" && include_clear;
-            if clear {
-                spool.push(1);
-                for value in [b"space".as_slice(), &[1; 16][..]] {
-                    spool.push(1);
-                    spool.extend_from_slice(&(value.len() as u64).to_be_bytes());
-                    spool.extend_from_slice(&(value.len() as u32).to_be_bytes());
-                    spool.extend_from_slice(value);
-                }
-                spool.push(1);
-                spool.extend_from_slice(&1u64.to_be_bytes());
-            }
-            spool.push(0);
-            spool.extend_from_slice(&u64::from(clear).to_be_bytes());
-        }
-        let digest = blake3::hash(&spool);
-        spool.extend_from_slice(digest.as_bytes());
-        spool
-    }
-
-    #[test]
-    fn streaming_pg_budget_counts_only_the_current_row() {
-        let wire = encode_pg_witness(&BackupWitness {
-            installation: InstallationId::from_bytes([1; 16]),
-            schema_version: CANONICAL_SCHEMA_VERSION,
-            canaries: Vec::new(),
-            histories: Vec::new(),
-        })
-        .unwrap();
-        let data = spool_with_witness(&wire, true);
-        let len = data.len() as u64;
-        let size = (size_of::<Vec<PostgresSpoolValue>>()
-            + 3 * size_of::<PostgresSpoolValue>()
-            + b"space".len()
-            + 16) as u64;
-        let scan = |limit| {
-            scan_postgres_spool_v1(&data[..], len, len, limit, |table, row| {
-                assert_eq!(table.name, "space_schema_clears");
-                assert_eq!(row.len(), 3);
-                Ok(())
-            })
-        };
-        scan(size).unwrap();
-        assert!(
-            matches!(scan(size-1), Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
-            if diagnostic.reason == ValidationReason::BudgetExceeded)
-        );
-    }
-
-    #[test]
-    fn full_pg_witness_round_trips_with_a_smaller_row_budget() {
-        let mut witness = BackupWitness {
-            installation: InstallationId::from_bytes([255; 16]),
-            schema_version: CANONICAL_SCHEMA_VERSION,
-            canaries: Vec::new(),
-            histories: (0..MAX_BACKUP_SPACES)
-                .map(|index| ChangeCursor {
-                    scope: HistoryScope {
-                        space_id: SpaceId::from_bytes((index as u128).to_be_bytes()),
-                        incarnation: HistoryIncarnation::from_bytes([255; 16]),
-                    },
-                    after: SpaceSeq::new(i64::MAX as u64).unwrap(),
-                })
-                .collect(),
-        };
-        let wire = encode_pg_witness(&witness).unwrap();
-        let spool = spool_with_witness(&wire, false);
-        let len = spool.len() as u64;
-        assert!(wire.len() > 4 * 1024 * 1024);
-        let decoded = scan_postgres_spool_v1(&spool[..], len, len, 1024, |_, _| Ok(())).unwrap();
-        assert_eq!(decoded.histories, witness.histories);
-        witness.histories.push(witness.histories[0].clone());
-        assert!(encode_pg_witness(&witness).is_err());
-    }
-}
-
-#[cfg(test)]
-mod sqlite_sync_tests {
-    use super::*;
-    use crate::dialect::sqlite::{
-        open_rusqlite_checkpoint_connection, open_sqlite_writer_connection,
-    };
-
-    #[test]
-    fn backup_probes_skip_completed_retirements_and_private_upload_discards() {
-        for spaces in [1, 64] {
-            let db = rusqlite::Connection::open_in_memory().unwrap();
-            db.execute_batch(crate::schema::SQLITE_BASELINE_DDL)
-                .unwrap();
-            db.execute(
-                "WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i+1<?1)
-                 INSERT INTO spaces SELECT 's'||i,zeroblob(16),'root','s'||i,'s'||i,
-                    'shared','owner','active',1,0,0,'{}',0,0 FROM n",
-                [spaces],
-            )
-            .unwrap();
-            db.execute(
-                "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<100000)
-                 INSERT INTO blob_retirements SELECT 's'||(i%?1),'ret_'||i,zeroblob(16),
-                    1,'gc',NULL,'completed',0,1 FROM n",
-                [spaces],
-            )
-            .unwrap();
-            if spaces > 1 {
-                db.execute_batch(
-                    "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<10000)
-                     INSERT INTO blob_retirements SELECT 's0','pub_'||i,zeroblob(16),
-                        1,'gc',NULL,'pending',0,NULL FROM n",
-                )
-                .unwrap();
-            }
-            for analyzed in [false, true] {
-                if analyzed {
-                    db.execute_batch("ANALYZE").unwrap();
-                }
-                let check = |pending| {
-                    for (sql, space, expected) in [
-                        (SQLITE_CUT_RETIREMENTS, None, pending),
-                        (SQLITE_SPACE_RETIREMENTS, Some("s0"), pending),
-                        (SQLITE_SPACE_RETIREMENTS, Some("s1"), false),
-                    ] {
-                        let mut probe = db.prepare(sql).unwrap();
-                        let found: bool = probe
-                            .query_row(rusqlite::params_from_iter(space), |row| row.get(0))
-                            .unwrap();
-                        assert_eq!(found, expected);
-                        let steps = probe.get_status(rusqlite::StatementStatus::VmStep);
-                        assert!(
-                            steps < 100,
-                            "{steps} steps for {space:?}, {spaces} Spaces, analyzed={analyzed}"
-                        );
-                    }
-                };
-                check(false);
-                for (id, reason) in [("ret_live", "gc"), ("pub_purge", "purge")] {
-                    db.execute(
-                        "INSERT INTO blob_retirements VALUES
-                         ('s0',?1,zeroblob(16),1,?2,NULL,'pending',0,NULL)",
-                        [id, reason],
-                    )
-                    .unwrap();
-                    check(true);
-                    db.execute(
-                        "DELETE FROM blob_retirements WHERE space_id='s0' AND retirement_id=?1",
-                        [id],
-                    )
-                    .unwrap();
-                }
-            }
-        }
-    }
 
     #[tokio::test]
     async fn cancellation_stops_hold_checks_and_inserts_before_the_next_space() {
@@ -1007,97 +848,5 @@ mod sqlite_sync_tests {
         drop(store);
         runtime.shutdown().await.unwrap();
         fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn schema_warm_returns_while_an_exclusive_writer_owns_the_file() {
-        let root =
-            std::env::temp_dir().join(crate::codec::new_prefixed_hex_id("schema-warm-").unwrap());
-        std::fs::create_dir(&root).unwrap();
-        let path = root.join("main.sqlite");
-        let writer = rusqlite::Connection::open(&path).unwrap();
-        writer
-            .execute_batch(
-                "PRAGMA journal_mode=WAL; CREATE TABLE data(v INTEGER);
-             PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE; INSERT INTO data VALUES(1);",
-            )
-            .unwrap();
-
-        let reader = rusqlite::Connection::open_with_flags(
-            &path,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )
-        .unwrap();
-        reader.busy_timeout(Duration::ZERO).unwrap();
-        let blocked = reader
-            .query_row("SELECT 1 FROM main.sqlite_schema LIMIT 1", [], |_| Ok(()))
-            .unwrap_err();
-        assert_eq!(
-            blocked.sqlite_error_code(),
-            Some(rusqlite::ErrorCode::DatabaseBusy)
-        );
-        let initial_timeout_ms = 30_000_u32;
-        reader
-            .busy_timeout(Duration::from_millis(initial_timeout_ms.into()))
-            .unwrap();
-
-        let (started, start) = mpsc::sync_channel(0);
-        let (finished, finish) = mpsc::channel();
-        let worker = std::thread::spawn(move || {
-            started.send(()).unwrap();
-            let result = warm_sqlite_backup_schema(
-                &reader,
-                &[
-                    SQLITE_CUT_SCHEMA,
-                    SQLITE_CUT_HISTORIES,
-                    SQLITE_CUT_RETIREMENTS,
-                ],
-            );
-            let restored: u32 = reader
-                .pragma_query_value(None, "busy_timeout", |row| row.get(0))
-                .unwrap();
-            finished
-                .send((result, restored, reader.is_autocommit()))
-                .unwrap();
-        });
-        start.recv().unwrap();
-        let observed = finish.recv_timeout(Duration::from_secs(3));
-        // An unguarded schema read may still be waiting. Release its writer before joining.
-        drop(writer);
-        let joined = worker.join();
-        std::fs::remove_dir_all(root).unwrap();
-        joined.unwrap();
-        let (result, timeout_ms, autocommit) = observed.expect("schema warm waited for the writer");
-        result.unwrap();
-        assert_eq!(timeout_ms, initial_timeout_ms);
-        assert!(autocommit);
-    }
-
-    #[tokio::test]
-    async fn disk_writers_and_checkpoint_request_full_hardware_sync() {
-        let root = std::env::temp_dir().join(format!(
-            "notarium-sync-{}",
-            hex::encode(crate::codec::csprng_16().unwrap())
-        ));
-        std::fs::create_dir(&root).unwrap();
-        let path = root.join("main.sqlite");
-        let mut sql = open_sqlite_writer_connection(&path).await.unwrap();
-        const FLAGS: &str =
-            "SELECT synchronous, fullfsync FROM pragma_synchronous, pragma_fullfsync";
-        let flags: (i64, i64) = sqlx::query_as(FLAGS).fetch_one(&mut sql).await.unwrap();
-        assert_eq!(flags, (2, 1));
-        let target = root.join("backup.sqlite");
-        std::fs::File::create(&target).unwrap();
-        for conn in [
-            open_rusqlite_checkpoint_connection(&path).unwrap(),
-            open_sqlite_backup_destination(&target).unwrap(),
-        ] {
-            let flags: (i64, i64) = conn
-                .query_row(FLAGS, [], |r| Ok((r.get(0)?, r.get(1)?)))
-                .unwrap();
-            assert_eq!(flags, (2, 1));
-        }
-        sqlx::Connection::close(sql).await.unwrap();
-        std::fs::remove_dir_all(root).unwrap();
     }
 }

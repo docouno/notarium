@@ -442,9 +442,19 @@ impl CanonicalStore {
                     HandoffStep::Aborted(err) => (Err(err), false),
                 };
                 // Only roll back and recycle the pooled connection when no SQL
-                // query was abandoned mid-flight; otherwise let PgTransactionLease
-                // close the socket immediately without waiting for statement_timeout.
-                if conn_clean && tx.rollback().await.is_ok() {
+                // query was abandoned mid-flight; also bound the rollback wait
+                // by deadline/cancellation so a stalled TCP socket drops immediately.
+                if conn_clean
+                    && matches!(
+                        wait_for_handoff_step(budget, deadline, &revoked, async {
+                            tx.rollback().await.map_err(|err| {
+                                internal_not_committed("handoff_rollback", err.to_string())
+                            })
+                        })
+                        .await,
+                        HandoffStep::Done(Ok(()))
+                    )
+                {
                     lease.complete();
                 }
                 tx_result

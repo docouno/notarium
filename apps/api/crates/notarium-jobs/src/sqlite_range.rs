@@ -45,18 +45,22 @@ struct OpenFile {
 
 struct Registration {
     vfs: *mut ffi::sqlite3_vfs,
-    _name: CString,
-    _window: Box<Window>,
+    name: *mut c_char,
+    window: *mut Window,
+    name_str: String,
 }
 
 impl Drop for Registration {
     fn drop(&mut self) {
-        // SAFETY: `self.vfs` came from `Box::into_raw`, was registered once,
+        // SAFETY: `vfs`, `window`, and `name` came from `Box::into_raw` /
+        // `CString::into_raw`, were registered once without aliasing retags,
         // and SQLite has already closed its only connection before unregistering
-        // and reclaiming the allocation.
+        // and reclaiming all three heap allocations.
         unsafe {
             ffi::sqlite3_vfs_unregister(self.vfs);
             drop(Box::from_raw(self.vfs));
+            drop(Box::from_raw(self.window));
+            drop(CString::from_raw(self.name));
         }
     }
 }
@@ -79,7 +83,7 @@ pub(crate) fn with_database<T>(
     let database = Connection::open_with_flags_and_vfs(
         "archive.sqlite",
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        registration._name.to_str().expect("ASCII VFS name"),
+        registration.name_str.as_str(),
     )
     .map_err(sql_error)?;
     configure(&database, cancellation.clone())?;
@@ -177,20 +181,23 @@ fn register(
     len: u64,
     cancellation: Cancellation,
 ) -> Result<Registration, PortError> {
-    let name = CString::new(codec::new_prefixed_hex_id("archive_vfs_")?).expect("ASCII VFS name");
-    let mut window = Box::new(Window {
+    let name_str = codec::new_prefixed_hex_id("archive_vfs_")?;
+    let name_ptr = CString::new(name_str.as_str())
+        .expect("ASCII VFS name")
+        .into_raw();
+    let window_ptr = Box::into_raw(Box::new(Window {
         source: Mutex::new(Box::new(source)),
         len,
         cancellation,
-    });
+    }));
     // SAFETY: Null pointers and missing callbacks are valid values for the
     // optional fields in SQLite's version-1 VFS ABI.
     let mut vfs: Box<ffi::sqlite3_vfs> = Box::new(unsafe { std::mem::zeroed() });
     vfs.iVersion = 1;
     vfs.szOsFile = std::mem::size_of::<OpenFile>() as c_int;
     vfs.mxPathname = 64;
-    vfs.zName = name.as_ptr();
-    vfs.pAppData = ptr::from_mut(window.as_mut()).cast();
+    vfs.zName = name_ptr;
+    vfs.pAppData = window_ptr.cast();
     vfs.xOpen = Some(open);
     vfs.xDelete = Some(delete);
     vfs.xAccess = Some(access);
@@ -199,11 +206,14 @@ fn register(
     vfs.xSleep = Some(sleep);
     vfs.xCurrentTime = Some(julian_time);
     let vfs_ptr = Box::into_raw(vfs);
-    // SAFETY: `vfs_ptr` stays at a stable heap address without unique retagging
-    // while registered; on registration failure we reclaim the Box immediately.
+    // SAFETY: `vfs_ptr`, `window_ptr`, and `name_ptr` stay at stable heap
+    // addresses without unique retagging while registered; on registration
+    // failure we reclaim all three allocations immediately.
     if unsafe {
         if ffi::sqlite3_vfs_register(vfs_ptr, 0) != ffi::SQLITE_OK {
             drop(Box::from_raw(vfs_ptr));
+            drop(Box::from_raw(window_ptr));
+            drop(CString::from_raw(name_ptr));
             true
         } else {
             false
@@ -213,8 +223,9 @@ fn register(
     }
     Ok(Registration {
         vfs: vfs_ptr,
-        _name: name,
-        _window: window,
+        name: name_ptr,
+        window: window_ptr,
+        name_str,
     })
 }
 

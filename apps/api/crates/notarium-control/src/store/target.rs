@@ -245,16 +245,15 @@ macro_rules! target_tables {
                 db: &rusqlite::Connection,
                 mut visit: impl FnMut(TargetRecord) -> Result<(), PortError>,
             ) -> Result<(), PortError> {
-                let bad_row = |_: rusqlite::Error| invalid(ValidationReason::InvalidArchive);
                 let sql = match self {
                     $(Self::$variant => concat!("SELECT ", $cols_sql, " FROM ", $table_str),)+
                 };
-                let mut statement = db.prepare(sql).map_err(bad_row)?;
-                let mut rows = statement.query([]).map_err(bad_row)?;
-                while let Some(row) = rows.next().map_err(bad_row)? {
+                let mut statement = db.prepare(sql).map_err(super::sqlite_snapshot_error)?;
+                let mut rows = statement.query([]).map_err(super::sqlite_snapshot_error)?;
+                while let Some(row) = rows.next().map_err(super::sqlite_snapshot_error)? {
                     let record = match self {
                         $(Self::$variant => TargetRecord::$variant {
-                            $($col: row.get(stringify!($col)).map_err(bad_row)?,)+
+                            $($col: row.get(stringify!($col)).map_err(super::sqlite_snapshot_error)?,)+
                         },)+
                     };
                     record.validate()?;

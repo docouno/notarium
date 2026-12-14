@@ -68,7 +68,17 @@ impl ArchiveJobs {
                 pointer.caller(),
                 pointer.origin(),
             ))
-            .await?;
+            .await
+            .map_err(|err| {
+                if matches!(err, PortError::Cancelled(_))
+                    && !request.budget.cancellation.is_cancelled()
+                    && revocation_cancel.is_cancelled()
+                {
+                    DomainError::AuthenticationFailed.into()
+                } else {
+                    err
+                }
+            })?;
         if revocation_cancel.is_cancelled() {
             return Err(DomainError::AuthenticationFailed.into());
         }

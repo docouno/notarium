@@ -283,10 +283,13 @@ struct HashingSpoolWriter {
     budget: BackupBudget,
 }
 
+const PG_SPOOL_WRITER_PIPELINE_SLOTS: usize = 4;
+
 impl HashingSpoolWriter {
     fn spawn(tmp_path: PathBuf, started: Instant, budget: BackupBudget) -> Result<Self, PortError> {
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<SpoolWriteCmd>(4);
-        let done = pool::spawn_io("pg_spool_writer", move || {
+        let (tx, mut rx) =
+            tokio::sync::mpsc::channel::<SpoolWriteCmd>(PG_SPOOL_WRITER_PIPELINE_SLOTS);
+        let done = pool::spawn_stream_io("pg_spool_writer", move || {
             let file = OpenOptions::new()
                 .write(true)
                 .truncate(true)
@@ -380,9 +383,15 @@ impl HashingSpoolWriter {
         self.body_hasher.update(bytes);
         self.whole_hasher.update(bytes);
         self.bytes_written = next_bytes;
-        self.buffer.extend_from_slice(bytes);
-        if self.buffer.len() >= STREAM_IO_BUF_BYTES {
-            self.flush_buffer(cancellation).await?;
+        let mut remaining = bytes;
+        while !remaining.is_empty() {
+            let space = STREAM_IO_BUF_BYTES.saturating_sub(self.buffer.len());
+            let take = remaining.len().min(space);
+            self.buffer.extend_from_slice(&remaining[..take]);
+            remaining = &remaining[take..];
+            if self.buffer.len() >= STREAM_IO_BUF_BYTES {
+                self.flush_buffer(cancellation).await?;
+            }
         }
         Ok(())
     }
@@ -654,9 +663,10 @@ pub(super) async fn stream_postgres_spool_v1(
                         projections.push(format!("\"{}\"::BIGINT", column.name));
                     }
                     LogicalColKind::Text | LogicalColKind::Bytes => {
+                        let inline_limit = pg_spool_inline_limit(column.name);
                         projections.push(format!("octet_length(\"{}\")::BIGINT", column.name));
                         projections.push(format!(
-                            "CASE WHEN octet_length(\"{0}\") <= {PG_SPOOL_INLINE_BYTES} THEN \"{0}\" END",
+                            "CASE WHEN octet_length(\"{0}\") <= {inline_limit} THEN \"{0}\" END",
                             column.name
                         ));
                     }
@@ -746,7 +756,8 @@ pub(super) async fn stream_postgres_spool_v1(
                                 spool_writer.write_body(&[1u8], cancellation).await?;
                                 spool_writer.write_body(&total_len.to_be_bytes(), cancellation).await?;
 
-                                if (1..=PG_SPOOL_INLINE_BYTES as u64).contains(&total_len) {
+                                let inline_limit = pg_spool_inline_limit(col.name) as u64;
+                                if (1..=inline_limit).contains(&total_len) {
                                     let inline: &[u8] = if col.kind == LogicalColKind::Text {
                                         row.try_get::<&str, _>(value_index)
                                             .map(str::as_bytes)
@@ -910,7 +921,10 @@ pub(super) async fn stream_postgres_spool_v1(
     .await?;
 
     let max_chunk = max_slice_seen.max(STREAM_IO_BUF_BYTES);
-    let working_bytes = STREAM_IO_BUF_BYTES + PG_SLICE_MAX_BYTES + PG_SPOOL_PAGE_BUDGET_BYTES;
+    // Account for queued channel chunks + active staging buffer + BufWriter
+    // inside HashingSpoolWriter, plus one TOAST slice buffer and one FETCH page.
+    let writer_pipeline_bytes = (PG_SPOOL_WRITER_PIPELINE_SLOTS + 2) * STREAM_IO_BUF_BYTES;
+    let working_bytes = writer_pipeline_bytes + PG_SLICE_MAX_BYTES + PG_SPOOL_PAGE_BUDGET_BYTES;
 
     Ok((
         total_bytes,
@@ -1431,5 +1445,113 @@ mod tests {
                 "expected 128..=256 FETCH rows for {name}, got {rows}"
             );
         }
+        // Every table's worst-case SQL-inlined FETCH page + pipeline buffers must
+        // stay within the 8 MiB exporter working-buffer ceiling.
+        let writer_pipeline_bytes = (PG_SPOOL_WRITER_PIPELINE_SLOTS + 2) * STREAM_IO_BUF_BYTES;
+        for table in CANONICAL_TABLES {
+            let mut max_row = 0usize;
+            for col in table.columns {
+                max_row += match col.kind {
+                    LogicalColKind::Int => 8,
+                    LogicalColKind::Text | LogicalColKind::Bytes => {
+                        pg_spool_inline_limit(col.name) + 16
+                    }
+                };
+            }
+            let page_bytes = pg_spool_page_rows(*table) * max_row;
+            assert!(
+                page_bytes + writer_pipeline_bytes + PG_SLICE_MAX_BYTES <= 8 * 1024 * 1024,
+                "table {} worst-case FETCH page ({page_bytes} B) + pipeline exceeds 8 MiB",
+                table.name
+            );
+        }
+    }
+
+    fn spool_with_witness(wire: &[u8], include_clear: bool) -> Vec<u8> {
+        let mut spool = POSTGRES_SPOOL_V1_MAGIC.to_vec();
+        spool.extend_from_slice(&CANONICAL_SCHEMA_VERSION.to_be_bytes());
+        spool.extend_from_slice(manifest_checksum().as_bytes());
+        spool.extend_from_slice(&(wire.len() as u32).to_be_bytes());
+        spool.extend_from_slice(wire);
+        spool.extend_from_slice(&(CANONICAL_TABLES.len() as u32).to_be_bytes());
+        for table in CANONICAL_TABLES {
+            spool.extend_from_slice(&(table.name.len() as u16).to_be_bytes());
+            spool.extend_from_slice(table.name.as_bytes());
+            spool.extend_from_slice(&(table.columns.len() as u16).to_be_bytes());
+            let clear = table.name == "space_schema_clears" && include_clear;
+            if clear {
+                spool.push(1);
+                for value in [b"space".as_slice(), &[1; 16][..]] {
+                    spool.push(1);
+                    spool.extend_from_slice(&(value.len() as u64).to_be_bytes());
+                    spool.extend_from_slice(&(value.len() as u32).to_be_bytes());
+                    spool.extend_from_slice(value);
+                }
+                spool.push(1);
+                spool.extend_from_slice(&1u64.to_be_bytes());
+            }
+            spool.push(0);
+            spool.extend_from_slice(&u64::from(clear).to_be_bytes());
+        }
+        let digest = blake3::hash(&spool);
+        spool.extend_from_slice(digest.as_bytes());
+        spool
+    }
+
+    #[test]
+    fn streaming_pg_budget_counts_only_the_current_row() {
+        let wire = encode_pg_witness(&BackupWitness {
+            installation: InstallationId::from_bytes([1; 16]),
+            schema_version: CANONICAL_SCHEMA_VERSION,
+            canaries: Vec::new(),
+            histories: Vec::new(),
+        })
+        .unwrap();
+        let data = spool_with_witness(&wire, true);
+        let len = data.len() as u64;
+        let size = (size_of::<Vec<PostgresSpoolValue>>()
+            + 3 * size_of::<PostgresSpoolValue>()
+            + b"space".len()
+            + 16) as u64;
+        let scan = |limit| {
+            scan_postgres_spool_v1(&data[..], len, len, limit, |table, row| {
+                assert_eq!(table.name, "space_schema_clears");
+                assert_eq!(row.len(), 3);
+                Ok(())
+            })
+        };
+        scan(size).unwrap();
+        assert!(
+            matches!(scan(size - 1), Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+            if diagnostic.reason == ValidationReason::BudgetExceeded)
+        );
+    }
+
+    #[test]
+    fn full_pg_witness_round_trips_with_a_smaller_row_budget() {
+        use notarium_core::ids::SpaceSeq;
+
+        let mut witness = BackupWitness {
+            installation: InstallationId::from_bytes([255; 16]),
+            schema_version: CANONICAL_SCHEMA_VERSION,
+            canaries: Vec::new(),
+            histories: (0..MAX_BACKUP_SPACES)
+                .map(|index| ChangeCursor {
+                    scope: HistoryScope {
+                        space_id: SpaceId::from_bytes((index as u128).to_be_bytes()),
+                        incarnation: HistoryIncarnation::from_bytes([255; 16]),
+                    },
+                    after: SpaceSeq::new(i64::MAX as u64).unwrap(),
+                })
+                .collect(),
+        };
+        let wire = encode_pg_witness(&witness).unwrap();
+        let spool = spool_with_witness(&wire, false);
+        let len = spool.len() as u64;
+        assert!(wire.len() > 4 * 1024 * 1024);
+        let decoded = scan_postgres_spool_v1(&spool[..], len, len, 1024, |_, _| Ok(())).unwrap();
+        assert_eq!(decoded.histories, witness.histories);
+        witness.histories.push(witness.histories[0].clone());
+        assert!(encode_pg_witness(&witness).is_err());
     }
 }

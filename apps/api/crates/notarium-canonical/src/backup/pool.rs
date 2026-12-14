@@ -8,7 +8,8 @@ use crate::codec::internal_not_committed;
 use notarium_core::error::PortError;
 use tokio::sync::oneshot;
 
-const BACKUP_IO_THREADS: usize = 4;
+const CONTROL_IO_THREADS: usize = 4;
+const STREAM_IO_THREADS: usize = 6;
 
 type IoTask = Box<dyn FnOnce() + Send>;
 
@@ -17,16 +18,24 @@ struct IoQueue {
     closed: bool,
 }
 
-pub(super) struct BackupIoPool {
+/// Fallible, fixed-size worker pool isolated from Tokio's blocking pool.
+/// If any worker thread fails to spawn during lazy initialization, already
+/// spawned threads are torn down and an error is returned without installing
+/// an empty pool or panicking.
+pub struct BoundedIoPool {
     queue: Mutex<IoQueue>,
     ready: Condvar,
 }
 
-impl BackupIoPool {
-    fn global() -> Result<Arc<Self>, PortError> {
-        static POOL: Mutex<Option<Arc<BackupIoPool>>> = Mutex::new(None);
-        let mut slot = POOL.lock().unwrap_or_else(|err| err.into_inner());
-        if let Some(pool) = slot.as_ref() {
+impl BoundedIoPool {
+    pub fn get_or_init(
+        slot: &'static Mutex<Option<Arc<Self>>>,
+        prefix: &'static str,
+        threads: usize,
+        op: &'static str,
+    ) -> Result<Arc<Self>, PortError> {
+        let mut guard = slot.lock().unwrap_or_else(|err| err.into_inner());
+        if let Some(pool) = guard.as_ref() {
             return Ok(Arc::clone(pool));
         }
         let pool = Arc::new(Self {
@@ -36,11 +45,11 @@ impl BackupIoPool {
             }),
             ready: Condvar::new(),
         });
-        let mut spawned = Vec::with_capacity(BACKUP_IO_THREADS);
-        for index in 0..BACKUP_IO_THREADS {
+        let mut spawned = Vec::with_capacity(threads);
+        for index in 0..threads {
             let worker_pool = Arc::clone(&pool);
             match std::thread::Builder::new()
-                .name(format!("notarium-backup-io-{index}"))
+                .name(format!("{prefix}-{index}"))
                 .spawn(move || worker_pool.worker_loop())
             {
                 Ok(handle) => spawned.push(handle),
@@ -53,14 +62,11 @@ impl BackupIoPool {
                     for handle in spawned {
                         let _ = handle.join();
                     }
-                    return Err(internal_not_committed(
-                        "spawn_backup_io_pool",
-                        error.to_string(),
-                    ));
+                    return Err(internal_not_committed(op, error.to_string()));
                 }
             }
         }
-        *slot = Some(Arc::clone(&pool));
+        *guard = Some(Arc::clone(&pool));
         Ok(pool)
     }
 
@@ -85,47 +91,70 @@ impl BackupIoPool {
         }
     }
 
-    pub(super) fn execute(&self, task: IoTask) {
+    pub fn spawn<T: Send + 'static>(
+        &self,
+        op: &'static str,
+        work: impl FnOnce() -> Result<T, PortError> + Send + 'static,
+    ) -> oneshot::Receiver<Result<T, PortError>> {
+        let (reply, done) = oneshot::channel();
         let mut queue = self.queue.lock().unwrap_or_else(|err| err.into_inner());
-        queue.tasks.push_back(task);
+        queue.tasks.push_back(Box::new(move || {
+            let outcome = match catch_unwind(AssertUnwindSafe(work)) {
+                Ok(result) => result,
+                Err(_) => Err(internal_not_committed(op, "bounded I/O worker panicked")),
+            };
+            let _ = reply.send(outcome);
+        }));
         self.ready.notify_one();
+        done
     }
 }
 
-/// Run synchronous backup filesystem or archive-parsing work on the dedicated
-/// bounded pool so backup progress and spool cleanup never stall behind a
-/// saturated caller Tokio blocking pool.
+fn control_pool() -> Result<Arc<BoundedIoPool>, PortError> {
+    static CONTROL_POOL: Mutex<Option<Arc<BoundedIoPool>>> = Mutex::new(None);
+    BoundedIoPool::get_or_init(
+        &CONTROL_POOL,
+        "notarium-canon-io",
+        CONTROL_IO_THREADS,
+        "spawn_backup_control_io_pool",
+    )
+}
+
+fn stream_pool() -> Result<Arc<BoundedIoPool>, PortError> {
+    static STREAM_POOL: Mutex<Option<Arc<BoundedIoPool>>> = Mutex::new(None);
+    BoundedIoPool::get_or_init(
+        &STREAM_POOL,
+        "notarium-canon-stream",
+        STREAM_IO_THREADS,
+        "spawn_backup_stream_io_pool",
+    )
+}
+
+/// Run short-lived backup control, prepare, publish, or cleanup filesystem I/O
+/// on the dedicated control pool so cleanup never starves behind long-running
+/// spool streams or a saturated caller Tokio blocking pool.
 pub(super) async fn run_io<T: Send + 'static>(
     op: &'static str,
     work: impl FnOnce() -> Result<T, PortError> + Send + 'static,
 ) -> Result<T, PortError> {
-    let pool = BackupIoPool::global()?;
-    let (reply, done) = oneshot::channel();
-    pool.execute(Box::new(move || {
-        let outcome = match catch_unwind(AssertUnwindSafe(work)) {
-            Ok(result) => result,
-            Err(_) => Err(internal_not_committed(op, "backup I/O worker panicked")),
-        };
-        let _ = reply.send(outcome);
-    }));
-    done.await
+    spawn_io(op, work)?
+        .await
         .map_err(|error| internal_not_committed(op, error.to_string()))?
 }
 
-/// Submit a long-running synchronous task (such as a channel-fed spool writer)
-/// onto the bounded backup I/O pool without awaiting it immediately.
+/// Submit a short-lived synchronous control/prepare task onto the control pool.
 pub(super) fn spawn_io<T: Send + 'static>(
     op: &'static str,
     work: impl FnOnce() -> Result<T, PortError> + Send + 'static,
 ) -> Result<oneshot::Receiver<Result<T, PortError>>, PortError> {
-    let pool = BackupIoPool::global()?;
-    let (reply, done) = oneshot::channel();
-    pool.execute(Box::new(move || {
-        let outcome = match catch_unwind(AssertUnwindSafe(work)) {
-            Ok(result) => result,
-            Err(_) => Err(internal_not_committed(op, "backup I/O worker panicked")),
-        };
-        let _ = reply.send(outcome);
-    }));
-    Ok(done)
+    Ok(control_pool()?.spawn(op, work))
+}
+
+/// Submit a long-running streaming task (spool writer or spool parser) onto
+/// the dedicated streaming pool isolated from short-lived cleanup/control tasks.
+pub(super) fn spawn_stream_io<T: Send + 'static>(
+    op: &'static str,
+    work: impl FnOnce() -> Result<T, PortError> + Send + 'static,
+) -> Result<oneshot::Receiver<Result<T, PortError>>, PortError> {
+    Ok(stream_pool()?.spawn(op, work))
 }

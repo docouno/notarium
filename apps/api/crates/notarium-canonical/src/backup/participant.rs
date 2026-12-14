@@ -1108,19 +1108,54 @@ impl CanonicalStore {
     ) -> Result<CanonicalPreparedBackup, PortError> {
         let store = self;
         let setup_store = store.clone();
-        let (spool_dir, artifact_id, artifact_lease) = wait_for_phase(
-            budget.deadline.saturating_sub(prepared_at.elapsed()),
-            &ctx.budget.cancellation,
-            &store.inner.backup_shutdown,
-            pool::run_io("prepare_backup_spool", move || {
-                let spool_dir = resolve_spool_dir(&setup_store.inner)?;
-                ownership::recover_directory(&setup_store, &spool_dir)?;
-                let artifact_id = mint_artifact_id()?;
-                let artifact_lease = ArtifactLease::create(&setup_store, &spool_dir, &artifact_id)?;
-                Ok((spool_dir, artifact_id, artifact_lease))
-            }),
-        )
-        .await?;
+        let setup_cancel = ctx.budget.cancellation.clone();
+        let setup_shutdown = store.inner.backup_shutdown.clone();
+        let setup_deadline = prepared_at + budget.deadline;
+        // Once submitted, always await directory recovery through completion so
+        // `CanonicalRuntime::shutdown()` and `DataRootOwnerLock` cannot finish
+        // while `staging/backups/` is still being mutated.
+        let setup_rx = pool::spawn_io("prepare_backup_spool", move || {
+            let spool_dir = resolve_spool_dir(&setup_store.inner)?;
+            ownership::recover_directory(&setup_store, &spool_dir)?;
+            if setup_shutdown.is_cancelled() {
+                return Err(cancelled_not_committed(
+                    "backup_shutdown",
+                    "backup shutting down",
+                ));
+            }
+            if setup_cancel.is_cancelled() {
+                return Err(cancelled_not_committed(
+                    "backup_cancelled",
+                    "backup cancelled",
+                ));
+            }
+            if Instant::now() >= setup_deadline {
+                return Err(deadline_not_committed(
+                    "backup_deadline",
+                    "backup deadline expired",
+                ));
+            }
+            let artifact_id = mint_artifact_id()?;
+            let artifact_lease = ArtifactLease::create(&setup_store, &spool_dir, &artifact_id)?;
+            Ok((spool_dir, artifact_id, artifact_lease))
+        })?;
+        let (spool_dir, artifact_id, artifact_lease) = setup_rx
+            .await
+            .map_err(|err| internal_not_committed("prepare_backup_spool", err.to_string()))??;
+        if store.inner.backup_shutdown.is_cancelled() {
+            let _ = ArtifactLease::discard(Some(artifact_lease.into_lease())).await;
+            return Err(cancelled_not_committed(
+                "backup_shutdown",
+                "backup shutting down",
+            ));
+        }
+        if ctx.budget.cancellation.is_cancelled() {
+            let _ = ArtifactLease::discard(Some(artifact_lease.into_lease())).await;
+            return Err(cancelled_not_committed(
+                "backup_cancelled",
+                "backup cancelled",
+            ));
+        }
         let tmp_path = spool_dir.join(format!("{}.tmp", artifact_id.as_str()));
 
         let (driver, artifact_lease) = match (&store.inner.config.sql, &store.inner.sql) {
@@ -1153,15 +1188,18 @@ impl CanonicalStore {
                     remaining,
                     &ctx.budget.cancellation,
                     &store.inner.backup_shutdown,
-                    async {
-                        (&mut init_rx).await.map_err(|err| {
-                            internal_not_committed("sqlite_prepare_worker", err.to_string())
-                        })?
-                    },
+                    async { Ok::<_, PortError>((&mut init_rx).await) },
                 )
                 .await;
                 match prepared {
-                    Ok((worker, lease)) => (PreparedBackendDriver::Sqlite(worker), lease),
+                    Ok(Ok(Ok((worker, lease)))) => (PreparedBackendDriver::Sqlite(worker), lease),
+                    Ok(Ok(Err(error))) => return Err(error),
+                    Ok(Err(err)) => {
+                        return Err(internal_not_committed(
+                            "sqlite_prepare_worker",
+                            err.to_string(),
+                        ));
+                    }
                     Err(error) => {
                         if let Ok(Ok((mut worker, lease))) = init_rx.await {
                             worker.abort_and_join().await;

@@ -162,16 +162,33 @@ impl ArchiveStorage {
         scope: &HistoryScope,
         input: impl AsyncRead + Unpin,
         max_bytes: u64,
+        request: &crate::request_deadline::RequestDeadline,
         io: BlockingIo<'_>,
         reserve: impl FnOnce(ArtifactId, u64) -> F,
     ) -> Result<ArchiveObject, PortError> {
+        request.check()?;
+        let io_cancel = io.cancellation();
         self.with_scratch(io, |scratch| async move {
-            Self::write_source(&scratch, input, max_bytes, io).await?;
-            let layout = self
-                .measure_upload(scratch, "source.zip", max_bytes, io)
+            request
+                .run_io(
+                    io_cancel,
+                    Self::write_source(&scratch, input, max_bytes, io),
+                )
                 .await?;
+            let layout = request
+                .run_io(
+                    io_cancel,
+                    self.measure_upload(scratch, "source.zip", max_bytes, io),
+                )
+                .await?;
+            // Run the canonical reservation directly without racing on the
+            // registration's revocation token so it settles on caller_cancel.
             reserve(layout.id.clone(), layout.bytes).await?;
-            self.seal(scope, ArchiveObjectKind::Source, layout, io)
+            request
+                .run_io(
+                    io_cancel,
+                    self.seal(scope, ArchiveObjectKind::Source, layout, io),
+                )
                 .await
         })
         .await

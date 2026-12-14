@@ -51,6 +51,28 @@ impl RequestDeadline {
             result = operation => result,
         }
     }
+
+    /// Wait on a cancellable I/O step and cancel `io_cancel` when the request
+    /// token fires or the deadline expires so blocking work stops promptly.
+    pub(crate) async fn run_io<T>(
+        &self,
+        io_cancel: &notarium_core::ports::Cancellation,
+        operation: impl Future<Output = Result<T, PortError>>,
+    ) -> Result<T, PortError> {
+        self.check()?;
+        tokio::select! {
+            biased;
+            () = self.budget.cancellation.cancelled() => {
+                io_cancel.cancel();
+                Err(codec::cancelled_not_committed("archive_request", "archive request cancelled"))
+            }
+            () = tokio::time::sleep_until(self.ends) => {
+                io_cancel.cancel();
+                Err(deadline_error())
+            }
+            result = operation => result,
+        }
+    }
 }
 
 fn deadline_error() -> PortError {
