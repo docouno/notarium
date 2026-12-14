@@ -52,9 +52,12 @@ pub(crate) async fn bind_paths(
     scratch: &Arc<ScratchDirectory>,
     path: PathBuf,
     root: FolderId,
-) -> Result<u64, PreflightError> {
+) -> Result<Result<u64, PreflightError>, PortError> {
     let mut ctx = job.authorize().await?;
-    let preflight = Arc::new(store.import_preflight(&ctx).await?);
+    let preflight = match store.import_preflight(&ctx).await {
+        Ok(preflight) => Arc::new(preflight),
+        Err(err) => return Ok(Err(PreflightError::from(err))),
+    };
     let (mut db, entries) = scratch
         .run(job.io(), {
             let path = path.clone();
@@ -111,14 +114,14 @@ pub(crate) async fn bind_paths(
         let mut checks = Vec::new();
         for (idx, (placement, checked)) in page.iter().enumerate() {
             if let Err(err) = checked {
-                return Err(PreflightError::at(err.clone(), &placement.entry_path));
+                return Ok(Err(PreflightError::at(err.clone(), &placement.entry_path)));
             }
             let class = placement.class.unwrap_or(DocClass::UserDoc);
             if !space_grant.write_classes.contains(&class) {
-                return Err(PreflightError::at(
+                return Ok(Err(PreflightError::at(
                     DomainError::SpaceReadOnly.into(),
                     &placement.entry_path,
-                ));
+                )));
             }
             if !placement.new_ancestors {
                 check_indices.push(idx);
@@ -130,14 +133,17 @@ pub(crate) async fn bind_paths(
             }
         }
         if !checks.is_empty() {
-            let outcomes = store.inspect_import_paths(&ctx, &checks).await?;
+            let outcomes = match store.inspect_import_paths(&ctx, &checks).await {
+                Ok(outcomes) => outcomes,
+                Err(err) => return Ok(Err(PreflightError::from(err))),
+            };
             let mut updates: Vec<(String, FolderId)> = Vec::new();
             for (pos, outcome) in outcomes.into_iter().enumerate() {
                 let placement = &page[check_indices[pos]].0;
                 match outcome {
                     Ok(Some(id)) => updates.push((placement.path_key.clone(), id)),
                     Ok(None) => {}
-                    Err(err) => return Err(PreflightError::at(err, &placement.entry_path)),
+                    Err(err) => return Ok(Err(PreflightError::at(err, &placement.entry_path))),
                 }
             }
             if !updates.is_empty() {
@@ -170,7 +176,7 @@ pub(crate) async fn bind_paths(
             sync_plan(&path)
         })
         .await?;
-    Ok(entries)
+    Ok(Ok(entries))
 }
 
 pub(crate) fn validate_plan(

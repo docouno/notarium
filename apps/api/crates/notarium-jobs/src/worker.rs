@@ -310,9 +310,7 @@ impl ArchiveRunner {
                 .archive_job_scopes(&command_budget(shutdown)?, class, cursor.as_ref(), limit)
                 .await?;
             for scope in page.scopes {
-                if wrapped && start.as_ref().is_some_and(|start| &scope.space_id > start) {
-                    break 'scan;
-                }
+                let reached_start = wrapped && start.as_ref() == Some(&scope.space_id);
                 *cursor = Some(scope.space_id.clone());
                 let claim = self
                     .store
@@ -335,9 +333,12 @@ impl ArchiveRunner {
                         claim_error.get_or_insert(error);
                     }
                 }
+                if reached_start {
+                    break 'scan;
+                }
             }
             if let Some(next) = page.next {
-                if wrapped && start.as_ref().is_some_and(|start| &next >= start) {
+                if wrapped && start.as_ref() == Some(&next) {
                     break;
                 }
                 *cursor = Some(next);

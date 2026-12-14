@@ -469,7 +469,7 @@ impl ArchiveJobs {
                 return failure.outcome();
             }
             let entries =
-                match bind_paths(&self.0.store, job, &scratch, path.clone(), root.clone()).await {
+                match bind_paths(&self.0.store, job, &scratch, path.clone(), root.clone()).await? {
                     Ok(entries) => entries,
                     Err(failure) => return failure.outcome(),
                 };

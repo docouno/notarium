@@ -413,7 +413,7 @@ impl CanonicalStore {
                         let space_ids: Vec<&str> = spaces.iter().map(SpaceId::as_str).collect();
                         if hold_for_share {
                             let _locked: Vec<String> = sqlx::query_scalar(
-                                "SELECT space_id FROM spaces WHERE space_id = ANY($1) ORDER BY space_id FOR SHARE",
+                                "SELECT space_id FROM spaces WHERE space_id = ANY($1) ORDER BY space_id COLLATE \"C\" FOR SHARE",
                             )
                             .bind(&space_ids)
                             .fetch_all(&mut **guarded.as_mut())

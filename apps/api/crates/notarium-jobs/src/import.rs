@@ -111,7 +111,13 @@ impl PreflightError {
 
     pub(crate) fn outcome(self) -> Result<notarium_canonical::JobCompletionOutcome, PortError> {
         let reason = match self.error {
-            PortError::Domain(DomainError::ValidationFailed { diagnostic }) => diagnostic.reason,
+            // Claim-scoped `InvalidAuthority` (e.g. lease/fence loss) must escape
+            // to the worker for clean reclaim rather than failing a live job.
+            PortError::Domain(DomainError::ValidationFailed { diagnostic })
+                if diagnostic.reason != ValidationReason::InvalidAuthority =>
+            {
+                diagnostic.reason
+            }
             PortError::Domain(DomainError::PathConflict { .. }) => {
                 ValidationReason::ArchivePathConflict
             }
@@ -1721,6 +1727,30 @@ mod tests {
                 prepare(bytes, &scratch.0.join(name)).unwrap_err(),
                 invalid(ValidationReason::InvalidArchive)
             );
+        }
+    }
+
+    #[test]
+    fn preflight_outcome_escapes_claim_invalid_authority_but_rejects_write_denials() {
+        let claim_err = PreflightError::from(invalid(ValidationReason::InvalidAuthority))
+            .outcome()
+            .unwrap_err();
+        assert_eq!(claim_err, invalid(ValidationReason::InvalidAuthority));
+
+        for domain in [
+            DomainError::SpaceReadOnly,
+            DomainError::AccessDenied,
+            DomainError::AbilityWriteForbidden,
+        ] {
+            let outcome = PreflightError::at(domain.into(), "note.md")
+                .outcome()
+                .unwrap();
+            assert!(matches!(
+                outcome,
+                notarium_canonical::JobCompletionOutcome::ImportRejected(diag)
+                    if diag.reason == ValidationReason::InvalidAuthority
+                        && diag.path.as_deref() == Some("note.md")
+            ));
         }
     }
 }
