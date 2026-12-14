@@ -1076,3 +1076,80 @@ pub fn expected_index_names() -> BTreeSet<&'static str> {
         .flat_map(|t| t.indexes.iter().copied())
         .collect()
 }
+
+/// 32-bit `INTEGER` columns in the PostgreSQL canonical baseline schema.
+/// Kept in parity with `POSTGRES_BASELINE_DDL` by unit test below.
+pub const NARROW_PG_INTEGERS: &[(&str, &str)] = &[
+    ("schema_meta", "singleton_id"),
+    ("schema_meta", "schema_version"),
+    ("schema_meta", "epoch_version"),
+    ("schema_meta", "initialized_at_nsec"),
+    ("schema_meta", "updated_at_nsec"),
+    ("spaces", "created_at_nsec"),
+    ("folder_heads", "is_root"),
+    ("folder_heads", "is_project"),
+    ("folder_heads", "updated_at_nsec"),
+    ("note_heads", "visibility_mask"),
+    ("note_heads", "created_at_nsec"),
+    ("note_heads", "updated_at_nsec"),
+    ("space_field_schemas", "is_current"),
+    ("space_field_schemas", "created_at_nsec"),
+    ("revisions", "created_at_nsec"),
+    ("revision_purge_fences", "created_at_nsec"),
+    ("blob_publications", "manifest_sealed"),
+    ("blob_publications", "part_count"),
+    ("blob_parts", "part_index"),
+    ("blob_parts", "upload_confirmed"),
+    ("blob_retirement_targets", "part_index"),
+    ("blob_retirement_targets", "marker_verified"),
+    ("blob_retirement_targets", "versions_deleted"),
+    ("blob_retirement_targets", "target_completed"),
+    ("backup_holds", "scoped_export"),
+    ("command_receipts", "envelope_version"),
+    ("change_payloads", "erased_by_purge"),
+    ("agent_run_heads", "updated_at_nsec"),
+    ("chat_threads", "created_at_nsec"),
+    ("chat_threads", "updated_at_nsec"),
+    ("chat_entries", "ext_space_tainted"),
+    ("chat_entries", "is_chain_node"),
+    ("chat_entries", "branch_depth"),
+    ("chat_entries", "checkpoint_stale"),
+    ("chat_entries", "human_origin"),
+    ("chat_entries", "body_format"),
+    ("chat_pending_inputs", "mentions_agent"),
+    ("content_jobs", "payload_erased_by_purge"),
+    ("content_jobs", "required_classes_mask"),
+    ("content_jobs", "attempts"),
+    ("space_job_progress_versions", "required_classes_mask"),
+];
+
+pub fn is_pg_narrow_int(table: &str, column: &str) -> bool {
+    NARROW_PG_INTEGERS.contains(&(table, column))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::schema::POSTGRES_BASELINE_DDL;
+
+    #[test]
+    fn narrow_pg_integers_match_postgres_baseline_ddl() {
+        let mut from_ddl = BTreeSet::new();
+        for table in CANONICAL_TABLES {
+            let pg_start = format!("CREATE TABLE IF NOT EXISTS {} (", table.name);
+            let (_, rest) = POSTGRES_BASELINE_DDL
+                .split_once(&pg_start)
+                .unwrap_or_else(|| panic!("missing table {}", table.name));
+            let (body, _) = rest.split_once("\n)").unwrap();
+            for line in body.lines() {
+                let mut words = line.split_ascii_whitespace();
+                let Some(name) = words.next() else { continue };
+                if words.next().map(|t| t.trim_end_matches(',')) == Some("INTEGER") {
+                    from_ddl.insert((table.name, name));
+                }
+            }
+        }
+        let compiled: BTreeSet<(&str, &str)> = NARROW_PG_INTEGERS.iter().copied().collect();
+        assert_eq!(compiled, from_ddl);
+    }
+}

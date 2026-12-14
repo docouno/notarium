@@ -944,6 +944,7 @@ async fn postgres_spool_import_cancels_during_a_blocked_source_read() {
             },
             4096,
             4096,
+            &[],
             cancellation.clone(),
             &mut target,
         );
@@ -1646,6 +1647,7 @@ async fn verify_streamed_checkpoint(case: &BackendCase, spool: &[u8], checkpoint
         std::io::Cursor::new(spool.to_vec()),
         bytes,
         ROW_LIMIT,
+        &[],
         Cancellation::default(),
         &mut tx,
     )

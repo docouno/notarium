@@ -63,7 +63,7 @@ const fn str_eq(a: &str, b: &str) -> bool {
 }
 
 /// Resolve a canonical table column index at compile time against `CANONICAL_TABLES`.
-pub(super) const fn col(table: &str, column: &str) -> usize {
+pub(crate) const fn col(table: &str, column: &str) -> usize {
     let mut t = 0;
     while t < CANONICAL_TABLES.len() {
         if str_eq(CANONICAL_TABLES[t].name, table) {
@@ -83,18 +83,18 @@ pub(super) const fn col(table: &str, column: &str) -> usize {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct SpoolRow<'a>(pub(super) &'a [PostgresSpoolValue]);
+pub(crate) struct SpoolRow<'a>(pub(crate) &'a [PostgresSpoolValue]);
 
 impl<'a> SpoolRow<'a> {
     #[inline]
-    pub(super) fn value(&self, index: usize) -> Result<&'a PostgresSpoolValue, PortError> {
+    pub(crate) fn value(&self, index: usize) -> Result<&'a PostgresSpoolValue, PortError> {
         self.0
             .get(index)
             .ok_or_else(|| invalid(ValidationReason::InvalidArchive))
     }
 
     #[inline]
-    pub(super) fn text(&self, index: usize) -> Result<&'a str, PortError> {
+    pub(crate) fn text(&self, index: usize) -> Result<&'a str, PortError> {
         match self.value(index)? {
             PostgresSpoolValue::Text(s) => Ok(s),
             _ => Err(invalid(ValidationReason::InvalidArchive)),
@@ -102,7 +102,7 @@ impl<'a> SpoolRow<'a> {
     }
 
     #[inline]
-    pub(super) fn opt_text(&self, index: usize) -> Result<Option<&'a str>, PortError> {
+    pub(crate) fn opt_text(&self, index: usize) -> Result<Option<&'a str>, PortError> {
         match self.value(index)? {
             PostgresSpoolValue::Null => Ok(None),
             PostgresSpoolValue::Text(s) => Ok(Some(s)),
@@ -111,7 +111,7 @@ impl<'a> SpoolRow<'a> {
     }
 
     #[inline]
-    pub(super) fn int(&self, index: usize) -> Result<i64, PortError> {
+    pub(crate) fn int(&self, index: usize) -> Result<i64, PortError> {
         match self.value(index)? {
             PostgresSpoolValue::Int(n) => Ok(*n),
             _ => Err(invalid(ValidationReason::InvalidArchive)),
@@ -119,7 +119,7 @@ impl<'a> SpoolRow<'a> {
     }
 
     #[inline]
-    pub(super) fn opt_int(&self, index: usize) -> Result<Option<i64>, PortError> {
+    pub(crate) fn opt_int(&self, index: usize) -> Result<Option<i64>, PortError> {
         match self.value(index)? {
             PostgresSpoolValue::Null => Ok(None),
             PostgresSpoolValue::Int(n) => Ok(Some(*n)),
@@ -128,7 +128,7 @@ impl<'a> SpoolRow<'a> {
     }
 
     #[inline]
-    pub(super) fn bytes(&self, index: usize) -> Result<&'a [u8], PortError> {
+    pub(crate) fn bytes(&self, index: usize) -> Result<&'a [u8], PortError> {
         match self.value(index)? {
             PostgresSpoolValue::Bytes(b) => Ok(b),
             _ => Err(invalid(ValidationReason::InvalidArchive)),
@@ -136,59 +136,19 @@ impl<'a> SpoolRow<'a> {
     }
 
     #[inline]
-    pub(super) fn opt_bytes(&self, index: usize) -> Result<Option<&'a [u8]>, PortError> {
+    pub(crate) fn opt_bytes(&self, index: usize) -> Result<Option<&'a [u8]>, PortError> {
         match self.value(index)? {
             PostgresSpoolValue::Null => Ok(None),
             PostgresSpoolValue::Bytes(b) => Ok(Some(b)),
             _ => Err(invalid(ValidationReason::InvalidArchive)),
         }
     }
-}
 
-/// 32-bit `INTEGER` columns in the PostgreSQL canonical baseline schema (verified by unit test).
-const NARROW_PG_INTEGERS: &[(&str, &str)] = &[
-    ("schema_meta", "singleton_id"),
-    ("schema_meta", "schema_version"),
-    ("schema_meta", "epoch_version"),
-    ("schema_meta", "initialized_at_nsec"),
-    ("schema_meta", "updated_at_nsec"),
-    ("spaces", "created_at_nsec"),
-    ("folder_heads", "is_root"),
-    ("folder_heads", "is_project"),
-    ("folder_heads", "updated_at_nsec"),
-    ("note_heads", "visibility_mask"),
-    ("note_heads", "created_at_nsec"),
-    ("note_heads", "updated_at_nsec"),
-    ("space_field_schemas", "is_current"),
-    ("space_field_schemas", "created_at_nsec"),
-    ("revisions", "created_at_nsec"),
-    ("revision_purge_fences", "created_at_nsec"),
-    ("blob_publications", "manifest_sealed"),
-    ("blob_publications", "part_count"),
-    ("blob_parts", "part_index"),
-    ("blob_parts", "upload_confirmed"),
-    ("blob_retirement_targets", "part_index"),
-    ("blob_retirement_targets", "marker_verified"),
-    ("blob_retirement_targets", "versions_deleted"),
-    ("blob_retirement_targets", "target_completed"),
-    ("backup_holds", "scoped_export"),
-    ("command_receipts", "envelope_version"),
-    ("change_payloads", "erased_by_purge"),
-    ("agent_run_heads", "updated_at_nsec"),
-    ("chat_threads", "created_at_nsec"),
-    ("chat_threads", "updated_at_nsec"),
-    ("chat_entries", "ext_space_tainted"),
-    ("chat_entries", "is_chain_node"),
-    ("chat_entries", "branch_depth"),
-    ("chat_entries", "checkpoint_stale"),
-    ("chat_entries", "human_origin"),
-    ("chat_entries", "body_format"),
-    ("chat_pending_inputs", "mentions_agent"),
-    ("content_jobs", "payload_erased_by_purge"),
-    ("content_jobs", "required_classes_mask"),
-    ("content_jobs", "attempts"),
-    ("space_job_progress_versions", "required_classes_mask"),
-];
+    #[inline]
+    pub(crate) fn is_null(&self, index: usize) -> Result<bool, PortError> {
+        Ok(matches!(self.value(index)?, PostgresSpoolValue::Null))
+    }
+}
 
 #[derive(Debug, Eq, PartialEq, Ord, PartialOrd)]
 struct ForeignKey {
@@ -404,7 +364,7 @@ impl PgRowChecks {
                 .iter()
                 .map(|column| column.name.to_owned())
                 .collect();
-            let integers = NARROW_PG_INTEGERS
+            let integers = notarium_canonical::schema::manifest::NARROW_PG_INTEGERS
                 .iter()
                 .filter_map(|&(t, c)| (t == table.name).then_some(c))
                 .collect::<BTreeSet<_>>();
@@ -2668,28 +2628,6 @@ mod tests {
         )
         .unwrap();
         assert!(check_sqlite_canonical(&db).is_err());
-    }
-
-    #[test]
-    fn narrow_pg_integer_columns_match_postgres_baseline_ddl() {
-        use notarium_canonical::schema::POSTGRES_BASELINE_DDL;
-        let mut from_ddl = BTreeSet::new();
-        for table in CANONICAL_TABLES {
-            let pg_start = format!("CREATE TABLE IF NOT EXISTS {} (", table.name);
-            let (_, rest) = POSTGRES_BASELINE_DDL
-                .split_once(&pg_start)
-                .unwrap_or_else(|| panic!("missing table {}", table.name));
-            let (body, _) = rest.split_once("\n)").unwrap();
-            for line in body.lines() {
-                let mut words = line.split_ascii_whitespace();
-                let Some(name) = words.next() else { continue };
-                if words.next().map(|t| t.trim_end_matches(',')) == Some("INTEGER") {
-                    from_ddl.insert((table.name, name));
-                }
-            }
-        }
-        let compiled: BTreeSet<(&str, &str)> = NARROW_PG_INTEGERS.iter().copied().collect();
-        assert_eq!(compiled, from_ddl);
     }
 
     #[test]

@@ -93,6 +93,8 @@ pub struct ControlBackup {
     pub(crate) admission: Arc<Semaphore>,
     #[cfg(test)]
     fail_late_rollback: bool,
+    #[cfg(test)]
+    late_rollback_injected: Arc<std::sync::atomic::AtomicBool>,
 }
 impl ControlBackup {
     pub fn new(
@@ -118,6 +120,8 @@ impl ControlBackup {
             admission: Arc::new(Semaphore::new(1)),
             #[cfg(test)]
             fail_late_rollback: false,
+            #[cfg(test)]
+            late_rollback_injected: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         })
     }
     pub fn default_budget(&self) -> BackupBudget {
@@ -191,6 +195,8 @@ impl BackupParticipantPort for ControlBackup {
                 session
                     .fail_late_rollback
                     .store(true, std::sync::atomic::Ordering::SeqCst);
+                *session.late_rollback_injected.lock().unwrap() =
+                    Some(self.late_rollback_injected.clone());
             }
             let mut guard = Preparing {
                 session: session.clone(),

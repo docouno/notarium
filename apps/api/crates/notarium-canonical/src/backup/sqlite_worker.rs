@@ -689,19 +689,16 @@ fn run_sqlite_spool_on_owner_thread(
         .map_err(|err| internal_not_committed("sqlite_verify_progress", err.to_string()))?;
         // Holds protect source CAS objects until the backup owner releases them.
         // Normalize the private copy before hashing and publishing its single database file.
-        dst.execute_batch(
-            "PRAGMA journal_mode = DELETE;
-             BEGIN;
-             DELETE FROM archive_export_shadows;
-             DELETE FROM archive_export_cuts;
-             DELETE FROM backup_holds;
-             UPDATE schema_meta SET open_session_id = NULL WHERE singleton_id = 1;
-             DELETE FROM archive_artifacts;
-             DELETE FROM archive_import_sources;
-             DELETE FROM archive_uploads;
-             COMMIT;",
-        )
-        .map_err(|err| {
+        let mut clear_sql = String::from("PRAGMA journal_mode = DELETE;\nBEGIN;\n");
+        for table in super::CAPTURE_TRANSIENT_TABLES {
+            clear_sql.push_str("DELETE FROM ");
+            clear_sql.push_str(table);
+            clear_sql.push_str(";\n");
+        }
+        clear_sql.push_str(
+            "UPDATE schema_meta SET open_session_id = NULL WHERE singleton_id = 1;\nCOMMIT;",
+        );
+        dst.execute_batch(&clear_sql).map_err(|err| {
             internal_not_committed("sqlite_backup_clear_source_holds", err.to_string())
         })?;
         let dst_witness =

@@ -137,34 +137,30 @@ pub(crate) async fn bind_paths(
                 Ok(outcomes) => outcomes,
                 Err(err) => return Ok(Err(PreflightError::from(err))),
             };
-            let mut updates: Vec<(String, FolderId)> = Vec::new();
+            let mut updates: Vec<(String, String, FolderId)> = Vec::new();
             for (pos, outcome) in outcomes.into_iter().enumerate() {
                 let placement = &page[check_indices[pos]].0;
                 match outcome {
-                    Ok(Some(id)) => updates.push((placement.path_key.clone(), id)),
+                    Ok(Some(id)) => {
+                        updates.push((placement.path_key.clone(), placement.entry_path.clone(), id))
+                    }
                     Ok(None) => {}
                     Err(err) => return Ok(Err(PreflightError::at(err, &placement.entry_path))),
                 }
             }
             if !updates.is_empty() {
-                db = scratch
+                let updated = scratch
                     .run(job.io(), move |_, _| {
-                        let tx = db.transaction().map_err(plan_error)?;
-                        {
-                            let mut stmt = tx
-                                .prepare_cached(
-                                    "UPDATE entries SET resolved_folder=?1 WHERE key=?2",
-                                )
-                                .map_err(plan_error)?;
-                            for (key, id) in updates {
-                                stmt.execute(params![id.as_str(), key])
-                                    .map_err(plan_error)?;
-                            }
+                        match apply_resolved_folder_updates(&mut db, &updates)? {
+                            Ok(()) => Ok(Ok(db)),
+                            Err(preflight) => Ok(Err(preflight)),
                         }
-                        tx.commit().map_err(plan_error)?;
-                        Ok(db)
                     })
                     .await?;
+                match updated {
+                    Ok(connection) => db = connection,
+                    Err(preflight) => return Ok(Err(preflight)),
+                }
             }
         }
         ordinal += page.len() as u64;
@@ -393,4 +389,131 @@ fn placement(
         new_ancestors,
         class,
     }))
+}
+
+fn is_budget_exceeded(err: &PortError) -> bool {
+    matches!(
+        err,
+        PortError::Domain(DomainError::ValidationFailed { diagnostic })
+            if diagnostic.reason == ValidationReason::BudgetExceeded
+    )
+}
+
+fn apply_resolved_folder_updates(
+    db: &mut Connection,
+    updates: &[(String, String, FolderId)],
+) -> Result<Result<(), PreflightError>, PortError> {
+    let tx = db.transaction().map_err(plan_error)?;
+    let mut rejected: Option<(PortError, String)> = None;
+    {
+        let mut stmt = tx
+            .prepare_cached("UPDATE entries SET resolved_folder=?1 WHERE key=?2")
+            .map_err(plan_error)?;
+        for (key, entry_path, id) in updates {
+            if let Err(err) = stmt.execute(params![id.as_str(), key]).map_err(plan_error) {
+                if is_budget_exceeded(&err) {
+                    rejected = Some((err, entry_path.clone()));
+                    break;
+                }
+                return Err(err);
+            }
+        }
+    }
+    if let Some((err, entry_path)) = rejected {
+        drop(tx);
+        return Ok(Err(PreflightError::at(err, &entry_path)));
+    }
+    if let Err(err) = tx.commit().map_err(plan_error) {
+        if is_budget_exceeded(&err) {
+            let entry_path = updates
+                .last()
+                .map(|(_, path, _)| path.as_str())
+                .unwrap_or_default();
+            return Ok(Err(PreflightError::at(err, entry_path)));
+        }
+        return Err(err);
+    }
+    Ok(Ok(()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use notarium_canonical::{JobCompletionOutcome, codec};
+    use notarium_core::ids::{HistoryIncarnation, SpaceId};
+
+    #[test]
+    fn resolved_folder_update_sqlite_full_surfaces_import_rejected_diagnostic() {
+        let dir = std::env::temp_dir().join(format!(
+            "notarium-plan-bind-budget-{}",
+            codec::new_prefixed_hex_id("t").unwrap()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("plan.sqlite");
+        let scope = HistoryScope {
+            space_id: SpaceId::from_bytes([1; 16]),
+            incarnation: HistoryIncarnation::from_bytes([2; 16]),
+        };
+        let mut db = super::super::create_plan(
+            &path,
+            &scope,
+            &JobId::from_bytes([3; 16]),
+            ContentDigest::from_bytes([4; 32]),
+            512 * 1024,
+        )
+        .unwrap();
+        let mut updates = Vec::new();
+        {
+            let tx = db.transaction().unwrap();
+            for i in 0u32..400 {
+                let name = format!("folder-{i:04}");
+                let mut raw = [0u8; 16];
+                raw[..4].copy_from_slice(&i.to_be_bytes());
+                let id = FolderId::from_bytes(raw);
+                tx.execute(
+                    "INSERT INTO entries(key, path, parent, slug, id) VALUES (?1, ?2, '', ?2, ?3)",
+                    params![name, name, id.as_str()],
+                )
+                .unwrap();
+                raw[15] = 1;
+                let resolved = FolderId::from_bytes(raw);
+                updates.push((name.clone(), name, resolved));
+            }
+            tx.commit().unwrap();
+        }
+        let page_count: i64 = db
+            .pragma_query_value(None, "page_count", |row| row.get(0))
+            .unwrap();
+        // Pin max_page_count to the exact current page count so writing resolved_folder
+        // across all 400 rows triggers SQLITE_FULL during the update or commit.
+        let applied: i64 = db
+            .pragma_update_and_check(None, "max_page_count", page_count, |row| row.get(0))
+            .unwrap();
+        assert_eq!(applied, page_count);
+
+        let preflight_err = apply_resolved_folder_updates(&mut db, &updates)
+            .expect("budget overflow must not escape as unattributed PortError")
+            .expect_err("tight page cap must trigger BudgetExceeded");
+        let outcome = preflight_err.outcome().unwrap();
+        assert!(
+            matches!(
+                &outcome,
+                JobCompletionOutcome::ImportRejected(diag)
+                    if diag.reason == ValidationReason::BudgetExceeded
+                        && diag.path.as_deref().is_some_and(|p| p.starts_with("folder-"))
+            ),
+            "expected attributed ImportRejected(BudgetExceeded), got {outcome:?}"
+        );
+
+        // Lifting the page cap allows the exact same updates to commit cleanly.
+        let _: i64 = db
+            .pragma_update_and_check(None, "max_page_count", page_count + 32, |row| row.get(0))
+            .unwrap();
+        apply_resolved_folder_updates(&mut db, &updates)
+            .unwrap()
+            .unwrap();
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

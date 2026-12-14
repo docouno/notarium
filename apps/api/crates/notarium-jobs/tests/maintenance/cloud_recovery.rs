@@ -183,8 +183,12 @@ pub(super) async fn exercise(
             "ALTER TABLE v1_canonical.spaces RENAME COLUMN active_epoch TO missing",
             "ALTER TABLE v1_canonical.spaces RENAME COLUMN missing TO active_epoch",
         ),
+        (
+            "ALTER TABLE v1_canonical.schema_meta RENAME TO missing_meta; ALTER TABLE v1_canonical.spaces RENAME TO missing_spaces",
+            "ALTER TABLE v1_canonical.missing_meta RENAME TO schema_meta; ALTER TABLE v1_canonical.missing_spaces RENAME TO spaces",
+        ),
     ] {
-        sqlx::query(damage).execute(&mut db).await.unwrap();
+        sqlx::raw_sql(damage).execute(&mut db).await.unwrap();
         assert_openers_blocked(&options, &config).await;
         let error = retry().await.unwrap_err();
         assert!(
@@ -193,7 +197,7 @@ pub(super) async fn exercise(
             "{damage}: {error:?}",
         );
         assert_eq!(pending(&mut db, false).await, histories);
-        sqlx::query(repair).execute(&mut db).await.unwrap();
+        sqlx::raw_sql(repair).execute(&mut db).await.unwrap();
     }
 
     // Only Control committed. Move one table aside without changing the epoch.
@@ -766,6 +770,49 @@ async fn reject_invalid_receipts(
         &target,
     ))
     .await;
+    // Live fsck on an already-open PostgreSQL runtime must reject a canonical
+    // table switched to UNLOGGED, then succeed again once durability is restored.
+    let RestoreTarget::Cloud(cloud_target) = &target else {
+        unreachable!("expected cloud restore target");
+    };
+    sqlx::query("ALTER TABLE v1_canonical.revisions SET UNLOGGED")
+        .execute(&mut *db)
+        .await
+        .unwrap();
+    let unlogged_err = run_fsck(
+        authority(ServicePurpose::Fsck),
+        FsckInput::Live {
+            canonical: &store,
+            control: &backup,
+        },
+        &cloud_target.external_keyring,
+        BackupOptions::default(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(
+            &unlogged_err,
+            PortError::Domain(DomainError::ValidationFailed { diagnostic })
+                if diagnostic.reason == ValidationReason::InvalidState
+        ),
+        "live fsck must reject UNLOGGED table with InvalidState, got {unlogged_err:?}"
+    );
+    sqlx::query("ALTER TABLE v1_canonical.revisions SET LOGGED")
+        .execute(&mut *db)
+        .await
+        .unwrap();
+    run_fsck(
+        authority(ServicePurpose::Fsck),
+        FsckInput::Live {
+            canonical: &store,
+            control: &backup,
+        },
+        &cloud_target.external_keyring,
+        BackupOptions::default(),
+    )
+    .await
+    .unwrap();
     sqlx::query("RESET search_path")
         .execute(&mut *db)
         .await

@@ -109,6 +109,16 @@ use crate::{
 };
 
 pub const POSTGRES_SPOOL_V1_MAGIC: &[u8] = b"NOTARIUM_PG_SPOOL_V1\n";
+/// Source-worker operational tables omitted from captured SQLite and PostgreSQL
+/// backup spools (ordered children before parents for SQLite DELETE).
+pub(super) const CAPTURE_TRANSIENT_TABLES: &[&str] = &[
+    "archive_export_shadows",
+    "archive_export_cuts",
+    "backup_holds",
+    "archive_artifacts",
+    "archive_import_sources",
+    "archive_uploads",
+];
 pub const PG_SLICE_MAX_BYTES: usize = 64 * 1024;
 // PostgreSQL must store each restored checkpoint as a single bytea.
 // Leave room for the varlena header below the one-GiB allocation limit.

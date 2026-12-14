@@ -287,6 +287,10 @@ impl Worker {
         };
         // A stable complete file exists before releasing the source cut. Uploading
         // or packaging later cannot retain a database snapshot through this handle.
+        #[cfg(test)]
+        self.session
+            .spool_copied
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         self.close_source().await?;
         self.session.finish_tracking()?;
         self.metrics.spool = started.elapsed();
@@ -305,11 +309,11 @@ impl Worker {
             if self.phase == Phase::Finished {
                 return Ok(());
             }
-            self.session.check()?;
+            self.session.check_and_record()?;
             let command = tokio::select! {
                 cmd = commands.recv() => cmd,
                 _ = self.session.operation.cancellation().cancelled() => {
-                    return self.session.check();
+                    return self.session.check_and_record();
                 }
             };
             match command {

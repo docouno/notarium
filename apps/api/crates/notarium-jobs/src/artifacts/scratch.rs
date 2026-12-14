@@ -202,7 +202,23 @@ impl ScratchDirectory {
         self.open_new_with(name, true)
     }
 
-    fn open_new_with(&self, name: &'static str, read: bool) -> Result<fs::File, PortError> {
+    pub(crate) fn open_new_named(&self, name: &str) -> Result<fs::File, PortError> {
+        self.open_new_with(name, false)
+    }
+
+    pub(crate) fn open_named(&self, name: &str) -> Result<fs::File, PortError> {
+        open_file(self.dir()?, name)
+    }
+
+    pub(crate) fn remove_named(&self, name: &str) -> Result<(), PortError> {
+        match self.dir()?.remove_file(name) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(storage_io(err)),
+        }
+    }
+
+    fn open_new_with(&self, name: &str, read: bool) -> Result<fs::File, PortError> {
         let mut options = OpenOptions::new();
         options
             .read(read)

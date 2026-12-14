@@ -265,8 +265,12 @@ fn index_zip<R: Read + Seek>(
                 (parent, Some(slug))
             };
             let parent_key = insert_directories(&tx, parent, &mut remaining_entries)?;
-            if directory && entry.size() != 0 {
-                return Err(invalid(ValidationReason::InvalidArchive));
+            if directory {
+                if entry.size() != 0 {
+                    return Err(invalid(ValidationReason::InvalidArchive));
+                }
+            } else {
+                use_entry(&mut remaining_entries)?;
             }
             let allowed = entry
                 .compressed_size()
@@ -313,15 +317,7 @@ fn index_zip<R: Read + Seek>(
             };
             expanded += stored_expanded;
             if let Some(slug) = slug {
-                let class = insert_note(
-                    &tx,
-                    index,
-                    name,
-                    &parent_key,
-                    slug,
-                    carrier,
-                    &mut remaining_entries,
-                )?;
+                let class = insert_note(&tx, index, name, &parent_key, slug, carrier)?;
                 if class == DocClass::EncryptedNote {
                     encrypted_bytes += stored_expanded;
                 }
@@ -489,7 +485,6 @@ fn insert_note(
     parent: &str,
     slug: &str,
     carrier: String,
-    remaining_entries: &mut usize,
 ) -> Result<DocClass, PortError> {
     PortableFilename::note_slug(slug)?;
     let class = frontmatter::declared_class(&carrier)?;
@@ -522,7 +517,6 @@ fn insert_note(
     let id = NoteId::from_bytes(codec::ordered_id_16()?);
     let digest = notarium_syntax::content_digest(&carrier);
     let key = lookup_key(path);
-    use_entry(remaining_entries)?;
     let inserted = tx.execute(
         "INSERT INTO entries(key, path, parent, slug, id, archive_entry, class, filename_key, title_key, slug_key, raw_digest, final_digest, carrier)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11, ?12)
@@ -1155,8 +1149,7 @@ mod tests {
         .unwrap();
         // The carrier fits. Storing and indexing its title exceeds the limit.
         let tx = db.transaction().unwrap();
-        let mut remaining = 2;
-        insert_note(&tx, 0, "A.md", "", "A", "# A".into(), &mut remaining).unwrap();
+        insert_note(&tx, 0, "A.md", "", "A", "# A".into()).unwrap();
         let error = insert_note(
             &tx,
             1,
@@ -1164,7 +1157,6 @@ mod tests {
             "",
             "B",
             format!("# {}", "t".repeat(64 * 1024)),
-            &mut remaining,
         )
         .unwrap_err();
         assert_eq!(error, invalid(ValidationReason::BudgetExceeded));
@@ -1796,5 +1788,18 @@ mod tests {
                         && diag.path.as_deref() == Some("note.md")
             ));
         }
+    }
+
+    #[test]
+    fn entry_budget_exhausted_by_implicit_dir_rejects_before_decoding_note() {
+        let scratch = Scratch::new();
+        let limits = ImportLimits {
+            entries: 1,
+            ..ImportLimits::default()
+        };
+        let bytes = zip(&[("docs/A.md", "---\nclass: skill\n---\n# Invalid")]);
+        let err = prepare_with_limits(bytes, &scratch.0.join("plan.sqlite"), limits).unwrap_err();
+        assert_eq!(err.error, invalid(ValidationReason::BudgetExceeded));
+        assert_eq!(err.path.as_deref(), Some("docs/A.md"));
     }
 }

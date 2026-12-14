@@ -743,7 +743,14 @@ pub async fn verify_postgres_catalog(
                 ));
             }
             let type_ok = match col_spec.kind {
-                LogicalColKind::Int => data_type == "integer" || data_type == "bigint",
+                LogicalColKind::Int => {
+                    let expected_type = if manifest::is_pg_narrow_int(spec.name, col_spec.name) {
+                        "integer"
+                    } else {
+                        "bigint"
+                    };
+                    data_type == expected_type
+                }
                 LogicalColKind::Text => data_type == "text",
                 LogicalColKind::Bytes => data_type == "bytea",
             };

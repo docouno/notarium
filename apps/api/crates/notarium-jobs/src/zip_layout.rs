@@ -191,16 +191,24 @@ fn read_layout(
         return Err(invalid_zip());
     }
     let mut spans = vec![EntrySpan { offset: 0, len: 0 }; entries.len()];
-    let mut metadata = 0;
+    let mut metadata = 0u64;
     for (index, &(start, central_index)) in order.iter().enumerate() {
         let stop = order
             .get(index + 1)
             .map_or(directory.start, |(offset, _)| *offset);
-        let span = local_entry(source, start, stop, &entries[central_index])?;
-        metadata += span.offset - start + (stop - span.offset - span.len);
+        // Local header + name + extra + optional data descriptor equals
+        // (stop - start) - stored. Enforce budget before reading/allocating them.
+        let entry_meta = stop
+            .checked_sub(start)
+            .and_then(|total| total.checked_sub(entries[central_index].stored))
+            .ok_or_else(invalid_zip)?;
+        metadata = metadata
+            .checked_add(entry_meta)
+            .ok_or_else(limit_exceeded)?;
         if metadata > max_local_metadata {
             return Err(limit_exceeded());
         }
+        let span = local_entry(source, start, stop, &entries[central_index])?;
         spans[central_index] = span;
     }
     Ok(spans)
@@ -685,6 +693,65 @@ mod tests {
         assert_eq!(
             open_zip(Cursor::new(over_cap), limits()).err(),
             Some(limit_exceeded())
+        );
+    }
+
+    #[test]
+    fn rejects_local_metadata_budget_before_reading_local_header() {
+        let mut bytes = Vec::new();
+        {
+            let mut zip = ZipWriter::new(Cursor::new(&mut bytes));
+            zip.start_file("a.md", SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(b"hello").unwrap();
+            zip.start_file("b.md", SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(b"world").unwrap();
+            zip.finish().unwrap();
+        }
+        let footer = bytes.len() - END_SIZE;
+        let cd_start = le32(&bytes, footer + 16) as u64;
+        let directory = read_directory(
+            &mut Cursor::new(&bytes),
+            &ZipLimits {
+                bytes: 1024 * 1024,
+                metadata_bytes: 1024 * 1024,
+                entries: 16,
+            },
+        )
+        .unwrap();
+        // Local metadata for the first entry is >= 34 bytes; cap at 16 so
+        // read_layout rejects before reading any local header byte.
+        struct RejectLocalRead {
+            inner: Cursor<Vec<u8>>,
+            cd_start: u64,
+            read_below_cd: bool,
+        }
+        impl Read for RejectLocalRead {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.inner.position() < self.cd_start {
+                    self.read_below_cd = true;
+                }
+                self.inner.read(buf)
+            }
+        }
+        impl Seek for RejectLocalRead {
+            fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+                self.inner.seek(pos)
+            }
+        }
+        let mut source = RejectLocalRead {
+            inner: Cursor::new(bytes),
+            cd_start,
+            read_below_cd: false,
+        };
+        let err = read_layout(&mut source, &directory, 16)
+            .err()
+            .expect("over-budget local metadata must be rejected");
+        assert_eq!(err, limit_exceeded());
+        assert!(
+            !source.read_below_cd,
+            "local header bytes must not be read once local metadata budget is exceeded"
         );
     }
 }

@@ -54,10 +54,12 @@ async fn run_spool_parser<T: Send + 'static>(
 /// Materialize a validated archive inside the coordinator's unpublished target
 /// transaction. Decode bounded rows on a dedicated worker and batch multi-row
 /// PostgreSQL inserts while keeping SQL identifiers tied to the schema manifest.
+/// Tables listed in `skip_tables` are omitted from insertion by caller policy.
 pub async fn import_postgres_spool(
     input: impl std::io::Read + Send + 'static,
     bytes: u64,
     row_limit: u64,
+    skip_tables: &'static [&'static str],
     cancellation: Cancellation,
     target: &mut Transaction<'_, Postgres>,
 ) -> Result<BackupWitness, PortError> {
@@ -109,19 +111,7 @@ pub async fn import_postgres_spool(
             false,
             |table, row| {
                 check()?;
-                if matches!(
-                    table.name,
-                    "archive_artifacts"
-                        | "archive_export_cuts"
-                        | "archive_export_shadows"
-                        | "archive_uploads"
-                        | "archive_import_sources"
-                        | "backup_holds"
-                        | "blob_gc_retries"
-                        | "blob_retirements"
-                        | "blob_retirement_targets"
-                        | "pending_purges"
-                ) {
+                if skip_tables.contains(&table.name) {
                     return Ok(());
                 }
                 let table_changed = pending

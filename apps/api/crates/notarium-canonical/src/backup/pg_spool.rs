@@ -657,6 +657,29 @@ pub(super) async fn stream_postgres_spool_v1(
                 format!("expected UTF8 server_encoding, got {encoding}"),
             ));
         }
+        // Verify all canonical tables are permanent regular tables (not UNLOGGED).
+        let expected_names: Vec<&str> = CANONICAL_TABLES.iter().map(|t| t.name).collect();
+        let permanent_count: i64 = run_pg_query_bounded(
+            started,
+            budget,
+            cancellation,
+            sqlx::query_scalar(
+                "SELECT COUNT(*)
+                 FROM pg_catalog.pg_class c
+                 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                 WHERE n.nspname = current_schema()
+                   AND c.relname = ANY($1)
+                   AND c.relkind = 'r'
+                   AND c.relpersistence = 'p'",
+            )
+            .bind(&expected_names)
+            .persistent(false)
+            .fetch_one(&mut *conn),
+        )
+        .await?;
+        if permanent_count != CANONICAL_TABLES.len() as i64 {
+            return Err(DomainError::validation(ValidationReason::InvalidState).into());
+        }
 
         // Header: magic + schema_version + manifest_checksum + witness_msgpack + table_count
         spool_writer.write_bytes(POSTGRES_SPOOL_V1_MAGIC, cancellation).await?;
@@ -684,15 +707,7 @@ pub(super) async fn stream_postgres_spool_v1(
             let col_count = u16::try_from(table.columns.len()).expect("col count fits in u16");
             spool_writer.write_bytes(&col_count.to_be_bytes(), cancellation).await?;
 
-            if matches!(
-                table.name,
-                "backup_holds"
-                    | "archive_export_cuts"
-                    | "archive_export_shadows"
-                    | "archive_artifacts"
-                    | "archive_import_sources"
-                    | "archive_uploads"
-            ) {
+            if super::CAPTURE_TRANSIENT_TABLES.contains(&table.name) {
                 // Include the required frames without source worker ownership,
                 // its export snapshots or pointers to unbacked job objects.
                 spool_writer.write_bytes(&[0], cancellation).await?;

@@ -60,9 +60,18 @@ WITH required(relation_name, column_name, type_name, not_null) AS (VALUES
            AND a.attnotnull = r.not_null AND NOT a.attisdropped
 ), stores AS (
     -- SQLx can create its ledger before committing the Control migration.
-    -- Once a store has application tables, all its witnesses must be intact.
+    -- Once a store has any non-ledger relation in its schema, all of its
+    -- required witnesses must be intact.
     SELECT schema_name, bool_and(valid) AS complete,
-           bool_and(NOT installed OR (ledger AND valid)) AS uninitialized
+           bool_and(NOT installed OR (ledger AND valid))
+           AND NOT EXISTS (
+               SELECT 1
+                 FROM pg_catalog.pg_class c
+                 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                WHERE n.nspname = checked.schema_name
+                  AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
+                  AND NOT (checked.schema_name = 'v1_control' AND c.relname = '_sqlx_migrations')
+           ) AS uninitialized
       FROM checked
      GROUP BY schema_name
 )

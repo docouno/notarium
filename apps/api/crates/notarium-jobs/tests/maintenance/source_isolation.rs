@@ -61,7 +61,7 @@ fn cancelled_sources_do_not_block_sqlite_snapshot_cleanup_on_the_same_runtime() 
                 let cancel = ctx.budget.cancellation.clone();
                 let operation = async {
                     if postgres {
-                        import_postgres_spool(source, 4096, 4096, ctx.budget.cancellation, &mut target)
+                        import_postgres_spool(source, 4096, 4096, &[], ctx.budget.cancellation, &mut target)
                             .await
                             .map(drop)
                     } else {

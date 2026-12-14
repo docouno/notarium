@@ -2946,6 +2946,13 @@ async fn postgres_catalog_rejects_tampered_triggers_and_function_attributes() {
                 "ALTER TABLE \"{schema}\".folder_heads ENABLE TRIGGER archive_privacy_folder_heads"
             ),
         ),
+        (
+            "widened INTEGER column to BIGINT",
+            format!("ALTER TABLE \"{schema}\".note_heads ALTER COLUMN created_at_nsec TYPE BIGINT"),
+            format!(
+                "ALTER TABLE \"{schema}\".note_heads ALTER COLUMN created_at_nsec TYPE INTEGER"
+            ),
+        ),
     ];
 
     for (label, tamper_sql, restore_sql) in cases {

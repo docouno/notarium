@@ -137,6 +137,7 @@ impl CasRecord {
 
 pub(crate) struct WorkDirectory {
     scratch: ScratchDirectory,
+    work_root: PathBuf,
     destination: PathBuf,
 }
 
@@ -157,11 +158,17 @@ impl WorkDirectory {
         let name = format!(".notarium-backup-{installation}");
         let parent_dir = Dir::open_ambient_dir(parent, ambient_authority()).map_err(io_error)?;
         let work = child_dir(&parent_dir, &name, true)?;
+        let work_root = parent.join(name);
         ScratchDirectory::reap(&work, cancellation, std::time::Duration::ZERO)?;
         Ok(Self {
-            scratch: ScratchDirectory::create_in(&work, &parent.join(name))?,
+            scratch: ScratchDirectory::create_in(&work, &work_root)?,
+            work_root,
             destination: destination.to_owned(),
         })
+    }
+
+    pub(crate) fn work_root(&self) -> PathBuf {
+        self.work_root.clone()
     }
 
     pub(crate) fn path(&self, name: &'static str) -> PathBuf {

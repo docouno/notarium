@@ -25,6 +25,10 @@ pub(crate) struct Session {
     pinned: Mutex<Option<Instant>>,
     #[cfg(test)]
     pub(super) fail_late_rollback: AtomicBool,
+    #[cfg(test)]
+    pub(super) spool_copied: AtomicBool,
+    #[cfg(test)]
+    pub(super) late_rollback_injected: Mutex<Option<Arc<AtomicBool>>>,
     started: Instant,
     remaining: Duration,
     wal: Option<PathBuf>,
@@ -62,6 +66,10 @@ impl Session {
             pinned: Mutex::new(None),
             #[cfg(test)]
             fail_late_rollback: AtomicBool::new(false),
+            #[cfg(test)]
+            spool_copied: AtomicBool::new(false),
+            #[cfg(test)]
+            late_rollback_injected: Mutex::new(None),
             started,
             remaining,
             wal,
@@ -113,9 +121,14 @@ impl Session {
     }
     #[cfg(test)]
     pub(super) fn rollback_reply(&self, result: Result<(), PortError>) -> Result<(), PortError> {
-        if self.fail_late_rollback.load(Ordering::SeqCst) {
+        if self.fail_late_rollback.load(Ordering::SeqCst)
+            && self.spool_copied.load(Ordering::SeqCst)
+        {
             // Simulate an expired snapshot and a lost acknowledgement after
             // the real rollback. Do not leave an open fixture transaction.
+            if let Some(flag) = self.late_rollback_injected.lock().unwrap().as_ref() {
+                flag.store(true, Ordering::SeqCst);
+            }
             self.limits.lock().unwrap().retention = BackupRetentionBudget::PostgresSnapshot {
                 max_age: Duration::ZERO,
             };
@@ -288,13 +301,23 @@ impl Session {
         }
         delay
     }
+    pub(crate) fn record_failure(&self, error: PortError) {
+        if let Ok(mut saved) = self.failure.lock() {
+            saved.get_or_insert(error);
+        }
+    }
+    pub(crate) fn check_and_record(&self) -> Result<(), PortError> {
+        if let Err(error) = self.check() {
+            self.record_failure(error.clone());
+            return Err(error);
+        }
+        Ok(())
+    }
     pub(super) fn should_interrupt(&self) -> bool {
         let Err(error) = self.check() else {
             return false;
         };
-        if let Ok(mut saved) = self.failure.lock() {
-            saved.get_or_insert(error);
-        }
+        self.record_failure(error);
         true
     }
     pub(crate) async fn watch_background(self: Arc<Self>) {

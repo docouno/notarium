@@ -933,6 +933,11 @@ async fn rebind_local(
     .await
 }
 
+pub(crate) const RESET_CONTENT_JOBS_SQL: &str =
+    "UPDATE content_jobs SET lease_owner=NULL, lease_until_ms=NULL, claim_space_epoch=NULL,
+         import_plan_digest=NULL, import_plan_msgpack=NULL, artifacts_json='[]',
+         result_msgpack=NULL, state=CASE WHEN state IN ('queued','running') THEN 'failed' ELSE state END;";
+
 // The verified catalog identifies the one publication shared by all live
 // references. Probing those references would rescan every owner per old copy.
 const PRUNE_PUBLICATIONS: &str = "DELETE FROM blob_publications AS p WHERE NOT EXISTS(
@@ -976,12 +981,12 @@ fn clear_operational_rows(
          DELETE FROM backup_holds;
          DELETE FROM blob_retirement_targets;
          DELETE FROM blob_retirements;
-         DELETE FROM pending_purges WHERE phase<>'completed';
-         DELETE FROM blob_catalog WHERE ref_count=0;
-         UPDATE content_jobs SET lease_owner=NULL, lease_until_ms=NULL, claim_space_epoch=NULL,
-             import_plan_digest=NULL, import_plan_msgpack=NULL, artifacts_json='[]',
-             result_msgpack=NULL, state=CASE WHEN state IN ('queued','running') THEN 'failed' ELSE state END;",
-    ).map_err(sql_error)?;
+         DELETE FROM pending_purges;
+         DELETE FROM blob_catalog WHERE ref_count=0;",
+    )
+    .map_err(sql_error)?;
+    tx.execute_batch(RESET_CONTENT_JOBS_SQL)
+        .map_err(sql_error)?;
     tx.execute(PRUNE_PUBLICATIONS, []).map_err(sql_error)?;
     tx.commit().map_err(sql_error)?;
     drop(db);

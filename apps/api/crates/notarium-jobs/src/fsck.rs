@@ -1074,28 +1074,37 @@ pub(crate) fn verify_postgres_schema_meta_row(
     expected_installation: &InstallationId,
     schema_version: &mut u32,
 ) -> Result<(), PortError> {
-    use PostgresSpoolValue::{Bytes, Int, Text};
-    let [
-        Int(1),
-        Int(version),
-        Int(epoch),
-        Text(installation),
-        Text(state),
-        Bytes(checksum),
-        ..,
-    ] = row
-    else {
-        return Err(invalid(ValidationReason::InvalidState));
-    };
-    if *schema_version != 0
-        || *epoch != i64::from(SUPPORTED_V1_EPOCH)
+    use crate::db_integrity::{SpoolRow, col};
+    let r = SpoolRow(row);
+    let invalid_state = |_| invalid(ValidationReason::InvalidState);
+    let singleton = r
+        .int(const { col("schema_meta", "singleton_id") })
+        .map_err(invalid_state)?;
+    let version = r
+        .int(const { col("schema_meta", "schema_version") })
+        .map_err(invalid_state)?;
+    let epoch = r
+        .int(const { col("schema_meta", "epoch_version") })
+        .map_err(invalid_state)?;
+    let installation = r
+        .text(const { col("schema_meta", "installation_id") })
+        .map_err(invalid_state)?;
+    let state = r
+        .text(const { col("schema_meta", "migration_state") })
+        .map_err(invalid_state)?;
+    let checksum = r
+        .bytes(const { col("schema_meta", "manifest_checksum") })
+        .map_err(invalid_state)?;
+    if singleton != 1
+        || *schema_version != 0
+        || epoch != i64::from(SUPPORTED_V1_EPOCH)
         || installation != expected_installation.as_str()
         || state != "ready"
     {
         return Err(invalid(ValidationReason::InvalidState));
     }
     *schema_version =
-        u32::try_from(*version).map_err(|_| invalid(ValidationReason::InvalidState))?;
+        u32::try_from(version).map_err(|_| invalid(ValidationReason::InvalidState))?;
     verify_schema_witness(*schema_version, checksum)
 }
 
@@ -1105,39 +1114,34 @@ pub(crate) fn verify_postgres_space_row(
     require_rotation: bool,
     observe: impl FnOnce(ChangeCursor, i64, SpaceIdentity) -> Result<(), PortError>,
 ) -> Result<(), PortError> {
-    use PostgresSpoolValue::{Bytes, Int, Text};
-    match (table, row) {
-        (
-            "spaces",
-            [
-                Text(id),
-                Bytes(history),
-                Text(root),
-                _,
-                _,
-                Text(kind),
-                Text(owner),
-                _,
-                Int(epoch),
-                Int(seq),
-                _,
-                _,
-                Int(sec),
-                Int(nsec),
-            ],
-        ) => {
-            check_space_record(root, owner, *epoch, *sec, *nsec, require_rotation)?;
+    use crate::db_integrity::{SpoolRow, col};
+    let r = SpoolRow(row);
+    match table {
+        "spaces" => {
+            let id = r.text(const { col("spaces", "space_id") })?;
+            let history = r.bytes(const { col("spaces", "history_incarnation") })?;
+            let root = r.text(const { col("spaces", "root_folder_id") })?;
+            let kind = r.text(const { col("spaces", "space_kind") })?;
+            let owner = r.text(const { col("spaces", "owner_id") })?;
+            let epoch = r.int(const { col("spaces", "active_epoch") })?;
+            let seq = r.int(const { col("spaces", "last_seq") })?;
+            let sec = r.int(const { col("spaces", "created_at_sec") })?;
+            let nsec = r.int(const { col("spaces", "created_at_nsec") })?;
+            check_space_record(root, owner, epoch, sec, nsec, require_rotation)?;
             observe(
-                cursor(id, history, *seq)?,
-                *epoch,
+                cursor(id, history, seq)?,
+                epoch,
                 SpaceIdentity::canonical(kind, owner)?,
             )
         }
-        ("archive_privacy", [_, Int(generation)]) => {
-            check_rotation_counter(*generation, require_rotation)
+        "archive_privacy" => {
+            let generation = r.int(const { col("archive_privacy", "generation") })?;
+            check_rotation_counter(generation, require_rotation)
         }
-        ("collab_sessions", [_, _, Int(lease), _, _, _, Text(state), ..]) => {
-            check_rotation_counter(*lease, require_rotation && state == "active")
+        "collab_sessions" => {
+            let lease = r.int(const { col("collab_sessions", "lease_epoch") })?;
+            let state = r.text(const { col("collab_sessions", "room_state") })?;
+            check_rotation_counter(lease, require_rotation && state == "active")
         }
         _ => Ok(()),
     }
@@ -1151,7 +1155,7 @@ fn verify_canonical_spool(
     mut index: Option<&mut CasIndex>,
     identities: &mut SpaceIdentities,
 ) -> Result<(SpaceCuts, u64, SpoolChatChecks), PortError> {
-    use PostgresSpoolValue::{Bytes, Int, Text};
+    use crate::db_integrity::{SpoolRow, col};
     let mut cuts = SpaceCuts::default();
     let mut revisions = 0;
     let mut schema_version = 0;
@@ -1165,20 +1169,25 @@ fn verify_canonical_spool(
         |table, row| {
             check_cancelled(&budget.cancellation)?;
             checks.check(table, row, None)?;
-            match (table.name, row) {
-                ("schema_meta", row) => {
+            match table.name {
+                "schema_meta" => {
                     verify_postgres_schema_meta_row(
                         row,
                         &manifest.installation,
                         &mut schema_version,
                     )?;
                 }
-                ("revisions", _) => revisions += 1,
-                ("blob_catalog", [Text(space), Bytes(digest), Int(raw), _, Int(refs), ..]) => {
-                    if *refs > 0
+                "revisions" => revisions += 1,
+                "blob_catalog" => {
+                    let r = SpoolRow(row);
+                    let space = r.text(const { col("blob_catalog", "space_id") })?;
+                    let digest = r.bytes(const { col("blob_catalog", "content_blake3") })?;
+                    let raw = r.int(const { col("blob_catalog", "raw_size") })?;
+                    let refs = r.int(const { col("blob_catalog", "ref_count") })?;
+                    if refs > 0
                         && let Some(index) = index.as_deref_mut()
                     {
-                        index.expect(ordinal, space, digest, *raw)?;
+                        index.expect(ordinal, space, digest, raw)?;
                         ordinal += 1;
                     }
                 }
@@ -1233,27 +1242,23 @@ fn verify_canonical_spool(
                     }
                     return Ok(());
                 }
-                if let (
-                    "blob_catalog",
-                    [
-                        Text(space),
-                        Bytes(hash),
-                        Int(raw),
-                        _,
-                        Int(refs),
-                        Text(publication),
-                        ..,
-                    ],
-                ) = (table.name, row)
-                    && *refs > 0
-                {
-                    let current = cas_ordinal;
-                    cas_ordinal += 1;
-                    if let Some(index) = index.as_deref_mut()
-                        && keys.includes_publication(space, publication)
-                    {
-                        let record = index.expect(current, space, hash, *raw)?;
-                        note_archived_parts(keys, &index.data, record, publication, budget)?;
+                if table.name == "blob_catalog" {
+                    let r = SpoolRow(row);
+                    let refs = r.int(const { col("blob_catalog", "ref_count") })?;
+                    if refs > 0 {
+                        let space = r.text(const { col("blob_catalog", "space_id") })?;
+                        let hash = r.bytes(const { col("blob_catalog", "content_blake3") })?;
+                        let raw = r.int(const { col("blob_catalog", "raw_size") })?;
+                        let publication =
+                            r.text(const { col("blob_catalog", "current_publication_id") })?;
+                        let current = cas_ordinal;
+                        cas_ordinal += 1;
+                        if let Some(index) = index.as_deref_mut()
+                            && keys.includes_publication(space, publication)
+                        {
+                            let record = index.expect(current, space, hash, raw)?;
+                            note_archived_parts(keys, &index.data, record, publication, budget)?;
+                        }
                     }
                 }
                 keys.canonical(&mut checks, table, row)?;

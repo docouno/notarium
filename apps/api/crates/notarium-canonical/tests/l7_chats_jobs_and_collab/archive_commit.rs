@@ -1365,9 +1365,13 @@ async fn pinned_import_heartbeat_preserves_monotonic_progress() {
             .await
             .unwrap();
             let entered = Arc::new(AtomicBool::new(false));
+            let unlocked = Arc::new(std::sync::Mutex::new(None::<std::time::Instant>));
+            let unlocked_writer = unlocked.clone();
             let mut short = ctx();
             // The read itself has a separate 240 ms snapshot ceiling.
-            short.budget.remaining = Duration::from_millis(660);
+            // 180 ms read wait + 600 ms revalidation = 780 ms > 700 ms budget,
+            // while each phase alone fits with >= 100 ms headroom.
+            short.budget.remaining = Duration::from_millis(700);
             let (result, ()) = tokio::join!(
                 store.apply_import_folder(
                     &short,
@@ -1377,9 +1381,15 @@ async fn pinned_import_heartbeat_preserves_monotonic_progress() {
                     ArchiveCommitAuthority::new(Box::new(SlowRevalidation(entered.clone()))),
                 ),
                 async {
-                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    tokio::time::sleep(Duration::from_millis(180)).await;
+                    *unlocked_writer.lock().unwrap() = Some(std::time::Instant::now());
                     sqlx::query("ROLLBACK").execute(&mut reader).await.unwrap();
                 },
+            );
+            let since_unlock = unlocked.lock().unwrap().unwrap().elapsed();
+            assert!(
+                since_unlock < Duration::from_millis(700),
+                "ordinal {ordinal}: elapsed after unlock ({since_unlock:?}) must stay below a fresh budget",
             );
             assert!(
                 entered.load(Ordering::SeqCst),

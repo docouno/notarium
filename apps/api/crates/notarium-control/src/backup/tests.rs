@@ -985,6 +985,10 @@ async fn postgres_late_rollback_failure_survives_the_final_cleanup_ack() {
         .spool(limits, Cancellation::default())
         .await
         .unwrap_err();
+    assert!(
+        participant.late_rollback_injected.load(Ordering::SeqCst),
+        "injection must trigger only after copy and sync reach close_source"
+    );
     assert_eq!(error, failure());
     assert_eq!(snapshot.close().await, Err(error));
     hold.release().await.unwrap();
@@ -994,6 +998,61 @@ async fn postgres_late_rollback_failure_survives_the_final_cleanup_ack() {
     drop(participant);
     fixture.close().await;
     fs::remove_dir_all(data.root()).unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn sqlite_pin_wal_budget_exceeded_survives_worker_exit() {
+    let _guard = crate::TEST_RESOURCE_LOCK.lock().await;
+    let (fixture, participant, data) = fixture(false, "backup_pin_wal_budget").await;
+    let mut limits = participant.default_budget();
+    limits.retention = BackupRetentionBudget::SqliteWal {
+        max_pinned_bytes: 1,
+    };
+    let mut prepared = participant
+        .prepare(
+            context(ServicePurpose::Backup),
+            BackupId::from_bytes([58; 16]),
+            limits,
+        )
+        .await
+        .unwrap();
+    let hold = prepared.acquire_hold().await.unwrap();
+    // Grow the WAL past max_pinned_bytes between prepare() and pause_writes().
+    update(fixture.store.clone(), "wal-over-limit").await;
+    let mut pause = prepared.pause_writes().await.unwrap();
+    let snapshot = pause.open_cut().await.unwrap();
+    let resume_err = pause.resume().await.unwrap_err();
+    assert_eq!(resume_err, invalid(ValidationReason::BudgetExceeded));
+    snapshot.close().await.unwrap();
+    hold.release().await.unwrap();
+    drop(prepared);
+    idle(&participant).await;
+    assert_eq!(incomplete(&data), 0);
+    // Subsequent backup with normal budget succeeds, confirming participant availability.
+    let normal = participant.default_budget();
+    let mut next = participant
+        .prepare(
+            context(ServicePurpose::Backup),
+            BackupId::from_bytes([59; 16]),
+            normal,
+        )
+        .await
+        .unwrap();
+    let next_hold = next.acquire_hold().await.unwrap();
+    let mut next_pause = next.pause_writes().await.unwrap();
+    let mut next_snap = next_pause.open_cut().await.unwrap();
+    next_pause.resume().await.unwrap();
+    let spool = next_snap
+        .spool(normal, Cancellation::default())
+        .await
+        .unwrap();
+    spool.close().await.unwrap();
+    next_snap.close().await.unwrap();
+    next_hold.release().await.unwrap();
+    drop(next);
+    idle(&participant).await;
+    drop(participant);
+    fixture.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -253,6 +253,7 @@ async fn restore_locked(
             "UPDATE notarium_restore.readiness r SET phase='ready' FROM (",
             include_str!("../../../../sql/restore_catalog.sql"),
             ") catalog WHERE catalog.complete
+               AND (SELECT COUNT(*) FROM notarium_restore.readiness) = 1
                AND r.singleton=1 AND r.canonical_loaded AND r.phase='loading' AND r.archive_digest=$1",
         ))
         .bind(gate.archive.as_bytes().as_slice())
@@ -1087,10 +1088,29 @@ async fn restore_canonical_rows(
             .map_err(pg_error)
     })
     .await?;
+    // Operational and source-generation tables excluded from Cloud restore
+    // materialization; restored S3 blob_publications/blob_parts are built
+    // directly from `pg_temp.notarium_restored_parts` below.
+    const CLOUD_RESTORE_SKIP_TABLES: &[&str] = &[
+        "archive_artifacts",
+        "archive_export_cuts",
+        "archive_export_shadows",
+        "archive_uploads",
+        "archive_import_sources",
+        "account_catalog_receipts",
+        "backup_holds",
+        "blob_gc_retries",
+        "blob_retirements",
+        "blob_retirement_targets",
+        "blob_publications",
+        "blob_parts",
+        "pending_purges",
+    ];
     let imported = import_postgres_spool(
         authenticated_payload(archive.canonical()?, archive.manifest.canonical),
         archive.manifest.canonical.bytes,
         options.max_pg_row_bytes,
+        CLOUD_RESTORE_SKIP_TABLES,
         cancellation.clone(),
         &mut tx,
     )
@@ -1100,18 +1120,14 @@ async fn restore_canonical_rows(
         return Err(invalid(ValidationReason::InvalidDigest));
     }
     cancellable(cancellation, async {
-        sqlx::raw_sql(
-            "DELETE FROM account_catalog_receipts;
-             DELETE FROM blob_parts;
-             DELETE FROM blob_publications;
-             DELETE FROM blob_catalog WHERE ref_count=0;
-             UPDATE content_jobs SET lease_owner=NULL, lease_until_ms=NULL, claim_space_epoch=NULL,
-                 import_plan_digest=NULL, import_plan_msgpack=NULL, artifacts_json='[]', result_msgpack=NULL,
-                 state=CASE WHEN state IN ('queued','running') THEN 'failed' ELSE state END;",
-        )
-        .execute(&mut *tx)
-        .await
-        .map_err(pg_error)?;
+        sqlx::raw_sql("DELETE FROM blob_catalog WHERE ref_count=0;")
+            .execute(&mut *tx)
+            .await
+            .map_err(pg_error)?;
+        sqlx::raw_sql(super::RESET_CONTENT_JOBS_SQL)
+            .execute(&mut *tx)
+            .await
+            .map_err(pg_error)?;
         let now = codec::now_unix_ms()?;
         sqlx::query(
             "INSERT INTO blob_publications(
