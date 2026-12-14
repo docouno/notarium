@@ -35,7 +35,10 @@ Local staging, publication and cleanup run on blocking threads so that file
 operations do not stop the job from renewing its lease. A cancelled upload
 retains its slot and scratch files until the outstanding file operation
 ends. Maintenance reclaims abandoned scratch directories. Cleanup removes
-the owner marker last so it can resume after an interruption.
+the owner marker last so it can resume after an interruption. Before writing
+payloads, the worker syncs the marker file. On Unix it also syncs directory
+entries after creating the marker and after deleting all payloads, before
+removing the marker.
 Each worker polls its class for Spaces with queued jobs or reclaimable leases.
 After a claim it continues with the next Space and wraps to the beginning before
 applying the idle interval. A single busy Space can therefore drain continuously.
@@ -376,12 +379,15 @@ retries the recorded deletion with backoff.
   Before loading either store, restore reserves the prefix with a create-only
   `.notarium-restore-owner` object containing the target database's restore
   generation ID. Keep this object with the restored CAS. A retry checks the
-  same ID before resuming. Concurrent restores into different databases that
+  same ID before resuming. HTTP 408, 429 and 5xx responses while listing
+  the prefix or reading or creating its owner allow a retry on the same target.
+  Concurrent restores into different databases that
   select the same empty prefix can publish at most one installation. A ready
   installation retains its namespace owner. On replay, missing installation
   state in PostgreSQL produces `InvalidState`. Both stores check the same
   persistent readiness table and require a 16-byte namespace owner before
-  opening a restored installation. A missing S3 owner object
+  opening a restored installation. Both check that the required epoch,
+  schema and history columns exist with their expected types and nullability. A missing S3 owner object
   produces `InvalidAuthority`. Use a fresh database and prefix for another
   restore.
 

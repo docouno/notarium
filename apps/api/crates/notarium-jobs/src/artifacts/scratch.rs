@@ -80,13 +80,16 @@ impl ScratchDirectory {
             lock: Some(FileLock(lock)),
             remove_on_drop: true,
         };
-        scratch
+        // Persist ownership before a payload can survive a power loss.
+        let marker = &mut scratch
             .lock
             .as_mut()
             .expect("new scratch holds owner lock")
-            .0
-            .write_all(SCRATCH_MARKER)
-            .map_err(storage_io)?;
+            .0;
+        marker.write_all(SCRATCH_MARKER).map_err(storage_io)?;
+        marker.sync_all().map_err(storage_io)?;
+        sync_dir(scratch.dir()?).map_err(storage_io)?;
+        sync_dir(work).map_err(storage_io)?;
         Ok(scratch)
     }
 
@@ -252,6 +255,8 @@ impl ScratchDirectory {
                 }
             }
         }
+        // Make every payload unlink durable before discarding ownership.
+        sync_dir(&dir)?;
         dir.remove_file(SCRATCH_LOCK)?;
         // Windows keeps an unlinked file in delete-pending state until its
         // last handle closes, so release `.owner` before removing the empty
@@ -444,6 +449,9 @@ mod tests {
         INTERRUPT_SCRATCH_CLEANUP.set(true);
         assert!(reap(Duration::ZERO).is_err());
         check_remaining(1);
+        INTERRUPT_SCRATCH_CLEANUP.set(true);
+        assert!(reap(Duration::ZERO).is_err());
+        check_remaining(0);
         age(&path);
         reap(SCRATCH_GRACE).unwrap();
         assert!(!path.exists());

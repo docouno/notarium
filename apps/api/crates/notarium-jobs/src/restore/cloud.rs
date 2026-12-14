@@ -10,11 +10,15 @@ use bytes::Bytes;
 use cap_std::{ambient_authority, fs::Dir};
 use http::Method;
 use notarium_canonical::{
-    CanonicalConfig, CanonicalRuntime, PgConnectConfig, S3Config, SqlBackendConfig, WriterConfig,
+    CanonicalConfig, CanonicalRuntime, PgConnectConfig, S3BucketModePolicy, S3Config,
+    SqlBackendConfig, WriterConfig,
     backup::{import_postgres_spool, verify_schema_witness},
     blobs::{
         PreparedBlobPart, S3_MAX_RAW_CHUNK_BYTES,
-        s3::{ReqwestS3Transport, S3BlobStore, S3RawRequest, S3Transport, namespace_fingerprint},
+        s3::{
+            ReqwestS3Transport, S3BlobStore, S3RawRequest, S3Transport, namespace_fingerprint,
+            require_empty_prefix,
+        },
     },
     build_pg_connect_options, codec,
 };
@@ -396,7 +400,12 @@ async fn open_gate(
     if !empty {
         return Err(invalid(ValidationReason::InvalidState));
     }
-    require_empty_prefix(s3, prefix).await?;
+    require_empty_prefix(
+        &ReqwestS3Transport::new(s3)?,
+        s3.bucket_mode_policy,
+        &format!("{prefix}/"),
+    )
+    .await?;
     let namespace_owner = codec::csprng_16()?.to_vec();
     let mut histories = archive.cuts.histories.clone();
     for cursor in &mut histories {
@@ -446,34 +455,14 @@ async fn bind_prefix(
     owner: &[u8],
     reserving: bool,
 ) -> Result<(), PortError> {
-    let transport = ReqwestS3Transport::new(config)?;
-    let request = S3RawRequest {
-        method: Method::GET,
-        key: Some(format!("{prefix}/.notarium-restore-owner")),
-        query: Vec::new(),
-        headers: Vec::new(),
-        body: Bytes::new(),
-    };
-    let mut object = transport.send_bounded(request.clone(), 8192).await?;
-    if object.status == 404 && reserving {
-        // Both databases may have observed an empty prefix. The conditional
-        // create is the point at which exactly one durable database nonce wins.
-        require_empty_prefix(config, prefix).await?;
-        let put = S3RawRequest {
-            method: Method::PUT,
-            headers: vec![("if-none-match".into(), "*".into())],
-            body: Bytes::copy_from_slice(owner),
-            ..request.clone()
-        };
-        let response = transport.send_bounded(put, 8192).await?;
-        if !matches!(response.status, 200 | 201 | 409 | 412) {
-            return Err(invalid(ValidationReason::InvalidState));
-        }
-        object = transport.send_bounded(request, 8192).await?;
-    }
-    if object.status != 200 || object.body.as_ref() != owner {
-        return Err(invalid(ValidationReason::InvalidAuthority));
-    }
+    check_prefix_owner(
+        &ReqwestS3Transport::new(config)?,
+        config.bucket_mode_policy,
+        prefix,
+        owner,
+        reserving,
+    )
+    .await?;
     if reserving {
         sqlx::query("UPDATE notarium_restore.readiness SET phase='loading' WHERE singleton=1 AND phase='reserving' AND namespace_owner=$1")
             .bind(owner).execute(conn).await.map_err(pg_error)?;
@@ -481,14 +470,47 @@ async fn bind_prefix(
     Ok(())
 }
 
-async fn require_empty_prefix(config: &S3Config, prefix: &str) -> Result<(), PortError> {
-    let transport = ReqwestS3Transport::new(config)?;
-    notarium_canonical::blobs::s3::require_empty_prefix(
-        &transport,
-        config.bucket_mode_policy,
-        &format!("{prefix}/"),
-    )
-    .await
+async fn check_prefix_owner(
+    transport: &dyn S3Transport,
+    policy: S3BucketModePolicy,
+    prefix: &str,
+    owner: &[u8],
+    reserving: bool,
+) -> Result<(), PortError> {
+    let request = S3RawRequest {
+        method: Method::GET,
+        key: Some(format!("{prefix}/.notarium-restore-owner")),
+        query: Vec::new(),
+        headers: Vec::new(),
+        body: Bytes::new(),
+    };
+    let mut object = transport
+        .send_bounded(request.clone(), 8192)
+        .await?
+        .check_available()?;
+    if object.status == 404 && reserving {
+        // Both databases may have observed an empty prefix. The conditional
+        // create is the point at which exactly one durable database nonce wins.
+        require_empty_prefix(transport, policy, &format!("{prefix}/")).await?;
+        let put = S3RawRequest {
+            method: Method::PUT,
+            headers: vec![("if-none-match".into(), "*".into())],
+            body: Bytes::copy_from_slice(owner),
+            ..request.clone()
+        };
+        let response = transport.send_bounded(put, 8192).await?.check_available()?;
+        if !matches!(response.status, 200 | 201 | 409 | 412) {
+            return Err(invalid(ValidationReason::InvalidState));
+        }
+        object = transport
+            .send_bounded(request, 8192)
+            .await?
+            .check_available()?;
+    }
+    if object.status != 200 || object.body.as_ref() != owner {
+        return Err(invalid(ValidationReason::InvalidAuthority));
+    }
+    Ok(())
 }
 
 async fn restore_control_rows(
@@ -1364,6 +1386,74 @@ mod tests {
     use super::*;
     use notarium_core::ids::SpaceId;
     use std::io::Cursor;
+
+    #[tokio::test]
+    async fn prefix_owner_retries_transient_responses_without_overwriting_an_owner() {
+        use notarium_canonical::blobs::s3::S3RawResponse;
+        use notarium_core::{error::RetryAdvice, ports::PortFuture};
+        use std::{collections::VecDeque, sync::Mutex};
+
+        #[derive(Debug)]
+        struct Replies(Mutex<VecDeque<S3RawResponse>>);
+
+        impl S3Transport for Replies {
+            fn send(&self, req: S3RawRequest) -> PortFuture<'_, S3RawResponse> {
+                if req.method == Method::PUT {
+                    assert_eq!(req.headers, [("if-none-match".into(), "*".into())]);
+                    assert_eq!(req.body.as_ref(), &[1; 16]);
+                }
+                Box::pin(async { Ok(self.0.lock().unwrap().pop_front().unwrap()) })
+            }
+        }
+
+        let reply = |status, body| S3RawResponse {
+            status,
+            body: Bytes::from_static(body),
+            headers: Default::default(),
+        };
+        let success = [
+            reply(404, b""),
+            reply(200, b"<ListBucketResult><Prefix>p/</Prefix><KeyCount>0</KeyCount><IsTruncated>false</IsTruncated></ListBucketResult>"),
+            reply(200, b"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>"),
+            reply(200, b"<ListVersionsResult><Prefix>p/</Prefix><IsTruncated>false</IsTruncated></ListVersionsResult>"),
+            reply(200, b""),
+            reply(200, &[1; 16]),
+        ];
+        let policy = S3BucketModePolicy::RequireEnabled;
+        for status in [408, 429, 503] {
+            for step in 0..success.len() {
+                let mut script = VecDeque::from(success[..step].to_vec());
+                script.push_back(reply(status, b""));
+                // A failed PUT response may still have installed our marker.
+                let retry = if step >= 4 {
+                    &success[5..]
+                } else {
+                    &success[..]
+                };
+                script.extend(retry.iter().cloned());
+                let transport = Replies(Mutex::new(script));
+                let attempt = || check_prefix_owner(&transport, policy, "p", &[1; 16], true);
+                assert!(
+                    matches!(
+                        attempt().await,
+                        Err(PortError::Unavailable(failure))
+                            if matches!(failure.retry(), RetryAdvice::After(_))
+                    ),
+                    "status {status} at step {step}"
+                );
+                attempt().await.unwrap();
+                assert!(transport.0.lock().unwrap().is_empty());
+            }
+        }
+        for response in [reply(404, b""), reply(200, &[2; 16])] {
+            let transport = Replies(Mutex::new([response].into()));
+            assert!(matches!(
+                check_prefix_owner(&transport, policy, "p", &[1; 16], false).await,
+                Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+                    if diagnostic.reason == ValidationReason::InvalidAuthority
+            ));
+        }
+    }
 
     #[test]
     fn multipart_blob_staging_verifies_full_digest_before_emitting_any_part() {

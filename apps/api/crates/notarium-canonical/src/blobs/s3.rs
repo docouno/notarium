@@ -86,6 +86,18 @@ pub struct S3RawResponse {
 }
 
 impl S3RawResponse {
+    /// Preserve retry advice before interpreting a response as stored state.
+    pub fn check_available(self) -> Result<Self, PortError> {
+        if matches!(self.status, 408 | 429 | 500..=599) {
+            return Err(unavailable_retryable(
+                "s3_request_failed",
+                format!("S3 request returned HTTP {}", self.status),
+                Duration::from_millis(50),
+            ));
+        }
+        Ok(self)
+    }
+
     fn into_object_bytes(self, physical_key: &str) -> Result<Bytes, PortError> {
         if self.status != 200 {
             return Err(unavailable_retryable(
@@ -434,15 +446,10 @@ impl S3BlobStore {
         request: S3RawRequest,
         limit: usize,
     ) -> Result<S3RawResponse, PortError> {
-        let response = self.transport.send_bounded(request, limit).await?;
-        if matches!(response.status, 408 | 429 | 500..=599) {
-            return Err(unavailable_retryable(
-                "s3_request_failed",
-                format!("S3 request returned HTTP {}", response.status),
-                Duration::from_millis(50),
-            ));
-        }
-        Ok(response)
+        self.transport
+            .send_bounded(request, limit)
+            .await?
+            .check_available()
     }
 
     pub fn transport(&self) -> &Arc<dyn S3Transport> {
@@ -1551,12 +1558,16 @@ pub async fn require_empty_prefix(
             64 * 1024,
         )
     };
-    let objects = list(("list-type".into(), "2".into())).await?;
+    let objects = list(("list-type".into(), "2".into()))
+        .await?
+        .check_available()?;
     if objects.status != 200 || !empty_object_listing(response_xml(&objects)?, prefix)? {
         return Err(DomainError::validation(ValidationReason::InvalidState).into());
     }
     if resolve_bucket_mode(transport, policy).await? == S3BucketMode::Enabled {
-        let versions = list(("versions".into(), String::new())).await?;
+        let versions = list(("versions".into(), String::new()))
+            .await?
+            .check_available()?;
         if versions.status != 200 {
             return Err(DomainError::validation(ValidationReason::InvalidState).into());
         }

@@ -322,6 +322,38 @@ pub(super) async fn exercise(
         assert_eq!(retry().await.unwrap().histories, histories);
     }
 
+    // A readable journal alone cannot authorize either store to open.
+    for (damage, repair) in [
+        (
+            "ALTER TABLE v1_control.v1_storage_epoch RENAME COLUMN state TO missing",
+            "ALTER TABLE v1_control.v1_storage_epoch RENAME COLUMN missing TO state",
+        ),
+        (
+            "ALTER TABLE v1_canonical.schema_meta RENAME COLUMN manifest_checksum TO missing",
+            "ALTER TABLE v1_canonical.schema_meta RENAME COLUMN missing TO manifest_checksum",
+        ),
+        (
+            "ALTER TABLE v1_canonical.spaces ALTER COLUMN history_incarnation DROP NOT NULL",
+            "ALTER TABLE v1_canonical.spaces ALTER COLUMN history_incarnation SET NOT NULL",
+        ),
+        (
+            "ALTER TABLE v1_canonical.spaces ALTER COLUMN active_epoch TYPE numeric",
+            "ALTER TABLE v1_canonical.spaces ALTER COLUMN active_epoch TYPE bigint",
+        ),
+    ] {
+        sqlx::query(damage).execute(&mut db).await.unwrap();
+        assert_openers_blocked(&options, &config).await;
+        let error = retry().await.unwrap_err();
+        assert!(
+            matches!(&error, PortError::Domain(DomainError::ValidationFailed { diagnostic })
+                if diagnostic.reason == ValidationReason::InvalidState),
+            "{damage}: {error:?}",
+        );
+        assert_eq!(journal(&mut db, "ready", true).await, histories);
+        sqlx::query(repair).execute(&mut db).await.unwrap();
+    }
+    assert_eq!(retry().await.unwrap().histories, histories);
+
     Box::pin(reject_invalid_receipts(
         &mut db,
         &target,

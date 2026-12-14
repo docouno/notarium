@@ -1,21 +1,39 @@
--- Run under the restore advisory lock, before naming any journal columns.
--- The reserved schema may exist before the two stores have been loaded.
-SELECT to_regnamespace('notarium_restore') IS NOT NULL AS reserved,
-       (SELECT count(*) = 8
-          FROM pg_catalog.pg_class c
-          JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid
-         WHERE c.oid = to_regclass('notarium_restore.readiness')
+-- Run under the restore advisory lock before naming any witness columns.
+-- During a new restore only the journal is required until both stores load.
+WITH required(relation_name, column_name, type_name) AS (VALUES
+    ('notarium_restore.readiness', 'singleton', 'int4'),
+    ('notarium_restore.readiness', 'installation_id', 'text'),
+    ('notarium_restore.readiness', 'archive_digest', 'bytea'),
+    ('notarium_restore.readiness', 'object_namespace', 'bytea'),
+    ('notarium_restore.readiness', 'namespace_owner', 'bytea'),
+    ('notarium_restore.readiness', 'histories', 'text'),
+    ('notarium_restore.readiness', 'canonical_loaded', 'bool'),
+    ('notarium_restore.readiness', 'phase', 'text'),
+    ('v1_control.v1_storage_epoch', 'singleton', 'int8'),
+    ('v1_control.v1_storage_epoch', 'epoch_version', 'int8'),
+    ('v1_control.v1_storage_epoch', 'state', 'text'),
+    ('v1_control.v1_storage_epoch', 'installation_id', 'text'),
+    ('v1_canonical.schema_meta', 'singleton_id', 'int4'),
+    ('v1_canonical.schema_meta', 'schema_version', 'int4'),
+    ('v1_canonical.schema_meta', 'epoch_version', 'int4'),
+    ('v1_canonical.schema_meta', 'installation_id', 'text'),
+    ('v1_canonical.schema_meta', 'migration_state', 'text'),
+    ('v1_canonical.schema_meta', 'manifest_checksum', 'bytea'),
+    ('v1_canonical.spaces', 'space_id', 'text'),
+    ('v1_canonical.spaces', 'history_incarnation', 'bytea'),
+    ('v1_canonical.spaces', 'last_seq', 'int8'),
+    ('v1_canonical.spaces', 'active_epoch', 'int8')
+), checked AS (
+    SELECT r.relation_name = 'notarium_restore.readiness' AS is_journal,
+           a.attnum IS NOT NULL AS present
+      FROM required r
+      LEFT JOIN pg_catalog.pg_class c ON c.oid = to_regclass(r.relation_name)
            AND c.relkind = 'r' AND c.relpersistence = 'p'
+      LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid
+           AND a.attname = r.column_name::name AND a.atttypid = r.type_name::regtype
            AND a.attnotnull AND NOT a.attisdropped
-           AND ((a.attname = 'singleton' AND a.atttypid = 'int4'::regtype)
-             OR (a.attname = 'canonical_loaded' AND a.atttypid = 'bool'::regtype)
-             OR (a.attname IN ('installation_id', 'histories', 'phase') AND a.atttypid = 'text'::regtype)
-             OR (a.attname IN ('archive_digest', 'object_namespace', 'namespace_owner') AND a.atttypid = 'bytea'::regtype))
-       ) AS journal,
-       (SELECT count(*) = 3
-          FROM pg_catalog.pg_class
-         WHERE relkind = 'r' AND relpersistence = 'p'
-           AND oid IN (to_regclass('v1_control.v1_storage_epoch'),
-                       to_regclass('v1_canonical.schema_meta'),
-                       to_regclass('v1_canonical.spaces'))
-       ) AS witnesses
+)
+SELECT to_regnamespace('notarium_restore') IS NOT NULL AS reserved,
+       bool_and(present) FILTER (WHERE is_journal) AS journal,
+       bool_and(present) FILTER (WHERE NOT is_journal) AS witnesses
+  FROM checked
