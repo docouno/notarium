@@ -136,7 +136,7 @@ pub(crate) fn recover_published(
 }
 
 /// A newer canonical head alone carries no evidence about the namespace.
-/// A replacement still in its exact stage cannot have displaced the target.
+/// A note still in its exact stage has neither claimed nor replaced the target.
 pub(crate) fn is_unapplied(vault: &VaultDir, intent: &Intent) -> io::Result<bool> {
     let Action::Publish(action) = &intent.action else {
         return Err(invalid());
@@ -160,7 +160,7 @@ pub(crate) fn is_unapplied(vault: &VaultDir, intent: &Intent) -> io::Result<bool
         if !same(expected, &actual.stamp) {
             return Ok(false);
         }
-        if action.purpose == PublishPurpose::Note && action.expected.is_some() {
+        if action.purpose == PublishPurpose::Note {
             return Ok(true);
         }
     }

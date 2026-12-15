@@ -760,25 +760,36 @@ async fn purging_an_unpublished_conversion_releases_the_old_path() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn trash_before_publication_stamp_releases_a_new_file_for_its_successor() {
-    replay_before_stamp(Install::Create, false).await;
+    replay_before_stamp(Install::Create, BeforeStamp::Trash).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn trash_before_publication_stamp_releases_a_replaced_file_for_its_successor() {
-    replay_before_stamp(Install::Replace, false).await;
+    replay_before_stamp(Install::Replace, BeforeStamp::Trash).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn converting_before_the_sql_stamp_replaces_the_installed_revision() {
-    replay_before_stamp(Install::Replace, true).await;
+    replay_before_stamp(Install::Replace, BeforeStamp::Convert).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn converting_before_the_sql_stamp_keeps_the_bound_source_of_a_move() {
-    replay_before_stamp(Install::Move, true).await;
+    replay_before_stamp(Install::Move, BeforeStamp::Convert).await;
 }
 
-async fn replay_before_stamp(kind: Install, convert: bool) {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn conversion_before_the_sql_stamp_waits_for_the_original_writer() {
+    replay_before_stamp(Install::Replace, BeforeStamp::ConvertWithWriter).await;
+}
+
+enum BeforeStamp {
+    Trash,
+    Convert,
+    ConvertWithWriter,
+}
+
+async fn replay_before_stamp(kind: Install, change: BeforeStamp) {
     use notarium_core::ports::RenameNote;
     use notarium_core::ports::{ExternalObservation, ExternalObservationResult, ObservedContent};
 
@@ -795,7 +806,8 @@ async fn replay_before_stamp(kind: Install, convert: bool) {
     ready(&mut worker.status(), |_| true).await;
     worker.shutdown().await.unwrap();
     let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
-    let previous = vault.read(target, 8192).unwrap().map(|file| file.stamp);
+    let original = vault.read(target, 8192).unwrap();
+    let previous = original.as_ref().map(|file| &file.stamp);
     assert_eq!(previous.is_some(), old.is_some());
     let note = if let (Install::Move, Some(note)) = (&kind, &old) {
         fixture
@@ -855,7 +867,7 @@ async fn replay_before_stamp(kind: Install, convert: bool) {
         .unwrap();
     let (destination, expected, retire, mode) = match kind {
         Install::Move => {
-            let prior = previous.as_ref().unwrap();
+            let prior = previous.unwrap();
             (
                 Path::new("after.md"),
                 None,
@@ -863,10 +875,16 @@ async fn replay_before_stamp(kind: Install, convert: bool) {
                 PublishMode::Retiring(target, prior),
             )
         }
-        _ => (target, previous.as_ref(), None, PublishMode::Regular),
+        _ => (target, previous, None, PublishMode::Regular),
     };
     let (record, slot, staged) =
         stage_note(&fixture, &binding, destination, &head, expected, retire);
+    let editor = matches!(change, BeforeStamp::ConvertWithWriter).then(|| {
+        fs::File::options()
+            .write(true)
+            .open(fixture.root.join(target))
+            .unwrap()
+    });
     let installed = vault
         .publish(destination, &slot, expected, &staged, mode)
         .unwrap();
@@ -876,29 +894,28 @@ async fn replay_before_stamp(kind: Install, convert: bool) {
     assert_eq!(displaced.is_some(), expected.is_some());
 
     // Crash after the rename, before SQL acknowledges the installed inode.
-    let successor = if convert {
+    let convert = !matches!(change, BeforeStamp::Trash);
+    let (successor, replay) = if convert {
         const ARMOR: &str = include_str!("../../../notarium-syntax/tests/fixtures/age-v1.asc");
         let successor = NoteId::from_bytes([118; 16]);
         let cipher = format!("---\nclass: encrypted-note\n---\n```age\n{ARMOR}```\n");
+        let request = Mutation {
+            identity: identity(&fixture.scope, 118),
+            preconditions: Preconditions::default(),
+            input: MintAndPurge {
+                old_note: note,
+                expected_revision: head.note.revision,
+                new_note: successor.clone(),
+                new_slug: None,
+                encrypted_carrier: cipher,
+            },
+        };
         fixture
             .store
-            .mint_and_purge(
-                ctx.clone(),
-                Mutation {
-                    identity: identity(&fixture.scope, 118),
-                    preconditions: Preconditions::default(),
-                    input: MintAndPurge {
-                        old_note: note,
-                        expected_revision: head.note.revision,
-                        new_note: successor.clone(),
-                        new_slug: None,
-                        encrypted_carrier: cipher,
-                    },
-                },
-            )
+            .mint_and_purge(ctx.clone(), request.clone())
             .await
             .unwrap();
-        successor
+        (successor, editor.map(|writer| (writer, request)))
     } else {
         fixture
             .store
@@ -915,7 +932,7 @@ async fn replay_before_stamp(kind: Install, convert: bool) {
             )
             .await
             .unwrap();
-        fixture.create("inbox", 117).await
+        (fixture.create("inbox", 117).await, None)
     };
     let through = fixture.store.vault_head(&ctx).await.unwrap();
     let worker = fixture.start();
@@ -924,7 +941,28 @@ async fn replay_before_stamp(kind: Install, convert: bool) {
         .await
         .expect("recovery should settle with the successor in place");
     assert_eq!(state.cursor, through);
-    assert!(state.conflicts.is_empty(), "{state:?}");
+    if let Some((writer, request)) = replay {
+        let parked = vault.recovered_capture(&slot).unwrap().unwrap();
+        assert_eq!(fs::read(&parked).unwrap(), original.unwrap().bytes);
+        let [issue] = state.conflicts.as_slice() else {
+            panic!("expected only the original plaintext capture: {state:?}");
+        };
+        assert_eq!(issue.reason, ConflictReason::CaptureUnverified);
+        assert_eq!(issue.preserved_path.as_ref(), Some(&parked));
+
+        let pending = worker.mint_and_purge(request.clone()).await.unwrap();
+        assert_eq!(pending.committed.receipt.seq(), through);
+        assert_eq!(pending.publication, ConversionPublication::CleanupPending);
+        assert!(parked.exists());
+        drop(writer);
+        let complete = worker.mint_and_purge(request).await.unwrap();
+        assert_eq!(complete.committed.receipt.seq(), through);
+        assert_eq!(complete.publication, ConversionPublication::Complete);
+        assert!(!parked.exists() && !record.with_extension("capture").exists());
+        assert_eq!(fs::read_dir(&fixture.root).unwrap().count(), 1);
+    } else {
+        assert!(state.conflicts.is_empty(), "{state:?}");
+    }
     assert_eq!(disk_id(&fixture.root.join(target)), Some(successor.clone()));
     let current = fixture
         .store

@@ -361,11 +361,14 @@ impl Worker<'_> {
                 }
             }
         }
-        self.unresolved_moves.retain(|_, claims| {
+        self.unresolved_moves.retain(|note, claims| {
             let touched = std::iter::once(&claims.previous)
                 .chain(&claims.targets)
                 .any(|path| path.ancestors().any(|parent| paths.contains(parent)));
             if touched {
+                // Returning the original inode looks like an echo, but a
+                // newer canonical revision may be waiting on this move.
+                self.deferred.insert(note.clone());
                 paths.insert(claims.previous.clone());
                 paths.extend(claims.targets.drain());
             }
@@ -442,6 +445,11 @@ impl Worker<'_> {
                 continue;
             };
             let note = &action.desired.note;
+            if let Some((source, _)) = &action.retire {
+                // An inaccessible destination can block admission of a
+                // source edit or deletion until its parent is released.
+                dirty.paths.insert(source.clone());
+            }
             if action.purpose == PublishPurpose::Conversion
                 && !action.abandoned
                 && !self.conversion_sources.contains_key(note)
@@ -739,8 +747,13 @@ impl Worker<'_> {
                     continue;
                 }
             }
-            if let Some(old) = &binding
-                && !self.release_changed_source(&old.note, &relative, &observed.stamp)?
+            // move_source has proved that the old name is absent.
+            if let Some(old) = binding.as_ref().or(source.as_ref())
+                && !self.release_changed_source(
+                    &old.note,
+                    Path::new(&old.path.relative),
+                    binding.as_ref().map(|_| &observed.stamp),
+                )?
             {
                 continue;
             }
@@ -1171,7 +1184,8 @@ impl Worker<'_> {
                     return self.conflict(&relative, ConflictReason::CanonicalDiverged, None);
                 };
                 if !note_path(&current.folders, &current.slug)
-                    .is_ok_and(|target| target == relative)
+                    .and_then(|target| vault_path(&target))
+                    .is_ok_and(|target| target.key == path.key)
                 {
                     // A stale move cannot rename a newer head. Preserve both
                     // versions only if the ciphertext diverged from both.
@@ -1253,8 +1267,12 @@ impl Worker<'_> {
             };
         let carrier_digest = digest(normalized.as_bytes());
         if current.note.revision != old.revision && old.file.digest == stamp.digest {
-            // An atomic editor save can restore the same bytes on a new inode.
-            self.materialize(&old.note).await?;
+            // Refresh the physical witness even if a rename cycle prevents
+            // publication. Identical bytes still attest to the old revision.
+            let revision = old.revision.clone();
+            let digest = old.carrier_digest;
+            self.stamp_edit(relative, old, &stamp, revision, digest)
+                .await?;
             return Ok(None);
         }
         if current.note.revision != old.revision && current.carrier_digest != carrier_digest {
@@ -1504,7 +1522,10 @@ impl Worker<'_> {
             self.retry_paths.insert(path.to_owned());
             return Ok(());
         }
-        if self.blocks_ordinary_input(path) || !matches!(self.note_entry(path), Ok(None)) {
+        if !matches!(self.note_entry(path), Ok(None))
+            || !self.release_changed_source(&old.note, path, None)?
+            || self.blocks_ordinary_input(path)
+        {
             return Ok(());
         }
         let identity = self.command(

@@ -261,7 +261,6 @@ impl Worker<'_> {
                 .await? else {
                 return Ok(ConversionPublication::Pending);
             };
-            let capture_pending = self.captures.values().any(|capture| capture.successor.as_ref() == Some(successor));
             let publication_pending = self.pending.iter().any(|intent| matches!(
                 &intent.action, Action::Publish(action)
                     if action.purpose == PublishPurpose::Conversion && &action.desired.note == successor
@@ -270,7 +269,7 @@ impl Worker<'_> {
                 || !self.encrypted_destination(Path::new(&observation.path.relative), successor)?
             {
                 ConversionPublication::Pending
-            } else if capture_pending {
+            } else if self.has_pending_capture(successor) {
                 ConversionPublication::CleanupPending
             } else {
                 ConversionPublication::Complete

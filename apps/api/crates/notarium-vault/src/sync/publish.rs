@@ -68,13 +68,13 @@ impl Worker<'_> {
             })
     }
 
-    // A save can invalidate either a replacement or the source of a
-    // rename. Admit it only after proving the old plan was not installed.
+    // A save, move or deletion can invalidate the source of a replacement
+    // or rename. None denotes a confirmed absence of the old name.
     pub(super) fn release_changed_source(
         &mut self,
         id: &NoteId,
         source: &Path,
-        stamp: &FileStamp,
+        stamp: Option<&FileStamp>,
     ) -> Result<bool, VaultError> {
         let pending = self.pending.iter().find(|intent| {
             let Action::Publish(action) = &intent.action else {
@@ -83,11 +83,14 @@ impl Worker<'_> {
             action.purpose == PublishPurpose::Note
                 && &action.desired.note == id
                 && ((intent.target == source
-                    && action.expected.as_ref().is_some_and(|old| old != stamp))
+                    && action
+                        .expected
+                        .as_ref()
+                        .is_some_and(|old| Some(old) != stamp))
                     || action
                         .retire
                         .as_ref()
-                        .is_some_and(|(path, old)| path == source && old != stamp))
+                        .is_some_and(|(path, old)| path == source && Some(old) != stamp))
         });
         match pending.cloned() {
             Some(mut intent) => self.abandon_preparation(&mut intent),
@@ -243,7 +246,7 @@ impl Worker<'_> {
                 Err(error) => return Err(error.into()),
             };
             if let Some(observed) = observed {
-                if !self.release_changed_source(id, &old_path, &observed.stamp)? {
+                if !self.release_changed_source(id, &old_path, Some(&observed.stamp))? {
                     return self.conflict(&target, ConflictReason::UnresolvedPublication, None);
                 }
                 // An editor can atomically replace a file with identical bytes.
@@ -282,7 +285,7 @@ impl Worker<'_> {
                 } else {
                     retire = Some((old_path, observed.stamp));
                 }
-            } else if old_path == target || self.unresolved_moves.contains_key(id) {
+            } else {
                 // A known path went missing between feed and watcher. Leave
                 // its absence to move/delete classification.
                 return Ok(());
@@ -734,7 +737,22 @@ impl Worker<'_> {
         &mut self,
         intent: Intent,
         captured: Option<CapturedFile>,
-    ) -> Result<bool, VaultError> {
+    ) -> Result<(), VaultError> {
+        let successor = match &intent.action {
+            Action::Publish(action) if action.purpose == PublishPurpose::Conversion => {
+                Some(action.desired.note.clone())
+            }
+            _ => None,
+        };
+        self.finish_publication_for(intent, captured, successor)
+    }
+
+    fn finish_publication_for(
+        &mut self,
+        intent: Intent,
+        captured: Option<CapturedFile>,
+        successor: Option<NoteId>,
+    ) -> Result<(), VaultError> {
         // Make the withdrawal durable before retiring its parent. Only the
         // child may remain when the old name is actually removed.
         let retirement = if let Action::Publish(action) = &intent.action
@@ -744,20 +762,16 @@ impl Worker<'_> {
         } else {
             None
         };
-        let successor = match &intent.action {
-            Action::Publish(action) if action.purpose == PublishPurpose::Conversion => {
-                Some(action.desired.note.clone())
-            }
-            _ => None,
-        };
-        let complete = self.finish_capture(&intent, captured, successor)?;
+        if let Some(captured) = captured {
+            self.clean_captured(intent.id, &intent.target, captured, successor)?;
+        }
         self.journal.finish(&intent)?;
         self.pending.retain(|saved| saved.id != intent.id);
         self.clear_conflict(&intent.target)?;
         if let Some(retirement) = retirement {
             self.finish_withdrawal(&retirement)?;
         }
-        Ok(complete)
+        Ok(())
     }
 
     fn withdraw(&mut self, path: &Path, expected: &FileStamp) -> Result<bool, VaultError> {
@@ -892,17 +906,10 @@ impl Worker<'_> {
         Ok(())
     }
 
-    fn finish_capture(
-        &mut self,
-        intent: &Intent,
-        captured: Option<CapturedFile>,
-        successor: Option<NoteId>,
-    ) -> Result<bool, VaultError> {
-        if let Some(captured) = captured {
-            self.clean_captured(intent.id, &intent.target, captured, successor)
-        } else {
-            Ok(true)
-        }
+    pub(super) fn has_pending_capture(&self, successor: &NoteId) -> bool {
+        self.captures
+            .values()
+            .any(|capture| capture.successor.as_ref() == Some(successor))
     }
 
     pub(super) fn clean_captured(
@@ -1374,7 +1381,9 @@ impl Worker<'_> {
                     None,
                 )?);
             }
-            self.finish_publication(prior, captured)?;
+            // Both the original inode and its replacement belong to this
+            // conversion. A receipt replay must retry disposal of either.
+            self.finish_publication_for(prior, captured, Some(successor.clone()))?;
         }
         let Some((intent, Placement::Applied { stamp, captured })) = self.place(
             target.to_owned(),
@@ -1442,11 +1451,13 @@ impl Worker<'_> {
             }
             Err(error) => return Err(error.into()),
         }
+        let successor = observation.note.clone();
         self.known.insert(observation.path.key.clone(), observation);
-        Ok(if self.finish_publication(intent, captured)? {
-            ConversionPublication::Complete
-        } else {
+        self.finish_publication(intent, captured)?;
+        Ok(if self.has_pending_capture(&successor) {
             ConversionPublication::CleanupPending
+        } else {
+            ConversionPublication::Complete
         })
     }
 

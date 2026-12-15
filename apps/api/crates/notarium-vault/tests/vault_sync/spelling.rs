@@ -2,6 +2,15 @@
 
 use super::*;
 
+fn collision(state: &VaultStatus, path: &str) -> bool {
+    use notarium_vault::ConflictReason;
+
+    state
+        .conflicts
+        .iter()
+        .any(|issue| issue.path == path && issue.reason == ConflictReason::NameCollision)
+}
+
 async fn assert_observed(fixture: &Fixture, note: &NoteId, relative: &str) {
     let ctx = context(&fixture.scope);
     let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
@@ -41,17 +50,60 @@ async fn canonical_case_rename_retires_only_the_confirmed_spelling() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn matching_offline_renames_keep_the_note_editable_without_an_extra_revision() {
+    matching_offline_rename("target.md", None).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn matching_offline_renames_accept_an_uppercase_markdown_extension() {
+    matching_offline_rename("target.MD", None).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn matching_offline_renames_resume_after_a_directory_blocked_the_target() {
+    matching_offline_rename("target.md", Some("target.md")).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn matching_offline_renames_resume_after_an_alias_blocked_the_staged_file() {
+    matching_offline_rename("target.md", Some("Target.md")).await;
+}
+
+async fn matching_offline_rename(filename: &str, blocker: Option<&str>) {
     let fixture = Fixture::open().await;
     let note = fixture.create("source", 71).await;
     let source = fixture.root.join("source.md");
-    let target = fixture.root.join("target.md");
+    let target = fixture.root.join(filename);
+    if let Some(name) = blocker {
+        fs::create_dir(fixture.root.join(name)).unwrap();
+    }
     let worker = fixture.start();
-    ready(&mut worker.status(), |_| true).await;
+    let mut status = worker.status();
+    ready(&mut status, |_| true).await;
     assert_observed(&fixture, &note, "source.md").await;
-    worker.shutdown().await.unwrap();
 
-    fs::rename(&source, &target).unwrap();
-    let renamed = fixture.rename(&note, "target", 72).await;
+    let renamed = if let Some(name) = blocker {
+        let cursor = fixture.rename(&note, "target", 72).await;
+        let state = ready(&mut status, |state| state.cursor >= cursor).await;
+        if name == filename {
+            assert!(collision(&state, filename), "{state:?}");
+        } else {
+            // An alias blocks the exclusive rename after staging.
+            assert!(
+                state.conflicts.iter().any(|issue| issue.path == filename),
+                "{state:?}"
+            );
+            assert_eq!(fs::read_dir(&fixture.root).unwrap().count(), 3);
+        }
+        assert_observed(&fixture, &note, "source.md").await;
+        worker.shutdown().await.unwrap();
+        fs::remove_dir(fixture.root.join(name)).unwrap();
+        fs::rename(&source, &target).unwrap();
+        cursor
+    } else {
+        worker.shutdown().await.unwrap();
+        fs::rename(&source, &target).unwrap();
+        fixture.rename(&note, "target", 72).await
+    };
     let ctx = context(&fixture.scope);
     let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
     let check = async |state: VaultStatus, cursor: SpaceSeq, body: &str| {
@@ -59,7 +111,7 @@ async fn matching_offline_renames_keep_the_note_editable_without_an_extra_revisi
         assert_eq!(state.cursor, cursor);
         assert_eq!(fixture.store.vault_head(&ctx).await.unwrap(), cursor);
         assert!(!source.exists());
-        assert_eq!(disk_id(&target).as_ref(), Some(&note));
+        assert_eq!(fs::read_dir(&fixture.root).unwrap().count(), 1);
         let current = fixture
             .store
             .read_vault_note(&ctx, &note)
@@ -74,16 +126,19 @@ async fn matching_offline_renames_keep_the_note_editable_without_an_extra_revisi
             .unwrap();
         assert_eq!(current.slug, "target");
         assert_eq!(current.carrier, body);
-        assert_eq!(observed.path.relative, "target.md");
+        assert!(observed.path.relative == filename || observed.path.relative == "target.md");
         assert_eq!(observed.revision, current.note.revision);
+        let published = fixture.root.join(&observed.path.relative);
+        assert_eq!(disk_id(&published).as_ref(), Some(&note));
+        published
     };
 
     let worker = fixture.start();
     let mut status = worker.status();
     let seeded = ready(&mut status, |_| true).await;
-    check(seeded, renamed, "# Start\n\nInitial words.\n").await;
-    let text = fs::read_to_string(&target).unwrap();
-    fs::write(&target, text.replace("Initial words.", "After rename.")).unwrap();
+    let published = check(seeded, renamed, "# Start\n\nInitial words.\n").await;
+    let text = fs::read_to_string(&published).unwrap();
+    fs::write(&published, text.replace("Initial words.", "After rename.")).unwrap();
     let edited = ready(&mut status, |state| state.cursor > renamed).await;
     let cursor = edited.cursor;
     assert_eq!(cursor.get(), renamed.get() + 1);
@@ -263,8 +318,6 @@ async fn offline_moves_to_unsupported_names_hold_trash_until_the_name_is_fixed()
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pending_replacement_binds_after_purge_of_a_blocked_rename_on_restart() {
-    use notarium_vault::ConflictReason;
-
     let fixture = Fixture::open().await;
     let ctx = context(&fixture.scope);
     let original = fixture.create("inbox", 77).await;
@@ -278,12 +331,6 @@ async fn pending_replacement_binds_after_purge_of_a_blocked_rename_on_restart() 
     // The canonical rename frees the slug while the old file still owns it on disk.
     let cursor = fixture.rename(&original, "busy", 78).await;
     let blocked = ready(&mut status, |state| state.cursor >= cursor).await;
-    let collision = |state: &VaultStatus, path: &str| {
-        state
-            .conflicts
-            .iter()
-            .any(|issue| issue.path == path && issue.reason == ConflictReason::NameCollision)
-    };
     assert!(collision(&blocked, "busy.md"), "{blocked:?}");
     let replacement = fixture.create("inbox", 79).await;
     let pending = ready(&mut status, |state| state.cursor > blocked.cursor).await;
@@ -338,6 +385,11 @@ async fn offline_canonical_rename_cycles_converge_without_user_intervention() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn offline_canonical_rename_cycle_preserves_an_external_edit() {
     canonical_rename_cycle(&["a", "b"], Cycle::Edited).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn offline_canonical_rename_cycle_accepts_an_atomic_save_of_identical_bytes() {
+    canonical_rename_cycle(&["a", "b"], Cycle::IdenticalSave).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -406,6 +458,7 @@ async fn offline_canonical_rename_cycle_ignores_an_unrelated_nonportable_path() 
 enum Cycle {
     Clean,
     Edited,
+    IdenticalSave,
     Pinned,
     Captured,
     NonportableSibling,
@@ -437,6 +490,11 @@ async fn canonical_rename_cycle(names: &[&str], scenario: Cycle) {
     match scenario {
         Cycle::Clean => {}
         Cycle::Edited => fs::write(&source, &manual).unwrap(),
+        Cycle::IdenticalSave => {
+            let replacement = source.with_extension("tmp");
+            fs::copy(&source, &replacement).unwrap();
+            fs::rename(replacement, &source).unwrap();
+        }
         Cycle::Pinned => close = Some(room_cases::open_session(&fixture, &notes[0]).await),
         Cycle::Captured => {
             captured = Some(capture_cases::capture_withdrawal(&fixture, Path::new("a.md")).await)

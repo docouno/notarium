@@ -1413,6 +1413,42 @@ async fn freeing_an_occupied_path_retries_publication_without_a_new_revision() {
     fixture.runtime.shutdown().await.unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn returning_a_diverged_move_to_its_original_name_publishes_the_new_body() {
+    let fixture = Fixture::open().await;
+    let note = fixture.create("original", 31).await;
+    let original = fixture.root.join("original.md");
+    let moved = fixture.root.join("moved.md");
+    let worker = fixture.start();
+    ready(&mut worker.status(), |_| {
+        disk_id(&original).as_ref() == Some(&note)
+    })
+    .await;
+    worker.shutdown().await.unwrap();
+
+    fs::rename(&original, &moved).unwrap();
+    let body = "# Changed in canonical\n";
+    let through = replace_canonical_body(&fixture, &note, body).await;
+    let worker = fixture.start();
+    let mut status = worker.status();
+    let blocked = ready(&mut status, |_| true).await;
+    assert!(
+        conflict_at(&blocked, "moved.md", ConflictReason::CanonicalDiverged),
+        "{blocked:?}"
+    );
+
+    fs::rename(&moved, &original).unwrap();
+    let settled = ready(&mut status, |state| state.conflicts.is_empty()).await;
+    assert_eq!(settled.cursor, through);
+    assert_eq!(
+        fs::read_to_string(&original).unwrap(),
+        carrier::materialize(body, DocClass::UserDoc, &note).unwrap()
+    );
+    assert_binding(&fixture, &note, "original.md").await;
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
 async fn replace_canonical_body(fixture: &Fixture, note: &NoteId, body: &str) -> SpaceSeq {
     use notarium_core::ports::{ExternalObservation, ExternalObservationResult, ObservedContent};
 
@@ -1537,32 +1573,66 @@ async fn rename_folder(fixture: &Fixture, folder: FolderId, name: &str) {
         .unwrap();
 }
 
+#[derive(Clone, Copy)]
+enum RenameBlocker {
+    TargetDirectory,
+    ParentFile,
+}
+
+async fn block_folder_rename(
+    fixture: &Fixture,
+    blocker: RenameBlocker,
+) -> (VaultSupervisor, NoteId, VaultStatus) {
+    let source = fixture.root.join("inbox/first.md");
+    fs::create_dir(fixture.root.join("inbox")).unwrap();
+    fs::write(&source, "# Original\n").unwrap();
+    let reason = match blocker {
+        RenameBlocker::TargetDirectory => {
+            fs::create_dir_all(fixture.root.join("filed/first.md")).unwrap();
+            ConflictReason::NameCollision
+        }
+        RenameBlocker::ParentFile => {
+            fs::write(fixture.root.join("filed"), "External file").unwrap();
+            ConflictReason::UnsafePath
+        }
+    };
+    let worker = fixture.start();
+    let mut status = worker.status();
+    ready(&mut status, |_| disk_id(&source).is_some()).await;
+    let note = disk_id(&source).unwrap();
+    let original = fixture
+        .store
+        .read_vault_note(&context(&fixture.scope), &note)
+        .await
+        .unwrap()
+        .unwrap();
+    rename_folder(fixture, original.parent, "filed").await;
+    let blocked = ready(&mut status, |state| {
+        conflict_at(state, "filed/first.md", reason)
+    })
+    .await;
+    assert_binding(fixture, &note, "inbox/first.md").await;
+    (worker, note, blocked)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn blocked_folder_rename_keeps_a_source_edit_live_and_on_restart() {
+    check_blocked_folder_edit(RenameBlocker::TargetDirectory).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn freeing_a_blocked_parent_retries_the_source_edit_after_a_folder_rename() {
+    check_blocked_folder_edit(RenameBlocker::ParentFile).await;
+}
+
+async fn check_blocked_folder_edit(blocker: RenameBlocker) {
     for restart in [false, true] {
         let fixture = Fixture::open().await;
         let ctx = context(&fixture.scope);
         let source = fixture.root.join("inbox/first.md");
         let target = fixture.root.join("filed/first.md");
-        fs::create_dir(fixture.root.join("inbox")).unwrap();
-        fs::write(&source, "# Original\n").unwrap();
-        fs::create_dir_all(&target).unwrap();
-        let worker = fixture.start();
+        let (worker, note, blocked) = block_folder_rename(&fixture, blocker).await;
         let mut status = worker.status();
-        ready(&mut status, |_| disk_id(&source).is_some()).await;
-        let note = disk_id(&source).unwrap();
-        let original = fixture
-            .store
-            .read_vault_note(&ctx, &note)
-            .await
-            .unwrap()
-            .unwrap();
-        rename_folder(&fixture, original.parent, "filed").await;
-        let blocked = ready(&mut status, |state| {
-            conflict_at(state, "filed/first.md", ConflictReason::NameCollision)
-        })
-        .await;
-        assert_binding(&fixture, &note, "inbox/first.md").await;
 
         // The folder changed, but the edit still has the published note as its base.
         let body = "# Edited while blocked\n";
@@ -1580,7 +1650,10 @@ async fn blocked_folder_rename_keeps_a_source_edit_live_and_on_restart() {
             })
             .await;
         }
-        fs::remove_dir(&target).unwrap();
+        match blocker {
+            RenameBlocker::TargetDirectory => fs::remove_dir(&target).unwrap(),
+            RenameBlocker::ParentFile => fs::remove_file(fixture.root.join("filed")).unwrap(),
+        }
         let worker = worker.unwrap_or_else(|| fixture.start());
         let mut status = worker.status();
         let settled = tokio::time::timeout(
@@ -1604,6 +1677,60 @@ async fn blocked_folder_rename_keeps_a_source_edit_live_and_on_restart() {
         worker.shutdown().await.unwrap();
         fixture.runtime.shutdown().await.unwrap();
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deleting_the_source_during_a_blocked_folder_rename_trashes_the_note() {
+    use notarium_core::{
+        ports::{ChangeKind, ChangeRead, ChangeReadResult, EntityId, PageLimit},
+        receipt::ChangeCursor,
+    };
+
+    let fixture = Fixture::open().await;
+    let source = fixture.root.join("inbox/first.md");
+    let target = fixture.root.join("filed/first.md");
+    let (worker, note, blocked) =
+        block_folder_rename(&fixture, RenameBlocker::TargetDirectory).await;
+    let mut status = worker.status();
+    wait_for_quiet(&mut status).await;
+    // Let the watcher process the missing source in its own window.
+    let checks = status.borrow().work.path_checks;
+    fs::remove_file(&source).unwrap();
+    ready(&mut status, |state| state.work.path_checks > checks).await;
+    fs::remove_dir(&target).unwrap();
+    wait_for_quiet(&mut status).await;
+    let settled = status.borrow().clone();
+    assert!(settled.conflicts.is_empty(), "{settled:?}");
+    assert!(!source.exists() && !target.exists());
+    assert_eq!(settled.cursor.get(), blocked.cursor.get() + 1);
+
+    let ctx = context(&fixture.scope);
+    let log = ChangeRead::Log {
+        after: ChangeCursor {
+            scope: fixture.scope.clone(),
+            after: blocked.cursor,
+        },
+        through: settled.cursor,
+        limit: PageLimit::new(1).unwrap(),
+    };
+    let changes = fixture.store.read_changes(ctx.clone(), log).await.unwrap();
+    let ChangeReadResult::Log(page) = changes else {
+        panic!("expected the Trash event");
+    };
+    assert_eq!(page.changes.len(), 1);
+    assert_eq!(page.changes[0].kind, ChangeKind::Trash);
+    assert_eq!(page.changes[0].entity, EntityId::Note(note.clone()));
+    let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
+    assert!(
+        fixture
+            .store
+            .vault_observation_for(&ctx, &binding, &note)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
 }
 
 async fn check_blocked_publication_after_folder_rename(folder: &str) {
