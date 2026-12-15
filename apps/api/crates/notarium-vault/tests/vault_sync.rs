@@ -135,6 +135,11 @@ impl Fixture {
     }
 
     async fn create(&self, slug: &str, value: u8) -> NoteId {
+        self.create_with_carrier(slug, value, "# Start\n\nInitial words.\n")
+            .await
+    }
+
+    async fn create_with_carrier(&self, slug: &str, value: u8, carrier: &str) -> NoteId {
         let note = NoteId::from_bytes([value; 16]);
         self.store
             .create_note(
@@ -148,7 +153,7 @@ impl Fixture {
                         parent: None,
                         slug: slug.into(),
                         class: DocClass::UserDoc,
-                        carrier: "# Start\n\nInitial words.\n".into(),
+                        carrier: carrier.into(),
                     },
                 },
             )
@@ -2646,6 +2651,64 @@ async fn a_foreign_asserted_id_does_not_hide_the_purged_inode() {
     assert!(disk_id(&fresh).is_none());
 }
 
+const OPAQUE: &str = "---\nstatus: draft\nstatus: sent\n---\nOpaque body\n";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn releasing_an_unpublishable_name_unblocks_the_waiting_folder_import() {
+    let fixture = Fixture::open().await;
+    let opaque = fixture.create_with_carrier("opaque", 62, OPAQUE).await;
+    let worker = fixture.start();
+    let mut status = worker.status();
+    ready(&mut status, |state| {
+        state
+            .conflicts
+            .iter()
+            .any(|issue| issue.path == "opaque.md")
+    })
+    .await;
+    let path = fixture.root.join("opaque/new.md");
+    fs::create_dir(path.parent().unwrap()).unwrap();
+    fs::write(&path, "# Independent\n").unwrap();
+    ready(&mut status, |state| {
+        state
+            .conflicts
+            .iter()
+            .any(|issue| issue.path == "opaque/new.md")
+    })
+    .await;
+    fixture
+        .store
+        .delete_note(
+            context(&fixture.scope),
+            Mutation {
+                identity: identity(&fixture.scope, 63),
+                preconditions: Preconditions::default(),
+                input: DeleteNote {
+                    note: opaque.clone(),
+                    disposition: DeleteDisposition::Trash,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(8),
+        ready(&mut status, |state| {
+            state.conflicts.is_empty() && disk_id(&path).is_some()
+        }),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("folder import stayed blocked: {:?}", status.borrow()));
+    assert_ne!(disk_id(&path), Some(opaque));
+    assert!(
+        fs::read_to_string(path)
+            .unwrap()
+            .ends_with("# Independent\n")
+    );
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unpublishable_heads_and_invalid_utf8_are_local_conflicts_across_restart() {
     use notarium_vault::ConflictReason;
@@ -2657,25 +2720,7 @@ async fn unpublishable_heads_and_invalid_utf8_are_local_conflicts_across_restart
     worker.shutdown().await.unwrap();
 
     fs::write(&broken, [0xff, 0x80]).unwrap();
-    fixture
-        .store
-        .create_note(
-            context(&fixture.scope),
-            Mutation {
-                identity: identity(&fixture.scope, 62),
-                preconditions: Preconditions::default(),
-                input: CreateNote {
-                    folder_page: false,
-                    note: NoteId::from_bytes([62; 16]),
-                    parent: None,
-                    slug: "opaque".into(),
-                    class: DocClass::UserDoc,
-                    carrier: "---\nstatus: draft\nstatus: sent\n---\nOpaque body\n".into(),
-                },
-            },
-        )
-        .await
-        .unwrap();
+    fixture.create_with_carrier("opaque", 62, OPAQUE).await;
     for tag in [63, 64] {
         let worker = fixture.start();
         let mut status = worker.status();

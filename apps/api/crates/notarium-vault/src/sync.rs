@@ -285,7 +285,7 @@ struct Worker<'a> {
     purge_paths: HashSet<String>,
     deferred_disk: HashMap<NoteId, PathBuf>,
     pending_moves: HashMap<NoteId, PendingMove>,
-    conversion_paths: HashSet<NoteId>,
+    conversion_sources: HashMap<NoteId, NoteId>,
     attempted_handoffs: HashMap<NoteId, SpaceSeq>,
     handoffs_through: Option<SpaceSeq>,
     work: VaultWork,
@@ -378,7 +378,7 @@ impl<'a> Worker<'a> {
             purge_paths: HashSet::new(),
             deferred_disk: HashMap::new(),
             pending_moves,
-            conversion_paths: HashSet::new(),
+            conversion_sources: HashMap::new(),
             attempted_handoffs: HashMap::new(),
             handoffs_through: None,
             work: VaultWork::default(),
@@ -598,9 +598,7 @@ impl<'a> Worker<'a> {
             self.report(SyncPhase::Reconciling);
             self.reconcile_all(handoffs, dirty).await?
         } else {
-            let converted = self
-                .apply_handoffs(&handoffs, (!changed).then_some(dirty))
-                .await?;
+            let converted = self.apply_handoffs(&handoffs, Some(dirty)).await?;
             let handoffs = if converted {
                 self.store
                     .vault_handoffs(&self.config.context, &self.binding)

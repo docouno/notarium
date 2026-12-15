@@ -89,6 +89,13 @@ impl Worker<'_> {
             }
             for note in notes {
                 self.check_stop()?;
+                // Retry a blocked conversion on changes to its successor.
+                // Unrelated commits cannot change a witnessed purge file.
+                if let Some(source) = self.conversion_sources.get(&note) {
+                    self.attempted_handoffs.remove(source);
+                    self.handoffs_through = None;
+                    continue;
+                }
                 self.materialize(&note).await?;
             }
             for ability in abilities {

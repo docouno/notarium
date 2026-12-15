@@ -46,22 +46,34 @@ impl Worker<'_> {
         Ok(())
     }
 
+    fn unpublished(&mut self, id: &NoteId, path: &Path, reason: ConflictReason) {
+        self.unpublished_names.insert(
+            id.clone(),
+            DiskConflict {
+                path: path.to_string_lossy().into_owned(),
+                reason,
+                preserved_path: None,
+            },
+        );
+    }
+
     pub(super) async fn materialize(&mut self, id: &NoteId) -> Result<(), VaultError> {
         self.deferred.remove(id);
+        // Even a name that never reached disk can have blocked the
+        // creation of a sibling folder in canonical state.
         if let Some(issue) = self.unpublished_names.remove(id)
-            && issue.reason == ConflictReason::NameCollision
+            && let Ok(path) = vault_path(Path::new(&issue.path))
+            && let Some(waiting) = self.waiting_for_path.get_mut(&path.key)
         {
-            let key = vault_path(Path::new(&issue.path))?.key;
-            if let Some(waiting) = self.waiting_for_path.get_mut(&key)
-                && waiting.publication.as_ref() == Some(id)
-            {
+            self.retry_paths.extend(waiting.arrivals.drain());
+            if waiting.publication.as_ref() == Some(id) {
                 waiting.publication = None;
-                if waiting.arrivals.is_empty() {
-                    self.waiting_for_path.remove(&key);
-                }
+            }
+            if waiting.publication.is_none() {
+                self.waiting_for_path.remove(&path.key);
             }
         }
-        if self.conversion_paths.contains(id) {
+        if self.conversion_sources.contains_key(id) {
             return Ok(());
         }
         let previous = self
@@ -94,14 +106,7 @@ impl Worker<'_> {
                 // This name exists only in canonical state. The seed or
                 // the next change of this note recomputes the diagnostic.
                 self.release_former_targets(id, None, Some(&current.note.revision))?;
-                self.unpublished_names.insert(
-                    id.clone(),
-                    DiskConflict {
-                        path: path.to_string_lossy().into_owned(),
-                        reason: ConflictReason::UnsafePath,
-                        preserved_path: None,
-                    },
-                );
+                self.unpublished(id, &path, ConflictReason::UnsafePath);
                 return Ok(());
             }
         };
@@ -170,19 +175,14 @@ impl Worker<'_> {
             self.check_renames |= occupied && previous.is_some();
             self.waiting_for_path.entry(key).or_default().publication = Some(id.clone());
             if occupied {
-                self.unpublished_names.insert(
-                    id.clone(),
-                    DiskConflict {
-                        path: target.to_string_lossy().into_owned(),
-                        reason: ConflictReason::NameCollision,
-                        preserved_path: None,
-                    },
-                );
+                self.unpublished(id, &target, ConflictReason::NameCollision);
             }
             return Ok(());
         }
         let Ok(bytes) = carrier::materialize(&current.carrier, current.class, id) else {
-            return self.conflict(&target, ConflictReason::InvalidCarrier, None);
+            self.release_former_targets(id, None, Some(&current.note.revision))?;
+            self.unpublished(id, &target, ConflictReason::InvalidCarrier);
+            return Ok(());
         };
         let mut expected = None;
         let mut retire = None;
@@ -277,12 +277,15 @@ impl Worker<'_> {
             let path = Path::new(&old.path.relative);
             if self.unresolved_moves.contains_key(id)
                 || self.deferred_disk.contains_key(id)
-                || self.conversion_paths.contains(id)
+                || self.conversion_sources.contains_key(id)
                 || self.purge_paths.contains(key)
                 || self.pending.iter().any(|intent| intent.target == path)
                 || self.conflicts.contains_key(&old.path.relative)
-                || self.room_pinned(id).await?
             {
+                return Ok(());
+            }
+            if self.room_pinned(id).await? {
+                self.deferred.insert(id.clone());
                 return Ok(());
             }
             let ctx = &self.config.context;
@@ -986,9 +989,9 @@ impl Worker<'_> {
     pub(super) async fn apply_handoffs(
         &mut self,
         handoffs: &[VaultHandoff],
-        unchanged: Option<&crate::watch::Dirty>,
+        changes: Option<&crate::watch::Dirty>,
     ) -> Result<bool, VaultError> {
-        self.conversion_paths.clear();
+        self.conversion_sources.clear();
         self.purge_paths.clear();
         let prior = std::mem::take(&mut self.attempted_handoffs);
         let mut converted = false;
@@ -1006,10 +1009,11 @@ impl Worker<'_> {
             // A blocked handoff needs new evidence, not another read of the
             // same file and CAS object on each idle poll.
             if prior.get(&handoff.old_note) == Some(&handoff.purge_seq)
-                && unchanged.is_some_and(|dirty| !path.ancestors().any(|p| dirty.paths.contains(p)))
+                && changes.is_some_and(|dirty| !path.ancestors().any(|p| dirty.paths.contains(p)))
             {
                 if let Some(new_note) = &handoff.new_note {
-                    self.conversion_paths.insert(new_note.note.clone());
+                    self.conversion_sources
+                        .insert(new_note.note.clone(), handoff.old_note.clone());
                 }
                 continue;
             }
@@ -1017,7 +1021,8 @@ impl Worker<'_> {
                 if self.apply_conversion(handoff, path, &new_note.note).await?
                     == ConversionPublication::Pending
                 {
-                    self.conversion_paths.insert(new_note.note.clone());
+                    self.conversion_sources
+                        .insert(new_note.note.clone(), handoff.old_note.clone());
                 } else {
                     converted = true;
                 }

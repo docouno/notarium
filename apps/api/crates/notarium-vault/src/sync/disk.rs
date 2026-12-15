@@ -427,7 +427,7 @@ impl Worker<'_> {
             let note = &action.desired.note;
             if action.purpose == PublishPurpose::Conversion
                 && !action.abandoned
-                && !self.conversion_paths.contains(note)
+                && !self.conversion_sources.contains_key(note)
             {
                 // SQL can already have retired the handoff while the
                 // encrypted target was temporarily missing during restart.

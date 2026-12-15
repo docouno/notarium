@@ -390,6 +390,105 @@ impl LiveCollabInterceptor for PauseFirstPin {
 
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rename_cycle_resumes_after_a_room_opens_during_recheck() {
+    struct PauseRecheck {
+        note: NoteId,
+        seen: AtomicBool,
+        pause: PauseFirstPin,
+    }
+
+    impl LiveCollabInterceptor for PauseRecheck {
+        fn filename_pin(&self, ctx: SpaceContext, note: NoteId) -> PortFuture<'_, FilenamePin> {
+            if note == self.note && self.seen.swap(true, Ordering::AcqRel) {
+                return self.pause.filename_pin(ctx, note);
+            }
+            Box::pin(async { Ok(FilenamePin::Unpinned) })
+        }
+
+        fn intercept(&self, _request: InterceptedMutation) -> PortFuture<'_, InterceptionResult> {
+            panic!("no carrier edit expected")
+        }
+
+        fn reserve_rollback(
+            &self,
+            _ctx: SpaceContext,
+            _note: NoteId,
+            _identity: CommandIdentity,
+        ) -> PortFuture<'_, RollbackReservation> {
+            panic!("no rollback expected")
+        }
+    }
+
+    let fixture = Fixture::open().await;
+    let first = fixture.create("a", 101).await;
+    let second = fixture.create("b", 102).await;
+    let a = fixture.root.join("a.md");
+    let b = fixture.root.join("b.md");
+    let worker = fixture.start();
+    ready(&mut worker.status(), |_| a.exists() && b.exists()).await;
+    worker.shutdown().await.unwrap();
+
+    fixture.rename(&first, "temporary", 103).await;
+    fixture.rename(&second, "a", 104).await;
+    let through = fixture.rename(&first, "b", 105).await;
+    let gate = Arc::new(PauseRecheck {
+        note: first.clone(),
+        seen: AtomicBool::new(false),
+        pause: PauseFirstPin::default(),
+    });
+    let worker = fixture.start_with_collaboration(Some(gate.clone()));
+    let mut status = worker.status();
+    // Both names already have waiters. Open the room before the worker
+    // rechecks the durable lease for the first note in the cycle.
+    gate.pause.wait().await;
+    let close = open_session(&fixture, &first).await;
+    gate.pause.resume.notify_one();
+    let held = ready(&mut status, |state| state.cursor >= through).await;
+    assert!(!held.conflicts.is_empty(), "{held:?}");
+    for _ in 0..3 {
+        status.changed().await.unwrap();
+    }
+    assert_eq!(status.borrow().work.path_checks, held.work.path_checks);
+    assert_eq!(status.borrow().work.hashed_files, held.work.hashed_files);
+    assert_eq!(disk_id(&a).as_ref(), Some(&first));
+    assert_eq!(disk_id(&b).as_ref(), Some(&second));
+
+    let ctx = context(&fixture.scope);
+    fixture
+        .store
+        .close_collab_session(&ctx.budget, close)
+        .await
+        .unwrap();
+    let settled = tokio::time::timeout(
+        Duration::from_secs(5),
+        ready(&mut status, |state| state.conflicts.is_empty()),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "the cycle stayed blocked after close: {:?}",
+            status.borrow()
+        )
+    });
+    assert_eq!(settled.cursor, through);
+    assert_eq!(fixture.store.vault_head(&ctx).await.unwrap(), through);
+    let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
+    for (note, path) in [(first, "b.md"), (second, "a.md")] {
+        let observed = fixture
+            .store
+            .vault_observation_for(&ctx, &binding, &note)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(observed.path.relative, path);
+        assert_eq!(disk_id(&fixture.root.join(path)), Some(note));
+    }
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_nonportable_name_vanishing_during_seed_does_not_block_later_trash() {
     let fixture = Fixture::open().await;
     let note = fixture.create("other", 101).await;

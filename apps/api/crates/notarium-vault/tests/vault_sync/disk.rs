@@ -382,6 +382,80 @@ async fn removing_an_invalid_purge_carrier_releases_the_handoff_and_resumes_tras
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn independent_disk_edit_does_not_rehash_blocked_purges_on_the_next_tick() {
+    const PURGES: u8 = 16;
+    let fixture = Fixture::open().await;
+    let independent = fixture.create("independent", 48).await;
+    let path = fixture.root.join("independent.md");
+    let mut retired = Vec::new();
+    for tag in 1..=PURGES {
+        let slug = format!("retired-{tag}");
+        let note = fixture.create(&slug, tag).await;
+        retired.push((tag, note, fixture.root.join(format!("{slug}.md"))));
+    }
+    let worker = fixture.start();
+    ready(&mut worker.status(), |_| true).await;
+    worker.shutdown().await.unwrap();
+
+    let ctx = context(&fixture.scope);
+    for (tag, note, retired_path) in retired {
+        assert_eq!(disk_id(&retired_path).as_ref(), Some(&note));
+        fs::write(retired_path, "# Preserved external edit\n").unwrap();
+        fixture
+            .store
+            .delete_note(
+                ctx.clone(),
+                Mutation {
+                    identity: identity(&fixture.scope, tag + PURGES),
+                    preconditions: Preconditions::default(),
+                    input: DeleteNote {
+                        note,
+                        disposition: DeleteDisposition::Purge,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let worker = fixture.start();
+    let mut status = worker.status();
+    let before = ready(&mut status, |_| true).await;
+    assert_eq!(before.conflicts.len(), usize::from(PURGES));
+    for issue in &before.conflicts {
+        assert_eq!(issue.reason, ConflictReason::ClaimedPurgedIdentity);
+    }
+    let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
+    let pending = fixture.store.vault_handoffs(&ctx, &binding).await.unwrap();
+    assert_eq!(pending.len(), usize::from(PURGES));
+
+    let original = fs::read_to_string(&path).unwrap();
+    let edited = original.replace("Initial words.", "Independent edit.");
+    fs::write(&path, edited).unwrap();
+    let (accepted, after) = tokio::time::timeout(Duration::from_secs(5), async {
+        let accepted = ready(&mut status, |state| state.cursor > before.cursor).await;
+        // The next poll sees the new canonical head even after the feed caught up.
+        status.changed().await.unwrap();
+        (accepted, status.borrow().clone())
+    })
+    .await
+    .expect("the independent edit and the following poll should settle");
+    assert_eq!(after.phase, SyncPhase::Watching);
+    assert_eq!(after.conflicts, before.conflicts);
+    assert_binding(&fixture, &independent, "independent.md").await;
+    let edit_hashes = accepted.work.hashed_files - before.work.hashed_files;
+    let total_hashes = after.work.hashed_files - before.work.hashed_files;
+    eprintln!(
+        "independent edit with {PURGES} blocked purges: edit={edit_hashes}, after poll={total_hashes}"
+    );
+    assert!(
+        total_hashes < u64::from(PURGES),
+        "one edit hashed {edit_hashes} files and reached {total_hashes} after the next poll"
+    );
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn move_into_an_occupied_folder_name_is_a_local_recoverable_conflict() {
     let fixture = Fixture::open().await;
     let note = fixture.create("source", 23).await;

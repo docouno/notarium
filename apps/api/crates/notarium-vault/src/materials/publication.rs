@@ -418,17 +418,16 @@ impl ReservedMaterials {
             let source = stale.iter().find_map(|target| {
                 let prior = &self.records[target];
                 let stamp = &prior.current.as_ref()?.stamp;
-                if prior.pending.is_some() {
-                    return None;
-                }
-                // Restoring an edit in place can resolve a spelling conflict
-                // while offline. Only the exact witnessed file can qualify.
-                if prior.conflict.is_some()
-                    && !(prior.external_change()
-                        && matches!(file_matches(vault, target.path(), stamp), Ok(true)))
+                if prior.pending.is_some() || (prior.conflict.is_some() && !prior.external_change())
                 {
                     return None;
                 }
+                // Multiple former names can survive manual edits. Only the
+                // verified alias of this destination can authorize a respelling.
+                vault
+                    .spelling_source(&path, PublishMode::Retiring(target.path(), stamp))
+                    .ok()
+                    .flatten()?;
                 Some((target.path(), stamp.clone()))
             });
             let mode = source

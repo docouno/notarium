@@ -497,6 +497,73 @@ async fn restoring_a_skill_in_place_unblocks_a_project_spelling_change() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn project_case_rename_uses_the_current_skill_path_after_an_older_edit_is_restored() {
+    use notarium_core::ports::RenameProject;
+
+    let fixture = Fixture::open().await;
+    let (project, _) = create_named_project(&fixture, 62, "alpha").await;
+    let ability = create_skill(&fixture, Some(project.clone())).await;
+    let rename = async |name: &str, tag| {
+        fixture
+            .store
+            .rename_project(
+                human_context(&fixture.scope, true),
+                Mutation {
+                    identity: identity(&fixture.scope, tag),
+                    preconditions: Preconditions::default(),
+                    input: RenameProject {
+                        folder: project.clone(),
+                        name: name.into(),
+                        display_name: None,
+                    },
+                },
+            )
+            .await
+            .unwrap()
+            .receipt
+            .seq()
+    };
+    let alpha = fixture.root.join("alpha/.abilities/audit.md");
+    let beta = fixture.root.join("beta/.abilities/audit.md");
+    let target = fixture.root.join("Beta/.abilities/audit.md");
+    let worker = start_with_skill(&fixture, &ability);
+    let mut status = worker.status();
+    ready(&mut status, |_| alpha.exists()).await;
+    fs::write(&alpha, "manual edit").unwrap();
+    let through = rename("beta", 71).await;
+    let blocked = ready(&mut status, |state| state.cursor >= through).await;
+    assert!(
+        blocked
+            .conflicts
+            .iter()
+            .any(|issue| issue.path == "alpha/.abilities/audit.md")
+    );
+    assert_eq!(fs::read_to_string(&alpha).unwrap(), "manual edit");
+    assert_eq!(fs::read_to_string(&beta).unwrap(), SKILL);
+    worker.shutdown().await.unwrap();
+
+    // Both old files now match their stamps. Only beta explains the new spelling.
+    fs::write(&alpha, SKILL).unwrap();
+    let through = rename("Beta", 72).await;
+    let worker = start_with_skill(&fixture, &ability);
+    let mut status = worker.status();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        ready(&mut status, |state| {
+            state.cursor >= through && state.conflicts.is_empty()
+        }),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("project case rename did not settle: {:?}", status.borrow()));
+    assert_eq!(fs::read_to_string(target).unwrap(), SKILL);
+    assert!(!alpha.exists());
+    assert!(!beta.exists());
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
 async fn assert_skill_retry(blocking_name: &str, replace_with_directory: bool) {
     let fixture = Fixture::open().await;
     let (project, _) = create_project(&fixture).await;

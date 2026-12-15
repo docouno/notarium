@@ -198,7 +198,7 @@ impl VaultDir {
         self.open_or_create_dir(parent, true, source).map(drop)
     }
 
-    fn spelling_source<'a>(
+    pub(crate) fn spelling_source<'a>(
         &self,
         target: &Path,
         mode: PublishMode<'a>,
