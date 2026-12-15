@@ -1336,9 +1336,23 @@ impl S3BlobStore {
         &self,
         physical_key: &str,
     ) -> Result<Vec<S3ObjectVersionEntry>, PortError> {
-        const MAX_LIST_VERSIONS_XML_BYTES: usize = 4 * 1024 * 1024;
         const MAX_LIST_VERSIONS_PAGES: usize = 1_024;
         const MAX_LIST_VERSIONS_ENTRIES: usize = 100_000;
+        self.list_exact_key_versions_bounded(
+            physical_key,
+            MAX_LIST_VERSIONS_PAGES,
+            MAX_LIST_VERSIONS_ENTRIES,
+        )
+        .await
+    }
+
+    async fn list_exact_key_versions_bounded(
+        &self,
+        physical_key: &str,
+        max_pages: usize,
+        max_entries: usize,
+    ) -> Result<Vec<S3ObjectVersionEntry>, PortError> {
+        const MAX_LIST_VERSIONS_XML_BYTES: usize = 4 * 1024 * 1024;
 
         let mut all = Vec::new();
         let mut key_marker: Option<String> = None;
@@ -1348,8 +1362,8 @@ impl S3BlobStore {
         let mut pages = 0usize;
 
         loop {
-            if pages >= MAX_LIST_VERSIONS_PAGES {
-                return Err(invalid_s3_xml());
+            if pages >= max_pages {
+                return Err(DomainError::validation(ValidationReason::BudgetExceeded).into());
             }
             pages += 1;
             let mut query = vec![
@@ -1395,8 +1409,10 @@ impl S3BlobStore {
                     return Err(invalid_s3_xml());
                 }
                 if entry.key == physical_key {
-                    if all.len() >= MAX_LIST_VERSIONS_ENTRIES {
-                        return Err(invalid_s3_xml());
+                    if all.len() >= max_entries {
+                        return Err(
+                            DomainError::validation(ValidationReason::BudgetExceeded).into()
+                        );
                     }
                     all.push(entry);
                 }
@@ -2670,6 +2686,56 @@ mod tests {
         );
         assert!(matches!(
             err,
+            PortError::Domain(DomainError::ValidationFailed { diagnostic })
+                if diagnostic.reason == ValidationReason::BudgetExceeded
+        ));
+        // Page and entry caps permit exact limits and fail closed with `BudgetExceeded` at limit + 1.
+        let page_ok_xml = |truncated: bool, marker: &str, vid: &str| {
+            let next = if truncated {
+                format!("<NextKeyMarker>{marker}</NextKeyMarker>")
+            } else {
+                String::new()
+            };
+            S3RawResponse {
+                status: 200,
+                headers: BTreeMap::new(),
+                body: Bytes::from(format!(
+                    "<ListVersionsResult><Prefix>spaces/sp_1/cas-v1/pub_1/0</Prefix><IsTruncated>{truncated}</IsTruncated>{next}<Version><Key>spaces/sp_1/cas-v1/pub_1/0</Key><VersionId>{vid}</VersionId><IsLatest>true</IsLatest></Version></ListVersionsResult>"
+                )),
+            }
+        };
+        let (store, _) = make_store_with(
+            S3BucketMode::Enabled,
+            vec![page_ok_xml(true, "m1", "v1"), page_ok_xml(false, "", "v2")],
+        );
+        let exact = store
+            .list_exact_key_versions_bounded("spaces/sp_1/cas-v1/pub_1/0", 2, 2)
+            .await
+            .unwrap();
+        assert_eq!(exact.len(), 2);
+        let (store, _) = make_store_with(
+            S3BucketMode::Enabled,
+            vec![page_ok_xml(true, "m1", "v1"), page_ok_xml(true, "m2", "v2")],
+        );
+        let page_err = store
+            .list_exact_key_versions_bounded("spaces/sp_1/cas-v1/pub_1/0", 2, 10)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            page_err,
+            PortError::Domain(DomainError::ValidationFailed { diagnostic })
+                if diagnostic.reason == ValidationReason::BudgetExceeded
+        ));
+        let (store, _) = make_store_with(
+            S3BucketMode::Enabled,
+            vec![page_ok_xml(true, "m1", "v1"), page_ok_xml(false, "", "v2")],
+        );
+        let entry_err = store
+            .list_exact_key_versions_bounded("spaces/sp_1/cas-v1/pub_1/0", 10, 1)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            entry_err,
             PortError::Domain(DomainError::ValidationFailed { diagnostic })
                 if diagnostic.reason == ValidationReason::BudgetExceeded
         ));

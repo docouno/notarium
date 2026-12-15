@@ -933,18 +933,44 @@ mod hold_sql_tests {
                 let mut guard = writer.lock().await;
                 let conn = guard.as_mut().unwrap();
                 let cancel = cancellation.clone();
+                let writes = inserted.clone();
                 if during_scan {
-                    // Cancel during the pre-insert probe phase before any hold batch runs.
+                    // The purge probe cancels the caller before any retirement probe
+                    // or hold batch runs; shadowing `blob_retirements` without its
+                    // indexed-by index ensures reaching that probe fails the test.
                     conn.lock_handle()
                         .await
                         .unwrap()
-                        .set_progress_handler(1, move || {
-                            cancel.cancel();
-                            true
+                        .set_update_hook(move |row| {
+                            if row.table == "backup_holds" {
+                                writes.fetch_add(1, Ordering::SeqCst);
+                            }
                         });
+                    conn.lock_handle()
+                        .await
+                        .unwrap()
+                        .create_collation("cancel_on_read", move |left, right| {
+                            cancel.cancel();
+                            left.cmp(right)
+                        })
+                        .unwrap();
+                    sqlx::raw_sql(
+                        "CREATE TEMP TABLE pending_purges(space_id TEXT, phase TEXT COLLATE cancel_on_read);
+                         CREATE INDEX temp.idx_pending_purges_incomplete ON pending_purges(space_id);
+                         INSERT INTO pending_purges SELECT MAX(space_id), 'completed' FROM spaces;
+                         CREATE TEMP TABLE blob_retirements(space_id TEXT);",
+                    )
+                    .execute(&mut *conn)
+                    .await
+                    .unwrap();
                 } else {
-                    conn.lock_handle().await.unwrap().remove_progress_handler();
-                    let writes = inserted.clone();
+                    sqlx::raw_sql(
+                        "DROP TABLE temp.pending_purges;
+                         DROP TABLE temp.blob_retirements;",
+                    )
+                    .execute(&mut *conn)
+                    .await
+                    .unwrap();
                     conn.lock_handle()
                         .await
                         .unwrap()
