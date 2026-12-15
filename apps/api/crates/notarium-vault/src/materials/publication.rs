@@ -150,6 +150,12 @@ struct Record {
 }
 
 impl Record {
+    fn external_change(&self) -> bool {
+        self.conflict
+            .as_ref()
+            .is_some_and(|issue| issue.kind == ReservedConflictKind::ExternalChange)
+    }
+
     fn flag(&mut self, kind: ReservedConflictKind) {
         self.conflict = Some(ReservedConflict {
             path: self.target.path().to_owned(),
@@ -383,10 +389,19 @@ impl ReservedMaterials {
             // confirmed. Never move an entire project or a manual edit.
             let source = stale.iter().find_map(|target| {
                 let prior = &self.records[target];
-                if prior.pending.is_some() || prior.conflict.is_some() {
+                let stamp = &prior.current.as_ref()?.stamp;
+                if prior.pending.is_some() {
                     return None;
                 }
-                Some((target.path(), prior.current.as_ref()?.stamp.clone()))
+                // Restoring an edit in place can resolve a spelling conflict
+                // while offline. Only the exact witnessed file can qualify.
+                if prior.conflict.is_some()
+                    && !(prior.external_change()
+                        && matches!(file_matches(vault, target.path(), stamp), Ok(true)))
+                {
+                    return None;
+                }
+                Some((target.path(), stamp.clone()))
             });
             let mode = source
                 .as_ref()
@@ -445,6 +460,25 @@ impl ReservedMaterials {
         Ok(())
     }
 
+    fn targets_under(&self, path: &Path) -> impl Iterator<Item = &Target> {
+        self.paths
+            .range((path.to_owned(), Target::Schema)..)
+            .take_while(move |(material, _)| material.starts_with(path))
+            .map(|(_, target)| target)
+    }
+
+    /// The subtree inventory checks files already on disk. A blocked
+    /// projection may still have no .abilities directory to discover.
+    pub(crate) fn blocked_abilities(&self, path: &Path) -> impl Iterator<Item = NoteId> {
+        self.targets_under(path)
+            .filter_map(move |target| match target {
+                Target::Ability(id, _) if self.records[target].external_change() => {
+                    Some(id.clone())
+                }
+                _ => None,
+            })
+    }
+
     /// Watcher observations only diagnose drift. They never import reserved
     /// documents or change the approved schema or ability revision.
     pub(crate) fn observe_reserved(
@@ -456,23 +490,14 @@ impl ReservedMaterials {
         self.locate_slots(vault, path)?;
         let mut schema = false;
         let mut abilities = BTreeSet::new();
-        let mut targets: Vec<_> = self
-            .paths
-            .range((path.to_owned(), Target::Schema)..)
-            .take_while(|(material, _)| material.starts_with(path))
-            .map(|(_, target)| target.clone())
-            .collect();
+        let mut targets: Vec<_> = self.targets_under(path).cloned().collect();
         if path == Target::Schema.path() && targets.is_empty() {
             targets.push(Target::Schema);
         }
         for target in targets {
             let target_path = target.path().to_owned();
             let mut record = self.record(&target);
-            if record
-                .conflict
-                .as_ref()
-                .is_some_and(|issue| issue.kind == ReservedConflictKind::ExternalChange)
-            {
+            if record.external_change() {
                 match &target {
                     Target::Schema => schema = true,
                     Target::Ability(id, _) => {

@@ -1,6 +1,7 @@
 //! The private write-ahead record for filesystem namespace changes.
 
 use std::{
+    collections::HashSet,
     io::{self, Read, Write},
     path::{Path, PathBuf},
 };
@@ -15,7 +16,7 @@ use notarium_core::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    filesystem::{FileStamp, sync_dir},
+    filesystem::{FileIdentity, FileStamp, sync_dir},
     paths::digest,
     sync::PendingMint,
 };
@@ -122,14 +123,46 @@ fn sync(dir: &Dir) -> io::Result<()> {
 
 impl Journal {
     pub fn open(private: &Dir, binding: &VaultBinding) -> io::Result<Self> {
-        let dir = open_or_create(
-            private,
-            &format!("vault-notes-{}", binding.generation.to_hex()),
-        )?;
+        let space = open_or_create(private, &format!("vault-notes-{}", binding.scope.space_id))?;
+        let dir = open_or_create(&space, &binding.generation.to_hex())?;
         Ok(Self {
             dir,
             binding: binding.clone(),
         })
+    }
+
+    /// Rebinding invalidates mutation authority, not the evidence that a
+    /// previous conversion displaced a plaintext file. Read only identities:
+    /// stale intents must never act on the newly selected directory.
+    pub fn prior_displacements(&self, private: &Dir) -> io::Result<HashSet<FileIdentity>> {
+        let space =
+            private.open_dir_nofollow(format!("vault-notes-{}", self.binding.scope.space_id))?;
+        let mut identities = HashSet::new();
+        for entry in space.entries()? {
+            let name = entry?.file_name();
+            let Some(generation) = name.to_str().and_then(|s| ContentDigest::parse_hex(s).ok())
+            else {
+                continue;
+            };
+            if generation == self.binding.generation {
+                continue;
+            }
+            let dir = space.open_dir_nofollow(name)?;
+            for (_, capture) in read_records::<ArchivedCapture>(&dir, "capture", MAX_ENTRY_BYTES)? {
+                if capture.successor.is_some() {
+                    identities.insert(capture.expected.identity);
+                }
+            }
+            for (_, intent) in read_records::<Intent>(&dir, "intent", MAX_ENTRY_BYTES)? {
+                if let Action::Publish(action) = intent.action
+                    && action.purpose == PublishPurpose::Conversion
+                    && let Some(source) = action.expected
+                {
+                    identities.insert(source.identity);
+                }
+            }
+        }
+        Ok(identities)
     }
 
     pub fn intent(&self, target: PathBuf, action: Action) -> io::Result<Intent> {

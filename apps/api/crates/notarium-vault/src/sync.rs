@@ -266,6 +266,7 @@ struct Worker<'a> {
     unresolved_moves: HashMap<NoteId, disk::MoveClaims>,
     pending: Vec<Intent>,
     captures: HashMap<ContentDigest, ArchivedCapture>,
+    prior_displacements: HashSet<crate::filesystem::FileIdentity>,
     conflicts: HashMap<String, DiskConflict>,
     deferred: HashSet<NoteId>,
     deferred_disk: HashMap<NoteId, (PathBuf, Option<PathBuf>)>,
@@ -319,6 +320,7 @@ impl<'a> Worker<'a> {
         let reserved = ReservedMaterials::open(roots.private_dir(), &binding)?;
         let known = HashMap::new();
         let pending = journal.intents()?;
+        let prior_displacements = journal.prior_displacements(roots.private_dir())?;
         let captures = journal
             .captures()?
             .into_iter()
@@ -345,6 +347,7 @@ impl<'a> Worker<'a> {
             unresolved_moves: HashMap::new(),
             pending,
             captures,
+            prior_displacements,
             conflicts,
             // Startup always seeds canonical heads and rechecks live room pins.
             deferred: HashSet::new(),
@@ -504,8 +507,7 @@ impl<'a> Worker<'a> {
         let pending_purge = handoffs.iter().any(|handoff| handoff.new_note.is_none());
         let settled = if needs_seed || (pending_purge && !self.inventory_incomplete) {
             self.report(SyncPhase::Reconciling);
-            *dirty = Dirty::default();
-            self.reconcile_all(handoffs).await?
+            self.reconcile_all(handoffs, dirty).await?
         } else {
             let changed = !handoffs.is_empty()
                 && self.store.vault_head(&self.config.context).await? != self.binding.cursor;
@@ -531,14 +533,21 @@ impl<'a> Worker<'a> {
         Ok(!settled)
     }
 
-    async fn reconcile_all(&mut self, mut handoffs: Vec<VaultHandoff>) -> Result<bool, VaultError> {
+    async fn reconcile_all(
+        &mut self,
+        mut handoffs: Vec<VaultHandoff>,
+        dirty: &mut Dirty,
+    ) -> Result<bool, VaultError> {
         // A lost writer reply may have moved or removed a binding in SQL.
         self.known.clear();
         let loss = self.watcher.loss();
         // A polling backend can miss brief namespace transitions between samples.
         self.inventory_incomplete = self.watcher.is_polling();
-        // The inventory covers paths but cannot reconstruct a paired rename.
-        let mut renames = self.watcher.take().renames;
+        // The worker may already have drained pairs while waiting for Git.
+        // Keep them in order across inventory retries until disk admission.
+        dirty.merge(self.watcher.take());
+        dirty.paths.clear();
+        dirty.rescan = false;
         self.recover_captures(None)?;
         self.recover_preparations(&handoffs).await?;
         handoffs = self
@@ -554,12 +563,12 @@ impl<'a> Worker<'a> {
             .await?;
         let mut paths = self.inventory(Path::new(""))?;
         self.add_previous_paths(&mut paths, None).await?;
-        let unsettled = self.watcher.take();
-        if unsettled.rescan || self.watcher.loss() != loss || self.git_busy() {
+        dirty.merge(self.watcher.take());
+        if dirty.rescan || self.watcher.loss() != loss || self.git_busy() {
             return Ok(false);
         }
-        paths.extend(self.expand(unsettled.paths).await?);
-        renames.extend(unsettled.renames);
+        paths.extend(self.expand(std::mem::take(&mut dirty.paths)).await?);
+        let mut renames = std::mem::take(dirty).renames;
         self.restore_room_renames(&mut renames);
         // A fresh inventory reconstructs the claimants from the disk and
         // the original bindings, which stay intact until a move commits.
@@ -574,6 +583,7 @@ impl<'a> Worker<'a> {
         // before allowing the old paths to be classified as deletions.
         let mut tail = self.watcher.take();
         if tail.rescan {
+            *dirty = tail;
             return Ok(false);
         }
         self.include_move_claims(&mut tail.paths);
@@ -588,6 +598,7 @@ impl<'a> Worker<'a> {
         self.resume_deferred().await?;
         let mut unsettled = self.watcher.take();
         if self.watcher.loss() != loss || self.git_busy() || unsettled.rescan {
+            *dirty = unsettled;
             return Ok(false);
         }
         if !unsettled.is_empty() {

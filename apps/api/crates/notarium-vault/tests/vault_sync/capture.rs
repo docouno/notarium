@@ -8,8 +8,19 @@ use notarium_vault::{
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn replay_keeps_missing_plaintext_pending_across_the_handoff_commit() {
+    replay_with_displaced_plaintext(None).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restore_cannot_import_a_previous_generations_displaced_plaintext() {
+    for archived in [true, false] {
+        replay_with_displaced_plaintext(Some(archived)).await;
+    }
+}
+
+async fn replay_with_displaced_plaintext(rebind: Option<bool>) {
     const ARMOR: &str = include_str!("../../../notarium-syntax/tests/fixtures/age-v1.asc");
-    let fixture = Fixture::open().await;
+    let mut fixture = Fixture::open().await;
     let old = fixture.create("before", 101).await;
     let name = Path::new("before.md");
     let target = fixture.root.join(name);
@@ -59,7 +70,8 @@ async fn replay_keeps_missing_plaintext_pending_across_the_handoff_commit() {
         .roots
         .data_root()
         .root()
-        .join(format!("vault-notes-{}", binding.generation.to_hex()));
+        .join(format!("vault-notes-{}", binding.scope.space_id))
+        .join(binding.generation.to_hex());
     let record = journal.join(format!("{}.intent", operation.to_hex()));
     let archived = record.with_extension("capture");
     let intent = serde_json::json!({
@@ -147,6 +159,69 @@ async fn replay_keeps_missing_plaintext_pending_across_the_handoff_commit() {
             .await;
         }
         worker.shutdown().await.unwrap();
+    }
+
+    if let Some(already_archived) = rebind {
+        use notarium_core::{
+            ports::{BackupParticipantPort, MaintenanceContext, ServiceAuthority, ServicePurpose},
+            receipt::ChangeCursor,
+        };
+        let draft = fixture.root.join("draft.md");
+        let text = "# Saved from an old window\n";
+        fs::write(&moved, text).unwrap();
+        fs::rename(&moved, &draft).unwrap();
+        fixture.scope.incarnation = HistoryIncarnation::from_bytes([105; 16]);
+        let cursor = committed.receipt.seq();
+        fixture
+            .store
+            .restore_cursors(
+                MaintenanceContext {
+                    authority: ServiceAuthority::admit(ServicePurpose::Restore),
+                    budget: ctx.budget,
+                },
+                vec![ChangeCursor {
+                    scope: fixture.scope.clone(),
+                    after: cursor,
+                }],
+            )
+            .await
+            .unwrap();
+        // Both crash cuts matter: the capture can already have been
+        // archived, or the publishing intent can be the sole witness.
+        for replace_binding in [true, false] {
+            if replace_binding && !already_archived {
+                fs::write(&record, &encoded).unwrap();
+                fs::remove_file(&archived).unwrap();
+            }
+            let worker = VaultSupervisor::start(
+                fixture.roots.clone(),
+                fixture.store.clone(),
+                VaultConfig {
+                    context: context(&fixture.scope),
+                    owned_abilities: vec![],
+                    live_collaboration: None,
+                    replace_binding,
+                },
+            )
+            .unwrap();
+            let state = ready(&mut worker.status(), |_| true).await;
+            assert_eq!(state.cursor, cursor, "{state:?}");
+            assert!(
+                state.conflicts.iter().any(|issue| issue.path == "draft.md"
+                    && issue.reason == ConflictReason::ClaimedPurgedIdentity),
+                "{state:?}"
+            );
+            assert_eq!(fs::read_to_string(&draft).unwrap(), text);
+            assert_eq!(fs::read_to_string(&target).unwrap(), bytes);
+            worker.shutdown().await.unwrap();
+            assert!(if already_archived {
+                archived.exists()
+            } else {
+                record.exists()
+            });
+        }
+        fixture.runtime.shutdown().await.unwrap();
+        return;
     }
 
     // Lose the installed name between the SQL handoff and capture archival.
@@ -284,12 +359,42 @@ async fn a_declined_conversion_stays_declined_but_a_lost_reply_is_recovered() {
         .store(true, Ordering::SeqCst);
     assert!(worker.mint_and_purge(request.clone()).await.is_err());
     worker.shutdown().await.unwrap();
+    let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
+    let journal = fixture
+        .roots
+        .data_root()
+        .root()
+        .join(format!("vault-notes-{}", binding.scope.space_id))
+        .join(binding.generation.to_hex());
+    let saved = fs::read_dir(&journal)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "mint"))
+        .unwrap();
+    let mut prepared: serde_json::Value =
+        serde_json::from_slice(&fs::read(&saved).unwrap()).unwrap();
     let worker = fixture.start();
     let state = ready(&mut worker.status(), |_| true).await;
-    assert_eq!(disk_id(&target), Some(new));
-    let replay = worker.mint_and_purge(request).await.unwrap();
+    assert_eq!(disk_id(&target), Some(new.clone()));
+    let replay = worker.mint_and_purge(request.clone()).await.unwrap();
     assert_eq!(state.cursor, replay.committed.receipt.seq());
     assert_eq!(replay.publication, ConversionPublication::Complete);
+    worker.shutdown().await.unwrap();
+    assert!(!saved.exists());
+
+    // Crash between removal of the temporary ciphertext and journal cleanup.
+    prepared["retiring"] = true.into();
+    fs::write(&saved, serde_json::to_vec(&prepared).unwrap()).unwrap();
+    let worker = fixture.start();
+    let settled = ready(&mut worker.status(), |_| true).await;
+    assert!(settled.conflicts.is_empty(), "{settled:?}");
+    assert_eq!(settled.cursor, state.cursor);
+    assert!(!saved.exists());
+    assert_eq!(disk_id(&target), Some(new));
+    assert_eq!(
+        worker.mint_and_purge(request).await.unwrap().publication,
+        ConversionPublication::Complete
+    );
     worker.shutdown().await.unwrap();
     fixture.runtime.shutdown().await.unwrap();
 }
@@ -325,7 +430,8 @@ async fn restart_retires_the_source_of_a_confirmed_rename_once() {
         .roots
         .data_root()
         .root()
-        .join(format!("vault-notes-{}", binding.generation.to_hex()));
+        .join(format!("vault-notes-{}", binding.scope.space_id))
+        .join(binding.generation.to_hex());
     let publish = ContentDigest::from_bytes([111; 32]);
     let withdraw = ContentDigest::from_bytes([112; 32]);
     let parent = journal.join(format!("{}.intent", publish.to_hex()));
@@ -334,7 +440,12 @@ async fn restart_retires_the_source_of_a_confirmed_rename_once() {
 
     // Crash before retiring the publication, after retiring it, or after
     // moving the source into the withdrawal slot.
-    for (parent_pending, moved) in [(true, false), (false, false), (false, true)] {
+    for (parent_pending, moved, edited) in [
+        (true, false, false),
+        (false, false, false),
+        (false, true, false),
+        (true, false, true),
+    ] {
         fs::write(fixture.root.join(source), &installed.bytes).unwrap();
         let original = vault.read(source, 8192).unwrap().unwrap().stamp;
         let record = |id, path: &Path, action| {
@@ -357,7 +468,18 @@ async fn restart_retires_the_source_of_a_confirmed_rename_once() {
             fs::write(&parent, record(publish, target, action)).unwrap();
         }
         let action = serde_json::json!({"Withdraw": {"expected": original}});
-        fs::write(&child, record(withdraw, source, action)).unwrap();
+        if edited {
+            // The SQL stamp is durable, but a user saved the destination
+            // before the source withdrawal was even planned.
+            let text = fs::read_to_string(fixture.root.join(target)).unwrap();
+            fs::write(
+                fixture.root.join(target),
+                text.replace("Initial words.", "Later edit."),
+            )
+            .unwrap();
+        } else {
+            fs::write(&child, record(withdraw, source, action)).unwrap();
+        }
         if moved {
             assert!(matches!(
                 vault.withdraw(source, &slot, &original).unwrap(),
@@ -368,13 +490,27 @@ async fn restart_retires_the_source_of_a_confirmed_rename_once() {
         let worker = fixture.start();
         let recovered = ready(&mut worker.status(), |_| true).await;
         assert!(recovered.conflicts.is_empty(), "{recovered:?}");
-        assert_eq!(recovered.cursor, state.cursor);
+        if edited {
+            assert_eq!(recovered.cursor.get(), state.cursor.get() + 1);
+            let current = fixture
+                .store
+                .read_vault_note(&ctx, &note)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(current.carrier.contains("Later edit."));
+        } else {
+            assert_eq!(recovered.cursor, state.cursor);
+        }
         assert!(!parent.exists() && !child.exists());
         assert!(!fixture.root.join(source).exists() && !fixture.root.join(&slot).exists());
-        assert_eq!(
-            fs::read(fixture.root.join(target)).unwrap(),
-            installed.bytes
-        );
+        if !edited {
+            assert_eq!(
+                fs::read(fixture.root.join(target)).unwrap(),
+                installed.bytes
+            );
+        }
+        assert_eq!(disk_id(&fixture.root.join(target)).as_ref(), Some(&note));
         worker.shutdown().await.unwrap();
     }
     fixture.runtime.shutdown().await.unwrap();

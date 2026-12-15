@@ -38,21 +38,18 @@ impl Dirty {
     }
 
     pub fn merge(&mut self, next: Self) {
-        if self.rescan || next.rescan {
-            *self = Self {
-                rescan: true,
-                ..Self::default()
-            };
-            return;
-        }
         self.paths.extend(next.paths);
         self.renames.extend(next.renames);
         self.storm |= next.storm;
-        if self.paths.len() > MAX_PATHS || self.renames.len() > MAX_PATHS {
-            *self = Self {
-                rescan: true,
-                ..Self::default()
-            };
+        self.rescan |= next.rescan || self.paths.len() > MAX_PATHS;
+        // Inventory supersedes dirty names, but a completed rename pair
+        // still identifies a moved file when its header was edited away.
+        if self.renames.len() > MAX_PATHS {
+            self.renames.clear();
+            self.rescan = true;
+        }
+        if self.rescan {
+            self.paths.clear();
         }
     }
 }
@@ -152,10 +149,8 @@ impl Inbox {
     fn lose(state: &mut State, now: Instant) {
         state.loss = state.loss.wrapping_add(1);
         let window = &mut state.window;
-        window.dirty = Dirty {
-            rescan: true,
-            ..Dirty::default()
-        };
+        window.dirty.rescan = true;
+        window.dirty.paths.clear();
         window.split.clear();
         window.untracked.clear();
         window.first.get_or_insert(now);

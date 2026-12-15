@@ -249,6 +249,9 @@ filesystem mutation. A purge records its pending filesystem work in the same
 transaction as the permanent purge fence. A restored history invalidates the
 authority of old path stamps. The binding keeps its original history until
 the desktop explicitly rebinds the directory.
+The private journal groups binding generations by Space. On rebind, file
+identities from unresolved conversions still prevent automatic reimport of
+displaced plaintext. Only the current generation can resume file operations.
 
 SQLite indexes the complete portable path key. PostgreSQL uses a bounded
 prefix and a BLAKE3 digest to keep long keys within the B-tree entry limit.
@@ -261,7 +264,9 @@ path. Other notes keep syncing. When several files claim the identity of a
 missing note, the original binding stays in place until the move is unambiguous.
 An active collaboration room holds the published filename. The synchronizer
 checks the pin on startup. A blocked disk move or deletion waits for release
-without delaying other notes. When only a folder's spelling changes on Linux,
+without delaying other notes. For a file without an identity header, a
+sequence of paired rename events must lead back to the same file identity
+and the current database binding. When a folder's spelling changes on Linux,
 each confirmed file moves individually. The previous directory and unrelated
 files stay in place.
 

@@ -1,6 +1,7 @@
 use super::*;
 use notarium_canonical::{CreateFolderSpec, UpdateSpaceSchema};
 use notarium_core::{
+    ids::RevisionId,
     model::Lifecycle,
     query::{FieldSchema, FieldType, ScalarType},
 };
@@ -79,11 +80,10 @@ async fn space_schema_tracks_updates_when_the_carrier_event_is_filtered_out() {
     fixture.runtime.shutdown().await.unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn restoring_a_manually_edited_skill_finishes_its_pending_unbind() {
-    let fixture = Fixture::open().await;
+const SKILL: &str = "---\nclass: skill\nkind: skill\nname: audit\n---\n# Audit\n";
+
+async fn create_skill(fixture: &Fixture, project: Option<FolderId>) -> NoteId {
     let ability = NoteId::from_bytes([70; 16]);
-    let source = "---\nclass: skill\nkind: skill\nname: audit\n---\n# Audit\n";
     fixture
         .store
         .create_note_at(
@@ -94,29 +94,40 @@ async fn restoring_a_manually_edited_skill_finishes_its_pending_unbind() {
                 input: CreateNoteAt {
                     note: ability.clone(),
                     destination: NoteDestination::EnsureSuffix {
-                        base: None,
+                        base: project,
                         suffix: ".abilities".into(),
                     },
                     slug: "audit".into(),
                     class: DocClass::Skill,
-                    carrier: source.into(),
+                    carrier: SKILL.into(),
                     folder_page: false,
                 },
             },
         )
         .await
         .unwrap();
-    let worker = VaultSupervisor::start(
+    ability
+}
+
+fn start_with_skill(fixture: &Fixture, ability: &NoteId) -> VaultSupervisor {
+    VaultSupervisor::start(
         fixture.roots.clone(),
         fixture.store.clone(),
         VaultConfig {
             context: context(&fixture.scope),
-            owned_abilities: vec![ability],
+            owned_abilities: vec![ability.clone()],
             live_collaboration: None,
             replace_binding: false,
         },
     )
-    .unwrap();
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restoring_a_manually_edited_skill_finishes_its_pending_unbind() {
+    let fixture = Fixture::open().await;
+    let ability = create_skill(&fixture, None).await;
+    let worker = start_with_skill(&fixture, &ability);
     let relative = ".abilities/audit.md";
     let path = fixture.root.join(relative);
     ready(&mut worker.status(), |_| path.exists()).await;
@@ -131,7 +142,7 @@ async fn restoring_a_manually_edited_skill_finishes_its_pending_unbind() {
     .await;
     assert_eq!(fs::read_to_string(&path).unwrap(), "manual edit");
     // Restore the exact witnessed bytes without replacing the inode.
-    fs::write(&path, source).unwrap();
+    fs::write(&path, SKILL).unwrap();
     ready(&mut status, |state| {
         !state.conflicts.iter().any(|issue| issue.path == relative)
     })
@@ -141,17 +152,13 @@ async fn restoring_a_manually_edited_skill_finishes_its_pending_unbind() {
     fixture.runtime.shutdown().await.unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn folder_trash_and_restore_reconcile_only_affected_notes_and_bound_skills() {
-    let fixture = Fixture::open().await;
-    let ctx = context(&fixture.scope);
-    let epoch = LeaseEpoch::new(1).unwrap();
+async fn create_project(fixture: &Fixture) -> (FolderId, RevisionId) {
     let project = FolderId::from_bytes([62; 16]);
     let (_, revision, _) = fixture
         .store
         .create_folder(CreateFolderSpec {
             scope: fixture.scope.clone(),
-            active_epoch: epoch,
+            active_epoch: LeaseEpoch::new(1).unwrap(),
             folder_id: project.clone(),
             parent: None,
             slug: "project".into(),
@@ -163,9 +170,118 @@ async fn folder_trash_and_restore_reconcile_only_affected_notes_and_bound_skills
         })
         .await
         .unwrap();
+    (project, revision)
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restoring_a_skill_in_place_unblocks_a_project_spelling_change() {
+    use notarium_core::ports::RenameProject;
+
+    for offline in [false, true] {
+        let fixture = Fixture::open().await;
+        let (project, _) = create_project(&fixture).await;
+        let ability = create_skill(&fixture, Some(project.clone())).await;
+        let mut worker = start_with_skill(&fixture, &ability);
+        let mut status = worker.status();
+        let old = fixture.root.join("project/.abilities/audit.md");
+        let new = fixture.root.join("Project/.abilities/audit.md");
+        ready(&mut status, |_| old.exists()).await;
+        fs::write(&old, "manual edit").unwrap();
+        ready(&mut status, |state| {
+            state
+                .conflicts
+                .iter()
+                .any(|issue| issue.path == "project/.abilities/audit.md")
+        })
+        .await;
+        let renamed = fixture
+            .store
+            .rename_project(
+                human_context(&fixture.scope, true),
+                Mutation {
+                    identity: identity(&fixture.scope, 71),
+                    preconditions: Preconditions::default(),
+                    input: RenameProject {
+                        folder: project,
+                        name: "Project".into(),
+                        display_name: None,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        let blocked = ready(&mut status, |state| state.cursor >= renamed.receipt.seq()).await;
+        assert!(
+            blocked
+                .conflicts
+                .iter()
+                .any(|issue| issue.path == "Project/.abilities/audit.md")
+        );
+        assert!(!new.exists());
+        assert_eq!(fs::read_to_string(&old).unwrap(), "manual edit");
+
+        if offline {
+            worker.shutdown().await.unwrap();
+            fs::write(&old, SKILL).unwrap();
+            worker = start_with_skill(&fixture, &ability);
+            status = worker.status();
+        } else {
+            fs::write(&old, SKILL).unwrap();
+        }
+        ready(&mut status, |state| {
+            state.conflicts.is_empty() && new.exists()
+        })
+        .await;
+        assert!(!old.exists());
+        assert_eq!(fs::read_to_string(&new).unwrap(), SKILL);
+        worker.shutdown().await.unwrap();
+        fixture.runtime.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn freeing_a_blocked_project_retries_its_skill_without_a_full_inventory() {
+    for replace_with_directory in [false, true] {
+        let fixture = Fixture::open().await;
+        let (project, _) = create_project(&fixture).await;
+        let ability = create_skill(&fixture, Some(project)).await;
+        let blocker = fixture.root.join("project");
+        fs::write(&blocker, "external").unwrap();
+        fs::create_dir_all(fixture.root.join("unrelated/subtree")).unwrap();
+        let worker = start_with_skill(&fixture, &ability);
+        let mut status = worker.status();
+        let relative = "project/.abilities/audit.md";
+        let blocked = ready(&mut status, |state| {
+            state.conflicts.iter().any(|issue| issue.path == relative)
+        })
+        .await;
+        assert_eq!(fs::read_to_string(&blocker).unwrap(), "external");
+
+        fs::remove_file(&blocker).unwrap();
+        if replace_with_directory {
+            fs::create_dir_all(&blocker).unwrap();
+        }
+        let projection = fixture.root.join(relative);
+        let published = ready(&mut status, |state| {
+            state.conflicts.is_empty() && projection.exists()
+        })
+        .await;
+        assert_eq!(fs::read_to_string(projection).unwrap(), SKILL);
+        assert!(published.work.enumerated_directories <= blocked.work.enumerated_directories + 1);
+        worker.shutdown().await.unwrap();
+        fixture.runtime.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn folder_trash_and_restore_reconcile_only_affected_notes_and_bound_skills() {
+    let fixture = Fixture::open().await;
+    let ctx = context(&fixture.scope);
+    let epoch = LeaseEpoch::new(1).unwrap();
+    let (project, revision) = create_project(&fixture).await;
     let note = NoteId::from_bytes([63; 16]);
     let ability = NoteId::from_bytes([64; 16]);
-    let skill = "---\nclass: skill\nkind: skill\nname: audit\n---\n# Audit\n";
     for (tag, id, parent, suffix, class, source) in [
         (
             63,
@@ -181,7 +297,7 @@ async fn folder_trash_and_restore_reconcile_only_affected_notes_and_bound_skills
             Some(project.clone()),
             ".abilities",
             DocClass::Skill,
-            skill,
+            SKILL,
         ),
         (
             65,
@@ -189,7 +305,7 @@ async fn folder_trash_and_restore_reconcile_only_affected_notes_and_bound_skills
             None,
             ".abilities",
             DocClass::Skill,
-            skill,
+            SKILL,
         ),
     ] {
         fixture
@@ -222,17 +338,7 @@ async fn folder_trash_and_restore_reconcile_only_affected_notes_and_bound_skills
         .unwrap()
         .unwrap()
         .parent;
-    let worker = VaultSupervisor::start(
-        fixture.roots.clone(),
-        fixture.store.clone(),
-        VaultConfig {
-            context: ctx.clone(),
-            owned_abilities: vec![ability.clone()],
-            live_collaboration: None,
-            replace_binding: false,
-        },
-    )
-    .unwrap();
+    let worker = start_with_skill(&fixture, &ability);
     let document = fixture.root.join("project/child/audit.md");
     let projection = fixture.root.join("project/.abilities/audit.md");
     let mut status = worker.status();
@@ -276,7 +382,7 @@ async fn folder_trash_and_restore_reconcile_only_affected_notes_and_bound_skills
         .unwrap();
     ready(&mut status, |state| state.cursor >= through).await;
     assert_eq!(disk_id(&document), Some(note));
-    assert_eq!(fs::read_to_string(projection).unwrap(), skill);
+    assert_eq!(fs::read_to_string(projection).unwrap(), SKILL);
     assert!(!fixture.root.join(".abilities/audit.md").exists());
     worker.shutdown().await.unwrap();
     fixture.runtime.shutdown().await.unwrap();

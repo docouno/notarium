@@ -664,10 +664,11 @@ impl Worker<'_> {
         let locator = vault_path(path)?;
         // The SQL handoff can already be complete while a displaced inode
         // remains in recovery. A renamed file can also lose its ID header.
-        if self
-            .captures
-            .values()
-            .any(|capture| capture.expected.identity == stamp.identity)
+        if self.prior_displacements.contains(&stamp.identity)
+            || self
+                .captures
+                .values()
+                .any(|capture| capture.expected.identity == stamp.identity)
             || self.pending.iter().any(|intent| {
                 matches!(&intent.action,
                 Action::Publish(action) if action.purpose == PublishPurpose::Conversion &&
@@ -1002,6 +1003,27 @@ impl Worker<'_> {
                     self.finish_publication(intent, captured)?;
                 }
                 Ok(None) if action.purpose != PublishPurpose::ConflictCopy => {
+                    // Once SQL confirms a no-replace move, a later edit to
+                    // the destination belongs to the new binding. Finish the
+                    // old name before the inventory can treat it as a copy.
+                    if action.retire.is_some()
+                        && action.expected.is_none()
+                        && let Some(stage) = &action.staged
+                        && let Some(installed) = self
+                            .store
+                            .vault_observation_for(
+                                &self.config.context,
+                                &self.binding,
+                                &desired.note,
+                            )
+                            .await?
+                        && installed.revision == desired.revision
+                        && intent.target == Path::new(&installed.path.relative)
+                        && same_file(&installed.file, stage)
+                    {
+                        self.finish_publication(intent, None)?;
+                        continue;
+                    }
                     // The seed checks same-revision destinations in materialize
                     // once the current placement and room pin are known.
                     let latest = self

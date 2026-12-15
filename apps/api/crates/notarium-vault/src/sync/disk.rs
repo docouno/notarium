@@ -234,36 +234,28 @@ impl Worker<'_> {
         paths: HashSet<PathBuf>,
     ) -> Result<HashSet<PathBuf>, VaultError> {
         let mut candidates = HashSet::new();
+        let mut abilities = std::collections::BTreeSet::new();
         for path in paths {
             self.check_stop()?;
             match path_use(&path) {
                 PathUse::Reserved => {
-                    let (schema, abilities) = self.reserved.observe_reserved(self.vault, &path)?;
+                    let (schema, retry) = self.reserved.observe_reserved(self.vault, &path)?;
+                    abilities.extend(retry);
                     if schema {
                         self.reserved
                             .refresh_schema(self.vault, &self.store, &self.config.context)
                             .await?;
-                    }
-                    for ability in abilities {
-                        self.check_stop()?;
-                        if self.config.owned_abilities.binary_search(&ability).is_ok() {
-                            self.reserved
-                                .sync_ability(
-                                    self.vault,
-                                    &self.store,
-                                    &self.config.context,
-                                    &ability,
-                                )
-                                .await?;
-                        } else {
-                            self.reserved.withdraw_ability(self.vault, &ability)?;
-                        }
                     }
                 }
                 PathUse::Notes => {
                     // A Markdown name is still allowed to be a directory.
                     match self.vault.entry_kind(&path) {
                         Ok(Some(EntryKind::Directory)) => {
+                            // A blocking file can become a project directory
+                            // within one watcher window.
+                            if path.components().count() == 1 {
+                                abilities.extend(self.reserved.blocked_abilities(&path));
+                            }
                             candidates.extend(self.inventory(&path)?);
                             continue;
                         }
@@ -271,7 +263,9 @@ impl Worker<'_> {
                             // A removed project can hide all of its Skill files
                             // behind a single directory event.
                             if path.components().count() == 1 {
-                                self.reserved.observe_reserved(self.vault, &path)?;
+                                let (_, retry) =
+                                    self.reserved.observe_reserved(self.vault, &path)?;
+                                abilities.extend(retry);
                             }
                             if let Ok(prefix) = vault_path(&path) {
                                 self.add_previous_paths(&mut candidates, Some(&prefix.key))
@@ -291,6 +285,16 @@ impl Worker<'_> {
                     }
                 }
                 PathUse::Ignore => {}
+            }
+        }
+        for ability in abilities {
+            self.check_stop()?;
+            if self.config.owned_abilities.binary_search(&ability).is_ok() {
+                self.reserved
+                    .sync_ability(self.vault, &self.store, &self.config.context, &ability)
+                    .await?;
+            } else {
+                self.reserved.withdraw_ability(self.vault, &ability)?;
             }
         }
         Ok(candidates)
@@ -384,7 +388,10 @@ impl Worker<'_> {
         let index = index_handoffs(handoffs);
         let mut file_paths = paths.into_iter().collect::<Vec<_>>();
         let loss = self.watcher.loss();
-        let renames: HashMap<_, _> = renames.into_iter().map(|(from, to)| (to, from)).collect();
+        let mut pairs = RenameIndex::new();
+        for (index, (from, to)) in renames.into_iter().enumerate() {
+            pairs.entry(to).or_default().push((index, from));
+        }
         file_paths.sort_unstable();
         let mut missing = Vec::new();
         let mut candidates = Vec::new();
@@ -491,7 +498,7 @@ impl Worker<'_> {
             // A pending publication or handoff can block this destination
             // while the file still claims a missing source after restart.
             let source = if binding.is_none() {
-                self.move_source(&relative, &observed.stamp, &carrier, &renames)
+                self.move_source(&relative, &observed.stamp, &carrier, &pairs)
                     .await?
             } else {
                 None
@@ -549,7 +556,7 @@ impl Worker<'_> {
                 self.write_batch(std::mem::take(&mut batch)).await?;
                 batch_bytes = 0;
             }
-            if let Some(write) = self.prepare_candidate(candidate).await? {
+            if let Some(write) = self.prepare_candidate(candidate, &pairs).await? {
                 let size = write.byte_size();
                 if batch.len() >= usize::from(PAGE)
                     || (batch_bytes + size > MAX_BATCH_BYTES && !batch.is_empty())
@@ -606,18 +613,21 @@ impl Worker<'_> {
     }
 
     fn blocks_ordinary_input(&self, relative: &Path) -> bool {
-        self.pending.iter().any(|intent| intent.target == relative)
-            || self
-                .conflicts
-                .get(relative.to_string_lossy().as_ref())
-                .is_some_and(|issue| {
-                    matches!(
-                        issue.reason,
-                        ConflictReason::ClaimedPurgedIdentity
-                            | ConflictReason::ChangedWhilePublishing
-                            | ConflictReason::UnresolvedPublication
-                    )
-                })
+        self.pending.iter().any(|intent| {
+            intent.target == relative
+                || matches!(&intent.action, Action::Publish(action)
+                if action.retire.as_ref().is_some_and(|(path, _)| path == relative))
+        }) || self
+            .conflicts
+            .get(relative.to_string_lossy().as_ref())
+            .is_some_and(|issue| {
+                matches!(
+                    issue.reason,
+                    ConflictReason::ClaimedPurgedIdentity
+                        | ConflictReason::ChangedWhilePublishing
+                        | ConflictReason::UnresolvedPublication
+                )
+            })
     }
 
     fn inspect_disk(&mut self, observed: &ObservedFile) -> Result<NoteCarrier, VaultError> {
@@ -657,7 +667,7 @@ impl Worker<'_> {
         relative: &Path,
         stamp: &FileStamp,
         carrier: &NoteCarrier,
-        renames: &HashMap<PathBuf, PathBuf>,
+        renames: &RenameIndex,
     ) -> Result<Option<VaultObservation>, VaultError> {
         let proposed = if let Some(note) = &carrier.asserted_id {
             self.store
@@ -667,7 +677,8 @@ impl Worker<'_> {
             let old_path = paired_source(relative, renames).and_then(|path| vault_path(&path).ok());
             match old_path {
                 Some(path) => self
-                    .observation_at(&path)
+                    .store
+                    .vault_observation_at(&self.config.context, &self.binding, &path.key)
                     .await?
                     .filter(|old| old.file.identity == file_identity(&stamp.identity)),
                 None => None,
@@ -693,6 +704,7 @@ impl Worker<'_> {
     async fn prepare_candidate(
         &mut self,
         candidate: Candidate,
+        renames: &RenameIndex,
     ) -> Result<Option<Write>, VaultError> {
         let observed = match self.read_disk(&candidate.relative) {
             Ok(Some(observed)) => observed,
@@ -720,7 +732,7 @@ impl Worker<'_> {
                 old,
                 observed.stamp.clone(),
                 text,
-                candidate.carrier.asserted_id.is_none(),
+                renames,
             )
             .await?;
             Ok(None)
@@ -840,14 +852,21 @@ impl Worker<'_> {
         old: VaultObservation,
         stamp: FileStamp,
         source: &str,
-        paired: bool,
+        renames: &RenameIndex,
     ) -> Result<(), VaultError> {
         if !self.old_name_left(&old, &relative)? || self.git_busy() {
             return self.conflict(&relative, ConflictReason::CanonicalDiverged, None);
         }
+        // A later save may remove the header even if this move carried an ID.
+        // Retain a pair only when it independently matches the bound inode.
+        let paired = || {
+            paired_source(&relative, renames).as_deref() == Some(Path::new(&old.path.relative))
+                && old.file.identity == file_identity(&stamp.identity)
+        };
         // A store without a registered room owner can still hold a
         // durable lease. Avoid moving the note underneath that room.
         if self.config.live_collaboration.is_none() && self.room_pinned(&old.note).await? {
+            let paired = paired();
             self.deferred_disk.insert(
                 old.note,
                 (old.path.relative.into(), paired.then_some(relative)),
@@ -934,6 +953,7 @@ impl Worker<'_> {
                 self.conflict(&relative, ConflictReason::CanonicalDiverged, None)
             }
             Err(error) => {
+                let paired = paired();
                 self.handle_room_rejection(old, paired.then_some(relative), error)
                     .await
             }
@@ -1433,16 +1453,34 @@ impl Worker<'_> {
     }
 }
 
-fn paired_source(path: &Path, renames: &HashMap<PathBuf, PathBuf>) -> Option<PathBuf> {
-    path.ancestors().find_map(|to| {
-        let from = renames.get(to)?;
-        let suffix = path.strip_prefix(to).ok()?;
-        if suffix.as_os_str().is_empty() {
-            Some(from.clone())
+type RenameIndex = HashMap<PathBuf, Vec<(usize, PathBuf)>>;
+
+// Walk backwards in event order, including moves of a containing directory.
+// The strictly decreasing position bounds the walk even when names are reused.
+fn paired_source(path: &Path, renames: &RenameIndex) -> Option<PathBuf> {
+    let mut before = usize::MAX;
+    let mut source = None;
+    loop {
+        let current = source.as_deref().unwrap_or(path);
+        let Some((index, from, suffix)) = current
+            .ancestors()
+            .filter_map(|to| {
+                let history = renames.get(to)?;
+                let end = history.partition_point(|(index, _)| *index < before);
+                let (index, from) = history[..end].last()?;
+                Some((*index, from, current.strip_prefix(to).ok()?))
+            })
+            .max_by_key(|(index, ..)| *index)
+        else {
+            return source;
+        };
+        before = index;
+        source = Some(if suffix.as_os_str().is_empty() {
+            from.clone()
         } else {
-            Some(from.join(suffix))
-        }
-    })
+            from.join(suffix)
+        });
+    }
 }
 
 fn derived_id(digest: ContentDigest, domain: &str) -> [u8; 16] {

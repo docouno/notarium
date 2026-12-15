@@ -583,7 +583,8 @@ async fn restart_keeps_an_unlocated_shared_capture_and_continues_importing() {
         .roots
         .data_root()
         .root()
-        .join(format!("vault-notes-{}", binding.generation.to_hex()))
+        .join(format!("vault-notes-{}", binding.scope.space_id))
+        .join(binding.generation.to_hex())
         .join(format!("{}.capture", operation.to_hex()));
     let file = fs::File::create(&record).unwrap();
     serde_json::to_writer(
@@ -702,7 +703,8 @@ async fn restart_replaces_a_proven_unapplied_stage_with_the_current_revision() {
         .roots
         .data_root()
         .root()
-        .join(format!("vault-notes-{}", binding.generation.to_hex()))
+        .join(format!("vault-notes-{}", binding.scope.space_id))
+        .join(binding.generation.to_hex())
         .join(format!("{}.intent", operation.to_hex()));
     let file = fs::File::create(&record).unwrap();
     serde_json::to_writer(&file, &intent).unwrap();
@@ -803,7 +805,8 @@ async fn restart_acknowledges_an_applied_conversion_before_publishing_the_new_he
         .roots
         .data_root()
         .root()
-        .join(format!("vault-notes-{}", binding.generation.to_hex()))
+        .join(format!("vault-notes-{}", binding.scope.space_id))
+        .join(binding.generation.to_hex())
         .join(format!("{}.intent", operation.to_hex()));
     let file = fs::File::create(&record).unwrap();
     serde_json::to_writer(&file, &intent).unwrap();
@@ -1901,7 +1904,8 @@ async fn an_unresolved_withdrawal_keeps_its_purge_handoff() {
         .roots
         .data_root()
         .root()
-        .join(format!("vault-notes-{}", binding.generation.to_hex()))
+        .join(format!("vault-notes-{}", binding.scope.space_id))
+        .join(binding.generation.to_hex())
         .join(format!("{}.intent", operation.to_hex()));
     let journal_file = fs::File::create(&record).unwrap();
     serde_json::to_writer(

@@ -42,6 +42,7 @@ pub(crate) struct PendingMint {
     old_file: FileStamp,
     cipher_digest: ContentDigest,
     staged: Option<FileStamp>,
+    retiring: bool,
 }
 
 impl PendingMint {
@@ -147,6 +148,7 @@ impl Worker<'_> {
                 old_file: file.stamp,
                 cipher_digest: digest(request.input.encrypted_carrier.as_bytes()),
                 staged: None,
+                retiring: false,
             }
         } else {
             // The original preparation may already have been retired. Use
@@ -297,13 +299,15 @@ impl Worker<'_> {
             {
                 continue;
             }
-            if handoffs.iter().any(|item| {
-                item.old_note == prepared.old
-                    && item
-                        .new_note
-                        .as_ref()
-                        .is_some_and(|note| note.note == prepared.new)
-            }) {
+            if prepared.retiring
+                || handoffs.iter().any(|item| {
+                    item.old_note == prepared.old
+                        && item
+                            .new_note
+                            .as_ref()
+                            .is_some_and(|note| note.note == prepared.new)
+                })
+            {
                 self.retire_preparation(&prepared)?;
                 continue;
             }
@@ -363,6 +367,20 @@ impl Worker<'_> {
     fn retire_preparation(&mut self, prepared: &PendingMint) -> Result<(), VaultError> {
         let slot = prepared.slot()?;
         if let Some(stamp) = &prepared.staged {
+            // Once the command has a known outcome this slot contains only
+            // temporary ciphertext. Persist that transition before cleanup,
+            // so a crash cannot turn a missing stage into a blocked note or
+            // cause a rejected request to run again.
+            if !prepared.retiring {
+                let mut retiring = prepared.clone();
+                retiring.retiring = true;
+                self.journal.save_mint(&retiring)?;
+            } else if matches!(self.vault.entry_kind(&slot), Ok(None))
+                && matches!(self.vault.recovered_capture(&slot), Ok(None))
+            {
+                self.journal.clear_mint(&prepared.key)?;
+                return Ok(());
+            }
             self.clean_captured(
                 prepared.operation,
                 &prepared.target,

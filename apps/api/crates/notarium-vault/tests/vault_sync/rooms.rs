@@ -186,6 +186,129 @@ async fn open_session(fixture: &Fixture, note: &NoteId) -> CloseCollabSession {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn full_inventory_keeps_a_rename_already_queued_while_waiting_for_git() {
+    let fixture = Fixture::open().await;
+    let note = fixture.create("source", 101).await;
+    let source = fixture.root.join("source.md");
+    let target = fixture.root.join("target.md");
+    let git = fixture.root.join(".git");
+    fs::create_dir(&git).unwrap();
+    let lock = git.join("index.lock");
+    let worker = fixture.start();
+    let mut status = worker.status();
+    let before = ready(&mut status, |_| disk_id(&source) == Some(note.clone())).await;
+    let close = open_session(&fixture, &note).await;
+
+    fs::write(&lock, "").unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        status.wait_for(|state| state.phase == SyncPhase::WaitingForGit),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    fs::rename(&source, &target).unwrap();
+    fs::write(&target, "# Start\n\nInitial words.\n").unwrap();
+    // Let the worker drain the watcher window into its Git backlog.
+    for _ in 0..3 {
+        status.changed().await.unwrap();
+    }
+    worker.reconcile().await.unwrap();
+    status.changed().await.unwrap();
+    fs::remove_file(lock).unwrap();
+    let held = ready(&mut status, |state| {
+        state.work.enumerated_directories > before.work.enumerated_directories
+    })
+    .await;
+    assert!(held.conflicts.is_empty(), "{held:?}");
+    assert_eq!(disk_id(&target), None);
+    fixture
+        .store
+        .close_collab_session(&context(&fixture.scope).budget, close)
+        .await
+        .unwrap();
+    ready(&mut status, |_| disk_id(&target).is_some()).await;
+    assert_eq!(disk_id(&target), Some(note));
+    assert!(!source.exists());
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pinned_headerless_move_follows_later_file_and_directory_renames() {
+    pinned_rename_chain(true).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pinned_move_keeps_its_pair_when_a_later_save_removes_the_header() {
+    pinned_rename_chain(false).await;
+}
+
+#[cfg(target_os = "linux")]
+async fn pinned_rename_chain(strip_early: bool) {
+    let fixture = Fixture::open().await;
+    let note = fixture.create("source", 101).await;
+    let source = fixture.root.join("source.md");
+    let middle = fixture.root.join("middle.md");
+    let first = fixture.root.join("first");
+    let last = fixture.root.join("last");
+    let target = last.join("final.md");
+    fs::create_dir(&first).unwrap();
+    let worker = fixture.start();
+    let mut status = worker.status();
+    let before = ready(&mut status, |_| disk_id(&source) == Some(note.clone())).await;
+    let close = open_session(&fixture, &note).await;
+    fs::rename(&source, &middle).unwrap();
+    let strip = || fs::write(&middle, "# Start\n\nInitial words.\n").unwrap();
+    if strip_early {
+        strip();
+    }
+    let held = ready(&mut status, |state| {
+        state.work.parsed_carriers > before.work.parsed_carriers
+    })
+    .await;
+    assert_eq!(disk_id(&middle), (!strip_early).then(|| note.clone()));
+    if !strip_early {
+        strip();
+    }
+
+    // Reuse a name in the same window and move the containing directory.
+    let temporary = fixture.root.join("temporary.md");
+    fs::rename(&middle, &temporary).unwrap();
+    fs::rename(&temporary, &middle).unwrap();
+    fs::rename(&middle, first.join("final.md")).unwrap();
+    fs::rename(&first, &last).unwrap();
+    let moved = ready(&mut status, |state| {
+        state.work.parsed_carriers > held.work.parsed_carriers
+    })
+    .await;
+    assert!(moved.conflicts.is_empty(), "{moved:?}");
+    assert_eq!(disk_id(&target), None);
+    let ctx = context(&fixture.scope);
+    fixture
+        .store
+        .close_collab_session(&ctx.budget, close)
+        .await
+        .unwrap();
+    ready(&mut status, |_| disk_id(&target).is_some()).await;
+    assert_eq!(disk_id(&target), Some(note.clone()));
+    let current = fixture
+        .store
+        .read_vault_note(&ctx, &note)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(current.slug, "final");
+    assert_eq!(current.folders, ["last"]);
+    assert!(!source.exists());
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn active_session_defers_only_its_missing_file_even_without_an_interceptor() {
     let fixture = Fixture::open().await;
