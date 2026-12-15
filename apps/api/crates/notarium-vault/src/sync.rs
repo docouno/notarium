@@ -31,13 +31,13 @@ use tokio::{
 };
 
 use crate::{
-    filesystem::{GitBusy, ValidatedRoots, VaultDir, random_digest},
+    filesystem::{GitBusy, ValidatedRoots, VaultDir, random_digest, validate_relative_path},
     journal::{
         ArchivedCapture, ConflictReason, DiskConflict, Intent, Journal, MAX_ENTRY_BYTES,
         PendingMove, read_record, write_record,
     },
     materials::{MaterialError, ReservedMaterials},
-    paths::{file_identity, vault_path},
+    paths::{PathUse, file_identity, path_use, vault_path},
     watch::{Coverage, Dirty, VaultWatch},
 };
 
@@ -344,7 +344,17 @@ impl<'a> Worker<'a> {
             .into_iter()
             .map(|record| (record.note.clone(), record))
             .collect();
-        let prior_displacements = journal.prior_displacements(roots.private_dir())?;
+        let mut prior_displacements = HashSet::new();
+        for (identity, owner) in journal.prior_displacements(roots.private_dir())? {
+            if let Some(note) = owner
+                && !store
+                    .vault_is_purge_fenced(&config.context, &binding, &note)
+                    .await?
+            {
+                continue;
+            }
+            prior_displacements.insert(identity);
+        }
         let captures = journal
             .captures()?
             .into_iter()
@@ -555,7 +565,26 @@ impl<'a> Worker<'a> {
 
     // Apply the same coverage rule to ordinary windows and events drained
     // during the inventory itself, including the tail of the canonical seed.
-    fn needs_inventory(&self, dirty: &Dirty) -> bool {
+    fn needs_inventory(&self, dirty: &mut Dirty) -> bool {
+        if dirty.rescan || dirty.paths.is_empty() {
+            return dirty.rescan;
+        }
+        // An editor can atomically replace an unrelated file whose name
+        // is not portable. Only a confirmed regular file can be skipped.
+        // A directory or an unaccounted name might conceal a moved note.
+        dirty.paths.retain(|path| {
+            if path_use(path) == PathUse::Notes && validate_relative_path(path).is_err() {
+                #[cfg(unix)]
+                if !self.inventory_incomplete
+                    && !crate::paths::is_note(path)
+                    && self.vault.is_regular_entry(path)
+                {
+                    return false;
+                }
+                dirty.rescan = true;
+            }
+            true
+        });
         if dirty.rescan || dirty.paths.is_empty() {
             return dirty.rescan;
         }
@@ -653,9 +682,8 @@ impl<'a> Worker<'a> {
             }
             let complete = !self.inventory_incomplete;
             self.resume_disk_changes(dirty).await?;
-            let idle =
-                dirty.is_empty() && self.retry_paths.is_empty() && head == self.binding.cursor;
-            self.process_dirty(std::mem::take(dirty)).await?;
+            let active = self.process_dirty(std::mem::take(dirty)).await?;
+            let idle = !active && head == self.binding.cursor;
             // Rebuild coverage once on the transition, without
             // polling persistently inaccessible paths on subsequent ticks.
             if complete && self.inventory_incomplete {
@@ -734,7 +762,7 @@ impl<'a> Worker<'a> {
         // pairs and process any arrivals from the inventory/import interval
         // before allowing the old paths to be classified as deletions.
         let mut tail = self.watcher.take();
-        if self.needs_inventory(&tail) {
+        if self.needs_inventory(&mut tail) {
             *dirty = tail;
             return Ok(false);
         }
@@ -746,8 +774,8 @@ impl<'a> Worker<'a> {
             return Ok(false);
         }
         self.resume_deferred().await?;
-        let unsettled = self.watcher.take();
-        if self.watcher.loss() != loss || self.git_busy() || self.needs_inventory(&unsettled) {
+        let mut unsettled = self.watcher.take();
+        if self.watcher.loss() != loss || self.git_busy() || self.needs_inventory(&mut unsettled) {
             *dirty = unsettled;
             return Ok(false);
         }

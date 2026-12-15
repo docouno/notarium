@@ -410,11 +410,25 @@ impl Worker<'_> {
         Ok(())
     }
 
-    pub(super) async fn process_dirty(&mut self, mut dirty: Dirty) -> Result<(), VaultError> {
+    pub(super) async fn process_dirty(&mut self, mut dirty: Dirty) -> Result<bool, VaultError> {
         dirty.paths.extend(self.retry_paths.drain());
         if dirty.paths.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
+        // Keep namespace events even for assets: a file may replace a
+        // tracked subtree. Only treat an empty expansion as idle when no
+        // project, material, pending operation or diagnostic was affected.
+        let issues = self.conflicts.len();
+        let assets = !self.inventory_incomplete
+            && self.pending.is_empty()
+            && self.unresolved_moves.is_empty()
+            && dirty.paths.iter().all(|path| {
+                path.components().count() > 1
+                    && path_use(path) == PathUse::Notes
+                    && !path
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+            });
         self.clear_missing_copies(Some(&dirty.paths))?;
         let mut touched = HashSet::new();
         if !self.pending.is_empty() {
@@ -489,7 +503,9 @@ impl Worker<'_> {
         // admission may replace the old group with the new set of claims.
         self.include_move_claims(&mut dirty.paths);
         let paths = self.expand(dirty.paths).await?;
-        self.reconcile_disk(paths, dirty.renames, true).await
+        let active = !assets || !paths.is_empty() || issues != self.conflicts.len();
+        self.reconcile_disk(paths, dirty.renames, true).await?;
+        Ok(active)
     }
 
     pub(super) async fn reconcile_disk(

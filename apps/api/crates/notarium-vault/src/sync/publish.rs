@@ -93,7 +93,7 @@ impl Worker<'_> {
                         .is_some_and(|(path, old)| path == source && Some(old) != stamp))
         });
         match pending.cloned() {
-            Some(mut intent) => self.abandon_preparation(&mut intent),
+            Some(mut intent) => self.abandon_preparation(&mut intent, &[]),
             None => Ok(true),
         }
     }
@@ -453,7 +453,7 @@ impl Worker<'_> {
             .cloned()
             .collect::<Vec<_>>();
         for mut intent in former {
-            self.abandon_preparation(&mut intent)?;
+            self.abandon_preparation(&mut intent, &[])?;
         }
         Ok(())
     }
@@ -615,7 +615,7 @@ impl Worker<'_> {
                 if prior.desired.note == desired.note && prior.purpose == purpose
                     && (prior.abandoned || prior.desired.revision != desired.revision
                         || purpose == PublishPurpose::ConflictCopy));
-            if !superseded || !self.abandon_preparation(intent)? {
+            if !superseded || !self.abandon_preparation(intent, &[])? {
                 self.conflict(&target, ConflictReason::UnresolvedPublication, None)?;
                 return Ok(None);
             }
@@ -667,7 +667,11 @@ impl Worker<'_> {
         }
     }
 
-    fn abandon_preparation(&mut self, intent: &mut Intent) -> Result<bool, VaultError> {
+    fn abandon_preparation(
+        &mut self,
+        intent: &mut Intent,
+        handoffs: &[VaultHandoff],
+    ) -> Result<bool, VaultError> {
         let Action::Publish(action) = &intent.action else {
             return Ok(false);
         };
@@ -693,6 +697,14 @@ impl Worker<'_> {
         };
         let slot = publication::slot(intent)?;
         if let Some(expected) = &action.staged {
+            // Both names can be absent after the installed copy moved
+            // elsewhere. Retiring the intent must preserve the conversion's
+            // claim on that inode until disposal can be verified.
+            let successor = handoffs
+                .iter()
+                .find(|handoff| handoff.old_note == action.desired.note)
+                .and_then(|handoff| handoff.new_note.as_ref())
+                .map(|note| note.note.clone());
             self.clean_captured(
                 intent.id,
                 &intent.target,
@@ -700,7 +712,7 @@ impl Worker<'_> {
                     path: slot,
                     stamp: expected.clone(),
                 },
-                None,
+                successor,
             )?;
         } else {
             match self.vault.entry_kind(&slot) {
@@ -1586,7 +1598,7 @@ impl Worker<'_> {
             };
             let desired = &action.desired;
             if action.abandoned {
-                self.abandon_preparation(&mut intent)?;
+                self.abandon_preparation(&mut intent, handoffs)?;
                 continue;
             }
             if let Some((path, _)) = &action.retire {
@@ -1630,7 +1642,7 @@ impl Worker<'_> {
                     // Admit any intervening editor save against the original
                     // SQL base before the seed plans a new replacement.
                     if action.purpose == PublishPurpose::Note && action.expected.is_some() {
-                        self.abandon_preparation(&mut intent)?;
+                        self.abandon_preparation(&mut intent, handoffs)?;
                         continue;
                     }
                     // The seed checks same-revision destinations in materialize
@@ -1640,7 +1652,7 @@ impl Worker<'_> {
                         .read_vault_note(&self.config.context, &desired.note)
                         .await?;
                     if latest.is_none_or(|note| note.note.revision != desired.revision) {
-                        self.abandon_preparation(&mut intent)?;
+                        self.abandon_preparation(&mut intent, handoffs)?;
                     }
                 }
                 Ok(Some(Placement::Conflict(path))) => {

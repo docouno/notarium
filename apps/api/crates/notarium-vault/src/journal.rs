@@ -1,7 +1,6 @@
 //! The private write-ahead record for filesystem namespace changes.
 
 use std::{
-    collections::HashSet,
     io::{self, Read, Write},
     path::{Path, PathBuf},
 };
@@ -156,10 +155,15 @@ impl Journal {
     /// Rebinding invalidates mutation authority, not the evidence that a
     /// previous conversion displaced a plaintext file. Read only identities:
     /// stale intents must never act on the newly selected directory.
-    pub fn prior_displacements(&self, private: &Dir) -> io::Result<HashSet<FileIdentity>> {
+    /// An ordinary publication can have installed a second copy before
+    /// conversion took over. Its note must be checked against the purge fence.
+    pub fn prior_displacements(
+        &self,
+        private: &Dir,
+    ) -> io::Result<Vec<(FileIdentity, Option<NoteId>)>> {
         let space =
             private.open_dir_nofollow(format!("vault-notes-{}", self.binding.scope.space_id))?;
-        let mut identities = HashSet::new();
+        let mut identities = Vec::new();
         for entry in space.entries()? {
             let name = entry?.file_name();
             let Some(generation) = name.to_str().and_then(|s| ContentDigest::parse_hex(s).ok())
@@ -172,12 +176,17 @@ impl Journal {
             let dir = space.open_dir_nofollow(name)?;
             for (_, capture) in read_records::<ArchivedCapture>(&dir, "capture", MAX_ENTRY_BYTES)? {
                 if capture.successor.is_some() {
-                    identities.insert(capture.expected.identity);
+                    identities.push((capture.expected.identity, None));
                 }
             }
             for (_, intent) in read_records::<Intent>(&dir, "intent", MAX_ENTRY_BYTES)? {
                 if let Some(source) = intent.conversion_source() {
-                    identities.insert(source.identity);
+                    identities.push((source.identity, None));
+                } else if let Action::Publish(action) = intent.action
+                    && action.purpose == PublishPurpose::Note
+                    && let Some(stage) = action.staged
+                {
+                    identities.push((stage.identity, Some(action.desired.note)));
                 }
             }
         }

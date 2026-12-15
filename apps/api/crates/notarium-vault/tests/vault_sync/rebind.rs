@@ -17,6 +17,18 @@ enum RebindCase {
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rebind_preserves_a_conversion_withdrawal_before_capture_archival() {
+    rebind_conversion_move(true).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rebind_preserves_the_installed_copy_before_conversion_recovery() {
+    rebind_conversion_move(false).await;
+}
+
+#[cfg(target_os = "linux")]
+async fn rebind_conversion_move(withdrawal: bool) {
+    use notarium_vault::filesystem::{Publication, PublishMode};
     let mut fixture = Fixture::open().await;
     let old = fixture.create("inbox", 41).await;
     let worker = fixture.start();
@@ -27,17 +39,38 @@ async fn rebind_preserves_a_conversion_withdrawal_before_capture_archival() {
     // takes over the old name and schedules withdrawal of the installed copy.
     let ctx = context(&fixture.scope);
     let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
-    let after = fixture.root.join("after.md");
+    let target = Path::new("after.md");
+    let after = fixture.root.join(target);
     fixture.rename(&old, "after", 43).await;
-    fs::copy(fixture.root.join("inbox.md"), &after).unwrap();
-    let expected = fixture
-        .roots
-        .vault()
+    let head = fixture
+        .store
+        .read_vault_note(&ctx, &old)
+        .await
         .unwrap()
-        .read(Path::new("after.md"), 8192)
+        .unwrap();
+    let vault = fixture.roots.vault().unwrap();
+    let source = Path::new("inbox.md");
+    let previous = vault.read(source, 8192).unwrap().unwrap().stamp;
+    let (record, slot, staged) = stage_note(
+        &fixture,
+        &binding,
+        target,
+        &head,
+        None,
+        Some((source, &previous)),
+    );
+    let Publication::Applied { published, .. } = vault
+        .publish(
+            target,
+            &slot,
+            None,
+            &staged,
+            PublishMode::Retiring(source, &previous),
+        )
         .unwrap()
-        .unwrap()
-        .stamp;
+    else {
+        panic!("the pending move must have installed a second copy");
+    };
     let request = local_conversion_request(&fixture, &old).await;
     let successor = request.input.new_note.clone();
     let committed = fixture
@@ -45,18 +78,13 @@ async fn rebind_preserves_a_conversion_withdrawal_before_capture_archival() {
         .mint_and_purge(ctx.clone(), request)
         .await
         .unwrap();
-    let operation = ContentDigest::from_bytes([105; 32]);
-    let record = fixture
-        .roots
-        .data_root()
-        .root()
-        .join(format!("vault-notes-{}", binding.scope.space_id))
-        .join(binding.generation.to_hex())
-        .join(format!("{}.intent", operation.to_hex()));
-    fs::write(&record, serde_json::to_vec(&serde_json::json!({
-        "scope": binding.scope, "generation": binding.generation, "id": operation,
-        "target": "after.md", "action": { "Withdraw": { "expected": expected, "successor": successor } },
-    })).unwrap()).unwrap();
+    if withdrawal {
+        let mut intent: serde_json::Value =
+            serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+        intent["action"] =
+            serde_json::json!({"Withdraw": { "expected": published, "successor": successor }});
+        fs::write(&record, serde_json::to_vec(&intent).unwrap()).unwrap();
+    }
 
     // Crash before a capture record exists. An open editor saved new bytes
     // on that same inode without its header and moved it to another name.

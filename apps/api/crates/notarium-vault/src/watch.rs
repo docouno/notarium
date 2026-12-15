@@ -160,15 +160,9 @@ impl Inbox {
             untracked,
             ..
         } = std::mem::take(&mut state.window);
-        // A split rename needs both halves. A nonportable name cannot be
-        // probed directly, even to prove that it has already disappeared.
-        // In either case use directory entries at the next inventory cut.
-        if !split.is_empty()
-            || !untracked.is_empty()
-            || dirty.paths.iter().any(|path| {
-                path_use(path) == PathUse::Notes && validate_relative_path(path).is_err()
-            })
-        {
+        // A split rename needs both halves. Only the worker with a vault
+        // capability can classify nonportable names in a complete pair.
+        if !split.is_empty() || !untracked.is_empty() {
             state.loss = state.loss.wrapping_add(1);
             dirty.rescan = true;
         }

@@ -62,13 +62,28 @@ async fn idle_worker_does_not_republish_unchanged_conflicts() {
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn saving_unrelated_assets_does_not_rescan_or_republish_conflicts() {
+    check_unrelated_asset_saves(None).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn atomic_save_of_aux_json_does_not_rescan_or_republish_conflicts() {
+    check_unrelated_asset_saves(Some("aux.json")).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn atomic_save_of_diagram_canvas_does_not_rescan_or_republish_conflicts() {
+    check_unrelated_asset_saves(Some("diagram.canvas")).await;
+}
+
+#[cfg(target_os = "linux")]
+async fn check_unrelated_asset_saves(atomic_target: Option<&str>) {
     let fixture = Fixture::open().await;
     let assets = fixture.root.join("assets");
     fs::create_dir(&assets).unwrap();
-    // A new portable name could replace a directory. Only test an in-place save.
-    let canvas = assets.join("diagram.canvas");
-    fs::write(&canvas, "{}").unwrap();
-    let metadata = assets.join("aux.json");
+    // Replace an existing asset. A newly occupied name could have been a directory.
+    fs::write(assets.join(atomic_target.unwrap_or("diagram.canvas")), "{}").unwrap();
     for i in 0..300 {
         fs::write(assets.join(format!("pending-{i}.md")), [0xff]).unwrap();
     }
@@ -77,18 +92,30 @@ async fn saving_unrelated_assets_does_not_rescan_or_republish_conflicts() {
     let mut status = worker.status();
     let initial = ready(&mut status, |_| true).await;
     assert_eq!(initial.conflicts.len(), 300);
-    for (path, body) in [
-        (&metadata, "{}"),
-        (&metadata, r#"{"version":2}"#),
-        (&canvas, r#"{"nodes":[]}"#),
-    ] {
-        fs::write(path, body).unwrap();
+    let writes: &[(&str, &str)] = match atomic_target {
+        Some(name) => &[(name, r#"{"updated":true}"#)],
+        None => &[
+            ("aux.json", "{}"),
+            ("aux.json", r#"{"version":2}"#),
+            ("diagram.canvas", r#"{"nodes":[]}"#),
+        ],
+    };
+    for &(name, body) in writes {
+        let path = assets.join(name);
+        if atomic_target.is_some() {
+            let temporary = assets.join(".tmp");
+            fs::write(&temporary, body).unwrap();
+            fs::rename(&temporary, &path).unwrap();
+        } else {
+            fs::write(&path, body).unwrap();
+        }
         assert!(
             tokio::time::timeout(Duration::from_millis(650), status.changed())
                 .await
                 .is_err(),
             "unexpected status after writing {path:?} with {body}"
         );
+        assert_eq!(fs::read_to_string(&path).unwrap(), body);
     }
 
     // The same directory must still deliver a real Markdown repair.

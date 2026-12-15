@@ -271,6 +271,18 @@ impl VaultDir {
         self.list_with_metadata(path, |dir, name| dir.symlink_metadata(name))
     }
 
+    /// Only inspect the type of a single native leaf in its validated
+    /// parent. Never follow it or open a file by a nonportable name.
+    #[cfg(unix)]
+    pub(crate) fn is_regular_entry(&self, path: &Path) -> bool {
+        let (Some(parent), Some(leaf)) = (path.parent(), path.file_name()) else {
+            return false;
+        };
+        self.open_dir(parent)
+            .and_then(|dir| dir.symlink_metadata(leaf))
+            .is_ok_and(|metadata| entry_kind(&metadata) == EntryKind::File)
+    }
+
     fn list_with_metadata(
         &self,
         path: &Path,

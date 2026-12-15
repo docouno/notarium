@@ -793,11 +793,17 @@ async fn conversion_before_the_sql_stamp_waits_for_the_unreadable_moved_copy() {
     replay_before_stamp(Install::Move, BeforeStamp::ConvertWithUnreadableCopy).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn conversion_before_the_sql_stamp_waits_for_the_renamed_copy_to_return() {
+    replay_before_stamp(Install::Move, BeforeStamp::ConvertWithRenamedCopy).await;
+}
+
 enum BeforeStamp {
     Trash,
     Convert,
     ConvertWithWriter,
     ConvertWithUnreadableCopy,
+    ConvertWithRenamedCopy,
 }
 
 async fn replay_before_stamp(kind: Install, change: BeforeStamp) {
@@ -953,7 +959,11 @@ async fn replay_before_stamp(kind: Install, change: BeforeStamp) {
     };
     let through = fixture.store.vault_head(&ctx).await.unwrap();
     let moved = fixture.root.join(destination);
-    if matches!(change, BeforeStamp::ConvertWithUnreadableCopy) {
+    let draft = fixture.root.join("draft.md");
+    if matches!(change, BeforeStamp::ConvertWithRenamedCopy) {
+        // The installed plaintext left its destination before the first recovery.
+        fs::rename(&moved, &draft).unwrap();
+    } else if matches!(change, BeforeStamp::ConvertWithUnreadableCopy) {
         assert_eq!(fs::read(&moved).unwrap(), original.as_ref().unwrap().bytes);
         fs::set_permissions(&moved, fs::Permissions::from_mode(0o000)).unwrap();
         match fs::read(&moved) {
@@ -972,7 +982,27 @@ async fn replay_before_stamp(kind: Install, change: BeforeStamp) {
         .await
         .expect("recovery should settle with the successor in place");
     assert_eq!(state.cursor, through);
-    if matches!(change, BeforeStamp::ConvertWithUnreadableCopy) {
+    if matches!(change, BeforeStamp::ConvertWithRenamedCopy) {
+        let request = replay.unwrap();
+        let pending = worker.mint_and_purge(request.clone()).await.unwrap();
+        assert_eq!(pending.committed.receipt.seq(), through);
+        assert_eq!(pending.publication, ConversionPublication::CleanupPending);
+        assert_eq!(disk_id(&fixture.root.join(target)), Some(successor.clone()));
+        let retained = vault.read(Path::new("draft.md"), 8192).unwrap().unwrap();
+        assert_eq!(retained.stamp, staged);
+        assert_eq!(retained.bytes, original.unwrap().bytes);
+        assert!(record.with_extension("capture").exists());
+
+        // Return the same inode to its journaled slot. Receipt replay can
+        // now verify disposal without a second canonical mutation.
+        fs::rename(&draft, fixture.root.join(&slot)).unwrap();
+        let complete = worker.mint_and_purge(request).await.unwrap();
+        assert_eq!(complete.committed.receipt.seq(), through);
+        assert_eq!(complete.publication, ConversionPublication::Complete);
+        assert_eq!(fixture.store.vault_head(&ctx).await.unwrap(), through);
+        assert!(!record.with_extension("capture").exists());
+        assert_eq!(fs::read_dir(&fixture.root).unwrap().count(), 1);
+    } else if matches!(change, BeforeStamp::ConvertWithUnreadableCopy) {
         let request = replay.unwrap();
         let pending = worker.mint_and_purge(request.clone()).await.unwrap();
         assert_eq!(pending.committed.receipt.seq(), through);
