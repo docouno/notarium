@@ -3411,10 +3411,16 @@ pub(crate) async fn activate_and_bind_blob_ref_tx(
             BackendConn::Sqlite(conn) => {
                 sqlx::query(
                     "UPDATE blob_catalog
-                     SET quarantined_at_ms = NULL, ref_count = ref_count + ?, current_publication_id = ?, blob_state = 'active', touched_at_ms = ?
+                     SET quarantined_at_ms = NULL,
+                         ref_count = ref_count + ?,
+                         compressed_size = CASE WHEN current_publication_id IS NULL THEN ? ELSE compressed_size END,
+                         current_publication_id = ?,
+                         blob_state = 'active',
+                         touched_at_ms = ?
                      WHERE space_id = ? AND content_blake3 = ?",
                 )
                 .bind(ref_delta)
+                .bind(claim.ticket.compressed_size as i64)
                 .bind(&effective_pub_id)
                 .bind(now_ms)
                 .bind(space_id.as_str())
@@ -3426,10 +3432,16 @@ pub(crate) async fn activate_and_bind_blob_ref_tx(
             BackendConn::Postgres(conn) => {
                 sqlx::query(
                     "UPDATE blob_catalog
-                     SET quarantined_at_ms = NULL, ref_count = ref_count + $1, current_publication_id = $2, blob_state = 'active', touched_at_ms = $3
-                     WHERE space_id = $4 AND content_blake3 = $5",
+                     SET quarantined_at_ms = NULL,
+                         ref_count = ref_count + $1,
+                         compressed_size = CASE WHEN current_publication_id IS NULL THEN $2 ELSE compressed_size END,
+                         current_publication_id = $3,
+                         blob_state = 'active',
+                         touched_at_ms = $4
+                     WHERE space_id = $5 AND content_blake3 = $6",
                 )
                 .bind(ref_delta)
+                .bind(claim.ticket.compressed_size as i64)
                 .bind(&effective_pub_id)
                 .bind(now_ms)
                 .bind(space_id.as_str())

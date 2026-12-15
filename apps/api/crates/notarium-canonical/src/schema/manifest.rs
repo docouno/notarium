@@ -1127,6 +1127,15 @@ pub fn is_pg_narrow_int(table: &str, column: &str) -> bool {
     NARROW_PG_INTEGERS.contains(&(table, column))
 }
 
+pub fn expected_pg_column_type(table: &str, col: &ColumnSpec) -> &'static str {
+    match col.kind {
+        LogicalColKind::Int if is_pg_narrow_int(table, col.name) => "integer",
+        LogicalColKind::Int => "bigint",
+        LogicalColKind::Text => "text",
+        LogicalColKind::Bytes => "bytea",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

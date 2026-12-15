@@ -53,6 +53,33 @@ pub(super) async fn exercise(
         target.database.clone(),
         target.object_store.clone(),
     );
+    // A user schema whose name matches the unescaped LIKE wildcard `pg_temp_%`
+    // (e.g. `pgxtemp_data`) must NOT be treated as an empty target database.
+    sqlx::query("CREATE SCHEMA pgxtemp_data")
+        .execute(&mut db)
+        .await
+        .unwrap();
+    let non_empty_err = run_restore(
+        authority(ServicePurpose::Restore),
+        open(&path),
+        RestoreTarget::Cloud(Box::new(target.clone())),
+        BackupOptions::default(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(
+            &non_empty_err,
+            PortError::Domain(DomainError::ValidationFailed { diagnostic })
+                if diagnostic.reason == ValidationReason::InvalidState
+        ),
+        "user schema pgxtemp_data must fail empty-target check with InvalidState, got {non_empty_err:?}"
+    );
+    sqlx::query("DROP SCHEMA pgxtemp_data")
+        .execute(&mut db)
+        .await
+        .unwrap();
+
     // The exclusive owner has not committed the journal yet.
     sqlx::query("SELECT pg_advisory_lock($1)")
         .bind(CLOUD_RESTORE_LOCK)
@@ -200,6 +227,34 @@ pub(super) async fn exercise(
         sqlx::raw_sql(repair).execute(&mut db).await.unwrap();
     }
 
+    // An orphan non-empty `v1_control._sqlx_migrations` without `v1_storage_epoch`
+    // must be rejected as InvalidState before ControlStore::open runs migrations.
+    sqlx::raw_sql(
+        "ALTER SCHEMA v1_control RENAME TO saved_v1_control;
+         CREATE SCHEMA v1_control;
+         CREATE TABLE v1_control._sqlx_migrations (LIKE saved_v1_control._sqlx_migrations INCLUDING ALL);
+         INSERT INTO v1_control._sqlx_migrations SELECT * FROM saved_v1_control._sqlx_migrations;",
+    )
+    .execute(&mut db)
+    .await
+    .unwrap();
+    let orphan_ledger_err = retry().await.unwrap_err();
+    assert!(
+        matches!(
+            &orphan_ledger_err,
+            PortError::Domain(DomainError::ValidationFailed { diagnostic })
+                if diagnostic.reason == ValidationReason::InvalidState
+        ),
+        "non-empty _sqlx_migrations without v1_storage_epoch must fail InvalidState, got {orphan_ledger_err:?}"
+    );
+    sqlx::raw_sql(
+        "DROP SCHEMA v1_control CASCADE;
+         ALTER SCHEMA saved_v1_control RENAME TO v1_control;",
+    )
+    .execute(&mut db)
+    .await
+    .unwrap();
+
     // Only Control committed. Move one table aside without changing the epoch.
     sqlx::query("ALTER TABLE v1_control.oidc_transactions RENAME TO saved_oidc_transactions")
         .execute(&mut db)
@@ -227,10 +282,12 @@ pub(super) async fn exercise(
     };
     let missing = retry_on_one_worker().await.unwrap_err();
     assert!(
-        matches!(&missing, PortError::Unavailable(failure)
-            if failure.effect() == CommitEffect::NotCommitted
-                && matches!(failure.retry(), notarium_core::error::RetryAdvice::Never)),
-        "expected the missing Control table to block publication, got {missing:?}"
+        matches!(
+            &missing,
+            PortError::Domain(DomainError::ValidationFailed { diagnostic })
+                if diagnostic.reason == ValidationReason::InvalidState
+        ),
+        "expected the missing Control table to block publication with InvalidState, got {missing:?}"
     );
     assert_eq!(pending(&mut db, true).await, histories);
 
@@ -770,38 +827,52 @@ async fn reject_invalid_receipts(
         &target,
     ))
     .await;
-    // Live fsck on an already-open PostgreSQL runtime must reject a canonical
-    // table switched to UNLOGGED, then succeed again once durability is restored.
+    // Live fsck on an already-open PostgreSQL runtime must reject durability,
+    // physical column-type, and Control ledger tampering, then succeed again
+    // once restored.
     let RestoreTarget::Cloud(cloud_target) = &target else {
         unreachable!("expected cloud restore target");
     };
-    sqlx::query("ALTER TABLE v1_canonical.revisions SET UNLOGGED")
-        .execute(&mut *db)
-        .await
-        .unwrap();
-    let unlogged_err = run_fsck(
-        authority(ServicePurpose::Fsck),
-        FsckInput::Live {
-            canonical: &store,
-            control: &backup,
-        },
-        &cloud_target.external_keyring,
-        BackupOptions::default(),
-    )
-    .await
-    .unwrap_err();
-    assert!(
-        matches!(
-            &unlogged_err,
-            PortError::Domain(DomainError::ValidationFailed { diagnostic })
-                if diagnostic.reason == ValidationReason::InvalidState
+    for (damage, repair) in [
+        (
+            "ALTER TABLE v1_canonical.revisions SET UNLOGGED",
+            "ALTER TABLE v1_canonical.revisions SET LOGGED",
         ),
-        "live fsck must reject UNLOGGED table with InvalidState, got {unlogged_err:?}"
-    );
-    sqlx::query("ALTER TABLE v1_canonical.revisions SET LOGGED")
-        .execute(&mut *db)
+        (
+            "ALTER TABLE v1_canonical.revisions ALTER COLUMN created_at_nsec TYPE BIGINT",
+            "ALTER TABLE v1_canonical.revisions ALTER COLUMN created_at_nsec TYPE INTEGER",
+        ),
+        (
+            "ALTER TABLE v1_control.oidc_transactions SET UNLOGGED",
+            "ALTER TABLE v1_control.oidc_transactions SET LOGGED",
+        ),
+        (
+            "ALTER TABLE v1_control._sqlx_migrations SET UNLOGGED",
+            "ALTER TABLE v1_control._sqlx_migrations SET LOGGED",
+        ),
+    ] {
+        sqlx::query(damage).execute(&mut *db).await.unwrap();
+        let tamper_err = run_fsck(
+            authority(ServicePurpose::Fsck),
+            FsckInput::Live {
+                canonical: &store,
+                control: &backup,
+            },
+            &cloud_target.external_keyring,
+            BackupOptions::default(),
+        )
         .await
-        .unwrap();
+        .unwrap_err();
+        assert!(
+            matches!(
+                &tamper_err,
+                PortError::Domain(DomainError::ValidationFailed { diagnostic })
+                    if diagnostic.reason == ValidationReason::InvalidState
+            ),
+            "live fsck must reject `{damage}` with InvalidState, got {tamper_err:?}"
+        );
+        sqlx::query(repair).execute(&mut *db).await.unwrap();
+    }
     run_fsck(
         authority(ServicePurpose::Fsck),
         FsckInput::Live {

@@ -1306,6 +1306,25 @@ async fn pinned_import_heartbeat_preserves_monotonic_progress() {
             .unwrap();
         assert_eq!(claim.job.id, job.id);
 
+        // Even before the import plan is pinned, a heartbeat must renew the lease
+        // without setting total_units or completed_units on an import job.
+        store
+            .heartbeat_job_lease(
+                &make_budget(),
+                &scope,
+                &job.id,
+                &claim.lease_owner,
+                claim.job.lease,
+                Duration::from_secs(30),
+                0,
+                Some(1),
+            )
+            .await
+            .unwrap();
+        let pre_plan = store.get_job(ctx(), job.id.clone()).await.unwrap();
+        assert_eq!(pre_plan.completed_units, 0);
+        assert_eq!(pre_plan.total_units, None);
+
         let plan_id = ArtifactId::from_bytes([3; 16]);
         let plan_digest = ContentDigest::from_bytes([4; 32]);
         let plan_object = ArchiveObject {

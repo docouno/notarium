@@ -23,8 +23,9 @@ use notarium_core::{
     ids::{BackupId, ContentDigest, SpaceId},
     model::HistoryScope,
     ports::{
-        BackupArtifactKind, BackupBudget, BackupHold, BackupParticipantPort, CallBudget,
-        Cancellation, MaintenanceContext, PreparedBackup, ServicePurpose, TemporaryBackupSpool,
+        BackupArtifactKind, BackupBudget, BackupHold, BackupParticipantPort, BackupWitness,
+        CallBudget, Cancellation, MaintenanceContext, PreparedBackup, ServicePurpose,
+        TemporaryBackupSpool,
     },
     receipt::ChangeCursor,
 };
@@ -806,8 +807,9 @@ async fn pack_cas(
         }
     })?;
     let (references, mut ref_rx) = mpsc::channel(32);
+    let scan_cancel = budget.cancellation.child();
     let reader =
-        pair.scan_backup_references(options, spill_root, budget.cancellation.clone(), references)?;
+        pair.scan_backup_references(options, spill_root, scan_cancel.clone(), references)?;
     let histories = &pair.canonical_spool.receipt().witness.histories;
     let produce = async {
         while let Some((space, digest)) = ref_rx.recv().await {
@@ -823,25 +825,31 @@ async fn pack_cas(
                 .await
                 .is_err()
             {
-                break;
+                return Ok(false);
             }
             let streamed = canonical
                 .stream_held_blob(budget, &pair.id, scope, digest, &raw)
                 .await;
             if raw.is_closed() && matches!(streamed, Err(PortError::Cancelled(_))) {
                 // The packer stopped reading this blob. Collect its underlying error below.
-                break;
+                return Ok(false);
             }
             streamed?;
         }
-        Ok::<_, PortError>(())
+        Ok::<bool, PortError>(true)
     };
     let produce = crate::maintenance::wait_for_io(&budget.cancellation, produce).await;
     drop(cas_tx);
     drop(ref_rx);
+    if !matches!(produce, Ok(true)) {
+        scan_cancel.cancel();
+    }
     // Both channels are closed. Even a failed pack must let the scanner
     // release its spool before reporting the original failure.
     let packed = writer.wait(&budget.cancellation).await;
+    if packed.is_err() {
+        scan_cancel.cancel();
+    }
     let scanned = reader.wait(&budget.cancellation).await;
     produce?;
     let packed = packed?;
@@ -857,12 +865,9 @@ pub(crate) async fn verify_live_cas(
     chats: Option<SpoolChatChecks>,
 ) -> Result<(u64, u64), PortError> {
     let (references, mut rx) = mpsc::channel(32);
-    let reader = pair.scan_live_fsck_references(
-        options.clone(),
-        budget.cancellation.clone(),
-        references,
-        chats,
-    )?;
+    let scan_cancel = budget.cancellation.child();
+    let reader =
+        pair.scan_live_fsck_references(options.clone(), scan_cancel.clone(), references, chats)?;
     let history = &pair.canonical_spool.receipt().witness.histories;
     let verify = async {
         let mut summary = (0_u64, 0_u64);
@@ -898,17 +903,23 @@ pub(crate) async fn verify_live_cas(
     };
     let verify = crate::maintenance::wait_for_io(&budget.cancellation, verify).await;
     drop(rx);
+    if verify.is_err() {
+        scan_cancel.cancel();
+    }
     let scanned = reader.wait(&budget.cancellation).await;
     let verified = verify?;
     scanned?;
     Ok(verified)
 }
 
-fn blob_ref_key(space: &str, digest: &[u8]) -> blake3::Hash {
+fn blob_ref_key(space: &str, digest: &[u8], publication: &str) -> blake3::Hash {
     let mut hasher = blake3::Hasher::new();
     hasher.update(&(space.len() as u64).to_le_bytes());
     hasher.update(space.as_bytes());
+    hasher.update(&(digest.len() as u64).to_le_bytes());
     hasher.update(digest);
+    hasher.update(&(publication.len() as u64).to_le_bytes());
+    hasher.update(publication.as_bytes());
     hasher.finalize()
 }
 
@@ -986,97 +997,131 @@ fn scan_backup_cas_references(
         )?,
         BackupArtifactKind::PostgresSpoolV1 => {
             const MAX_BACKUP_BLOB_REF_KEYS: usize = 128_000;
-            let mut schema_version = 0_u32;
-            let mut pg_blob_refs = PgBlobRefTracker::new(MAX_BACKUP_BLOB_REF_KEYS, spill_root);
-            scan_postgres_spool_v1_with_checkpoints(
+            let mut push = push;
+            scan_pg_backup_spool(
                 File::open(path).map_err(io_error)?,
                 bytes,
-                options.max_archive_bytes,
-                options.max_pg_row_bytes,
-                |table, row| {
-                    check_cancelled(cancellation)?;
-                    match table.name {
-                        "schema_meta" => {
-                            crate::fsck::verify_postgres_schema_meta_row(
-                                row,
-                                &receipt.witness.installation,
-                                &mut schema_version,
-                            )?;
-                        }
-                        "blob_catalog" => {
-                            let r = SpoolRow(row);
-                            let refs = r.int(const { col("blob_catalog", "ref_count") })?;
-                            if refs < 0 {
-                                return Err(invalid(ValidationReason::InvalidState));
-                            }
-                            if refs > 0 {
-                                let space = r.text(const { col("blob_catalog", "space_id") })?;
-                                let digest =
-                                    r.bytes(const { col("blob_catalog", "content_blake3") })?;
-                                let _publication = r
-                                    .text(const { col("blob_catalog", "current_publication_id") })
-                                    .map_err(|_| invalid(ValidationReason::InvalidState))?;
-                                let admission = r
-                                    .text(const { col("blob_catalog", "admission_state") })
-                                    .map_err(|_| invalid(ValidationReason::InvalidState))?;
-                                let state = r
-                                    .text(const { col("blob_catalog", "blob_state") })
-                                    .map_err(|_| invalid(ValidationReason::InvalidState))?;
-                                let quarantined_null =
-                                    r.is_null(const { col("blob_catalog", "quarantined_at_ms") })?;
-                                if admission != "open" || state != "active" || !quarantined_null {
-                                    return Err(invalid(ValidationReason::InvalidState));
-                                }
-                                pg_blob_refs.observe_catalog(space, digest, refs)?;
-                                push(space, digest)?;
-                            }
-                        }
-                        "blob_references" => {
-                            let r = SpoolRow(row);
-                            let space = r.text(const { col("blob_references", "space_id") })?;
-                            let digest =
-                                r.bytes(const { col("blob_references", "content_blake3") })?;
-                            pg_blob_refs.observe_reference(space, digest)?;
-                        }
-                        "change_commands" => {
-                            let r = SpoolRow(row);
-                            let space = r.text(const { col("change_commands", "space_id") })?;
-                            let incarnation =
-                                r.bytes(const { col("change_commands", "history_incarnation") })?;
-                            let end_seq = r.int(const { col("change_commands", "last_seq") })?;
-                            if nonzero_pg_cuts.get(space).is_some_and(
-                                |(expected_inc, expected_end)| {
-                                    incarnation == expected_inc.as_slice()
-                                        && end_seq == *expected_end
-                                },
-                            ) {
-                                nonzero_pg_cuts.remove(space);
-                            }
-                        }
-                        _ => crate::fsck::verify_postgres_space_row(
-                            table.name,
-                            row,
-                            true,
-                            &mut check_cut,
-                        )?,
-                    }
-                    Ok(())
-                },
-                |_, _| check_cancelled(cancellation),
+                &receipt.witness,
+                &options,
+                spill_root,
+                MAX_BACKUP_BLOB_REF_KEYS,
+                &mut nonzero_pg_cuts,
+                &mut check_cut,
+                &mut push,
+                cancellation,
             )?;
-            if schema_version == 0 || schema_version != receipt.witness.schema_version {
-                return Err(invalid(ValidationReason::InvalidState));
-            }
-            if !nonzero_pg_cuts.is_empty() {
-                return Err(invalid(ValidationReason::InvalidArchive));
-            }
-            pg_blob_refs.finish(cancellation)?;
         }
     }
     if expected.next().is_some() {
         return Err(invalid(ValidationReason::InvalidState));
     }
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_pg_backup_spool<R: Read>(
+    source: R,
+    bytes: u64,
+    witness: &BackupWitness,
+    options: &BackupOptions,
+    spill_root: &Path,
+    max_keys: usize,
+    nonzero_pg_cuts: &mut std::collections::BTreeMap<&str, ([u8; 16], i64)>,
+    check_cut: &mut impl FnMut(
+        ChangeCursor,
+        i64,
+        crate::db_integrity::SpaceIdentity,
+    ) -> Result<(), PortError>,
+    push: &mut impl FnMut(&str, &[u8]) -> Result<(), PortError>,
+    cancellation: &Cancellation,
+) -> Result<(), PortError> {
+    let mut schema_version = 0_u32;
+    let mut pg_blob_refs = PgBlobRefTracker::new(max_keys, spill_root);
+    scan_postgres_spool_v1_with_checkpoints(
+        source,
+        bytes,
+        options.max_archive_bytes,
+        options.max_pg_row_bytes,
+        |table, row| {
+            check_cancelled(cancellation)?;
+            match table.name {
+                "schema_meta" => {
+                    crate::fsck::verify_postgres_schema_meta_row(
+                        row,
+                        &witness.installation,
+                        &mut schema_version,
+                    )?;
+                }
+                "blob_catalog" => {
+                    let r = SpoolRow(row);
+                    let refs = r.int(const { col("blob_catalog", "ref_count") })?;
+                    if refs < 0 {
+                        return Err(invalid(ValidationReason::InvalidState));
+                    }
+                    if refs > 0 {
+                        let space = r.text(const { col("blob_catalog", "space_id") })?;
+                        let digest = r.bytes(const { col("blob_catalog", "content_blake3") })?;
+                        let publication = r
+                            .text(const { col("blob_catalog", "current_publication_id") })
+                            .map_err(|_| invalid(ValidationReason::InvalidState))?;
+                        let admission = r
+                            .text(const { col("blob_catalog", "admission_state") })
+                            .map_err(|_| invalid(ValidationReason::InvalidState))?;
+                        let state = r
+                            .text(const { col("blob_catalog", "blob_state") })
+                            .map_err(|_| invalid(ValidationReason::InvalidState))?;
+                        let quarantined_null =
+                            r.is_null(const { col("blob_catalog", "quarantined_at_ms") })?;
+                        if admission != "open" || state != "active" || !quarantined_null {
+                            return Err(invalid(ValidationReason::InvalidState));
+                        }
+                        pg_blob_refs.observe_catalog(
+                            space,
+                            digest,
+                            publication,
+                            refs,
+                            cancellation,
+                        )?;
+                        push(space, digest)?;
+                    }
+                }
+                "blob_references" => {
+                    let r = SpoolRow(row);
+                    let space = r.text(const { col("blob_references", "space_id") })?;
+                    let digest = r.bytes(const { col("blob_references", "content_blake3") })?;
+                    let publication = r.text(const { col("blob_references", "publication_id") })?;
+                    pg_blob_refs.observe_reference(space, digest, publication)?;
+                }
+                "change_commands" => {
+                    let r = SpoolRow(row);
+                    let space = r.text(const { col("change_commands", "space_id") })?;
+                    let incarnation =
+                        r.bytes(const { col("change_commands", "history_incarnation") })?;
+                    let end_seq = r.int(const { col("change_commands", "last_seq") })?;
+                    if nonzero_pg_cuts
+                        .get(space)
+                        .is_some_and(|(expected_inc, expected_end)| {
+                            incarnation == expected_inc.as_slice() && end_seq == *expected_end
+                        })
+                    {
+                        nonzero_pg_cuts.remove(space);
+                    }
+                }
+                _ => {
+                    crate::fsck::verify_postgres_space_row(table.name, row, true, &mut *check_cut)?
+                }
+            }
+            Ok(())
+        },
+        |_, _| check_cancelled(cancellation),
+    )?;
+    if schema_version == 0 || schema_version != witness.schema_version {
+        return Err(invalid(ValidationReason::InvalidState));
+    }
+    if !nonzero_pg_cuts.is_empty() {
+        return Err(invalid(ValidationReason::InvalidArchive));
+    }
+    pg_blob_refs.finish(cancellation)
 }
 
 /// Enumerate active CAS catalog rows for `fsck::verify_live` after
@@ -1296,33 +1341,34 @@ fn read_pg_ref_record(
     Ok(Some((key, delta)))
 }
 
-struct PgBlobRefSpill {
-    scratch: ScratchDirectory,
-    next_batch: u64,
-    names: Vec<String>,
-    writers: Vec<Option<BufWriter<File>>>,
+struct SpillFanout {
+    batch: u64,
+    depth: u8,
+    writers: [Option<BufWriter<File>>; PG_REF_SPILL_FANOUT],
 }
 
-impl PgBlobRefSpill {
-    fn open(parent: &Path) -> Result<Self, PortError> {
-        let dir = Dir::open_ambient_dir(parent, ambient_authority()).map_err(io_error)?;
-        let scratch = ScratchDirectory::create_in(&dir, parent)?;
-        let names = (0..PG_REF_SPILL_FANOUT)
-            .map(|slot| format!("p0_{slot}.bin"))
-            .collect();
-        let writers = (0..PG_REF_SPILL_FANOUT).map(|_| None).collect();
-        Ok(Self {
-            scratch,
-            next_batch: 1,
-            names,
-            writers,
-        })
+impl SpillFanout {
+    fn new(batch: u64, depth: u8) -> Self {
+        Self {
+            batch,
+            depth,
+            writers: std::array::from_fn(|_| None),
+        }
     }
 
-    fn write(&mut self, key: &blake3::Hash, delta: i64) -> Result<(), PortError> {
-        let slot = pg_ref_bucket(key, 0);
+    fn bucket_name(batch: u64, slot: usize) -> String {
+        format!("p{batch}_{slot}.bin")
+    }
+
+    fn write(
+        &mut self,
+        scratch: &ScratchDirectory,
+        key: &blake3::Hash,
+        delta: i64,
+    ) -> Result<(), PortError> {
+        let slot = pg_ref_bucket(key, self.depth);
         if self.writers[slot].is_none() {
-            let file = self.scratch.open_new_named(&self.names[slot])?;
+            let file = scratch.open_new_named(&Self::bucket_name(self.batch, slot))?;
             self.writers[slot] = Some(BufWriter::with_capacity(8 * 1024, file));
         }
         write_pg_ref_record(
@@ -1332,15 +1378,46 @@ impl PgBlobRefSpill {
         )
     }
 
-    fn verify(mut self, max_keys: usize, cancellation: &Cancellation) -> Result<(), PortError> {
-        let mut pending: Vec<(String, u8)> = Vec::new();
-        for (slot, writer) in self.writers.drain(..).enumerate() {
+    fn close_into(self, pending: &mut Vec<(String, u8)>) -> Result<(), PortError> {
+        let next_depth = self.depth + 1;
+        for (slot, writer) in self.writers.into_iter().enumerate() {
             if let Some(mut writer) = writer {
                 writer.flush().map_err(io_error)?;
                 drop(writer);
-                pending.push((self.names[slot].clone(), 1));
+                pending.push((Self::bucket_name(self.batch, slot), next_depth));
             }
         }
+        Ok(())
+    }
+}
+
+struct PgBlobRefSpill {
+    // Field drop order matters: close bucket file handles before ScratchDirectory
+    // removes the temporary directory (required on Windows and avoids flushing into
+    // an unlinked directory on Unix).
+    root: SpillFanout,
+    next_batch: u64,
+    scratch: ScratchDirectory,
+}
+
+impl PgBlobRefSpill {
+    fn open(parent: &Path) -> Result<Self, PortError> {
+        let dir = Dir::open_ambient_dir(parent, ambient_authority()).map_err(io_error)?;
+        let scratch = ScratchDirectory::create_in(&dir, parent)?;
+        Ok(Self {
+            root: SpillFanout::new(0, 0),
+            next_batch: 1,
+            scratch,
+        })
+    }
+
+    fn write(&mut self, key: &blake3::Hash, delta: i64) -> Result<(), PortError> {
+        self.root.write(&self.scratch, key, delta)
+    }
+
+    fn verify(mut self, max_keys: usize, cancellation: &Cancellation) -> Result<(), PortError> {
+        let mut pending: Vec<(String, u8)> = Vec::new();
+        self.root.close_into(&mut pending)?;
         let mut refs_map: HashMap<blake3::Hash, i64> = HashMap::new();
         while let Some((name, depth)) = pending.pop() {
             check_cancelled(cancellation)?;
@@ -1377,35 +1454,16 @@ impl PgBlobRefSpill {
                 refs_map.clear();
                 let batch = self.next_batch;
                 self.next_batch += 1;
-                let child_names: Vec<String> = (0..PG_REF_SPILL_FANOUT)
-                    .map(|slot| format!("p{batch}_{slot}.bin"))
-                    .collect();
-                let mut child_writers: Vec<Option<BufWriter<File>>> =
-                    (0..PG_REF_SPILL_FANOUT).map(|_| None).collect();
+                let mut children = SpillFanout::new(batch, depth);
                 let mut reader =
                     BufReader::with_capacity(64 * 1024, self.scratch.open_named(&name)?);
                 while let Some((key, delta)) = read_pg_ref_record(&mut reader)? {
                     check_cancelled(cancellation)?;
-                    let slot = pg_ref_bucket(&key, depth);
-                    if child_writers[slot].is_none() {
-                        let file = self.scratch.open_new_named(&child_names[slot])?;
-                        child_writers[slot] = Some(BufWriter::with_capacity(8 * 1024, file));
-                    }
-                    write_pg_ref_record(
-                        child_writers[slot].as_mut().expect("opened child bucket"),
-                        &key,
-                        delta,
-                    )?;
+                    children.write(&self.scratch, &key, delta)?;
                 }
                 drop(reader);
                 self.scratch.remove_named(&name)?;
-                for (slot, writer) in child_writers.into_iter().enumerate() {
-                    if let Some(mut writer) = writer {
-                        writer.flush().map_err(io_error)?;
-                        drop(writer);
-                        pending.push((child_names[slot].clone(), depth + 1));
-                    }
-                }
+                children.close_into(&mut pending)?;
             } else {
                 self.scratch.remove_named(&name)?;
                 if !refs_map.is_empty() {
@@ -1438,8 +1496,15 @@ impl<'a> PgBlobRefTracker<'a> {
         }
     }
 
-    fn observe_catalog(&mut self, space: &str, digest: &[u8], refs: i64) -> Result<(), PortError> {
-        let key = blob_ref_key(space, digest);
+    fn observe_catalog(
+        &mut self,
+        space: &str,
+        digest: &[u8],
+        publication: &str,
+        refs: i64,
+        cancellation: &Cancellation,
+    ) -> Result<(), PortError> {
+        let key = blob_ref_key(space, digest, publication);
         if let Some(spill) = &mut self.spill {
             return spill.write(&key, refs);
         }
@@ -1447,8 +1512,10 @@ impl<'a> PgBlobRefTracker<'a> {
             return Err(invalid(ValidationReason::InvalidArchive));
         }
         if self.in_memory.len() >= self.max_keys {
+            check_cancelled(cancellation)?;
             let mut spill = PgBlobRefSpill::open(self.spill_root)?;
             for (existing_key, existing_refs) in self.in_memory.drain() {
+                check_cancelled(cancellation)?;
                 spill.write(&existing_key, existing_refs)?;
             }
             self.in_memory.shrink_to_fit();
@@ -1460,8 +1527,13 @@ impl<'a> PgBlobRefTracker<'a> {
         Ok(())
     }
 
-    fn observe_reference(&mut self, space: &str, digest: &[u8]) -> Result<(), PortError> {
-        let key = blob_ref_key(space, digest);
+    fn observe_reference(
+        &mut self,
+        space: &str,
+        digest: &[u8],
+        publication: &str,
+    ) -> Result<(), PortError> {
+        let key = blob_ref_key(space, digest, publication);
         if let Some(spill) = &mut self.spill {
             return spill.write(&key, -1);
         }
@@ -2216,7 +2288,10 @@ mod phase_tests {
         let mut tracker = PgBlobRefTracker::new(3, &dir);
         for (i, digest) in keys.iter().enumerate() {
             let count = (i as i64 % 3) + 1;
-            tracker.observe_catalog(space, digest, count).unwrap();
+            let pub_id = format!("pub_{i}");
+            tracker
+                .observe_catalog(space, digest, &pub_id, count, &cancel)
+                .unwrap();
         }
         assert!(
             tracker.spill.is_some(),
@@ -2224,8 +2299,9 @@ mod phase_tests {
         );
         for (i, digest) in keys.iter().enumerate() {
             let count = (i as i64 % 3) + 1;
+            let pub_id = format!("pub_{i}");
             for _ in 0..count {
-                tracker.observe_reference(space, digest).unwrap();
+                tracker.observe_reference(space, digest, &pub_id).unwrap();
             }
         }
         tracker.finish(&cancel).unwrap();
@@ -2235,13 +2311,81 @@ mod phase_tests {
             "spill scratch directory must be cleaned up on finish"
         );
 
+        // Dropping a spilled tracker without finish() must close handles and clean up scratch.
+        {
+            let mut abandoned = PgBlobRefTracker::new(3, &dir);
+            for (i, digest) in keys[..8].iter().enumerate() {
+                abandoned
+                    .observe_catalog(space, digest, &format!("pub_{i}"), 1, &cancel)
+                    .unwrap();
+            }
+            assert!(abandoned.spill.is_some());
+        }
+        assert_eq!(
+            std::fs::read_dir(&dir).unwrap().count(),
+            0,
+            "dropping a spilled tracker without finish() must leave scratch root empty"
+        );
+
+        // Cancellation before spill drain stops immediately with Cancelled.
+        {
+            let pre_cancelled = Cancellation::default();
+            let mut cancelled = PgBlobRefTracker::new(3, &dir);
+            for (i, digest) in keys[..3].iter().enumerate() {
+                cancelled
+                    .observe_catalog(space, digest, &format!("pub_{i}"), 1, &pre_cancelled)
+                    .unwrap();
+            }
+            pre_cancelled.cancel();
+            let err = cancelled
+                .observe_catalog(space, &keys[3], "pub_3", 1, &pre_cancelled)
+                .unwrap_err();
+            assert!(matches!(err, PortError::Cancelled(_)));
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+
+        // Mismatched publication_id with matching (space, digest, ref_count) fails in both modes.
+        for max_keys in [16, 3] {
+            let mut mismatched = PgBlobRefTracker::new(max_keys, &dir);
+            for (i, digest) in keys[..8].iter().enumerate() {
+                mismatched
+                    .observe_catalog(space, digest, &format!("pub_{i}"), 1, &cancel)
+                    .unwrap();
+            }
+            for (i, digest) in keys[..8].iter().enumerate() {
+                let pub_id = if i == 0 {
+                    "pub_stale".to_string()
+                } else {
+                    format!("pub_{i}")
+                };
+                if mismatched
+                    .observe_reference(space, digest, &pub_id)
+                    .is_err()
+                {
+                    // In-memory mode rejects immediately on unknown (space, digest, pub_id).
+                    assert!(max_keys >= 8);
+                    break;
+                }
+            }
+            if max_keys < 8 {
+                assert_eq!(
+                    mismatched.finish(&cancel).unwrap_err(),
+                    invalid(ValidationReason::InvalidArchive)
+                );
+            }
+        }
+
         // Missing reference in spilled mode fails with InvalidArchive.
         let mut missing = PgBlobRefTracker::new(3, &dir);
-        for digest in &keys {
-            missing.observe_catalog(space, digest, 1).unwrap();
+        for (i, digest) in keys.iter().enumerate() {
+            missing
+                .observe_catalog(space, digest, &format!("pub_{i}"), 1, &cancel)
+                .unwrap();
         }
-        for digest in &keys[..keys.len() - 1] {
-            missing.observe_reference(space, digest).unwrap();
+        for (i, digest) in keys[..keys.len() - 1].iter().enumerate() {
+            missing
+                .observe_reference(space, digest, &format!("pub_{i}"))
+                .unwrap();
         }
         assert_eq!(
             missing.finish(&cancel).unwrap_err(),
@@ -2250,13 +2394,17 @@ mod phase_tests {
 
         // Extra reference in spilled mode fails with InvalidArchive.
         let mut extra = PgBlobRefTracker::new(3, &dir);
-        for digest in &keys {
-            extra.observe_catalog(space, digest, 1).unwrap();
+        for (i, digest) in keys.iter().enumerate() {
+            extra
+                .observe_catalog(space, digest, &format!("pub_{i}"), 1, &cancel)
+                .unwrap();
         }
-        for digest in &keys {
-            extra.observe_reference(space, digest).unwrap();
+        for (i, digest) in keys.iter().enumerate() {
+            extra
+                .observe_reference(space, digest, &format!("pub_{i}"))
+                .unwrap();
         }
-        extra.observe_reference(space, &keys[0]).unwrap();
+        extra.observe_reference(space, &keys[0], "pub_0").unwrap();
         assert_eq!(
             extra.finish(&cancel).unwrap_err(),
             invalid(ValidationReason::InvalidArchive)
@@ -2264,17 +2412,208 @@ mod phase_tests {
 
         // Duplicate catalog entry in spilled mode fails with InvalidArchive.
         let mut dup = PgBlobRefTracker::new(3, &dir);
-        for digest in &keys {
-            dup.observe_catalog(space, digest, 1).unwrap();
+        for (i, digest) in keys.iter().enumerate() {
+            dup.observe_catalog(space, digest, &format!("pub_{i}"), 1, &cancel)
+                .unwrap();
         }
-        dup.observe_catalog(space, &keys[0], 1).unwrap();
-        for digest in &keys {
-            dup.observe_reference(space, digest).unwrap();
+        dup.observe_catalog(space, &keys[0], "pub_0", 1, &cancel)
+            .unwrap();
+        for (i, digest) in keys.iter().enumerate() {
+            dup.observe_reference(space, digest, &format!("pub_{i}"))
+                .unwrap();
         }
         assert_eq!(
             dup.finish(&cancel).unwrap_err(),
             invalid(ValidationReason::InvalidArchive)
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scan_pg_backup_spool_reads_spool_once_when_spilling_and_checks_publication_ids() {
+        use notarium_canonical::{
+            backup::POSTGRES_SPOOL_V1_MAGIC,
+            schema::manifest::{CANONICAL_SCHEMA_VERSION, CANONICAL_TABLES, manifest_checksum},
+        };
+        use notarium_core::{epoch::SUPPORTED_V1_EPOCH, ids::InstallationId};
+
+        struct CountingReader<R> {
+            inner: R,
+            read: u64,
+        }
+        impl<R: Read> Read for CountingReader<R> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.inner.read(buf)?;
+                self.read += n as u64;
+                Ok(n)
+            }
+        }
+
+        fn push_int(out: &mut Vec<u8>, value: i64) {
+            out.push(1);
+            out.extend_from_slice(&value.to_be_bytes());
+        }
+        fn push_null(out: &mut Vec<u8>) {
+            out.push(0);
+        }
+        fn push_blob(out: &mut Vec<u8>, value: &[u8]) {
+            out.push(1);
+            out.extend_from_slice(&(value.len() as u64).to_be_bytes());
+            out.extend_from_slice(&(value.len() as u32).to_be_bytes());
+            out.extend_from_slice(value);
+        }
+
+        let installation = InstallationId::from_bytes([7; 16]);
+        let witness = BackupWitness {
+            installation: installation.clone(),
+            schema_version: CANONICAL_SCHEMA_VERSION,
+            canaries: Vec::new(),
+            histories: Vec::new(),
+        };
+        let space = SpaceId::from_bytes([3; 16]);
+        let mut blobs: Vec<[u8; 32]> = (0u32..32)
+            .map(|i| *blake3::hash(&i.to_be_bytes()).as_bytes())
+            .collect();
+        blobs.sort();
+
+        let build_spool = |tamper_pub_index: Option<usize>| -> Vec<u8> {
+            let wire = codec::encode_msgpack(&witness).unwrap();
+            let mut spool = POSTGRES_SPOOL_V1_MAGIC.to_vec();
+            spool.extend_from_slice(&CANONICAL_SCHEMA_VERSION.to_be_bytes());
+            spool.extend_from_slice(manifest_checksum().as_bytes());
+            spool.extend_from_slice(&(wire.len() as u32).to_be_bytes());
+            spool.extend_from_slice(&wire);
+            spool.extend_from_slice(&(CANONICAL_TABLES.len() as u32).to_be_bytes());
+            for table in CANONICAL_TABLES {
+                spool.extend_from_slice(&(table.name.len() as u16).to_be_bytes());
+                spool.extend_from_slice(table.name.as_bytes());
+                spool.extend_from_slice(&(table.columns.len() as u16).to_be_bytes());
+                let mut rows = 0u64;
+                match table.name {
+                    "schema_meta" => {
+                        spool.push(1);
+                        push_int(&mut spool, 1);
+                        push_int(&mut spool, i64::from(CANONICAL_SCHEMA_VERSION));
+                        push_int(&mut spool, i64::from(SUPPORTED_V1_EPOCH));
+                        push_blob(&mut spool, installation.as_str().as_bytes());
+                        push_blob(&mut spool, b"ready");
+                        push_blob(&mut spool, manifest_checksum().as_bytes());
+                        push_int(&mut spool, 1);
+                        push_int(&mut spool, 0);
+                        push_int(&mut spool, 1);
+                        push_int(&mut spool, 0);
+                        push_null(&mut spool);
+                        rows = 1;
+                    }
+                    "blob_catalog" => {
+                        for (i, digest) in blobs.iter().enumerate() {
+                            let pub_id = format!("pub_{i:04}");
+                            spool.push(1);
+                            push_blob(&mut spool, space.as_str().as_bytes());
+                            push_blob(&mut spool, digest);
+                            push_int(&mut spool, 16);
+                            push_int(&mut spool, 12);
+                            push_int(&mut spool, 1);
+                            push_blob(&mut spool, pub_id.as_bytes());
+                            push_blob(&mut spool, b"open");
+                            push_blob(&mut spool, b"active");
+                            push_int(&mut spool, 1);
+                            push_null(&mut spool);
+                            rows += 1;
+                        }
+                    }
+                    "blob_references" => {
+                        for (i, digest) in blobs.iter().enumerate() {
+                            let pub_id = if tamper_pub_index == Some(i) {
+                                "pub_wrong".to_string()
+                            } else {
+                                format!("pub_{i:04}")
+                            };
+                            let owner_id = format!("n{i:04}");
+                            spool.push(1);
+                            push_blob(&mut spool, space.as_str().as_bytes());
+                            push_blob(&mut spool, b"revision");
+                            push_blob(&mut spool, owner_id.as_bytes());
+                            push_blob(&mut spool, b"r1");
+                            push_blob(&mut spool, b"body");
+                            push_blob(&mut spool, digest);
+                            push_blob(&mut spool, pub_id.as_bytes());
+                            push_int(&mut spool, 1);
+                            rows += 1;
+                        }
+                    }
+                    _ => {}
+                }
+                spool.push(0);
+                spool.extend_from_slice(&rows.to_be_bytes());
+            }
+            let digest = blake3::hash(&spool);
+            spool.extend_from_slice(digest.as_bytes());
+            spool
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "notarium-pg-scan-once-{}",
+            codec::new_prefixed_hex_id("t").unwrap()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cancel = Cancellation::default();
+        let options = BackupOptions::default();
+
+        // 1. Spilled scan decodes the PG spool in a single linear pass (exact byte count).
+        let valid_spool = build_spool(None);
+        let mut reader = CountingReader {
+            inner: std::io::Cursor::new(valid_spool.as_slice()),
+            read: 0,
+        };
+        let mut cuts = std::collections::BTreeMap::new();
+        let mut emitted = Vec::new();
+        scan_pg_backup_spool(
+            &mut reader,
+            valid_spool.len() as u64,
+            &witness,
+            &options,
+            &dir,
+            3,
+            &mut cuts,
+            &mut |_, _, _| Ok(()),
+            &mut |sp, dg| {
+                emitted.push((sp.to_string(), dg.to_vec()));
+                Ok(())
+            },
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(
+            reader.read,
+            valid_spool.len() as u64,
+            "spilled PG backup scan must read the spool exactly once"
+        );
+        assert_eq!(emitted.len(), blobs.len());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+
+        // 2. Tampered blob_references.publication_id is rejected even in spilled mode.
+        let tampered_spool = build_spool(Some(17));
+        let mut reader = CountingReader {
+            inner: std::io::Cursor::new(tampered_spool.as_slice()),
+            read: 0,
+        };
+        let err = scan_pg_backup_spool(
+            &mut reader,
+            tampered_spool.len() as u64,
+            &witness,
+            &options,
+            &dir,
+            3,
+            &mut cuts,
+            &mut |_, _, _| Ok(()),
+            &mut |_, _| Ok(()),
+            &cancel,
+        )
+        .unwrap_err();
+        assert_eq!(err, invalid(ValidationReason::InvalidArchive));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

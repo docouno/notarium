@@ -138,6 +138,9 @@ pub async fn import_postgres_spool(
             },
             |offset, slice| {
                 check()?;
+                if skip_tables.contains(&"collab_sessions") {
+                    return Ok(());
+                }
                 // Flush any queued rows before staging checkpoint slices so
                 // slice order stays tightly paired with its owning row.
                 flush_pending()?;

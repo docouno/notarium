@@ -272,7 +272,8 @@ fn local_entry(
     stop: u64,
     entry: &CentralEntry,
 ) -> Result<EntrySpan, PortError> {
-    let variable_at = bounded_end(start, LOCAL_SIZE as u64, stop)?;
+    let metadata_stop = stop.checked_sub(entry.stored).ok_or_else(invalid_zip)?;
+    let variable_at = bounded_end(start, LOCAL_SIZE as u64, metadata_stop)?;
     let mut header = [0; LOCAL_SIZE];
     read_at(source, start, &mut header)?;
     if le32(&header, 0) != LOCAL
@@ -283,7 +284,14 @@ fn local_entry(
         return Err(invalid_zip());
     }
     let extra_len = usize::from(le16(&header, 28));
-    let offset = bounded_end(variable_at, (entry.name.len() + extra_len) as u64, stop)?;
+    let offset = bounded_end(
+        variable_at,
+        (entry.name.len() + extra_len) as u64,
+        metadata_stop,
+    )?;
+    if entry.flags & 8 == 0 && offset != metadata_stop {
+        return Err(invalid_zip());
+    }
     let mut name = vec![0; entry.name.len()];
     let mut extra = vec![0; extra_len];
     source.read_exact(&mut name).map_err(|_| invalid_zip())?;
@@ -752,6 +760,62 @@ mod tests {
         assert!(
             !source.read_below_cd,
             "local header bytes must not be read once local metadata budget is exceeded"
+        );
+    }
+
+    #[test]
+    fn local_entry_rejects_extra_len_past_metadata_stop_before_reading_extra() {
+        let mut bytes = Vec::new();
+        {
+            let mut zip = ZipWriter::new(Cursor::new(&mut bytes));
+            zip.start_file(
+                "a.md",
+                SimpleFileOptions::default().compression_method(CompressionMethod::Stored),
+            )
+            .unwrap();
+            zip.write_all(&[b'x'; 6000]).unwrap();
+            zip.finish().unwrap();
+        }
+        // Corrupt local extra_len to 5000 so offset + stored > stop while offset <= stop.
+        bytes[28..30].copy_from_slice(&5000u16.to_le_bytes());
+
+        struct MaxReadGuard {
+            inner: Cursor<Vec<u8>>,
+            max_single_read: usize,
+        }
+        impl Read for MaxReadGuard {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.max_single_read = self.max_single_read.max(buf.len());
+                self.inner.read(buf)
+            }
+        }
+        impl Seek for MaxReadGuard {
+            fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+                self.inner.seek(pos)
+            }
+        }
+
+        let directory = read_directory(
+            &mut Cursor::new(&bytes),
+            &ZipLimits {
+                bytes: 1024 * 1024,
+                metadata_bytes: 1024 * 1024,
+                entries: 16,
+            },
+        )
+        .unwrap();
+        let mut source = MaxReadGuard {
+            inner: Cursor::new(bytes),
+            max_single_read: 0,
+        };
+        let err = read_layout(&mut source, &directory, 1024 * 1024)
+            .err()
+            .expect("oversized local extra_len must be rejected");
+        assert_eq!(err, invalid_zip());
+        assert!(
+            source.max_single_read <= CENTRAL_SIZE,
+            "local_entry must reject oversized extra_len before reading/allocating extra (max_read={})",
+            source.max_single_read
         );
     }
 }

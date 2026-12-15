@@ -659,6 +659,43 @@ pub(super) async fn apply_restore_cursor_tx(
                 }
             },
             HistoryIncarnationPolicy::RebindOnRestore => {
+                if table.name == "blob_retirements" {
+                    // Provisional upload discards (`pub_*`) and their staging
+                    // publications belong strictly to an in-flight source upload.
+                    // Never replay them against object storage during restore.
+                    for clear in [
+                        "DELETE FROM blob_retirement_targets
+                         WHERE space_id = $1 AND retirement_id IN (
+                             SELECT retirement_id FROM blob_retirements
+                             WHERE space_id = $1 AND reason = 'gc' AND substr(retirement_id, 1, 4) = 'pub_'
+                         )",
+                        "DELETE FROM blob_gc_retries
+                         WHERE space_id = $1 AND retirement_id IN (
+                             SELECT retirement_id FROM blob_retirements
+                             WHERE space_id = $1 AND reason = 'gc' AND substr(retirement_id, 1, 4) = 'pub_'
+                         )",
+                        "DELETE FROM blob_retirements
+                         WHERE space_id = $1 AND reason = 'gc' AND substr(retirement_id, 1, 4) = 'pub_'",
+                        "DELETE FROM blob_parts
+                         WHERE space_id = $1 AND publication_id IN (
+                             SELECT publication_id FROM blob_publications
+                             WHERE space_id = $1 AND state = 'staging'
+                         )",
+                        "DELETE FROM blob_publications
+                         WHERE space_id = $1 AND state = 'staging'",
+                        "UPDATE blob_catalog
+                         SET blob_state = 'retired'
+                         WHERE space_id = $1 AND admission_state = 'open' AND blob_state = 'staging'
+                           AND ref_count = 0 AND current_publication_id IS NULL",
+                    ] {
+                        on_backend!(tx, |conn| {
+                            sqlx::query(clear).bind(sid).execute(&mut **conn).await.map(|_| ())
+                        })
+                        .map_err(|err| {
+                            internal_not_committed("restore_clear_provisional_pub", err.to_string())
+                        })?;
+                    }
+                }
                 let sql = format!(
                     "UPDATE {} SET history_incarnation = $1 WHERE space_id = $2",
                     table.name

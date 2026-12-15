@@ -48,6 +48,7 @@ pub struct GcPage {
 struct Candidate {
     cursor: GcCursor,
     publication: Option<String>,
+    mature: bool,
 }
 
 enum Decision {
@@ -113,6 +114,9 @@ impl CanonicalStore {
             let owner = scope.clone();
             let worker = self.clone();
             let slot = self.inner.gc_retirements.clone().try_acquire_owned().ok();
+            if candidate.mature && slot.is_none() {
+                continue;
+            }
             let decision = self
                 .with_standalone_command(
                     scope.space_id.clone(),
@@ -230,6 +234,7 @@ async fn candidates(
             eligible.push(Candidate {
                 cursor,
                 publication,
+                mature: stamp.is_some(),
             });
         }
     }

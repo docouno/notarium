@@ -1,15 +1,15 @@
 //! dedicated private pool owns cancellation and actual close ACK.
 use super::{failure, session::Session, spool::SpoolWriter};
 use crate::{
-    error::database,
+    error::{database, invalid},
     keyring::KeyringWitness,
     store::{
-        BACKUP_LOCK, Transaction,
+        BACKUP_LOCK, Transaction, postgres_control_tables_permanent, postgres_migrations_applied,
         target::{self, SecretKeyringRow, TARGET_SCHEMA_VERSION, TargetTable},
     },
 };
 use notarium_core::{
-    error::{CommitEffect, PortError},
+    error::{CommitEffect, PortError, ValidationReason},
     ports::BackupWitness,
 };
 use sqlx::{Executor, PgPool, Postgres, pool::PoolConnection, postgres::PgPoolOptions};
@@ -257,7 +257,13 @@ impl PostgresCut {
                     sqlx::raw_sql("RESET plan_cache_mode")
                         .execute(&mut **source)
                         .await
-                        .map_err(database)
+                        .map_err(database)?;
+                    if !postgres_control_tables_permanent(source).await?
+                        || !postgres_migrations_applied(source).await?
+                    {
+                        return Err(invalid(ValidationReason::InvalidState));
+                    }
+                    Ok(())
                 },
                 CommitEffect::NotCommitted,
             )

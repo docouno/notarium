@@ -742,18 +742,7 @@ pub async fn verify_postgres_catalog(
                     ),
                 ));
             }
-            let type_ok = match col_spec.kind {
-                LogicalColKind::Int => {
-                    let expected_type = if manifest::is_pg_narrow_int(spec.name, col_spec.name) {
-                        "integer"
-                    } else {
-                        "bigint"
-                    };
-                    data_type == expected_type
-                }
-                LogicalColKind::Text => data_type == "text",
-                LogicalColKind::Bytes => data_type == "bytea",
-            };
+            let type_ok = data_type == manifest::expected_pg_column_type(spec.name, col_spec);
             if !type_ok {
                 return Err(internal_not_committed(
                     "pg_column_type_mismatch",

@@ -697,6 +697,76 @@ async fn pg_handoff_export_chunk_cancels_promptly_under_revocation_fence() {
         scope
     );
 
+    // If the Canonical PG connection drops while Control authority revalidation
+    // is in flight, verify_handoff_tx runs after revalidate_archive and must
+    // reject before delivering any chunk bytes.
+    struct TerminateCanonicalOnRevalidate {
+        conn: tokio::sync::Mutex<sqlx::PgConnection>,
+        terminated: Arc<AtomicBool>,
+    }
+    impl RevocationLease for TerminateCanonicalOnRevalidate {
+        fn check(&self) -> Result<(), PortError> {
+            Ok(())
+        }
+    }
+    impl ArchiveRevocationLease for TerminateCanonicalOnRevalidate {
+        fn revalidate_archive(&self) -> PortFuture<'_, ()> {
+            Box::pin(async move {
+                let mut conn = self.conn.lock().await;
+                let classid = (ARCHIVE_REVOCATION_FENCE >> 32) as i32;
+                let objid = (ARCHIVE_REVOCATION_FENCE & 0xffff_ffff) as u32 as i32;
+                let killed: Vec<bool> = sqlx::query_scalar(
+                    "SELECT pg_terminate_backend(pid) FROM pg_locks
+                     WHERE locktype = 'advisory' AND objsubid = 1 AND mode = 'ShareLock'
+                       AND granted AND classid = $1::oid AND objid = $2::oid
+                       AND pid <> pg_backend_pid()",
+                )
+                .bind(classid)
+                .bind(objid)
+                .fetch_all(&mut *conn)
+                .await
+                .unwrap();
+                assert!(
+                    killed.iter().any(|&ok| ok),
+                    "expected to terminate the PG backend holding the export handoff shared lock"
+                );
+                self.terminated.store(true, Ordering::Release);
+                Ok(())
+            })
+        }
+    }
+    let terminated = Arc::new(AtomicBool::new(false));
+    let drop_readers = RegisteredArchiveReaders {
+        caller: ctx(),
+        origin: None,
+        lease: Arc::new(TerminateCanonicalOnRevalidate {
+            conn: tokio::sync::Mutex::new(fixtures.open_raw_pg().await),
+            terminated: terminated.clone(),
+        }),
+    };
+    let permit2 = store
+        .authorize_export_chunk(&pointer, &make_budget(), &drop_readers)
+        .await
+        .unwrap();
+    let delivered = Arc::new(AtomicBool::new(false));
+    let delivered_flag = delivered.clone();
+    let drop_err = store
+        .handoff_export_chunk(&make_budget(), permit2, move || {
+            delivered_flag.store(true, Ordering::Release);
+            Ok(())
+        })
+        .await
+        .unwrap_err();
+    assert!(terminated.load(Ordering::Acquire));
+    assert!(
+        !delivered.load(Ordering::Acquire),
+        "handoff must not deliver bytes after Canonical PG connection drops during revalidate_archive; err={drop_err:?}"
+    );
+    assert!(
+        !matches!(drop_err, PortError::Domain(_)),
+        "dropped PG connection must surface as an operational error, got {drop_err:?}"
+    );
+
     runtime.shutdown().await.unwrap();
     fixtures.drop_pg_schema(&schema).await;
 }

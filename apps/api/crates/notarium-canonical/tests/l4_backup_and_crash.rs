@@ -4237,6 +4237,158 @@ async fn verify_restore_cursors_rotates_space_schema_clears(case: BackendCase) {
         .await
         .unwrap();
 
+    // Seed a provisional `pub_*` upload discard + `staging` publication so we
+    // also prove `restore_cursors` strips in-flight source upload debris before
+    // rebinding `blob_retirements` (never replaying them against S3).
+    let provisional_pub = "pub_provisional_restore_test_01";
+    let provisional_digest = [0xAB_u8; 32];
+    if case.is_sqlite {
+        let mut conn = case.temp_root.open_raw_sqlite().await;
+        sqlx::query(
+            "INSERT INTO blob_catalog (
+                space_id, content_blake3, raw_size, compressed_size, ref_count,
+                current_publication_id, admission_state, blob_state, touched_at_ms, quarantined_at_ms
+             ) VALUES (?1, ?2, 16, 12, 0, NULL, 'open', 'staging', 1, NULL)",
+        )
+        .bind(space_id.as_str())
+        .bind(provisional_digest.as_slice())
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO blob_publications (
+                space_id, publication_id, content_blake3, owner_epoch, codec, state,
+                manifest_sealed, part_count, raw_size, compressed_size, created_at_ms, updated_at_ms
+             ) VALUES (?1, ?2, ?3, 1, 's3_chunked_v1', 'staging', 1, 1, 16, 12, 1, 1)",
+        )
+        .bind(space_id.as_str())
+        .bind(provisional_pub)
+        .bind(provisional_digest.as_slice())
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO blob_parts (
+                space_id, publication_id, part_index, raw_size, compressed_size,
+                part_blake3, physical_key, observed_version_id, upload_confirmed
+             ) VALUES (?1, ?2, 0, 16, 12, ?3, 'spaces/s/cas-v1/pub/0', NULL, 0)",
+        )
+        .bind(space_id.as_str())
+        .bind(provisional_pub)
+        .bind(provisional_digest.as_slice())
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO blob_retirements (
+                space_id, retirement_id, history_incarnation, owner_epoch, reason,
+                purge_id, status, created_at_ms, completed_at_ms
+             ) VALUES (?1, ?2, ?3, 1, 'gc', NULL, 'pending', 1, NULL)",
+        )
+        .bind(space_id.as_str())
+        .bind(provisional_pub)
+        .bind(old_inc.as_bytes().as_slice())
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO blob_retirement_targets (
+                space_id, retirement_id, publication_id, part_index, content_blake3,
+                codec, physical_key, marker_verified, data_version_ids_json,
+                versions_deleted, target_completed
+             ) VALUES (?1, ?2, ?2, 0, ?3, 's3_chunked_v1', 'spaces/s/cas-v1/pub/0', 0, NULL, 0, 0)",
+        )
+        .bind(space_id.as_str())
+        .bind(provisional_pub)
+        .bind(provisional_digest.as_slice())
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO blob_gc_retries (space_id, retirement_id, retry_at_ms, backoff_ms)
+             VALUES (?1, ?2, 1, 250)",
+        )
+        .bind(space_id.as_str())
+        .bind(provisional_pub)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        let _ = sqlx::Connection::close(conn).await;
+    } else {
+        let (fixtures, schema) = case.pg_cleanup.as_ref().expect("pg cleanup info");
+        let mut conn = fixtures.open_raw_pg().await;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO \"{schema}\".blob_catalog (
+                space_id, content_blake3, raw_size, compressed_size, ref_count,
+                current_publication_id, admission_state, blob_state, touched_at_ms, quarantined_at_ms
+             ) VALUES ($1, $2, 16, 12, 0, NULL, 'open', 'staging', 1, NULL)"
+        )))
+        .bind(space_id.as_str())
+        .bind(provisional_digest.as_slice())
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO \"{schema}\".blob_publications (
+                space_id, publication_id, content_blake3, owner_epoch, codec, state,
+                manifest_sealed, part_count, raw_size, compressed_size, created_at_ms, updated_at_ms
+             ) VALUES ($1, $2, $3, 1, 's3_chunked_v1', 'staging', 1, 1, 16, 12, 1, 1)"
+        )))
+        .bind(space_id.as_str())
+        .bind(provisional_pub)
+        .bind(provisional_digest.as_slice())
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO \"{schema}\".blob_parts (
+                space_id, publication_id, part_index, raw_size, compressed_size,
+                part_blake3, physical_key, observed_version_id, upload_confirmed
+             ) VALUES ($1, $2, 0, 16, 12, $3, 'spaces/s/cas-v1/pub/0', NULL, 0)"
+        )))
+        .bind(space_id.as_str())
+        .bind(provisional_pub)
+        .bind(provisional_digest.as_slice())
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO \"{schema}\".blob_retirements (
+                space_id, retirement_id, history_incarnation, owner_epoch, reason,
+                purge_id, status, created_at_ms, completed_at_ms
+             ) VALUES ($1, $2, $3, 1, 'gc', NULL, 'pending', 1, NULL)"
+        )))
+        .bind(space_id.as_str())
+        .bind(provisional_pub)
+        .bind(old_inc.as_bytes().as_slice())
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO \"{schema}\".blob_retirement_targets (
+                space_id, retirement_id, publication_id, part_index, content_blake3,
+                codec, physical_key, marker_verified, data_version_ids_json,
+                versions_deleted, target_completed
+             ) VALUES ($1, $2, $2, 0, $3, 's3_chunked_v1', 'spaces/s/cas-v1/pub/0', 0, NULL, 0, 0)"
+        )))
+        .bind(space_id.as_str())
+        .bind(provisional_pub)
+        .bind(provisional_digest.as_slice())
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO \"{schema}\".blob_gc_retries (space_id, retirement_id, retry_at_ms, backoff_ms)
+             VALUES ($1, $2, 1, 250)"
+        )))
+        .bind(space_id.as_str())
+        .bind(provisional_pub)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        let _ = sqlx::Connection::close(conn).await;
+    }
+
     let rotated_scope = HistoryScope {
         space_id: space_id.clone(),
         incarnation: new_inc,
@@ -4251,6 +4403,147 @@ async fn verify_restore_cursors_rotates_space_schema_clears(case: BackendCase) {
         )
         .await
         .expect("restore_cursors must rotate space_schema_clears cleanly");
+
+    // Verify provisional pub_* discard and staging publication were purged cleanly
+    // while legitimate non-provisional purge retirements remain intact on new_inc.
+    let (rem_ret, rem_targets, rem_retries, rem_pubs, rem_parts, live_purge_rebound, cat_state): (
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        String,
+    ) = if case.is_sqlite {
+        let mut conn = case.temp_root.open_raw_sqlite().await;
+        let ret: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM blob_retirements WHERE space_id = ?1 AND retirement_id = ?2",
+        )
+        .bind(space_id.as_str())
+        .bind(provisional_pub)
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        let tgt: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM blob_retirement_targets WHERE space_id = ?1 AND retirement_id = ?2",
+        )
+        .bind(space_id.as_str())
+        .bind(provisional_pub)
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        let rtr: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM blob_gc_retries WHERE space_id = ?1 AND retirement_id = ?2",
+        )
+        .bind(space_id.as_str())
+        .bind(provisional_pub)
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        let pubs: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM blob_publications WHERE space_id = ?1 AND state = 'staging'",
+        )
+        .bind(space_id.as_str())
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        let parts: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM blob_parts WHERE space_id = ?1 AND publication_id = ?2",
+        )
+        .bind(space_id.as_str())
+        .bind(provisional_pub)
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        let live_purge: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM blob_retirements WHERE space_id = ?1 AND reason = 'purge' AND history_incarnation = ?2",
+        )
+        .bind(space_id.as_str())
+        .bind(new_inc.as_bytes().as_slice())
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        let state: String = sqlx::query_scalar(
+            "SELECT blob_state FROM blob_catalog WHERE space_id = ?1 AND content_blake3 = ?2",
+        )
+        .bind(space_id.as_str())
+        .bind(provisional_digest.as_slice())
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        let _ = sqlx::Connection::close(conn).await;
+        (ret, tgt, rtr, pubs, parts, live_purge, state)
+    } else {
+        let (fixtures, schema) = case.pg_cleanup.as_ref().expect("pg cleanup info");
+        let mut conn = fixtures.open_raw_pg().await;
+        let ret: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT COUNT(*) FROM \"{schema}\".blob_retirements WHERE space_id = $1 AND retirement_id = $2"
+        )))
+        .bind(space_id.as_str())
+        .bind(provisional_pub)
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        let tgt: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT COUNT(*) FROM \"{schema}\".blob_retirement_targets WHERE space_id = $1 AND retirement_id = $2"
+        )))
+        .bind(space_id.as_str())
+        .bind(provisional_pub)
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        let rtr: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT COUNT(*) FROM \"{schema}\".blob_gc_retries WHERE space_id = $1 AND retirement_id = $2"
+        )))
+        .bind(space_id.as_str())
+        .bind(provisional_pub)
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        let pubs: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT COUNT(*) FROM \"{schema}\".blob_publications WHERE space_id = $1 AND state = 'staging'"
+        )))
+        .bind(space_id.as_str())
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        let parts: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT COUNT(*) FROM \"{schema}\".blob_parts WHERE space_id = $1 AND publication_id = $2"
+        )))
+        .bind(space_id.as_str())
+        .bind(provisional_pub)
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        let live_purge: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT COUNT(*) FROM \"{schema}\".blob_retirements WHERE space_id = $1 AND reason = 'purge' AND history_incarnation = $2"
+        )))
+        .bind(space_id.as_str())
+        .bind(new_inc.as_bytes().as_slice())
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        let state: String = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT blob_state FROM \"{schema}\".blob_catalog WHERE space_id = $1 AND content_blake3 = $2"
+        )))
+        .bind(space_id.as_str())
+        .bind(provisional_digest.as_slice())
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        let _ = sqlx::Connection::close(conn).await;
+        (ret, tgt, rtr, pubs, parts, live_purge, state)
+    };
+    assert_eq!(
+        (rem_ret, rem_targets, rem_retries, rem_pubs, rem_parts),
+        (0, 0, 0, 0, 0),
+        "restore_cursors must strip provisional pub_* discards and staging publications"
+    );
+    assert_eq!(
+        live_purge_rebound, 1,
+        "legitimate purge retirement must remain rebound to the new incarnation"
+    );
+    assert_eq!(cat_state, "retired");
 
     let rotated_ctx = owner_ctx(&rotated_scope, actor);
     let snap = case

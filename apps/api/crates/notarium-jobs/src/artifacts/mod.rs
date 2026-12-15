@@ -564,7 +564,13 @@ impl ArchiveStorage {
         }
         let (_, data) = source.segment.as_ref().expect("validated segment");
         let end = start + len.min(data.len() - start);
-        Ok(data.slice(start..end))
+        let slice = &data[start..end];
+        // Detach short slices so small Range reads do not pin a 4 MiB segment.
+        if slice.len().saturating_mul(2) < data.len() {
+            Ok(Bytes::copy_from_slice(slice))
+        } else {
+            Ok(data.slice(start..end))
+        }
     }
 
     pub(crate) async fn retire_export(
@@ -704,4 +710,75 @@ pub(super) fn storage_io(error: std::io::Error) -> PortError {
         return DomainError::ResourceNotFound.into();
     }
     codec::internal_not_committed("archive_storage_io", error.kind().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use notarium_core::ids::{HistoryIncarnation, SpaceId};
+
+    #[tokio::test]
+    async fn download_chunk_detaches_short_slices_from_cached_segment() {
+        let root_path = std::env::temp_dir().join(format!(
+            "notarium-artifact-chunk-{}",
+            codec::new_prefixed_hex_id("t").unwrap()
+        ));
+        fs::create_dir_all(&root_path).unwrap();
+        let data_root = DataRoot::new(&root_path);
+        let installation = InstallationId::from_bytes([9; 16]);
+        let storage = ArchiveStorage::local(&data_root, installation.clone()).unwrap();
+        let scope = HistoryScope {
+            space_id: SpaceId::from_bytes([2; 16]),
+            incarnation: HistoryIncarnation::from_bytes([3; 16]),
+        };
+        let id = ArtifactId::from_bytes([4; 16]);
+        let payload = vec![0x5a_u8; 64 * 1024];
+        let seg_digest = digest(&payload);
+        let object = ArchiveObject {
+            installation,
+            scope,
+            id,
+            kind: ArchiveObjectKind::Export,
+            namespace: storage.namespace,
+            bytes: payload.len() as u64,
+            digest: seg_digest,
+            segments: vec![ArchiveSegment {
+                bytes: payload.len() as u32,
+                digest: seg_digest,
+                version: None,
+            }],
+        };
+        let mut source = DownloadSource {
+            local: None,
+            segment: Some((0, Bytes::from(payload))),
+        };
+        let (_, backing) = source.segment.as_ref().unwrap();
+        let backing_start = backing.as_ptr() as usize;
+        let backing_end = backing_start + backing.len();
+
+        let cancel = Cancellation::default();
+        let short = storage
+            .download_chunk(&object, &mut source, 128, 64, &cancel)
+            .await
+            .unwrap();
+        assert_eq!(short.len(), 64);
+        let short_ptr = short.as_ptr() as usize;
+        assert!(
+            !(backing_start..backing_end).contains(&short_ptr),
+            "short chunk must be detached from the cached segment buffer"
+        );
+
+        let large = storage
+            .download_chunk(&object, &mut source, 0, 40 * 1024, &cancel)
+            .await
+            .unwrap();
+        assert_eq!(large.len(), 40 * 1024);
+        let large_ptr = large.as_ptr() as usize;
+        assert!(
+            (backing_start..backing_end).contains(&large_ptr),
+            "large chunk should reuse the cached segment buffer zero-copy"
+        );
+
+        let _ = fs::remove_dir_all(&root_path);
+    }
 }

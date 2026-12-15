@@ -1793,13 +1793,31 @@ mod tests {
     #[test]
     fn entry_budget_exhausted_by_implicit_dir_rejects_before_decoding_note() {
         let scratch = Scratch::new();
-        let limits = ImportLimits {
+        let body = "# Valid note payload\n";
+        let mut bytes = zip(&[("docs/A.md", body)]);
+        let pos = bytes
+            .windows(body.len())
+            .position(|window| window == body.as_bytes())
+            .expect("stored payload bytes must appear in fixture archive");
+        // Corrupt the stored payload so decoding the note would fail CRC with InvalidArchive.
+        bytes[pos] ^= 0xff;
+
+        let tight = ImportLimits {
             entries: 1,
             ..ImportLimits::default()
         };
-        let bytes = zip(&[("docs/A.md", "---\nclass: skill\n---\n# Invalid")]);
-        let err = prepare_with_limits(bytes, &scratch.0.join("plan.sqlite"), limits).unwrap_err();
+        let err = prepare_with_limits(bytes.clone(), &scratch.0.join("plan-1.sqlite"), tight)
+            .unwrap_err();
         assert_eq!(err.error, invalid(ValidationReason::BudgetExceeded));
+        assert_eq!(err.path.as_deref(), Some("docs/A.md"));
+
+        let permissive = ImportLimits {
+            entries: 2,
+            ..ImportLimits::default()
+        };
+        let err =
+            prepare_with_limits(bytes, &scratch.0.join("plan-2.sqlite"), permissive).unwrap_err();
+        assert_eq!(err.error, invalid(ValidationReason::InvalidArchive));
         assert_eq!(err.path.as_deref(), Some("docs/A.md"));
     }
 }

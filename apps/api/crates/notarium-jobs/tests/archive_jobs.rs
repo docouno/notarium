@@ -2119,18 +2119,32 @@ async fn open_export_during_stalled_fsck(
         });
         (reading, cancel, release, call)
     };
-    let (first_ready, first_cancel, first_release, first) = start();
-    let (second_ready, second_cancel, second_release, second) = start();
-    tokio::try_join!(first_ready, second_ready).unwrap();
-    first_cancel.cancel();
-    second_cancel.cancel();
-    for result in [first.await.unwrap(), second.await.unwrap()] {
-        assert!(matches!(result, Err(PortError::Cancelled(_))));
+    // Occupy all four read worker slots before opening an export to prove
+    // export admission is independent of saturated archive-maintenance reads.
+    let mut readies = Vec::new();
+    let mut cancels = Vec::new();
+    let mut releases = Vec::new();
+    let mut calls = Vec::new();
+    for _ in 0..4 {
+        let (ready, cancel, release, call) = start();
+        readies.push(ready);
+        cancels.push(cancel);
+        releases.push(release);
+        calls.push(call);
+    }
+    for ready in readies {
+        ready.await.unwrap();
+    }
+    for cancel in &cancels {
+        cancel.cancel();
+    }
+    for call in calls {
+        assert!(matches!(call.await.unwrap(), Err(PortError::Cancelled(_))));
     }
     ctx.budget = budget();
     ctx.budget.remaining = Duration::from_secs(2);
     let opened = jobs.open_export(ctx, artifact).await;
-    drop((first_release, second_release));
+    drop(releases);
     opened.expect("opening an export has its own read admission")
 }
 

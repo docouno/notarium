@@ -430,14 +430,15 @@ impl CanonicalStore {
                             &revoked,
                             registration.as_ref(),
                             async {
-                                let mut conn = BackendConn::Postgres(&mut tx);
-                                let expires = self
-                                    .verify_handoff_tx(&mut conn, &scope, &binding, &access)
-                                    .await?;
                                 // Cross-node revocation notifications may still be in flight.
-                                // Re-read Control authority while the settlement fence is held.
+                                // Re-read Control authority first so the Canonical DB verification
+                                // under the held shared locks is the last async step before handoff;
+                                // a dropped Canonical connection then fails verify_handoff_tx instead
+                                // of delivering a stale chunk before rollback detects the drop.
                                 registration.revalidate_archive().await?;
-                                Ok(expires)
+                                let mut conn = BackendConn::Postgres(&mut tx);
+                                self.verify_handoff_tx(&mut conn, &scope, &binding, &access)
+                                    .await
                             },
                         )
                         .await;

@@ -25,7 +25,10 @@ use notarium_canonical::{
 use notarium_control::{
     backup::{BackupConfig, ControlBackup, SpoolReader},
     keyring::{BackupKeyRow, Keyring, KeyringLocation, verify_backup_keys},
-    store::{ControlStore, PostgresConfig, TargetRecord, TargetTable, postgres_migrations_applied},
+    store::{
+        ControlStore, PostgresConfig, TargetRecord, postgres_control_tables_permanent,
+        postgres_migrations_applied,
+    },
 };
 use notarium_core::{
     DomainError,
@@ -353,6 +356,25 @@ async fn open_gate(
         if !consistent {
             return Err(invalid(ValidationReason::InvalidState));
         }
+        if !complete {
+            let orphan_ledger: bool = sqlx::query_scalar(
+                "SELECT to_regclass('v1_control._sqlx_migrations') IS NOT NULL
+                    AND to_regclass('v1_control.v1_storage_epoch') IS NULL",
+            )
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(pg_error)?;
+            if orphan_ledger {
+                let has_rows: bool =
+                    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM v1_control._sqlx_migrations)")
+                        .fetch_one(&mut *conn)
+                        .await
+                        .map_err(pg_error)?;
+                if has_rows {
+                    return Err(invalid(ValidationReason::InvalidState));
+                }
+            }
+        }
         type GateRow = (String, Vec<u8>, Vec<u8>, String, bool, String, Vec<u8>);
         let (install, saved, target, histories, canonical_loaded, phase, namespace_owner): GateRow = sqlx::query_as(
              "SELECT installation_id,archive_digest,object_namespace,histories,canonical_loaded,phase,namespace_owner
@@ -391,7 +413,7 @@ async fn open_gate(
     let empty: bool = sqlx::query_scalar(
         "SELECT NOT EXISTS(SELECT 1 FROM pg_namespace
             WHERE nspname NOT IN ('public','information_schema','pg_catalog','pg_toast')
-                AND nspname NOT LIKE 'pg_temp_%' AND nspname NOT LIKE 'pg_toast_temp_%')
+                AND nspname !~ '^pg_(toast_)?temp_[0-9]+$')
          AND NOT EXISTS(SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
             WHERE n.nspname='public')",
     )
@@ -1194,6 +1216,24 @@ async fn restore_canonical_rows(
     .await
 }
 
+fn recovery_backup_budgets(
+    options: &BackupOptions,
+    remaining: Duration,
+) -> (notarium_core::ports::BackupBudget, BackupConfig) {
+    let mut canonical = notarium_canonical::config::default_postgres_backup_budget();
+    let canonical_deadline = canonical.deadline.max(remaining);
+    canonical.deadline = canonical_deadline;
+    canonical.max_spool_bytes = canonical.max_spool_bytes.max(options.max_archive_bytes);
+    canonical.retention = notarium_core::ports::BackupRetentionBudget::PostgresSnapshot {
+        max_age: canonical_deadline,
+    };
+    let mut control = BackupConfig::default();
+    control.deadline = control.deadline.max(remaining);
+    control.max_spool_bytes = control.max_spool_bytes.max(options.max_archive_bytes);
+    control.max_snapshot_age = control.max_snapshot_age.max(remaining);
+    (canonical, control)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn rotate(
     conn: &mut PgConnection,
@@ -1205,13 +1245,15 @@ async fn rotate(
     options: BackupOptions,
     deadline: MaintenanceDeadline,
 ) -> Result<(), PortError> {
+    let (canonical_budget, control_budget) =
+        recovery_backup_budgets(&options, deadline.remaining());
     let config = CanonicalConfig {
         installation_id: gate.installation.clone(),
         sql: SqlBackendConfig::postgres_default(target.database.clone(), CLOUD_CANONICAL_SCHEMA),
         blobs: notarium_canonical::BlobBackendConfig::S3(Box::new(target.object_store.clone())),
         writer: WriterConfig::default(),
         snapshot_retention: std::time::Duration::from_secs(300),
-        default_backup_budget: notarium_canonical::config::default_postgres_backup_budget(),
+        default_backup_budget: canonical_budget,
     };
     let cancellation = &ctx.budget.cancellation;
     deadline.check(cancellation)?;
@@ -1252,7 +1294,7 @@ async fn rotate(
             control.clone(),
             keyring,
             target.scratch.clone(),
-            BackupConfig::default(),
+            control_budget,
         )?;
         backup
             .restore_cursors(ctx_with_remaining(ctx, deadline), gate.histories.clone())
@@ -1362,20 +1404,7 @@ async fn verify_restored(
     }
     verify_witnesses(conn, gate).await?;
     // The ledger and snapshot can both pass with an unlogged Control table.
-    let required = TargetTable::ALL
-        .iter()
-        .map(|t| t.name())
-        .collect::<Vec<_>>();
-    let count: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM pg_catalog.pg_class
-         WHERE relnamespace='v1_control'::regnamespace AND relkind='r' AND relpersistence='p'
-           AND relname::text=ANY($1::text[])",
-    )
-    .bind(&required)
-    .fetch_one(conn)
-    .await
-    .map_err(pg_error)?;
-    if count != required.len() as i64 {
+    if !postgres_control_tables_permanent(conn).await? {
         return Err(invalid(ValidationReason::InvalidState));
     }
     Ok(())
@@ -1682,5 +1711,37 @@ mod tests {
         drop(scratch);
         drop(root_dir);
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn recovery_backup_budgets_scale_with_archive_limit_and_remaining_deadline() {
+        let options = BackupOptions {
+            max_archive_bytes: 32 * 1024 * 1024 * 1024,
+            ..BackupOptions::default()
+        };
+        let remaining = Duration::from_secs(900);
+        let (canonical, control) = recovery_backup_budgets(&options, remaining);
+        assert_eq!(canonical.max_spool_bytes, options.max_archive_bytes);
+        assert_eq!(canonical.deadline, remaining);
+        assert!(matches!(
+            canonical.retention,
+            notarium_core::ports::BackupRetentionBudget::PostgresSnapshot { max_age }
+                if max_age == remaining
+        ));
+        assert_eq!(control.max_spool_bytes, options.max_archive_bytes);
+        assert_eq!(control.deadline, remaining);
+        assert_eq!(control.max_snapshot_age, remaining);
+
+        // Smaller options / zero remaining time still keep valid non-zero minimums.
+        let small = BackupOptions {
+            max_archive_bytes: 1024,
+            ..BackupOptions::default()
+        };
+        let (canonical_small, control_small) = recovery_backup_budgets(&small, Duration::ZERO);
+        assert!(canonical_small.max_spool_bytes >= small.max_archive_bytes);
+        assert!(!canonical_small.deadline.is_zero());
+        assert!(control_small.max_spool_bytes >= small.max_archive_bytes);
+        assert!(!control_small.deadline.is_zero());
+        assert!(!control_small.max_snapshot_age.is_zero());
     }
 }

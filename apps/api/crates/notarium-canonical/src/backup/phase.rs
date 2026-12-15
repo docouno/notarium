@@ -34,13 +34,23 @@ fn spawn_owner<T, F: Future<Output = ()> + Send + 'static>(
 struct PhaseReply<R> {
     result: Arc<Mutex<Option<R>>>,
     received: oneshot::Sender<()>,
+    disposed: oneshot::Receiver<Result<(), PortError>>,
 }
 
 impl<R> PhaseReply<R> {
-    fn claim(self) -> Result<R, PortError> {
+    async fn claim(self) -> Result<R, PortError> {
         let result = self.result.lock().expect("backup phase reply").take();
         let _ = self.received.send(());
-        result.ok_or_else(closed)
+        match result {
+            Some(value) => Ok(value),
+            None => {
+                // Owner reclaimed the offer to dispose it; wait for cleanup ACK.
+                if let Ok(Err(err)) = self.disposed.await {
+                    return Err(err);
+                }
+                Err(closed())
+            }
+        }
     }
 }
 
@@ -63,9 +73,11 @@ where
     };
     let result = Arc::new(Mutex::new(Some(resource)));
     let (received, acknowledged) = oneshot::channel();
+    let (disposed_tx, disposed_rx) = oneshot::channel();
     let offer = PhaseReply {
         result: result.clone(),
         received,
+        disposed: disposed_rx,
     };
     if reply.send(Ok(offer)).is_ok() {
         let claimed = tokio::select! {
@@ -74,14 +86,18 @@ where
             result = acknowledged => result.is_ok(),
         };
         if claimed {
+            let _ = disposed_tx.send(Ok(()));
             return Ok(());
         }
     }
     let undelivered = result.lock().expect("backup phase reply").take();
-    if let Some(resource) = undelivered {
-        dispose(resource).await?;
-    }
-    Ok(())
+    let outcome = if let Some(resource) = undelivered {
+        dispose(resource).await
+    } else {
+        Ok(())
+    };
+    let _ = disposed_tx.send(outcome.clone());
+    outcome
 }
 
 /// Prepared Canonical participant for a paired cut. The store executor owns the
@@ -168,23 +184,41 @@ async fn capture_on_owner(
 ) -> Result<PairedBackupCut, PortError> {
     let cancel = canonical.caller_cancel.clone();
     let shutdown = canonical.store.inner.backup_shutdown.clone();
-    let cancelled = async {
-        tokio::select! {
-            () = cancel.cancelled() => {},
-            () = shutdown.cancelled() => {},
-        }
-    };
+    let deadline = tokio::time::sleep(budget.remaining);
+    tokio::pin!(deadline);
+    let mut timed_out = false;
     let result = {
         let capture = pin_pair(canonical, &mut *control, &budget);
         tokio::pin!(capture);
         tokio::select! {
             biased;
-            () = cancelled => {
+            () = cancel.cancelled() => {
                 budget.cancellation.cancel();
+                capture.await
+            }
+            () = shutdown.cancelled() => {
+                budget.cancellation.cancel();
+                capture.await
+            }
+            () = &mut deadline => {
+                timed_out = true;
+                budget.cancellation.cancel();
+                cancel.cancel();
                 capture.await
             }
             result = &mut capture => result,
         }
+    };
+    let result = if timed_out {
+        if let Ok(cut) = result {
+            let _ = cut.close().await;
+        }
+        Err(crate::codec::deadline_not_committed(
+            "paired_backup_capture",
+            "paired backup capture exceeded remaining budget",
+        ))
+    } else {
+        result
     };
     if result.is_err() {
         let _ = control.abort().await;
@@ -301,7 +335,7 @@ pub(super) fn prepare(
             .await;
         })
         .map_err(|()| closed())?;
-        result.await.map_err(|_| closed())??.claim()
+        result.await.map_err(|_| closed())??.claim().await
     })
 }
 
@@ -400,7 +434,7 @@ impl<T: Send + 'static> Phase<T> {
                 })
             });
             commands.send(command).await.map_err(|_| closed())?;
-            result.await.map_err(|_| closed())??.claim()
+            result.await.map_err(|_| closed())??.claim().await
         })
     }
     fn finish(self) -> PortFuture<'static, ()> {
@@ -591,9 +625,11 @@ mod tests {
             let stop = if stop_store { &shutdown } else { &cancellation }.clone();
             let (reply, response) = oneshot::channel();
             let (cleanup, cleaned) = oneshot::channel();
+            let (release, wait) = oneshot::channel();
             let worker = tokio::spawn(async move {
                 deliver(reply, Ok(()), &shutdown, &cancellation, |()| async move {
                     cleanup.send(()).unwrap();
+                    wait.await.unwrap();
                     Ok(())
                 })
                 .await
@@ -604,8 +640,118 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            assert_eq!(offered.claim(), Err(closed()));
+            // Claiming after owner reclaim must wait until dispose completes.
+            let claiming = tokio::spawn(offered.claim());
+            tokio::task::yield_now().await;
+            assert!(!claiming.is_finished());
+            release.send(()).unwrap();
+            assert_eq!(claiming.await.unwrap(), Err(closed()));
             worker.await.unwrap().unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn capture_paired_enforces_remaining_deadline_during_control_pause() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use notarium_core::{
+            epoch::DataRoot,
+            ids::{BackupId, InstallationId},
+            ports::{MaintenanceContext, ServiceAuthority, ServicePurpose},
+        };
+
+        struct StallingControl {
+            cancel: Cancellation,
+            aborted: Arc<AtomicBool>,
+        }
+
+        impl PreparedBackup for StallingControl {
+            fn acquire_hold(&mut self) -> PortFuture<'_, Box<dyn BackupHold>> {
+                unreachable!("only capture_paired is exercised")
+            }
+
+            fn pause_writes(&mut self) -> PortFuture<'_, Box<dyn PausedBackup>> {
+                let cancel = self.cancel.clone();
+                Box::pin(async move {
+                    cancel.cancelled().await;
+                    Err(crate::codec::cancelled_not_committed(
+                        "stalling_control",
+                        "cancelled on deadline",
+                    ))
+                })
+            }
+
+            fn abort(self: Box<Self>) -> PortFuture<'static, ()> {
+                Box::pin(async move {
+                    self.aborted.store(true, Ordering::Release);
+                    Ok(())
+                })
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "notarium-phase-deadline-{}",
+            crate::codec::new_prefixed_hex_id("t").unwrap()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = crate::CanonicalConfig::local_default(
+            InstallationId::from_bytes([7; 16]),
+            DataRoot::new(&dir),
+        );
+        let (store, runtime) = crate::CanonicalRuntime::open(config).await.unwrap();
+        let cancel = Cancellation::default();
+        let ctx = MaintenanceContext {
+            authority: ServiceAuthority::admit(ServicePurpose::Backup),
+            budget: CallBudget {
+                request: RequestId::from_bytes([2; 16]),
+                remaining: Duration::from_secs(30),
+                cancellation: cancel.clone(),
+            },
+        };
+        let mut prepared = store
+            .prepare_paired_backup(
+                ctx,
+                BackupId::from_bytes([3; 16]),
+                store.default_backup_budget(),
+            )
+            .await
+            .unwrap();
+        let hold = prepared.acquire_hold().await.unwrap();
+
+        let aborted = Arc::new(AtomicBool::new(false));
+        let control = Box::new(StallingControl {
+            cancel: cancel.clone(),
+            aborted: aborted.clone(),
+        });
+        let started = Instant::now();
+        let err = prepared
+            .capture_paired(
+                control,
+                CallBudget {
+                    request: RequestId::from_bytes([4; 16]),
+                    remaining: Duration::from_millis(60),
+                    cancellation: cancel,
+                },
+            )
+            .await
+            .err()
+            .expect("stalling pause_writes must fail on remaining budget");
+        assert!(
+            matches!(err, PortError::DeadlineExceeded(_)),
+            "expected DeadlineExceeded, got {err:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "capture_paired must abort promptly when remaining budget expires (elapsed={:?})",
+            started.elapsed()
+        );
+        assert!(
+            aborted.load(Ordering::Acquire),
+            "control participant must be aborted before returning DeadlineExceeded"
+        );
+        hold.release().await.unwrap();
+        prepared.abort().await.unwrap();
+        runtime.shutdown().await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

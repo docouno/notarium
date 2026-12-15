@@ -89,9 +89,14 @@ pub(super) async fn capture_under_load(
 }
 
 // Each measured capture increments the counter on entry and exit. A write
-// overlaps if it started during a capture or crossed either boundary.
+// overlaps if it started during a capture or crossed either boundary; it is
+// strictly inside if it both started and finished within one capture window.
 fn overlap(before: usize, after: usize) -> u64 {
     u64::from(before & 1 == 1 || before != after)
+}
+
+fn strictly_inside(before: usize, after: usize) -> u64 {
+    u64::from(before == after && before & 1 == 1)
 }
 
 async fn measure(
@@ -210,6 +215,7 @@ async fn measure(
         let control_task = tokio::spawn(async move {
             let mut commits = 0u64;
             let mut overlapping = 0u64;
+            let mut inside = 0u64;
             let mut rev = ctl_rev_in;
             let mut settings = ctl_settings_in;
             while !ctl_started.is_closed() {
@@ -237,13 +243,15 @@ async fn measure(
                 rev = committed.revision;
                 settings = committed.value;
                 commits += 1;
-                overlapping += overlap(before, ctl_boundaries.load(Ordering::Acquire));
+                let after = ctl_boundaries.load(Ordering::Acquire);
+                overlapping += overlap(before, after);
+                inside += strictly_inside(before, after);
                 if commits == 1 {
                     ctl_started.send(true).unwrap();
                 }
                 tokio::task::yield_now().await;
             }
-            (rev, settings, commits, overlapping)
+            (rev, settings, commits, overlapping, inside)
         });
 
         // Continuous CanonicalStore foreground writer rotating note and chat
@@ -254,6 +262,7 @@ async fn measure(
         let mut can_targets = std::mem::take(&mut targets);
         let canonical_task = tokio::spawn(async move {
             let mut overlapping = 0u64;
+            let mut inside = 0u64;
             let mut pair = 0usize;
             while !can_started.is_closed() {
                 let before = can_boundaries.load(Ordering::Acquire);
@@ -282,15 +291,18 @@ async fn measure(
                     .unwrap();
                 let between = can_boundaries.load(Ordering::Acquire);
                 append_chat(&can_store, &can_owner, target, Vec::new()).await;
+                let after = can_boundaries.load(Ordering::Acquire);
                 overlapping += overlap(before, between);
-                overlapping += overlap(between, can_boundaries.load(Ordering::Acquire));
+                overlapping += overlap(between, after);
+                inside += strictly_inside(before, between);
+                inside += strictly_inside(between, after);
                 pair += 1;
                 if pair == 1 {
                     can_started.send(true).unwrap();
                 }
                 tokio::task::yield_now().await;
             }
-            (can_targets, pair as u64 * 2, overlapping)
+            (can_targets, pair as u64 * 2, overlapping, inside)
         });
 
         tokio::time::timeout(Duration::from_secs(60), async {
@@ -350,11 +362,13 @@ async fn measure(
         }
 
         drop((control_ready, canonical_ready));
-        let ((next_rev, next_telemetry, ctl_commits, ctl_overlapping), canonical_result) =
-            tokio::try_join!(control_task, canonical_task).unwrap();
+        let (
+            (next_rev, next_telemetry, ctl_commits, ctl_overlapping, ctl_inside),
+            canonical_result,
+        ) = tokio::try_join!(control_task, canonical_task).unwrap();
         account_rev = next_rev;
         telemetry = next_telemetry;
-        let (next_targets, can_commits, can_overlapping) = canonical_result;
+        let (next_targets, can_commits, can_overlapping, can_inside) = canonical_result;
         targets = next_targets;
 
         // No writer changes the set of Spaces during a series. Check the last
@@ -382,6 +396,14 @@ async fn measure(
         );
         if tier != "unrated" {
             assert!(
+                ctl_inside > 0,
+                "{backend}/{spaces}: rated run must complete at least one Control write strictly inside a capture (overlapping={ctl_overlapping}, total={ctl_commits})"
+            );
+            assert!(
+                can_inside > 0,
+                "{backend}/{spaces}: rated run must complete at least one Canonical write strictly inside a capture (overlapping={can_overlapping}, total={can_commits})"
+            );
+            assert!(
                 targets
                     .iter()
                     .all(|target| target.leaf > ThreadEntrySeq::ZERO)
@@ -397,8 +419,10 @@ async fn measure(
                 "captures": captures,
                 "control_commits": ctl_commits,
                 "control_during_capture": ctl_overlapping,
+                "control_inside_capture": ctl_inside,
                 "canonical_writes": can_commits,
                 "canonical_during_capture": can_overlapping,
+                "canonical_inside_capture": can_inside,
                 "confirmed_ns": confirmed,
                 "including_drain_ns": percentiles(drained),
                 "writer_wait_ns": percentiles(writer_wait),

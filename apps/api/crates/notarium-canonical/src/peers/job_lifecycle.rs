@@ -811,12 +811,13 @@ pub(super) async fn heartbeat_job_lease_impl(
                     return Err(DomainError::validation(ValidationReason::InvalidAuthority).into());
                 }
                 let new_until = checked_lease_end(now, duration_ms)?;
-                // A pinned import advances only in the transaction of the
-                // corresponding plan item. Return the actual committed values.
+                // Import progress is written only by plan installation and ordinal
+                // commit transactions. Never let a pre-plan or mid-run heartbeat
+                // overwrite counters and block ImportRejected or replay.
                 const RENEW: &str = "UPDATE content_jobs SET lease_until_ms=$1,
-                    completed_units=CASE WHEN job_kind='import' AND import_plan_digest IS NOT NULL
+                    completed_units=CASE WHEN job_kind='import'
                         THEN completed_units WHEN completed_units>$2 THEN completed_units ELSE $2 END,
-                    total_units=CASE WHEN job_kind='import' AND import_plan_digest IS NOT NULL
+                    total_units=CASE WHEN job_kind='import'
                         THEN total_units ELSE coalesce($3, total_units) END
                     WHERE space_id=$4 AND job_id=$5 AND lease_epoch=$6
                     RETURNING completed_units, total_units, required_classes_mask";

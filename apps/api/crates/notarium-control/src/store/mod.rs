@@ -166,6 +166,23 @@ pub async fn postgres_migrations_applied(conn: &mut sqlx::PgConnection) -> Resul
         .is_none())
 }
 
+/// Verify that every Control target table in `v1_control` is a logged heap table.
+pub async fn postgres_control_tables_permanent(
+    conn: &mut sqlx::PgConnection,
+) -> Result<bool, PortError> {
+    let required: Vec<&str> = TargetTable::ALL.iter().map(|table| table.name()).collect();
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM pg_catalog.pg_class
+         WHERE relnamespace=to_regnamespace('v1_control') AND relkind='r' AND relpersistence='p'
+           AND relname::text=ANY($1::text[])",
+    )
+    .bind(&required)
+    .fetch_one(conn)
+    .await
+    .map_err(database_not_committed)?;
+    Ok(count == required.len() as i64)
+}
+
 /// Every writer shares this cross-pod transaction lock with the backup owner.
 pub(crate) const BACKUP_LOCK: i64 = 0x4e54_4354_524c;
 pub(crate) const SQLITE_MAX_ACTIVE_WRITERS: usize = 1;

@@ -1338,6 +1338,34 @@ async fn local_gc_quarantine_survives_restart_and_reacquisition() {
     })
     .await
     .unwrap();
+
+    // Simulate a retired catalog row whose historical compressed_size differs
+    // from fresh bulk Zstd (e.g. after streaming restore), then re-publish the
+    // same digest and verify blob_catalog.compressed_size tracks the new file.
+    observer
+        .execute(
+            "UPDATE blob_catalog SET compressed_size = 999999 WHERE space_id = ?1 AND content_blake3 = ?2 AND current_publication_id IS NULL",
+            rusqlite::params![scope.space_id.as_str(), digest.as_bytes().as_slice()],
+        )
+        .unwrap();
+    bind(store.clone()).await;
+    let (catalog_compressed, pub_compressed): (i64, i64) = observer
+        .query_row(
+            "SELECT c.compressed_size, p.compressed_size
+             FROM blob_catalog c
+             JOIN blob_publications p
+               ON p.space_id = c.space_id AND p.publication_id = c.current_publication_id
+             WHERE c.space_id = ?1 AND c.content_blake3 = ?2",
+            rusqlite::params![scope.space_id.as_str(), digest.as_bytes().as_slice()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        catalog_compressed, pub_compressed,
+        "re-publishing over a retired catalog row must refresh compressed_size"
+    );
+    assert_ne!(catalog_compressed, 999_999);
+
     runtime.shutdown().await.unwrap();
 }
 

@@ -120,16 +120,24 @@ pub(crate) fn verify_sqlite(
             }
         });
         let (records, data) = index.map(CasIndex::sources).unzip();
-        let exchange = pump(
-            &mut input,
-            &mut output,
-            [Some(control), Some(canonical), records, data],
-            &Request {
-                manifest: manifest.clone(),
-                with_index: index.is_some(),
-                heap_bytes: verifier.heap_bytes,
-            },
-        );
+        let exchange = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            pump(
+                &mut input,
+                &mut output,
+                [Some(control), Some(canonical), records, data],
+                &Request {
+                    manifest: manifest.clone(),
+                    with_index: index.is_some(),
+                    heap_bytes: verifier.heap_bytes,
+                },
+            )
+        }))
+        .unwrap_or_else(|_| {
+            Err(codec::internal_not_committed(
+                "sqlite_verifier_pump_panic",
+                "verifier source panicked",
+            ))
+        });
         if exchange.is_err() {
             kill(&process);
         }
@@ -487,5 +495,75 @@ mod tests {
         assert_eq!(facts.cuts.epochs, vec![i64::MAX; MAX_BACKUP_SPACES]);
         assert_eq!(facts.revisions, u64::MAX);
         assert_eq!(facts.keys.len(), MAX_BACKUP_KEYS);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verify_sqlite_recovers_promptly_when_archive_input_panics() {
+        use std::time::Instant;
+
+        use notarium_core::{
+            ids::{ContentDigest, InstallationId},
+            ports::BackupArtifactKind,
+        };
+
+        use crate::backup_format::Payload;
+
+        struct PanickingRead;
+        impl Read for PanickingRead {
+            fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+                panic!("simulated user ArchiveInput panic");
+            }
+        }
+        impl Seek for PanickingRead {
+            fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+                match pos {
+                    SeekFrom::Start(offset) => Ok(offset),
+                    SeekFrom::End(_) => Ok(4096),
+                    SeekFrom::Current(_) => Ok(0),
+                }
+            }
+        }
+
+        let verifier = SqliteVerifier::default().with_command(
+            PathBuf::from("/bin/sh"),
+            vec![
+                OsString::from("-c"),
+                OsString::from(
+                    "printf 'NOTARIUM_SQLITE_VERIFY_3\\n'; \
+                     printf '\\001\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\004'; \
+                     exec sleep 60",
+                ),
+            ],
+        );
+        let empty = Payload {
+            bytes: 0,
+            digest: ContentDigest::from_bytes([0; 32]),
+        };
+        let manifest = Manifest {
+            version: 1,
+            installation: InstallationId::from_bytes([1; 16]),
+            backend: BackupArtifactKind::SqliteSnapshotV1,
+            control: empty,
+            canonical: empty,
+            index: empty,
+            cas: empty,
+        };
+        let control: ArchiveRange = RangeSource::with_length(Box::new(PanickingRead), 4096);
+        let canonical: ArchiveRange = RangeSource::with_length(Box::new(PanickingRead), 4096);
+        let cancel = Cancellation::default();
+        let started = Instant::now();
+        let err = verify_sqlite(&verifier, &manifest, control, canonical, None, &cancel)
+            .err()
+            .expect("panicking ArchiveInput must map to Internal error");
+        assert!(
+            matches!(err, PortError::Internal(_)),
+            "expected Internal error on ArchiveInput panic, got {err:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "verifier must kill child and stop watchdog immediately instead of hanging (elapsed={:?})",
+            started.elapsed()
+        );
     }
 }
