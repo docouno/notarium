@@ -544,19 +544,19 @@ pub(crate) async fn capture_pair(
         let cancellation = ctx.budget.cancellation.clone();
         let ctrl_open = control_spool.clone();
         let canon_open = canonical_spool.clone();
-        let opened = workers
-            .spawn(move || {
-                let mut identities = crate::db_integrity::SpaceIdentities::default();
-                let histories = for_archive.then_some((
-                    canon_open.receipt().witness.histories.as_slice(),
-                    &mut identities,
-                ));
-                let control_file = open_temporary_spool(&ctrl_open, histories, &cancellation)?;
-                let canonical_file = open_temporary_spool(&canon_open, None, &cancellation)?;
-                Ok((control_file, canonical_file, identities))
-            })?
-            .wait(&ctx.budget.cancellation)
-            .await;
+        let opened = match workers.spawn(move || {
+            let mut identities = crate::db_integrity::SpaceIdentities::default();
+            let histories = for_archive.then_some((
+                canon_open.receipt().witness.histories.as_slice(),
+                &mut identities,
+            ));
+            let control_file = open_temporary_spool(&ctrl_open, histories, &cancellation)?;
+            let canonical_file = open_temporary_spool(&canon_open, None, &cancellation)?;
+            Ok((control_file, canonical_file, identities))
+        }) {
+            Ok(worker) => worker.wait(&ctx.budget.cancellation).await,
+            Err(error) => Err(error),
+        };
         match opened {
             Ok((control_file, canonical_file, identities)) => Ok((
                 control_file,
@@ -2350,7 +2350,8 @@ mod phase_tests {
 
         // 1b-ii. `write_cas` rejects catalog raw_size exceeding remaining raw CAS budget before reading bytes.
         let (tx, rx) = mpsc::channel(1);
-        let (_chunk_tx, chunk_rx) = mpsc::channel(1);
+        let (chunk_tx, chunk_rx) = mpsc::channel(1);
+        drop(chunk_tx);
         tx.try_send(CasInput {
             space: notarium_core::ids::SpaceId::from_bytes([1; 16]),
             digest: body_digest,
@@ -2759,6 +2760,7 @@ mod phase_tests {
 
     #[tokio::test]
     async fn early_cas_writer_failure_cancels_zero_ref_scanner_immediately() {
+        static CAPACITY: Semaphore = Semaphore::const_new(1);
         let target = destination();
         let path = target.clone();
         let ctx = backup_context();
@@ -2766,7 +2768,7 @@ mod phase_tests {
         let observed = scanner_observed_cancel.clone();
         let res = crate::maintenance::bounded(ctx, "backup", |ctx, deadline| async move {
             let cancel = ctx.budget.cancellation.clone();
-            let workers = BackupWorkers::reserve().unwrap();
+            let workers = BackupWorkers(Arc::new(CAPACITY.try_acquire().unwrap()));
             let writer = ArchiveWriter::open(&workers, &cancel, deadline, move |cancel| {
                 WorkDirectory::sibling(&path, &InstallationId::from_bytes([9; 16]), cancel)
             })
@@ -2823,6 +2825,9 @@ mod phase_tests {
 
     #[tokio::test]
     async fn pack_cas_stream_preserves_source_shutdown_cancel_and_aborts_on_writer_error() {
+        static SHUTDOWN_CAPACITY: Semaphore = Semaphore::const_new(1);
+        static ABORT_CAPACITY: Semaphore = Semaphore::const_new(1);
+
         // 1. Source shutdown returning Cancelled before sending bytes on a non-empty
         //    blob must surface Cancelled instead of synthetic InvalidDigest from write_cas.
         let target = destination();
@@ -2833,7 +2838,7 @@ mod phase_tests {
         let digest = ContentDigest::from_bytes(*blake3::hash(b"non-empty-blob").as_bytes());
         let shutdown_res = crate::maintenance::bounded(ctx, "backup", |ctx, deadline| async move {
             let cancel = ctx.budget.cancellation.clone();
-            let workers = BackupWorkers::reserve().unwrap();
+            let workers = BackupWorkers(Arc::new(SHUTDOWN_CAPACITY.try_acquire().unwrap()));
             let writer = ArchiveWriter::open(&workers, &cancel, deadline, move |cancel| {
                 WorkDirectory::sibling(&path, &InstallationId::from_bytes([10; 16]), cancel)
             })
@@ -2850,7 +2855,10 @@ mod phase_tests {
                             .map_err(|_| invalid(ValidationReason::InvalidState))
                     })
                 },
-                |_space, _digest, _raw| async move {
+                |_space, _digest, raw| async move {
+                    // Hold `raw` open until returning so `write_cas` does not race
+                    // ahead with an early EOF before the future runs.
+                    let _hold_raw = raw;
                     Err(codec::cancelled_not_committed(
                         "canonical_shutdown",
                         "runtime shutting down",
@@ -2867,20 +2875,28 @@ mod phase_tests {
         );
         fs::remove_dir_all(target.parent().unwrap()).unwrap();
 
-        // 2. When write_cas rejects an oversized blob after enqueue, an active
-        //    stream_blob future is aborted immediately via cas_tx.closed() and
-        //    BudgetExceeded is preserved.
+        // 2. When write_cas fails mid-blob (LimitedFile::max -> BudgetExceeded),
+        //    an active stalled stream_blob future is aborted immediately via
+        //    cas_tx.closed() and BudgetExceeded is preserved.
         let target = destination();
         let path = target.clone();
         let ctx = backup_context();
         let opts = BackupOptions {
-            max_archive_bytes: 4_096,
+            max_archive_bytes: 64 * 1024,
             ..Default::default()
         };
-        let oversized = crate::backup_format::raw_cas_limit(opts.max_archive_bytes) + 1;
+        let mut incompressible = vec![0_u8; 512 * 1024];
+        blake3::Hasher::new()
+            .update(b"pack-cas-abort-mid-blob")
+            .finalize_xof()
+            .fill(&mut incompressible);
+        let blob_bytes = Bytes::from(incompressible);
+        let blob_digest = ContentDigest::from_bytes(*blake3::hash(&blob_bytes).as_bytes());
+        let stream_entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let entered = stream_entered.clone();
         let aborted_res = crate::maintenance::bounded(ctx, "backup", |ctx, deadline| async move {
             let cancel = ctx.budget.cancellation.clone();
-            let workers = BackupWorkers::reserve().unwrap();
+            let workers = BackupWorkers(Arc::new(ABORT_CAPACITY.try_acquire().unwrap()));
             let writer = ArchiveWriter::open(&workers, &cancel, deadline, move |cancel| {
                 WorkDirectory::sibling(&path, &InstallationId::from_bytes([11; 16]), cancel)
             })
@@ -2894,12 +2910,22 @@ mod phase_tests {
                     opts,
                     move |_scan_cancel, references| {
                         workers.spawn(move || {
-                            let _ = references.blocking_send((space, digest, oversized));
+                            let _ = references.blocking_send((space, blob_digest, 512 * 1024));
                             Ok(())
                         })
                     },
-                    |_space, _digest, _raw| async move {
-                        std::future::pending::<Result<bool, PortError>>().await
+                    move |_space, _digest, raw| {
+                        let first = blob_bytes.slice(..256 * 1024);
+                        let second = blob_bytes.slice(256 * 1024..);
+                        let entered = entered.clone();
+                        async move {
+                            entered.store(true, std::sync::atomic::Ordering::Release);
+                            let _ = raw.send(first).await;
+                            let _ = raw.send(second).await;
+                            // Keep `raw` alive and stall as if waiting on a slow next part GET.
+                            let _hold_raw = raw;
+                            std::future::pending::<Result<bool, PortError>>().await
+                        }
                     },
                 ),
             )
@@ -2908,6 +2934,10 @@ mod phase_tests {
             writer.finish(res, &cancel, WorkDirectory::publish).await
         })
         .await;
+        assert!(
+            stream_entered.load(std::sync::atomic::Ordering::Acquire),
+            "stream_blob must be actively running before being aborted by cas_tx.closed()"
+        );
         assert_eq!(aborted_res, Err(invalid(ValidationReason::BudgetExceeded)));
         fs::remove_dir_all(target.parent().unwrap()).unwrap();
     }

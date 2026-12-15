@@ -560,38 +560,42 @@ pub(super) async fn validate_restore_cursor_tx(
 fn provisional_cleanup_queries(space_filter: &str) -> [String; 6] {
     const IS_PUB_GC: &str = "reason = 'gc' AND substr(retirement_id, 1, 4) = 'pub_'";
     const IS_R_PUB_GC: &str = "r.reason = 'gc' AND substr(r.retirement_id, 1, 4) = 'pub_'";
-    let pub_targets = format!(
-        "SELECT t.space_id, t.publication_id
-         FROM blob_retirement_targets t
-         JOIN blob_retirements r
-           ON r.space_id = t.space_id AND r.retirement_id = t.retirement_id
-         WHERE t.space_id {space_filter} AND {IS_R_PUB_GC}"
-    );
-    let non_pub_targets = format!(
-        "SELECT t.space_id, t.publication_id
-         FROM blob_retirement_targets t
-         JOIN blob_retirements r
-           ON r.space_id = t.space_id AND r.retirement_id = t.retirement_id
-         WHERE t.space_id {space_filter} AND NOT ({IS_R_PUB_GC})"
-    );
-    let pub_match = format!(
-        "(p.state = 'staging'
-          OR (p.state = 'retiring' AND (p.space_id, p.publication_id) IN ({pub_targets})))
-         AND (p.space_id, p.publication_id) NOT IN ({non_pub_targets})"
+    // Compute deletable provisional `(space_id, publication_id)` pairs via
+    // `(staging UNION pub_* retiring) EXCEPT non-pub_* targets` so both SQLite
+    // and PostgreSQL build the candidate set once with primary-key seeks and
+    // avoid quadratic `NOT IN` scans when many protected retirements exist.
+    let candidate_pubs = format!(
+        "SELECT p.space_id, p.publication_id
+         FROM blob_publications p
+         WHERE p.space_id {space_filter} AND p.state = 'staging'
+         UNION
+         SELECT p.space_id, p.publication_id
+         FROM blob_retirements r
+         JOIN blob_retirement_targets t
+           ON t.space_id = r.space_id AND t.retirement_id = r.retirement_id
+         JOIN blob_publications p
+           ON p.space_id = t.space_id AND p.publication_id = t.publication_id
+         WHERE r.space_id {space_filter}
+           AND {IS_R_PUB_GC}
+           AND p.state = 'retiring'
+         EXCEPT
+         SELECT t.space_id, t.publication_id
+         FROM blob_retirements r
+         JOIN blob_retirement_targets t
+           ON t.space_id = r.space_id AND t.retirement_id = r.retirement_id
+         WHERE r.space_id {space_filter}
+           AND NOT ({IS_R_PUB_GC})"
     );
     [
         format!(
             "DELETE FROM blob_parts
              WHERE space_id {space_filter}
-               AND (space_id, publication_id) IN (
-                   SELECT p.space_id, p.publication_id
-                   FROM blob_publications p
-                   WHERE p.space_id {space_filter} AND {pub_match}
-               )"
+               AND (space_id, publication_id) IN ({candidate_pubs})"
         ),
         format!(
-            "DELETE FROM blob_publications AS p
-             WHERE p.space_id {space_filter} AND {pub_match}"
+            "DELETE FROM blob_publications
+             WHERE space_id {space_filter}
+               AND (space_id, publication_id) IN ({candidate_pubs})"
         ),
         format!(
             "DELETE FROM blob_retirement_targets
@@ -821,21 +825,35 @@ pub(super) async fn load_restored_room_fences(
     fences: &RoomFenceTable,
 ) -> Result<(), PortError> {
     const PAGE_SIZE: i64 = 256;
-    const LOAD_FENCES: &str = "SELECT note_id, lease_epoch, room_state
+    const LOAD_FIRST_PAGE: &str = "SELECT note_id, lease_epoch, room_state
         FROM collab_sessions
-        WHERE space_id = $1 AND room_state <> 'closed' AND ($2 = '' OR note_id > $2)
+        WHERE space_id = $1 AND room_state <> 'closed'
+        ORDER BY note_id ASC
+        LIMIT $2";
+    const LOAD_NEXT_PAGE: &str = "SELECT note_id, lease_epoch, room_state
+        FROM collab_sessions
+        WHERE space_id = $1 AND room_state <> 'closed' AND note_id > $2
         ORDER BY note_id ASC
         LIMIT $3";
-    let mut after = String::new();
+    let mut after: Option<String> = None;
     loop {
-        let rows: Vec<(String, i64, String)> = on_backend!(tx, |conn| {
-            sqlx::query_as(LOAD_FENCES)
-                .bind(scope.space_id.as_str())
-                .bind(after.as_str())
-                .bind(PAGE_SIZE)
-                .fetch_all(&mut **conn)
-                .await
-        })
+        let rows: Vec<(String, i64, String)> = match &after {
+            None => on_backend!(tx, |conn| {
+                sqlx::query_as(LOAD_FIRST_PAGE)
+                    .bind(scope.space_id.as_str())
+                    .bind(PAGE_SIZE)
+                    .fetch_all(&mut **conn)
+                    .await
+            }),
+            Some(cursor) => on_backend!(tx, |conn| {
+                sqlx::query_as(LOAD_NEXT_PAGE)
+                    .bind(scope.space_id.as_str())
+                    .bind(cursor.as_str())
+                    .bind(PAGE_SIZE)
+                    .fetch_all(&mut **conn)
+                    .await
+            }),
+        }
         .map_err(|err| internal_not_committed("restore_load_room_fences", err.to_string()))?;
 
         let count = rows.len() as i64;
@@ -849,7 +867,7 @@ pub(super) async fn load_restored_room_fences(
                 .seed_persisted_room(scope, &note, epoch, state == "active")
                 .await?;
             fences.set_room_fenced(&scope.space_id, &note, state == "fenced");
-            after = note_raw;
+            after = Some(note_raw);
         }
         if count < PAGE_SIZE {
             break;
@@ -1036,8 +1054,9 @@ mod hold_sql_tests {
         .unwrap();
         assert_eq!(state, "retired");
 
-        // 2. Non-correlated cleanup scales sub-quadratically on 1,000 provisional
-        //    `retiring` publications in one space while keeping protected purge rows.
+        // 2. EXCEPT-based cleanup scales linearly on 1,000 provisional `retiring`
+        //    publications even when 500 of them are simultaneously protected by
+        //    non-`pub_*` purge/GC retirements (where composite `NOT IN` degrades to O(N^2)).
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
         db.execute_batch(crate::schema::SQLITE_BASELINE_DDL)
@@ -1061,13 +1080,15 @@ mod hold_sql_tests {
                  content_blake3,codec,physical_key,marker_verified,data_version_ids_json,
                  versions_deleted,target_completed)
              SELECT 's','pub_'||i,'pub_'||i,0,zeroblob(32),'local_zstd_v1','k'||i,0,NULL,0,0 FROM n;
+             WITH RECURSIVE p(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM p WHERE i<500)
              INSERT INTO blob_retirements(space_id,retirement_id,history_incarnation,owner_epoch,
                  reason,purge_id,status,created_at_ms,completed_at_ms)
-             VALUES('s','purge_keep',zeroblob(16),1,'purge','p1','pending',1,NULL);
+             SELECT 's','purge_keep_'||i,zeroblob(16),1,'purge','p'||i,'pending',1,NULL FROM p;
+             WITH RECURSIVE p(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM p WHERE i<500)
              INSERT INTO blob_retirement_targets(space_id,retirement_id,publication_id,part_index,
                  content_blake3,codec,physical_key,marker_verified,data_version_ids_json,
                  versions_deleted,target_completed)
-             VALUES('s','purge_keep','pub_1',0,zeroblob(32),'local_zstd_v1','k1',0,NULL,0,0);",
+             SELECT 's','purge_keep_'||i,'pub_'||i,0,zeroblob(32),'local_zstd_v1','k'||i,0,NULL,0,0 FROM p;",
         )
         .unwrap();
         let mut total_vm_steps = 0_i32;
@@ -1077,8 +1098,8 @@ mod hold_sql_tests {
             total_vm_steps += stmt.get_status(StatementStatus::VmStep);
         }
         assert!(
-            total_vm_steps < 2_000_000,
-            "provisional cleanup should avoid O(N^2) scans, took {total_vm_steps} VM steps"
+            total_vm_steps < 1_000_000,
+            "provisional cleanup should avoid O(N^2) scans with 500 protected rows, took {total_vm_steps} VM steps"
         );
         let remaining_pubs: i64 = db
             .query_row("SELECT COUNT(*) FROM blob_publications", [], |r| r.get(0))
@@ -1089,8 +1110,8 @@ mod hold_sql_tests {
         let remaining_rets: i64 = db
             .query_row("SELECT COUNT(*) FROM blob_retirements", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(remaining_pubs, 1);
-        assert_eq!(remaining_parts, 1);
-        assert_eq!(remaining_rets, 1);
+        assert_eq!(remaining_pubs, 500);
+        assert_eq!(remaining_parts, 500);
+        assert_eq!(remaining_rets, 500);
     }
 }

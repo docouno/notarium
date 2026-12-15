@@ -154,34 +154,52 @@ pub enum TargetValue<'a> {
 }
 
 trait AsTargetValue {
+    const PG_TYPE: &'static str;
+    const NOT_NULL: bool;
+
     fn target_value(&self) -> TargetValue<'_>;
 }
 
 impl AsTargetValue for i64 {
+    const PG_TYPE: &'static str = "bigint";
+    const NOT_NULL: bool = true;
+
     fn target_value(&self) -> TargetValue<'_> {
         TargetValue::Integer(*self)
     }
 }
 
 impl AsTargetValue for f64 {
+    const PG_TYPE: &'static str = "double precision";
+    const NOT_NULL: bool = true;
+
     fn target_value(&self) -> TargetValue<'_> {
         TargetValue::Real(*self)
     }
 }
 
 impl AsTargetValue for String {
+    const PG_TYPE: &'static str = "text";
+    const NOT_NULL: bool = true;
+
     fn target_value(&self) -> TargetValue<'_> {
         TargetValue::Text(self)
     }
 }
 
 impl AsTargetValue for Vec<u8> {
+    const PG_TYPE: &'static str = "bytea";
+    const NOT_NULL: bool = true;
+
     fn target_value(&self) -> TargetValue<'_> {
         TargetValue::Bytes(self)
     }
 }
 
 impl<T: AsTargetValue> AsTargetValue for Option<T> {
+    const PG_TYPE: &'static str = T::PG_TYPE;
+    const NOT_NULL: bool = false;
+
     fn target_value(&self) -> TargetValue<'_> {
         self.as_ref()
             .map_or(TargetValue::Null, AsTargetValue::target_value)
@@ -235,6 +253,18 @@ macro_rules! target_tables {
             pub fn name(self) -> &'static str {
                 match self {
                     $(Self::$variant => $table_str,)+
+                }
+            }
+
+            pub(crate) const fn pg_columns(self) -> &'static [(&'static str, &'static str, bool)] {
+                match self {
+                    $(Self::$variant => &[
+                        $((
+                            stringify!($col),
+                            <$col_ty as AsTargetValue>::PG_TYPE,
+                            <$col_ty as AsTargetValue>::NOT_NULL,
+                        ),)+
+                    ],)+
                 }
             }
 

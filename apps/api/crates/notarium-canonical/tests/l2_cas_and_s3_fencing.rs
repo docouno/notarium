@@ -222,9 +222,14 @@ impl S3Transport for AuditingFaultS3Transport {
                     .drop_next_cas_put_response
                     .swap(false, Ordering::SeqCst);
 
+            // Only strip unversioned PUT/GET headers used by upload confirmation
+            // and reconciliation; version-pinned retirement GETs (?versionId=...)
+            // must echo their requested versionId to verify the returned body.
+            let is_versioned_get = req.query.iter().any(|(key, _)| key == "versionId");
             let strip_version = is_cas_key
                 && ((req.method == Method::PUT && self.strip_put_version.load(Ordering::SeqCst))
                     || (req.method == Method::GET
+                        && !is_versioned_get
                         && self.strip_get_version.load(Ordering::SeqCst)));
             let list_versions = req.query.iter().any(|(key, _)| key == "versions");
             let mut resp = self.inner.send(req).await?;

@@ -740,33 +740,17 @@ pub(super) async fn stream_postgres_spool_v1(
                     }
                 }
             }
-            // Verify `projection_space_owners` primary key and all canonical non-PK
-            // indexes inside the same snapshot before emitting any spool bytes.
-            let owner_pk: Vec<String> = run_pg_query_bounded(
+            // Verify all primary keys (including `projection_space_owners`) and
+            // all canonical non-PK indexes inside the same snapshot before
+            // emitting any spool bytes.
+            let pk_rows = run_pg_query_bounded(
                 started,
                 budget,
                 cancellation,
-                sqlx::query_scalar(
-                    "SELECT a.attname::text
-                     FROM pg_catalog.pg_index i
-                     JOIN pg_catalog.pg_class c ON c.oid = i.indrelid
-                     JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-                     JOIN unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord) ON true
-                     JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum = k.attnum
-                     WHERE n.nspname = current_schema()
-                       AND c.relname = 'projection_space_owners'
-                       AND i.indisprimary
-                     ORDER BY k.ord ASC
-                     LIMIT 2",
-                )
-                .persistent(false)
-                .fetch_all(&mut *conn),
+                crate::schema::fetch_postgres_primary_keys(&mut *conn, None),
             )
             .await?;
-            let owner_pk_refs: Vec<&str> = owner_pk.iter().map(String::as_str).collect();
-            if owner_pk_refs.as_slice() != PROJECTION_SPACE_OWNERS_SPEC.primary_key {
-                return Err(DomainError::validation(ValidationReason::InvalidState).into());
-            }
+            crate::schema::check_postgres_primary_keys(&pk_rows)?;
             let idx_rows = run_pg_query_bounded(
                 started,
                 budget,

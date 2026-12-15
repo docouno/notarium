@@ -115,6 +115,18 @@ impl S3RawResponse {
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty() && s != "null")
     }
+
+    /// True when the response carries any S3 versioning header (`x-amz-delete-marker: true`
+    /// or any non-empty `x-amz-version-id`, including `"null"` on a suspended bucket).
+    pub fn has_versioning_headers(&self) -> bool {
+        self.headers
+            .get("x-amz-delete-marker")
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
+            || self
+                .headers
+                .get("x-amz-version-id")
+                .is_some_and(|v| !v.trim().is_empty())
+    }
 }
 
 /// Abstract S3 HTTP transport allowing deterministic fault-injection wrappers in L2/L5 suites
@@ -812,13 +824,7 @@ impl S3BlobStore {
             let resp = crate::blobs::run_blob_io_with_deadline(
                 budget,
                 deadline,
-                self.transport.send(S3RawRequest {
-                    method: Method::GET,
-                    key: Some(part.physical_key.clone()),
-                    query: Vec::new(),
-                    headers: Vec::new(),
-                    body: Bytes::new(),
-                }),
+                self.get_object(&part.physical_key, None),
             )
             .await?;
 
@@ -986,20 +992,25 @@ impl S3BlobStore {
 
         match self.bucket_mode {
             S3BucketMode::NeverVersioned => {
-                let marker_version = self
+                let marker_resp = self
                     .put_terminal_marker(&target.physical_key, marker)
                     .await?;
-                if marker_version.is_some() {
+                if marker_resp.has_versioning_headers() {
                     return Err(internal_not_committed(
                         "s3_bucket_mode_drift",
                         "versioned marker on a NeverVersioned bucket",
                     ));
                 }
-                // Verify origin GET returns the terminal marker (never data bytes or 404).
-                let head_bytes = self
-                    .get_object(&target.physical_key, None)
-                    .await?
-                    .into_object_bytes(&target.physical_key)?;
+                // Verify origin GET returns the unversioned terminal marker
+                // (never data bytes, 404, or versioned headers).
+                let head_resp = self.get_object(&target.physical_key, None).await?;
+                if head_resp.has_versioning_headers() {
+                    return Err(internal_not_committed(
+                        "s3_bucket_mode_drift",
+                        "versioned object header observed on a NeverVersioned bucket",
+                    ));
+                }
+                let head_bytes = head_resp.into_object_bytes(&target.physical_key)?;
                 if !marker.fences_same_part(&head_bytes)? {
                     return Err(unavailable_retryable(
                         "s3_marker_verify_failed",
@@ -1214,7 +1225,7 @@ impl S3BlobStore {
         &self,
         physical_key: &str,
         marker: &TerminalMarkerMeta,
-    ) -> Result<Option<String>, PortError> {
+    ) -> Result<S3RawResponse, PortError> {
         let resp = self
             .transport
             .send(S3RawRequest {
@@ -1236,7 +1247,7 @@ impl S3BlobStore {
                 Duration::from_millis(50),
             ));
         }
-        Ok(resp.version_id())
+        Ok(resp)
     }
 
     async fn get_object(
@@ -1256,17 +1267,31 @@ impl S3BlobStore {
             }
             query.push(("versionId".to_owned(), vid.to_owned()));
         }
-        self.request_bounded(
-            S3RawRequest {
-                method: Method::GET,
-                key: Some(physical_key.to_owned()),
-                query,
-                headers: Vec::new(),
-                body: Bytes::new(),
-            },
-            super::S3_MAX_COMPRESSED_PART_BYTES,
-        )
-        .await
+        let resp = self
+            .request_bounded(
+                S3RawRequest {
+                    method: Method::GET,
+                    key: Some(physical_key.to_owned()),
+                    query,
+                    headers: Vec::new(),
+                    body: Bytes::new(),
+                },
+                super::S3_MAX_COMPRESSED_PART_BYTES,
+            )
+            .await?;
+        if let Some(expected_vid) = version_id
+            && resp.status == 200
+            && resp.version_id().as_deref() != Some(expected_vid)
+        {
+            return Err(internal_not_committed(
+                "s3_version_id_mismatch",
+                format!(
+                    "S3 GetObject for '{physical_key}' requested versionId '{expected_vid}' but observed {:?}",
+                    resp.headers.get("x-amz-version-id")
+                ),
+            ));
+        }
+        Ok(resp)
     }
 
     async fn delete_exact_version(
@@ -1344,6 +1369,9 @@ impl S3BlobStore {
             }
 
             let page = parse_list_object_versions_xml(response_xml(&resp)?)?;
+            if page.prefix.as_deref() != Some(physical_key) {
+                return Err(invalid_s3_xml());
+            }
 
             for entry in page.entries {
                 if entry.key == physical_key {
@@ -2441,5 +2469,162 @@ mod tests {
             ),
             "unexpected error: {cap_err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn s3_cas_hardening_checks_version_headers_prefix_and_bounded_reads() {
+        #[derive(Debug)]
+        struct FixedReplyTransport {
+            reply: std::sync::Mutex<Option<S3RawResponse>>,
+            seen_limit: std::sync::atomic::AtomicUsize,
+        }
+
+        impl S3Transport for FixedReplyTransport {
+            fn send<'a>(
+                &'a self,
+                _req: S3RawRequest,
+            ) -> BoxFuture<'a, Result<S3RawResponse, PortError>> {
+                Box::pin(async { Ok(self.reply.lock().unwrap().take().unwrap()) })
+            }
+
+            fn send_bounded<'a>(
+                &'a self,
+                req: S3RawRequest,
+                limit: usize,
+            ) -> BoxFuture<'a, Result<S3RawResponse, PortError>> {
+                self.seen_limit
+                    .store(limit, std::sync::atomic::Ordering::Release);
+                Box::pin(async move {
+                    let response = self.send(req).await?;
+                    if (200..300).contains(&response.status) && response.body.len() > limit {
+                        return Err(
+                            DomainError::validation(ValidationReason::BudgetExceeded).into()
+                        );
+                    }
+                    Ok(response)
+                })
+            }
+        }
+
+        let make_store = |reply: S3RawResponse| {
+            let transport = Arc::new(FixedReplyTransport {
+                reply: std::sync::Mutex::new(Some(reply)),
+                seen_limit: std::sync::atomic::AtomicUsize::new(0),
+            });
+            let store = S3BlobStore {
+                config: S3Config {
+                    endpoint: "http://127.0.0.1:9000".into(),
+                    region: "us-east-1".into(),
+                    bucket: "unit-test".into(),
+                    application_prefix: String::new(),
+                    addressing: S3AddressingStyle::PathStyle,
+                    credentials: S3Credentials {
+                        access_key_id: "k".into(),
+                        secret_access_key: "s".into(),
+                        session_token: None,
+                    },
+                    custom_ca_pem: None,
+                    unix_socket: None,
+                    bucket_mode_policy: S3BucketModePolicy::DetectFromBucket,
+                    request_timeout: Duration::from_secs(5),
+                },
+                normalized_prefix: String::new(),
+                bucket_mode: S3BucketMode::Enabled,
+                transport: transport.clone(),
+            };
+            (store, transport)
+        };
+
+        // 1. `has_versioning_headers` catches `"null"`, real version IDs, and delete markers.
+        let mut null_headers = BTreeMap::new();
+        null_headers.insert("x-amz-version-id".to_owned(), "null".to_owned());
+        assert!(
+            S3RawResponse {
+                status: 200,
+                headers: null_headers,
+                body: Bytes::new(),
+            }
+            .has_versioning_headers()
+        );
+        let mut dm_headers = BTreeMap::new();
+        dm_headers.insert("x-amz-delete-marker".to_owned(), "true".to_owned());
+        assert!(
+            S3RawResponse {
+                status: 204,
+                headers: dm_headers,
+                body: Bytes::new(),
+            }
+            .has_versioning_headers()
+        );
+        assert!(
+            !S3RawResponse {
+                status: 200,
+                headers: BTreeMap::new(),
+                body: Bytes::new(),
+            }
+            .has_versioning_headers()
+        );
+
+        // 2. Version-specific `get_object` rejects missing or mismatched `x-amz-version-id`.
+        let mut wrong_vid = BTreeMap::new();
+        wrong_vid.insert("x-amz-version-id".to_owned(), "marker-v2".to_owned());
+        for headers in [wrong_vid, BTreeMap::new()] {
+            let (store, _) = make_store(S3RawResponse {
+                status: 200,
+                headers,
+                body: Bytes::from_static(b"payload"),
+            });
+            let err = store
+                .get_object("spaces/sp_1/cas-v1/pub_1/0", Some("data-v1"))
+                .await
+                .unwrap_err();
+            assert!(matches!(err, PortError::Internal(_)), "got {err:?}");
+        }
+
+        // 3. `list_exact_key_versions` rejects empty LIST with mismatched or missing `<Prefix>`.
+        for xml in [
+            "<ListVersionsResult><Prefix>other/key</Prefix><IsTruncated>false</IsTruncated></ListVersionsResult>",
+            "<ListVersionsResult><IsTruncated>false</IsTruncated></ListVersionsResult>",
+        ] {
+            let (store, _) = make_store(S3RawResponse {
+                status: 200,
+                headers: BTreeMap::new(),
+                body: Bytes::from(xml.as_bytes().to_vec()),
+            });
+            let err = store
+                .list_exact_key_versions("spaces/sp_1/cas-v1/pub_1/0")
+                .await
+                .unwrap_err();
+            assert!(matches!(err, PortError::Unavailable(_)), "got {err:?}");
+        }
+
+        // 4. `read_verified_chunked` uses `send_bounded` capped at `S3_MAX_COMPRESSED_PART_BYTES`.
+        let (store, transport) = make_store(S3RawResponse {
+            status: 200,
+            headers: BTreeMap::new(),
+            body: Bytes::from(vec![0u8; crate::blobs::S3_MAX_COMPRESSED_PART_BYTES + 1]),
+        });
+        let part = S3ManifestPart {
+            part_index: 0,
+            raw_size: 16,
+            compressed_size: 16,
+            part_blake3: ContentDigest::from_bytes([7; 32]),
+            physical_key: "spaces/sp_1/cas-v1/pub_1/0".into(),
+        };
+        let err = store
+            .read_verified_chunked(ContentDigest::from_bytes([8; 32]), 16, &[part])
+            .await
+            .unwrap_err();
+        assert_eq!(
+            transport
+                .seen_limit
+                .load(std::sync::atomic::Ordering::Acquire),
+            crate::blobs::S3_MAX_COMPRESSED_PART_BYTES
+        );
+        assert!(matches!(
+            err,
+            PortError::Domain(DomainError::ValidationFailed { diagnostic })
+                if diagnostic.reason == ValidationReason::BudgetExceeded
+        ));
     }
 }

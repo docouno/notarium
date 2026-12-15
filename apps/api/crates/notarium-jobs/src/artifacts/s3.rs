@@ -70,16 +70,7 @@ pub(super) async fn delete_segment(
     .await?;
     match result.status {
         200 | 204 | 404 => {
-            if version.is_none()
-                && (result
-                    .headers
-                    .get("x-amz-delete-marker")
-                    .is_some_and(|value| value.trim().eq_ignore_ascii_case("true"))
-                    || result
-                        .headers
-                        .get("x-amz-version-id")
-                        .is_some_and(|value| !value.trim().is_empty()))
-            {
+            if version.is_none() && result.has_versioning_headers() {
                 return Err(codec::internal_not_committed(
                     "s3_bucket_mode_drift",
                     "unversioned S3 delete returned versioning headers",
@@ -274,6 +265,8 @@ mod tests {
     #[derive(Debug)]
     struct ScriptedS3 {
         exchanges: Mutex<VecDeque<Exchange>>,
+        versioning_replies: Mutex<VecDeque<&'static [u8]>>,
+        default_versioning: &'static [u8],
         pinned_reads: Mutex<Vec<String>>,
         cancel_during_mode_read: Mutex<Option<Cancellation>>,
     }
@@ -284,17 +277,19 @@ mod tests {
             req: S3RawRequest,
         ) -> Pin<Box<dyn Future<Output = Result<S3RawResponse, PortError>> + Send + 'a>> {
             Box::pin(async move {
-                if req.key.is_none() && req.query[0].0 == "versioning" {
+                if req.key.is_none() && req.query.first().is_some_and(|(k, _)| k == "versioning") {
                     let cancel = self.cancel_during_mode_read.lock().unwrap().take();
                     if let Some(cancel) = cancel {
                         cancel.cancel();
                         return std::future::pending().await;
                     }
-                    return Ok(response(
-                        200,
-                        None,
-                        b"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>",
-                    ));
+                    let body = self
+                        .versioning_replies
+                        .lock()
+                        .unwrap()
+                        .pop_front()
+                        .unwrap_or(self.default_versioning);
+                    return Ok(response(200, None, body));
                 }
                 let (method, version, reply) = self.exchanges.lock().unwrap().pop_front().unwrap();
                 assert_eq!(req.method, method);
@@ -335,7 +330,11 @@ mod tests {
         }
     }
 
-    async fn enabled_store(
+    async fn scripted_store(
+        policy: S3BucketModePolicy,
+        probe_version: Option<&'static str>,
+        default_versioning: &'static [u8],
+        versioning_replies: impl IntoIterator<Item = &'static [u8]>,
         script: impl IntoIterator<Item = Exchange>,
     ) -> (S3BlobStore, Arc<ScriptedS3>) {
         let config = S3Config {
@@ -351,22 +350,24 @@ mod tests {
             },
             custom_ca_pem: None,
             unix_socket: None,
-            bucket_mode_policy: S3BucketModePolicy::RequireEnabled,
+            bucket_mode_policy: policy,
             request_timeout: Duration::from_secs(5),
         };
         let mut steps = VecDeque::from([
-            (Method::PUT, None, response(200, Some("probe"), b"")),
+            (Method::PUT, None, response(200, probe_version, b"")),
             (Method::PUT, None, response(412, None, b"")),
             (
                 Method::GET,
                 None,
-                response(200, Some("probe"), b"notarium-s3-conformance-probe-v1-a"),
+                response(200, probe_version, b"notarium-s3-conformance-probe-v1-a"),
             ),
-            (Method::DELETE, Some("probe"), response(204, None, b"")),
+            (Method::DELETE, probe_version, response(204, None, b"")),
         ]);
         steps.extend(script);
         let transport = Arc::new(ScriptedS3 {
             exchanges: Mutex::new(steps),
+            versioning_replies: Mutex::new(versioning_replies.into_iter().collect()),
+            default_versioning,
             pinned_reads: Mutex::default(),
             cancel_during_mode_read: Mutex::new(None),
         });
@@ -374,6 +375,19 @@ mod tests {
             .await
             .unwrap();
         (store, transport)
+    }
+
+    async fn enabled_store(
+        script: impl IntoIterator<Item = Exchange>,
+    ) -> (S3BlobStore, Arc<ScriptedS3>) {
+        scripted_store(
+            S3BucketModePolicy::RequireEnabled,
+            Some("probe"),
+            b"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>",
+            [],
+            script,
+        )
+        .await
     }
 
     fn cloud_export(remote: S3BlobStore) -> (DataRoot, ArchiveStorage, ArchiveObject) {
@@ -494,6 +508,7 @@ mod tests {
                     200,
                     None,
                     b"<ListVersionsResult>\
+                        <Prefix>R&amp;D Lab/archives/key</Prefix>\
                         <IsTruncated>false</IsTruncated>\
                         <Version><Key>R&amp;D Lab/archives/key</Key><VersionId>d1</VersionId><IsLatest>true</IsLatest></Version>\
                         <DeleteMarker><Key>R&amp;D Lab/archives/key</Key><VersionId>dm1</VersionId><IsLatest>false</IsLatest></DeleteMarker>\
@@ -524,6 +539,7 @@ mod tests {
                 200,
                 None,
                 b"<ListVersionsResult>\
+                    <Prefix>R&amp;D Lab/archives/key</Prefix>\
                     <IsTruncated>false</IsTruncated>\
                     <Version><Key>R&amp;D Lab/archives/key</Key><VersionId>null</VersionId><IsLatest>true</IsLatest></Version>\
                   </ListVersionsResult>",
@@ -598,123 +614,64 @@ mod tests {
     async fn unversioned_retire_rejects_delete_marker_headers_and_mid_delete_mode_drift() {
         use std::collections::BTreeMap;
 
-        #[derive(Debug)]
-        struct DriftingNeverVersionedS3 {
-            versioning_replies: Mutex<VecDeque<&'static [u8]>>,
-            exchanges: Mutex<VecDeque<Exchange>>,
-        }
+        const NEVER_VERSIONED: &[u8] = b"<VersioningConfiguration/>";
+        const ENABLED: &[u8] =
+            b"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>";
 
-        impl S3Transport for DriftingNeverVersionedS3 {
-            fn send<'a>(
-                &'a self,
-                req: S3RawRequest,
-            ) -> Pin<Box<dyn Future<Output = Result<S3RawResponse, PortError>> + Send + 'a>>
-            {
-                Box::pin(async move {
-                    if req.key.is_none()
-                        && req.query.first().is_some_and(|(k, _)| k == "versioning")
-                    {
-                        let body = self
-                            .versioning_replies
-                            .lock()
-                            .unwrap()
-                            .pop_front()
-                            .unwrap_or(b"<VersioningConfiguration/>");
-                        return Ok(response(200, None, body));
-                    }
-                    let (method, version, reply) =
-                        self.exchanges.lock().unwrap().pop_front().unwrap();
-                    assert_eq!(req.method, method);
-                    assert_eq!(
-                        req.query,
-                        version
-                            .map(|id| ("versionId".to_owned(), id.to_owned()))
-                            .into_iter()
-                            .collect::<Vec<_>>()
-                    );
-                    Ok(reply)
-                })
-            }
-        }
-
-        let open_never_versioned = |versioning_replies: Vec<&'static [u8]>,
-                                    script: Vec<Exchange>| async move {
-            let config = S3Config {
-                endpoint: "http://localhost".into(),
-                region: "test".into(),
-                bucket: "archive".into(),
-                application_prefix: "R&D Lab".into(),
-                addressing: S3AddressingStyle::PathStyle,
-                credentials: S3Credentials {
-                    access_key_id: "key".into(),
-                    secret_access_key: "secret".into(),
-                    session_token: None,
-                },
-                custom_ca_pem: None,
-                unix_socket: None,
-                bucket_mode_policy: S3BucketModePolicy::DetectFromBucket,
-                request_timeout: Duration::from_secs(5),
-            };
-            let mut steps = VecDeque::from([
-                (Method::PUT, None, response(200, None, b"")),
-                (Method::PUT, None, response(412, None, b"")),
-                (
-                    Method::GET,
-                    None,
-                    response(200, None, b"notarium-s3-conformance-probe-v1-a"),
-                ),
-                (Method::DELETE, None, response(204, None, b"")),
-            ]);
-            steps.extend(script);
-            let mut mode_replies = VecDeque::from([b"<VersioningConfiguration/>".as_slice()]);
-            mode_replies.extend(versioning_replies);
-            let transport = Arc::new(DriftingNeverVersionedS3 {
-                versioning_replies: Mutex::new(mode_replies),
-                exchanges: Mutex::new(steps),
-            });
-            let store = S3BlobStore::open(config, Some(transport.clone()))
-                .await
-                .unwrap();
-            (store, transport)
-        };
-
-        // 1. DeleteObject returning x-amz-delete-marker / x-amz-version-id on an
-        //    unversioned DELETE must fail so SQL cleanup is never confirmed.
-        let mut marker_headers = BTreeMap::new();
-        marker_headers.insert("x-amz-delete-marker".to_owned(), "true".to_owned());
-        marker_headers.insert("x-amz-version-id".to_owned(), "dm-1".to_owned());
-        let (remote, transport) = open_never_versioned(
-            vec![b"<VersioningConfiguration/>"],
-            vec![(
-                Method::DELETE,
-                None,
-                S3RawResponse {
-                    status: 204,
-                    headers: marker_headers,
-                    body: Bytes::new(),
-                },
-            )],
-        )
-        .await;
-        let (root, storage, mut object) = cloud_export(remote);
-        object.segments[0].version = None;
         let cancel = Cancellation::default();
-        let err = storage.retire_export(&object, &cancel).await.unwrap_err();
-        assert!(matches!(err, PortError::Internal(_)), "got {err:?}");
-        assert!(transport.exchanges.lock().unwrap().is_empty());
-        drop(storage);
-        fs::remove_dir_all(root.root()).unwrap();
+
+        // 1. Test each versioning header independently (`x-amz-delete-marker: true`,
+        //    `x-amz-version-id: dm-1`, `x-amz-version-id: null`) so removing either
+        //    guard branch fails the test.
+        for (header, value) in [
+            ("x-amz-delete-marker", "true"),
+            ("x-amz-version-id", "dm-1"),
+            ("x-amz-version-id", "null"),
+        ] {
+            let mut headers = BTreeMap::new();
+            headers.insert(header.to_owned(), value.to_owned());
+            let (remote, transport) = scripted_store(
+                S3BucketModePolicy::DetectFromBucket,
+                None,
+                NEVER_VERSIONED,
+                [NEVER_VERSIONED, NEVER_VERSIONED],
+                [(
+                    Method::DELETE,
+                    None,
+                    S3RawResponse {
+                        status: 204,
+                        headers,
+                        body: Bytes::new(),
+                    },
+                )],
+            )
+            .await;
+            let (root, storage, mut object) = cloud_export(remote);
+            object.segments[0].version = None;
+            let err = storage.retire_export(&object, &cancel).await.unwrap_err();
+            assert!(
+                matches!(err, PortError::Internal(_)),
+                "expected mode drift error for {header}={value}, got {err:?}"
+            );
+            assert!(transport.exchanges.lock().unwrap().is_empty());
+            drop(storage);
+            fs::remove_dir_all(root.root()).unwrap();
+        }
 
         // 2. Even if DELETE omits versioning headers, enabling versioning between
         //    the initial check and cleanup confirmation must be caught on post-check.
-        let (remote, transport) = open_never_versioned(
-            vec![
-                b"<VersioningConfiguration/>",
-                b"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>",
-                b"<VersioningConfiguration/>",
-                b"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>",
+        let (remote, transport) = scripted_store(
+            S3BucketModePolicy::DetectFromBucket,
+            None,
+            NEVER_VERSIONED,
+            [
+                NEVER_VERSIONED, // open()
+                NEVER_VERSIONED, // retire_export pre-check
+                ENABLED,         // retire_export post-check
+                NEVER_VERSIONED, // retire_abandoned pre-check
+                ENABLED,         // retire_abandoned post-check
             ],
-            vec![
+            [
                 (Method::DELETE, None, response(204, None, b"")),
                 (Method::DELETE, None, response(204, None, b"")),
             ],

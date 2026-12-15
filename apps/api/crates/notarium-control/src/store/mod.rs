@@ -177,132 +177,16 @@ pub async fn postgres_migrations_applied(conn: &mut sqlx::PgConnection) -> Resul
         .is_none())
 }
 
-const POSTGRES_CONTROL_DDL: &str = include_str!("../../migrations/postgres/0001_control.sql");
-
-type ControlColumnSpec = (&'static str, &'static str, bool);
-
-fn expected_postgres_control_schema()
--> &'static std::collections::BTreeMap<&'static str, Vec<ControlColumnSpec>> {
-    static SCHEMA: std::sync::LazyLock<
-        std::collections::BTreeMap<&'static str, Vec<ControlColumnSpec>>,
-    > = std::sync::LazyLock::new(|| {
-        let mut tables = std::collections::BTreeMap::new();
-        let mut rest = POSTGRES_CONTROL_DDL;
-        while let Some(pos) = rest.find("CREATE TABLE v1_control.") {
-            let after_prefix = &rest[pos + "CREATE TABLE v1_control.".len()..];
-            let Some(open) = after_prefix.find('(') else {
-                break;
-            };
-            let table_name = after_prefix[..open].trim();
-            let body_start = &after_prefix[open + 1..];
-            let mut depth = 1usize;
-            let mut in_quote = false;
-            let mut body_end = 0usize;
-            let bytes = body_start.as_bytes();
-            let mut i = 0;
-            while i < bytes.len() && depth > 0 {
-                match bytes[i] {
-                    b'\'' => {
-                        if in_quote && bytes.get(i + 1) == Some(&b'\'') {
-                            i += 2;
-                            continue;
-                        }
-                        in_quote = !in_quote;
-                    }
-                    b'(' if !in_quote => depth += 1,
-                    b')' if !in_quote => {
-                        depth -= 1;
-                        if depth == 0 {
-                            body_end = i;
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-                i += 1;
-            }
-            let body = &body_start[..body_end];
-            // Split body by top-level commas outside parens/quotes.
-            let mut cols = Vec::new();
-            let mut item_start = 0usize;
-            let mut d = 0usize;
-            let mut q = false;
-            let bbytes = body.as_bytes();
-            let mut j = 0;
-            while j <= bbytes.len() {
-                let at_end = j == bbytes.len();
-                let split = if at_end {
-                    true
-                } else {
-                    match bbytes[j] {
-                        b'\'' => {
-                            if q && bbytes.get(j + 1) == Some(&b'\'') {
-                                j += 2;
-                                continue;
-                            }
-                            q = !q;
-                            false
-                        }
-                        b'(' if !q => {
-                            d += 1;
-                            false
-                        }
-                        b')' if !q => {
-                            d = d.saturating_sub(1);
-                            false
-                        }
-                        b',' if !q && d == 0 => true,
-                        _ => false,
-                    }
-                };
-                if split {
-                    let clause = body[item_start..j].trim();
-                    if !clause.is_empty() {
-                        let mut words = clause.split_ascii_whitespace();
-                        if let (Some(col_name), Some(ty_word)) = (words.next(), words.next())
-                            && !matches!(
-                                col_name,
-                                "PRIMARY" | "UNIQUE" | "FOREIGN" | "CHECK" | "CONSTRAINT"
-                            )
-                        {
-                            let pg_type = match ty_word {
-                                "BIGINT" => "bigint",
-                                "TEXT" => "text",
-                                "BYTEA" => "bytea",
-                                "DOUBLE" => {
-                                    assert_eq!(words.next(), Some("PRECISION"));
-                                    "double precision"
-                                }
-                                other => panic!(
-                                    "unexpected Control PG column type {other} in {table_name}.{col_name}"
-                                ),
-                            };
-                            // Check for `NOT NULL` outside CHECK(...) expressions.
-                            let before_check = clause.split("CHECK").next().unwrap_or(clause);
-                            let not_null = before_check.contains("NOT NULL");
-                            cols.push((col_name, pg_type, not_null));
-                        }
-                    }
-                    item_start = j + 1;
-                }
-                j += 1;
-            }
-            let prev = tables.insert(table_name, cols);
-            assert!(prev.is_none(), "duplicate Control PG table {table_name}");
-            rest = &body_start[body_end..];
-        }
-        tables
-    });
-    &SCHEMA
-}
-
 /// Verify that every Control target table in `v1_control` is a logged heap table
-/// and matches the baseline PostgreSQL column names, types, and nullability.
+/// and matches the compile-time `TargetTable` column names, PostgreSQL types,
+/// and nullability.
 pub async fn postgres_control_tables_permanent(
     conn: &mut sqlx::PgConnection,
 ) -> Result<bool, PortError> {
-    let expected = expected_postgres_control_schema();
-    let expected_cols: usize = expected.values().map(Vec::len).sum();
+    let expected_cols: usize = TargetTable::ALL
+        .iter()
+        .map(|table| table.pg_columns().len())
+        .sum();
     type ControlColRow = (String, bool, Option<String>, Option<String>, Option<bool>);
     let rows: Vec<ControlColRow> = sqlx::query_as(
         "SELECT c.relname::text,
@@ -317,7 +201,7 @@ pub async fn postgres_control_tables_permanent(
          WHERE n.nspname = 'v1_control'
            AND c.relname <> '_sqlx_migrations'
            AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
-         ORDER BY c.relname, a.attnum
+         ORDER BY c.relname, a.attname
          LIMIT $1",
     )
     .bind((expected_cols + 1) as i64)
@@ -328,26 +212,34 @@ pub async fn postgres_control_tables_permanent(
     if rows.len() > expected_cols {
         return Ok(false);
     }
-    let mut observed: std::collections::BTreeMap<&str, Vec<(&str, &str, bool)>> =
-        std::collections::BTreeMap::new();
+    let mut observed: std::collections::BTreeMap<
+        &str,
+        std::collections::BTreeMap<&str, (&str, bool)>,
+    > = std::collections::BTreeMap::new();
     for (relname, permanent, col_name, col_type, not_null) in &rows {
         if !*permanent {
             return Ok(false);
         }
         let cols = observed.entry(relname.as_str()).or_default();
         if let (Some(name), Some(ty), Some(nn)) = (col_name, col_type, not_null) {
-            cols.push((name.as_str(), ty.as_str(), *nn));
+            cols.insert(name.as_str(), (ty.as_str(), *nn));
         }
     }
-    if observed.len() != expected.len() {
+    if observed.len() != TargetTable::ALL.len() {
         return Ok(false);
     }
-    for (table, exp_cols) in expected {
-        let Some(obs_cols) = observed.get(table) else {
+    for &table in TargetTable::ALL {
+        let Some(obs_cols) = observed.get(table.name()) else {
             return Ok(false);
         };
-        if obs_cols != exp_cols {
+        let exp_cols = table.pg_columns();
+        if obs_cols.len() != exp_cols.len() {
             return Ok(false);
+        }
+        for &(col_name, pg_type, not_null) in exp_cols {
+            if obs_cols.get(col_name) != Some(&(pg_type, not_null)) {
+                return Ok(false);
+            }
         }
     }
     Ok(true)
@@ -1585,21 +1477,15 @@ async fn close_pg_pool(pool: &PgPool, bounded: bool) {
 #[cfg(test)]
 mod schema_tests {
     use super::*;
-    use std::collections::BTreeSet;
 
     #[test]
-    fn parsed_postgres_control_schema_matches_target_tables() {
-        let schema = expected_postgres_control_schema();
-        let parsed: BTreeSet<&str> = schema.keys().copied().collect();
-        let expected: BTreeSet<&str> = TargetTable::ALL.iter().map(|t| t.name()).collect();
-        assert_eq!(parsed, expected);
+    fn target_tables_expose_expected_postgres_column_specs() {
         assert!(
-            schema
-                .get("secret_keyring")
-                .unwrap()
+            TargetTable::SecretKeyring
+                .pg_columns()
                 .contains(&("created_at", "bigint", true))
         );
-        assert!(schema.get("agent_retrievals").unwrap().contains(&(
+        assert!(TargetTable::AgentRetrievals.pg_columns().contains(&(
             "top_score",
             "double precision",
             false

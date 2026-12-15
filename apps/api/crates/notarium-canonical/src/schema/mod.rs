@@ -693,7 +693,7 @@ pub async fn verify_postgres_catalog(
 
     let observed_tables: BTreeSet<&str> = tables.iter().map(|(name, _)| name.as_str()).collect();
     let mut expected_tables = expected_table_names();
-    expected_tables.insert("projection_space_owners");
+    expected_tables.insert(PROJECTION_SPACE_OWNERS_SPEC.name);
     if observed_tables != expected_tables {
         return Err(DomainError::validation(ValidationReason::InvalidState).into());
     }
@@ -737,32 +737,18 @@ pub async fn verify_postgres_catalog(
                 return Err(DomainError::validation(ValidationReason::InvalidState).into());
             }
         }
-
-        let pk_cols: Vec<String> = sqlx::query_scalar(
-            "SELECT a.attname
-             FROM pg_index i
-             JOIN pg_class c ON c.oid = i.indrelid
-             JOIN pg_namespace n ON n.oid = c.relnamespace
-             JOIN unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord) ON true
-             JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = k.attnum
-             WHERE n.nspname = $1 AND c.relname = $2 AND i.indisprimary
-             ORDER BY k.ord ASC",
-        )
-        .bind(schema_name)
-        .bind(spec.name)
-        .fetch_all(&mut *conn)
-        .await
-        .map_err(|err| internal_not_committed("pg_table_pk", err.to_string()))?;
-
-        let observed_pk: Vec<&str> = pk_cols.iter().map(String::as_str).collect();
-        if observed_pk.as_slice() != spec.primary_key {
-            return Err(DomainError::validation(ValidationReason::InvalidState).into());
-        }
     }
 
-    // Verify all explicit non-PK indexes match the PostgreSQL baseline DDL
-    // (table, uniqueness, validity, btree method, key/include columns, and predicate).
-    verify_postgres_indexes(conn, Some(schema_name)).await?;
+    // Verify primary keys (key columns only, valid & ready, no INCLUDE) and
+    // all explicit non-PK indexes in two bounded catalog queries.
+    let pk_rows = fetch_postgres_primary_keys(conn, Some(schema_name))
+        .await
+        .map_err(|err| internal_not_committed("pg_table_pk", err.to_string()))?;
+    check_postgres_primary_keys(&pk_rows)?;
+    let idx_rows = fetch_postgres_indexes(conn, Some(schema_name))
+        .await
+        .map_err(|err| internal_not_committed("pg_catalog_indexes", err.to_string()))?;
+    check_postgres_indexes(&idx_rows)?;
 
     // Verify HOT-friendly fillfactor settings on spaces and note_heads.
     for (relname, expected_opt) in [("spaces", "fillfactor=70"), ("note_heads", "fillfactor=80")] {
@@ -1051,22 +1037,21 @@ fn normalize_pg_indexdef(raw: &str, quoted_schema: Option<&str>) -> String {
                 i += 1;
             }
             b':' if bytes.get(i + 1) == Some(&b':') => {
-                // Skip PostgreSQL type casts (`::text`, `::character varying`, etc.).
-                i += 2;
-                while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                    i += 1;
-                }
-                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                    i += 1;
-                }
-                let rest = raw[i..].trim_start();
-                if rest.starts_with("varying")
-                    && !rest
+                // PostgreSQL's `pg_get_indexdef` annotates single-quoted string
+                // literals with `::text`. Skip only that exact literal cast so any
+                // explicit type cast on a column or expression causes a mismatch.
+                let after_cast = raw[i + 2..].trim_start();
+                let literal_text_cast = matches!(tokens.last(), Some(Tok::Quote(q)) if q.starts_with('\''))
+                    && after_cast.starts_with("text")
+                    && !after_cast
                         .as_bytes()
-                        .get(7)
-                        .is_some_and(u8::is_ascii_alphanumeric)
-                {
-                    i = raw.len() - rest.len() + 7;
+                        .get(4)
+                        .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'[');
+                if literal_text_cast {
+                    i = raw.len() - after_cast.len() + 4;
+                } else {
+                    tokens.push(Tok::Op("::".to_owned()));
+                    i += 2;
                 }
             }
             b'<' | b'>' | b'=' | b'!' | b'|' | b'~' => {
@@ -1088,9 +1073,13 @@ fn normalize_pg_indexdef(raw: &str, quoted_schema: Option<&str>) -> String {
             }
             _ => {
                 let start = i;
-                i += 1;
-                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                    i += 1;
+                let ch = raw[i..].chars().next().expect("valid utf-8 boundary");
+                i += ch.len_utf8();
+                if ch.is_ascii_alphanumeric() || ch == '_' {
+                    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_')
+                    {
+                        i += 1;
+                    }
                 }
                 tokens.push(Tok::Word(raw[start..i].to_ascii_lowercase()));
             }
@@ -1103,7 +1092,6 @@ fn normalize_pg_indexdef(raw: &str, quoted_schema: Option<&str>) -> String {
     //    - `USING btree`
     //    - default `ASC` sort direction
     //    - `= ANY (ARRAY[...])` -> `IN (...)`
-    let schema_lower = quoted_schema.map(str::to_ascii_lowercase);
     let mut cleaned: Vec<Tok> = Vec::with_capacity(tokens.len());
     let mut k = 0;
     while k < tokens.len() {
@@ -1126,13 +1114,13 @@ fn normalize_pg_indexdef(raw: &str, quoted_schema: Option<&str>) -> String {
             k += 1;
             continue;
         }
-        if let Some(ref qs) = schema_lower
+        if let Some(qs) = quoted_schema
             && matches!(cleaned.last(), Some(Tok::Word(w)) if w == "on")
             && matches!(tokens.get(k + 1), Some(Tok::Op(op)) if op == ".")
         {
             let matches_schema = match &tokens[k] {
-                Tok::Word(w) => w == qs,
-                Tok::Quote(q) => q.eq_ignore_ascii_case(qs),
+                Tok::Word(w) => w.as_str() == qs,
+                Tok::Quote(q) => q.as_str() == qs,
                 _ => false,
             };
             if matches_schema {
@@ -1223,8 +1211,9 @@ fn normalize_pg_indexdef(raw: &str, quoted_schema: Option<&str>) -> String {
                 }
                 found
             };
+            let is_single_ident = inner.len() == 1 && matches!(inner[0], Tok::Word(_));
             let keep =
-                (prev_is_call_or_list && !prev_is_where) || (has_top_bool && !is_full_where_wrap);
+                prev_is_call_or_list || is_single_ident || (has_top_bool && !is_full_where_wrap);
             if keep {
                 out.push(Tok::LParen);
                 out.extend(inner);
@@ -1322,17 +1311,67 @@ pub(crate) fn check_postgres_indexes(rows: &[PgIndexRow]) -> Result<(), PortErro
     Ok(())
 }
 
-/// Verify all explicit non-PK PostgreSQL indexes in one bounded `pg_catalog`
-/// query so both `verify_postgres_catalog` and live backup spools enforce
-/// identical table binding, uniqueness, validity, key/include columns, and predicates.
-pub(crate) async fn verify_postgres_indexes(
+/// Fetch all primary key columns across `CANONICAL_TABLES` and
+/// `projection_space_owners` in one bounded `pg_catalog` query, requiring
+/// valid, ready PK indexes without `INCLUDE` columns (`indnkeyatts = indnatts`).
+pub(crate) async fn fetch_postgres_primary_keys(
     conn: &mut PgConnection,
     schema_name: Option<&str>,
-) -> Result<(), PortError> {
-    let rows = fetch_postgres_indexes(conn, schema_name)
-        .await
-        .map_err(|err| internal_not_committed("pg_catalog_indexes", err.to_string()))?;
-    check_postgres_indexes(&rows)
+) -> Result<Vec<(String, String)>, sqlx::Error> {
+    let expected_pk_cols: usize = CANONICAL_TABLES
+        .iter()
+        .chain(std::iter::once(&PROJECTION_SPACE_OWNERS_SPEC))
+        .map(|table| table.primary_key.len())
+        .sum();
+    sqlx::query_as(
+        "SELECT c.relname::text, a.attname::text
+         FROM pg_catalog.pg_index i
+         JOIN pg_catalog.pg_class c ON c.oid = i.indrelid
+         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+         JOIN unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord) ON true
+         JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum = k.attnum
+         WHERE n.nspname = COALESCE($1, current_schema())
+           AND i.indisprimary
+           AND i.indisvalid
+           AND i.indisready
+           AND i.indnkeyatts = i.indnatts
+         ORDER BY c.relname, k.ord ASC
+         LIMIT $2",
+    )
+    .bind(schema_name)
+    .bind((expected_pk_cols + 1) as i64)
+    .persistent(false)
+    .fetch_all(&mut *conn)
+    .await
+}
+
+/// Validate fetched PostgreSQL primary key columns against `CANONICAL_TABLES`
+/// and `PROJECTION_SPACE_OWNERS_SPEC`.
+pub(crate) fn check_postgres_primary_keys(rows: &[(String, String)]) -> Result<(), PortError> {
+    let expected_pk_cols: usize = CANONICAL_TABLES
+        .iter()
+        .chain(std::iter::once(&PROJECTION_SPACE_OWNERS_SPEC))
+        .map(|table| table.primary_key.len())
+        .sum();
+    if rows.len() != expected_pk_cols {
+        return Err(DomainError::validation(ValidationReason::InvalidState).into());
+    }
+    let mut observed: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for (table, col) in rows {
+        observed
+            .entry(table.as_str())
+            .or_default()
+            .push(col.as_str());
+    }
+    for spec in CANONICAL_TABLES
+        .iter()
+        .chain(std::iter::once(&PROJECTION_SPACE_OWNERS_SPEC))
+    {
+        if observed.get(spec.name).map(Vec::as_slice) != Some(spec.primary_key) {
+            return Err(DomainError::validation(ValidationReason::InvalidState).into());
+        }
+    }
+    Ok(())
 }
 
 fn expected_postgres_trigger_functions() -> BTreeMap<&'static str, String> {
@@ -1402,5 +1441,58 @@ mod tests {
             .count();
         assert_eq!(functions, 4);
         assert_eq!(triggers, 8);
+    }
+
+    #[test]
+    fn normalize_pg_indexdef_preserves_expression_casts_wrappers_and_utf8() {
+        let expected = expected_postgres_indexes();
+        let slug_exp = &expected["uq_spaces_slug_fold"].normalized_def;
+        assert_eq!(
+            normalize_pg_indexdef(
+                "CREATE UNIQUE INDEX uq_spaces_slug_fold ON v1_canonical.spaces USING btree (slug_fold)",
+                Some("v1_canonical"),
+            ),
+            *slug_exp
+        );
+        // Unquoted non-ASCII UTF-8 identifiers must not panic and must fail comparison.
+        assert_ne!(
+            normalize_pg_indexdef(
+                "CREATE UNIQUE INDEX uq_spaces_slug_fold ON v1_canonical.spaces USING btree (café(slug_fold))",
+                Some("v1_canonical"),
+            ),
+            *slug_exp
+        );
+        // Explicit casts on columns and expression wrappers `((col))` must fail comparison.
+        assert_ne!(
+            normalize_pg_indexdef(
+                "CREATE UNIQUE INDEX uq_spaces_slug_fold ON v1_canonical.spaces USING btree (((slug_fold)::name))",
+                Some("v1_canonical"),
+            ),
+            *slug_exp
+        );
+        assert_ne!(
+            normalize_pg_indexdef(
+                "CREATE UNIQUE INDEX uq_spaces_slug_fold ON v1_canonical.spaces USING btree ((slug_fold))",
+                Some("v1_canonical"),
+            ),
+            *slug_exp
+        );
+        // Predicate casts on columns must fail comparison while literal `'...'::text` matches.
+        let root_exp = &expected["uq_folder_heads_root"].normalized_def;
+        assert_ne!(
+            normalize_pg_indexdef(
+                "CREATE UNIQUE INDEX uq_folder_heads_root ON v1_canonical.folder_heads USING btree (space_id) WHERE (((is_root)::smallint = 1))",
+                Some("v1_canonical"),
+            ),
+            *root_exp
+        );
+        let pub_exp = &expected["uq_blob_publications_active_digest"].normalized_def;
+        assert_eq!(
+            normalize_pg_indexdef(
+                "CREATE UNIQUE INDEX uq_blob_publications_active_digest ON v1_canonical.blob_publications USING btree (space_id, content_blake3) WHERE (state = 'active'::text)",
+                Some("v1_canonical"),
+            ),
+            *pub_exp
+        );
     }
 }

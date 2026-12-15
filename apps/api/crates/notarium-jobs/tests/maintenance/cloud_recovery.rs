@@ -916,6 +916,14 @@ async fn reject_invalid_receipts(
             "DROP INDEX v1_canonical.uq_spaces_slug_fold; CREATE UNIQUE INDEX uq_spaces_slug_fold ON v1_canonical.spaces (slug_fold)",
         ),
         (
+            "DROP INDEX v1_canonical.uq_spaces_slug_fold; CREATE UNIQUE INDEX uq_spaces_slug_fold ON v1_canonical.spaces ((slug_fold::name))",
+            "DROP INDEX v1_canonical.uq_spaces_slug_fold; CREATE UNIQUE INDEX uq_spaces_slug_fold ON v1_canonical.spaces (slug_fold)",
+        ),
+        (
+            "ALTER TABLE v1_canonical.revisions DROP CONSTRAINT revisions_pkey",
+            "ALTER TABLE v1_canonical.revisions ADD CONSTRAINT revisions_pkey PRIMARY KEY (space_id, rev_id)",
+        ),
+        (
             "ALTER TABLE v1_canonical.projection_space_owners RENAME COLUMN process_id TO moved_process_id",
             "ALTER TABLE v1_canonical.projection_space_owners RENAME COLUMN moved_process_id TO process_id",
         ),

@@ -2965,6 +2965,28 @@ async fn postgres_catalog_rejects_tampered_triggers_and_function_attributes() {
             ),
         ),
         (
+            "same-uniqueness expression-cast replacement of uq_spaces_slug_fold",
+            format!(
+                "DROP INDEX \"{schema}\".uq_spaces_slug_fold; \
+                 CREATE UNIQUE INDEX uq_spaces_slug_fold ON \"{schema}\".spaces ((slug_fold::name))"
+            ),
+            format!(
+                "DROP INDEX \"{schema}\".uq_spaces_slug_fold; \
+                 CREATE UNIQUE INDEX uq_spaces_slug_fold ON \"{schema}\".spaces (slug_fold)"
+            ),
+        ),
+        (
+            "revisions primary key with INCLUDE column",
+            format!(
+                "ALTER TABLE \"{schema}\".revisions DROP CONSTRAINT revisions_pkey; \
+                 ALTER TABLE \"{schema}\".revisions ADD CONSTRAINT revisions_pkey PRIMARY KEY (space_id) INCLUDE (rev_id)"
+            ),
+            format!(
+                "ALTER TABLE \"{schema}\".revisions DROP CONSTRAINT revisions_pkey; \
+                 ALTER TABLE \"{schema}\".revisions ADD CONSTRAINT revisions_pkey PRIMARY KEY (space_id, rev_id)"
+            ),
+        ),
+        (
             "renamed projection_space_owners.process_id column",
             format!(
                 "ALTER TABLE \"{schema}\".projection_space_owners \

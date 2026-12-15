@@ -1056,21 +1056,31 @@ async fn check_import_tx(
     if erased || !matches!(job.kind, ContentJobKind::Import { .. }) {
         return Err(invalid(ValidationReason::InvalidAuthority));
     }
-    let sql = "SELECT import_plan_digest, substr(import_plan_msgpack, 1, $3) FROM content_jobs
+    let sql = "SELECT import_plan_digest,
+                      CASE WHEN length(import_plan_msgpack) <= $3 THEN import_plan_msgpack END,
+                      length(import_plan_msgpack) > $3
+               FROM content_jobs
                WHERE space_id=$1 AND job_id=$2";
-    let payload_cap = (MAX_MSGPACK_DECODE_BYTES + 1) as i32;
-    let row: (Option<Vec<u8>>, Option<Vec<u8>>) = crate::sql_exec::on_backend!(tx, |conn| {
-        sqlx::query_as(sql)
-            .bind(scope.space_id.as_str())
-            .bind(job_id.as_str())
-            .bind(payload_cap)
-            .fetch_one(&mut **conn)
-            .await
-    })
-    .map_err(|err| internal_not_committed("read_import_progress", err.to_string()))?;
+    let payload_limit = MAX_MSGPACK_DECODE_BYTES as i32;
+    let row: (Option<Vec<u8>>, Option<Vec<u8>>, Option<bool>) =
+        crate::sql_exec::on_backend!(tx, |conn| {
+            sqlx::query_as(sql)
+                .bind(scope.space_id.as_str())
+                .bind(job_id.as_str())
+                .bind(payload_limit)
+                .fetch_one(&mut **conn)
+                .await
+        })
+        .map_err(|err| internal_not_committed("read_import_progress", err.to_string()))?;
     let plan = match row {
-        (None, None) => None,
-        (Some(digest), Some(encoded)) => {
+        (None, None, None) => None,
+        (Some(_), None, Some(true)) => {
+            return Err(internal_not_committed(
+                "msgpack_size_limit",
+                "stored import plan exceeds decode limit",
+            ));
+        }
+        (Some(digest), Some(encoded), Some(false)) => {
             let plan: PinnedImportPlan =
                 decode_msgpack_bounded(&encoded, MAX_MSGPACK_DECODE_BYTES)?;
             if digest.as_slice() != plan.object.digest.as_bytes() {
@@ -1301,18 +1311,25 @@ async fn import_source_tx(
     scope: &HistoryScope,
     job: &JobId,
 ) -> Result<ArchiveObject, PortError> {
-    const SELECT: &str = "SELECT substr(object_msgpack, 1, $3) FROM archive_import_sources WHERE space_id=$1 AND job_id=$2";
-    let payload_cap = (MAX_MSGPACK_DECODE_BYTES + 1) as i32;
-    let payload: Vec<u8> = crate::sql_exec::on_backend!(tx, |conn| {
+    const SELECT: &str = "SELECT CASE WHEN length(object_msgpack) <= $3 THEN object_msgpack END
+        FROM archive_import_sources WHERE space_id=$1 AND job_id=$2";
+    let payload_limit = MAX_MSGPACK_DECODE_BYTES as i32;
+    let payload: Option<Vec<u8>> = crate::sql_exec::on_backend!(tx, |conn| {
         sqlx::query_scalar(SELECT)
             .bind(scope.space_id.as_str())
             .bind(job.as_str())
-            .bind(payload_cap)
+            .bind(payload_limit)
             .fetch_optional(&mut **conn)
             .await
     })
     .map_err(|err| internal_not_committed("archive_import_source_read", err.to_string()))?
     .ok_or(DomainError::ResourceNotFound)?;
+    let payload = payload.ok_or_else(|| {
+        internal_not_committed(
+            "msgpack_size_limit",
+            "stored archive import source exceeds decode limit",
+        )
+    })?;
     decode_msgpack_bounded(&payload, MAX_MSGPACK_DECODE_BYTES)
 }
 

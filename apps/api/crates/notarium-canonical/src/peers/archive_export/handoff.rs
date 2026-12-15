@@ -168,11 +168,13 @@ impl CanonicalStore {
                 let mut cursor = after.unwrap_or_else(|| ArchiveCleanupCursor::start(now));
                 // A clock rollback must not expose a live export to retirement.
                 let cutoff = cursor.through_ms.min(now);
-                const SQL: &str = "SELECT expires_at_ms,space_id,artifact_id,substr(object_msgpack,1,$7) FROM archive_artifacts
+                const SQL: &str = "SELECT expires_at_ms,space_id,artifact_id,
+                    CASE WHEN length(object_msgpack) <= $7 THEN object_msgpack END
+                    FROM archive_artifacts
                     WHERE object_namespace=$2 AND expires_at_ms <= $1
                     AND (expires_at_ms,space_id,artifact_id)>($3,$4,$5)
                     ORDER BY expires_at_ms,space_id,artifact_id LIMIT 16 OFFSET $6";
-                let payload_cap = (MAX_MSGPACK_DECODE_BYTES + 1) as i32;
+                let payload_limit = MAX_MSGPACK_DECODE_BYTES as i32;
                 let rows = on_backend!(tx, |conn| {
                     let rows = sqlx::query(SQL)
                         .bind(cutoff)
@@ -181,7 +183,7 @@ impl CanonicalStore {
                         .bind(&cursor.space)
                         .bind(&cursor.artifact)
                         .bind(cursor.skipped)
-                        .bind(payload_cap)
+                        .bind(payload_limit)
                         .fetch_all(&mut **conn)
                         .await
                         .map_err(sql_error)?;
@@ -189,7 +191,7 @@ impl CanonicalStore {
                         .map(|row| {
                             let bytes = cursor
                                 .advance(sqlx::FromRow::from_row(&row))
-                                .and_then(|_| row.try_get::<Vec<u8>, _>(3));
+                                .and_then(|_| row.try_get::<Option<Vec<u8>>, _>(3));
                             (cursor.clone(), bytes)
                         })
                         .collect::<Vec<_>>()
@@ -202,6 +204,12 @@ impl CanonicalStore {
                         let descriptor = bytes
                             .map_err(sql_error)
                             .and_then(|bytes| {
+                                let bytes = bytes.ok_or_else(|| {
+                                    internal_not_committed(
+                                        "msgpack_size_limit",
+                                        "stored export descriptor exceeds decode limit",
+                                    )
+                                })?;
                                 decode_msgpack_bounded(&bytes, MAX_MSGPACK_DECODE_BYTES)
                             })
                             .and_then(|export: StoredExport| {
