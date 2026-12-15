@@ -653,9 +653,17 @@ pub fn restore_vault_identity(
         return strip_vault_identity(source, class);
     }
     let observed_header = analyze(source, class)?;
-    if canonical_header.fields.as_ref().is_some_and(|fields| {
-        fields.get(VAULT_IDENTITY_FIELD) != Some(&YamlValue::String(note.as_str().into()))
-    }) {
+    let projected_id = YamlValue::String(note.as_str().into());
+    if observed_header
+        .fields
+        .as_ref()
+        .and_then(|fields| fields.get(VAULT_IDENTITY_FIELD))
+        == Some(&projected_id)
+        && canonical_header
+            .fields
+            .as_ref()
+            .is_some_and(|fields| fields.get(VAULT_IDENTITY_FIELD) != Some(&projected_id))
+    {
         // Reuse the exact canonical header when the editor kept its projection.
         let plan = patch_vault_identity(canonical, class, note)?;
         let projected = patch::apply(canonical, &plan)?;
@@ -1142,6 +1150,36 @@ pub fn patch_frontmatter(
     patch_frontmatter_impl(source, expected, edits, false)
 }
 
+// Ordinary YAML edits retain all trivia. The vault also owns the spacing
+// between its inserted tokens and the line occupied solely by its ID.
+fn remove_vault_spacing(yaml: &str, edits: &mut Vec<(ByteSpan, String)>) -> DomainResult<()> {
+    let (Some((first, _)), Some((last, _))) = (edits.first(), edits.last()) else {
+        return Ok(());
+    };
+    if !edits.windows(2).all(|pair| {
+        yaml[pair[0].0.end()..pair[1].0.start()]
+            .bytes()
+            .all(|b| matches!(b, b' ' | b'\t'))
+    }) {
+        // A comment or line break between tokens belongs to the editor.
+        return Ok(());
+    }
+    let mut start = first.start();
+    let mut end = last.end();
+    if let Some(indent) = leading(yaml, start)
+        && let Some(line) = crate::lines::with_endings(&yaml[end..]).next()
+        && crate::lines::strip_ending(line)
+            .trim_matches([' ', '\t'])
+            .is_empty()
+    {
+        start -= indent;
+        end += line.len();
+    }
+    edits.clear();
+    edits.push((span(start, end)?, String::new()));
+    Ok(())
+}
+
 fn patch_frontmatter_impl(
     source: &str,
     expected: DocClass,
@@ -1162,7 +1200,12 @@ fn patch_frontmatter_impl(
     }
     let carrier = analysis.carrier;
     let splices = if let Some(range) = carrier.yaml {
-        edit_mapping(range.slice(source)?, edits, carrier.eol)?
+        let yaml = range.slice(source)?;
+        let mut splices = edit_mapping(yaml, edits, carrier.eol)?;
+        if vault_identity && matches!(edits, [FieldEdit::Unset { .. }]) {
+            remove_vault_spacing(yaml, &mut splices)?;
+        }
+        splices
             .into_iter()
             .map(|(s, v)| {
                 Ok((

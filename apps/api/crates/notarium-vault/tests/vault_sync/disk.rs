@@ -620,13 +620,59 @@ async fn headerless_move_keeps_its_identity_through_a_folder_name_collision() {
     fixture.runtime.shutdown().await.unwrap();
 }
 
+fn full_header() -> String {
+    // The mapping, key, sequence and 8189 values fit the 8192-node
+    // field budget, but a newly projected identity would exceed it.
+    format!("---\nvalues: [0{}]\n---\nbody\n", ",0".repeat(8188))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unpatchable_edits_keep_the_old_revision_until_the_file_is_repaired() {
+    let fixture = Fixture::open().await;
+    let note = fixture.create("bound", 25).await;
+    let path = fixture.root.join("bound.md");
+    let worker = fixture.start();
+    let mut status = worker.status();
+    let before = ready(&mut status, |_| disk_id(&path).as_ref() == Some(&note)).await;
+    let full = full_header();
+    fs::write(&path, &full).unwrap();
+    let blocked = ready(&mut status, |state| {
+        conflict_at(state, "bound.md", ConflictReason::InvalidCarrier)
+    })
+    .await;
+    assert_eq!(fs::read_to_string(&path).unwrap(), full);
+    let ctx = context(&fixture.scope);
+    let head = fixture.store.vault_head(&ctx).await.unwrap();
+    fs::write(&path, "# Fixed\n").unwrap();
+    let repaired = tokio::time::timeout(
+        Duration::from_secs(5),
+        ready(&mut status, |state| {
+            state.conflicts.is_empty()
+                && state.cursor > before.cursor
+                && disk_id(&path).as_ref() == Some(&note)
+        }),
+    )
+    .await;
+    assert_eq!(head, before.cursor, "an unpublishable edit was committed");
+    assert_eq!(blocked.cursor, before.cursor);
+    repaired.expect("a valid save must recover without restarting the worker");
+    assert_binding(&fixture, &note, "bound.md").await;
+    let current = fixture
+        .store
+        .read_vault_note(&ctx, &note)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(current.carrier, "# Fixed\n");
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unpatchable_imports_do_not_create_bindings_or_block_other_notes() {
     let fixture = Fixture::open().await;
     let opaque = "---\nnull\n---\nbody\n";
-    // The mapping, key, sequence and 8189 values fit the 8192-node
-    // field budget, but a newly projected identity would exceed it.
-    let full = format!("---\nvalues: [0{}]\n---\nbody\n", ",0".repeat(8188));
+    let full = full_header();
     assert!(carrier::for_import(&full, DocClass::UserDoc).is_ok());
     assert!(carrier::materialize(&full, DocClass::UserDoc, &NoteId::from_bytes([25; 16])).is_err());
     fs::write(fixture.root.join("opaque.md"), opaque).unwrap();

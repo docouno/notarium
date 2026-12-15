@@ -297,7 +297,7 @@ impl Worker<'_> {
             };
             if vault_path(&target)?.key != *destination
                 || self.journal.conversion_name(id)?.is_some()
-                || carrier::materialize(&current.carrier, current.class, id).is_err()
+                || !carrier::can_materialize(&current.carrier, current.class, id)
                 || self
                     .store
                     .vault_observation_for(ctx, &self.binding, id)

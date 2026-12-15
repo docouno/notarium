@@ -27,6 +27,12 @@ pub fn materialize(source: &str, class: DocClass, note: &NoteId) -> DomainResult
     patch::apply(source, &plan)
 }
 
+pub(crate) fn can_materialize(source: &str, class: DocClass, note: &NoteId) -> bool {
+    frontmatter::patch_vault_identity(source, class, note)
+        .and_then(|plan| patch::validate(source, &plan))
+        .is_ok()
+}
+
 pub fn for_observation(
     source: &str,
     canonical: &str,
@@ -145,6 +151,37 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn metadata_edits_and_copies_do_not_accumulate_identity_whitespace() {
+        let note = NoteId::from_bytes([6; 16]);
+        let class = DocClass::UserDoc;
+        for original in [
+            "---\nstatus: draft # keep\n\n# footer\n---\nBody\n",
+            "\u{feff}---\r\n  status: draft\r\n---\r\nBody\r\n",
+            "---\n{status: draft}\n---\nBody\n",
+        ] {
+            let mut canonical = original.to_string();
+            for (from, to) in [("draft", "active"), ("active", "done")] {
+                let projected = materialize(&canonical, class, &note).unwrap();
+                let edited = projected.replace(from, to);
+                canonical = for_observation(&edited, &canonical, class, &note).unwrap();
+                assert_eq!(canonical, original.replace("draft", to));
+                assert_eq!(for_import(&edited, class).unwrap(), canonical);
+                assert_eq!(materialize(&canonical, class, &note).unwrap(), edited);
+            }
+        }
+    }
+
+    #[test]
+    fn removing_an_identity_preserves_an_inline_comment_and_surrounding_blank_lines() {
+        let note = NoteId::from_bytes([6; 16]);
+        let edited = format!("---\nstatus: active\n\n{ID_FIELD}: {note} # keep\n\n---\nBody\n");
+        assert_eq!(
+            for_import(&edited, DocClass::UserDoc).unwrap(),
+            "---\nstatus: active\n\n # keep\n\n---\nBody\n"
+        );
     }
 
     #[test]

@@ -1140,6 +1140,12 @@ impl Worker<'_> {
                 .await?;
             return Ok(None);
         }
+        // A valid edit may leave no room for the projected ID. Keep the
+        // previous base until the editor saves a publishable document.
+        if !carrier::can_materialize(&normalized, current.class, &old.note) {
+            self.conflict(relative, ConflictReason::InvalidCarrier, None)?;
+            return Ok(None);
+        }
         let identity = self.identity("observe", &old.path, &stamp, Some(&old.revision));
         let request = Mutation {
             identity,
@@ -1202,10 +1208,10 @@ impl Worker<'_> {
         // canonical bytes and the size of the file with its new identity
         // before creating any folders or granting the file a binding.
         let class = candidate.carrier.class;
-        let Some(prepared) = carrier::for_import(source, class).ok().filter(|prepared| {
-            carrier::materialize(prepared, class, &note)
-                .is_ok_and(|bytes| bytes.len() <= MAX_NOTE_BYTES)
-        }) else {
+        let Some(prepared) = carrier::for_import(source, class)
+            .ok()
+            .filter(|prepared| carrier::can_materialize(prepared, class, &note))
+        else {
             self.conflict(&candidate.relative, ConflictReason::InvalidCarrier, None)?;
             return Ok(None);
         };

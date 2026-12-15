@@ -258,9 +258,10 @@ prefix and a BLAKE3 digest to keep long keys within the B-tree entry limit.
 Both backends compare the complete key for ownership and page ordering.
 
 The vault reads individual Markdown files up to the canonical 64 MiB limit,
-including the projected identity header. Imports that cannot accommodate that
-header and notes with unwritable frontmatter produce a conflict on the affected
-path. Other notes keep syncing. When several files claim the identity of a
+including the projected identity header. Imports and edits that cannot fit
+the identity within the YAML or document limits produce a local conflict.
+The file stays on disk and the previous revision remains current until a
+valid save. Other notes keep syncing. When several files claim the identity of a
 missing note, the original binding stays in place until the move is unambiguous.
 An active collaboration room holds the published filename. The synchronizer
 checks the pin on startup. If a room blocks a disk edit, move or deletion
