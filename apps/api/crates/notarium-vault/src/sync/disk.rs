@@ -22,7 +22,10 @@ use crate::{
     carrier::{self, NoteCarrier},
     filesystem::{EntryKind, FileStamp, ObservedFile, path_error},
     journal::{Action, ConflictReason, PendingMove, PublishPurpose},
-    paths::{PathUse, digest, file_identity, file_stamp, is_note, path_use, same_file, vault_path},
+    paths::{
+        PathUse, digest, file_identity, file_stamp, is_note, path_use, same_file, vault_path,
+        watcher_key,
+    },
     publication::MAX_NOTE_BYTES,
     watch::Dirty,
 };
@@ -238,7 +241,11 @@ impl Worker<'_> {
         let mut abilities = std::collections::BTreeSet::new();
         for path in paths {
             self.check_stop()?;
-            match path_use(&path) {
+            let mut usage = path_use(&path);
+            if usage == PathUse::Ignore && path_use(&watcher_key(&path)) == PathUse::Reserved {
+                usage = PathUse::Reserved;
+            }
+            match usage {
                 PathUse::Reserved => {
                     let (schema, retry) = self.reserved.observe_reserved(self.vault, &path)?;
                     abilities.extend(retry);
@@ -339,36 +346,53 @@ impl Worker<'_> {
     ) -> Result<(), VaultError> {
         self.include_move_claims(&mut dirty.paths);
         dirty.paths.extend(self.missing_paths.drain());
-        let publications: HashSet<_> = self
-            .pending
-            .iter()
-            .filter_map(|intent| {
-                let Action::Publish(action) = &intent.action else {
-                    return None;
-                };
-                if action.purpose == PublishPurpose::Note
-                    && self
-                        .conflicts
-                        .get(intent.target.to_string_lossy().as_ref())
-                        .is_none_or(|issue| {
-                            matches!(
-                                issue.reason,
-                                ConflictReason::UnsafePath
-                                    | ConflictReason::NameCollision
-                                    | ConflictReason::InvalidCarrier
-                            )
-                        })
-                    && dirty
-                        .paths
-                        .iter()
-                        .any(|path| intent.target.starts_with(path))
-                {
-                    Some(action.desired.note.clone())
-                } else {
-                    None
-                }
-            })
-            .collect();
+        if dirty.paths.is_empty() {
+            return Ok(());
+        }
+        let mut touched = HashSet::new();
+        if !self.pending.is_empty() {
+            touched.extend(dirty.paths.iter().map(|path| watcher_key(path)));
+        }
+        let mut publications = HashSet::new();
+        let mut conversions = Vec::new();
+        for intent in &self.pending {
+            let Action::Publish(action) = &intent.action else {
+                continue;
+            };
+            if !watcher_key(&intent.target)
+                .ancestors()
+                .any(|parent| touched.contains(parent))
+            {
+                continue;
+            }
+            let note = &action.desired.note;
+            if action.purpose == PublishPurpose::Conversion
+                && !action.abandoned
+                && !self.conversion_paths.contains(note)
+            {
+                // SQL can already have retired the handoff while the
+                // encrypted target was temporarily missing during restart.
+                conversions.push(intent.clone());
+            } else if action.purpose == PublishPurpose::Note
+                && self
+                    .conflicts
+                    .get(intent.target.to_string_lossy().as_ref())
+                    .is_none_or(|issue| {
+                        matches!(
+                            issue.reason,
+                            ConflictReason::UnsafePath
+                                | ConflictReason::NameCollision
+                                | ConflictReason::InvalidCarrier
+                        )
+                    })
+            {
+                publications.insert(note.clone());
+            }
+        }
+        for intent in conversions {
+            self.check_stop()?;
+            self.recover_confirmed(&intent).await?;
+        }
         for note in publications {
             self.check_stop()?;
             self.materialize(&note).await?;
@@ -495,12 +519,12 @@ impl Worker<'_> {
                     }
                     Err(error) => return Err(error.into()),
                 };
-            if let Some(previous) = spelling.insert(path.key.clone(), relative.clone()) {
+            let duplicate = spelling.insert(path.key.clone(), relative.clone());
+            if let Some(previous) = &duplicate {
                 self.inventory_incomplete = true;
-                self.conflict(&previous, ConflictReason::NameCollision, None)?;
+                self.conflict(previous, ConflictReason::NameCollision, None)?;
                 self.conflict(&relative, ConflictReason::NameCollision, None)?;
                 collisions.insert(path.key.clone());
-                continue;
             }
             let (binding, renamed_alias) = match binding {
                 Some(binding) if binding.path.relative != path.relative => (None, Some(binding)),
@@ -529,6 +553,7 @@ impl Worker<'_> {
             }
             let may_be_purged = claims.purge || by_digest.purge;
             if let Some(binding) = &binding
+                && duplicate.is_none()
                 && same_file(&binding.file, &observed.stamp)
                 && !may_be_purged
             {
@@ -562,6 +587,11 @@ impl Worker<'_> {
                         identity: source.file.identity,
                     });
                 }
+            }
+            // The second spelling can be the only physical continuation of
+            // the original file. Keep its claim even though neither may write.
+            if duplicate.is_some() {
+                continue;
             }
             let Some(carrier) = carrier else {
                 if may_be_purged {

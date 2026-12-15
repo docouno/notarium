@@ -23,6 +23,13 @@ pub(crate) enum PathUse {
     Ignore,
 }
 
+/// Match a watcher event to the same portable names that block publication.
+/// This key only schedules a retry. All file operations use the exact spelling.
+pub(crate) fn watcher_key(path: &Path) -> PathBuf {
+    path.to_str()
+        .map_or_else(|| path.to_owned(), |name| PathBuf::from(lookup_key(name)))
+}
+
 pub(crate) fn path_use(path: &Path) -> PathUse {
     let mut parts = path.components();
     match parts.next() {

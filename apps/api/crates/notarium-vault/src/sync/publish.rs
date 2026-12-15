@@ -925,6 +925,73 @@ impl Worker<'_> {
         })
     }
 
+    // A later edit belongs to the installed binding. Once the SQL stamp
+    // proves installation, never retry the write underneath that edit.
+    // Return false only if this publication has no matching confirmation.
+    pub(super) async fn recover_confirmed(&mut self, intent: &Intent) -> Result<bool, VaultError> {
+        let Action::Publish(action) = &intent.action else {
+            return Ok(false);
+        };
+        let desired = &action.desired;
+        let Some(stage) = &action.staged else {
+            return Ok(false);
+        };
+        let installed = self
+            .store
+            .vault_observation_for(&self.config.context, &self.binding, &desired.note)
+            .await?;
+        if !installed.is_some_and(|old| {
+            old.revision == desired.revision
+                && intent.target == Path::new(&old.path.relative)
+                && same_file(&old.file, stage)
+        }) {
+            return Ok(false);
+        }
+        // Keep the plaintext witness until the conversion has a valid
+        // encrypted destination. An absent path cannot authorize cleanup.
+        if action.purpose == PublishPurpose::Conversion {
+            let valid = match self.read_disk(&intent.target) {
+                Ok(Some(file)) => super::disk::markdown(&file)
+                    .ok()
+                    .and_then(|text| carrier::inspect(text).ok())
+                    .is_some_and(|carrier| {
+                        carrier.class == DocClass::EncryptedNote
+                            && carrier
+                                .asserted_id
+                                .as_ref()
+                                .is_none_or(|id| id == &desired.note)
+                    }),
+                Ok(None) => false,
+                Err(error) if path_error(&error) => false,
+                Err(error) => return Err(error.into()),
+            };
+            if !valid {
+                self.conflict(&intent.target, ConflictReason::UnresolvedPublication, None)?;
+                return Ok(true);
+            }
+        }
+        let slot = publication::slot(intent)?;
+        let displaced = VaultDir::displaced_slot(&slot)?;
+        match publication::recover_installation(
+            self.vault,
+            stage.clone(),
+            action.expected.as_ref(),
+            [&slot, &displaced],
+        ) {
+            Ok(Placement::Applied { captured, .. }) => {
+                self.finish_publication(intent.clone(), captured)?;
+            }
+            Ok(Placement::Conflict(path)) => {
+                self.conflict(&intent.target, ConflictReason::ChangedWhilePublishing, path)?
+            }
+            Err(error) if path_error(&error) => {
+                self.conflict(&intent.target, ConflictReason::UnsafePath, None)?;
+            }
+            Err(error) => return Err(error.into()),
+        }
+        Ok(true)
+    }
+
     pub(super) async fn recover_publications(
         &mut self,
         handoffs: &[VaultHandoff],
@@ -1003,44 +1070,7 @@ impl Worker<'_> {
                     self.finish_publication(intent, captured)?;
                 }
                 Ok(None) if action.purpose != PublishPurpose::ConflictCopy => {
-                    // A later edit belongs to the installed binding. Use
-                    // the committed stamp to finish cleanup before inventory
-                    // without writing the destination a second time.
-                    if action.purpose == PublishPurpose::Note
-                        && let Some(stage) = &action.staged
-                        && let Some(installed) = self
-                            .store
-                            .vault_observation_for(
-                                &self.config.context,
-                                &self.binding,
-                                &desired.note,
-                            )
-                            .await?
-                        && installed.revision == desired.revision
-                        && intent.target == Path::new(&installed.path.relative)
-                        && same_file(&installed.file, stage)
-                    {
-                        let slot = publication::slot(&intent)?;
-                        let displaced = VaultDir::displaced_slot(&slot)?;
-                        match publication::recover_installation(
-                            self.vault,
-                            stage.clone(),
-                            action.expected.as_ref(),
-                            [&slot, &displaced],
-                        ) {
-                            Ok(Placement::Applied { captured, .. }) => {
-                                self.finish_publication(intent, captured)?;
-                            }
-                            Ok(Placement::Conflict(path)) => self.conflict(
-                                &intent.target,
-                                ConflictReason::ChangedWhilePublishing,
-                                path,
-                            )?,
-                            Err(error) if path_error(&error) => {
-                                self.conflict(&intent.target, ConflictReason::UnsafePath, None)?;
-                            }
-                            Err(error) => return Err(error.into()),
-                        }
+                    if self.recover_confirmed(&intent).await? {
                         continue;
                     }
                     // The seed checks same-revision destinations in materialize

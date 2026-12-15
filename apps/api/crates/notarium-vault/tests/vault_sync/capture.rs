@@ -8,17 +8,30 @@ use notarium_vault::{
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn replay_keeps_missing_plaintext_pending_across_the_handoff_commit() {
-    replay_with_displaced_plaintext(None).await;
+    replay_with_displaced_plaintext(Replay::Missing).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ciphertext_saved_after_handoff_commit_survives_conversion_cleanup() {
+    for offline in [true, false] {
+        replay_with_displaced_plaintext(Replay::EditCiphertext { offline }).await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn restore_cannot_import_a_previous_generations_displaced_plaintext() {
-    for archived in [true, false] {
-        replay_with_displaced_plaintext(Some(archived)).await;
+    for already_archived in [true, false] {
+        replay_with_displaced_plaintext(Replay::Restore { already_archived }).await;
     }
 }
 
-async fn replay_with_displaced_plaintext(rebind: Option<bool>) {
+enum Replay {
+    Missing,
+    EditCiphertext { offline: bool },
+    Restore { already_archived: bool },
+}
+
+async fn replay_with_displaced_plaintext(scenario: Replay) {
     const ARMOR: &str = include_str!("../../../notarium-syntax/tests/fixtures/age-v1.asc");
     let mut fixture = Fixture::open().await;
     let old = fixture.create("before", 101).await;
@@ -115,6 +128,52 @@ async fn replay_with_displaced_plaintext(rebind: Option<bool>) {
             fs::write(&record, &encoded).unwrap();
             fs::remove_file(&archived).unwrap();
         }
+        if after_commit && let Replay::EditCiphertext { offline } = scenario {
+            // The SQL stamp already belongs to the successor. Restore the exact
+            // displaced inode and simulate an editor save before cleanup.
+            fs::rename(&moved, fixture.root.join(&slot)).unwrap();
+            let later = cipher.replace(ARMOR, include_str!("../fixtures/offline-conflict.asc"));
+            let edited = carrier::materialize(&later, DocClass::EncryptedNote, &successor).unwrap();
+            let worker = if offline {
+                fs::write(&target, &edited).unwrap();
+                fixture.start()
+            } else {
+                fs::remove_file(&target).unwrap();
+                let worker = fixture.start();
+                let mut status = worker.status();
+                let before = ready(&mut status, |_| true).await;
+                let replay = worker.mint_and_purge(request.clone()).await.unwrap();
+                assert_eq!(replay.publication, ConversionPublication::Pending);
+                assert!(record.exists() && fixture.root.join(&slot).exists());
+                fs::write(&target, &edited).unwrap();
+                ready(&mut status, |state| {
+                    state.work.parsed_carriers > before.work.parsed_carriers
+                })
+                .await;
+                worker
+            };
+            let state = ready(&mut worker.status(), |_| true).await;
+            assert!(state.conflicts.is_empty(), "{state:?}");
+            assert_eq!(state.cursor.get(), committed.receipt.seq().get() + 1);
+            let current = fixture
+                .store
+                .read_vault_note(&ctx, &successor)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(current.carrier, later);
+            assert!(!record.exists() && !archived.exists());
+            assert!(!fixture.root.join(&slot).exists());
+            assert!(vault.recovered_capture(&slot).unwrap().is_none());
+            let replay = worker.mint_and_purge(request).await.unwrap();
+            assert_eq!(replay.committed.receipt.seq(), committed.receipt.seq());
+            assert_eq!(replay.publication, ConversionPublication::Complete);
+            assert_eq!(fs::read_to_string(&target).unwrap(), edited);
+            assert_eq!(fs::read_dir(&fixture.root).unwrap().count(), 1);
+            worker.shutdown().await.unwrap();
+            fixture.runtime.shutdown().await.unwrap();
+            return;
+        }
         let worker = fixture.start();
         let state = ready(&mut worker.status(), |_| true).await;
         assert!(
@@ -161,7 +220,7 @@ async fn replay_with_displaced_plaintext(rebind: Option<bool>) {
         worker.shutdown().await.unwrap();
     }
 
-    if let Some(already_archived) = rebind {
+    if let Replay::Restore { already_archived } = scenario {
         use notarium_core::{
             ports::{BackupParticipantPort, MaintenanceContext, ServiceAuthority, ServicePurpose},
             receipt::ChangeCursor,

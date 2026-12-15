@@ -28,7 +28,7 @@ use crate::{
         sync_dir,
     },
     journal::{open_or_create, random_digest, read_records, write_record},
-    paths::{digest, file_identity},
+    paths::{digest, file_identity, watcher_key},
 };
 
 const RECORD_EXTENSION: &str = "material";
@@ -247,7 +247,7 @@ impl ReservedMaterials {
             binding: binding.clone(),
             paths: records
                 .keys()
-                .map(|target| (target.path().to_owned(), target.clone()))
+                .map(|target| (watcher_key(target.path()), target.clone()))
                 .collect(),
             records,
             invalid_paths: BTreeMap::new(),
@@ -461,9 +461,10 @@ impl ReservedMaterials {
     }
 
     fn targets_under(&self, path: &Path) -> impl Iterator<Item = &Target> {
+        let key = watcher_key(path);
         self.paths
-            .range((path.to_owned(), Target::Schema)..)
-            .take_while(move |(material, _)| material.starts_with(path))
+            .range((key.clone(), Target::Schema)..)
+            .take_while(move |(material, _)| material.starts_with(&key))
             .map(|(_, target)| target)
     }
 
@@ -740,7 +741,7 @@ impl ReservedMaterials {
                 sync_dir(&self.state_dir).map_err(MaterialError::Journal)?;
                 self.records.remove(&record.target);
                 self.paths
-                    .remove(&(record.target.path().to_owned(), record.target));
+                    .remove(&(watcher_key(record.target.path()), record.target));
             }
             return Ok(());
         }
@@ -752,7 +753,7 @@ impl ReservedMaterials {
         )
         .map_err(MaterialError::Journal)?;
         self.paths
-            .insert((record.target.path().to_owned(), record.target.clone()));
+            .insert((watcher_key(record.target.path()), record.target.clone()));
         self.records.insert(record.target.clone(), record);
         Ok(())
     }

@@ -347,6 +347,31 @@ async fn unpatchable_imports_do_not_create_bindings_or_block_other_notes() {
     fixture.runtime.shutdown().await.unwrap();
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn freeing_a_case_alias_retries_a_blocked_note() {
+    let fixture = Fixture::open().await;
+    let note = fixture.create("busy", 40).await;
+    let target = fixture.root.join("busy.md");
+    let blocker = fixture.root.join("BUSY.md");
+    let external = "---\nclass: skill\n---\n# External\n";
+    fs::write(&blocker, external).unwrap();
+    let worker = fixture.start();
+    let mut status = worker.status();
+    let blocked = ready(&mut status, |_| true).await;
+    assert!(!blocked.conflicts.is_empty());
+    assert_eq!(fs::read_to_string(&blocker).unwrap(), external);
+    fs::remove_file(&blocker).unwrap();
+    let marker = fixture.root.join("marker.md");
+    fs::write(&marker, "# Marker\n").unwrap();
+    let settled = ready(&mut status, |_| disk_id(&marker).is_some()).await;
+    assert!(settled.conflicts.is_empty(), "{settled:?}");
+    assert_eq!(disk_id(&target), Some(note.clone()));
+    assert_binding(&fixture, &note, "busy.md").await;
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn freeing_an_occupied_path_retries_publication_without_a_new_revision() {
     let fixture = Fixture::open().await;

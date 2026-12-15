@@ -240,38 +240,66 @@ async fn restoring_a_skill_in_place_unblocks_a_project_spelling_change() {
     }
 }
 
+async fn assert_skill_retry(blocking_name: &str, replace_with_directory: bool) {
+    let fixture = Fixture::open().await;
+    let (project, _) = create_project(&fixture).await;
+    let ability = create_skill(&fixture, Some(project)).await;
+    let blocker = fixture.root.join(blocking_name);
+    fs::create_dir_all(blocker.parent().unwrap()).unwrap();
+    fs::write(&blocker, "external").unwrap();
+    fs::create_dir_all(fixture.root.join("unrelated/subtree")).unwrap();
+    let worker = start_with_skill(&fixture, &ability);
+    let mut status = worker.status();
+    let relative = "project/.abilities/audit.md";
+    let projection = fixture.root.join(relative);
+    let blocked = ready(&mut status, |state| {
+        state.conflicts.iter().any(|issue| issue.path == relative)
+    })
+    .await;
+    assert!(!projection.exists());
+    assert_eq!(fs::read_to_string(&blocker).unwrap(), "external");
+
+    fs::remove_file(&blocker).unwrap();
+    if replace_with_directory {
+        fs::create_dir_all(&blocker).unwrap();
+    }
+    // Importing a later, independent file confirms the watcher processed the removal.
+    let marker = fixture.root.join("marker.md");
+    fs::write(&marker, "# Marker\n").unwrap();
+    let published = ready(&mut status, |state| {
+        state.cursor > blocked.cursor && disk_id(&marker).is_some()
+    })
+    .await;
+    assert!(published.conflicts.is_empty(), "{published:?}");
+    assert_eq!(fs::read_to_string(projection).unwrap(), SKILL);
+    assert!(published.work.enumerated_directories <= blocked.work.enumerated_directories + 1);
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn freeing_a_blocked_project_retries_its_skill_without_a_full_inventory() {
     for replace_with_directory in [false, true] {
-        let fixture = Fixture::open().await;
-        let (project, _) = create_project(&fixture).await;
-        let ability = create_skill(&fixture, Some(project)).await;
-        let blocker = fixture.root.join("project");
-        fs::write(&blocker, "external").unwrap();
-        fs::create_dir_all(fixture.root.join("unrelated/subtree")).unwrap();
-        let worker = start_with_skill(&fixture, &ability);
-        let mut status = worker.status();
-        let relative = "project/.abilities/audit.md";
-        let blocked = ready(&mut status, |state| {
-            state.conflicts.iter().any(|issue| issue.path == relative)
-        })
-        .await;
-        assert_eq!(fs::read_to_string(&blocker).unwrap(), "external");
-
-        fs::remove_file(&blocker).unwrap();
-        if replace_with_directory {
-            fs::create_dir_all(&blocker).unwrap();
-        }
-        let projection = fixture.root.join(relative);
-        let published = ready(&mut status, |state| {
-            state.conflicts.is_empty() && projection.exists()
-        })
-        .await;
-        assert_eq!(fs::read_to_string(projection).unwrap(), SKILL);
-        assert!(published.work.enumerated_directories <= blocked.work.enumerated_directories + 1);
-        worker.shutdown().await.unwrap();
-        fixture.runtime.shutdown().await.unwrap();
+        assert_skill_retry("project", replace_with_directory).await;
     }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn removing_a_project_alias_retries_its_skill_without_a_full_inventory() {
+    assert_skill_retry("Project", false).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn removing_a_reserved_folder_alias_retries_its_skill_without_a_full_inventory() {
+    assert_skill_retry("project/.Abilities", false).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn removing_a_skill_filename_alias_retries_it_without_a_full_inventory() {
+    assert_skill_retry("project/.abilities/Audit.md", false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

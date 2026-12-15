@@ -286,13 +286,24 @@ async fn pinned_queued_move(restart: bool) {
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn paired_headerless_move_survives_a_competing_copy() {
+    competing_copy("copy.md", false).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn paired_headerless_move_survives_a_case_collision_across_restart() {
+    competing_copy("TARGET.md", true).await;
+}
+
+#[cfg(target_os = "linux")]
+async fn competing_copy(copy_name: &str, restart: bool) {
     use notarium_vault::ConflictReason;
 
     let fixture = Fixture::open().await;
     let note = fixture.create("source", 101).await;
     let source = fixture.root.join("source.md");
     let target = fixture.root.join("target.md");
-    let copy = fixture.root.join("copy.md");
+    let copy = fixture.root.join(copy_name);
     let worker = fixture.start();
     let mut status = worker.status();
     let before = ready(&mut status, |_| disk_id(&source) == Some(note.clone())).await;
@@ -306,7 +317,7 @@ async fn paired_headerless_move_survives_a_competing_copy() {
     }
     fs::remove_file(lock).unwrap();
     let disputed = ready(&mut status, |state| {
-        ["copy.md", "target.md"].iter().all(|path| {
+        [copy_name, "target.md"].iter().all(|path| {
             state
                 .conflicts
                 .iter()
@@ -318,8 +329,17 @@ async fn paired_headerless_move_survives_a_competing_copy() {
     assert_eq!(disk_id(&target), None);
     assert_eq!(disk_id(&copy).as_ref(), Some(&note));
 
-    // The second watcher window contains only the removal of the other claimant.
-    fs::remove_file(copy).unwrap();
+    // The next cut sees only the removal of the other claimant.
+    let worker = if restart {
+        worker.shutdown().await.unwrap();
+        fs::remove_file(copy).unwrap();
+        let worker = fixture.start();
+        status = worker.status();
+        worker
+    } else {
+        fs::remove_file(copy).unwrap();
+        worker
+    };
     let settled = ready(&mut status, |state| state.cursor > disputed.cursor).await;
     assert!(settled.conflicts.is_empty(), "{settled:?}");
     assert_target_owner(&fixture, &note).await;
