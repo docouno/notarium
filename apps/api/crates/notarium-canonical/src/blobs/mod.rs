@@ -5744,6 +5744,15 @@ mod zero_ref_tests {
         let (max_touched, max_digest): (i64, Vec<u8>) = upper
             .query_row(params!["s"], |r| Ok((r.get(0)?, r.get(1)?)))
             .unwrap();
+        // Rows arriving above the captured upper bound (same timestamp with larger
+        // digest, or later timestamp) must be excluded by the bounded page query.
+        assert_ne!(max_digest.as_slice(), &[0xffu8; 32]);
+        insert
+            .execute(params![[0xffu8; 32].as_slice(), 0, max_touched])
+            .unwrap();
+        insert
+            .execute(params![[0x00u8; 32].as_slice(), 0, max_touched + 1])
+            .unwrap();
         let mut seen = Vec::new();
         let mut after = (i64::MIN, Vec::new());
         loop {

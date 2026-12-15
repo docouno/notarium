@@ -348,11 +348,19 @@ pub(super) async fn acquire_durable_backup_holds(
         .await
 }
 
+const SQLITE_INCOMPLETE_PURGES: &str = "SELECT EXISTS (
+    SELECT 1 FROM pending_purges INDEXED BY idx_pending_purges_incomplete
+    WHERE phase <> 'completed'
+)";
+
 async fn has_any_incomplete_pending_purges_tx(tx: &mut BackendConn<'_>) -> Result<bool, PortError> {
-    const SQL: &str = "SELECT EXISTS (SELECT 1 FROM pending_purges WHERE phase <> 'completed')";
-    on_backend!(tx, |conn| {
-        sqlx::query_scalar(SQL).fetch_one(&mut **conn).await
-    })
+    const PG_SQL: &str = "SELECT EXISTS (SELECT 1 FROM pending_purges WHERE phase <> 'completed')";
+    crate::sql_exec::on_backend_sql!(
+        tx,
+        sqlite: SQLITE_INCOMPLETE_PURGES,
+        postgres: PG_SQL,
+        |conn, sql| sqlx::query_scalar(sql).fetch_one(&mut **conn).await
+    )
     .map_err(|err| internal_not_committed("backup_check_incomplete_purges", err.to_string()))
 }
 
@@ -926,28 +934,16 @@ mod hold_sql_tests {
                 let conn = guard.as_mut().unwrap();
                 let cancel = cancellation.clone();
                 if during_scan {
-                    // The purge probe cancels the caller before any retirement probe
-                    // or hold batch runs.
+                    // Cancel during the pre-insert probe phase before any hold batch runs.
                     conn.lock_handle()
                         .await
                         .unwrap()
-                        .create_collation("cancel_on_read", move |left, right| {
+                        .set_progress_handler(1, move || {
                             cancel.cancel();
-                            left.cmp(right)
-                        })
-                        .unwrap();
-                    sqlx::raw_sql(
-                        "CREATE TEMP TABLE pending_purges(space_id TEXT, phase TEXT COLLATE cancel_on_read);
-                         INSERT INTO pending_purges SELECT MAX(space_id), 'completed' FROM spaces",
-                    )
-                    .execute(&mut *conn)
-                    .await
-                    .unwrap();
+                            true
+                        });
                 } else {
-                    sqlx::raw_sql("DROP TABLE temp.pending_purges")
-                        .execute(&mut *conn)
-                        .await
-                        .unwrap();
+                    conn.lock_handle().await.unwrap().remove_progress_handler();
                     let writes = inserted.clone();
                     conn.lock_handle()
                         .await
@@ -1113,5 +1109,39 @@ mod hold_sql_tests {
         assert_eq!(remaining_pubs, 500);
         assert_eq!(remaining_parts, 500);
         assert_eq!(remaining_rets, 500);
+    }
+
+    #[test]
+    fn incomplete_pending_purges_probe_uses_partial_index_in_constant_steps() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(crate::schema::SQLITE_BASELINE_DDL)
+            .unwrap();
+        db.execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<10000)
+             INSERT INTO pending_purges(
+                 space_id, purge_id, history_incarnation, actor_id, idempotency_key, command_hash,
+                 old_note_id, new_note_id, new_note_rev_id, canonical_seq, phase,
+                 retirement_ids_json, sanitized_response_msgpack, last_safe_error,
+                 created_at_ms, updated_at_ms
+             )
+             SELECT 's1', printf('purge_%05d', n), zeroblob(16), 'actor', printf('k_%05d', n),
+                    zeroblob(32), 'n1', NULL, NULL, 1, 'completed', '[]', X'', NULL, 0, 0
+             FROM seq;",
+        )
+        .unwrap();
+        for analyze in [false, true] {
+            if analyze {
+                db.execute_batch("ANALYZE").unwrap();
+            }
+            let mut stmt = db.prepare(SQLITE_INCOMPLETE_PURGES).unwrap();
+            let blocked: bool = stmt.query_row([], |row| row.get(0)).unwrap();
+            assert!(!blocked);
+            let steps = stmt.get_status(rusqlite::StatementStatus::VmStep);
+            assert!(
+                steps < 100,
+                "expected O(1) partial-index probe (analyze={analyze}), got {steps} VM steps"
+            );
+        }
     }
 }

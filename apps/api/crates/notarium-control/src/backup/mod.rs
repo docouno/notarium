@@ -277,6 +277,12 @@ impl BackupParticipantPort for ControlBackup {
 }
 
 // Creation is an account command whose replay returns the stored Space history.
+// Unary `+` on `state` prevents SQLite from choosing `operation_state_time`
+// + TEMP B-TREE sort over the primary key `operation_id` scan.
+const SQLITE_REBIND_CREATION_RECEIPTS: &str = "SELECT * FROM control_operations
+    WHERE operation_id>$1 AND kind='create-space' AND +state='committed'
+    ORDER BY operation_id LIMIT 201";
+
 // Lifecycle commands bind the original history in their payload and fingerprint.
 async fn rebind_creation_receipts(
     tx: &mut Transaction,
@@ -290,8 +296,7 @@ async fn rebind_creation_receipts(
             ControlOperationsRow,
             TargetTable::ControlOperations,
             200,
-            "SELECT * FROM control_operations WHERE operation_id>$1
-             AND kind='create-space' AND state='committed' ORDER BY operation_id LIMIT 201",
+            SQLITE_REBIND_CREATION_RECEIPTS,
             "SELECT * FROM v1_control.control_operations WHERE operation_id>$1
              AND kind='create-space' AND state='committed' ORDER BY operation_id LIMIT 201";
             &after

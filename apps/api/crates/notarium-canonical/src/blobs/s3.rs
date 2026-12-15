@@ -1336,13 +1336,22 @@ impl S3BlobStore {
         &self,
         physical_key: &str,
     ) -> Result<Vec<S3ObjectVersionEntry>, PortError> {
+        const MAX_LIST_VERSIONS_XML_BYTES: usize = 4 * 1024 * 1024;
+        const MAX_LIST_VERSIONS_PAGES: usize = 1_024;
+        const MAX_LIST_VERSIONS_ENTRIES: usize = 100_000;
+
         let mut all = Vec::new();
         let mut key_marker: Option<String> = None;
         let mut version_id_marker: Option<String> = None;
         let mut seen_cursors: std::collections::HashSet<(String, Option<String>)> =
             std::collections::HashSet::new();
+        let mut pages = 0usize;
 
         loop {
+            if pages >= MAX_LIST_VERSIONS_PAGES {
+                return Err(invalid_s3_xml());
+            }
+            pages += 1;
             let mut query = vec![
                 ("versions".to_owned(), String::new()),
                 ("prefix".to_owned(), physical_key.to_owned()),
@@ -1356,13 +1365,16 @@ impl S3BlobStore {
 
             let resp = self
                 .transport
-                .send(S3RawRequest {
-                    method: Method::GET,
-                    key: None,
-                    query,
-                    headers: Vec::new(),
-                    body: Bytes::new(),
-                })
+                .send_bounded(
+                    S3RawRequest {
+                        method: Method::GET,
+                        key: None,
+                        query,
+                        headers: Vec::new(),
+                        body: Bytes::new(),
+                    },
+                    MAX_LIST_VERSIONS_XML_BYTES,
+                )
                 .await?;
 
             if resp.status != 200 {
@@ -1383,6 +1395,9 @@ impl S3BlobStore {
                     return Err(invalid_s3_xml());
                 }
                 if entry.key == physical_key {
+                    if all.len() >= MAX_LIST_VERSIONS_ENTRIES {
+                        return Err(invalid_s3_xml());
+                    }
                     all.push(entry);
                 }
             }
@@ -2637,6 +2652,27 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, PortError::Unavailable(_)), "got {err:?}");
+        // Oversized XML page is bounded via `send_bounded` (4 MiB).
+        let (store, transport) = make_store(S3RawResponse {
+            status: 200,
+            headers: BTreeMap::new(),
+            body: Bytes::from(vec![b' '; 4 * 1024 * 1024 + 1]),
+        });
+        let err = store
+            .list_exact_key_versions("spaces/sp_1/cas-v1/pub_1/0")
+            .await
+            .unwrap_err();
+        assert_eq!(
+            transport
+                .seen_limit
+                .load(std::sync::atomic::Ordering::Acquire),
+            4 * 1024 * 1024
+        );
+        assert!(matches!(
+            err,
+            PortError::Domain(DomainError::ValidationFailed { diagnostic })
+                if diagnostic.reason == ValidationReason::BudgetExceeded
+        ));
 
         // 3b. NeverVersioned PUT and reconciliation GET reject `x-amz-version-id: null`.
         let prepared = crate::blobs::PreparedBlobSource::prepare(

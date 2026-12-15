@@ -197,7 +197,7 @@ mod tests {
 
     #[test]
     fn source_error_does_not_block_on_active_read() {
-        use std::sync::mpsc;
+        use std::{sync::mpsc, time::Duration};
 
         struct BlockingRead {
             entered: Option<mpsc::Sender<()>>,
@@ -209,7 +209,9 @@ mod tests {
                 if let Some(tx) = self.entered.take() {
                     let _ = tx.send(());
                 }
-                let _ = self.release.recv();
+                self.release
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("source_error() blocked on active read");
                 Err(io::Error::new(io::ErrorKind::PermissionDenied, "blocked"))
             }
         }
@@ -231,7 +233,9 @@ mod tests {
         );
         let mut view = archive.view(0, 4).unwrap();
         let reader_thread = std::thread::spawn(move || view.read(&mut [0; 4]));
-        entered_rx.recv().unwrap();
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("blocking read entered");
         // Inspecting `source_error()` while `reader_thread` holds the reader lock
         // must return immediately without blocking.
         assert_eq!(archive.source_error(), None);

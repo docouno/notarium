@@ -1174,15 +1174,16 @@ async fn young_quarantine_skips_the_writer_but_advances_the_page() {
         .unwrap();
     assert_eq!(first.inspected, 0);
     assert!(first.next.is_some());
-    // Newly arriving zero-ref candidates above the first page's upper bound must
-    // not keep this Space's sweep looping past the original snapshot boundary.
+    // Newly arriving unquarantined zero-ref candidates above the first page's
+    // upper bound must not be inspected or keep this Space's sweep looping past
+    // the original snapshot boundary.
     store
         .execute_diagnostic_write_sql_for_test(
             "WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<128)
              INSERT INTO blob_catalog (space_id, content_blake3, raw_size, compressed_size,
                 ref_count, current_publication_id, admission_state, blob_state, touched_at_ms, quarantined_at_ms)
              SELECT space_id, randomblob(32), 1, 1, 0, printf('pub_new_%032x', n), 'open', 'active', 9999999999999,
-                CAST(unixepoch('subsec')*1000 AS INTEGER) FROM spaces CROSS JOIN seq",
+                NULL FROM spaces CROSS JOIN seq",
         )
         .await
         .unwrap();

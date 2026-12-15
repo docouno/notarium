@@ -259,3 +259,58 @@ fn check_command_mismatch(command: &TargetRecord, expected: ContentDigest) {
     changed.validate().unwrap();
     assert_ne!(changed.backup_command_binding().unwrap().unwrap(), expected);
 }
+
+#[test]
+fn sqlite_rebind_creation_receipts_uses_primary_key_without_temp_sort() {
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    db.execute_batch(include_str!("../../migrations/sqlite/0001_control.sql"))
+        .unwrap();
+    db.execute_batch(
+        "PRAGMA foreign_keys = OFF;
+         WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<2000)
+         INSERT INTO control_operations(
+             operation_id, command_key, kind, target_space, state,
+             payload_hash, payload, canonical_receipt, next_action, updated_at
+         )
+         SELECT printf('op_%06d', n), printf('ck_%06d', n), 'create-space', printf('sp_%06d', n),
+                'committed', zeroblob(32), '{}', NULL, 'none', n
+         FROM seq;",
+    )
+    .unwrap();
+    for analyze in [false, true] {
+        if analyze {
+            db.execute_batch("ANALYZE").unwrap();
+        }
+        let mut plan_stmt = db
+            .prepare(&format!(
+                "EXPLAIN QUERY PLAN {SQLITE_REBIND_CREATION_RECEIPTS}"
+            ))
+            .unwrap();
+        let details: Vec<String> = plan_stmt
+            .query_map(["op_001000"], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(
+            details
+                .iter()
+                .any(|d| d.contains("sqlite_autoindex_control_operations_1")),
+            "expected PK index scan (analyze={analyze}), got {details:?}"
+        );
+        assert!(
+            details.iter().all(|d| !d.contains("TEMP B-TREE")),
+            "unexpected temp sort (analyze={analyze}): {details:?}"
+        );
+        let mut stmt = db.prepare(SQLITE_REBIND_CREATION_RECEIPTS).unwrap();
+        let count = stmt
+            .query_map(["op_001000"], |row| row.get::<_, String>(0))
+            .unwrap()
+            .count();
+        assert_eq!(count, 201);
+        let steps = stmt.get_status(rusqlite::StatementStatus::VmStep);
+        assert!(
+            steps < 5_000,
+            "expected bounded PK keyset page (analyze={analyze}), got {steps} VM steps"
+        );
+    }
+}
