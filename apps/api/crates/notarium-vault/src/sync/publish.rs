@@ -409,7 +409,7 @@ impl Worker<'_> {
                 }
             }
         }
-        let intent = self.plan_withdrawal(Path::new(&old.path.relative), &stamp)?;
+        let intent = self.plan_withdrawal(Path::new(&old.path.relative), &stamp, None)?;
         let Some(captured) = self.take_withdrawal(&intent)? else {
             return Ok(());
         };
@@ -453,11 +453,7 @@ impl Worker<'_> {
             .cloned()
             .collect::<Vec<_>>();
         for mut intent in former {
-            if self.abandon_preparation(&mut intent)? {
-                // A notification or the startup inventory may already have
-                // seen the independent file while the old name was reserved.
-                self.retry_paths.insert(intent.target);
-            }
+            self.abandon_preparation(&mut intent)?;
         }
         Ok(())
     }
@@ -549,16 +545,20 @@ impl Worker<'_> {
         // A conversion owns the last SQL path, including the source of
         // a move whose destination has not been acknowledged.
         let handoffs = self.store.vault_handoffs(ctx, &self.binding).await?;
+        let mut successor = None;
         if let Some(handoff) = handoffs
             .iter()
             .find(|handoff| handoff.new_note.is_some() && handoff.old_note == desired.note)
         {
+            // A move can leave two plaintext names until the observation
+            // commits. Both belong to the same conversion during recovery.
+            successor = handoff.new_note.as_ref().map(|note| note.note.clone());
             let source = Path::new(&handoff.observation.path.relative);
             if source == intent.target {
                 // A replacement may have reached disk before SQL. Keep its
                 // proof until apply_conversion durably takes over the stamp.
                 if same_file(&handoff.observation.file, &stamp) {
-                    self.finish_publication(intent, captured)?;
+                    self.finish_publication_for(intent, captured, successor)?;
                 }
                 return Ok(false);
             }
@@ -578,14 +578,14 @@ impl Worker<'_> {
             .store
             .vault_observation_for(ctx, &self.binding, &note)
             .await?;
-        let withdrawal = self.plan_withdrawal(&intent.target, &stamp)?;
+        let withdrawal = self.plan_withdrawal(&intent.target, &stamp, successor.clone())?;
         if let Some(old) = old
             && intent.target == Path::new(&old.path.relative)
             && !same_file(&old.file, &stamp)
         {
             self.forget_observation(old).await?;
         }
-        self.finish_publication(intent, captured)?;
+        self.finish_publication_for(intent, captured, successor)?;
         self.recover_withdrawal(&withdrawal).await?;
         Ok(false)
     }
@@ -730,6 +730,9 @@ impl Worker<'_> {
         self.journal.finish(intent)?;
         self.pending.retain(|saved| saved.id != intent.id);
         self.clear_conflict(&intent.target)?;
+        // The destination may have received its only notification while
+        // the name was reserved, even when the source disappeared later.
+        self.retry_paths.insert(intent.target.clone());
         Ok(true)
     }
 
@@ -758,7 +761,7 @@ impl Worker<'_> {
         let retirement = if let Action::Publish(action) = &intent.action
             && let Some((path, stamp)) = &action.retire
         {
-            Some(self.plan_withdrawal(path, stamp)?)
+            Some(self.plan_withdrawal(path, stamp, successor.clone())?)
         } else {
             None
         };
@@ -775,20 +778,37 @@ impl Worker<'_> {
     }
 
     fn withdraw(&mut self, path: &Path, expected: &FileStamp) -> Result<bool, VaultError> {
-        let intent = self.plan_withdrawal(path, expected)?;
+        let intent = self.plan_withdrawal(path, expected, None)?;
         self.finish_withdrawal(&intent)
     }
 
-    fn plan_withdrawal(&mut self, path: &Path, expected: &FileStamp) -> Result<Intent, VaultError> {
-        if let Some(intent) = self.pending.iter().find(|intent| {
+    fn plan_withdrawal(
+        &mut self,
+        path: &Path,
+        expected: &FileStamp,
+        successor: Option<NoteId>,
+    ) -> Result<Intent, VaultError> {
+        if let Some(intent) = self.pending.iter_mut().find(|intent| {
             intent.target == path && matches!(intent.action, Action::Withdraw { .. })
         }) {
+            if let Action::Withdraw {
+                expected: stamp,
+                successor: owner,
+            } = &mut intent.action
+                && stamp == expected
+                && owner.is_none()
+                && successor.is_some()
+            {
+                *owner = successor;
+                self.journal.save(intent)?;
+            }
             return Ok(intent.clone());
         }
         let intent = self.journal.intent(
             path.to_owned(),
             Action::Withdraw {
                 expected: expected.clone(),
+                successor,
             },
         )?;
         self.pending.push(intent.clone());
@@ -831,7 +851,10 @@ impl Worker<'_> {
         intent: &Intent,
         captured: CapturedFile,
     ) -> Result<(), VaultError> {
-        self.clean_captured(intent.id, &intent.target, captured, None)?;
+        let Action::Withdraw { successor, .. } = &intent.action else {
+            unreachable!("withdrawal requires a withdrawal intent");
+        };
+        self.clean_captured(intent.id, &intent.target, captured, successor.clone())?;
         self.clear_withdrawal(intent)
     }
 
@@ -856,7 +879,7 @@ impl Worker<'_> {
     }
 
     pub(super) async fn recover_withdrawal(&mut self, intent: &Intent) -> Result<(), VaultError> {
-        let Action::Withdraw { expected } = &intent.action else {
+        let Action::Withdraw { expected, .. } = &intent.action else {
             return Ok(());
         };
         let path = vault_path(&intent.target)?;
@@ -906,8 +929,13 @@ impl Worker<'_> {
         Ok(())
     }
 
-    pub(super) fn has_pending_capture(&self, successor: &NoteId) -> bool {
-        self.captures
+    pub(super) fn has_pending_cleanup(&self, successor: &NoteId) -> bool {
+        self.pending.iter().any(|intent| {
+            matches!(&intent.action,
+                Action::Withdraw { successor: Some(owner), .. } if owner == successor
+            )
+        }) || self
+            .captures
             .values()
             .any(|capture| capture.successor.as_ref() == Some(successor))
     }
@@ -997,7 +1025,7 @@ impl Worker<'_> {
         let relative = PathBuf::from(&old.path.relative);
         match self.read_retired_file(&relative) {
             Ok(Some(file)) if same_file(&old.file, &file.stamp) => {
-                let intent = self.plan_withdrawal(&relative, &file.stamp)?;
+                let intent = self.plan_withdrawal(&relative, &file.stamp, None)?;
                 self.withdraw_bound(&intent, old).await
             }
             Ok(Some(_)) => {
@@ -1263,7 +1291,7 @@ impl Worker<'_> {
         self.pending.iter().any(|intent| {
             intent.target == former_path
                 || match &intent.action {
-                    Action::Withdraw { expected } => matches_file(expected),
+                    Action::Withdraw { expected, .. } => matches_file(expected),
                     Action::Publish(action) => {
                         action.desired.note == handoff.old_note
                             || action.expected.as_ref().is_some_and(matches_file)
@@ -1454,7 +1482,7 @@ impl Worker<'_> {
         let successor = observation.note.clone();
         self.known.insert(observation.path.key.clone(), observation);
         self.finish_publication(intent, captured)?;
-        Ok(if self.has_pending_capture(&successor) {
+        Ok(if self.has_pending_cleanup(&successor) {
             ConversionPublication::CleanupPending
         } else {
             ConversionPublication::Complete

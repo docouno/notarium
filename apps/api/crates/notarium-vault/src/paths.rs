@@ -30,6 +30,19 @@ pub(crate) fn watcher_key(path: &Path) -> PathBuf {
         .map_or_else(|| path.to_owned(), |name| PathBuf::from(lookup_key(name)))
 }
 
+/// A differently spelled reserved name can block a publication even on
+/// a case-sensitive filesystem. Its removal needs to wake the worker.
+pub(crate) fn watcher_use(path: &Path) -> PathUse {
+    let usage = path_use(path);
+    if usage == PathUse::Ignore
+        && !path.starts_with(".git")
+        && path_use(&watcher_key(path)) == PathUse::Reserved
+    {
+        return PathUse::Reserved;
+    }
+    usage
+}
+
 pub(crate) fn path_use(path: &Path) -> PathUse {
     let mut parts = path.components();
     match parts.next() {

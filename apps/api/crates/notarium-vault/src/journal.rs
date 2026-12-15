@@ -88,7 +88,10 @@ pub(crate) struct PublishAction {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) enum Action {
     Publish(Box<PublishAction>),
-    Withdraw { expected: FileStamp },
+    Withdraw {
+        expected: FileStamp,
+        successor: Option<NoteId>,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

@@ -27,7 +27,7 @@ pub(super) async fn capture_withdrawal(
         .join(format!("{}.intent", id.to_hex()));
     let intent = serde_json::json!({
         "scope": binding.scope, "generation": binding.generation, "id": id, "target": target,
-        "action": { "Withdraw": { "expected": original.stamp } },
+        "action": { "Withdraw": { "expected": original.stamp, "successor": null } },
     });
     fs::write(&record, serde_json::to_vec(&intent).unwrap()).unwrap();
     assert!(matches!(
@@ -783,6 +783,11 @@ async fn conversion_before_the_sql_stamp_waits_for_the_original_writer() {
     replay_before_stamp(Install::Replace, BeforeStamp::ConvertWithWriter).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn conversion_before_the_sql_stamp_waits_for_the_moved_copy_writer() {
+    replay_before_stamp(Install::Move, BeforeStamp::ConvertWithWriter).await;
+}
+
 enum BeforeStamp {
     Trash,
     Convert,
@@ -879,12 +884,14 @@ async fn replay_before_stamp(kind: Install, change: BeforeStamp) {
     };
     let (record, slot, staged) =
         stage_note(&fixture, &binding, destination, &head, expected, retire);
-    let editor = matches!(change, BeforeStamp::ConvertWithWriter).then(|| {
+    let open_editor = || {
         fs::File::options()
             .write(true)
-            .open(fixture.root.join(target))
+            .open(fixture.root.join(destination))
             .unwrap()
-    });
+    };
+    let with_writer = matches!(change, BeforeStamp::ConvertWithWriter);
+    let mut editor = (with_writer && matches!(kind, Install::Replace)).then(open_editor);
     let installed = vault
         .publish(destination, &slot, expected, &staged, mode)
         .unwrap();
@@ -892,6 +899,9 @@ async fn replay_before_stamp(kind: Install, change: BeforeStamp) {
         panic!("expected installation before the simulated crash");
     };
     assert_eq!(displaced.is_some(), expected.is_some());
+    if with_writer && matches!(kind, Install::Move) {
+        editor = Some(open_editor());
+    }
 
     // Crash after the rename, before SQL acknowledges the installed inode.
     let convert = !matches!(change, BeforeStamp::Trash);
@@ -935,25 +945,34 @@ async fn replay_before_stamp(kind: Install, change: BeforeStamp) {
         (fixture.create("inbox", 117).await, None)
     };
     let through = fixture.store.vault_head(&ctx).await.unwrap();
-    let worker = fixture.start();
+    let mut worker = fixture.start();
     let mut status = worker.status();
     let state = tokio::time::timeout(Duration::from_secs(8), ready(&mut status, |_| true))
         .await
         .expect("recovery should settle with the successor in place");
     assert_eq!(state.cursor, through);
     if let Some((writer, request)) = replay {
-        let parked = vault.recovered_capture(&slot).unwrap().unwrap();
-        assert_eq!(fs::read(&parked).unwrap(), original.unwrap().bytes);
         let [issue] = state.conflicts.as_slice() else {
             panic!("expected only the original plaintext capture: {state:?}");
         };
         assert_eq!(issue.reason, ConflictReason::CaptureUnverified);
-        assert_eq!(issue.preserved_path.as_ref(), Some(&parked));
+        let parked = issue.preserved_path.as_ref().unwrap();
+        assert_eq!(fs::read(parked).unwrap(), original.unwrap().bytes);
+        if matches!(kind, Install::Replace) {
+            assert_eq!(
+                vault.recovered_capture(&slot).unwrap().as_ref(),
+                Some(parked)
+            );
+        }
 
         let pending = worker.mint_and_purge(request.clone()).await.unwrap();
         assert_eq!(pending.committed.receipt.seq(), through);
         assert_eq!(pending.publication, ConversionPublication::CleanupPending);
         assert!(parked.exists());
+        worker.shutdown().await.unwrap();
+        worker = fixture.start();
+        let restarted = ready(&mut worker.status(), |_| true).await;
+        assert_eq!(restarted.conflicts, state.conflicts);
         drop(writer);
         let complete = worker.mint_and_purge(request).await.unwrap();
         assert_eq!(complete.committed.receipt.seq(), through);
@@ -1278,7 +1297,7 @@ async fn replay_confirmed_publication(kind: Install) {
             }});
             fs::write(&parent, record(publish, target, action)).unwrap();
         }
-        let action = serde_json::json!({"Withdraw": {"expected": original}});
+        let action = serde_json::json!({"Withdraw": {"expected": original, "successor": null}});
         if edited {
             // A user saved the destination after the SQL stamp committed
             // but before publication cleanup began.

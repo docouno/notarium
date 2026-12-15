@@ -11,6 +11,8 @@ fn conflict_at(state: &VaultStatus, path: &str, reason: ConflictReason) -> bool 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn idle_worker_does_not_republish_unchanged_conflicts() {
     let fixture = Fixture::open().await;
+    let editor = fixture.root.join(".obsidian");
+    fs::create_dir(&editor).unwrap();
     for i in 0..300 {
         fs::write(fixture.root.join(format!("pending-{i}.md")), [0xff]).unwrap();
     }
@@ -19,6 +21,13 @@ async fn idle_worker_does_not_republish_unchanged_conflicts() {
     let settled = ready(&mut status, |_| true).await;
     assert_eq!(settled.conflicts.len(), 300);
     // Sample at least two full polling intervals with no events or writes.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(650), status.changed())
+            .await
+            .is_err()
+    );
+    // Editor bookkeeping must not rebuild and resend all 300 conflicts.
+    fs::write(editor.join("workspace.json"), "{}").unwrap();
     assert!(
         tokio::time::timeout(Duration::from_millis(650), status.changed())
             .await
@@ -1729,6 +1738,55 @@ async fn deleting_the_source_during_a_blocked_folder_rename_trashes_the_note() {
             .unwrap()
             .is_none()
     );
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deleting_the_source_imports_an_independent_file_at_the_blocked_target() {
+    let fixture = Fixture::open().await;
+    let source = fixture.root.join("inbox/first.md");
+    let target = fixture.root.join("filed/first.md");
+    let (worker, original, blocked) =
+        block_folder_rename(&fixture, RenameBlocker::TargetDirectory).await;
+    let mut status = worker.status();
+    wait_for_quiet(&mut status).await;
+
+    // Consume the independent file's only notification while the rename owns the name.
+    let parsed = status.borrow().work.parsed_carriers;
+    let body = "# Independent\n";
+    fs::remove_dir(&target).unwrap();
+    fs::write(&target, body).unwrap();
+    ready(&mut status, |state| state.work.parsed_carriers > parsed).await;
+    wait_for_quiet(&mut status).await;
+    assert_eq!(fs::read_to_string(&target).unwrap(), body);
+    assert_eq!(status.borrow().cursor, blocked.cursor);
+
+    fs::remove_file(&source).unwrap();
+    ready(&mut status, |state| state.cursor > blocked.cursor).await;
+    wait_for_quiet(&mut status).await;
+    let settled = status.borrow().clone();
+    assert!(settled.conflicts.is_empty(), "{settled:?}");
+    let imported = disk_id(&target).expect("the released target was not imported");
+    assert_ne!(imported, original);
+    assert_binding(&fixture, &imported, "filed/first.md").await;
+    let ctx = context(&fixture.scope);
+    let current = fixture
+        .store
+        .read_vault_note(&ctx, &imported)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(current.carrier, body);
+    assert!(
+        fixture
+            .store
+            .read_vault_note(&ctx, &original)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(!source.exists());
     worker.shutdown().await.unwrap();
     fixture.runtime.shutdown().await.unwrap();
 }

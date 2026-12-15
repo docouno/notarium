@@ -2099,6 +2099,67 @@ async fn a_folder_name_can_be_reused_after_the_old_folder_moves() {
 
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn conversion_replay_waits_for_git_before_replacing_the_bound_file() {
+    let fixture = Fixture::open().await;
+    let ctx = context(&fixture.scope);
+    let old = fixture.create("checked-name", 41).await;
+    let target = fixture.root.join("checked-name.md");
+    let worker = fixture.start();
+    ready(&mut worker.status(), |_| {
+        disk_id(&target).as_ref() == Some(&old)
+    })
+    .await;
+    worker.shutdown().await.unwrap();
+
+    // Canonical commit succeeded just before checkout, with publication still pending.
+    let request = local_conversion_request(&fixture, &old).await;
+    let successor = request.input.new_note.clone();
+    let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
+    let committed = fixture
+        .store
+        .mint_and_purge(ctx.clone(), request.clone())
+        .await
+        .unwrap();
+    let git = fixture.root.join(".git");
+    fs::create_dir(&git).unwrap();
+    let lock = git.join("index.lock");
+    fs::write(&lock, "").unwrap();
+    let worker = fixture.start();
+    let mut status = worker.status();
+    tokio::time::timeout(
+        Duration::from_secs(8),
+        status.wait_for(|state| state.phase == SyncPhase::WaitingForGit),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let pending = worker.mint_and_purge(request.clone()).await.unwrap();
+    assert_eq!(pending.committed.receipt.seq(), committed.receipt.seq());
+    assert_eq!(pending.publication, ConversionPublication::Pending);
+    assert_eq!(disk_id(&target), Some(old));
+    assert_eq!(
+        fixture
+            .store
+            .vault_handoffs(&ctx, &binding)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+
+    fs::remove_file(lock).unwrap();
+    let settled = ready(&mut status, |state| state.cursor == committed.receipt.seq()).await;
+    assert!(settled.conflicts.is_empty(), "{settled:?}");
+    assert_eq!(disk_id(&target), Some(successor));
+    let replay = worker.mint_and_purge(request).await.unwrap();
+    assert_eq!(replay.committed.receipt.seq(), committed.receipt.seq());
+    assert_eq!(replay.publication, ConversionPublication::Complete);
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn local_conversion_replays_its_receipt_and_keeps_the_checked_path() {
     replay_local_conversion(false).await;
 }
@@ -2877,7 +2938,7 @@ async fn an_unresolved_withdrawal_keeps_its_purge_handoff() {
             "generation": binding.generation,
             "id": operation,
             "target": target,
-            "action": { "Withdraw": { "expected": expected } },
+            "action": { "Withdraw": { "expected": expected, "successor": null } },
         }),
     )
     .unwrap();

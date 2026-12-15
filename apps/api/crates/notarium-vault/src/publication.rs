@@ -257,7 +257,7 @@ pub(crate) enum Removal {
 }
 
 pub(crate) fn remove(vault: &VaultDir, intent: &Intent) -> io::Result<Removal> {
-    let Action::Withdraw { expected } = &intent.action else {
+    let Action::Withdraw { expected, .. } = &intent.action else {
         return Err(invalid());
     };
     let slot = slot(intent)?;

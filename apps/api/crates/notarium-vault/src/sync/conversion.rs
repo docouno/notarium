@@ -108,19 +108,29 @@ impl Worker<'_> {
             .store
             .vault_observation_for(&self.config.context, &self.binding, &request.input.old_note)
             .await?;
-        let mut prepared = if let Some(saved) = self.journal.mint(&request.identity.key)? {
-            if !saved.same_request(&request) {
-                return Err(DomainError::IdempotencyKeyReused.into());
-            }
+        let saved = self.journal.mint(&request.identity.key)?;
+        if saved
+            .as_ref()
+            .is_some_and(|item| !item.same_request(&request))
+        {
+            return Err(DomainError::IdempotencyKeyReused.into());
+        }
+        // During checkout only a committed receipt may be read. Leave
+        // even an interrupted preparation untouched until the lock clears.
+        let busy = self.git_busy();
+        let mut prepared = if let Some(saved) = saved
+            && !busy
+        {
             saved
-        } else if let Some(previous) = previous {
+        } else if let Some(previous) = previous
+            && !busy
+        {
             let target = PathBuf::from(&previous.path.relative);
             let file = self
                 .read_disk(&target)?
                 .ok_or(VaultError::ConversionConflict)?;
             if previous.revision != request.input.expected_revision
                 || !same_file(&previous.file, &file.stamp)
-                || self.git_busy()
             {
                 return Err(VaultError::ConversionConflict);
             }
@@ -239,6 +249,9 @@ impl Worker<'_> {
     ) -> ConversionPublication {
         // Replaying a receipt can retire a handoff without advancing the feed.
         self.handoffs_through = None;
+        if self.git_busy() {
+            return ConversionPublication::Pending;
+        }
         let result = async {
             let successor = &committed.value.new_note.note;
             self.recover_captures(Some(successor))?;
@@ -269,7 +282,7 @@ impl Worker<'_> {
                 || !self.encrypted_destination(Path::new(&observation.path.relative), successor)?
             {
                 ConversionPublication::Pending
-            } else if self.has_pending_capture(successor) {
+            } else if self.has_pending_cleanup(successor) {
                 ConversionPublication::CleanupPending
             } else {
                 ConversionPublication::Complete

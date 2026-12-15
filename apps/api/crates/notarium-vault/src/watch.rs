@@ -15,7 +15,7 @@ use tokio::{sync::Notify, time::Instant};
 
 use crate::{
     filesystem::{path_error, validate_relative_path},
-    paths::{PathUse, path_use},
+    paths::{GIT_LOCK, PathUse, path_use, watcher_use},
 };
 
 const MAX_PATHS: usize = 4096;
@@ -257,13 +257,12 @@ impl Window {
     }
 }
 
-/// Ignore Git internals except the coordination lock. Reading any notification
-/// path still requires the separate vault directory capability.
+/// Keep root invalidation and the Git coordination lock. Filter editor
+/// bookkeeping before it consumes a window or wakes status subscribers.
 fn ignored(path: &Path) -> bool {
-    path.components()
-        .next()
-        .is_some_and(|part| part.as_os_str() == ".git")
-        && path != Path::new(".git/index.lock")
+    !path.as_os_str().is_empty()
+        && path != Path::new(GIT_LOCK)
+        && watcher_use(path) == PathUse::Ignore
 }
 
 pub(crate) struct VaultWatch {

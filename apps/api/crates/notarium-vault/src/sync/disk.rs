@@ -26,7 +26,7 @@ use crate::{
     journal::{Action, ConflictReason, PendingMove, PublishPurpose},
     paths::{
         PathUse, digest, file_identity, file_stamp, is_note, note_path, path_use, same_file,
-        vault_path, watcher_key,
+        vault_path, watcher_key, watcher_use,
     },
     publication::MAX_NOTE_BYTES,
     watch::Dirty,
@@ -262,11 +262,7 @@ impl Worker<'_> {
         let mut abilities = std::collections::BTreeSet::new();
         for path in paths {
             self.check_stop()?;
-            let mut usage = path_use(&path);
-            if usage == PathUse::Ignore && path_use(&watcher_key(&path)) == PathUse::Reserved {
-                usage = PathUse::Reserved;
-            }
-            match usage {
+            match watcher_use(&path) {
                 PathUse::Reserved => {
                     let (schema, retry) = self.reserved.observe_reserved(self.vault, &path)?;
                     abilities.extend(retry);
