@@ -25,8 +25,8 @@ use crate::{
     filesystem::{EntryKind, FileStamp, ObservedFile, path_error},
     journal::{Action, ConflictReason, PendingMove, PublishPurpose},
     paths::{
-        PathUse, digest, file_identity, file_stamp, is_note, path_use, same_file, vault_path,
-        watcher_key,
+        PathUse, digest, file_identity, file_stamp, is_note, note_path, path_use, same_file,
+        vault_path, watcher_key,
     },
     publication::MAX_NOTE_BYTES,
     watch::Dirty,
@@ -413,7 +413,6 @@ impl Worker<'_> {
 
     pub(super) async fn process_dirty(&mut self, mut dirty: Dirty) -> Result<(), VaultError> {
         dirty.paths.extend(self.retry_paths.drain());
-        self.include_move_claims(&mut dirty.paths);
         if dirty.paths.is_empty() {
             return Ok(());
         }
@@ -482,6 +481,9 @@ impl Worker<'_> {
             self.check_stop()?;
             self.materialize(&note).await?;
         }
+        // Keep ownership visible while retrying a publication. Only disk
+        // admission may replace the old group with the new set of claims.
+        self.include_move_claims(&mut dirty.paths);
         let paths = self.expand(dirty.paths).await?;
         self.reconcile_disk(paths, dirty.renames, true).await
     }
@@ -736,6 +738,11 @@ impl Worker<'_> {
                     self.materialize(&old.note).await?;
                     continue;
                 }
+            }
+            if let Some(old) = &binding
+                && !self.release_changed_source(&old.note, &relative, &observed.stamp)?
+            {
+                continue;
             }
             if self.blocks_ordinary_input(&relative) {
                 continue;
@@ -1119,7 +1126,7 @@ impl Worker<'_> {
                 slug,
             },
         };
-        match self
+        let attached = match self
             .store
             .move_vault_note(
                 self.config.context.clone(),
@@ -1150,44 +1157,75 @@ impl Worker<'_> {
                 if attached.revision != result.value.revision {
                     return self.conflict(&relative, ConflictReason::CanonicalDiverged, None);
                 }
-                if let Some(write) = self
-                    .prepare_edit(&relative, attached, stamp, source)
-                    .await?
-                {
-                    self.write_batch(vec![write]).await?;
-                }
-                Ok(())
+                attached
             }
             Err(PortError::Domain(DomainError::PathConflict { .. })) => {
-                self.wait_for_name(path.key, &relative)
+                return self.wait_for_name(path.key, &relative);
             }
             Err(PortError::Domain(DomainError::RevisionConflict { .. })) => {
-                // A stale move cannot rename the newer head. If the editor
-                // also changed the ciphertext, preserve both versions just
-                // as for a save at the original name.
-                if !same_file(&old.file, &stamp)
-                    && let Some(current) = self
-                        .store
-                        .read_vault_note(&self.config.context, &old.note)
-                        .await?
-                    && current.class == DocClass::EncryptedNote
-                    && let Ok(normalized) =
-                        carrier::for_observation(source, &current.carrier, current.class, &old.note)
+                let Some(current) = self
+                    .store
+                    .read_vault_note(&self.config.context, &old.note)
+                    .await?
+                else {
+                    return self.conflict(&relative, ConflictReason::CanonicalDiverged, None);
+                };
+                if !note_path(&current.folders, &current.slug)
+                    .is_ok_and(|target| target == relative)
                 {
-                    let external = digest(normalized.as_bytes());
-                    if external != old.carrier_digest && external != current.carrier_digest {
-                        return self
-                            .diverged(&relative, &old, &stamp, source, &current)
-                            .await;
+                    // A stale move cannot rename a newer head. Preserve both
+                    // versions only if the ciphertext diverged from both.
+                    if current.class == DocClass::EncryptedNote
+                        && let Ok(normalized) = carrier::for_observation(
+                            source,
+                            &current.carrier,
+                            current.class,
+                            &old.note,
+                        )
+                    {
+                        let external = digest(normalized.as_bytes());
+                        if external != old.carrier_digest && external != current.carrier_digest {
+                            return self
+                                .diverged(&relative, &old, &stamp, source, &current)
+                                .await;
+                        }
                     }
+                    return self.conflict(&relative, ConflictReason::CanonicalDiverged, None);
                 }
-                self.conflict(&relative, ConflictReason::CanonicalDiverged, None)
+                // Both sides chose this destination. Carry the last published
+                // witness across and admit any local edit through the normal
+                // path. Only a metadata-only update can advance its base.
+                let mut attached = old.clone();
+                attached.path = path;
+                if current.carrier_digest == old.carrier_digest {
+                    attached.revision = current.note.revision;
+                }
+                match self
+                    .confirm_observation(Some(old.clone()), attached.clone())
+                    .await
+                {
+                    Ok(()) => {}
+                    Err(VaultError::Canonical(PortError::Domain(_))) => {
+                        return self.conflict(&relative, ConflictReason::CanonicalDiverged, None);
+                    }
+                    Err(error) => return Err(error),
+                }
+                self.unresolved_moves.remove(&old.note);
+                self.clear_disk_conflict(Path::new(&old.path.relative))?;
+                attached
             }
             Err(PortError::Domain(_)) => {
-                self.conflict(&relative, ConflictReason::CanonicalDiverged, None)
+                return self.conflict(&relative, ConflictReason::CanonicalDiverged, None);
             }
-            Err(error) => self.handle_room_rejection(old, error).await,
+            Err(error) => return self.handle_room_rejection(old, error).await,
+        };
+        if let Some(write) = self
+            .prepare_edit(&relative, attached, stamp, source)
+            .await?
+        {
+            self.write_batch(vec![write]).await?;
         }
+        Ok(())
     }
 
     async fn prepare_edit(
@@ -1214,10 +1252,7 @@ impl Worker<'_> {
                 }
             };
         let carrier_digest = digest(normalized.as_bytes());
-        if current.note.revision != old.revision
-            && old.file.digest == stamp.digest
-            && self.pending_copy_notes().any(|note| note == &old.note)
-        {
+        if current.note.revision != old.revision && old.file.digest == stamp.digest {
             // An atomic editor save can restore the same bytes on a new inode.
             self.materialize(&old.note).await?;
             return Ok(None);

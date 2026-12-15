@@ -1413,10 +1413,70 @@ async fn freeing_an_occupied_path_retries_publication_without_a_new_revision() {
     fixture.runtime.shutdown().await.unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn freeing_an_occupied_path_publishes_the_superseding_revision() {
+async fn replace_canonical_body(fixture: &Fixture, note: &NoteId, body: &str) -> SpaceSeq {
     use notarium_core::ports::{ExternalObservation, ExternalObservationResult, ObservedContent};
 
+    let ctx = context(&fixture.scope);
+    let current = fixture
+        .store
+        .read_vault_note(&ctx, note)
+        .await
+        .unwrap()
+        .unwrap();
+    let result = fixture
+        .store
+        .accept_external_observation(
+            ctx,
+            Mutation {
+                identity: identity(&fixture.scope, 32),
+                preconditions: Preconditions::default(),
+                input: ExternalObservation {
+                    note: note.clone(),
+                    base_revision: current.note.revision,
+                    observed_digest: notarium_syntax::content_digest(body),
+                    disk_identity: ContentDigest::from_bytes([32; 32]),
+                    content: ObservedContent::Carrier(body.into()),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let ExternalObservationResult::Committed(updated) = result else {
+        panic!("expected the newer canonical revision");
+    };
+    updated.receipt.seq()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn atomic_save_of_the_unchanged_base_allows_a_new_canonical_body() {
+    let fixture = Fixture::open().await;
+    let note = fixture.create("base", 31).await;
+    let path = fixture.root.join("base.md");
+    let worker = fixture.start();
+    ready(&mut worker.status(), |_| path.exists()).await;
+    worker.shutdown().await.unwrap();
+
+    // Replace the inode without changing any bytes of the published base.
+    let replacement = path.with_extension("tmp");
+    fs::copy(&path, &replacement).unwrap();
+    fs::rename(replacement, &path).unwrap();
+    let body = "# Canonical edit\n";
+    let through = replace_canonical_body(&fixture, &note, body).await;
+    let worker = fixture.start();
+    let settled = ready(&mut worker.status(), |_| true).await;
+    assert!(settled.conflicts.is_empty(), "{settled:?}");
+    assert_eq!(settled.cursor, through);
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        carrier::materialize(body, DocClass::UserDoc, &note).unwrap()
+    );
+    assert_binding(&fixture, &note, "base.md").await;
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn freeing_an_occupied_path_publishes_the_superseding_revision() {
     let fixture = Fixture::open().await;
     let note = fixture.create("busy", 31).await;
     let target = fixture.root.join("busy.md");
@@ -1428,39 +1488,9 @@ async fn freeing_an_occupied_path_publishes_the_superseding_revision() {
         conflict_at(state, "busy.md", ConflictReason::NameCollision)
     })
     .await;
-
-    let ctx = context(&fixture.scope);
-    let current = fixture
-        .store
-        .read_vault_note(&ctx, &note)
-        .await
-        .unwrap()
-        .unwrap();
     let body = "# Updated while occupied\n";
-    let result = fixture
-        .store
-        .accept_external_observation(
-            ctx,
-            Mutation {
-                identity: identity(&fixture.scope, 32),
-                preconditions: Preconditions::default(),
-                input: ExternalObservation {
-                    note: note.clone(),
-                    base_revision: current.note.revision,
-                    observed_digest: ContentDigest::from_bytes(
-                        *blake3::hash(body.as_bytes()).as_bytes(),
-                    ),
-                    disk_identity: ContentDigest::from_bytes([32; 32]),
-                    content: ObservedContent::Carrier(body.into()),
-                },
-            },
-        )
-        .await
-        .unwrap();
-    let ExternalObservationResult::Committed(updated) = result else {
-        panic!("expected the newer canonical revision");
-    };
-    let blocked = ready(&mut status, |state| state.cursor >= updated.receipt.seq()).await;
+    let through = replace_canonical_body(&fixture, &note, body).await;
+    let blocked = ready(&mut status, |state| state.cursor >= through).await;
     assert!(conflict_at(
         &blocked,
         "busy.md",
@@ -1487,6 +1517,93 @@ async fn folder_rename_releases_a_blocked_publication_live_and_on_restart() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hiding_a_folder_releases_a_blocked_publication_live_and_on_restart() {
     check_blocked_publication_after_folder_rename(".filed").await;
+}
+
+async fn rename_folder(fixture: &Fixture, folder: FolderId, name: &str) {
+    fixture
+        .store
+        .rename_folder(
+            context(&fixture.scope),
+            Mutation {
+                identity: identity(&fixture.scope, 34),
+                preconditions: Preconditions::default(),
+                input: RenameFolder {
+                    folder,
+                    name: name.into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn blocked_folder_rename_keeps_a_source_edit_live_and_on_restart() {
+    for restart in [false, true] {
+        let fixture = Fixture::open().await;
+        let ctx = context(&fixture.scope);
+        let source = fixture.root.join("inbox/first.md");
+        let target = fixture.root.join("filed/first.md");
+        fs::create_dir(fixture.root.join("inbox")).unwrap();
+        fs::write(&source, "# Original\n").unwrap();
+        fs::create_dir_all(&target).unwrap();
+        let worker = fixture.start();
+        let mut status = worker.status();
+        ready(&mut status, |_| disk_id(&source).is_some()).await;
+        let note = disk_id(&source).unwrap();
+        let original = fixture
+            .store
+            .read_vault_note(&ctx, &note)
+            .await
+            .unwrap()
+            .unwrap();
+        rename_folder(&fixture, original.parent, "filed").await;
+        let blocked = ready(&mut status, |state| {
+            conflict_at(state, "filed/first.md", ConflictReason::NameCollision)
+        })
+        .await;
+        assert_binding(&fixture, &note, "inbox/first.md").await;
+
+        // The folder changed, but the edit still has the published note as its base.
+        let body = "# Edited while blocked\n";
+        let edited = carrier::materialize(body, DocClass::UserDoc, &note).unwrap();
+        let worker = if restart {
+            worker.shutdown().await.unwrap();
+            None
+        } else {
+            Some(worker)
+        };
+        fs::write(&source, &edited).unwrap();
+        if !restart {
+            ready(&mut status, |state| {
+                state.work.parsed_carriers > blocked.work.parsed_carriers
+            })
+            .await;
+        }
+        fs::remove_dir(&target).unwrap();
+        let worker = worker.unwrap_or_else(|| fixture.start());
+        let mut status = worker.status();
+        let settled = tokio::time::timeout(
+            Duration::from_secs(8),
+            ready(&mut status, |state| {
+                state.conflicts.is_empty() && target.is_file() && !source.exists()
+            }),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("folder move stalled: {:?}", status.borrow()));
+        assert_eq!(settled.cursor.get(), blocked.cursor.get() + 1);
+        assert_eq!(fs::read_to_string(&target).unwrap(), edited);
+        assert_binding(&fixture, &note, "filed/first.md").await;
+        let current = fixture
+            .store
+            .read_vault_note(&ctx, &note)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(current.carrier, body);
+        worker.shutdown().await.unwrap();
+        fixture.runtime.shutdown().await.unwrap();
+    }
 }
 
 async fn check_blocked_publication_after_folder_rename(folder: &str) {
@@ -1544,21 +1661,7 @@ async fn check_blocked_publication_after_folder_rename(folder: &str) {
         } else {
             Some(worker)
         };
-        fixture
-            .store
-            .rename_folder(
-                ctx.clone(),
-                Mutation {
-                    identity: identity(&fixture.scope, 34),
-                    preconditions: Preconditions::default(),
-                    input: RenameFolder {
-                        folder: original.value.parent,
-                        name: folder.into(),
-                    },
-                },
-            )
-            .await
-            .unwrap();
+        rename_folder(&fixture, original.value.parent, folder).await;
         let worker = worker.unwrap_or_else(|| fixture.start());
         let mut status = worker.status();
         let settled = tokio::time::timeout(

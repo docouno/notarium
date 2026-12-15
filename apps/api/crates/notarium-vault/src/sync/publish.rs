@@ -68,6 +68,33 @@ impl Worker<'_> {
             })
     }
 
+    // A save can invalidate either a replacement or the source of a
+    // rename. Admit it only after proving the old plan was not installed.
+    pub(super) fn release_changed_source(
+        &mut self,
+        id: &NoteId,
+        source: &Path,
+        stamp: &FileStamp,
+    ) -> Result<bool, VaultError> {
+        let pending = self.pending.iter().find(|intent| {
+            let Action::Publish(action) = &intent.action else {
+                return false;
+            };
+            action.purpose == PublishPurpose::Note
+                && &action.desired.note == id
+                && ((intent.target == source
+                    && action.expected.as_ref().is_some_and(|old| old != stamp))
+                    || action
+                        .retire
+                        .as_ref()
+                        .is_some_and(|(path, old)| path == source && old != stamp))
+        });
+        match pending.cloned() {
+            Some(mut intent) => self.abandon_preparation(&mut intent),
+            None => Ok(true),
+        }
+    }
+
     pub(super) async fn materialize(&mut self, id: &NoteId) -> Result<(), VaultError> {
         self.deferred.remove(id);
         // Even a name that never reached disk can have blocked the
@@ -216,25 +243,11 @@ impl Worker<'_> {
                 Err(error) => return Err(error.into()),
             };
             if let Some(observed) = observed {
-                // A save can invalidate a pending replacement. Only retire
-                // the preparation if the namespace proves it was not applied.
-                if old_path == target
-                    && let Some(mut pending) = self.pending.iter().find(|intent| {
-                        intent.target == target && matches!(&intent.action, Action::Publish(action)
-                            if action.purpose == PublishPurpose::Note && action.desired.note == *id
-                                && action.expected.as_ref().is_some_and(|stamp| stamp != &observed.stamp))
-                    }).cloned()
-                    && !self.abandon_preparation(&mut pending)?
-                {
+                if !self.release_changed_source(id, &old_path, &observed.stamp)? {
                     return self.conflict(&target, ConflictReason::UnresolvedPublication, None);
                 }
                 // An editor can atomically replace a file with identical bytes.
-                let waiting_for_copy = self.pending_copy_notes().any(|note| note == id);
-                let restored_base = waiting_for_copy && old.file.digest == observed.stamp.digest;
-                if !same_file(&old.file, &observed.stamp)
-                    && observed.bytes != bytes.as_bytes()
-                    && !restored_base
-                {
+                if old.file.digest != observed.stamp.digest && observed.bytes != bytes.as_bytes() {
                     // A change against the same base belongs to disk
                     // admission, including a save after a failed ID patch.
                     if old.revision == current.note.revision {
@@ -249,7 +262,7 @@ impl Worker<'_> {
                 }
                 // Returning to either the published base or the current
                 // head cancels the need for a copy, even on a rename.
-                if waiting_for_copy {
+                if self.pending_copy_notes().any(|note| note == id) {
                     self.release_former_targets(id, Some(&target), None)?;
                 }
                 if old_path == target {

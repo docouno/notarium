@@ -1058,6 +1058,16 @@ async fn restoring_the_base_ciphertext_cancels_a_blocked_copy() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn releasing_a_copy_after_an_offline_canonical_rename_keeps_one_ciphertext_owner() {
+    reconcile_diverged_ciphertext(CopyName::MovedRenameOffline).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn atomic_save_of_identical_ciphertext_does_not_create_a_copy() {
+    reconcile_diverged_ciphertext(CopyName::IdenticalSave).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn returning_ciphertext_offline_clears_the_previous_move_conflict() {
     reconcile_diverged_ciphertext(CopyName::MovedBack).await;
 }
@@ -1151,6 +1161,8 @@ enum CopyName {
         alias: bool,
     },
     MovedNewRevision,
+    MovedRenameOffline,
+    IdenticalSave,
     MovedBack,
     NewRevision,
     Renamed {
@@ -1235,7 +1247,13 @@ async fn reconcile_diverged_ciphertext(name: CopyName) {
         &note,
     )
     .unwrap();
-    fs::write(&main, &from_disk).unwrap();
+    if matches!(name, CopyName::IdenticalSave) {
+        let replacement = directory.with_file_name("identical.md");
+        fs::copy(&main, &replacement).unwrap();
+        fs::rename(replacement, &main).unwrap();
+    } else {
+        fs::write(&main, &from_disk).unwrap();
+    }
     let from_canonical = encrypted("Canonical edition", FIRST_ARMOR);
     let advance = async |base_revision: RevisionId, source: &str, tag| {
         let result = fixture
@@ -1272,16 +1290,45 @@ async fn reconcile_diverged_ciphertext(name: CopyName) {
     );
     let mut projected =
         carrier::materialize(&from_canonical, DocClass::EncryptedNote, &note).unwrap();
+    if matches!(name, CopyName::IdenticalSave) {
+        let worker = fixture.start();
+        let settled = ready(&mut worker.status(), |_| true).await;
+        assert!(settled.conflicts.is_empty(), "{settled:?}");
+        assert_eq!(settled.cursor, committed.receipt.seq());
+        assert_eq!(fs::read_to_string(&main).unwrap(), projected);
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), 1);
+        worker.shutdown().await.unwrap();
+        fixture.runtime.shutdown().await.unwrap();
+        return;
+    }
     if matches!(
         name,
         CopyName::MovedOffline
             | CopyName::MovedBlocked { .. }
             | CopyName::MovedNewRevision
+            | CopyName::MovedRenameOffline
             | CopyName::MovedBack
     ) {
         let moved = directory.join("moved.md");
         fs::rename(&main, &moved).unwrap();
         let mut seq = committed.receipt.seq();
+        let published = if matches!(name, CopyName::MovedRenameOffline) {
+            seq = fixture.rename(&note, "renamed", 74).await;
+            let current = fixture
+                .store
+                .read_vault_note(&context(&fixture.scope), &note)
+                .await
+                .unwrap()
+                .unwrap();
+            conflict = directory.join(
+                carrier::conflict_filename("cipher", &current.note.revision)
+                    .unwrap()
+                    .as_str(),
+            );
+            directory.join("renamed.md")
+        } else {
+            main.clone()
+        };
         let blocked = !matches!(name, CopyName::MovedOffline);
         let blocker = if matches!(name, CopyName::MovedBlocked { alias: true }) {
             conflict.with_extension("MD")
@@ -1330,6 +1377,7 @@ async fn reconcile_diverged_ciphertext(name: CopyName) {
                     ready(&mut status, |state| {
                         state.cursor == seq
                             && conflict.exists()
+                            && published.exists()
                             && state
                                 .conflicts
                                 .iter()
@@ -1348,7 +1396,7 @@ async fn reconcile_diverged_ciphertext(name: CopyName) {
                 issue.preserved_path.as_deref(),
                 conflict.strip_prefix(&directory).ok()
             );
-            assert_eq!(fs::read_to_string(&main).unwrap(), projected);
+            assert_eq!(fs::read_to_string(&published).unwrap(), projected);
             assert_eq!(fs::read_to_string(&conflict).unwrap(), from_disk);
             assert!(!moved.exists());
             if matches!(name, CopyName::MovedNewRevision) {

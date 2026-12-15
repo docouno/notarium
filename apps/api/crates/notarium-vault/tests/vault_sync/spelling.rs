@@ -40,6 +40,64 @@ async fn canonical_case_rename_retires_only_the_confirmed_spelling() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn matching_offline_renames_keep_the_note_editable_without_an_extra_revision() {
+    let fixture = Fixture::open().await;
+    let note = fixture.create("source", 71).await;
+    let source = fixture.root.join("source.md");
+    let target = fixture.root.join("target.md");
+    let worker = fixture.start();
+    ready(&mut worker.status(), |_| true).await;
+    assert_observed(&fixture, &note, "source.md").await;
+    worker.shutdown().await.unwrap();
+
+    fs::rename(&source, &target).unwrap();
+    let renamed = fixture.rename(&note, "target", 72).await;
+    let ctx = context(&fixture.scope);
+    let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
+    let check = async |state: VaultStatus, cursor: SpaceSeq, body: &str| {
+        assert!(state.conflicts.is_empty(), "{state:?}");
+        assert_eq!(state.cursor, cursor);
+        assert_eq!(fixture.store.vault_head(&ctx).await.unwrap(), cursor);
+        assert!(!source.exists());
+        assert_eq!(disk_id(&target).as_ref(), Some(&note));
+        let current = fixture
+            .store
+            .read_vault_note(&ctx, &note)
+            .await
+            .unwrap()
+            .unwrap();
+        let observed = fixture
+            .store
+            .vault_observation_for(&ctx, &binding, &note)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(current.slug, "target");
+        assert_eq!(current.carrier, body);
+        assert_eq!(observed.path.relative, "target.md");
+        assert_eq!(observed.revision, current.note.revision);
+    };
+
+    let worker = fixture.start();
+    let mut status = worker.status();
+    let seeded = ready(&mut status, |_| true).await;
+    check(seeded, renamed, "# Start\n\nInitial words.\n").await;
+    let text = fs::read_to_string(&target).unwrap();
+    fs::write(&target, text.replace("Initial words.", "After rename.")).unwrap();
+    let edited = ready(&mut status, |state| state.cursor > renamed).await;
+    let cursor = edited.cursor;
+    assert_eq!(cursor.get(), renamed.get() + 1);
+    check(edited, cursor, "# Start\n\nAfter rename.\n").await;
+    worker.shutdown().await.unwrap();
+
+    let worker = fixture.start();
+    let restarted = ready(&mut worker.status(), |_| true).await;
+    check(restarted, cursor, "# Start\n\nAfter rename.\n").await;
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn canonical_folder_case_rename_publishes_notes_individually() {
     let fixture = Fixture::open().await;
     let original = fixture.root.join("inbox");
