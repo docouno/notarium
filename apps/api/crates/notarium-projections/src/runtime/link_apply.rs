@@ -84,6 +84,8 @@ fn convert_note(row: &ProjectedNote) -> Result<LinkNote, PortError> {
 pub(super) struct ColdLinks {
     index: Scratch,
     after: Option<Key>,
+    pending: Vec<(Key, Vec<u8>)>,
+    pending_bytes: usize,
 }
 
 impl ColdLinks {
@@ -91,48 +93,66 @@ impl ColdLinks {
         Self {
             index: Scratch::new(scratch_dir, stop),
             after: None,
+            pending: Vec::new(),
+            pending_bytes: 0,
         }
     }
 
-    pub async fn add_batch(
+    async fn queue(&mut self, key: Key, value: Vec<u8>) -> Result<(), PortError> {
+        self.pending_bytes += key.entry_bytes(value.capacity());
+        self.pending.push((key, value));
+        // Flush even a single oversized entry, keeping small writes batched.
+        if self.pending_bytes >= spill::MEMORY_BYTES {
+            self.flush().await?;
+        }
+        Ok(())
+    }
+
+    async fn flush(&mut self) -> Result<(), PortError> {
+        self.pending_bytes = 0;
+        self.index
+            .put_batch_async(std::mem::take(&mut self.pending))
+            .await
+    }
+
+    pub async fn add_note(
         &mut self,
-        rows: &[NoteProjection],
+        projected: &NoteProjection,
         folders: &FolderTopology,
     ) -> Result<Vec<DerivedMutation>, PortError> {
-        let mut entries = Vec::with_capacity(rows.len() * 4);
-        let mut mutations = Vec::with_capacity(rows.len() * 3);
-        for projected in rows {
-            let row = &projected.row;
-            let note = convert_note(row)?;
-            if row.lifecycle == Lifecycle::Active {
-                entries.push((
-                    Scratch::slot_key(&note.parent, &note.slug_fold),
-                    Scratch::encode_value(&note.id)?,
-                ));
-            }
-            for key in candidate_keys(&row.space_id, &note, folders) {
-                entries.push((Scratch::candidate_key(&key), Scratch::encode_value(&key)?));
-                mutations.push(DerivedMutation::UpsertCandidate(key));
-            }
-            if row.doc_class != DocClass::EncryptedNote && row.lifecycle != Lifecycle::Purged {
-                for (ordinal, raw) in projected.links.iter().enumerate() {
-                    let ordinal = checked_ordinal(ordinal)?;
-                    entries.push((
-                        Key::new(spill::COLD_LINK)
-                            .number(note.dense_id)
-                            .number(ordinal),
-                        Scratch::encode_value(&(
-                            note.dense_id,
-                            &note.parent,
-                            note.visible,
-                            ordinal,
-                            raw,
-                        ))?,
-                    ));
-                }
+        let row = &projected.row;
+        let note = convert_note(row)?;
+        if row.lifecycle == Lifecycle::Active {
+            self.queue(
+                Scratch::slot_key(&note.parent, &note.slug_fold),
+                Scratch::encode_value(&note.id)?,
+            )
+            .await?;
+        }
+        let mut mutations = Vec::new();
+        for key in candidate_keys(&row.space_id, &note, folders) {
+            self.queue(Scratch::candidate_key(&key), Scratch::encode_value(&key)?)
+                .await?;
+            mutations.push(DerivedMutation::UpsertCandidate(key));
+        }
+        if row.doc_class != DocClass::EncryptedNote && row.lifecycle != Lifecycle::Purged {
+            for (ordinal, raw) in projected.links.iter().enumerate() {
+                let ordinal = checked_ordinal(ordinal)?;
+                self.queue(
+                    Key::new(spill::COLD_LINK)
+                        .number(note.dense_id)
+                        .number(ordinal),
+                    Scratch::encode_value(&(
+                        note.dense_id,
+                        &note.parent,
+                        note.visible,
+                        ordinal,
+                        raw,
+                    ))?,
+                )
+                .await?;
             }
         }
-        self.index.put_batch_async(entries).await?;
         Ok(mutations)
     }
 
@@ -147,6 +167,7 @@ impl ColdLinks {
     ) -> Result<Vec<DerivedMutation>, PortError> {
         let space = space.clone();
         let folders = Arc::clone(folders);
+        self.flush().await?;
         let after = self.after.clone();
         let (mutations, next_after) = self
             .index
@@ -671,8 +692,10 @@ impl<'a> LinkStage<'a> {
                 .store
                 .link_page(&self.scope.space_id, address, after.as_ref(), page())
                 .await?;
-            let count = links.len();
-            after = links.last().map(LinkPosition::from);
+            let Some(last) = links.last() else {
+                return Ok(());
+            };
+            after = Some(LinkPosition::from(last));
             let mut previous = None;
             for old in links {
                 if self
@@ -721,9 +744,6 @@ impl<'a> LinkStage<'a> {
                     sink.push(vec![mutation]).await?;
                 }
             }
-            if count < usize::from(PAGE) {
-                return Ok(());
-            }
         }
     }
 
@@ -769,7 +789,7 @@ impl<'a> LinkStage<'a> {
                         page(),
                     )
                     .await?;
-                old_done = rows.len() < usize::from(PAGE);
+                old_done = rows.is_empty();
                 old_after = rows.last().map(LinkPosition::from);
                 old = rows.into();
             }

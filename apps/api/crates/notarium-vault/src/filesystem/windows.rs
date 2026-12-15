@@ -455,7 +455,7 @@ pub fn park_private_capture(
     from: &OsStr,
     target: &Dir,
     to: &OsStr,
-    expected: Option<&FileStamp>,
+    expected: &FileStamp,
 ) -> io::Result<ParkAction> {
     relocate_or_dispose_capture(source, from, target, to, expected).map_err(|error| {
         if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) {
@@ -472,27 +472,20 @@ fn relocate_or_dispose_capture(
     from: &OsStr,
     target: &Dir,
     to: &OsStr,
-    expected: Option<&FileStamp>,
+    expected: &FileStamp,
 ) -> io::Result<ParkAction> {
     let mut file = open_rename_source(source, from)?;
     verify_name(&file, from)?;
-    if file.metadata()?.is_dir() {
-        verify_capture_tree(&Dir::from_std_file(file.try_clone()?.into_std()))?;
-    } else {
-        super::checked_file_metadata(&file)?;
-        if let Err(error) = verify_private_file(&file) {
-            // A same-volume move could preserve this DACL across the private
-            // boundary. A verified unchanged file can instead be disposed of
-            // through its held handle while excluding writers and renames.
-            if error.kind() == io::ErrorKind::PermissionDenied
-                && let Some(expected) = expected
-                && matches_open(&mut file, expected)?
-            {
-                dispose_shared_held(file)?;
-                return Ok(ParkAction::Disposed);
-            }
-            return Err(error);
+    super::checked_file_metadata(&file)?;
+    if let Err(error) = verify_private_file(&file) {
+        // A same-volume move could preserve this DACL across the private
+        // boundary. A verified unchanged file can instead be disposed of
+        // through its held handle while excluding writers and renames.
+        if error.kind() == io::ErrorKind::PermissionDenied && matches_open(&mut file, expected)? {
+            dispose_shared_held(file)?;
+            return Ok(ParkAction::Disposed);
         }
+        return Err(error);
     }
     rename_held(target, &file, to)?;
     Ok(ParkAction::Relocated)
@@ -536,55 +529,10 @@ pub fn verify_parked_capture(dir: &Dir, name: &OsStr) -> io::Result<()> {
     if is_link(&metadata) {
         return Err(unsafe_acl());
     }
-    if metadata.is_dir() {
-        let captured = open_child_dir(dir, name)?;
-        require_same_mount(dir, &captured)?;
-        verify_capture_tree(&captured)?;
-    } else {
-        drop(
-            super::private_file_entry(dir, name)?
-                .ok_or_else(|| conflict("the private recovery entry disappeared"))?,
-        );
-    }
-    Ok(())
-}
-
-fn verify_capture_tree(tree: &Dir) -> io::Result<()> {
-    use notarium_core::ports::{MAX_ABILITY_AUX_FILES, MAX_ABILITY_AUX_PATH_BYTES};
-    const MAX_COMPONENTS: usize = MAX_ABILITY_AUX_PATH_BYTES.div_ceil(2);
-    let mut remaining = (MAX_ABILITY_AUX_FILES + 1) * MAX_COMPONENTS;
-    verify_capture_subtree(tree, MAX_COMPONENTS, &mut remaining)
-}
-
-fn verify_capture_subtree(dir: &Dir, depth: usize, remaining: &mut usize) -> io::Result<()> {
-    // A same-volume NTFS rename preserves the child DACLs. Start at the held
-    // owner-only tree root so no other account can alter names while the
-    // captured directory entries are being verified.
-    verify_storage_dir(dir)?;
-    for entry in dir.entries()? {
-        if depth == 0 || *remaining == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "a Windows capture tree exceeds the bounded ACL verification",
-            ));
-        }
-        *remaining -= 1;
-        let name = entry?.file_name();
-        let metadata = dir.symlink_metadata(&name)?;
-        if is_link(&metadata) {
-            return Err(unsafe_acl());
-        }
-        if metadata.is_dir() {
-            let child = open_child_dir(dir, &name)?;
-            require_same_mount(dir, &child)?;
-            verify_capture_subtree(&child, depth - 1, remaining)?;
-        } else {
-            drop(
-                super::private_file_entry(dir, &name)?
-                    .ok_or_else(|| conflict("the private recovery entry disappeared"))?,
-            );
-        }
-    }
+    drop(
+        super::private_file_entry(dir, name)?
+            .ok_or_else(|| conflict("the private recovery entry disappeared"))?,
+    );
     Ok(())
 }
 
@@ -604,20 +552,6 @@ fn open_rename_source(source: &Dir, from: &OsStr) -> io::Result<File> {
     Ok(file)
 }
 
-pub fn exchange_dirs(parent: &Dir, from: &OsStr, to: &OsStr) -> io::Result<()> {
-    let transaction = Transaction::new()?;
-    let source = transaction.open(parent, from, true)?;
-    let target = transaction.open(parent, to, true)?;
-    let mut scratch = from.to_owned();
-    scratch.push("-exchange");
-    rename_held(parent, &target, &scratch).map_err(transaction_issue)?;
-    rename_held(parent, &source, to).map_err(transaction_issue)?;
-    rename_held(parent, &target, from).map_err(transaction_issue)?;
-    drop(target);
-    drop(source);
-    transaction.commit()
-}
-
 pub fn replace_existing(
     parent: &Dir,
     from: &OsStr,
@@ -628,8 +562,8 @@ pub fn replace_existing(
     mode: PublishMode,
 ) -> io::Result<CapturedAt> {
     let transaction = Transaction::new()?;
-    let mut source = transaction.open(parent, from, false)?;
-    let mut target = transaction.open(parent, to, false)?;
+    let mut source = transaction.open(parent, from)?;
+    let mut target = transaction.open(parent, to)?;
     if !matches_open(&mut source, staged)? || !matches_open(&mut target, expected)? {
         return Ok(CapturedAt::Conflict);
     }
@@ -990,7 +924,7 @@ impl Transaction {
         Ok(Self(unsafe { OwnedHandle::from_raw_handle(handle) }))
     }
 
-    fn open(&self, parent: &Dir, name: &OsStr, directory: bool) -> io::Result<File> {
+    fn open(&self, parent: &Dir, name: &OsStr) -> io::Result<File> {
         let path = wide_z(pinned_path(parent)?.join(name).as_os_str())?;
         // SAFETY: The terminated path comes from the pinned parent. A writer
         // handle obtains a transactional lock. No writes are issued against the
@@ -1011,13 +945,7 @@ impl Transaction {
         };
         let file = cap_file(handle).map_err(transaction_issue)?;
         let metadata = file.metadata()?;
-        if is_link(&metadata)
-            || if directory {
-                !metadata.is_dir()
-            } else {
-                !metadata.is_file()
-            }
-        {
+        if is_link(&metadata) || !metadata.is_file() {
             return Err(invalid(
                 "transactional entry is not the expected regular type",
             ));

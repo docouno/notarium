@@ -1,29 +1,17 @@
-//! Materialize only the accepted schema and explicitly bound owned packages.
+//! One-way publication of the accepted schema and explicitly bound Skill notes.
 
-use std::{collections::BTreeMap, fmt::Write, path::PathBuf};
+use std::{collections::BTreeMap, fmt::Write};
 
-use notarium_canonical::{
-    CanonicalStore,
-    domain::packages::{ABILITY_ENTRYPOINT_KEY, MAX_ABILITY_PACKAGE_RAW_BYTES},
-};
 use notarium_core::{
     DomainError,
-    error::{PortError, ValidationReason},
-    model::AbilityResourceName,
-    ports::{
-        AbilityPackageRevision, MAX_ABILITY_AUX_FILES, MAX_ABILITY_AUX_PATH_BYTES,
-        ReadAbilityResource, SpaceContext,
-    },
+    error::PortError,
     query::{FieldSchema, FieldType, ScalarType},
 };
-use notarium_syntax::unicode::{PortableFilename, lookup_key};
 
 mod publication;
-use crate::filesystem::is_internal_name;
 pub use publication::{MaterialError, ReservedConflict, ReservedConflictKind, ReservedMaterials};
 
 pub const FIELDS_SCHEMA_PATH: &str = ".notarium/fields/schema.yaml";
-pub const ABILITIES_DIRECTORY: &str = ".notarium/abilities";
 
 fn scalar_name(scalar: ScalarType) -> &'static str {
     match scalar {
@@ -83,49 +71,6 @@ pub fn schema_yaml(fields: &BTreeMap<String, FieldSchema>) -> String {
     yaml
 }
 
-type ManifestPaths = BTreeMap<String, PathBuf>;
-
-fn manifest_paths(package: &AbilityPackageRevision) -> Result<ManifestPaths, DomainError> {
-    if !package.manifest.contains_key(ABILITY_ENTRYPOINT_KEY) {
-        return Err(DomainError::validation(ValidationReason::InvalidState));
-    }
-    if package.manifest.len() > MAX_ABILITY_AUX_FILES + 1 {
-        return Err(DomainError::validation(ValidationReason::BudgetExceeded));
-    }
-    let mut paths = BTreeMap::new();
-    let mut entries = BTreeMap::new();
-    for path in package.manifest.keys() {
-        if path.len() > MAX_ABILITY_AUX_PATH_BYTES {
-            return Err(DomainError::validation(ValidationReason::FilenameTooLong));
-        }
-        let mut actual = PathBuf::new();
-        let mut folded = String::new();
-        let mut segments = path.split('/').peekable();
-        while let Some(segment) = segments.next() {
-            PortableFilename::parse(segment)?;
-            if is_internal_name(segment.as_ref()) {
-                return Err(DomainError::validation(
-                    ValidationReason::InvalidPathComponent,
-                ));
-            }
-            actual.push(segment);
-            if !folded.is_empty() {
-                folded.push('/');
-            }
-            folded.push_str(&lookup_key(segment));
-            let directory = segments.peek().is_some();
-            if let Some((previous, was_directory)) =
-                entries.insert(folded.clone(), (actual.clone(), directory))
-                && (previous != actual || !directory || !was_directory)
-            {
-                return Err(DomainError::validation(ValidationReason::DuplicateKey));
-            }
-        }
-        paths.insert(path.clone(), actual);
-    }
-    Ok(paths)
-}
-
 fn no_access(error: &PortError) -> bool {
     matches!(
         error,
@@ -133,53 +78,9 @@ fn no_access(error: &PortError) -> bool {
     )
 }
 
-async fn read_ability_files(
-    store: &CanonicalStore,
-    ctx: &SpaceContext,
-    revision: &AbilityPackageRevision,
-) -> Result<Option<BTreeMap<PathBuf, Vec<u8>>>, MaterialError> {
-    let mut files = BTreeMap::new();
-    let mut total_bytes = 0;
-    for (key, path) in manifest_paths(revision)? {
-        let name = if key == ABILITY_ENTRYPOINT_KEY {
-            AbilityResourceName::Entrypoint
-        } else {
-            AbilityResourceName::Auxiliary(key.clone())
-        };
-        let read = store
-            .read_ability_resource(
-                ctx.clone(),
-                ReadAbilityResource {
-                    ability: revision.ability.clone(),
-                    package_revision: revision.revision.clone(),
-                    resource: name,
-                },
-            )
-            .await;
-        let content = match read {
-            Ok(value) => value,
-            Err(error) if no_access(&error) => return Ok(None),
-            Err(error) => return Err(error.into()),
-        };
-        let text = content.explicit_read(ctx.auth())?;
-        let expected = revision.manifest[&key];
-        if content.digest() != expected || notarium_syntax::content_digest(text) != expected {
-            return Err(DomainError::validation(ValidationReason::InvalidDigest).into());
-        }
-        total_bytes += text.len() as u64;
-        if total_bytes > MAX_ABILITY_PACKAGE_RAW_BYTES {
-            return Err(DomainError::validation(ValidationReason::BudgetExceeded).into());
-        }
-        files.insert(path, text.as_bytes().to_vec());
-    }
-    Ok(Some(files))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::paths::digest;
-    use notarium_core::ids::{AbilityId, RevisionId};
 
     #[test]
     fn exports_the_typed_descriptor_in_stable_order() {
@@ -218,29 +119,5 @@ mod tests {
             )
         );
         assert_eq!(schema_yaml(&BTreeMap::new()), "version: 1\nfields: {}\n");
-    }
-
-    #[test]
-    fn manifest_rejects_traversal_aliases_and_file_directory_shadowing() {
-        let build = |aux: &[&str]| AbilityPackageRevision {
-            ability: AbilityId::from_bytes([1; 16]),
-            revision: RevisionId::from_bytes([2; 16]),
-            manifest: std::iter::once(ABILITY_ENTRYPOINT_KEY)
-                .chain(aux.iter().copied())
-                .map(|key| (key.into(), digest(b"fixture")))
-                .collect(),
-        };
-        for keys in [
-            &["../outside"][..],
-            &["skILL.md"],
-            &["skill.md/a"],
-            &["shared/File", "SHARED/another"],
-            &["file", "file/child"],
-            &["docs//file"],
-            &["docs/.notarium-stage-f7fb31da8fef9d54"],
-        ] {
-            assert!(manifest_paths(&build(keys)).is_err(), "{keys:?}");
-        }
-        assert!(manifest_paths(&build(&["docs/readme", "docs/details"])).is_ok());
     }
 }

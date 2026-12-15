@@ -1,6 +1,6 @@
 use notarium_core::{
     DomainError,
-    auth::{EngineAuthContext, PrincipalKind},
+    auth::EngineAuthContext,
     error::{PortError, ValidationReason},
     ids::{ContentDigest, HistoryIncarnation, NoteId, RevisionId, SpaceSeq},
     model::{HistoryScope, PathTarget},
@@ -127,7 +127,7 @@ pub(super) fn check_actor(
         .ok_or(DomainError::ResourceNotFound)?;
     // Private binding state contains names of publications that can survive
     // domain erasure. Keep it with the original human installation actor.
-    if auth.kind() != &PrincipalKind::DirectHuman
+    if !auth.is_interactive_direct_human()
         || grant.project_root.is_some()
         || grant.read_classes.is_empty()
     {
@@ -146,16 +146,7 @@ pub(super) fn check_path(path: &VaultPath) -> Result<(), PortError> {
     for component in path.relative.split('/') {
         PortableFilename::parse(component)?;
         let key = keys.next().ok_or_else(invalid)?;
-        if key.is_empty()
-            || key == "."
-            || key == ".."
-            || key.contains('\\')
-            || key.chars().any(char::is_control)
-        {
-            return Err(invalid().into());
-        }
-        let folded = lookup_key(component);
-        if matches!(folded.as_str(), ".git" | ".notarium") || folded.starts_with(".notarium-") {
+        if component.starts_with('.') || key != lookup_key(component) {
             return Err(invalid().into());
         }
     }
@@ -714,13 +705,19 @@ impl CanonicalStore {
         check_actor(ctx.auth(), ctx.scope(), &space)?;
         self.inner
             .check_writer_epoch(&space.scope.space_id, space.active_epoch)?;
-        self.with_auxiliary_command(Some((&budget, deadline)), Ok, move |tx| {
-            Box::pin(async move {
-                let space = lock_and_check_space_tx(tx, &space.scope, space.active_epoch).await?;
-                check_actor(ctx.auth(), ctx.scope(), &space)?;
-                operation(tx, ctx, space).await
-            })
-        })
+        self.with_standalone_command(
+            space.scope.space_id.clone(),
+            Some((&budget, deadline)),
+            Ok,
+            move |tx| {
+                Box::pin(async move {
+                    let space =
+                        lock_and_check_space_tx(tx, &space.scope, space.active_epoch).await?;
+                    check_actor(ctx.auth(), ctx.scope(), &space)?;
+                    operation(tx, ctx, space).await
+                })
+            },
+        )
         .await
     }
 }

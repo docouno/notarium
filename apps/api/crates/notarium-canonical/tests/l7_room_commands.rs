@@ -247,6 +247,7 @@ async fn canonical_room_command_settlement(store: &CanonicalStore) -> Observatio
             command(
                 &ctx,
                 CreateNote {
+                    folder_page: false,
                     note: note.clone(),
                     parent: None,
                     slug: "draft".into(),
@@ -342,6 +343,8 @@ async fn canonical_room_command_settlement(store: &CanonicalStore) -> Observatio
         )
         .await
         .unwrap();
+    assert!(!committed.replayed);
+    assert!(replayed.replayed);
     assert_eq!(replayed.receipt, committed.receipt);
     let durable = store
         .read_collab_session(Some(&ctx.budget), &scope, &note)
@@ -456,6 +459,7 @@ async fn rejects_superseded_filename_pin(
                 note: note.clone(),
                 slug: slug.into(),
                 title: None,
+                plan: None,
             },
         )
     };

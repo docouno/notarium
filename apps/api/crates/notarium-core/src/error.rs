@@ -37,6 +37,7 @@ pub enum ValidationReason {
     ClassMismatch,
     ClassEgressForbidden,
     ProviderConsentRequired,
+    ProviderContentFiltered,
     ProtectedField,
     InvalidPathComponent,
     FilenameTooLong,
@@ -52,6 +53,9 @@ pub enum ValidationReason {
     PendingView,
     AmbiguousSection,
     UnsupportedContainer,
+    InvalidArchive,
+    UnsupportedArchiveEntry,
+    ArchivePathConflict,
     InvalidAgeCarrier,
     InvalidArmor,
     MissingModelProfile,
@@ -60,6 +64,7 @@ pub enum ValidationReason {
     BudgetExceeded,
     GenerationMismatch,
     ScopeMismatch,
+    TitleTooLong,
 }
 
 /// Structured positions are facts, never source snippets or parser messages.

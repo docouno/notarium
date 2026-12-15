@@ -11,7 +11,8 @@ CREATE TABLE IF NOT EXISTS schema_meta (
     initialized_at_sec BIGINT NOT NULL,
     initialized_at_nsec INTEGER NOT NULL CHECK (initialized_at_nsec >= 0 AND initialized_at_nsec < 1000000000),
     updated_at_sec BIGINT NOT NULL,
-    updated_at_nsec INTEGER NOT NULL CHECK (updated_at_nsec >= 0 AND updated_at_nsec < 1000000000)
+    updated_at_nsec INTEGER NOT NULL CHECK (updated_at_nsec >= 0 AND updated_at_nsec < 1000000000),
+    open_session_id TEXT
 );
 
 CREATE TABLE IF NOT EXISTS spaces (
@@ -20,11 +21,12 @@ CREATE TABLE IF NOT EXISTS spaces (
     root_folder_id TEXT NOT NULL,
     slug TEXT NOT NULL,
     slug_fold TEXT NOT NULL,
-    space_kind TEXT NOT NULL CHECK (space_kind IN ('personal', 'shared')),
+    space_kind TEXT NOT NULL CHECK (space_kind IN ('personal', 'shared', 'instance')),
     owner_id TEXT NOT NULL,
     lifecycle_state TEXT NOT NULL CHECK (lifecycle_state IN ('active', 'closing', 'archived')),
     active_epoch BIGINT NOT NULL CHECK (active_epoch >= 0),
     last_seq BIGINT NOT NULL CHECK (last_seq >= 0),
+    erasure_batch_seq BIGINT NOT NULL DEFAULT 0 CHECK (erasure_batch_seq BETWEEN 0 AND last_seq),
     settings_json TEXT NOT NULL,
     created_at_sec BIGINT NOT NULL,
     created_at_nsec INTEGER NOT NULL CHECK (created_at_nsec >= 0 AND created_at_nsec < 1000000000)
@@ -32,6 +34,19 @@ CREATE TABLE IF NOT EXISTS spaces (
 
 CREATE UNIQUE INDEX IF NOT EXISTS uq_spaces_slug_fold
     ON spaces (slug_fold);
+
+CREATE TABLE IF NOT EXISTS archive_privacy (
+    space_id TEXT NOT NULL PRIMARY KEY REFERENCES spaces (space_id),
+    generation BIGINT NOT NULL CHECK (generation > 0)
+);
+
+CREATE INDEX IF NOT EXISTS idx_spaces_personal_owner
+    ON spaces (owner_id)
+    WHERE space_kind = 'personal' AND lifecycle_state = 'active';
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_spaces_active_instance
+    ON spaces (space_kind)
+    WHERE space_kind = 'instance' AND lifecycle_state = 'active';
 
 CREATE TABLE IF NOT EXISTS folder_heads (
     space_id TEXT NOT NULL,
@@ -67,6 +82,10 @@ CREATE TABLE IF NOT EXISTS folder_heads (
     FOREIGN KEY (space_id, parent_folder_id) REFERENCES folder_heads (space_id, folder_id)
 );
 
+CREATE INDEX IF NOT EXISTS idx_folder_heads_export_access
+    ON folder_heads (space_id, folder_id, parent_folder_id, is_root)
+    WHERE lifecycle_state = 'active';
+
 CREATE UNIQUE INDEX IF NOT EXISTS uq_folder_heads_root
     ON folder_heads (space_id)
     WHERE is_root = 1;
@@ -80,11 +99,18 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_folder_heads_active_project
     WHERE lifecycle_state = 'active' AND is_project = 1 AND project_slug_fold IS NOT NULL;
 
 CREATE INDEX IF NOT EXISTS idx_folder_heads_parent_lifecycle
-    ON folder_heads (space_id, parent_folder_id, lifecycle_state, folder_id);
+    ON folder_heads (space_id, parent_folder_id, lifecycle_state, folder_id COLLATE "C");
 
 CREATE INDEX IF NOT EXISTS idx_folder_heads_cover
     ON folder_heads (space_id, cover_note_id)
     WHERE cover_note_id IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_folder_heads_active_projects_id
+    ON folder_heads (space_id, folder_id COLLATE "C")
+    WHERE lifecycle_state = 'active' AND is_project = 1;
+
+CREATE INDEX IF NOT EXISTS idx_folder_heads_parent_updated
+    ON folder_heads (space_id, parent_folder_id, updated_seq);
 
 CREATE TABLE IF NOT EXISTS folder_aliases (
     space_id TEXT NOT NULL,
@@ -103,6 +129,9 @@ CREATE INDEX IF NOT EXISTS idx_folder_aliases_lookup
 CREATE INDEX IF NOT EXISTS idx_folder_aliases_projection_seq
     ON folder_aliases (space_id, created_seq);
 
+CREATE INDEX IF NOT EXISTS idx_folder_aliases_parent_seq
+    ON folder_aliases (space_id, old_parent_folder_id, created_seq);
+
 CREATE TABLE IF NOT EXISTS note_heads (
     space_id TEXT NOT NULL,
     note_id TEXT NOT NULL,
@@ -112,7 +141,6 @@ CREATE TABLE IF NOT EXISTS note_heads (
     title TEXT NOT NULL,
     title_fold TEXT NOT NULL,
     doc_class TEXT NOT NULL CHECK (doc_class IN ('user-doc', 'encrypted-note', 'agent-memory', 'skill', 'profile')),
-    ability_id TEXT,
     head_rev_id TEXT NOT NULL,
     content_blake3 BYTEA,
     byte_size BIGINT NOT NULL CHECK (byte_size >= 0),
@@ -135,15 +163,30 @@ CREATE TABLE IF NOT EXISTS note_heads (
     FOREIGN KEY (space_id, parent_folder_id) REFERENCES folder_heads (space_id, folder_id)
 ) WITH (fillfactor = 80);
 
+CREATE INDEX IF NOT EXISTS idx_note_heads_export_access
+    ON note_heads (space_id, note_id, parent_folder_id, doc_class)
+    WHERE lifecycle_state = 'active';
+
 CREATE UNIQUE INDEX IF NOT EXISTS uq_note_heads_active_sibling
     ON note_heads (space_id, parent_folder_id, slug_fold)
     WHERE lifecycle_state = 'active';
 
 CREATE INDEX IF NOT EXISTS idx_note_heads_parent_lifecycle
-    ON note_heads (space_id, parent_folder_id, lifecycle_state, note_id);
+    ON note_heads (space_id, parent_folder_id, lifecycle_state, note_id COLLATE "C");
+
+CREATE INDEX IF NOT EXISTS idx_note_heads_active_skills
+    ON note_heads (space_id, parent_folder_id, note_id COLLATE "C")
+    WHERE doc_class = 'skill' AND lifecycle_state = 'active';
 
 CREATE INDEX IF NOT EXISTS idx_note_heads_created_seq
     ON note_heads (space_id, created_seq, note_id);
+
+CREATE INDEX IF NOT EXISTS idx_note_heads_keyset
+    ON note_heads (space_id, note_id COLLATE "C", created_seq);
+
+CREATE INDEX IF NOT EXISTS idx_note_heads_space_title_fold
+    ON note_heads (space_id, parent_folder_id, (substr(title_fold, 1, 256) COLLATE "C"), note_id COLLATE "C")
+    WHERE lifecycle_state = 'active';
 
 CREATE TABLE IF NOT EXISTS note_aliases (
     space_id TEXT NOT NULL,
@@ -161,7 +204,7 @@ CREATE INDEX IF NOT EXISTS idx_note_aliases_slug_lookup
     ON note_aliases (space_id, old_parent_folder_id, old_slug_fold, created_seq DESC);
 
 CREATE INDEX IF NOT EXISTS idx_note_aliases_title_lookup
-    ON note_aliases (space_id, old_title_norm, created_seq DESC);
+    ON note_aliases (space_id, (substr(old_title_norm, 1, 256) COLLATE "C"), created_seq DESC);
 
 CREATE INDEX IF NOT EXISTS idx_note_aliases_target
     ON note_aliases (space_id, target_note_id);
@@ -191,11 +234,19 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_space_field_schemas_current
 CREATE INDEX IF NOT EXISTS idx_space_field_schemas_vis
     ON space_field_schemas (space_id, visibility_seq DESC);
 
+CREATE TABLE IF NOT EXISTS space_schema_clears (
+    space_id TEXT NOT NULL,
+    history_incarnation BYTEA NOT NULL CHECK (octet_length(history_incarnation) = 16),
+    clear_seq BIGINT NOT NULL CHECK (clear_seq >= 1),
+    PRIMARY KEY (space_id, history_incarnation, clear_seq),
+    FOREIGN KEY (space_id) REFERENCES spaces (space_id)
+);
+
 CREATE TABLE IF NOT EXISTS revisions (
     space_id TEXT NOT NULL,
     history_incarnation BYTEA NOT NULL CHECK (octet_length(history_incarnation) = 16),
     rev_id TEXT NOT NULL,
-    entity_type TEXT NOT NULL CHECK (entity_type IN ('note', 'folder', 'thread', 'ability', 'rank', 'agent_run')),
+    entity_type TEXT NOT NULL CHECK (entity_type IN ('note', 'folder', 'thread', 'rank', 'agent_run')),
     entity_key TEXT NOT NULL,
     space_seq BIGINT NOT NULL CHECK (space_seq >= 0),
     visibility_seq BIGINT NOT NULL CHECK (visibility_seq >= space_seq),
@@ -216,6 +267,10 @@ CREATE TABLE IF NOT EXISTS revisions (
 
 CREATE INDEX IF NOT EXISTS idx_revisions_entity_vis_seq
     ON revisions (space_id, entity_type, entity_key, visibility_seq DESC, space_seq DESC);
+
+CREATE INDEX IF NOT EXISTS idx_revisions_note_entity_space_seq
+    ON revisions (space_id, history_incarnation, entity_key, space_seq DESC, rev_id, visibility_seq)
+    WHERE entity_type = 'note';
 
 CREATE INDEX IF NOT EXISTS idx_revisions_agent_run
     ON revisions (space_id, agent_run_id, entity_type, entity_key, space_seq)
@@ -252,27 +307,8 @@ CREATE TABLE IF NOT EXISTS revision_purge_fences (
     FOREIGN KEY (space_id) REFERENCES spaces (space_id)
 );
 
-CREATE TABLE IF NOT EXISTS ability_packages (
-    space_id TEXT NOT NULL,
-    ability_id TEXT NOT NULL,
-    kind TEXT NOT NULL CHECK (kind IN ('role', 'skill')),
-    slug_fold TEXT NOT NULL,
-    entrypoint_note_id TEXT NOT NULL,
-    manifest_rev_id TEXT NOT NULL,
-    resource_manifest_json TEXT NOT NULL,
-    lifecycle_state TEXT NOT NULL CHECK (lifecycle_state IN ('active', 'trashed', 'purged')),
-    created_seq BIGINT NOT NULL CHECK (created_seq >= 1),
-    updated_seq BIGINT NOT NULL CHECK (updated_seq >= 1),
-    PRIMARY KEY (space_id, ability_id),
-    FOREIGN KEY (space_id, entrypoint_note_id) REFERENCES note_heads (space_id, note_id)
-);
-
-CREATE UNIQUE INDEX IF NOT EXISTS uq_ability_packages_active_slug
-    ON ability_packages (space_id, slug_fold)
-    WHERE lifecycle_state = 'active';
-
-CREATE INDEX IF NOT EXISTS idx_ability_packages_entrypoint
-    ON ability_packages (space_id, entrypoint_note_id);
+CREATE INDEX IF NOT EXISTS idx_revision_purge_fences_seq
+    ON revision_purge_fences (space_id, history_incarnation, purge_seq);
 
 CREATE TABLE IF NOT EXISTS view_rank_overlays (
     space_id TEXT NOT NULL,
@@ -298,36 +334,6 @@ CREATE INDEX IF NOT EXISTS idx_view_rank_overlays_order
 CREATE INDEX IF NOT EXISTS idx_view_rank_overlays_target
     ON view_rank_overlays (space_id, target_note_id);
 
--- A row marks the complete starting state even when the snapshot has no ranks.
-CREATE TABLE IF NOT EXISTS projection_rank_anchors (
-    space_id TEXT NOT NULL PRIMARY KEY,
-    history_incarnation BYTEA NOT NULL CHECK (octet_length(history_incarnation) = 16),
-    anchor_seq BIGINT NOT NULL CHECK (anchor_seq >= 0),
-    FOREIGN KEY (space_id) REFERENCES spaces (space_id)
-);
-
-CREATE TABLE IF NOT EXISTS projection_rank_anchor_rows (
-    space_id TEXT NOT NULL,
-    view_note_id TEXT COLLATE "C" NOT NULL,
-    view_key TEXT COLLATE "C" NOT NULL,
-    target_note_id TEXT COLLATE "C" NOT NULL,
-    group_key_msgpack BYTEA NOT NULL,
-    group_key_hex TEXT NOT NULL,
-    sort_rank_lexo TEXT NOT NULL CHECK (octet_length(sort_rank_lexo) BETWEEN 1 AND 16),
-    rank_rev_id TEXT NOT NULL,
-    placement_revision TEXT NOT NULL,
-    placement_actor_id TEXT NOT NULL,
-    placement_run_id TEXT,
-    updated_seq BIGINT NOT NULL CHECK (updated_seq >= 1),
-    PRIMARY KEY (space_id, view_note_id, view_key, target_note_id),
-    FOREIGN KEY (space_id) REFERENCES projection_rank_anchors (space_id),
-    FOREIGN KEY (space_id, view_note_id) REFERENCES note_heads (space_id, note_id),
-    FOREIGN KEY (space_id, target_note_id) REFERENCES note_heads (space_id, note_id)
-);
-
-CREATE INDEX IF NOT EXISTS idx_projection_rank_anchor_target
-    ON projection_rank_anchor_rows (space_id, target_note_id, view_note_id, view_key);
-
 CREATE TABLE IF NOT EXISTS blob_catalog (
     space_id TEXT NOT NULL,
     content_blake3 BYTEA NOT NULL CHECK (octet_length(content_blake3) = 32),
@@ -338,12 +344,13 @@ CREATE TABLE IF NOT EXISTS blob_catalog (
     admission_state TEXT NOT NULL CHECK (admission_state IN ('open', 'retiring')),
     blob_state TEXT NOT NULL CHECK (blob_state IN ('staging', 'active', 'quarantined', 'retired', 'corrupt')),
     touched_at_ms BIGINT NOT NULL,
+    quarantined_at_ms BIGINT,
     PRIMARY KEY (space_id, content_blake3)
 ) WITH (fillfactor = 80);
 
 CREATE INDEX IF NOT EXISTS idx_blob_catalog_zero_ref
-    ON blob_catalog (space_id, touched_at_ms)
-    WHERE ref_count = 0;
+    ON blob_catalog (space_id, touched_at_ms, content_blake3)
+    WHERE ref_count = 0 AND admission_state = 'open' AND blob_state = 'active';
 
 CREATE TABLE IF NOT EXISTS blob_publications (
     space_id TEXT NOT NULL,
@@ -367,7 +374,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_blob_publications_active_digest
 
 CREATE INDEX IF NOT EXISTS idx_blob_publications_digest_state
     ON blob_publications (space_id, content_blake3, state)
-    WHERE state <> 'active';
+    WHERE state <> 'active' AND state <> 'retired';
 
 CREATE TABLE IF NOT EXISTS blob_parts (
     space_id TEXT NOT NULL,
@@ -388,7 +395,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_blob_parts_physical_key
 
 CREATE TABLE IF NOT EXISTS blob_references (
     space_id TEXT NOT NULL,
-    owner_kind TEXT NOT NULL CHECK (owner_kind IN ('note_revision', 'ability_resource', 'chat_entry', 'chat_pending_input', 'collab_snapshot', 'staged_chat')),
+    owner_kind TEXT NOT NULL CHECK (owner_kind IN ('note_revision', 'chat_entry', 'chat_pending_input', 'collab_snapshot')),
     owner_id TEXT NOT NULL,
     owner_rev_id TEXT NOT NULL,
     resource_key TEXT NOT NULL,
@@ -418,8 +425,25 @@ CREATE TABLE IF NOT EXISTS blob_retirements (
     FOREIGN KEY (space_id) REFERENCES spaces (space_id)
 );
 
-CREATE INDEX IF NOT EXISTS idx_blob_retirements_status
-    ON blob_retirements (status, space_id);
+CREATE INDEX IF NOT EXISTS idx_blob_retirements_recovery
+    ON blob_retirements (space_id, retirement_id)
+    WHERE status = 'pending';
+
+CREATE INDEX IF NOT EXISTS idx_blob_retirements_pending_live
+    ON blob_retirements (space_id)
+    WHERE status = 'pending' AND (reason <> 'gc' OR substr(retirement_id,1,4) <> 'pub_');
+
+CREATE TABLE IF NOT EXISTS blob_gc_retries (
+    space_id TEXT NOT NULL,
+    retirement_id TEXT NOT NULL,
+    retry_at_ms BIGINT NOT NULL,
+    backoff_ms BIGINT NOT NULL DEFAULT 250 CHECK (backoff_ms BETWEEN 250 AND 5000),
+    PRIMARY KEY (space_id, retirement_id),
+    FOREIGN KEY (space_id, retirement_id) REFERENCES blob_retirements (space_id, retirement_id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_blob_gc_retries_due
+    ON blob_gc_retries (retry_at_ms, space_id, retirement_id);
 
 CREATE TABLE IF NOT EXISTS blob_retirement_targets (
     space_id TEXT NOT NULL,
@@ -437,6 +461,10 @@ CREATE TABLE IF NOT EXISTS blob_retirement_targets (
     FOREIGN KEY (space_id, retirement_id) REFERENCES blob_retirements (space_id, retirement_id)
 );
 
+CREATE INDEX IF NOT EXISTS idx_blob_retirement_targets_digest
+    ON blob_retirement_targets (space_id, content_blake3, retirement_id)
+    WHERE retirement_id <> publication_id;
+
 CREATE TABLE IF NOT EXISTS backup_holds (
     backup_id TEXT NOT NULL,
     space_id TEXT NOT NULL,
@@ -447,6 +475,7 @@ CREATE TABLE IF NOT EXISTS backup_holds (
     witness_json TEXT NOT NULL,
     created_at_ms BIGINT NOT NULL,
     owner_generation TEXT NOT NULL DEFAULT '',
+    scoped_export INTEGER NOT NULL DEFAULT 0 CHECK (scoped_export IN (0, 1)),
     PRIMARY KEY (backup_id, space_id),
     FOREIGN KEY (space_id) REFERENCES spaces (space_id)
 );
@@ -454,22 +483,27 @@ CREATE TABLE IF NOT EXISTS backup_holds (
 CREATE INDEX IF NOT EXISTS idx_backup_holds_space
     ON backup_holds (space_id, backup_id);
 
-CREATE TABLE IF NOT EXISTS backup_artifacts (
-    artifact_id TEXT NOT NULL PRIMARY KEY,
+CREATE TABLE IF NOT EXISTS archive_export_cuts (
     backup_id TEXT NOT NULL,
-    installation_id TEXT NOT NULL,
-    encoding TEXT NOT NULL CHECK (encoding IN ('sqlite_snapshot_v1', 'postgres_spool_v1')),
-    schema_version INTEGER NOT NULL CHECK (schema_version >= 1),
-    artifact_rel_path TEXT NOT NULL,
-    byte_size BIGINT NOT NULL CHECK (byte_size >= 0),
-    content_blake3 BYTEA NOT NULL CHECK (octet_length(content_blake3) = 32),
-    witness_json TEXT NOT NULL,
-    state TEXT NOT NULL CHECK (state IN ('preparing', 'ready', 'aborted')),
-    created_at_ms BIGINT NOT NULL
+    space_id TEXT NOT NULL,
+    cutoff_seq BIGINT NOT NULL CHECK (cutoff_seq >= 0),
+    PRIMARY KEY (backup_id, space_id),
+    FOREIGN KEY (backup_id, space_id) REFERENCES backup_holds (backup_id, space_id) ON DELETE CASCADE
 );
 
-CREATE INDEX IF NOT EXISTS idx_backup_artifacts_backup
-    ON backup_artifacts (backup_id);
+CREATE INDEX IF NOT EXISTS idx_archive_export_cuts_space
+    ON archive_export_cuts (space_id, backup_id);
+
+CREATE TABLE IF NOT EXISTS archive_export_shadows (
+    backup_id TEXT NOT NULL,
+    space_id TEXT NOT NULL,
+    entity_kind TEXT NOT NULL CHECK (entity_kind IN ('folder', 'note', 'thread')),
+    entity_id TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    thread_title TEXT CHECK ((entity_kind = 'thread') = (thread_title IS NOT NULL)),
+    PRIMARY KEY (backup_id, space_id, entity_kind, entity_id),
+    FOREIGN KEY (backup_id, space_id) REFERENCES archive_export_cuts (backup_id, space_id) ON DELETE CASCADE
+);
 
 CREATE TABLE IF NOT EXISTS command_receipts (
     space_id TEXT NOT NULL,
@@ -488,6 +522,9 @@ CREATE TABLE IF NOT EXISTS command_receipts (
 
 CREATE INDEX IF NOT EXISTS idx_command_receipts_expires
     ON command_receipts (space_id, expires_at_ms);
+
+CREATE INDEX IF NOT EXISTS idx_command_receipts_seq
+    ON command_receipts (space_id, history_incarnation, canonical_seq);
 
 CREATE INDEX IF NOT EXISTS idx_receipt_exception_pointer ON command_receipts (space_id, response_payload_id) WHERE response_payload_id IS NOT NULL AND
             (response_payload_id <> 'rcpt_pay:' || actor_id || ':' || idempotency_key
@@ -515,7 +552,7 @@ CREATE TABLE IF NOT EXISTS change_log (
     command_id TEXT NOT NULL,
     command_first_seq BIGINT NOT NULL CHECK (command_first_seq >= 1),
     command_last_seq BIGINT NOT NULL CHECK (command_last_seq >= command_first_seq AND space_seq BETWEEN command_first_seq AND command_last_seq),
-    entity_type TEXT NOT NULL CHECK (entity_type IN ('note', 'folder', 'thread', 'job', 'ability')),
+    entity_type TEXT NOT NULL CHECK (entity_type IN ('note', 'folder', 'thread', 'job')),
     entity_id TEXT NOT NULL,
     op_kind TEXT NOT NULL CHECK (op_kind IN ('create', 'edit', 'move', 'rename', 'trash', 'restore', 'purge', 'redact')),
     rev_id TEXT NOT NULL,
@@ -525,6 +562,15 @@ CREATE TABLE IF NOT EXISTS change_log (
     committed_at_ms BIGINT NOT NULL,
     PRIMARY KEY (space_id, space_seq)
 );
+
+CREATE INDEX IF NOT EXISTS idx_change_log_egress_fence
+    ON change_log (space_id, space_seq)
+    WHERE (entity_type = 'note' AND op_kind IN ('move', 'trash', 'restore', 'purge'))
+       OR (entity_type = 'folder' AND op_kind IN ('edit', 'move', 'rename', 'trash', 'restore', 'purge'));
+
+CREATE INDEX IF NOT EXISTS idx_change_log_folder_cuts
+    ON change_log (space_id, history_incarnation, space_seq, command_last_seq)
+    WHERE entity_type = 'folder';
 
 CREATE TABLE IF NOT EXISTS change_payloads (
     space_id TEXT NOT NULL,
@@ -542,7 +588,7 @@ CREATE TABLE IF NOT EXISTS change_payloads (
 
 CREATE TABLE IF NOT EXISTS payload_owners (
     space_id TEXT NOT NULL,
-    payload_kind TEXT NOT NULL CHECK (payload_kind IN ('change_payload', 'command_receipt', 'content_job', 'materialized_observation', 'board_move_history')),
+    payload_kind TEXT NOT NULL CHECK (payload_kind IN ('change_payload', 'command_receipt', 'content_job', 'materialized_observation')),
     payload_id TEXT NOT NULL,
     note_id TEXT NOT NULL,
     PRIMARY KEY (space_id, note_id, payload_kind, payload_id)
@@ -562,41 +608,6 @@ CREATE TABLE IF NOT EXISTS agent_run_heads (
     PRIMARY KEY (space_id, run_id)
 ) WITH (fillfactor = 70);
 
-CREATE TABLE IF NOT EXISTS board_move_history (
-    space_id TEXT NOT NULL,
-    history_incarnation BYTEA NOT NULL CHECK (octet_length(history_incarnation) = 16),
-    command_end_seq BIGINT NOT NULL CHECK (command_end_seq >= 1),
-    ordinal INTEGER NOT NULL CHECK (ordinal >= 0),
-    facts_cutoff_seq BIGINT NOT NULL CHECK (facts_cutoff_seq >= 0),
-    actor_id TEXT NOT NULL,
-    agent_run_id TEXT,
-    view_note_id TEXT NOT NULL,
-    view_key TEXT NOT NULL,
-    view_rev_id TEXT NOT NULL,
-    schema_rev_id TEXT,
-    descriptor_fingerprint BYTEA NOT NULL CHECK (octet_length(descriptor_fingerprint) = 32),
-    target_note_id TEXT NOT NULL,
-    before_placement_revision TEXT,
-    after_placement_revision TEXT NOT NULL,
-    after_rank_rev_id TEXT NOT NULL,
-    physical_precondition_json TEXT NOT NULL,
-    before_placement_msgpack BYTEA NOT NULL,
-    after_placement_msgpack BYTEA NOT NULL,
-    base_order_binding BYTEA NOT NULL CHECK (octet_length(base_order_binding) = 32),
-    PRIMARY KEY (space_id, command_end_seq, ordinal),
-    FOREIGN KEY (space_id) REFERENCES spaces (space_id)
-);
-
-CREATE INDEX IF NOT EXISTS idx_board_move_history_run
-    ON board_move_history (space_id, agent_run_id, command_end_seq DESC, ordinal DESC)
-    WHERE agent_run_id IS NOT NULL;
-
-CREATE INDEX IF NOT EXISTS idx_board_move_history_target
-    ON board_move_history (space_id, target_note_id, command_end_seq DESC);
-
-CREATE INDEX IF NOT EXISTS idx_board_move_history_view
-    ON board_move_history (space_id, view_note_id, view_key, command_end_seq DESC);
-
 CREATE TABLE IF NOT EXISTS chat_threads (
     space_id TEXT NOT NULL,
     history_incarnation BYTEA NOT NULL CHECK (octet_length(history_incarnation) = 16),
@@ -609,13 +620,15 @@ CREATE TABLE IF NOT EXISTS chat_threads (
     head_rev_id TEXT NOT NULL,
     next_entry_seq BIGINT NOT NULL CHECK (next_entry_seq >= 1),
     active_run_id TEXT,
-    ext_space_tainted_mask INTEGER NOT NULL CHECK (ext_space_tainted_mask >= 0),
+    ext_space_tainted_mask BIGINT NOT NULL CHECK (ext_space_tainted_mask >= 0 AND ext_space_tainted_mask <= 4294967295),
     created_seq BIGINT NOT NULL CHECK (created_seq >= 1),
     updated_seq BIGINT NOT NULL CHECK (updated_seq >= 1),
     created_at_sec BIGINT NOT NULL,
     created_at_nsec INTEGER NOT NULL CHECK (created_at_nsec >= 0 AND created_at_nsec < 1000000000),
     updated_at_sec BIGINT NOT NULL,
     updated_at_nsec INTEGER NOT NULL CHECK (updated_at_nsec >= 0 AND updated_at_nsec < 1000000000),
+    active_run_epoch BIGINT CHECK (active_run_epoch IS NULL OR active_run_epoch >= 0),
+    active_run_generation TEXT,
     PRIMARY KEY (space_id, thread_id),
     FOREIGN KEY (space_id) REFERENCES spaces (space_id),
     FOREIGN KEY (space_id, project_folder_id) REFERENCES folder_heads (space_id, folder_id)
@@ -623,6 +636,13 @@ CREATE TABLE IF NOT EXISTS chat_threads (
 
 CREATE INDEX IF NOT EXISTS idx_chat_threads_created_seq
     ON chat_threads (space_id, created_seq, thread_id);
+
+CREATE INDEX IF NOT EXISTS idx_chat_threads_keyset
+    ON chat_threads (space_id, thread_id COLLATE "C", created_seq);
+
+CREATE INDEX IF NOT EXISTS idx_chat_threads_active_run
+    ON chat_threads (space_id, active_run_id)
+    WHERE active_run_id IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS chat_entries (
     space_id TEXT NOT NULL,
@@ -645,14 +665,23 @@ CREATE TABLE IF NOT EXISTS chat_entries (
     created_space_seq BIGINT NOT NULL CHECK (created_space_seq >= 1),
     redacted_at_seq BIGINT,
     checkpoint_stale INTEGER NOT NULL DEFAULT 0 CHECK (checkpoint_stale IN (0, 1)),
+    human_origin INTEGER NOT NULL CHECK (human_origin IN (0, 1)),
+    body_format INTEGER NOT NULL DEFAULT 0 CHECK (body_format IN (0, 1)),
+    compacts_through BIGINT CHECK (
+        (kind = 'compaction' AND compacts_through IS NOT NULL AND compacts_through >= 1 AND compacts_through < entry_seq)
+        OR (kind <> 'compaction' AND compacts_through IS NULL)
+    ),
+    branch_egress_json TEXT,
+    egress_anchor_seq BIGINT CHECK (egress_anchor_seq IS NULL OR (egress_anchor_seq >= 1 AND egress_anchor_seq <= entry_seq)),
     PRIMARY KEY (space_id, thread_id, entry_seq),
-    CHECK (
+    CONSTRAINT chat_entries_egress_anchor_check CHECK (branch_egress_json IS NULL OR egress_anchor_seq = entry_seq),
+    CONSTRAINT chat_entries_body_check CHECK (
         (kind = 'redacted' AND inline_text IS NULL AND payload_blake3 IS NULL AND redacted_at_seq IS NOT NULL)
         OR (
             kind <> 'redacted'
             AND redacted_at_seq IS NULL
             AND (
-                (inline_text IS NOT NULL AND octet_length(inline_text) <= 512 AND payload_blake3 IS NULL)
+                (inline_text IS NOT NULL AND octet_length(inline_text) <= 32768 AND payload_blake3 IS NULL)
                 OR (inline_text IS NULL AND payload_blake3 IS NOT NULL)
             )
         )
@@ -660,7 +689,9 @@ CREATE TABLE IF NOT EXISTS chat_entries (
     FOREIGN KEY (space_id, thread_id) REFERENCES chat_threads (space_id, thread_id),
     FOREIGN KEY (space_id, thread_id, parent_seq) REFERENCES chat_entries (space_id, thread_id, entry_seq),
     FOREIGN KEY (space_id, thread_id, anc_16_seq) REFERENCES chat_entries (space_id, thread_id, entry_seq),
-    FOREIGN KEY (space_id, thread_id, anc_256_seq) REFERENCES chat_entries (space_id, thread_id, entry_seq)
+    FOREIGN KEY (space_id, thread_id, anc_256_seq) REFERENCES chat_entries (space_id, thread_id, entry_seq),
+    FOREIGN KEY (space_id, thread_id, compacts_through) REFERENCES chat_entries (space_id, thread_id, entry_seq),
+    FOREIGN KEY (space_id, thread_id, egress_anchor_seq) REFERENCES chat_entries (space_id, thread_id, entry_seq)
 );
 
 CREATE INDEX IF NOT EXISTS idx_chat_entries_parent
@@ -669,7 +700,7 @@ CREATE INDEX IF NOT EXISTS idx_chat_entries_parent
 
 CREATE INDEX IF NOT EXISTS idx_chat_entries_compaction
     ON chat_entries (space_id, thread_id, entry_seq)
-    WHERE kind = 'compaction';
+    WHERE kind = 'compaction' AND checkpoint_stale = 0;
 
 CREATE INDEX IF NOT EXISTS idx_chat_entries_projection
     ON chat_entries (space_id, thread_id, entry_seq)
@@ -681,6 +712,14 @@ CREATE INDEX IF NOT EXISTS idx_chat_entries_created_change
 CREATE INDEX IF NOT EXISTS idx_chat_entries_redacted_change
     ON chat_entries (space_id, redacted_at_seq, thread_id, entry_seq)
     WHERE redacted_at_seq IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_chat_entries_thread_redacted
+    ON chat_entries (space_id, thread_id, redacted_at_seq, entry_seq)
+    WHERE redacted_at_seq IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_chat_entries_thread_compaction_created
+    ON chat_entries (space_id, thread_id, created_space_seq)
+    WHERE kind = 'compaction';
 
 CREATE TABLE IF NOT EXISTS chat_entry_note_refs (
     space_id TEXT NOT NULL,
@@ -701,6 +740,32 @@ CREATE INDEX IF NOT EXISTS idx_chat_entry_note_refs_created
 CREATE INDEX IF NOT EXISTS idx_chat_entry_note_refs_target
     ON chat_entry_note_refs (space_id, target_space_id, created_space_seq, thread_id, entry_seq, ref_ordinal);
 
+CREATE TABLE IF NOT EXISTS chat_proposals (
+    space_id TEXT NOT NULL,
+    thread_id TEXT NOT NULL,
+    entry_seq BIGINT NOT NULL CHECK (entry_seq >= 1),
+    model_entry_seq BIGINT NOT NULL CHECK (model_entry_seq >= 1 AND model_entry_seq < entry_seq),
+    call_id TEXT NOT NULL,
+    effect_kind TEXT NOT NULL CHECK (effect_kind IN (
+        'create_note', 'move_note', 'edit_note', 'rename_note',
+        'trash_note', 'link', 'append_memory'
+    )),
+    envelope_json TEXT NOT NULL CHECK (
+        octet_length(envelope_json) > 0
+        AND octet_length(envelope_json) <= 262144
+    ),
+    envelope_blake3 BYTEA NOT NULL CHECK (octet_length(envelope_blake3) = 32),
+    created_space_seq BIGINT NOT NULL CHECK (created_space_seq >= 1),
+    PRIMARY KEY (space_id, thread_id, entry_seq),
+    FOREIGN KEY (space_id, thread_id, entry_seq)
+        REFERENCES chat_entries (space_id, thread_id, entry_seq) ON DELETE CASCADE,
+    FOREIGN KEY (space_id, thread_id, model_entry_seq)
+        REFERENCES chat_entries (space_id, thread_id, entry_seq) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_chat_proposals_model_entry
+    ON chat_proposals (space_id, thread_id, model_entry_seq, entry_seq);
+
 CREATE TABLE IF NOT EXISTS chat_pending_inputs (
     space_id TEXT NOT NULL,
     thread_id TEXT NOT NULL,
@@ -715,10 +780,10 @@ CREATE TABLE IF NOT EXISTS chat_pending_inputs (
     status TEXT NOT NULL CHECK (status IN ('pending', 'consumed', 'cancelled')),
     enqueued_seq BIGINT NOT NULL CHECK (enqueued_seq >= 1),
     consumed_entry_seq BIGINT,
-    ext_space_tainted INTEGER NOT NULL DEFAULT 0 CHECK (ext_space_tainted IN (0, 1)),
+    cancelled_by_run_id TEXT,
     PRIMARY KEY (space_id, thread_id, input_id),
-    CHECK (
-        (inline_text IS NOT NULL AND octet_length(inline_text) <= 512 AND payload_blake3 IS NULL)
+    CONSTRAINT chat_pending_inputs_body_check CHECK (
+        (inline_text IS NOT NULL AND octet_length(inline_text) <= 32768 AND payload_blake3 IS NULL)
         OR (inline_text IS NULL AND payload_blake3 IS NOT NULL)
     ),
     FOREIGN KEY (space_id, thread_id) REFERENCES chat_threads (space_id, thread_id)
@@ -731,6 +796,14 @@ CREATE INDEX IF NOT EXISTS idx_chat_pending_inputs_active
     ON chat_pending_inputs (space_id, thread_id, ordinal)
     WHERE status = 'pending';
 
+CREATE INDEX IF NOT EXISTS idx_chat_pending_inputs_consumed
+    ON chat_pending_inputs (space_id, thread_id, consumed_entry_seq)
+    WHERE status = 'consumed';
+
+CREATE INDEX IF NOT EXISTS idx_chat_pending_inputs_cancelled_by_run
+    ON chat_pending_inputs (space_id, thread_id, cancelled_by_run_id, ordinal)
+    WHERE cancelled_by_run_id IS NOT NULL;
+
 CREATE TABLE IF NOT EXISTS collab_sessions (
     space_id TEXT NOT NULL,
     note_id TEXT NOT NULL,
@@ -741,10 +814,15 @@ CREATE TABLE IF NOT EXISTS collab_sessions (
     room_state TEXT NOT NULL CHECK (room_state IN ('closed', 'active', 'fenced')),
     owner_id TEXT,
     updated_seq BIGINT NOT NULL CHECK (updated_seq >= 1),
-    yrs_snapshot_blob BYTEA,
+    -- Read large checkpoints in bounded slices without inflating the entire value.
+    yrs_snapshot_blob BYTEA STORAGE EXTERNAL,
     PRIMARY KEY (space_id, note_id),
     FOREIGN KEY (space_id, note_id) REFERENCES note_heads (space_id, note_id)
 );
+
+CREATE INDEX IF NOT EXISTS idx_collab_sessions_unclosed
+    ON collab_sessions (space_id, room_state, note_id)
+    WHERE room_state <> 'closed';
 
 CREATE TABLE IF NOT EXISTS collab_update_log (
     space_id TEXT NOT NULL,
@@ -761,8 +839,12 @@ CREATE TABLE IF NOT EXISTS content_jobs (
     space_id TEXT NOT NULL,
     job_id TEXT NOT NULL,
     job_kind TEXT NOT NULL CHECK (job_kind IN ('import', 'export', 'backup', 'restore', 'reindex', 'reembed')),
-    payload_msgpack BYTEA,
+    payload_msgpack BYTEA CHECK (payload_msgpack IS NULL OR octet_length(payload_msgpack) <= 4194304),
+    delegation_msgpack BYTEA CHECK (delegation_msgpack IS NULL OR octet_length(delegation_msgpack) <= 65536),
+    import_plan_digest BYTEA CHECK (import_plan_digest IS NULL OR (job_kind = 'import' AND octet_length(import_plan_digest) = 32)),
+    import_plan_msgpack BYTEA CHECK (import_plan_msgpack IS NULL OR (job_kind = 'import' AND octet_length(import_plan_msgpack) <= 4194304)),
     payload_erased_by_purge INTEGER NOT NULL DEFAULT 0 CHECK (payload_erased_by_purge IN (0, 1)),
+    required_classes_mask INTEGER NOT NULL DEFAULT 0 CHECK (required_classes_mask >= 0 AND required_classes_mask <= 31),
     state TEXT NOT NULL CHECK (state IN ('queued', 'running', 'succeeded', 'failed', 'cancelled')),
     lease_owner TEXT,
     lease_epoch BIGINT NOT NULL CHECK (lease_epoch >= 0),
@@ -775,16 +857,119 @@ CREATE TABLE IF NOT EXISTS content_jobs (
     error_ref BYTEA CHECK (error_ref IS NULL OR octet_length(error_ref) = 32),
     created_seq BIGINT NOT NULL CHECK (created_seq >= 1),
     updated_seq BIGINT NOT NULL CHECK (updated_seq >= 1),
+    claim_space_epoch BIGINT CHECK (claim_space_epoch IS NULL OR claim_space_epoch >= 0),
     PRIMARY KEY (space_id, job_id),
+    CHECK ((state = 'running') = (claim_space_epoch IS NOT NULL)),
+    CHECK ((import_plan_digest IS NULL) = (import_plan_msgpack IS NULL)),
+    CHECK (
+        (payload_erased_by_purge = 1 AND payload_msgpack IS NULL AND delegation_msgpack IS NULL)
+        OR (payload_erased_by_purge = 0 AND payload_msgpack IS NOT NULL
+            AND ((job_kind IN ('import', 'export')) = (delegation_msgpack IS NOT NULL)))
+    ),
     FOREIGN KEY (space_id) REFERENCES spaces (space_id)
 );
 
+CREATE INDEX IF NOT EXISTS idx_content_jobs_export_access
+    ON content_jobs (space_id, job_id)
+    WHERE job_kind = 'export' AND state = 'succeeded' AND payload_erased_by_purge = 0;
+
 CREATE INDEX IF NOT EXISTS idx_content_jobs_claim
-    ON content_jobs (space_id, state, lease_until_ms, job_id);
+    ON content_jobs (job_kind, space_id, created_seq, job_id)
+    WHERE state = 'queued';
+
+CREATE INDEX IF NOT EXISTS idx_content_jobs_reclaim
+    ON content_jobs (job_kind, space_id, claim_space_epoch, lease_until_ms, created_seq, job_id)
+    WHERE state = 'running';
+
+CREATE TABLE IF NOT EXISTS archive_artifacts (
+    space_id TEXT NOT NULL,
+    artifact_id TEXT NOT NULL,
+    job_id TEXT NOT NULL,
+    privacy_generation BIGINT NOT NULL CHECK (privacy_generation >= 0),
+    expires_at_ms BIGINT NOT NULL,
+    object_msgpack BYTEA NOT NULL CHECK (octet_length(object_msgpack) <= 4194304),
+    object_namespace BYTEA NOT NULL CHECK (length(object_namespace) = 32),
+    PRIMARY KEY (space_id, artifact_id),
+    FOREIGN KEY (space_id, job_id) REFERENCES content_jobs (space_id, job_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_archive_artifacts_expiry
+    ON archive_artifacts (object_namespace, expires_at_ms, space_id, artifact_id);
+
+CREATE TABLE IF NOT EXISTS archive_import_sources (
+    space_id TEXT NOT NULL,
+    job_id TEXT NOT NULL,
+    artifact_id TEXT NOT NULL,
+    object_msgpack BYTEA NOT NULL CHECK (octet_length(object_msgpack) <= 4194304),
+    PRIMARY KEY (space_id, job_id),
+    FOREIGN KEY (space_id, job_id) REFERENCES content_jobs (space_id, job_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_archive_import_sources_artifact
+    ON archive_import_sources (space_id, artifact_id);
+
+CREATE TABLE IF NOT EXISTS archive_uploads (
+    space_id TEXT NOT NULL,
+    artifact_id TEXT NOT NULL,
+    job_id TEXT,
+    history_incarnation BYTEA NOT NULL CHECK (octet_length(history_incarnation) = 16),
+    lease_epoch BIGINT CHECK (lease_epoch >= 1),
+    object_kind TEXT NOT NULL CHECK (object_kind IN ('input', 'plan', 'export')),
+    object_bytes BIGINT NOT NULL CHECK (object_bytes > 0),
+    state TEXT NOT NULL CHECK (state IN ('pending', 'pinned', 'retiring')),
+    created_at_ms BIGINT NOT NULL,
+    object_namespace BYTEA NOT NULL CHECK (octet_length(object_namespace) = 32),
+    put_until_ms BIGINT CHECK (put_until_ms >= 0),
+    source_deadline_ms BIGINT,
+    source_owner TEXT,
+    source_object BYTEA CHECK (source_object IS NULL OR octet_length(source_object) <= 4194304),
+    PRIMARY KEY (space_id, artifact_id),
+    CHECK ((object_kind = 'input' AND job_id IS NULL AND lease_epoch IS NULL AND source_deadline_ms IS NOT NULL
+          AND source_owner IS NOT NULL AND (state <> 'pinned' OR source_object IS NOT NULL))
+        OR (object_kind <> 'input' AND job_id IS NOT NULL AND lease_epoch IS NOT NULL
+          AND source_deadline_ms IS NULL AND source_owner IS NULL AND source_object IS NULL)),
+    FOREIGN KEY (space_id, job_id) REFERENCES content_jobs (space_id, job_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_archive_uploads_created
+    ON archive_uploads (object_namespace, created_at_ms, space_id, artifact_id);
+
+CREATE INDEX IF NOT EXISTS idx_content_jobs_queued
+    ON content_jobs (space_id, created_seq ASC, job_id COLLATE "C" ASC)
+    WHERE state = 'queued';
+
+CREATE INDEX IF NOT EXISTS idx_content_jobs_running_lease
+    ON content_jobs (space_id, lease_until_ms ASC, created_seq ASC, job_id COLLATE "C" ASC)
+    WHERE state = 'running' AND lease_until_ms IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_content_jobs_running_created
+    ON content_jobs (space_id, created_seq ASC, job_id COLLATE "C" ASC, lease_until_ms)
+    WHERE state = 'running' AND lease_until_ms IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_content_jobs_created_seq
+    ON content_jobs (space_id, created_seq DESC, job_id COLLATE "C" ASC);
+
+CREATE INDEX IF NOT EXISTS idx_content_jobs_state_created_seq
+    ON content_jobs (space_id, state, created_seq DESC, job_id COLLATE "C" ASC);
+
+CREATE INDEX IF NOT EXISTS idx_content_jobs_mask_created_seq
+    ON content_jobs (space_id, required_classes_mask, created_seq DESC, job_id COLLATE "C" ASC);
+
+CREATE INDEX IF NOT EXISTS idx_content_jobs_state_mask_created_seq
+    ON content_jobs (space_id, state, required_classes_mask, created_seq DESC, job_id COLLATE "C" ASC);
+
+CREATE TABLE IF NOT EXISTS space_job_progress_versions (
+    space_id TEXT NOT NULL,
+    required_classes_mask INTEGER NOT NULL CHECK (required_classes_mask >= 0 AND required_classes_mask <= 31),
+    progress_version BIGINT NOT NULL DEFAULT 0 CHECK (progress_version >= 0),
+    PRIMARY KEY (space_id, required_classes_mask),
+    FOREIGN KEY (space_id) REFERENCES spaces (space_id)
+);
 
 CREATE TABLE IF NOT EXISTS materialized_observations (
     space_id TEXT NOT NULL,
     note_id TEXT NOT NULL,
+    rel_path_blake3 BYTEA NOT NULL CHECK (octet_length(rel_path_blake3) = 32),
     rel_path TEXT NOT NULL,
     inode BIGINT,
     mtime_ns BIGINT,
@@ -793,7 +978,7 @@ CREATE TABLE IF NOT EXISTS materialized_observations (
     disk_identity BYTEA NOT NULL CHECK (octet_length(disk_identity) = 32),
     observed_revision TEXT NOT NULL,
     applied_seq BIGINT NOT NULL CHECK (applied_seq >= 1),
-    PRIMARY KEY (space_id, note_id, rel_path),
+    PRIMARY KEY (space_id, note_id, rel_path_blake3),
     FOREIGN KEY (space_id, note_id) REFERENCES note_heads (space_id, note_id)
 );
 
@@ -820,6 +1005,14 @@ CREATE TABLE IF NOT EXISTS pending_purges (
 
 CREATE INDEX IF NOT EXISTS idx_pending_purges_phase
     ON pending_purges (space_id, phase);
+
+CREATE INDEX IF NOT EXISTS idx_pending_purges_incomplete
+    ON pending_purges (space_id)
+    WHERE phase <> 'completed';
+
+CREATE INDEX IF NOT EXISTS idx_pending_purges_successor
+    ON pending_purges (space_id, new_note_id COLLATE "C")
+    WHERE new_note_id IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS account_catalog_receipts (
     owner_id TEXT NOT NULL,
@@ -917,3 +1110,130 @@ CREATE INDEX IF NOT EXISTS idx_vault_handoffs_identity
 
 CREATE INDEX IF NOT EXISTS idx_vault_handoffs_digest
     ON vault_handoffs (space_id, binding_generation, disk_digest);
+
+-- Archive privacy invalidation function and triggers: share the commit of privacy mutations.
+CREATE OR REPLACE FUNCTION notarium_bump_archive_privacy()
+RETURNS TRIGGER LANGUAGE plpgsql SET search_path FROM CURRENT AS $$
+BEGIN
+    PERFORM pg_advisory_xact_lock(hashtextextended(current_schema() || ':' || NEW.space_id, 7311231));
+    INSERT INTO archive_privacy(space_id, generation) VALUES (NEW.space_id, 1)
+        ON CONFLICT(space_id) DO UPDATE SET generation = archive_privacy.generation + 1;
+    DELETE FROM archive_export_cuts WHERE space_id = NEW.space_id;
+    RETURN NEW;
+END;
+$$;
+
+CREATE OR REPLACE TRIGGER archive_privacy_note_heads
+AFTER UPDATE OF lifecycle_state, doc_class, visibility_mask ON note_heads
+FOR EACH ROW WHEN (
+    (OLD.lifecycle_state <> 'purged' AND NEW.lifecycle_state = 'purged')
+    OR (OLD.lifecycle_state = 'active' AND (
+        NEW.lifecycle_state <> 'active'
+        OR OLD.doc_class <> NEW.doc_class
+        OR OLD.visibility_mask <> NEW.visibility_mask
+    ))
+)
+EXECUTE FUNCTION notarium_bump_archive_privacy();
+
+CREATE OR REPLACE TRIGGER archive_privacy_folder_heads
+AFTER UPDATE OF lifecycle_state ON folder_heads
+FOR EACH ROW WHEN (OLD.lifecycle_state = 'active' AND NEW.lifecycle_state <> 'active')
+EXECUTE FUNCTION notarium_bump_archive_privacy();
+
+CREATE OR REPLACE TRIGGER archive_privacy_chat_entries
+AFTER UPDATE OF kind, checkpoint_stale, ext_space_tainted ON chat_entries
+FOR EACH ROW WHEN (
+    (OLD.kind <> 'redacted' AND NEW.kind = 'redacted')
+    OR (OLD.checkpoint_stale = 0 AND NEW.checkpoint_stale <> 0)
+    OR (OLD.ext_space_tainted = 0 AND NEW.ext_space_tainted <> 0)
+)
+EXECUTE FUNCTION notarium_bump_archive_privacy();
+
+CREATE OR REPLACE TRIGGER archive_privacy_chat_threads
+AFTER UPDATE OF ext_space_tainted_mask, project_folder_id, kind, owner_id ON chat_threads
+FOR EACH ROW WHEN (
+    OLD.ext_space_tainted_mask <> NEW.ext_space_tainted_mask
+    OR OLD.kind <> NEW.kind
+    OR OLD.owner_id <> NEW.owner_id
+    OR COALESCE(OLD.project_folder_id, '') <> COALESCE(NEW.project_folder_id, '')
+)
+EXECUTE FUNCTION notarium_bump_archive_privacy();
+
+CREATE OR REPLACE TRIGGER archive_privacy_spaces
+AFTER UPDATE OF lifecycle_state, history_incarnation ON spaces
+FOR EACH ROW WHEN (
+    (OLD.lifecycle_state = 'active' AND NEW.lifecycle_state <> 'active')
+    OR OLD.history_incarnation <> NEW.history_incarnation
+)
+EXECUTE FUNCTION notarium_bump_archive_privacy();
+
+-- Archive versioned export shadow functions and triggers: capture first pre-image while a cut holds the Space.
+CREATE OR REPLACE FUNCTION notarium_archive_copy_folder_heads()
+RETURNS TRIGGER LANGUAGE plpgsql SET search_path FROM CURRENT AS $$
+BEGIN
+    INSERT INTO archive_export_shadows(backup_id, space_id, entity_kind, entity_id, payload, thread_title)
+    SELECT c.backup_id, OLD.space_id, 'folder', OLD.folder_id,
+           CAST(json_build_array(OLD.parent_folder_id, OLD.is_root, OLD.slug, OLD.lifecycle_state) AS TEXT),
+           NULL
+    FROM archive_export_cuts c
+    WHERE c.space_id = OLD.space_id AND OLD.created_seq <= c.cutoff_seq FOR KEY SHARE OF c
+    ON CONFLICT(backup_id, space_id, entity_kind, entity_id) DO NOTHING;
+    IF TG_OP = 'DELETE' THEN RETURN OLD; END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE OR REPLACE TRIGGER archive_cut_folder_heads
+BEFORE UPDATE OF parent_folder_id, is_root, slug, lifecycle_state OR DELETE ON folder_heads
+FOR EACH ROW EXECUTE FUNCTION notarium_archive_copy_folder_heads();
+
+CREATE OR REPLACE FUNCTION notarium_archive_copy_note_heads()
+RETURNS TRIGGER LANGUAGE plpgsql SET search_path FROM CURRENT AS $$
+BEGIN
+    INSERT INTO archive_export_shadows(backup_id, space_id, entity_kind, entity_id, payload, thread_title)
+    SELECT c.backup_id, OLD.space_id, 'note', OLD.note_id,
+           CAST(json_build_array(
+               OLD.parent_folder_id,
+               OLD.slug,
+               OLD.doc_class,
+               encode(OLD.content_blake3, 'hex'),
+               OLD.lifecycle_state
+           ) AS TEXT),
+           NULL
+    FROM archive_export_cuts c
+    WHERE c.space_id = OLD.space_id AND OLD.created_seq <= c.cutoff_seq FOR KEY SHARE OF c
+    ON CONFLICT(backup_id, space_id, entity_kind, entity_id) DO NOTHING;
+    IF TG_OP = 'DELETE' THEN RETURN OLD; END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE OR REPLACE TRIGGER archive_cut_note_heads
+BEFORE UPDATE OF parent_folder_id, slug, doc_class, content_blake3, lifecycle_state OR DELETE ON note_heads
+FOR EACH ROW EXECUTE FUNCTION notarium_archive_copy_note_heads();
+
+CREATE OR REPLACE FUNCTION notarium_archive_copy_chat_threads()
+RETURNS TRIGGER LANGUAGE plpgsql SET search_path FROM CURRENT AS $$
+BEGIN
+    INSERT INTO archive_export_shadows(backup_id, space_id, entity_kind, entity_id, payload, thread_title)
+    SELECT c.backup_id, OLD.space_id, 'thread', OLD.thread_id,
+           CAST(json_build_array(
+               OLD.owner_id,
+               OLD.kind,
+               OLD.project_folder_id,
+               OLD.ext_space_tainted_mask,
+               OLD.head_leaf_seq,
+               OLD.next_entry_seq
+           ) AS TEXT),
+           OLD.title
+    FROM archive_export_cuts c
+    WHERE c.space_id = OLD.space_id AND OLD.created_seq <= c.cutoff_seq FOR KEY SHARE OF c
+    ON CONFLICT(backup_id, space_id, entity_kind, entity_id) DO NOTHING;
+    IF TG_OP = 'DELETE' THEN RETURN OLD; END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE OR REPLACE TRIGGER archive_cut_chat_threads
+BEFORE UPDATE OF owner_id, kind, title, project_folder_id, ext_space_tainted_mask, head_leaf_seq, next_entry_seq OR DELETE ON chat_threads
+FOR EACH ROW EXECUTE FUNCTION notarium_archive_copy_chat_threads();

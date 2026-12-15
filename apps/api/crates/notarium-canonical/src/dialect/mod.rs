@@ -118,20 +118,27 @@ pub(super) fn service_file_is_present(directory: &Dir, name: &str) -> io::Result
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error),
     };
-    if metadata_is_link(&metadata) || !metadata.is_file() {
-        return Err(io::Error::other(
-            "service file aliases another path or is not regular",
-        ));
-    }
-    let opened = directory
-        .open_with(name, &service_open_options())
-        .map_err(|error| {
-            if error.kind() == io::ErrorKind::NotFound {
-                io::Error::other("service name changed during validation")
-            } else {
-                error
-            }
-        })?;
-    check_private_regular_file(&opened.metadata()?)?;
+    // Closing a descriptor to a live SQLite file can release the process's
+    // POSIX record locks. Use the no-follow stat above on Unix. On Windows,
+    // the link count requires metadata from an open file handle.
+    #[cfg(windows)]
+    let metadata = {
+        if metadata_is_link(&metadata) || !metadata.is_file() {
+            return Err(io::Error::other(
+                "service file aliases another path or is not regular",
+            ));
+        }
+        let opened = directory
+            .open_with(name, &service_open_options())
+            .map_err(|error| {
+                if error.kind() == io::ErrorKind::NotFound {
+                    io::Error::other("service name changed during validation")
+                } else {
+                    error
+                }
+            })?;
+        opened.metadata()?
+    };
+    check_private_regular_file(&metadata)?;
     Ok(true)
 }

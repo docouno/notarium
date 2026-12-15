@@ -35,84 +35,6 @@ use support::{
     sample_principal_id, sample_space_id,
 };
 
-#[tokio::test]
-async fn schema_eight_upgrades_to_vault_bindings_on_both_dialects() {
-    use sqlx::Executor;
-
-    const PREDECESSOR: &str = "085e724d4cf969a85265d36b616fe04bc78a51c3beadf86dee7f1664bee2dcd7";
-    const DROP_VAULT: &str =
-        "DROP TABLE vault_handoffs; DROP TABLE vault_observations; DROP TABLE vault_bindings;";
-    let fixtures = StorageTestFixtures::load_required();
-    let schema = fixtures.fresh_pg_schema();
-    let root = TempDataRoot::new("vault-schema-eight");
-    let pg_root = TempDataRoot::new("vault-schema-eight-pg-cas");
-    let installation = sample_installation_id(31);
-    for config in [
-        CanonicalConfig::local_default(installation.clone(), root.data_root()),
-        fixtures.pg_local_config(installation, &schema, pg_root.data_root()),
-    ] {
-        let (store, runtime) = CanonicalRuntime::open(config.clone()).await.unwrap();
-        let ctx = seed_space(&store).await;
-        let note = store
-            .create_note(
-                ctx.clone(),
-                mutation(&ctx, candidate(40, None, "retained", "first").create),
-            )
-            .await
-            .unwrap();
-        let edited = edit_body(&store, &ctx, &note.value, "retained content").await;
-        runtime.shutdown().await.unwrap();
-
-        match &config.sql {
-            SqlBackendConfig::Sqlite { .. } => {
-                let db = rusqlite::Connection::open(root.data_root().canonical()).unwrap();
-                db.execute_batch(DROP_VAULT).unwrap();
-                db.execute(
-                    "UPDATE schema_meta SET schema_version=8, manifest_checksum=?",
-                    [hex::decode(PREDECESSOR).unwrap()],
-                )
-                .unwrap();
-            }
-            SqlBackendConfig::Postgres { .. } => {
-                let mut db = fixtures.open_raw_pg().await;
-                db.execute(sqlx::AssertSqlSafe(format!("SET search_path TO {schema}")))
-                    .await
-                    .unwrap();
-                db.execute(sqlx::raw_sql(DROP_VAULT)).await.unwrap();
-                sqlx::query("UPDATE schema_meta SET schema_version=8, manifest_checksum=$1")
-                    .bind(hex::decode(PREDECESSOR).unwrap())
-                    .execute(&mut db)
-                    .await
-                    .unwrap();
-            }
-        }
-
-        let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
-        assert_eq!(
-            store
-                .read_vault_note(&ctx, &edited.note)
-                .await
-                .unwrap()
-                .unwrap()
-                .carrier,
-            "retained content"
-        );
-        assert!(store.vault_binding(&ctx).await.unwrap().is_none());
-        assert_eq!(
-            store
-                .execute_diagnostic_read_sql_for_test(
-                    None,
-                    "SELECT CAST(COUNT(*) AS BIGINT) FROM materialized_observations",
-                )
-                .await
-                .unwrap(),
-            0
-        );
-        runtime.shutdown().await.unwrap();
-    }
-    fixtures.drop_pg_schema(&schema).await;
-}
-
 async fn seed_space(store: &CanonicalStore) -> SpaceContext {
     let owner = sample_principal_id(31);
     let rec = store
@@ -193,6 +115,7 @@ fn stamp(bytes: &str, serial: u8) -> VaultFileStamp {
 fn candidate(serial: u8, claimed_note: Option<NoteId>, slug: &str, body: &str) -> VaultImport {
     VaultImport {
         create: CreateNote {
+            folder_page: false,
             note: sample_note_id(serial),
             parent: None,
             slug: slug.into(),
@@ -506,13 +429,12 @@ async fn vault_move_guard_persists_purge_handoff_and_blocks_delayed_fenced_impor
 #[tokio::test]
 async fn postgres_vault_move_guard_preserves_the_purge_fence() {
     let fixtures = StorageTestFixtures::load_required();
-    let root = TempDataRoot::new("vault-pg-binding-purge");
-    let config = fixtures.pg_local_config(
-        sample_installation_id(31),
-        &fixtures.fresh_pg_schema(),
-        root.data_root(),
-    );
+    let schema = fixtures.fresh_pg_schema();
+    let config = fixtures
+        .open_pg_s3_config(sample_installation_id(31), &schema)
+        .await;
     guarded_purge_roundtrip(config).await;
+    fixtures.drop_pg_schema(&schema).await;
 }
 
 async fn guarded_purge_roundtrip(config: CanonicalConfig) {
@@ -788,12 +710,10 @@ async fn guarded_purge_roundtrip(config: CanonicalConfig) {
 #[tokio::test]
 async fn postgres_mint_purge_handoff_keeps_path_and_completes_with_authenticated_successor() {
     let fixtures = StorageTestFixtures::load_required();
-    let root = TempDataRoot::new("vault-pg-convert");
-    let config = fixtures.pg_local_config(
-        sample_installation_id(31),
-        &fixtures.fresh_pg_schema(),
-        root.data_root(),
-    );
+    let schema = fixtures.fresh_pg_schema();
+    let config = fixtures
+        .open_pg_s3_config(sample_installation_id(31), &schema)
+        .await;
     let (store, runtime) = CanonicalRuntime::open(config.clone()).await.unwrap();
     let ctx = seed_space(&store).await;
     let binding = store
@@ -886,6 +806,7 @@ async fn postgres_mint_purge_handoff_keeps_path_and_completes_with_authenticated
             .unwrap()
     );
     runtime.shutdown().await.unwrap();
+    fixtures.drop_pg_schema(&schema).await;
 }
 
 #[tokio::test]

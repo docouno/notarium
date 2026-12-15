@@ -1,6 +1,6 @@
 use std::{
-    fs::{File, OpenOptions, TryLockError},
-    io::{Read, Seek, SeekFrom, Write},
+    fs::{File, TryLockError},
+    io::Read,
     path::{Path, PathBuf},
     sync::{Arc, Weak},
     time::Duration,
@@ -9,15 +9,16 @@ use std::{
 use notarium_core::{
     DomainError,
     error::{PortError, ValidationReason},
-    ids::{ArtifactId, BackupId, ContentDigest},
+    ids::{ArtifactId, BackupId},
+    ports::{CallBudget, Cancellation},
 };
 use sqlx::{PgConnection, Row};
 
 use super::{
-    BackendConn, BackupArtifactEncoding, CanonicalInner, CanonicalStore, SqlDriverState,
-    create_private_tmp_file, fsync_parent_dir, internal_not_committed, mint_artifact_id,
-    open_backup_connection, register_cleanup_task, remove_tmp_artifacts, resolve_spool_dir,
-    unavailable_retryable,
+    BACKUP_CLEANUP_GRACE, BackendConn, BackupArtifactEncoding, CanonicalInner, CanonicalStore,
+    SqlDriverState, cancelled_not_committed, create_private_tmp_file, deadline_not_committed,
+    fsync_parent_dir, internal_not_committed, open_backup_connection, remove_tmp_artifacts,
+    rollback_backup_connection, unavailable_retryable,
 };
 
 const HOLD_LOCK_SQL: &str = "SELECT pg_try_advisory_lock(hashtextextended(current_schema() || ':' || $1, 7311230)), set_config('application_name', $2, false), pg_backend_pid(), set_config('statement_timeout', $3, false)";
@@ -25,9 +26,56 @@ const HOLD_LOCK_SQL: &str = "SELECT pg_try_advisory_lock(hashtextextended(curren
 pub(super) enum HoldOwnership {
     Local(Weak<CanonicalInner>, BackupId),
     Postgres {
-        connection: Box<PgConnection>,
+        connection: Option<Box<PgConnection>>,
         pid: i32,
     },
+}
+
+#[derive(Clone)]
+pub(super) struct HoldWriteBudget {
+    pub(super) deadline: tokio::time::Instant,
+    pub(super) cancellation: Option<Cancellation>,
+}
+
+impl HoldWriteBudget {
+    fn cancelled() -> PortError {
+        cancelled_not_committed("backup_owner_write", "backup SQL cancelled before COMMIT")
+    }
+
+    fn expired() -> PortError {
+        deadline_not_committed("backup_owner_write", "backup SQL deadline expired")
+    }
+
+    pub(super) fn check(&self) -> Result<(), PortError> {
+        if self
+            .cancellation
+            .as_ref()
+            .is_some_and(Cancellation::is_cancelled)
+        {
+            return Err(Self::cancelled());
+        }
+        if tokio::time::Instant::now() >= self.deadline {
+            return Err(Self::expired());
+        }
+        Ok(())
+    }
+
+    pub(super) async fn admit<T>(&self, action: impl Future<Output = T>) -> Result<T, PortError> {
+        self.check()?;
+        let wait = tokio::time::timeout_at(self.deadline, action);
+        let result = if let Some(cancellation) = &self.cancellation {
+            tokio::select! {
+                biased;
+                () = cancellation.cancelled() => return Err(Self::cancelled()),
+                result = wait => result,
+            }
+        } else {
+            wait.await
+        };
+        let result = result.map_err(|_| Self::expired())?;
+        self.check()?;
+        Ok(result)
+    }
 }
 
 impl HoldOwnership {
@@ -65,7 +113,7 @@ impl HoldOwnership {
                     .map_err(|err| internal_not_committed("pg_backup_owner", err.to_string()))?;
                 if row.get::<bool, _>(0) {
                     return Ok(Self::Postgres {
-                        connection: Box::new(conn),
+                        connection: Some(Box::new(conn)),
                         pid: row.get(2),
                     });
                 }
@@ -96,26 +144,71 @@ impl HoldOwnership {
     pub(super) async fn with_write_tx<F, T>(
         &mut self,
         store: &CanonicalStore,
+        budget: HoldWriteBudget,
         op: F,
     ) -> Result<T, PortError>
     where
         F: for<'c> FnOnce(&'c mut BackendConn<'_>) -> crate::BoxFuture<'c, Result<T, PortError>>,
     {
+        store.ensure_not_terminating()?;
+        let _gate = budget
+            .admit(store.inner.writer()?.acquire_commit_read_guard())
+            .await?;
         let Self::Postgres { connection, .. } = self else {
-            return store.with_write_tx(op).await;
+            let SqlDriverState::Sqlite { writer, .. } = &store.inner.sql else {
+                unreachable!("local hold on PostgreSQL")
+            };
+            let mut guard = budget.admit(writer.lock()).await?;
+            let conn = guard.as_mut().ok_or_else(hold_connection_closed)?;
+            // Once SQLite admits BEGIN the writer owns the transaction through
+            // rollback or COMMIT. Only the reversible waits above may be abandoned.
+            return store
+                .write_sqlite_transaction(conn, op, || budget.check())
+                .await;
         };
-        let _gate = store.inner.writer()?.acquire_commit_read_guard().await;
-        let mut backend = BackendConn::Postgres(connection);
-        let mut transaction = crate::sql_exec::WriteTransaction::begin(&mut backend).await?;
-        let value = op(&mut transaction.conn()).await?;
-        transaction.commit().await?;
-        Ok(value)
+        let conn = connection.as_mut().ok_or_else(hold_connection_closed)?;
+        let unknown = || {
+            crate::codec::unknown_commit_non_idempotent(
+                "backup_owner_commit",
+                "backup transaction commit was not acknowledged",
+            )
+        };
+        let mut committing = false;
+        let write = async {
+            let mut backend = BackendConn::Postgres(conn);
+            let mut transaction = crate::sql_exec::WriteTransaction::begin(&mut backend).await?;
+            let value = op(&mut transaction.conn()).await?;
+            budget.check()?;
+            committing = true;
+            tokio::time::timeout(BACKUP_CLEANUP_GRACE, transaction.commit())
+                .await
+                .map_err(|_| unknown())??;
+            Ok(value)
+        };
+        let result = tokio::time::timeout_at(budget.deadline, write)
+            .await
+            .unwrap_or_else(|_| {
+                Err(if committing {
+                    unknown()
+                } else {
+                    HoldWriteBudget::expired()
+                })
+            });
+        if result.is_err()
+            && rollback_backup_connection(conn, "backup_owner_rollback")
+                .await
+                .is_err()
+        {
+            drop(connection.take());
+        }
+        result
     }
 
     pub(super) async fn verify(&mut self) -> Result<(), PortError> {
         if let Self::Postgres { connection, .. } = self {
+            let conn = connection.as_mut().ok_or_else(hold_connection_closed)?;
             sqlx::raw_sql("SELECT 1")
-                .execute(&mut **connection)
+                .execute(&mut **conn)
                 .await
                 .map_err(|err| {
                     unavailable_retryable(
@@ -129,23 +222,46 @@ impl HoldOwnership {
     }
 }
 
+fn hold_connection_closed() -> PortError {
+    unavailable_retryable(
+        "pg_backup_hold_lost",
+        "backup hold connection closed",
+        Duration::from_millis(50),
+    )
+}
+
 pub(super) async fn interrupt_pg_session(
     store: &CanonicalStore,
     pid: i32,
     generation: &ArtifactId,
 ) -> Result<(), PortError> {
     tokio::time::timeout(Duration::from_secs(2), async {
-            let mut control = open_backup_connection(store).await?;
-            let terminated: Option<bool> = sqlx::query_scalar(
-                "SELECT pg_terminate_backend(pid, 1000) FROM pg_stat_activity
-                 WHERE pid = $1 AND application_name = $2 AND usename = current_user AND datname = current_database()",
-            ).bind(pid).bind(generation.as_str()).fetch_optional(&mut control).await
-             .map_err(|err| internal_not_committed("pg_interrupt_backup_session", err.to_string()))?;
-            if terminated == Some(false) {
-                return Err(internal_not_committed("pg_interrupt_backup_session", "PostgreSQL could not stop the storage transaction"));
-            }
-            Ok(())
-        }).await.map_err(|_| unavailable_retryable("pg_interrupt_backup_session", "PostgreSQL cancellation timed out", Duration::from_millis(50)))?
+        let mut control = open_backup_connection(store).await?;
+        let terminated: Option<bool> = sqlx::query_scalar(
+            "SELECT pg_terminate_backend(pid, 1000) FROM pg_stat_activity
+             WHERE pid = $1 AND application_name = $2 AND usename = current_user AND datname = current_database()",
+        )
+        .bind(pid)
+        .bind(generation.as_str())
+        .fetch_optional(&mut control)
+        .await
+        .map_err(|err| internal_not_committed("pg_interrupt_backup_session", err.to_string()))?;
+        if terminated == Some(false) {
+            return Err(internal_not_committed(
+                "pg_interrupt_backup_session",
+                "PostgreSQL could not stop the storage transaction",
+            ));
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|_| {
+        unavailable_retryable(
+            "pg_interrupt_backup_session",
+            "PostgreSQL cancellation timed out",
+            Duration::from_millis(50),
+        )
+    })?
 }
 
 impl Drop for HoldOwnership {
@@ -163,86 +279,108 @@ impl Drop for HoldOwnership {
 }
 
 pub(super) async fn recover_holds(store: &CanonicalStore) -> Result<(), PortError> {
-    store.with_write_tx(|tx| Box::pin(async move {
-        match tx {
-            BackendConn::Sqlite(conn) => {
-                // Startup already holds the exclusive DataRoot owner lock.
-                sqlx::query("DELETE FROM backup_holds")
-                    .execute(&mut **conn).await
-                    .map_err(|e| internal_not_committed("recover_sqlite_backup_holds", e.to_string()))?;
-            }
-            BackendConn::Postgres(conn) => {
-                // A live CAS copy keeps the matching session lock beyond snapshot release.
-                sqlx::query("DELETE FROM backup_holds WHERE backup_id IN (
-                    SELECT h.backup_id FROM (SELECT DISTINCT backup_id FROM backup_holds) h
-                    WHERE pg_try_advisory_xact_lock(hashtextextended(current_schema() || ':' || h.backup_id, 7311230)))")
-                    .execute(&mut **conn).await
-                    .map_err(|e| internal_not_committed("recover_pg_backup_holds", e.to_string()))?;
-            }
-        }
-        Ok(())
-    })).await
+    store
+        .with_write_tx(|tx| {
+            Box::pin(async move {
+                match tx {
+                    BackendConn::Sqlite(conn) => {
+                        // Startup already holds the exclusive DataRoot owner lock.
+                        sqlx::query("DELETE FROM backup_holds")
+                            .execute(&mut **conn)
+                            .await
+                            .map_err(|e| {
+                                internal_not_committed(
+                                    "recover_sqlite_backup_holds",
+                                    e.to_string(),
+                                )
+                            })?;
+                    }
+                    BackendConn::Postgres(conn) => {
+                        // A live CAS copy keeps the matching session lock beyond snapshot release.
+                        sqlx::query(
+                            "DELETE FROM backup_holds WHERE backup_id IN (
+                                SELECT h.backup_id FROM (SELECT DISTINCT backup_id FROM backup_holds) h
+                                WHERE pg_try_advisory_xact_lock(hashtextextended(current_schema() || ':' || h.backup_id, 7311230)))",
+                        )
+                        .execute(&mut **conn)
+                        .await
+                        .map_err(|e| {
+                            internal_not_committed("recover_pg_backup_holds", e.to_string())
+                        })?;
+                    }
+                }
+                Ok(())
+            })
+        })
+        .await
+}
+
+pub(super) async fn reap_abandoned_holds(
+    store: &CanonicalStore,
+    budget: &CallBudget,
+    after: String,
+) -> Result<Option<String>, PortError> {
+    let deadline = crate::domain::common::CommandDeadline::start(budget, "reap_archive_holds");
+    store
+        .with_cleanup_tx(budget, deadline, move |tx| {
+            Box::pin(async move {
+                let BackendConn::Postgres(conn) = tx else {
+                    return Ok(None);
+                };
+                let error =
+                    |e: sqlx::Error| internal_not_committed("reap_archive_holds", e.to_string());
+                let ids: Vec<String> = sqlx::query_scalar(
+                    "SELECT DISTINCT backup_id FROM backup_holds
+                     WHERE backup_id>$1 ORDER BY backup_id LIMIT 16",
+                )
+                .bind(after)
+                .fetch_all(&mut **conn)
+                .await
+                .map_err(error)?;
+                for id in &ids {
+                    sqlx::query(
+                        "DELETE FROM backup_holds WHERE backup_id=$1 AND
+                         pg_try_advisory_xact_lock(hashtextextended(current_schema() || ':' || $1, 7311230))",
+                    )
+                    .bind(id)
+                    .execute(&mut **conn)
+                    .await
+                    .map_err(error)?;
+                }
+                Ok(ids.into_iter().last())
+            })
+        })
+        .await
 }
 
 fn fs_error(err: std::io::Error) -> PortError {
-    internal_not_committed("backup_artifact_namespace", err.to_string())
+    internal_not_committed("backup_spool_ownership", err.to_string())
 }
 
-// A durable directory identity distinguishes spool volumes, including matching paths
-// on different cloud nodes. Registry rows only contain this identity and an opaque file name.
-fn namespace(dir: &Path) -> Result<ArtifactId, PortError> {
-    let path = dir.join(".spool-id");
-    let mut opts = OpenOptions::new();
-    opts.read(true).write(true).create(true).truncate(false);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut file = opts.open(&path).map_err(fs_error)?;
-    file.lock().map_err(fs_error)?;
-    if file.metadata().map_err(fs_error)?.len() == 0 {
-        let id = mint_artifact_id()?;
-        file.write_all(id.as_str().as_bytes()).map_err(fs_error)?;
-        file.sync_all().map_err(fs_error)?;
-        fsync_parent_dir(&path)?;
-        return Ok(id);
-    }
-    file.seek(SeekFrom::Start(0)).map_err(fs_error)?;
-    let mut value = String::new();
-    file.take(128)
-        .read_to_string(&mut value)
-        .map_err(fs_error)?;
-    Ok(ArtifactId::parse_v1(&value)?)
-}
-
-// The same local directory can be configured for separate databases. Only the original
-// database may decide whether an abandoned publication committed its registry row.
-fn registry_identity(store: &CanonicalStore) -> String {
-    let location = match &store.inner.config.sql {
-        crate::config::SqlBackendConfig::Sqlite { data_root, .. } => {
-            format!("sqlite:{:?}", data_root.canonical())
-        }
-        crate::config::SqlBackendConfig::Postgres {
-            connect, schema, ..
-        } => format!(
-            "postgres:{:?}:{}:{}",
-            connect.transport, connect.database, schema
-        ),
-    };
-    let mut hash = blake3::Hasher::new();
-    hash.update(store.installation_id().as_str().as_bytes());
-    hash.update(location.as_bytes());
-    hash.finalize().to_hex().to_string()
-}
-
+/// Exclusive lock over one temporary backup spool attempt (`{id}.pending`).
+/// Dropped or crashed attempts are reclaimed by startup directory recovery.
 pub(super) struct ArtifactLease {
-    store: CanonicalStore,
     directory: PathBuf,
     id: ArtifactId,
-    namespace: ArtifactId,
-    lock: Option<File>,
-    publishing: bool,
+    _lock: File,
+}
+
+// Only the preparation worker may clean up synchronously on early return.
+// Handing the lease to a phase disarms this guard.
+pub(super) struct PreparingArtifact(Option<ArtifactLease>);
+
+impl PreparingArtifact {
+    pub(super) fn into_lease(mut self) -> ArtifactLease {
+        self.0.take().expect("preparation owns its artifact")
+    }
+}
+
+impl Drop for PreparingArtifact {
+    fn drop(&mut self) {
+        if let Some(lease) = self.0.take() {
+            let _ = lease.remove();
+        }
+    }
 }
 
 impl ArtifactLease {
@@ -250,8 +388,8 @@ impl ArtifactLease {
         store: &CanonicalStore,
         dir: &Path,
         id: &ArtifactId,
-    ) -> Result<Self, PortError> {
-        let namespace = namespace(dir)?;
+    ) -> Result<PreparingArtifact, PortError> {
+        use std::io::Write;
         let marker = dir.join(format!("{}.pending", id.as_str()));
         let mut lock = create_private_tmp_file(&marker)?;
         lock.try_lock()
@@ -260,50 +398,92 @@ impl ArtifactLease {
         if !marker.try_exists().map_err(fs_error)? {
             return Err(DomainError::validation(ValidationReason::InvalidState).into());
         }
-        lock.write_all(registry_identity(store).as_bytes())
+        // A fresh pending lock grants ownership only if this ID has no
+        // previously staged file in the directory.
+        for suffix in [
+            "sqlite",
+            "pgspool",
+            "tmp",
+            "tmp-journal",
+            "tmp-wal",
+            "tmp-shm",
+        ] {
+            let existing = dir.join(format!("{}.{suffix}", id.as_str()));
+            match existing.symlink_metadata() {
+                Ok(_) => {
+                    remove_if_present(&marker)?;
+                    return Err(DomainError::validation(ValidationReason::InvalidState).into());
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(fs_error(error)),
+            }
+        }
+        lock.write_all(store.installation_id().as_str().as_bytes())
             .map_err(fs_error)?;
         lock.sync_all().map_err(fs_error)?;
         fsync_parent_dir(&marker)?;
-        Ok(Self {
-            store: store.clone(),
+        Ok(PreparingArtifact(Some(Self {
             directory: dir.to_owned(),
             id: id.clone(),
-            namespace,
-            lock: Some(lock),
-            publishing: false,
-        })
+            _lock: lock,
+        })))
     }
 
-    pub(super) fn key(&self, filename: &str) -> String {
-        format!("{}/{}", self.namespace.as_str(), filename)
+    // The phase has already released its database source and writer barrier.
+    // Even on shutdown it must await file cleanup before acknowledging release.
+    pub(super) async fn discard(lease: Option<Self>) -> Result<(), PortError> {
+        let Some(lease) = lease else {
+            return Ok(());
+        };
+        super::pool::run_io("discard_backup_stage", move || lease.remove()).await
     }
 
-    pub(super) fn begin_publication(&mut self) {
-        self.publishing = true;
+    pub(super) fn remove(self) -> Result<(), PortError> {
+        #[cfg(all(test, target_os = "linux"))]
+        pause_cleanup_at(&self.directory);
+        remove_artifact_files(&self.directory, &self.id)
     }
-    pub(super) async fn reconcile_pending(&self) -> Result<(), PortError> {
-        let marker = self.directory.join(format!("{}.pending", self.id.as_str()));
-        if marker.try_exists().map_err(fs_error)?
-            && let Some(file) = &self.lock
-        {
-            reconcile(
-                &self.store,
-                &self.directory,
-                &self.id,
-                file.try_clone().map_err(fs_error)?,
-            )
-            .await?;
-        }
-        Ok(())
-    }
+}
 
-    pub(super) fn accepted(&self) -> Result<(), PortError> {
-        let marker = self.directory.join(format!("{}.pending", self.id.as_str()));
-        remove_tmp_artifacts(&self.directory.join(format!("{}.tmp", self.id.as_str())))?;
-        fsync_parent_dir(&marker)?;
-        remove_if_present(&marker)?;
-        fsync_parent_dir(&marker)
-    }
+#[cfg(all(test, target_os = "linux"))]
+struct CleanupPause {
+    directory: PathBuf,
+    arrived: tokio::sync::oneshot::Sender<()>,
+    resume: std::sync::mpsc::Receiver<()>,
+}
+
+#[cfg(all(test, target_os = "linux"))]
+static CLEANUP_PAUSES: std::sync::Mutex<Vec<CleanupPause>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(all(test, target_os = "linux"))]
+pub(super) fn stall_cleanup(
+    directory: &Path,
+) -> (
+    tokio::sync::oneshot::Receiver<()>,
+    std::sync::mpsc::Sender<()>,
+) {
+    let (arrived, waiting) = tokio::sync::oneshot::channel();
+    let (release, resume) = std::sync::mpsc::channel();
+    CLEANUP_PAUSES.lock().unwrap().push(CleanupPause {
+        directory: directory.to_owned(),
+        arrived,
+        resume,
+    });
+    (waiting, release)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+fn pause_cleanup_at(directory: &Path) {
+    let mut pauses = CLEANUP_PAUSES.lock().unwrap();
+    let Some(index) = pauses.iter().position(|p| p.directory == directory) else {
+        return;
+    };
+    let pause = pauses.swap_remove(index);
+    drop(pauses);
+    let _ = pause.arrived.send(());
+    let _ = pause
+        .resume
+        .recv_timeout(std::time::Duration::from_secs(10));
 }
 
 pub(super) fn remove_if_present(path: &Path) -> Result<(), PortError> {
@@ -314,57 +494,13 @@ pub(super) fn remove_if_present(path: &Path) -> Result<(), PortError> {
     }
 }
 
-impl Drop for ArtifactLease {
-    fn drop(&mut self) {
-        let marker = self.directory.join(format!("{}.pending", self.id.as_str()));
-        if !self.publishing {
-            let tmp = self.directory.join(format!("{}.tmp", self.id.as_str()));
-            if remove_tmp_artifacts(&tmp).is_ok() && fsync_parent_dir(&marker).is_ok() {
-                let _ = remove_if_present(&marker);
-            }
-            return;
-        }
-        if !marker.exists() {
-            return;
-        }
-        if let Some(lock) = self.lock.take() {
-            let rt = &self.store.inner.backup_executor;
-            let store = self.store.clone();
-            let dir = self.directory.clone();
-            let id = self.id.clone();
-            register_cleanup_task(
-                &self.store.inner,
-                rt.spawn(async move {
-                    let _ = reconcile(&store, &dir, &id, lock).await;
-                }),
-            );
-        }
-    }
-}
-
-async fn reconcile(
-    store: &CanonicalStore,
-    dir: &Path,
-    id: &ArtifactId,
-    _lock: File,
-) -> Result<(), PortError> {
-    let lookup = id.clone();
-    let ready: bool = store.with_read_tx(|tx| Box::pin(async move {
-        match tx {
-            BackendConn::Sqlite(conn) => sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM backup_artifacts WHERE artifact_id = ? AND state = 'ready')")
-                .bind(lookup.as_str()).fetch_one(&mut **conn).await.map_err(|e|internal_not_committed("recover_sqlite_artifact", e.to_string())),
-            BackendConn::Postgres(conn) => sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM backup_artifacts WHERE artifact_id = $1 AND state = 'ready')")
-                .bind(lookup.as_str()).fetch_one(&mut **conn).await.map_err(|e|crate::runtime::pg_read_error("recover_pg_artifact", e)),
-        }
-    })).await?;
+fn remove_artifact_files(dir: &Path, id: &ArtifactId) -> Result<(), PortError> {
     remove_tmp_artifacts(&dir.join(format!("{}.tmp", id.as_str())))?;
-    if !ready {
-        for kind in [
-            BackupArtifactEncoding::SqliteSnapshotV1,
-            BackupArtifactEncoding::PostgresSpoolV1,
-        ] {
-            remove_if_present(&dir.join(format!("{}.{}", id.as_str(), kind.extension())))?;
-        }
+    for kind in [
+        BackupArtifactEncoding::SqliteSnapshotV1,
+        BackupArtifactEncoding::PostgresSpoolV1,
+    ] {
+        remove_if_present(&dir.join(format!("{}.{}", id.as_str(), kind.extension())))?;
     }
     let marker = dir.join(format!("{}.pending", id.as_str()));
     fsync_parent_dir(&marker)?;
@@ -372,21 +508,51 @@ async fn reconcile(
     fsync_parent_dir(&marker)
 }
 
-pub(super) async fn recover_directory(store: &CanonicalStore, dir: &Path) -> Result<(), PortError> {
-    for entry in std::fs::read_dir(dir).map_err(fs_error)? {
+pub(super) fn recover_directory(store: &CanonicalStore, dir: &Path) -> Result<(), PortError> {
+    use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt, OpenOptionsSyncExt};
+    use cap_std::{
+        ambient_authority,
+        fs::{Dir, OpenOptions as CapOpenOptions},
+    };
+    let expected_owner = store.installation_id().as_str();
+    let cap_dir = Dir::open_ambient_dir(dir, ambient_authority()).map_err(fs_error)?;
+    for entry in cap_dir.entries().map_err(fs_error)? {
         let entry = entry.map_err(fs_error)?;
         let name = entry.file_name();
-        let Some(raw) = name.to_str().and_then(|x| x.strip_suffix(".pending")) else {
+        let Some(file_name) = name.to_str() else {
+            continue;
+        };
+        let Some(raw) = file_name.strip_suffix(".pending") else {
             continue;
         };
         let Ok(id) = ArtifactId::parse_v1(raw) else {
             continue;
         };
-        let mut file = match File::open(entry.path()) {
+        let mut options = CapOpenOptions::new();
+        options.read(true).nonblock(true).follow(FollowSymlinks::No);
+        let opened = match cap_dir.open_with(file_name, &options) {
             Ok(file) => file,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => return Err(fs_error(e)),
         };
+        let meta = opened.metadata().map_err(fs_error)?;
+        if !meta.is_file() {
+            return Err(internal_not_committed(
+                "invalid_backup_pending_marker",
+                "backup pending marker must be a regular file",
+            ));
+        }
+        #[cfg(unix)]
+        {
+            use cap_std::fs::PermissionsExt;
+            if meta.permissions().mode() & 0o077 != 0 {
+                return Err(internal_not_committed(
+                    "private_backup_pending_marker_required",
+                    "backup pending marker must be private",
+                ));
+            }
+        }
+        let mut file = opened.into_std();
         match file.try_lock() {
             Ok(()) => {
                 let mut owner = String::new();
@@ -394,11 +560,13 @@ pub(super) async fn recover_directory(store: &CanonicalStore, dir: &Path) -> Res
                     .take(65)
                     .read_to_string(&mut owner)
                     .map_err(fs_error)?;
-                if owner == registry_identity(store) {
-                    reconcile(store, dir, &id, file).await?;
+                if owner == expected_owner {
+                    #[cfg(all(test, target_os = "linux"))]
+                    pause_cleanup_at(dir);
+                    remove_artifact_files(dir, &id)?;
                 } else if owner.is_empty() {
                     // There can be no artifact before the exclusive marker is initialized.
-                    remove_if_present(&entry.path())?;
+                    remove_if_present(&dir.join(file_name))?;
                 }
             }
             Err(TryLockError::WouldBlock) => {}
@@ -406,57 +574,4 @@ pub(super) async fn recover_directory(store: &CanonicalStore, dir: &Path) -> Res
         }
     }
     Ok(())
-}
-
-pub(super) fn locate(
-    store: &CanonicalStore,
-    id: &ArtifactId,
-    encoding: BackupArtifactEncoding,
-    key: &str,
-    size: u64,
-    digest: ContentDigest,
-) -> Result<PathBuf, PortError> {
-    let (expected_namespace, filename) = key
-        .split_once('/')
-        .map_or((None, key), |(ns, name)| (Some(ns), name));
-    if filename != format!("{}.{}", id.as_str(), encoding.extension()) {
-        return Err(DomainError::validation(ValidationReason::InvalidState).into());
-    }
-    let current = resolve_spool_dir(&store.inner)?;
-    let mut roots = store
-        .inner
-        .backup_spool_roots
-        .lock()
-        .expect("backup spool roots")
-        .clone();
-    roots.push(current);
-    for root in roots {
-        let path = root.join(filename);
-        if !path.try_exists().map_err(fs_error)? {
-            continue;
-        }
-        if let Some(expected) = expected_namespace
-            && expected != namespace(&root)?.as_str()
-        {
-            continue;
-        }
-        if !path.symlink_metadata().map_err(fs_error)?.is_file() {
-            return Err(DomainError::validation(ValidationReason::InvalidState).into());
-        }
-        let mut file = File::open(&path).map_err(fs_error)?;
-        if file.metadata().map_err(fs_error)?.len() != size {
-            return Err(DomainError::validation(ValidationReason::InvalidDigest).into());
-        }
-        let mut hasher = blake3::Hasher::new();
-        std::io::copy(&mut file, &mut hasher).map_err(fs_error)?;
-        if hasher.finalize().as_bytes() != digest.as_bytes() {
-            return Err(DomainError::validation(ValidationReason::InvalidDigest).into());
-        }
-        return Ok(path);
-    }
-    Err(unavailable_retryable(
-        "backup_artifact_not_local",
-        "required backup spool volume is unavailable",
-        Duration::from_secs(1),
-    ))
 }

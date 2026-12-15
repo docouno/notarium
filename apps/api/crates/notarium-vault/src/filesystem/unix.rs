@@ -281,7 +281,7 @@ pub fn park_private_capture(
     from: &OsStr,
     target: &Dir,
     to: &OsStr,
-    _expected: Option<&FileStamp>,
+    _expected: &FileStamp,
 ) -> io::Result<ParkAction> {
     rename_no_replace_between(source, from, target, to)?;
     Ok(ParkAction::Relocated)
@@ -293,7 +293,7 @@ pub fn verify_parked_capture(_dir: &Dir, _name: &OsStr) -> io::Result<()> {
     Ok(())
 }
 
-pub fn exchange_dirs(parent: &Dir, from: &OsStr, to: &OsStr) -> io::Result<()> {
+pub fn exchange_entries(parent: &Dir, from: &OsStr, to: &OsStr) -> io::Result<()> {
     // These names alone are swapped. The exchange does not resolve either as a link.
     renameat_with(parent, from, parent, to, RenameFlags::EXCHANGE).map_err(Into::into)
 }
@@ -307,7 +307,7 @@ pub fn replace_existing(
     _staged: &FileStamp,
     _mode: PublishMode,
 ) -> io::Result<CapturedAt> {
-    exchange_dirs(parent, from, to)?;
+    exchange_entries(parent, from, to)?;
     Ok(CapturedAt::Stage)
 }
 
@@ -333,7 +333,7 @@ pub fn probe_conversion(parent: &Dir, from: &OsStr, to: &OsStr) -> io::Result<()
         }
     };
 
-    let swapped = exchange_dirs(parent, from, to);
+    let swapped = exchange_entries(parent, from, to);
     let (first_name, second_name) = if swapped.is_ok() {
         (to, from)
     } else {

@@ -16,13 +16,49 @@ use notarium_core::{
     ports::*,
 };
 use std::{
-    fs::OpenOptions,
-    io::Read,
-    path::PathBuf,
-    sync::{Arc, Mutex, atomic::Ordering},
+    io::{BufWriter, Read, Write},
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use tokio::sync::{OwnedRwLockWriteGuard, OwnedSemaphorePermit, mpsc, oneshot};
+
+struct HashingWriter<W: Write> {
+    inner: BufWriter<W>,
+    digest: blake3::Hasher,
+    bytes: u64,
+}
+impl<W: Write> HashingWriter<W> {
+    fn new(writer: W) -> Self {
+        Self {
+            inner: BufWriter::with_capacity(64 * 1024, writer),
+            digest: blake3::Hasher::new(),
+            bytes: 0,
+        }
+    }
+    fn finish(mut self) -> std::io::Result<(W, u64, ContentDigest)> {
+        self.inner.flush()?;
+        let writer = self.inner.into_inner().map_err(|err| err.into_error())?;
+        Ok((
+            writer,
+            self.bytes,
+            ContentDigest::from_bytes(*self.digest.finalize().as_bytes()),
+        ))
+    }
+}
+impl<W: Write> Write for HashingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let written = self.inner.write(buf)?;
+        self.digest.update(&buf[..written]);
+        self.bytes = self
+            .bytes
+            .checked_add(written as u64)
+            .ok_or_else(|| std::io::Error::other("spool byte count overflow"))?;
+        Ok(written)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
 
 pub(crate) enum Command {
     Wake,
@@ -32,7 +68,7 @@ pub(crate) enum Command {
     Spool {
         budget: BackupBudget,
         cancellation: Cancellation,
-        reply: oneshot::Sender<Result<BackupSpool, PortError>>,
+        reply: oneshot::Sender<Result<TemporaryBackupSpool, PortError>>,
     },
 }
 enum Source {
@@ -45,7 +81,6 @@ enum Phase {
     Paused,
     Pinned,
     Resumed,
-    Offered,
     Finished,
 }
 struct Worker {
@@ -56,9 +91,9 @@ struct Worker {
     witness: BackupWitness,
     session: Arc<Session>,
     source: Option<Source>,
+    source_close: Result<(), PortError>,
     artifacts: Option<Artifacts>,
     artifact: Option<ArtifactId>,
-    path: Option<PathBuf>,
     local_pause: Option<OwnedRwLockWriteGuard<()>>,
     file_pause: Option<FileFence>,
     phase: Phase,
@@ -80,14 +115,12 @@ impl Worker {
             .as_mut()
             .ok_or_else(failure)?
             .begin(&artifact, &self.backup)?;
-        self.path = Some(path.clone());
-        self.session.track(
-            OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&path)
-                .map_err(|_| failure())?,
-        )?;
+        let tracked = self
+            .artifacts
+            .as_ref()
+            .ok_or_else(failure)?
+            .open_partial(&artifact)?;
+        self.session.track(tracked)?;
         self.source = Some(match &self.store.backend {
             Backend::Sqlite { path: source, .. } => {
                 Source::Sqlite(Box::new(SqliteCut::prepare(source, &path, &self.session)?))
@@ -148,13 +181,24 @@ impl Worker {
         if !matches!(self.phase, Phase::Paused | Phase::Pinned) {
             return Err(failure());
         }
-        if let Some(Source::Postgres(source)) = &mut self.source {
-            source.unlock().await?;
-        }
-        if let Some(fence) = self.file_pause.take() {
-            fence.release()?;
-        }
+        // Release local_pause before awaiting PG unlock so a stalled unlock
+        // never keeps local_pause held for CLEANUP_GRACE; PG writers remain
+        // fenced by BACKUP_LOCK until unlock succeeds or the socket drops.
+        let pg_unlock = match &mut self.source {
+            Some(Source::Postgres(source)) => {
+                self.local_pause.take();
+                source.unlock().await
+            }
+            _ => Ok(()),
+        };
+        let file_release = if let Some(fence) = self.file_pause.take() {
+            fence.release()
+        } else {
+            Ok(())
+        };
         self.local_pause.take();
+        pg_unlock?;
+        file_release?;
         self.metrics.pause = self.pause_started.ok_or_else(failure)?.elapsed();
         if self.phase == Phase::Paused {
             // A coordinator may resume after another participant fails before pin.
@@ -166,97 +210,110 @@ impl Worker {
         Ok(())
     }
     async fn close_source(&mut self) -> Result<(), PortError> {
-        let result = match self.source.take() {
-            Some(Source::Sqlite(source)) => source.close(&self.session),
-            Some(Source::Postgres(source)) => source.close().await,
-            None => Ok(()),
-        };
-        self.session.unpin();
-        result
+        // Spooling can consume the source before final cleanup. Its first
+        // close result is also the acknowledgement for snapshot.close().
+        if let Some(source) = self.source.take() {
+            self.source_close = match source {
+                Source::Sqlite(source) => source.close(&self.session),
+                Source::Postgres(source) => source.close(&self.session).await,
+            };
+        }
+        self.source_close.clone()
     }
     async fn spool(
         &mut self,
         budget: BackupBudget,
         cancellation: Cancellation,
-    ) -> Result<BackupSpool, PortError> {
+    ) -> Result<TemporaryBackupSpool, PortError> {
         if self.phase != Phase::Resumed {
             return Err(failure());
         }
         let started = Instant::now();
         self.session.spool_budget(budget, cancellation)?;
-        let path = self.path.as_ref().ok_or_else(failure)?;
-        let kind = match self.source.as_mut().ok_or_else(failure)? {
+        let artifact = self.artifact.clone().ok_or_else(failure)?;
+        let artifacts = self.artifacts.as_ref().ok_or_else(failure)?;
+        let (kind, bytes, digest) = match self.source.as_mut().ok_or_else(failure)? {
             Source::Sqlite(source) => {
                 source.spool(&self.session)?;
-                BackupArtifactKind::SqliteSnapshotV1
+                let mut file = artifacts.open_partial(&artifact)?;
+                file.sync_all().map_err(|_| failure())?;
+                let mut hasher = blake3::Hasher::new();
+                let mut bytes = 0u64;
+                let mut chunk = [0; 65536];
+                loop {
+                    self.session.check()?;
+                    let count = file.read(&mut chunk).map_err(|_| failure())?;
+                    if count == 0 {
+                        break;
+                    }
+                    bytes = bytes.checked_add(count as u64).ok_or_else(failure)?;
+                    hasher.update(&chunk[..count]);
+                }
+                if file.metadata().map_err(|_| failure())?.len() != bytes {
+                    return Err(failure());
+                }
+                drop(file);
+                (
+                    BackupArtifactKind::SqliteSnapshotV1,
+                    bytes,
+                    ContentDigest::from_bytes(*hasher.finalize().as_bytes()),
+                )
             }
             Source::Postgres(source) => {
-                let file = OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .open(path)
-                    .map_err(|_| failure())?;
-                let file = source
-                    .spool(file, self.witness.clone(), &self.session)
+                let file = artifacts.open_partial(&artifact)?;
+                let writer = source
+                    .spool(
+                        HashingWriter::new(file),
+                        self.witness.clone(),
+                        &self.session,
+                    )
                     .await?;
+                let (file, bytes, digest) = writer.finish().map_err(|_| failure())?;
                 file.sync_all().map_err(|_| failure())?;
-                BackupArtifactKind::PostgresSpoolV1
+                if file.metadata().map_err(|_| failure())?.len() != bytes {
+                    return Err(failure());
+                }
+                drop(file);
+                (BackupArtifactKind::PostgresSpoolV1, bytes, digest)
             }
         };
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(path)
-            .map_err(|_| failure())?;
-        file.sync_all().map_err(|_| failure())?;
-        let mut digest = blake3::Hasher::new();
-        let mut bytes = 0u64;
-        let mut chunk = [0; 65536];
-        loop {
-            self.session.check()?;
-            let count = file.read(&mut chunk).map_err(|_| failure())?;
-            if count == 0 {
-                break;
-            }
-            bytes = bytes.checked_add(count as u64).ok_or_else(failure)?;
-            digest.update(&chunk[..count]);
-        }
-        if file.metadata().map_err(|_| failure())?.len() != bytes {
-            return Err(failure());
-        }
-        drop(file);
         self.session.check()?;
         let receipt = BackupSpool {
-            artifact: self.artifact.clone().ok_or_else(failure)?,
+            artifact,
             kind,
             bytes,
-            digest: ContentDigest::from_bytes(*digest.finalize().as_bytes()),
+            digest,
             witness: self.witness.clone(),
         };
         // A stable complete file exists before releasing the source cut. Uploading
         // or packaging later cannot retain a database snapshot through this handle.
+        #[cfg(test)]
+        self.session
+            .spool_copied
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         self.close_source().await?;
         self.session.finish_tracking()?;
-        self.artifacts
-            .as_ref()
-            .ok_or_else(failure)?
-            .complete(&receipt)?;
-        self.session.check()?;
-        self.phase = Phase::Offered;
         self.metrics.spool = started.elapsed();
         self.metrics.bytes = bytes;
-        Ok(receipt)
+        self.session.check()?;
+        let spool = self
+            .artifacts
+            .as_mut()
+            .ok_or_else(failure)?
+            .temporary(receipt)?;
+        self.phase = Phase::Finished;
+        Ok(spool)
     }
     async fn run(&mut self, commands: &mut mpsc::Receiver<Command>) -> Result<(), PortError> {
         loop {
-            if self.phase == Phase::Finished || self.session.receipt.load(Ordering::SeqCst) == 1 {
+            if self.phase == Phase::Finished {
                 return Ok(());
             }
-            self.session.check()?;
+            self.session.check_and_record()?;
             let command = tokio::select! {
                 cmd = commands.recv() => cmd,
                 _ = self.session.operation.cancellation().cancelled() => {
-                    return self.session.check();
+                    return self.session.check_and_record();
                 }
             };
             match command {
@@ -289,7 +346,13 @@ impl Worker {
                 }) => {
                     let result = self.spool(budget, cancellation).await;
                     let failed = result.is_err();
-                    if reply.send(result).is_err() || failed {
+                    if let Err(unsent) = reply.send(result) {
+                        if let Ok(spool) = unsent {
+                            let _ = spool.close().await;
+                        }
+                        return Err(failure());
+                    }
+                    if failed {
                         return Err(failure());
                     }
                 }
@@ -298,32 +361,29 @@ impl Worker {
         }
     }
     async fn cleanup(&mut self) -> Result<(), PortError> {
-        let source = self.close_source().await;
+        // Release local and PostgreSQL write barriers before waiting for the
+        // independent read-only snapshot connection to unwind or close.
         let fence = if let Some(fence) = self.file_pause.take() {
             fence.release()
         } else {
             Ok(())
         };
         self.local_pause.take();
+        let barrier = match &mut self.source {
+            Some(Source::Postgres(source)) => source.release_barrier().await,
+            _ => Ok(()),
+        };
+        let source = self.close_source().await;
         let tracking = self.session.finish_tracking();
-        let accepted =
-            self.session
-                .receipt
-                .compare_exchange(0, 2, Ordering::SeqCst, Ordering::SeqCst)
-                == Err(1);
         let artifact = if let Some(mut artifacts) = self.artifacts.take() {
-            if accepted {
-                artifacts.retain();
-                Ok(())
-            } else {
-                artifacts.abort()
-            }
+            artifacts.abort()
         } else {
             Ok(())
         };
         if let Ok(mut metrics) = self.metrics_sink.lock() {
             *metrics = Some(self.metrics.clone());
         }
+        barrier?;
         source?;
         fence?;
         tracking?;
@@ -380,9 +440,9 @@ pub(crate) async fn launch(start: Start) -> Result<Client, PortError> {
                 witness: start.witness,
                 session: owner_session.clone(),
                 source: None,
+                source_close: Ok(()),
                 artifacts: None,
                 artifact: None,
-                path: None,
                 local_pause: None,
                 file_pause: None,
                 phase: Phase::Prepared,
@@ -414,6 +474,7 @@ pub(crate) async fn launch(start: Start) -> Result<Client, PortError> {
             .unwrap_or_else(|_| Err(failure()));
             drop(worker);
             drop(runtime);
+            drop(receiver);
             owner_session.finished(if run.is_err() {
                 Err(failure())
             } else {
@@ -421,7 +482,7 @@ pub(crate) async fn launch(start: Start) -> Result<Client, PortError> {
             });
         })
         .map_err(|_| failure())?;
-    session.set_worker(worker)?;
+    drop(worker);
     let result = session
         .operation
         .run(
@@ -430,8 +491,10 @@ pub(crate) async fn launch(start: Start) -> Result<Client, PortError> {
         )
         .await;
     if let Err(error) = result {
+        let cause = session.check_failure();
         session.cancel();
         session.closed().await?;
+        cause?;
         return Err(error);
     }
     Ok(Client { session, commands })

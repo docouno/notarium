@@ -2,6 +2,7 @@ use std::{sync::Arc, time::Duration};
 
 use notarium_core::{
     DomainError,
+    auth::PendingTaint,
     classes::DocClass,
     error::{PortError, ValidationReason},
     ids::{ContentDigest, FolderId, NoteId},
@@ -31,8 +32,8 @@ use crate::{
     domain::{
         common::{
             CommandDeadline, FolderAncestryCache, NoteHeadRow, StoredCommittedNoteRevV1,
-            build_resource_facts_tx, load_current_space_schema_tx, load_folder_ancestry_tx,
-            load_note_head_row_opt_tx, optional_read,
+            load_current_space_schema_tx, load_folder_ancestry_tx, load_note_head_row_opt_tx,
+            optional_read,
         },
         notes,
     },
@@ -47,6 +48,7 @@ fn is_vault_note(class: DocClass) -> bool {
 
 #[derive(Eq, PartialEq)]
 struct VaultNoteMetadata {
+    taint: PendingTaint,
     note: NoteRevision,
     class: DocClass,
     parent: FolderId,
@@ -55,55 +57,78 @@ struct VaultNoteMetadata {
     digest: ContentDigest,
 }
 
+#[derive(Clone, Copy)]
+enum VaultRead {
+    Document,
+    Ability,
+}
+
 async fn load_active_note_tx(
     tx: &mut BackendConn<'_>,
     space: &SpaceRecord,
     ctx: &SpaceContext,
     note: &NoteId,
-) -> Result<Option<(NoteHeadRow, String)>, PortError> {
+    kind: VaultRead,
+) -> Result<Option<(NoteHeadRow, String, PendingTaint)>, PortError> {
     let Some(head) = load_note_head_row_opt_tx(tx, &space.scope.space_id, note).await? else {
         return Ok(None);
     };
-    if !is_vault_note(head.doc_class)
+    let allowed = match kind {
+        VaultRead::Document => is_vault_note(head.doc_class),
+        VaultRead::Ability => head.doc_class == DocClass::Skill,
+    };
+    if !allowed
         || head.lifecycle != Lifecycle::Active
         || is_note_purge_fenced_tx(tx, &space.scope.space_id, note.as_str()).await?
     {
         return Ok(None);
     }
+    let mut cache = FolderAncestryCache::default();
     let Some((facts, ancestry)) = optional_read(
-        build_resource_facts_tx(
-            tx,
-            &space.space,
-            &head.parent_folder_id,
-            head.doc_class,
-            head.ability_id.clone(),
-            true,
-        )
-        .await,
+        cache
+            .build_resource_facts_tx(
+                tx,
+                &space.space,
+                &head.parent_folder_id,
+                head.doc_class,
+                Some(note.clone()),
+                true,
+            )
+            .await,
     )?
     else {
         return Ok(None);
     };
-    if ctx.auth().authorize_read(&facts).is_err() {
+    let Ok(taint) = ctx.auth().check_read(&facts) else {
+        return Ok(None);
+    };
+    if matches!(kind, VaultRead::Ability)
+        && crate::catalog::classify_ability_scope_tx(tx, space, &head.parent_folder_id, &mut cache)
+            .await?
+            .is_none()
+    {
         return Ok(None);
     }
-    Ok(Some((head, ancestry.folder_path)))
+    Ok(Some((head, ancestry.folder_path, taint)))
 }
 
 async fn load_note_metadata_tx(
     tx: &mut BackendConn<'_>,
     ctx: &SpaceContext,
     note: &NoteId,
+    kind: VaultRead,
 ) -> Result<Option<VaultNoteMetadata>, PortError> {
     let space = load_space_record(tx, &ctx.scope().space_id).await?;
-    space.scope.check(ctx.scope())?;
-    let Some((head, folder_path)) = load_active_note_tx(tx, &space, ctx, note).await? else {
+    check_actor(ctx.auth(), ctx.scope(), &space)?;
+    let Some((head, folder_path, taint)) = load_active_note_tx(tx, &space, ctx, note, kind).await?
+    else {
         return Ok(None);
     };
     let digest = head.content_digest.ok_or_else(|| {
         internal_not_committed("vault_note_digest_missing", "active note lacks a carrier")
     })?;
     Ok(Some(VaultNoteMetadata {
+        taint,
         note: NoteRevision {
             note: note.clone(),
             revision: head.head_rev_id,
@@ -122,7 +147,9 @@ pub(super) async fn require_vault_publication_tx(
     ctx: &SpaceContext,
     observation: &VaultObservation,
 ) -> Result<(), PortError> {
-    let Some((head, _)) = load_active_note_tx(tx, space, ctx, &observation.note).await? else {
+    let Some((head, _, _)) =
+        load_active_note_tx(tx, space, ctx, &observation.note, VaultRead::Document).await?
+    else {
         return Err(DomainError::ResourceNotFound.into());
     };
     if head.head_rev_id == observation.revision {
@@ -162,7 +189,6 @@ pub(super) async fn require_vault_publication_tx(
     if previous.note_id != observation.note
         || previous.lifecycle != Lifecycle::Active
         || previous.doc_class != head.doc_class
-        || previous.ability_id.is_some()
     {
         return Err(DomainError::ResourceNotFound.into());
     }
@@ -181,7 +207,7 @@ pub(super) async fn require_vault_publication_tx(
             true,
         )
         .await?;
-    ctx.auth().authorize_read(&facts)?;
+    ctx.auth().can_view_resource(&facts)?;
     Ok(())
 }
 
@@ -194,8 +220,8 @@ impl CanonicalStore {
             let ctx = ctx.clone();
             Box::pin(async move {
                 let space = load_space_record(tx, &ctx.scope().space_id).await?;
-                space.scope.check(ctx.scope())?;
-                ctx.auth().authorize_folder_read(
+                check_actor(ctx.auth(), ctx.scope(), &space)?;
+                ctx.auth().can_view_folder(
                     &space.space,
                     &space.root_folder_id,
                     std::slice::from_ref(&space.root_folder_id),
@@ -212,7 +238,19 @@ impl CanonicalStore {
         ctx: &SpaceContext,
         note: &NoteId,
     ) -> Result<Option<VaultNote>, PortError> {
-        self.read_vault_note_with(ctx, note, async || {}).await
+        self.read_vault_note_with(ctx, note, VaultRead::Document, async || {})
+            .await
+    }
+
+    /// Read a bound, visible Skill in a structural abilities folder. This
+    /// separate, read-only path never admits Skills for external observations.
+    pub async fn read_vault_ability(
+        &self,
+        ctx: &SpaceContext,
+        note: &NoteId,
+    ) -> Result<Option<VaultNote>, PortError> {
+        self.read_vault_note_with(ctx, note, VaultRead::Ability, async || {})
+            .await
     }
 
     #[cfg(feature = "test-support")]
@@ -222,13 +260,15 @@ impl CanonicalStore {
         note: &NoteId,
         before_recheck: impl AsyncFnMut(),
     ) -> Result<Option<VaultNote>, PortError> {
-        self.read_vault_note_with(ctx, note, before_recheck).await
+        self.read_vault_note_with(ctx, note, VaultRead::Document, before_recheck)
+            .await
     }
 
     async fn read_vault_note_with(
         &self,
         ctx: &SpaceContext,
         note: &NoteId,
+        kind: VaultRead,
         mut before_recheck: impl AsyncFnMut(),
     ) -> Result<Option<VaultNote>, PortError> {
         let deadline = CommandDeadline::start(&ctx.budget, "read_vault_note");
@@ -240,7 +280,8 @@ impl CanonicalStore {
                         let note = note.clone();
                         let store = self.clone();
                         Box::pin(async move {
-                            let Some(metadata) = load_note_metadata_tx(tx, &ctx, &note).await?
+                            let Some(metadata) =
+                                load_note_metadata_tx(tx, &ctx, &note, kind).await?
                             else {
                                 return Ok(None);
                             };
@@ -262,8 +303,25 @@ impl CanonicalStore {
             let bytes = deadline
                 .prepare(&ctx.budget, || async {
                     match local_read {
-                        Some(read) => read.read_verified_async().await,
-                        None => self.read_verified_blob(ctx.scope(), metadata.digest).await,
+                        Some(read) => {
+                            let publication = read.publication_id().to_owned();
+                            let outcome = read.read_verified_or_not_found_async().await?;
+                            self.resolve_local_read_outcome(
+                                &ctx.scope().space_id,
+                                &publication,
+                                outcome,
+                                Some(&ctx.budget),
+                            )
+                            .await
+                        }
+                        None => {
+                            self.read_verified_blob_with_budget(
+                                ctx.scope(),
+                                metadata.digest,
+                                Some(&ctx.budget),
+                            )
+                            .await
+                        }
                     }
                 })
                 .await;
@@ -273,7 +331,7 @@ impl CanonicalStore {
                     self.with_read_tx_budget(Some(&ctx.budget), |tx| {
                         let ctx = ctx.clone();
                         let note = note.clone();
-                        Box::pin(async move { load_note_metadata_tx(tx, &ctx, &note).await })
+                        Box::pin(async move { load_note_metadata_tx(tx, &ctx, &note, kind).await })
                     })
                 })
                 .await?;
@@ -286,6 +344,7 @@ impl CanonicalStore {
             let carrier = String::from_utf8(bytes?).map_err(|_| {
                 internal_not_committed("vault_note_utf8", "canonical carrier is not UTF-8")
             })?;
+            current.taint.commit(ctx.auth());
             return Ok(Some(VaultNote {
                 note: metadata.note,
                 class: metadata.class,
@@ -324,13 +383,13 @@ impl CanonicalStore {
             let folder = folder.clone();
             Box::pin(async move {
                 let space = load_space_record(tx, &ctx.scope().space_id).await?;
-                space.scope.check(ctx.scope())?;
+                check_actor(ctx.auth(), ctx.scope(), &space)?;
                 let mut cache = FolderAncestryCache::default();
                 let ancestry = cache
                     .load_ancestry_tx(tx, &space.scope.space_id, &folder, true)
                     .await?;
                 ctx.auth()
-                    .authorize_folder_read(&space.space, &folder, &ancestry.ancestors)?;
+                    .can_view_folder(&space.space, &folder, &ancestry.ancestors)?;
                 let mut after = after;
                 let mut visible = Vec::new();
                 while (visible.len() as i64) < limit {
@@ -392,17 +451,18 @@ impl CanonicalStore {
             let ctx = ctx.clone();
             Box::pin(async move {
                 let space = load_space_record(tx, &ctx.scope().space_id).await?;
-                space.scope.check(ctx.scope())?;
+                check_actor(ctx.auth(), ctx.scope(), &space)?;
                 if let Some(schema) =
                     load_current_space_schema_tx(tx, &space.scope.space_id).await?
                 {
-                    if !crate::domain::folders::is_note_live_readable_tx(
+                    if crate::domain::folders::is_note_live_readable_tx(
                         tx,
                         &space.space,
                         ctx.auth(),
                         &schema.schema_note_id,
                     )
                     .await?
+                    .is_none()
                     {
                         return Err(DomainError::ResourceNotFound.into());
                     }
@@ -412,7 +472,7 @@ impl CanonicalStore {
                         fields: schema.fields,
                     }));
                 }
-                ctx.auth().authorize_folder_read(
+                ctx.auth().can_view_folder(
                     &space.space,
                     &space.root_folder_id,
                     std::slice::from_ref(&space.root_folder_id),
@@ -431,7 +491,7 @@ impl CanonicalStore {
         binding: &VaultBinding,
         request: Mutation<VaultImport>,
     ) -> Result<Committed<NoteRevision>, PortError> {
-        if !is_vault_note(request.input.create.class) {
+        if request.input.create.folder_page || !is_vault_note(request.input.create.class) {
             return Err(DomainError::validation(ValidationReason::ClassMismatch).into());
         }
         check_path(&request.input.path)?;
@@ -813,7 +873,7 @@ impl VaultWrite {
                 {
                     return Err(observation_changed());
                 }
-                if load_active_note_tx(tx, &space, ctx, &expected.note)
+                if load_active_note_tx(tx, &space, ctx, &expected.note, VaultRead::Document)
                     .await?
                     .is_none()
                 {

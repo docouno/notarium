@@ -823,7 +823,9 @@ fn windows_keeps_broad_acl_captures_and_unproved_subtrees_in_the_vault() {
     fs::create_dir(&tree).unwrap();
     fs::write(tree.join("member.md"), b"preserve subtree").unwrap();
     grant_everyone_read(&tree.join("member.md"));
-    assert_eq!(vault.retain_tree(&tree_slot).unwrap(), tree);
+    assert!(
+        matches!(vault.clean_capture(&tree_slot, &stamp).unwrap(), CaptureCleanup::Retained { path } if path == tree)
+    );
     assert!(vault.recovered_capture(&tree_slot).unwrap().is_none());
     assert_eq!(
         fs::read(tree.join("member.md")).unwrap(),

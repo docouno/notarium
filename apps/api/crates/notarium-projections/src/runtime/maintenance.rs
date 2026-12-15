@@ -4,10 +4,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use notarium_canonical::{
-    LiveReadPermit,
-    codec::{cancelled_not_committed, deadline_not_committed},
-};
+use notarium_canonical::codec::{cancelled_not_committed, deadline_not_committed};
 use notarium_core::{
     DomainError,
     auth::Space,
@@ -21,7 +18,7 @@ use sqlx::PgPool;
 
 use crate::derived::{DerivedStore, GenerationControl, GenerationDescriptor, GenerationFiles};
 
-use super::{ProjectionEngine, rotation};
+use super::{PostgresRuntimeGuard, ProjectionEngine, rotation};
 
 type Catalog = [(Space, HistoryScope, FolderId, SpaceSeq)];
 
@@ -81,25 +78,121 @@ impl Source {
     }
 }
 
+/// RAII lease acquired before candidate reservation so any error or dropped
+/// startup future cancels the reserved candidate while holding cache ownership.
+pub(super) struct CandidateLease {
+    control: GenerationControl,
+    coordinator: GenerationControl,
+    candidate: Option<GenerationDescriptor>,
+    pending_reserve: Option<tokio::task::JoinHandle<()>>,
+    local_owner: Option<Arc<std::fs::File>>,
+    postgres_runtime_guard: Option<Arc<PostgresRuntimeGuard>>,
+}
+
+impl CandidateLease {
+    pub(super) fn new(
+        control: GenerationControl,
+        coordinator: GenerationControl,
+        local_owner: Option<Arc<std::fs::File>>,
+        postgres_runtime_guard: Option<Arc<PostgresRuntimeGuard>>,
+    ) -> Self {
+        Self {
+            control,
+            coordinator,
+            candidate: None,
+            pending_reserve: None,
+            local_owner,
+            postgres_runtime_guard,
+        }
+    }
+
+    fn arm_pending(
+        &mut self,
+        candidate: GenerationDescriptor,
+        reserve_handle: tokio::task::JoinHandle<()>,
+    ) {
+        self.candidate = Some(candidate);
+        self.pending_reserve = Some(reserve_handle);
+    }
+
+    fn confirm_reserved(&mut self, candidate: GenerationDescriptor) {
+        self.candidate = Some(candidate);
+        self.pending_reserve = None;
+    }
+
+    pub(super) fn candidate(&self) -> Option<&GenerationDescriptor> {
+        self.candidate.as_ref()
+    }
+
+    pub(super) fn disarm(&mut self) -> Option<GenerationDescriptor> {
+        self.pending_reserve = None;
+        self.candidate.take()
+    }
+
+    pub(super) async fn cancel(mut self) {
+        // Keep `pending_reserve`, `candidate`, and ownership guards in `self`
+        // across `.await` so dropping/cancelling `cancel()` still hands off
+        // strict reserve-then-cancel cleanup to `Drop`.
+        if let Some(handle) = self.pending_reserve.as_mut() {
+            let _ = handle.await;
+            self.pending_reserve = None;
+        }
+        let Some(candidate) = self.candidate.as_ref() else {
+            return;
+        };
+        let _ = rotation::cancel_candidate_recovering(&self.control, &self.coordinator, candidate)
+            .await;
+        self.candidate = None;
+    }
+}
+
+impl Drop for CandidateLease {
+    fn drop(&mut self) {
+        if let Some(candidate) = self.candidate.take() {
+            let control = self.control.clone();
+            let coordinator = self.coordinator.clone();
+            let pending_reserve = self.pending_reserve.take();
+            let local_owner = self.local_owner.take();
+            let postgres_runtime_guard = self.postgres_runtime_guard.take();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    let _local_owner = local_owner;
+                    let _pg_guard = postgres_runtime_guard;
+                    if let Some(reserve_handle) = pending_reserve {
+                        let _ = reserve_handle.await;
+                    }
+                    let _ =
+                        rotation::cancel_candidate_recovering(&control, &coordinator, &candidate)
+                            .await;
+                });
+            }
+        }
+    }
+}
+
 pub(super) struct Selection {
     pub(super) old: GenerationDescriptor,
     pub(super) store: DerivedStore,
-    pub(super) recovery: Option<GenerationDescriptor>,
+    pub(super) recovery: Option<CandidateLease>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn select(
     source: &Source,
     root: &DataRoot,
     control: &GenerationControl,
+    coordinator: &GenerationControl,
+    local_owner: Option<Arc<std::fs::File>>,
+    postgres_runtime_guard: Option<Arc<PostgresRuntimeGuard>>,
     initial: ProjectionGeneration,
     catalog: &Catalog,
 ) -> Result<Selection, PortError> {
-    let (mut old, mut opened) = match control.active().await? {
+    let (mut old, mut opened) = match coordinator.active().await? {
         Some(old) => (old, None),
         None => {
             // Prove the initial format before installing its first descriptor.
             let store = source.open(root, initial).await?.ok_or_else(mismatch)?;
-            let descriptor = rotation::start_generation(control, initial, catalog).await?;
+            let descriptor = rotation::start_generation(coordinator, initial, catalog).await?;
             let store = (descriptor.generation == initial).then_some(store);
             (descriptor, store)
         }
@@ -111,7 +204,7 @@ pub(super) async fn select(
             None => source.open(root, old.generation).await?,
         };
         if let Some(store) = probe {
-            if !control.is_postgres() || control.active().await?.as_ref() == Some(&old) {
+            if !coordinator.is_postgres() || coordinator.active().await?.as_ref() == Some(&old) {
                 return Ok(Selection {
                     old,
                     store,
@@ -127,12 +220,48 @@ pub(super) async fn select(
                     .ok_or_else(|| DomainError::validation(ValidationReason::SequenceOverflow))?,
                 cut_fingerprint: rotation::fingerprint(catalog)?,
             };
-            let candidate = reserve_candidate(control, &old, &planned).await?;
+            // Run `reserve_candidate` inside a tracked task holding cache ownership
+            // guards so cancellation while SQLite's `spawn_blocking` write is in
+            // flight strictly awaits reservation completion BEFORE calling
+            // `cancel_candidate_recovering` and releasing `local_owner`.
+            let mut lease = CandidateLease::new(
+                control.clone(),
+                coordinator.clone(),
+                local_owner.clone(),
+                postgres_runtime_guard.clone(),
+            );
+            let (res_tx, res_rx) = tokio::sync::oneshot::channel();
+            let res_coordinator = coordinator.clone();
+            let res_old = old.clone();
+            let res_planned = planned.clone();
+            let res_local = local_owner.clone();
+            let res_pg = postgres_runtime_guard.clone();
+            let reserve_handle = tokio::spawn(async move {
+                let _local = res_local;
+                let _pg = res_pg;
+                let outcome = reserve_candidate(&res_coordinator, &res_old, &res_planned).await;
+                let _ = res_tx.send(outcome);
+            });
+            lease.arm_pending(planned.clone(), reserve_handle);
+            let candidate = match res_rx.await {
+                Ok(Ok(candidate)) => {
+                    lease.confirm_reserved(candidate.clone());
+                    candidate
+                }
+                Ok(Err(error)) => {
+                    lease.cancel().await;
+                    return Err(error);
+                }
+                Err(_) => {
+                    lease.cancel().await;
+                    return Err(not_ready());
+                }
+            };
             let open_candidate = async {
                 if let Some(store) = source.open(root, candidate.generation).await? {
                     return Ok(store);
                 }
-                reset_obsolete_candidate(root, control, &old, &candidate).await?;
+                reset_obsolete_candidate(root, coordinator, &old, &candidate).await?;
                 source
                     .open(root, candidate.generation)
                     .await?
@@ -141,17 +270,17 @@ pub(super) async fn select(
             let store = match open_candidate.await {
                 Ok(store) => store,
                 Err(error) => {
-                    control.cancel_candidate(&candidate).await?;
+                    lease.cancel().await;
                     return Err(error);
                 }
             };
             return Ok(Selection {
                 old,
                 store,
-                recovery: Some(candidate),
+                recovery: Some(lease),
             });
         }
-        let active = control.active().await?.ok_or_else(not_ready)?;
+        let active = coordinator.active().await?.ok_or_else(not_ready)?;
         if active == old {
             return Err(not_ready());
         }
@@ -233,7 +362,7 @@ pub(super) async fn recover_generation(
             .canonical
             .list_spaces(&engine.projection_context)
             .await?;
-        if let Some(_permits) = ready(engine, &catalog).await {
+        if ready(engine, &catalog).await {
             let mut next = candidate.clone();
             next.cut_fingerprint = rotation::fingerprint(&catalog)?;
             let _admission = tokio::select! {
@@ -251,7 +380,9 @@ pub(super) async fn recover_generation(
                     .canonical
                     .list_spaces(&engine.projection_context)
                     .await?;
-                if rotation::fingerprint(&current)? == next.cut_fingerprint {
+                if rotation::fingerprint(&current)? == next.cut_fingerprint
+                    && live_cuts_match(engine, &current)
+                {
                     let commit_remaining = budget.remaining.saturating_sub(started.elapsed());
                     rotation::commit_rotation(
                         engine,
@@ -276,26 +407,52 @@ pub(super) async fn recover_generation(
     }
 }
 
-async fn ready(engine: &ProjectionEngine, catalog: &Catalog) -> Option<Vec<LiveReadPermit>> {
+async fn ready(engine: &ProjectionEngine, catalog: &Catalog) -> bool {
     let candidate = engine.generation.load();
-    let mut permits = Vec::with_capacity(catalog.len());
     for (_, scope, _, seq) in catalog {
-        let slot = candidate.slot(&scope.space_id)?;
-        let cut = slot.cut.load_full()?;
+        let Some(slot) = candidate.slot(&scope.space_id) else {
+            return false;
+        };
+        let Some(cut) = slot.cut.load_full() else {
+            return false;
+        };
         if cut.cut.scope != *scope || cut.cut.projected_seq != *seq {
-            return None;
+            return false;
         }
         if engine.open_index_async(&cut).await.is_err() {
             slot.checkpoint.notify_one();
-            return None;
+            return false;
         }
-        let permit = cut.live.try_read().ok()?;
+        let Ok(permit) = cut.live.try_read() else {
+            return false;
+        };
         if permit.scope() != scope || permit.head() != *seq {
-            return None;
+            return false;
         }
-        permits.push(permit);
     }
-    Some(permits)
+    true
+}
+
+fn live_cuts_match(engine: &ProjectionEngine, catalog: &Catalog) -> bool {
+    let candidate = engine.generation.load();
+    for (_, scope, _, seq) in catalog {
+        let Some(slot) = candidate.slot(&scope.space_id) else {
+            return false;
+        };
+        let Some(cut) = slot.cut.load_full() else {
+            return false;
+        };
+        if cut.cut.scope != *scope || cut.cut.projected_seq != *seq {
+            return false;
+        }
+        let Ok(permit) = cut.live.try_read() else {
+            return false;
+        };
+        if permit.scope() != scope || permit.head() != *seq {
+            return false;
+        }
+    }
+    true
 }
 
 pub(super) async fn supervise(engine: Arc<ProjectionEngine>, stop: Cancellation) {

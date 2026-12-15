@@ -43,6 +43,20 @@ fn bad_url() -> PortError {
     invalid(ValidationReason::InvalidQuery)
 }
 
+pub(crate) fn validate_provider_base_url(
+    value: &str,
+    wire: notarium_core::ports::ProviderWireKind,
+) -> Result<Url, PortError> {
+    let url = parse_url(value)?;
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err(bad_url());
+    }
+    if wire != notarium_core::ports::ProviderWireKind::Ollama && url.scheme() != "https" {
+        return Err(bad_url());
+    }
+    Ok(url)
+}
+
 fn parse_url(value: &str) -> Result<Url, PortError> {
     if value.is_empty()
         || value.len() > MAX_URL

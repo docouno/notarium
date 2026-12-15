@@ -2,7 +2,10 @@ use std::path::{Component, Path, PathBuf};
 
 use notarium_canonical::vault::{VaultFileStamp, VaultPath};
 use notarium_core::{DomainError, DomainResult, error::ValidationReason, ids::ContentDigest};
-use notarium_syntax::unicode::{PortableFilename, lookup_key};
+use notarium_syntax::{
+    ability::ABILITIES_FOLDER_SLUG,
+    unicode::{PortableFilename, lookup_key},
+};
 
 use crate::filesystem::{FileIdentity, FileStamp};
 
@@ -19,9 +22,15 @@ pub(crate) enum PathUse {
 pub(crate) fn path_use(path: &Path) -> PathUse {
     let mut parts = path.components();
     match parts.next() {
-        Some(Component::Normal(part)) if part == RESERVED => PathUse::Reserved,
+        Some(Component::Normal(part)) if part == RESERVED || part == ABILITIES_FOLDER_SLUG => {
+            PathUse::Reserved
+        }
         Some(Component::Normal(part)) if part == ".git" => PathUse::Ignore,
         Some(Component::Normal(part)) if !part.as_encoded_bytes().starts_with(b".") => {
+            if matches!(parts.clone().next(), Some(Component::Normal(part)) if part == ABILITIES_FOLDER_SLUG)
+            {
+                return PathUse::Reserved;
+            }
             if parts.any(|part| {
                 !matches!(part, Component::Normal(name) if !name.as_encoded_bytes().starts_with(b"."))
             }) {

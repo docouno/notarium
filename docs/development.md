@@ -223,7 +223,9 @@ development path connects to `DEVKIT_API_TARGET` through its platform bridge.
 Native development and packaged Electron start a local child. The launcher
 expects the sidecar readiness frame on stdout and keeps its stdin pipe open
 for the lifetime of the session. The current packaged executable reports a
-startup failure until the application composition is wired.
+startup failure until the application composition is wired. The sidecar and migrator
+expose `--help` and exit 2 for normal invocation. Archive operations can start
+the sidecar as an internal [SQLite verification process](archive-jobs.md).
 
 The `notarium-vault` test composition runs the same protected listener and
 shutdown path with live canonical SQLite and CAS. Run the tests with

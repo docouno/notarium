@@ -4,7 +4,6 @@ use std::{
     fs::{File, TryLockError},
     io::{self, Read, Write},
     path::{Component, Path, PathBuf},
-    sync::Arc,
 };
 
 use cap_fs_ext::{
@@ -139,24 +138,17 @@ pub struct VaultDir {
     path: PathBuf,
     dir: Dir,
     identity: FileIdentity,
-    recovery: Arc<recovery::RecoveryRoot>,
-    private_tree: bool,
+    recovery: recovery::RecoveryRoot,
 }
 
 impl VaultDir {
-    fn new(
-        path: PathBuf,
-        dir: Dir,
-        recovery: Arc<recovery::RecoveryRoot>,
-        private_tree: bool,
-    ) -> io::Result<Self> {
+    fn new(path: PathBuf, dir: Dir, recovery: recovery::RecoveryRoot) -> io::Result<Self> {
         let identity = platform::directory_identity(&dir)?;
         Ok(Self {
             path,
             dir,
             identity,
             recovery,
-            private_tree,
         })
     }
 
@@ -188,44 +180,8 @@ impl VaultDir {
         sync_dir(&parent)
     }
 
-    pub fn subdir(&self, path: &Path) -> io::Result<Self> {
-        Self::new(
-            self.path.join(path),
-            self.open_dir(path)?,
-            Arc::clone(&self.recovery),
-            self.private_tree,
-        )
-    }
-
     pub fn create_dir_all(&self, path: &Path) -> io::Result<()> {
         self.open_or_create_dir(path, true).map(drop)
-    }
-
-    /// Create an exclusive directory for a staged package.
-    pub fn create_dir(&self, path: &Path) -> io::Result<()> {
-        let (parent, name) = self.parent(path)?;
-        reject_alias(&parent, name)?;
-        parent.create_dir(name)?;
-        sync_dir(&parent)
-    }
-
-    pub(crate) fn remove_empty_dir(&self, path: &Path) -> io::Result<()> {
-        if !self.private_tree {
-            return Err(invalid(
-                "park the captured package before removing its directories",
-            ));
-        }
-        let (parent, name) = self.parent(path)?;
-        // rmdir does not follow links or remove nonempty directories.
-        parent.remove_dir(name)?;
-        sync_dir(&parent)
-    }
-
-    pub fn dir_identity(&self, path: &Path) -> io::Result<Option<FileIdentity>> {
-        present(self.open_dir(path))?
-            .as_ref()
-            .map(platform::directory_identity)
-            .transpose()
     }
 
     pub fn list(&self, path: &Path) -> io::Result<Vec<VaultEntry>> {
@@ -510,29 +466,6 @@ impl VaultDir {
             path: slot.to_owned(),
             stamp,
         }))
-    }
-
-    /// Atomically move an entry between sibling names, keeping an occupied target.
-    pub fn rename_path_no_replace(&self, source: &Path, target: &Path) -> io::Result<()> {
-        let (parent, source_name, target_name) = self.sibling_names(source, target)?;
-        reject_alias(&parent, target_name)?;
-        if entry_kind(&parent.symlink_metadata(source_name)?) == EntryKind::Special {
-            return Err(invalid("cannot publish a link or special entry"));
-        }
-        platform::rename_no_replace(&parent, source_name, target_name)?;
-        sync_dir(&parent)
-    }
-
-    /// Atomically exchange two already staged sibling directories.
-    pub fn exchange_paths(&self, source: &Path, target: &Path) -> io::Result<()> {
-        let (parent, source_name, target_name) = self.sibling_names(source, target)?;
-        for name in [source_name, target_name] {
-            if entry_kind(&parent.symlink_metadata(name)?) != EntryKind::Directory {
-                return Err(invalid("package exchange requires two regular directories"));
-            }
-        }
-        platform::exchange_dirs(&parent, source_name, target_name)?;
-        sync_dir(&parent)
     }
 
     fn open_or_create_dir(&self, path: &Path, create: bool) -> io::Result<Dir> {

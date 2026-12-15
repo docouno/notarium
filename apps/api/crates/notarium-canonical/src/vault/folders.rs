@@ -88,7 +88,7 @@ impl VaultFolderReplay {
 fn vault_folder_key(name: &str) -> Result<String, PortError> {
     PortableFilename::parse(name)?;
     let key = normalize_slug_key(name)?;
-    if matches!(key.as_str(), ".notarium" | ".git") || key.starts_with(".notarium-") {
+    if key.starts_with('.') {
         return Err(DomainError::validation(ValidationReason::InvalidPathComponent).into());
     }
     Ok(key)
@@ -204,7 +204,7 @@ impl CanonicalStore {
                     .load_ancestry_tx(tx, &space.scope.space_id, parent, true)
                     .await?;
                 ctx.auth()
-                    .authorize_folder_read(&space.space, parent, &parent_facts.ancestors)?;
+                    .can_view_folder(&space.space, parent, &parent_facts.ancestors)?;
                 let folder =
                     active_folder_at_tx(tx, &space.scope.space_id, parent, &folded).await?;
                 if let Some(folder) = &folder {
@@ -212,7 +212,7 @@ impl CanonicalStore {
                         .load_ancestry_tx(tx, &space.scope.space_id, &folder.id, true)
                         .await?;
                     ctx.auth()
-                        .authorize_folder_read(&space.space, &folder.id, &facts.ancestors)?;
+                        .can_view_folder(&space.space, &folder.id, &facts.ancestors)?;
                 }
                 Ok(folder)
             })
@@ -254,7 +254,7 @@ impl CanonicalStore {
             &folder.candidate,
         ))?;
         let idempotency =
-            derive_command_identity_spec(&identity, "resolve_vault_folder", &fingerprint)
+            derive_command_identity_spec(&ctx, &identity, "resolve_vault_folder", &fingerprint)
                 .with_policy(
                     ctx.auth(),
                     ReplayPolicy::VaultFolder(VaultFolderReplay {
@@ -304,6 +304,7 @@ impl CanonicalStore {
                         let (seconds, nanos) = encode_timestamp_parts(now);
                         let metadata = RevisionMetadataEnvelope::v1(
                             RevisionMetadataPayload::Folder(FolderRevisionMetadata {
+                                confirmation: None,
                                 folder_id: folder.candidate.clone(),
                                 parent_folder_id: Some(folder.parent.clone()),
                                 is_root: false,
@@ -428,12 +429,13 @@ impl CanonicalStore {
             let binding = binding.clone();
             let folder = folder.clone();
             let idempotency = idempotency.clone();
+            let inner = self.inner.clone();
             Box::pin(async move {
                 let space = load_space_record(tx, &ctx.scope().space_id).await?;
                 require_binding_tx(tx, &ctx, &space, &binding).await?;
                 folder.authorize(tx, ctx.auth(), &space, class).await?;
                 if let Some(receipt) =
-                    lookup_command_receipt_tx(tx, &space.scope, &idempotency).await?
+                    lookup_command_receipt_tx(&inner, tx, &space.scope, &idempotency).await?
                 {
                     if receipt.command_hash != idempotency.command_hash {
                         return Err(DomainError::IdempotencyKeyReused.into());

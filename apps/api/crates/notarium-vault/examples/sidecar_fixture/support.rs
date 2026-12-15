@@ -113,6 +113,7 @@ pub async fn commit_note(
                 },
                 preconditions: Preconditions::default(),
                 input: CreateNote {
+                    folder_page: false,
                     note: note_id(checkpoint),
                     parent: None,
                     slug: slug.into(),

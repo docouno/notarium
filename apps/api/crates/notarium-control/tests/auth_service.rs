@@ -42,6 +42,262 @@ async fn account_context(
         budget(),
     )
 }
+
+#[tokio::test]
+async fn postgres_archive_effect_rechecks_both_sessions_before_notify_arrives() {
+    let _serial = AUTH_TEST_LOCK.lock().await;
+    let mut fixture = Fixture::new(true, "archive_revocation").await;
+    let worker = fixture.service(AuthenticationMode::Password).await.unwrap();
+    let bootstrap = worker
+        .bootstrap(
+            empty(),
+            budget(),
+            BootstrapAccount {
+                username: "operator".into(),
+                email: None,
+                display_name: "Operator".into(),
+                password: Some(secret("initial password")),
+            },
+        )
+        .await
+        .unwrap();
+    let owner = bootstrap.session.unwrap();
+    let reader = worker
+        .login(
+            budget(),
+            PasswordLogin {
+                identifier: "operator".into(),
+                password: secret("initial password"),
+            },
+        )
+        .await
+        .unwrap();
+    let personal = bootstrap.account.personal_space.unwrap();
+    let history = fixture.catalog.entries.lock().unwrap()[&personal]
+        .2
+        .history
+        .clone();
+    let origin = account_context(&worker, owner.token.expose()).await;
+    let caller = account_context(&worker, reader.token.expose()).await;
+    let origin = JobDelegation::capture(origin.auth(), &history).unwrap();
+    let caller = JobDelegation::capture(caller.auth(), &history).unwrap();
+    let RegisteredArchiveReaders {
+        lease: read_lease, ..
+    } = worker
+        .register_archive_readers(budget(), &caller, &origin)
+        .await
+        .unwrap();
+    let (_, job_lease) = worker
+        .register_archive_job(budget(), &origin)
+        .await
+        .unwrap();
+    let (_, unaffected) = worker
+        .register_archive_job(budget(), &caller)
+        .await
+        .unwrap();
+    read_lease.revalidate_archive().await.unwrap();
+    job_lease.revalidate_archive().await.unwrap();
+
+    // Another pod commits logout. The worker's registry has no PG listener.
+    fixture.revoker = Default::default();
+    let other = fixture.service(AuthenticationMode::Password).await.unwrap();
+    other
+        .logout(evidence(AuthEvidenceKind::Session, owner.token.expose()))
+        .await
+        .unwrap();
+    for lease in [read_lease, job_lease.into()] {
+        lease.check().expect("local revocation has not arrived");
+        denied(lease.revalidate_archive().await);
+    }
+    unaffected.revalidate_archive().await.unwrap();
+    fixture
+        .observer
+        .execute("UPDATE space_admission SET admission_epoch=admission_epoch+1")
+        .await;
+    denied(unaffected.revalidate_archive().await);
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn postgres_archive_registration_reads_committed_under_repeatable_read_default() {
+    let _serial = AUTH_TEST_LOCK.lock().await;
+    let mut fixture = Fixture::new(true, "archive_read_committed").await;
+    let service = fixture.service(AuthenticationMode::Password).await.unwrap();
+    let bootstrap = service
+        .bootstrap(
+            empty(),
+            budget(),
+            BootstrapAccount {
+                username: "rr-operator".into(),
+                email: None,
+                display_name: "RR Operator".into(),
+                password: Some(secret("initial password")),
+            },
+        )
+        .await
+        .unwrap();
+    let session = bootstrap.session.unwrap();
+    let personal = bootstrap.account.personal_space.unwrap();
+    let history = fixture.catalog.entries.lock().unwrap()[&personal]
+        .2
+        .history
+        .clone();
+    let account = account_context(&service, session.token.expose()).await;
+    let delegation = JobDelegation::capture(account.auth(), &history).unwrap();
+    drop(service);
+
+    // Force new connections to default to REPEATABLE READ and reopen ControlStore.
+    fixture.set_postgres_default_repeatable_read().await;
+    let rr_service = fixture.service(AuthenticationMode::Password).await.unwrap();
+
+    // Block register_archive_readers on its first statement (pg_advisory_xact_lock_shared).
+    // Under bare BEGIN + REPEATABLE READ, that statement would freeze the snapshot
+    // before the concurrent session revocation commits.
+    let Observer::Postgres(observer) = &mut fixture.observer else {
+        unreachable!()
+    };
+    let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *observer)
+        .await
+        .unwrap();
+    sqlx::query("SELECT pg_advisory_lock($1)")
+        .bind(0x4e54_4354_524c_i64)
+        .execute(&mut *observer)
+        .await
+        .unwrap();
+    let reg = tokio::spawn({
+        let delegation = delegation.clone();
+        async move {
+            rr_service
+                .register_archive_readers(budget(), &delegation, &delegation)
+                .await
+        }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let blocked: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)))",
+            )
+            .bind(blocker_pid)
+            .fetch_one(&mut *observer)
+            .await
+            .unwrap();
+            if blocked {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("register_archive_readers must block on the advisory fence before revoking");
+    sqlx::query("UPDATE v1_control.sessions SET revoked_at = 1")
+        .execute(&mut *observer)
+        .await
+        .unwrap();
+    sqlx::query("SELECT pg_advisory_unlock($1)")
+        .bind(0x4e54_4354_524c_i64)
+        .execute(&mut *observer)
+        .await
+        .unwrap();
+
+    denied(reg.await.unwrap());
+    fixture.close().await;
+}
+
+async fn verify_archive_lease_caller_cancellation_classification(pg: bool) {
+    let _serial = AUTH_TEST_LOCK.lock().await;
+    let fixture = Fixture::new(
+        pg,
+        if pg {
+            "archive_caller_cancel_pg"
+        } else {
+            "archive_caller_cancel_sqlite"
+        },
+    )
+    .await;
+    let service = fixture.service(AuthenticationMode::Password).await.unwrap();
+    let bootstrap = service
+        .bootstrap(
+            empty(),
+            budget(),
+            BootstrapAccount {
+                username: "cancel-operator".into(),
+                email: None,
+                display_name: "Cancel Operator".into(),
+                password: Some(secret("initial password")),
+            },
+        )
+        .await
+        .unwrap();
+    let session = bootstrap.session.unwrap();
+    let personal = bootstrap.account.personal_space.unwrap();
+    let history = fixture.catalog.entries.lock().unwrap()[&personal]
+        .2
+        .history
+        .clone();
+    let account = account_context(&service, session.token.expose()).await;
+    let delegation = JobDelegation::capture(account.auth(), &history).unwrap();
+
+    // 1. Caller cancellation on a live, non-revoked session must report
+    // `PortError::Cancelled` (never `DomainError::AuthenticationFailed`).
+    let caller_cancel = Cancellation::default();
+    let mut caller_budget = budget();
+    caller_budget.cancellation = caller_cancel.clone();
+    let (_, caller_lease) = service
+        .register_archive_job(caller_budget, &delegation)
+        .await
+        .unwrap();
+    caller_lease.check().unwrap();
+    caller_lease.revalidate_archive().await.unwrap();
+    caller_cancel.cancel();
+    assert!(matches!(caller_lease.check(), Err(PortError::Cancelled(_))));
+    assert!(matches!(
+        caller_lease.revalidate_archive().await,
+        Err(PortError::Cancelled(_))
+    ));
+
+    // 2. Transient authority loss must preserve `PortError::Unavailable` both
+    // during outage and after `mark_authority_healthy()`.
+    let (_, outage_lease) = service
+        .register_archive_job(budget(), &delegation)
+        .await
+        .unwrap();
+    fixture.revoker.registry.mark_authority_lost();
+    assert!(matches!(
+        outage_lease.revalidate_archive().await,
+        Err(PortError::Unavailable(_))
+    ));
+    fixture.revoker.registry.mark_authority_healthy();
+    assert!(matches!(
+        outage_lease.revalidate_archive().await,
+        Err(PortError::Unavailable(_))
+    ));
+
+    // 3. Genuine revocation still surfaces `DomainError::AuthenticationFailed`
+    // consistently across both `check()` and `revalidate_archive()`.
+    let (_, revoked_lease) = service
+        .register_archive_job(budget(), &delegation)
+        .await
+        .unwrap();
+    service
+        .logout(evidence(AuthEvidenceKind::Session, session.token.expose()))
+        .await
+        .unwrap();
+    denied(revoked_lease.check());
+    denied(revoked_lease.revalidate_archive().await);
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn sqlite_archive_lease_caller_cancellation_is_not_authentication_failed() {
+    verify_archive_lease_caller_cancellation_classification(false).await;
+}
+
+#[tokio::test]
+async fn postgres_archive_lease_caller_cancellation_is_not_authentication_failed() {
+    verify_archive_lease_caller_cancellation_classification(true).await;
+}
+
 async fn lifecycle(pg: bool) {
     let _serial = AUTH_TEST_LOCK.lock().await;
     let mut fixture = Fixture::new(pg, "lifecycle").await;
@@ -62,9 +318,10 @@ async fn lifecycle(pg: bool) {
     let admin = bootstrap.account;
     let initial = bootstrap.session.unwrap();
     assert_eq!(admin.email.as_deref(), Some("admin@example.test"));
-    assert_eq!(fixture.catalog.entries.lock().unwrap().len(), 1);
+    assert_eq!(fixture.catalog.entries.lock().unwrap().len(), 2);
     let actor = account_context(&service, initial.token.expose()).await;
-    assert_eq!(actor.auth().spaces().len(), 1);
+    assert_eq!(actor.auth().spaces().len(), 2);
+    assert!(actor.auth().instance_space().is_some());
     assert!(actor.auth().human_management());
     assert!(!actor.auth().has_cap(Cap::AbilityWrite));
     let ambient = service
@@ -136,7 +393,7 @@ async fn lifecycle(pg: bool) {
         .await
         .unwrap();
     assert_eq!(replay.value.id, bob.id);
-    assert_eq!(fixture.catalog.entries.lock().unwrap().len(), 2);
+    assert_eq!(fixture.catalog.entries.lock().unwrap().len(), 3);
     let invitation = service
         .issue_one_time(
             actor.clone(),
@@ -184,7 +441,8 @@ async fn lifecycle(pg: bool) {
             .await,
     );
     let bob_actor = account_context(&service, bob_session.token.expose()).await;
-    assert_eq!(bob_actor.auth().spaces().len(), 1);
+    assert_eq!(bob_actor.auth().spaces().len(), 2);
+    assert!(bob_actor.auth().instance_space().is_some());
     assert!(
         !actor
             .auth()
@@ -195,6 +453,7 @@ async fn lifecycle(pg: bool) {
         .create_pat(
             bob_actor.clone(),
             CreatePat {
+                ability_write: false,
                 name: "read client".into(),
                 scope: BearerScope::Read,
                 selected_spaces: None,
@@ -475,7 +734,7 @@ async fn lifecycle(pg: bool) {
         .store(false, Ordering::SeqCst);
     let recovered = fixture.service(AuthenticationMode::Password).await.unwrap();
     recovered.create_account(actor, creation).await.unwrap();
-    assert_eq!(fixture.catalog.entries.lock().unwrap().len(), 3);
+    assert_eq!(fixture.catalog.entries.lock().unwrap().len(), 4);
     assert_eq!(
         fixture
             .observer
@@ -766,9 +1025,31 @@ async fn rbac(pg: bool) {
         .await
         .unwrap();
     assert!(
-        management.auth().spaces()[&shared.value.space.id]
-            .read_classes
-            .is_empty()
+        management.auth().spaces().is_empty()
+            && management.auth().inactive_management_space() == Some(&shared.value.space.id)
+    );
+    // An inactive-Space lifecycle context must NOT satisfy general human_management
+    // or mint PATs (even with empty `selected_spaces`), while still authorizing
+    // `change_space_lifecycle` on its own Space.
+    let inactive_pat_err = recovered
+        .create_pat(
+            AccountContext::new(management.auth().clone(), budget()),
+            CreatePat {
+                name: "inactive-escape-pat".into(),
+                scope: BearerScope::Write,
+                ability_write: false,
+                selected_spaces: Some(Vec::new()),
+                expires_at_ms: None,
+                expected: ControlRevision::ZERO,
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            inactive_pat_err,
+            Err(PortError::Domain(DomainError::AccessDenied))
+        ),
+        "for_inactive_space_management must not pass create_pat, got {inactive_pat_err:?}"
     );
     let archived = recovered
         .change_space_lifecycle(management.clone(), archive)
@@ -855,10 +1136,30 @@ async fn bounds(pg: bool) {
             .await,
         original_expiry + 60 * 60 * 1000
     );
+    assert!(matches!(
+        service
+            .create_pat(
+                current.clone(),
+                CreatePat {
+                    ability_write: true,
+                    name: "empty selection rejected".into(),
+                    scope: BearerScope::Write,
+                    selected_spaces: Some(vec![]),
+                    expires_at_ms: Some(fixture.clock.0.load(Ordering::SeqCst) + 1000),
+                    expected: issued.account.revision,
+                },
+            )
+            .await,
+        Err(PortError::Domain(DomainError::AbilityWriteForbidden))
+    ));
+    let mut aw_ev = evidence(AuthEvidenceKind::Session, issued.token.expose());
+    aw_ev.evidence = aw_ev.evidence.with_ability_write();
+    let current_aw = AccountContext::new(service.resolve(aw_ev).await.unwrap(), budget());
     let pat = service
         .create_pat(
-            current.clone(),
+            current_aw,
             CreatePat {
+                ability_write: true,
                 name: "empty selection".into(),
                 scope: BearerScope::Write,
                 selected_spaces: Some(vec![]),
@@ -873,6 +1174,7 @@ async fn bounds(pg: bool) {
         .await
         .unwrap();
     assert!(auth.spaces().is_empty());
+    assert_eq!(auth.bearer_scope(), Some(BearerScope::Write));
     assert!(!auth.has_cap(Cap::AbilityWrite));
     fixture.clock.0.fetch_add(1000, Ordering::SeqCst);
     denied(
@@ -895,6 +1197,7 @@ async fn bounds(pg: bool) {
         .await
         .unwrap();
     assert!(matches!(oauth.kind(), PrincipalKind::OAuth { .. }));
+    assert_eq!(oauth.bearer_scope(), Some(BearerScope::Read));
     assert!(!oauth.has_cap(Cap::AbilityWrite));
     assert!(
         oauth
@@ -1267,20 +1570,20 @@ async fn committed_recovery(pg: bool) {
         assert_eq!(fixture.catalog.space_reads.load(Ordering::SeqCst), reads);
         revision = created.revision;
     }
-    assert_eq!(fixture.catalog.entries.lock().unwrap().len(), 6);
+    assert_eq!(fixture.catalog.entries.lock().unwrap().len(), 7);
     assert_eq!(
         fixture
             .observer
             .count("SELECT count(*) FROM space_admission")
             .await,
-        6
+        7
     );
     assert_eq!(
         fixture
             .observer
             .count("SELECT count(*) FROM control_operations WHERE state='committed'")
             .await,
-        6
+        7
     );
     drop(service);
     fixture.close().await;
@@ -1533,6 +1836,7 @@ async fn interactive_management_and_account_guards(pg: bool) {
             .create_pat(
                 ambient_ctx.clone(),
                 CreatePat {
+                    ability_write: false,
                     name: "Blocked".into(),
                     scope: BearerScope::Read,
                     selected_spaces: None,
@@ -1579,6 +1883,7 @@ async fn interactive_management_and_account_guards(pg: bool) {
     fixture.catalog.project_entries.lock().unwrap().insert(
         (project_ok.space_id.clone(), project_ok.folder_id.clone()),
         ProjectInfo {
+            project_slug: "project".into(),
             folder: project_ok.clone(),
             name: "Allowed project".into(),
         },
@@ -1594,41 +1899,44 @@ async fn interactive_management_and_account_guards(pg: bool) {
         },
     );
 
-    let ability_ref = AbilityRef {
-        id: AbilityId::from_bytes([25; 16]),
-        placement: AbilityPlacement::OwnedSpace(shared.space.id.clone()),
-        revision: RevisionId::from_bytes([1; 16]),
-    };
     let ability_note = NoteRef {
         space_id: shared.space.id.clone(),
         note_id: NoteId::from_bytes([26; 16]),
+    };
+    let ability_ref = AbilityRef {
+        identity: AbilityIdentity::Note {
+            note: ability_note.clone(),
+        },
+        scope: AbilityScope::Space(shared.space.id.clone()),
+        revision: RevisionId::from_bytes([1; 16]),
     };
     fixture
         .catalog
         .ability_entries
         .lock()
         .unwrap()
-        .push(AbilityDescriptor {
+        .push(AbilitySummary {
             reference: ability_ref.clone(),
             kind: AbilityKind::Role,
             name: "selected-guide".into(),
-            enabled: true,
+            description: None,
             healthy: true,
             lifecycle: Lifecycle::Active,
-            entrypoint: ability_note.clone(),
-            auxiliary_files: vec![],
+            skill_links: vec![],
+            metadata: None,
         });
     fixture.catalog.note_entries.lock().unwrap().insert(
         (shared.space.id.clone(), ability_note.note_id.clone()),
         CatalogNote {
-            reference: ability_note,
+            reference: ability_note.clone(),
             lifecycle: Lifecycle::Active,
             facts: ResourceFacts {
                 space: shared.space,
                 class: DocClass::Skill,
+                project: None,
                 ancestor_folders: vec![],
                 folder_write_locked: false,
-                ability_package: Some(ability_ref.id.clone()),
+                note: Some(ability_note.note_id),
             },
         },
     );
@@ -1660,7 +1968,7 @@ async fn interactive_management_and_account_guards(pg: bool) {
     assert!(matches!(
         control
             .set_favorite(
-                ambient_ctx,
+                ambient_ctx.clone(),
                 AccountMutation {
                     identity: command(&owner, &owner, 4, rev),
                     input: SetFavorite {
@@ -1675,15 +1983,14 @@ async fn interactive_management_and_account_guards(pg: bool) {
     ));
     assert!(matches!(
         control
-            .update_ability_binding(
-                mgmt_ctx.clone(),
+            .set_ability_mute(
+                ambient_ctx,
                 AccountMutation {
                     identity: command(&owner, &owner, 5, rev),
-                    input: AbilityBindingUpdate {
-                        ability: ability_ref,
-                        enabled: true,
-                        expected: ControlRevision::ZERO,
-                        projects: AbilityProjects::Selected(vec![project_ok]),
+                    input: SetAbilityMute {
+                        ability: ability_ref.identity,
+                        muted: true,
+                        expected_revision: None
                     },
                 },
             )
@@ -1760,6 +2067,157 @@ async fn interactive_management_and_account_guards(pg: bool) {
         }))
     ));
 
+    // Caller lacking `Instance` `Skill` read cannot launder Instance visibility via create_pat.
+    let inst_id = mgmt_ctx
+        .auth()
+        .instance_space()
+        .expect("instance space")
+        .clone();
+    let no_inst_ctx = AccountContext::new(
+        mgmt_ctx
+            .auth()
+            .restrict_read_classes(&inst_id, &std::collections::BTreeSet::new())
+            .unwrap(),
+        budget(),
+    );
+    let rev_pat = control
+        .account(mgmt_ctx.clone(), owner.clone())
+        .await
+        .unwrap()
+        .revision;
+    for selected_spaces in [None, Some(vec![personal_id.clone()])] {
+        assert!(matches!(
+            control
+                .create_pat(
+                    no_inst_ctx.clone(),
+                    CreatePat {
+                        ability_write: false,
+                        name: "laundered-instance".into(),
+                        scope: BearerScope::Read,
+                        selected_spaces,
+                        expires_at_ms: None,
+                        expected: rev_pat,
+                    },
+                )
+                .await,
+            Err(PortError::Domain(DomainError::AccessDenied))
+        ));
+    }
+
+    // Project-pinned caller narrowed away from its pinned Space (`restrict_to_project` ->
+    // `restrict_to_spaces({Instance})`) still stays explicitly project-pinned and fails `create_pat`.
+    let pinned_then_instance_only = AccountContext::new(
+        mgmt_ctx
+            .auth()
+            .restrict_to_project(&project_ok)
+            .unwrap()
+            .restrict_to_spaces(&std::collections::BTreeSet::from([inst_id.clone()])),
+        budget(),
+    );
+    assert!(
+        pinned_then_instance_only
+            .auth()
+            .is_explicitly_project_pinned()
+    );
+    assert!(matches!(
+        control
+            .create_pat(
+                pinned_then_instance_only,
+                CreatePat {
+                    ability_write: false,
+                    name: "laundered-pin".into(),
+                    scope: BearerScope::Read,
+                    selected_spaces: None,
+                    expires_at_ms: None,
+                    expected: rev_pat,
+                },
+            )
+            .await,
+        Err(PortError::Domain(DomainError::AccessDenied))
+    ));
+
+    // Read-only management surfaces (`list_pats`, `account`) reject
+    // `InAppProvider`, `for_proposal_human(ReadOnly)`, and tainted `DirectHuman`.
+    let in_app_auth = mgmt_ctx
+        .auth()
+        .for_agent_run(
+            AgentRunId::from_bytes([0x50; 16]),
+            personal_id.clone(),
+            notarium_core::auth::ChatAudience::Personal,
+            mgmt_ctx.auth().spaces().clone(),
+        )
+        .unwrap()
+        .for_in_app_provider(
+            notarium_core::auth::InAppProviderScope {
+                provider: ProviderResourceId::from_bytes([0x51; 16]),
+                model: ModelProfileId::from_bytes([0x52; 16]),
+                primary_space: personal_id.clone(),
+                primary_project: None,
+                primary_classes: std::collections::BTreeSet::from([DocClass::UserDoc]),
+            },
+            std::collections::BTreeMap::from([(
+                personal_id.clone(),
+                notarium_core::auth::ProviderSpaceGrant {
+                    read_classes: std::collections::BTreeSet::from([DocClass::UserDoc]),
+                    project_root: None,
+                },
+            )]),
+        )
+        .unwrap();
+    let mut live_human = notarium_core::auth::VerifiedHuman::attest(
+        owner.clone(),
+        mgmt_ctx.auth().grant().clone(),
+        mgmt_ctx.auth().spaces().clone(),
+        false,
+    )
+    .with_human_management(true)
+    .with_instance_space(mgmt_ctx.auth().instance_space().cloned());
+    if let Some(cred) = mgmt_ctx.auth().credential().cloned() {
+        live_human = live_human.with_credential(cred);
+    }
+    let proposal_ro_auth = EngineAuthContext::for_proposal_human(
+        mgmt_ctx.auth(),
+        live_human,
+        notarium_core::auth::ProposalHumanAccess::ReadOnly,
+    )
+    .unwrap();
+    let tainted_human_auth = mgmt_ctx.auth().with_staged_taint();
+    tainted_human_auth.taint().mark_external_read();
+    for restricted in [in_app_auth, proposal_ro_auth, tainted_human_auth] {
+        let rctx = AccountContext::new(restricted, budget());
+        assert!(matches!(
+            control
+                .list_pats(
+                    rctx.clone(),
+                    owner.clone(),
+                    ControlPageRequest::new(10, None).unwrap(),
+                )
+                .await,
+            Err(PortError::Domain(DomainError::AccessDenied))
+        ));
+        assert!(matches!(
+            control.account(rctx, owner.clone()).await,
+            Err(PortError::Domain(DomainError::AccessDenied))
+        ));
+    }
+
+    // `list_spaces` omits any Space whose `read_classes` grant was narrowed to empty.
+    let empty_read_ctx = AccountContext::new(
+        mgmt_ctx
+            .auth()
+            .restrict_read_classes(&personal_id, &std::collections::BTreeSet::new())
+            .unwrap(),
+        budget(),
+    );
+    let listed = control
+        .list_spaces(empty_read_ctx, ControlPageRequest::new(50, None).unwrap())
+        .await
+        .unwrap();
+    assert!(
+        listed.items.iter().all(|s| s.space.id != personal_id),
+        "list_spaces must omit Spaces whose narrowed read_classes are empty"
+    );
+
     control
         .logout(evidence(AuthEvidenceKind::Session, token.expose()))
         .await
@@ -1776,4 +2234,200 @@ async fn sqlite_interactive_management_attestation_and_account_guards() {
 #[tokio::test]
 async fn postgres_interactive_management_attestation_and_account_guards() {
     interactive_management_and_account_guards(true).await;
+}
+
+async fn replaying_membership_change_receipt_does_not_refence_active_work(pg: bool) {
+    let _serial = AUTH_TEST_LOCK.lock().await;
+    let mut fixture = Fixture::new(pg, "replay_membership_no_refence").await;
+    let service = fixture.service(AuthenticationMode::Password).await.unwrap();
+    let bootstrap = service
+        .bootstrap(
+            empty(),
+            budget(),
+            BootstrapAccount {
+                username: "owner".into(),
+                email: None,
+                display_name: "Owner".into(),
+                password: Some(secret("owner password")),
+            },
+        )
+        .await
+        .unwrap();
+    let owner = bootstrap.account;
+    let session = bootstrap.session.unwrap();
+    let actor = account_context(&service, session.token.expose()).await;
+    let (second, revision) = second_account(&service, actor.clone(), &owner).await;
+    let shared = service
+        .create_space(
+            actor,
+            AccountMutation {
+                identity: command(&owner.id, &owner.id, 91, revision),
+                input: CreateSpace {
+                    id: SpaceId::from_bytes([91; 16]),
+                    kind: SpaceKind::Shared,
+                    name: "Shared".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let actor = account_context(&service, session.token.expose()).await;
+    let scope = shared.value.history.clone();
+    let context = SpaceContext::new(actor.auth().clone(), scope.clone(), budget()).unwrap();
+    let added = service
+        .change_membership(
+            context.clone(),
+            MembershipChange {
+                command: CommandKey::from_bytes([92; 16]),
+                member: second.account.id.clone(),
+                role: Some(SpaceRole::Editor),
+                expected: ControlRevision::ZERO,
+            },
+        )
+        .await
+        .unwrap();
+    let demotion = MembershipChange {
+        command: CommandKey::from_bytes([93; 16]),
+        member: second.account.id.clone(),
+        role: Some(SpaceRole::Viewer),
+        expected: added.revision,
+    };
+    fixture.revoker.fail.store(true, Ordering::SeqCst);
+    unknown(
+        service
+            .change_membership(context.clone(), demotion.clone())
+            .await,
+    );
+    assert_eq!(
+        fixture
+            .observer
+            .count("SELECT count(*) FROM revocation_events WHERE delivered_at IS NULL")
+            .await,
+        1
+    );
+
+    // Register a new provider call authorized under the member's post-commit role,
+    // carrying the post-commit admission epoch observed from Control SQL.
+    let post_commit_auth = service
+        .resolve(evidence(AuthEvidenceKind::Session, second.token.expose()))
+        .await
+        .unwrap();
+    let active_cancel = Cancellation::default();
+    let active_lease = fixture
+        .revoker
+        .register(
+            MaintenanceContext {
+                authority: ServiceAuthority::admit(ServicePurpose::Revocation),
+                budget: budget(),
+            },
+            post_commit_auth
+                .selectors_for_revocation([&scope.space_id])
+                .unwrap(),
+            active_cancel.clone(),
+        )
+        .await
+        .unwrap();
+
+    // Replaying the saved receipt delivers the committed revocation event at
+    // the committed admission epoch; monotonic versioning must not cancel work
+    // authorized at or after that epoch.
+    fixture.revoker.fail.store(false, Ordering::SeqCst);
+    let replayed = service
+        .change_membership(context, demotion)
+        .await
+        .expect("replaying saved membership change receipt must succeed");
+    assert_eq!(replayed.value.role, Some(SpaceRole::Viewer));
+    assert!(
+        !active_cancel.is_cancelled(),
+        "replaying a committed membership receipt must not re-fence newly authorized work"
+    );
+    assert_eq!(
+        fixture
+            .observer
+            .count("SELECT count(*) FROM revocation_events WHERE delivered_at IS NULL")
+            .await,
+        0
+    );
+
+    // Explicitly project-pinned callers must be rejected from space management
+    // and from global/instance ability mutes even when targeting an unpinned Space.
+    let personal_space = owner.personal_space.clone().expect("personal space");
+    let pin_folder = FolderRef {
+        space_id: personal_space.clone(),
+        folder_id: FolderId::from_bytes([94; 16]),
+    };
+    let pinned_actor = AccountContext::new(
+        actor.auth().restrict_to_project(&pin_folder).unwrap(),
+        budget(),
+    );
+    assert!(pinned_actor.auth().is_explicitly_project_pinned());
+    assert!(matches!(
+        service
+            .admit_space_management(pinned_actor.clone(), scope.clone())
+            .await,
+        Err(PortError::Domain(DomainError::AccessDenied))
+    ));
+    let owner_rev = service
+        .account(actor.clone(), owner.id.clone())
+        .await
+        .unwrap()
+        .revision;
+    assert!(matches!(
+        service
+            .set_ability_mute(
+                pinned_actor.clone(),
+                AccountMutation {
+                    identity: command(&owner.id, &owner.id, 95, owner_rev),
+                    input: SetAbilityMute {
+                        ability: AbilityIdentity::System {
+                            name: "research".into(),
+                        },
+                        muted: true,
+                        expected_revision: None
+                    },
+                },
+            )
+            .await,
+        Err(PortError::Domain(DomainError::AbilityWriteForbidden))
+    ));
+    let instance_space = pinned_actor
+        .auth()
+        .instance_space()
+        .cloned()
+        .expect("instance space");
+    assert!(matches!(
+        service
+            .set_ability_mute(
+                pinned_actor,
+                AccountMutation {
+                    identity: command(&owner.id, &owner.id, 96, owner_rev),
+                    input: SetAbilityMute {
+                        ability: AbilityIdentity::Note {
+                            note: NoteRef {
+                                space_id: instance_space,
+                                note_id: NoteId::from_bytes([96; 16]),
+                            },
+                        },
+                        muted: true,
+                        expected_revision: None
+                    },
+                },
+            )
+            .await,
+        Err(PortError::Domain(DomainError::AbilityWriteForbidden))
+    ));
+
+    drop(active_lease);
+    drop(service);
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn sqlite_replaying_membership_change_receipt_does_not_refence_active_work() {
+    replaying_membership_change_receipt_does_not_refence_active_work(false).await;
+}
+
+#[tokio::test]
+async fn postgres_replaying_membership_change_receipt_does_not_refence_active_work() {
+    replaying_membership_change_receipt_does_not_refence_active_work(true).await;
 }

@@ -81,3 +81,13 @@ it('presents the short-lived ticket only in the WebSocket protocols', async () =
   );
   expect(connect).toHaveBeenCalledTimes(1);
 });
+
+it('rejects untyped document IDs before requesting a ticket', async () => {
+  const fetcher = vi.fn<typeof fetch>();
+  for (const invalid of [{ spaceId: 'a'.repeat(12) }, { noteId: 'a'.repeat(16) }]) {
+    await expect(
+      openSidecarCollab({ ...scope, ...invalid }, nativeBridge(), fetcher),
+    ).rejects.toThrow('Invalid collaboration document identity');
+  }
+  expect(fetcher).not.toHaveBeenCalled();
+});

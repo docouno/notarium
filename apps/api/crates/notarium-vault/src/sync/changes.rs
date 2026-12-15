@@ -50,8 +50,9 @@ impl Worker<'_> {
                 match change.entity {
                     EntityId::Note(note) => {
                         schema = true;
-                        recheck_abilities |=
-                            change.class.is_none_or(|class| class == DocClass::Skill);
+                        if change.class.is_none_or(|class| class == DocClass::Skill) {
+                            abilities.insert(note.clone());
+                        }
                         if change.class.is_none_or(allowed_class) {
                             notes.insert(note);
                         }
@@ -68,9 +69,6 @@ impl Worker<'_> {
                         folders.insert(folder);
                         recheck_abilities = true;
                     }
-                    EntityId::Ability(ability) => {
-                        abilities.insert(ability);
-                    }
                     _ => {}
                 }
             }
@@ -86,10 +84,14 @@ impl Worker<'_> {
                     .sync_schema(self.vault, &self.store, &self.config.context)
                     .await?;
             }
-            for ability in &self.config.owned_abilities {
-                if recheck_abilities || abilities.contains(&ability.id) {
+            if recheck_abilities {
+                abilities.extend(self.config.owned_abilities.iter().cloned());
+            }
+            for ability in abilities {
+                self.check_stop()?;
+                if self.config.owned_abilities.binary_search(&ability).is_ok() {
                     self.reserved
-                        .sync_ability(self.vault, &self.store, &self.config.context, ability)
+                        .sync_ability(self.vault, &self.store, &self.config.context, &ability)
                         .await?;
                 }
             }
@@ -169,6 +171,7 @@ impl Worker<'_> {
             .sync_schema(self.vault, &self.store, &self.config.context)
             .await?;
         for ability in &self.config.owned_abilities {
+            self.check_stop()?;
             self.reserved
                 .sync_ability(self.vault, &self.store, &self.config.context, ability)
                 .await?;

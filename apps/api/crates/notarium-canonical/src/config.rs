@@ -186,6 +186,12 @@ impl Default for WriterConfig {
     }
 }
 
+impl WriterConfig {
+    pub(crate) fn staged_byte_limit(&self) -> u64 {
+        self.max_staged_bytes.max(1024)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct CanonicalConfig {
     pub installation_id: InstallationId,
@@ -197,6 +203,15 @@ pub struct CanonicalConfig {
 }
 
 impl CanonicalConfig {
+    /// Enforce the two supported storage profiles (`LocalSqlite` or `CloudPostgresS3`).
+    pub fn validate_storage_profile(&self) -> DomainResult<()> {
+        match (&self.sql, &self.blobs) {
+            (SqlBackendConfig::Sqlite { .. }, BlobBackendConfig::Local { .. })
+            | (SqlBackendConfig::Postgres { .. }, BlobBackendConfig::S3(_)) => Ok(()),
+            _ => Err(DomainError::validation(ValidationReason::InvalidState)),
+        }
+    }
+
     pub(crate) fn validate_timer_intervals(&self) -> DomainResult<()> {
         let now = std::time::Instant::now();
         let fits = |delay: Duration| now.checked_add(delay).is_some();

@@ -6,7 +6,6 @@ pub mod config;
 #[forbid(unsafe_code)]
 pub mod embed;
 #[cfg(not(feature = "test-support"))]
-#[allow(dead_code)]
 #[forbid(unsafe_code)]
 mod embed;
 #[forbid(unsafe_code)]
@@ -17,14 +16,12 @@ mod indexer;
 #[forbid(unsafe_code)]
 pub mod layout;
 #[cfg(not(feature = "test-support"))]
-#[allow(dead_code)]
 #[forbid(unsafe_code)]
 mod layout;
 #[cfg(feature = "test-support")]
 #[forbid(unsafe_code)]
 pub mod lexical;
 #[cfg(not(feature = "test-support"))]
-#[allow(dead_code)]
 #[forbid(unsafe_code)]
 mod lexical;
 #[forbid(unsafe_code)]
@@ -36,7 +33,6 @@ mod query;
 #[cfg(feature = "test-support")]
 pub mod vector;
 #[cfg(not(feature = "test-support"))]
-#[allow(dead_code)]
 mod vector;
 
 pub use engine::{SearchDependencies, SearchEngine};

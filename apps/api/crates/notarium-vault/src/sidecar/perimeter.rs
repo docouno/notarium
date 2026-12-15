@@ -343,11 +343,11 @@ fn ticket(request: &Request) -> Option<WsTicketRequest> {
         .path()
         .strip_prefix("/api/v1/spaces/")?
         .split('/');
-    let space_id = SpaceId::parse(path.next()?).ok()?;
+    let space_id = SpaceId::parse_v1(path.next()?).ok()?;
     if path.next()? != "notes" {
         return None;
     }
-    let note_id = NoteId::parse(path.next()?).ok()?;
+    let note_id = NoteId::parse_v1(path.next()?).ok()?;
     if path.next()? != "collab" || path.next().is_some() {
         return None;
     }

@@ -92,7 +92,9 @@ impl Worker<'_> {
             for entry in entries {
                 let path = directory.join(&entry.name);
                 match (path_use(&path), entry.kind) {
-                    (PathUse::Reserved, _) => self.reserved.observe_reserved(self.vault, &path)?,
+                    (PathUse::Reserved, _) => {
+                        self.reserved.observe_reserved(self.vault, &path)?;
+                    }
                     (PathUse::Notes, EntryKind::Directory) => dirs.push(path),
                     (PathUse::Notes, _) if is_note(&path) => {
                         paths.insert(path);
@@ -141,21 +143,21 @@ impl Worker<'_> {
             self.check_stop()?;
             match path_use(&path) {
                 PathUse::Reserved => {
-                    let (schema, abilities) = self.reserved.blocked_publications_at(&path);
-                    self.reserved.observe_reserved(self.vault, &path)?;
+                    let (schema, abilities) = self.reserved.observe_reserved(self.vault, &path)?;
                     if schema {
                         self.reserved
                             .sync_schema(self.vault, &self.store, &self.config.context)
                             .await?;
                     }
-                    for ability in &self.config.owned_abilities {
-                        if abilities.contains(&ability.id) {
+                    for ability in abilities {
+                        self.check_stop()?;
+                        if self.config.owned_abilities.binary_search(&ability).is_ok() {
                             self.reserved
                                 .sync_ability(
                                     self.vault,
                                     &self.store,
                                     &self.config.context,
-                                    ability,
+                                    &ability,
                                 )
                                 .await?;
                         }
@@ -168,6 +170,11 @@ impl Worker<'_> {
                             candidates.extend(self.inventory(&path)?);
                         }
                         Ok(None) => {
+                            // A removed project can hide all of its Skill files
+                            // behind a single directory event.
+                            if path.components().count() == 1 {
+                                self.reserved.observe_reserved(self.vault, &path)?;
+                            }
                             if let Ok(prefix) = vault_path(&path) {
                                 self.add_previous_paths(&mut candidates, Some(&prefix.key))
                                     .await?;
@@ -745,6 +752,7 @@ impl Worker<'_> {
             preconditions: Preconditions::default(),
             input: VaultImport {
                 create: CreateNote {
+                    folder_page: false,
                     note: note.clone(),
                     parent,
                     slug,

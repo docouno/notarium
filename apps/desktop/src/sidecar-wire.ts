@@ -2,9 +2,8 @@ export const greetingPath = '/api/greeting';
 export const collabTicketPath = '/api/v1/auth/ws-ticket';
 export const collabSubprotocol = 'notarium.collab.v1';
 const ticketPattern = /^[A-Za-z0-9_-]{21}[AQgw]$/;
-const legacyId = '(?:[A-Za-z0-9_-]{12}|[0-9A-Fa-f]{16})';
-const spaceId = new RegExp(`^(?:sp_[0-9a-f]{32}|${legacyId})$`);
-const noteId = new RegExp(`^(?:nt_[0-9a-f]{32}|${legacyId})$`);
+const spaceId = /^sp_[0-9a-f]{32}$/;
+const noteId = /^nt_[0-9a-f]{32}$/;
 
 export interface CollabScope {
   spaceId: string;

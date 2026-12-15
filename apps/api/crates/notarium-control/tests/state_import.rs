@@ -1,6 +1,16 @@
 #[allow(dead_code)]
+#[path = "support/provider.rs"]
+mod provider;
+#[allow(dead_code)]
 mod support;
-use notarium_control::{service::AuthenticationMode, store::TargetRecord};
+use notarium_control::{
+    outbound::{NetworkPolicy, OutboundTransport},
+    service::{
+        AuthenticationMode,
+        provider::{ProviderConfig, ProviderService},
+    },
+    store::TargetRecord,
+};
 use notarium_core::{
     auth::*,
     classes::DocClass,
@@ -8,6 +18,7 @@ use notarium_core::{
     model::*,
     ports::{control::*, *},
 };
+use std::sync::Arc;
 use support::*;
 
 fn restore() -> MaintenanceContext {
@@ -50,20 +61,21 @@ async fn state_import(pg: bool) {
         space_id: space.clone(),
         note_id: NoteId::from_bytes([11; 16]),
     };
-    let placement = AbilityPlacement::OwnedPersonal(ctx.auth().principal().clone());
     let role = AbilityRef {
-        id: AbilityId::from_bytes([12; 16]),
-        placement: placement.clone(),
+        identity: AbilityIdentity::Note {
+            note: NoteRef {
+                space_id: space.clone(),
+                note_id: NoteId::from_bytes([12; 16]),
+            },
+        },
+        scope: AbilityScope::Space(space.clone()),
         revision: RevisionId::from_bytes([12; 16]),
-    };
-    let destination = AbilityRef {
-        id: AbilityId::from_bytes([13; 16]),
-        ..role.clone()
     };
     let space_info = f.catalog.entries.lock().unwrap()[&space].2.space.clone();
     f.catalog.project_entries.lock().unwrap().insert(
         (space.clone(), project.folder_id.clone()),
         ProjectInfo {
+            project_slug: "project".into(),
             folder: project.clone(),
             name: "Imported project".into(),
         },
@@ -76,9 +88,10 @@ async fn state_import(pg: bool) {
             facts: ResourceFacts {
                 space: space_info,
                 class: DocClass::UserDoc,
+                project: Some(project.folder_id.clone()),
                 ancestor_folders: vec![project.folder_id.clone()],
                 folder_write_locked: false,
-                ability_package: None,
+                note: Some(note.note_id.clone()),
             },
         },
     );
@@ -109,20 +122,15 @@ async fn state_import(pg: bool) {
         detail_capture_failed: 0,
     };
     let episode_id_str = EpisodeId::from_bytes([22; 16]).to_string();
-    let episode = |episode_id: String, active_role: Option<String>| TargetRecord::AgentEpisodes {
-        episode_id,
-        owner_id: owner.clone(),
-        name: Some("Imported episode".into()),
-        parent_id: None,
-        active_role,
-        project_space: None,
-        project_folder: None,
-        lifecycle: "active".into(),
-        revision: 1,
-        created_at: 0,
-        last_seen_at: 0,
-        closed_at: None,
-        calls: 0,
+    let episode = |session_id: String, name: &str, active_role_id: Option<String>| {
+        TargetRecord::AgentSessions {
+            session_id,
+            owner_id: owner.clone(),
+            name: Some(name.into()),
+            project_id: None,
+            active_role_id,
+            updated_at: 0,
+        }
     };
     let pin = |target_id: String| TargetRecord::ContextScopePins {
         owner_id: owner.clone(),
@@ -134,23 +142,10 @@ async fn state_import(pg: bool) {
         revision: 1,
         created_at: 0,
     };
-    let placement_json = serde_json::to_string(&placement).unwrap();
-    let availability = |placement: String| TargetRecord::AbilityAvailability {
-        placement,
-        ability_id: role.id.to_string(),
-        mode: "all-projects".into(),
-        enabled: 0,
-        revision: 1,
-    };
-    let trail_manifest =
-        serde_json::json!({"source": role, "destination": destination}).to_string();
-    let trail = |ability_id: String, manifest_ref: String| TargetRecord::AbilityPlacementTrail {
-        source_placement: placement_json.clone(),
+    let mute = |ability_id: String| TargetRecord::AbilityMutes {
+        owner_id: owner.clone(),
         ability_id,
-        destination_placement: placement_json.clone(),
-        destination_id: destination.id.to_string(),
-        manifest_ref,
-        created_at: 0,
+        muted_at: 0,
     };
     f.observer
         .execute("UPDATE v1_storage_epoch SET state='migrating' WHERE singleton=1")
@@ -165,11 +160,11 @@ async fn state_import(pg: bool) {
                 ),
                 episode(
                     episode_id_str.clone(),
+                    "Imported episode",
                     Some(serde_json::to_string(&role).unwrap()),
                 ),
                 pin(serde_json::to_string(&project).unwrap()),
-                availability(placement_json.clone()),
-                trail(role.id.to_string(), trail_manifest.clone()),
+                mute(role.identity.mute_key()),
                 TargetRecord::ProviderCallLog {
                     call_id: RequestId::from_bytes([25; 16]).to_string(),
                     owner_id: owner.clone(),
@@ -222,27 +217,76 @@ async fn state_import(pg: bool) {
             "episode role",
             episode(
                 EpisodeId::from_bytes([31; 16]).to_string(),
+                "Invalid role episode",
                 Some("{}".into()),
             ),
         ),
-        ("ability placement", availability("{}".into())),
+        ("ability mute key", mute("invalid-key".into())),
         (
-            "formatted placement key",
-            availability(serde_json::to_string_pretty(&placement).unwrap()),
-        ),
-        (
-            "ability trail payload",
-            trail(AbilityId::from_bytes([32; 16]).to_string(), "{}".into()),
-        ),
-        (
-            "ability trail identity",
-            trail(AbilityId::from_bytes([33; 16]).to_string(), trail_manifest),
+            "ability mute bad system name",
+            mute("system:BAD NAME!".into()),
         ),
         (
             "formatted project key",
             pin(serde_json::to_string_pretty(&project).unwrap()),
         ),
         ("formatted order key", pretty_order),
+        (
+            "unknown credential kind",
+            TargetRecord::Credentials {
+                id: CredentialId::from_bytes([91; 16]).to_string(),
+                owner_id: owner.clone(),
+                kind: "unknown-kind".into(),
+                name: "Unknown".into(),
+                secret: "enc-secret".into(),
+                injection: "{}".into(),
+                rpm: None,
+                tpm: None,
+                consent_epoch: 1,
+                runtime_epoch: 1,
+                disabled_at: None,
+                revision: 1,
+                created_at: 0,
+                updated_at: 0,
+            },
+        ),
+        (
+            "invalid provider base_url",
+            TargetRecord::ProviderResources {
+                id: ProviderResourceId::from_bytes([92; 16]).to_string(),
+                owner_id: owner.clone(),
+                name: "Bad URL".into(),
+                wire: "openai-compatible".into(),
+                base_url: "ftp://bad.example/v1".into(),
+                headers: "{}".into(),
+                credential_id: None,
+                consent_epoch: 1,
+                runtime_epoch: 1,
+                default_model: None,
+                timeouts: r#"{"version":1,"total_ms":30000}"#.into(),
+                rpm: None,
+                tpm: None,
+                disabled_at: None,
+                revision: 1,
+            },
+        ),
+        (
+            "encrypted disclosure class",
+            TargetRecord::ProviderAttachments {
+                id: RequestId::from_bytes([93; 16]).to_string(),
+                resource_id: ProviderResourceId::from_bytes([88; 16]).to_string(),
+                target_kind: "space".into(),
+                target_owner: None,
+                target_space: space.to_string(),
+                target_project: None,
+                resource_epoch: 1,
+                credential_epoch: None,
+                state: "approved".into(),
+                disclosure: r#"{"classes":["encrypted-note"]}"#.into(),
+                expires_at: None,
+                revision: 1,
+            },
+        ),
     ];
     let mut accepted = Vec::new();
     for (index, (label, invalid)) in candidates.into_iter().enumerate() {
@@ -258,9 +302,22 @@ async fn state_import(pg: bool) {
         };
         let mut import = f.store.begin_target_import(restore()).await.unwrap();
         import.append(&[sentinel]).await.unwrap();
-        if import.append(&[invalid]).await.is_ok() {
-            import.finish().await.unwrap();
-            accepted.push(label);
+        match import.append(&[invalid]).await {
+            Ok(()) => {
+                import.finish().await.unwrap();
+                accepted.push(label);
+            }
+            Err(err) => {
+                assert!(
+                    matches!(
+                        err,
+                        notarium_core::error::PortError::Domain(
+                            notarium_core::DomainError::ValidationFailed { .. }
+                        )
+                    ),
+                    "candidate `{label}` must fail with DomainError::ValidationFailed (not a DB constraint error), got {err:?}"
+                );
+            }
         }
     }
     assert!(
@@ -268,6 +325,138 @@ async fn state_import(pg: bool) {
         "unreadable target payloads or keys were committed: {accepted:?}"
     );
     assert_eq!(f.observer.count("SELECT count(*) FROM favorites").await, 0);
+
+    // Positive control: OIDC credential with `revision = 0` must import cleanly.
+    let mut oidc_import = f.store.begin_target_import(restore()).await.unwrap();
+    oidc_import
+        .append(&[TargetRecord::Credentials {
+            id: CredentialId::from_bytes([94; 16]).to_string(),
+            owner_id: owner.clone(),
+            kind: "oidc-client-secret".into(),
+            name: "OIDC Zero Rev".into(),
+            secret: "enc-oidc-secret".into(),
+            injection: "{}".into(),
+            rpm: None,
+            tpm: None,
+            consent_epoch: 1,
+            runtime_epoch: 1,
+            disabled_at: None,
+            revision: 0,
+            created_at: 0,
+            updated_at: 0,
+        }])
+        .await
+        .unwrap();
+    oidc_import
+        .finish()
+        .await
+        .expect("OIDC credential with revision = 0 must import cleanly");
+
+    // TargetImport::finish() MUST reject coexisting non-revoked 'space' and 'project'
+    // attachments for the same (resource_id, target_space), while allowing a revoked 'space'
+    // attachment alongside an approved 'project' attachment.
+    let res_id = ProviderResourceId::from_bytes([88; 16]).to_string();
+    let provider_res = || TargetRecord::ProviderResources {
+        id: res_id.clone(),
+        owner_id: owner.clone(),
+        name: "Imported Provider".into(),
+        wire: "openai-compatible".into(),
+        base_url: "https://provider.example/v1".into(),
+        headers: "{}".into(),
+        credential_id: None,
+        consent_epoch: 1,
+        runtime_epoch: 1,
+        default_model: None,
+        timeouts: r#"{"version":1,"total_ms":30000}"#.into(),
+        rpm: None,
+        tpm: None,
+        disabled_at: None,
+        revision: 1,
+    };
+    let space_att = |id_byte: u8, state: &str| TargetRecord::ProviderAttachments {
+        id: RequestId::from_bytes([id_byte; 16]).to_string(),
+        resource_id: res_id.clone(),
+        target_kind: "space".into(),
+        target_owner: None,
+        target_space: space.to_string(),
+        target_project: None,
+        resource_epoch: 1,
+        credential_epoch: None,
+        state: state.into(),
+        disclosure: r#"{"classes":["user-doc"]}"#.into(),
+        expires_at: None,
+        revision: 1,
+    };
+    let project_att = |id_byte: u8, state: &str| TargetRecord::ProviderAttachments {
+        id: RequestId::from_bytes([id_byte; 16]).to_string(),
+        resource_id: res_id.clone(),
+        target_kind: "project".into(),
+        target_owner: None,
+        target_space: space.to_string(),
+        target_project: Some(project.folder_id.to_string()),
+        resource_epoch: 1,
+        credential_epoch: None,
+        state: state.into(),
+        disclosure: r#"{"classes":["user-doc"]}"#.into(),
+        expires_at: None,
+        revision: 1,
+    };
+    // Invalid provider JSON (headers="[]", wrong timeouts, or user_doc) must be rejected at import time.
+    let mut bad_res = provider_res();
+    if let TargetRecord::ProviderResources { headers, .. } = &mut bad_res {
+        *headers = "[]".into();
+    }
+    let mut bad_import = f.store.begin_target_import(restore()).await.unwrap();
+    assert!(
+        bad_import.append(&[bad_res]).await.is_err(),
+        "TargetImport must reject unreadable provider resource headers JSON"
+    );
+    drop(bad_import);
+    let mut mixed_import = f.store.begin_target_import(restore()).await.unwrap();
+    mixed_import
+        .append(&[
+            provider_res(),
+            space_att(81, "approved"),
+            project_att(82, "approved"),
+        ])
+        .await
+        .unwrap();
+    let mixed_err = mixed_import.finish().await;
+    assert!(
+        matches!(
+            mixed_err,
+            Err(notarium_core::error::PortError::Domain(
+                notarium_core::DomainError::ValidationFailed { ref diagnostic }
+            )) if diagnostic.reason == notarium_core::error::ValidationReason::ScopeMismatch
+        ),
+        "mixed non-revoked space+project attachments must fail TargetImport::finish with ScopeMismatch: {mixed_err:?}"
+    );
+    assert_eq!(
+        f.observer
+            .count("SELECT count(*) FROM provider_attachments")
+            .await,
+        0
+    );
+    let mut revoked_plus_proj = f.store.begin_target_import(restore()).await.unwrap();
+    revoked_plus_proj
+        .append(&[
+            provider_res(),
+            space_att(83, "revoked"),
+            project_att(84, "approved"),
+        ])
+        .await
+        .unwrap();
+    revoked_plus_proj
+        .finish()
+        .await
+        .expect("revoked space + approved project attachments must import cleanly");
+    assert_eq!(
+        f.observer
+            .count("SELECT count(*) FROM provider_attachments")
+            .await,
+        2
+    );
+
     f.observer
         .execute("UPDATE v1_storage_epoch SET state='ready' WHERE singleton=1")
         .await;
@@ -290,7 +479,7 @@ async fn state_import(pg: bool) {
         .unwrap();
     let entries = service
         .list_context_entries(
-            ctx,
+            ctx.clone(),
             ContextScope::Project(project),
             ControlPageRequest::new(200, None).unwrap(),
         )
@@ -298,6 +487,30 @@ async fn state_import(pg: bool) {
         .unwrap();
     assert_eq!(entries.items.len(), 1);
     assert!(entries.continuation.is_none());
+    let keys = provider::keyring(&mut f).await;
+    let provider = ProviderService::new(
+        service.clone(),
+        keys,
+        Arc::new(OutboundTransport::new(NetworkPolicy::default())),
+        Arc::new(provider::NoEgress),
+        ProviderConfig::default(),
+    )
+    .unwrap();
+    let resources = provider
+        .list_resources(ctx.clone(), ControlPageRequest::new(200, None).unwrap())
+        .await
+        .expect("restored provider resources must decode cleanly via public list_resources");
+    assert_eq!(resources.items.len(), 1);
+    let attachments = provider
+        .list_attachments(
+            ctx,
+            ProviderResourceId::parse(&res_id).unwrap(),
+            ControlPageRequest::new(200, None).unwrap(),
+        )
+        .await
+        .expect("restored provider attachments must decode cleanly via public list_attachments");
+    assert_eq!(attachments.items.len(), 2);
+    drop(provider);
     drop(service);
     f.close().await;
 }

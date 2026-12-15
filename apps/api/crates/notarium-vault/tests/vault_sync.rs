@@ -19,8 +19,8 @@ use notarium_core::{
     },
     model::HistoryScope,
     ports::{
-        CallBudget, CreateNote, DeleteDisposition, DeleteNote, MintAndPurge, Mutation,
-        NoteWritePort, Preconditions, RenameFolder, SpaceContext,
+        CallBudget, CreateNote, CreateNoteAt, DeleteDisposition, DeleteNote, MintAndPurge,
+        Mutation, NoteDestination, NoteWritePort, Preconditions, RenameFolder, SpaceContext,
     },
     receipt::CommandIdentity,
 };
@@ -109,6 +109,7 @@ impl Fixture {
                     identity: identity(&self.scope, value),
                     preconditions: Preconditions::default(),
                     input: CreateNote {
+                        folder_page: false,
                         note: note.clone(),
                         parent: None,
                         slug: slug.into(),
@@ -128,21 +129,28 @@ fn principal() -> PrincipalId {
 }
 
 fn context(scope: &HistoryScope) -> SpaceContext {
+    human_context(scope, false)
+}
+
+fn human_context(scope: &HistoryScope, author: bool) -> SpaceContext {
     SpaceContext::new(
-        EngineAuthContext::for_human(VerifiedHuman::attest(
-            principal(),
-            GrantId::from_bytes([15; 16]),
-            BTreeMap::from([(
-                scope.space_id.clone(),
-                SpaceGrant {
-                    role: SpaceRole::Owner,
-                    read_classes: DocClass::all(),
-                    write_classes: DocClass::all(),
-                    project_root: None,
-                },
-            )]),
-            false,
-        )),
+        EngineAuthContext::for_human(
+            VerifiedHuman::attest(
+                principal(),
+                GrantId::from_bytes([15; 16]),
+                BTreeMap::from([(
+                    scope.space_id.clone(),
+                    SpaceGrant {
+                        role: SpaceRole::Owner,
+                        read_classes: DocClass::all(),
+                        write_classes: DocClass::all(),
+                        project_root: None,
+                    },
+                )]),
+                author,
+            )
+            .with_human_management(author),
+        ),
         scope.clone(),
         CallBudget {
             request: RequestId::from_bytes([16; 16]),
@@ -185,6 +193,92 @@ async fn ready(
     .clone();
     assert_eq!(status.phase, SyncPhase::Watching, "{status:?}");
     status
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bound_skill_is_published_but_disk_edits_never_author_it() {
+    let fixture = Fixture::open().await;
+    let skill = NoteId::from_bytes([31; 16]);
+    let source =
+        "---\nclass: skill\nkind: skill\nname: audit\ndescription: Audit helper\n---\n# Audit\n";
+    fixture
+        .store
+        .create_note_at(
+            human_context(&fixture.scope, true),
+            Mutation {
+                identity: identity(&fixture.scope, 31),
+                preconditions: Preconditions::default(),
+                input: CreateNoteAt {
+                    note: skill.clone(),
+                    destination: NoteDestination::EnsureSuffix {
+                        base: None,
+                        suffix: ".abilities".into(),
+                    },
+                    slug: "audit".into(),
+                    class: DocClass::Skill,
+                    carrier: source.into(),
+                    folder_page: false,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let worker = VaultSupervisor::start(
+        fixture.roots.clone(),
+        fixture.store.clone(),
+        VaultConfig {
+            context: context(&fixture.scope),
+            owned_abilities: vec![skill.clone()],
+            live_collaboration: None,
+            replace_binding: false,
+        },
+    )
+    .unwrap();
+    let mut status = worker.status();
+    let relative = ".abilities/audit.md";
+    let path = fixture.root.join(relative);
+    ready(&mut status, |_| path.exists()).await;
+    assert_eq!(fs::read_to_string(&path).unwrap(), source);
+    fs::write(&path, "manual edit").unwrap();
+    ready(&mut status, |state| {
+        state.conflicts.iter().any(|issue| issue.path == relative)
+    })
+    .await;
+    let copy = fixture.root.join("copy.md");
+    fs::write(
+        &copy,
+        format!(
+            "---\n{}: {skill}\n---\n# Copy\n",
+            notarium_core::classes::VAULT_IDENTITY_FIELD
+        ),
+    )
+    .unwrap();
+    ready(&mut status, |_| {
+        disk_id(&copy).is_some_and(|id| id != skill)
+    })
+    .await;
+    worker.shutdown().await.unwrap();
+    assert_eq!(fs::read_to_string(path).unwrap(), "manual edit");
+    let ctx = context(&fixture.scope);
+    assert!(
+        fixture
+            .store
+            .read_vault_note(&ctx, &skill)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        fixture
+            .store
+            .read_vault_ability(&ctx, &skill)
+            .await
+            .unwrap()
+            .unwrap()
+            .carrier,
+        source
+    );
+    fixture.runtime.shutdown().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -793,6 +887,7 @@ async fn diverged_ciphertext_keeps_both_complete_carriers() {
                 identity: identity(&fixture.scope, 72),
                 preconditions: Preconditions::default(),
                 input: CreateNote {
+                    folder_page: false,
                     note: note.clone(),
                     parent: None,
                     slug: "cipher".into(),
@@ -953,6 +1048,7 @@ async fn live_room_keeps_the_filename_until_its_pin_is_released() {
                 identity: identity(&fixture.scope, 52),
                 preconditions: Preconditions::default(),
                 input: RenameNote {
+                    plan: None,
                     note: note.clone(),
                     slug: "after-pin".into(),
                     title: None,
@@ -1227,6 +1323,11 @@ async fn local_conversion_replays_its_receipt_and_keeps_the_checked_path() {
             ),
         },
     };
+    let mut invalid = request.clone();
+    invalid.preconditions.schema_revision = Some(None);
+    assert!(supervisor.mint_and_purge(invalid).await.is_err());
+    assert_eq!(disk_id(&target), Some(old.clone()));
+    assert_eq!(fs::read_dir(&fixture.root).unwrap().count(), 1);
     let editor = fs::OpenOptions::new().write(true).open(&target).unwrap();
     let result = supervisor.mint_and_purge(request.clone()).await.unwrap();
     assert_eq!(result.publication, ConversionPublication::CleanupPending);

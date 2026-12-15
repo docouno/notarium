@@ -66,6 +66,7 @@ fn write_new(root: &Dir, name: &str, bytes: &[u8]) -> Result<(), PortError> {
     file.write_all(bytes).map_err(|_| failed())?;
     file.sync_all().map_err(|_| failed())
 }
+#[cfg(unix)]
 fn sync_directory(root: &Dir) -> Result<(), PortError> {
     // A directory capability may be an O_PATH handle on Linux. Obtain an
     // ordinary read handle before fsync; O_PATH itself returns EBADF.
@@ -74,15 +75,22 @@ fn sync_directory(root: &Dir) -> Result<(), PortError> {
         .sync_all()
         .map_err(|_| failed())
 }
+
+#[cfg(not(unix))]
+fn sync_directory(_root: &Dir) -> Result<(), PortError> {
+    Ok(())
+}
 fn create(root: &Path, budget: &OperationBudget) -> Result<SecretKeyringRow, PortError> {
     budget.check(CommitEffect::Unknown)?;
     let root = Dir::open_ambient_dir(root, ambient_authority()).map_err(|_| failed())?;
-    let mut builder = DirBuilder::new();
+    let builder = DirBuilder::new();
     #[cfg(unix)]
-    {
+    let builder = {
         use cap_std::fs::DirBuilderExt;
+        let mut builder = builder;
         builder.mode(0o700);
-    }
+        builder
+    };
     // Exclusive mkdir rejects existing files, directories and symlinks. There
     // is deliberately no cleanup, replacement, resume or regeneration path.
     root.create_dir_with("secret-keyring", &builder)

@@ -1,15 +1,15 @@
 //! dedicated private pool owns cancellation and actual close ACK.
 use super::{failure, session::Session, spool::SpoolWriter};
 use crate::{
-    error::database,
+    error::{database, invalid},
     keyring::KeyringWitness,
     store::{
-        BACKUP_LOCK, Transaction,
+        BACKUP_LOCK, Transaction, postgres_control_tables_permanent, postgres_migrations_applied,
         target::{self, SecretKeyringRow, TARGET_SCHEMA_VERSION, TargetTable},
     },
 };
 use notarium_core::{
-    error::{CommitEffect, PortError},
+    error::{CommitEffect, PortError, ValidationReason},
     ports::BackupWitness,
 };
 use sqlx::{Executor, PgPool, Postgres, pool::PoolConnection, postgres::PgPoolOptions};
@@ -17,7 +17,8 @@ use std::{io::Write, time::Duration};
 const LOCK_SQL: &str = "SELECT pg_advisory_lock($1)";
 const UNLOCK_SQL: &str = "SELECT pg_advisory_unlock($1)";
 const PIN_SQL: &str =
-    "SELECT k.key_id,k.key_hash,k.generation,k.state,k.canary,k.created_at,k.retired_at
+    "SELECT k.key_id,k.key_hash,k.generation,k.state,k.canary,k.created_at,k.retired_at,
+        EXISTS (SELECT 1 FROM v1_control.control_operations WHERE state IN ('pending','canonical')) AS pending
     FROM v1_control.secret_keyring k
     WHERE k.retired_at IS NULL AND EXISTS (
         SELECT 1 FROM v1_control.v1_storage_epoch
@@ -53,7 +54,7 @@ impl PostgresCut {
         };
         let result = value.prepare_connections(session, expected).await;
         if let Err(error) = result {
-            value.close().await?;
+            value.close(session).await?;
             return Err(error);
         }
         Ok(value)
@@ -120,11 +121,9 @@ impl PostgresCut {
                     // PostgreSQL takes the RR snapshot on its first data query. Until pin()
                     // executes PIN_SQL, this idle transaction has no snapshot or backend_xmin.
                     self.tx = Some(Transaction::Postgres(
-                        sqlx::Transaction::begin(
+                        crate::store::PgTransaction::begin_conn(
                             source,
-                            Some(sqlx::SqlStr::from_static(
-                                "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY",
-                            )),
+                            "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY",
                         )
                         .await
                         .map_err(database)?,
@@ -138,7 +137,12 @@ impl PostgresCut {
     pub(crate) async fn pause(&mut self, session: &Session) -> Result<(), PortError> {
         session.check()?;
         let connection = self.lock.as_mut().ok_or_else(failure)?;
-        session
+        // Mark locked before sending LOCK_SQL so cleanup knows the lock may
+        // have reached the server. If LOCK_SQL is interrupted or errors, drop
+        // the dirty socket immediately instead of waiting CLEANUP_GRACE on
+        // UNLOCK_SQL against a busy connection.
+        self.locked = true;
+        let acquired = session
             .operation
             .run(
                 async {
@@ -151,8 +155,12 @@ impl PostgresCut {
                 },
                 CommitEffect::NotCommitted,
             )
-            .await?;
-        self.locked = true;
+            .await;
+        if let Err(error) = acquired {
+            drop(self.lock.take());
+            self.locked = false;
+            return Err(error);
+        }
         session.check()
     }
     pub(crate) async fn pin(
@@ -172,7 +180,13 @@ impl PostgresCut {
         session.mark_pinned()?;
         // inspect() requires one active key. A missing or mismatched epoch therefore
         // yields no rows and cannot be mistaken for a matching keyring.
-        let rows: Vec<SecretKeyringRow> = session
+        #[derive(sqlx::FromRow)]
+        struct PinRow {
+            #[sqlx(flatten)]
+            key: SecretKeyringRow,
+            pending: bool,
+        }
+        let rows: Vec<PinRow> = session
             .operation
             .run(
                 async {
@@ -186,13 +200,23 @@ impl PostgresCut {
                 CommitEffect::NotCommitted,
             )
             .await?;
-        if rows.len() != keys.len() || !rows.iter().zip(keys).all(|(row, key)| key.matches(row)) {
+        if rows.len() != keys.len()
+            || !rows
+                .iter()
+                .zip(keys)
+                .all(|(row, key)| key.matches(&row.key))
+        {
             return Err(failure());
+        }
+        if rows.first().is_some_and(|row| row.pending) {
+            return Err(super::pending_space_operation());
         }
         Ok(expected.clone())
     }
     pub(crate) async fn unlock(&mut self) -> Result<(), PortError> {
-        let connection = self.lock.as_mut().ok_or_else(failure)?;
+        let Some(connection) = self.lock.as_mut() else {
+            return Err(failure());
+        };
         let unlocked = tokio::time::timeout(
             CLEANUP_GRACE,
             sqlx::query_scalar::<_, bool>(UNLOCK_SQL)
@@ -201,6 +225,11 @@ impl PostgresCut {
         )
         .await;
         if !matches!(unlocked, Ok(Ok(true))) {
+            // Drop the stalled or failed lock socket immediately so PostgreSQL
+            // tears down the backend and releases the session lock, and cleanup()
+            // does not spend a second CLEANUP_GRACE retrying UNLOCK_SQL on it.
+            drop(self.lock.take());
+            self.locked = false;
             return Err(failure());
         }
         self.locked = false;
@@ -228,7 +257,13 @@ impl PostgresCut {
                     sqlx::raw_sql("RESET plan_cache_mode")
                         .execute(&mut **source)
                         .await
-                        .map_err(database)
+                        .map_err(database)?;
+                    if !postgres_control_tables_permanent(source).await?
+                        || !postgres_migrations_applied(source).await?
+                    {
+                        return Err(invalid(ValidationReason::InvalidState));
+                    }
+                    Ok(())
                 },
                 CommitEffect::NotCommitted,
             )
@@ -267,49 +302,65 @@ impl PostgresCut {
         session.check()?;
         Ok(writer)
     }
-    pub(crate) async fn close(mut self) -> Result<(), PortError> {
-        let outcome = tokio::time::timeout(CLEANUP_GRACE, self.release())
+    pub(crate) async fn release_barrier(&mut self) -> Result<(), PortError> {
+        let outcome = tokio::time::timeout(CLEANUP_GRACE, self.release_lock_connection())
+            .await
+            .unwrap_or_else(|_| Err(failure()));
+        drop(self.lock.take());
+        outcome
+    }
+    async fn release_lock_connection(&mut self) -> Result<(), PortError> {
+        let Some(mut lock) = self.lock.take() else {
+            return Ok(());
+        };
+        let mut outcome = Ok(());
+        if self.locked {
+            let unlock = sqlx::query(UNLOCK_SQL)
+                .bind(BACKUP_LOCK)
+                .execute(&mut *lock)
+                .await
+                .map_err(database);
+            match unlock {
+                Ok(_) => self.locked = false,
+                Err(err) => outcome = Err(err),
+            }
+        }
+        let closed = lock.close().await.map_err(database);
+        if outcome.is_ok() && closed.is_err() {
+            outcome = closed;
+        }
+        outcome
+    }
+    pub(crate) async fn close(mut self, session: &Session) -> Result<(), PortError> {
+        let outcome = tokio::time::timeout(CLEANUP_GRACE, self.release(session))
             .await
             .unwrap_or_else(|_| Err(failure()));
         // Timeout drops owned query/rollback futures. Any remaining handles are
         // close-on-drop and stay accounted in the private pool until SQLx closes
         // their sockets (its pinned close-on-drop grace is also five seconds).
-        drop(self.tx.take());
         drop(self.lock.take());
+        drop(self.tx.take());
         drop(self.source.take());
         self.pool.close().await;
         outcome
     }
-    async fn release(&mut self) -> Result<(), PortError> {
-        let mut outcome = Ok(());
+    async fn release(&mut self, session: &Session) -> Result<(), PortError> {
+        let mut outcome = self.release_lock_connection().await;
         if let Some(tx) = self.tx.take() {
             let rollback = match tx {
                 Transaction::Postgres(tx) => tx.rollback().await.map_err(database),
                 Transaction::Sqlite(_) => Err(failure()),
             };
-            if rollback.is_err() {
+            #[cfg(test)]
+            let rollback = session.rollback_reply(rollback);
+            session.unpin();
+            if outcome.is_ok() && rollback.is_err() {
                 outcome = rollback;
-            }
-        }
-        if let Some(mut lock) = self.lock.take() {
-            if self.locked {
-                let unlock = sqlx::query(UNLOCK_SQL)
-                    .bind(BACKUP_LOCK)
-                    .execute(&mut *lock)
-                    .await
-                    .map_err(database);
-                if unlock.is_err() {
-                    outcome = unlock.map(|_| ());
-                }
-            }
-            let closed = lock.close().await.map_err(database);
-            if closed.is_err() {
-                outcome = closed;
             }
         }
         if let Some(source) = self.source.take() {
             let closed = source.close().await.map_err(database);
-            if closed.is_err() {
+            if outcome.is_ok() && closed.is_err() {
                 outcome = closed;
             }
         }

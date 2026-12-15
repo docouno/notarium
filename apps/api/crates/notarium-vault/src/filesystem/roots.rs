@@ -10,7 +10,6 @@ use std::{
     fs::File,
     io,
     path::{Component, Path, PathBuf},
-    sync::Arc,
 };
 
 /// Resolves the OS-specific data directory. Directory creation and verification
@@ -55,7 +54,7 @@ impl ValidatedRoots {
         let vault = vault
             .map(|vault| {
                 let recovery = RecoveryRoot::new(private.dir.try_clone()?, data.root().to_owned());
-                VaultDir::new(vault.path, vault.dir, Arc::new(recovery), false)
+                VaultDir::new(vault.path, vault.dir, recovery)
             })
             .transpose()?;
         let roots = Self {

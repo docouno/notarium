@@ -1,15 +1,23 @@
+use super::{
+    authority::next,
+    lifecycle::{PendingLifecycle, ResultOperation},
+    provisioning::{PendingSpace, personal_space_operation_id},
+    spaces::CreatedSpace,
+};
 use crate::{
     error::invalid,
     store::{
         Transaction,
         statements::rows,
         target::{ControlCommandsRow, TargetRecord},
+        values::closed_json,
     },
 };
 use notarium_core::{
     DomainError,
     error::{PortError, ValidationReason},
     ids::*,
+    ports::AccountInfo,
     receipt::AccountCommandIdentity,
 };
 use serde::{Deserialize, Serialize};
@@ -20,10 +28,223 @@ pub(super) struct SavedResult<T> {
     pub value: T,
     pub events: Vec<RequestId>,
 }
+
+// A command and its operation need not be adjacent in a backup. Compare the
+// same typed fields directly during import and by digest across backup pages.
+#[derive(PartialEq, Serialize)]
+pub(super) enum CommandBinding {
+    Shared(CommandRequest, SpaceId),
+    Lifecycle(CommandRequest, i64, Vec<RequestId>),
+    Personal(PrincipalId, SpaceId),
+}
+
+impl CommandBinding {
+    pub(super) fn digest(&self, operation: &str) -> Result<ContentDigest, PortError> {
+        let mut hash = blake3::Hasher::new();
+        serde_json::to_writer(&mut hash, &(operation, self))
+            .map_err(|_| invalid(ValidationReason::InvalidState))?;
+        Ok(ContentDigest::from_bytes(*hash.finalize().as_bytes()))
+    }
+}
+
+#[derive(PartialEq, Serialize)]
+pub(super) struct CommandRequest {
+    owner: PrincipalId,
+    actor: PrincipalId,
+    key: CommandKey,
+    hash: [u8; 32],
+    expected: ControlRevision,
+}
+
+impl From<Command> for CommandRequest {
+    fn from(command: Command) -> Self {
+        Self {
+            owner: command.identity.owner,
+            actor: command.identity.actor,
+            key: command.identity.key,
+            hash: command.hash,
+            expected: command.identity.expected,
+        }
+    }
+}
+
+struct OperationCommand<'a> {
+    owner: &'a str,
+    actor: &'a str,
+    command_key: &'a str,
+    request_hash: &'a [u8],
+    target: &'a str,
+    expected: i64,
+    result_revision: Option<i64>,
+    state: &'a str,
+    safe_result: Option<&'a str>,
+    operation_id: Option<&'a str>,
+}
+
+impl OperationCommand<'_> {
+    fn committed(&self) -> Result<(CommandKey, i64), PortError> {
+        let revision = next(self.expected)?;
+        if self.state != "committed"
+            || self.owner != self.actor
+            || self.result_revision != Some(revision)
+        {
+            return Err(invalid(ValidationReason::InvalidState));
+        }
+        let key = CommandKey::parse(self.command_key)
+            .map_err(|_| invalid(ValidationReason::InvalidState))?;
+        Ok((key, revision))
+    }
+
+    fn binding(&self) -> Result<Option<(RequestId, CommandBinding)>, PortError> {
+        let invalid_state = || invalid(ValidationReason::InvalidState);
+        if self.operation_id.is_none() {
+            return match self.target {
+                "create-space" | "change-space-lifecycle" | "create-account" => {
+                    Err(invalid_state())
+                }
+                _ => Ok(None),
+            };
+        }
+        let (key, revision) = self.committed()?;
+        let result = self.safe_result.ok_or_else(invalid_state)?;
+        let request = || -> Result<CommandRequest, PortError> {
+            Ok(CommandRequest {
+                owner: PrincipalId::parse(self.owner)?,
+                actor: PrincipalId::parse(self.actor)?,
+                key,
+                hash: self.request_hash.try_into().map_err(|_| invalid_state())?,
+                expected: ControlRevision::new(self.expected as u64)?,
+            })
+        };
+        let (operation, binding) = match self.target {
+            "create-space" => {
+                let saved = closed_json::<SavedResult<CreatedSpace>>(result)?;
+                if !saved.events.is_empty() {
+                    return Err(invalid_state());
+                }
+                (
+                    saved.value.operation,
+                    CommandBinding::Shared(request()?, saved.value.space),
+                )
+            }
+            "change-space-lifecycle" => {
+                let saved = closed_json::<SavedResult<ResultOperation>>(result)?;
+                (
+                    saved.value.operation,
+                    CommandBinding::Lifecycle(request()?, revision, saved.events),
+                )
+            }
+            "create-account" => {
+                let saved = closed_json::<SavedResult<AccountInfo>>(result)?;
+                let account = saved.value;
+                if !saved.events.is_empty()
+                    || account.revision != ControlRevision::ZERO
+                    || account.is_admin
+                    || account.disabled
+                {
+                    return Err(invalid_state());
+                }
+                // The command belongs to the admin, but provisioning uses the
+                // new account's deterministic Personal Space identity.
+                let space = account.personal_space.ok_or_else(invalid_state)?;
+                (
+                    personal_space_operation_id(&account.id, &space),
+                    CommandBinding::Personal(account.id, space),
+                )
+            }
+            _ => return Err(invalid_state()),
+        };
+        if self.operation_id != Some(operation.as_str()) {
+            return Err(invalid_state());
+        }
+        Ok(Some((operation, binding)))
+    }
+}
+
+impl TargetRecord {
+    /// Compare a retained command with the operation of the same ID. Commands
+    /// without a Space operation do not participate in this check.
+    pub fn backup_command_binding(&self) -> Result<Option<ContentDigest>, PortError> {
+        let Self::ControlCommands {
+            owner,
+            actor,
+            command_key,
+            request_hash,
+            target,
+            expected,
+            result_revision,
+            state,
+            safe_result,
+            operation_id,
+            ..
+        } = self
+        else {
+            return Err(invalid(ValidationReason::InvalidState));
+        };
+        let command = OperationCommand {
+            owner,
+            actor,
+            command_key,
+            request_hash,
+            target,
+            expected: *expected,
+            result_revision: *result_revision,
+            state,
+            safe_result: safe_result.as_deref(),
+            operation_id: operation_id.as_deref(),
+        };
+        command
+            .binding()?
+            .map(|(id, binding)| binding.digest(id.as_str()))
+            .transpose()
+    }
+}
+
+pub(crate) fn validate_command_operation_ref(
+    row: &ControlCommandsRow,
+    payload: Option<&str>,
+) -> Result<(), PortError> {
+    let invalid_state = || invalid(ValidationReason::InvalidState);
+    let reference = OperationCommand {
+        owner: &row.owner,
+        actor: &row.actor,
+        command_key: &row.command_key,
+        request_hash: &row.request_hash,
+        target: &row.target,
+        expected: row.expected,
+        result_revision: row.result_revision,
+        state: &row.state,
+        safe_result: row.safe_result.as_deref(),
+        operation_id: row.operation_id.as_deref(),
+    };
+    if matches!(
+        reference.target,
+        "create-schedule" | "update-schedule" | "delete-schedule"
+    ) {
+        row.check_schedule_receipt(reference.safe_result.ok_or_else(invalid_state)?)?;
+        reference.committed()?;
+    }
+    let Some((_, command)) = reference.binding()? else {
+        return Ok(());
+    };
+    if let Some(payload) = payload {
+        let operation = match row.target.as_str() {
+            "change-space-lifecycle" => {
+                Some(closed_json::<PendingLifecycle>(payload)?.command_binding()?)
+            }
+            _ => closed_json::<PendingSpace>(payload)?.command_binding()?,
+        };
+        if operation != Some(command) {
+            return Err(invalid_state());
+        }
+    }
+    Ok(())
+}
+
 pub(super) struct Command {
     pub identity: AccountCommandIdentity,
     pub operation: &'static str,
-    hash: Vec<u8>,
+    hash: [u8; 32],
 }
 impl Command {
     /// The persisted fingerprint binds both the supplied digest and the actual
@@ -33,15 +254,23 @@ impl Command {
         operation: &'static str,
         payload: impl Serialize,
     ) -> Result<Self, PortError> {
+        Self::new_with_limit(identity, operation, payload, 65536)
+    }
+    pub fn new_with_limit(
+        identity: AccountCommandIdentity,
+        operation: &'static str,
+        payload: impl Serialize,
+        max_bytes: usize,
+    ) -> Result<Self, PortError> {
         let bytes = serde_json::to_vec(&(1, operation, identity.hash, identity.expected, payload))
             .map_err(|_| invalid(ValidationReason::InvalidQuery))?;
-        if bytes.len() > 65536 {
+        if bytes.len() > max_bytes {
             return Err(invalid(ValidationReason::InvalidLimit));
         }
         Ok(Self {
             identity,
             operation,
-            hash: blake3::hash(&bytes).as_bytes().to_vec(),
+            hash: *blake3::hash(&bytes).as_bytes(),
         })
     }
     pub fn require(&self, actor: &PrincipalId, owner: &PrincipalId) -> Result<(), PortError> {
@@ -50,6 +279,15 @@ impl Command {
         }
         Ok(())
     }
+    fn matches(&self, row: &ControlCommandsRow) -> bool {
+        row.owner == self.identity.owner.as_str()
+            && row.actor == self.identity.actor.as_str()
+            && row.command_key == self.identity.key.as_str()
+            && row.request_hash == self.hash
+            && row.target == self.operation
+            && row.expected == self.identity.expected.get() as i64
+    }
+
     pub async fn replay<T: serde::de::DeserializeOwned>(
         &self,
         tx: &mut Transaction,
@@ -58,12 +296,10 @@ impl Command {
             "SELECT * FROM control_commands WHERE owner=$1 AND actor=$2 AND command_key=$3",
             "SELECT * FROM v1_control.control_commands WHERE owner=$1 AND actor=$2 AND command_key=$3";self.identity.owner.as_str(),self.identity.actor.as_str(),self.identity.key.as_str())?;
         row.map(|row| {
-            if row.request_hash != self.hash
-                || row.target != self.operation
-                || row.expected != self.identity.expected.get() as i64
-            {
+            if !self.matches(&row) {
                 return Err(DomainError::IdempotencyKeyReused.into());
             }
+            validate_command_operation_ref(&row, None)?;
             let result = serde_json::from_str(
                 row.safe_result
                     .as_deref()
@@ -85,6 +321,17 @@ impl Command {
         result: &SavedResult<T>,
         now: i64,
     ) -> Result<(), PortError> {
+        self.save_with_operation(tx, revision, result, None, now)
+            .await
+    }
+    pub async fn save_with_operation<T: Serialize>(
+        &self,
+        tx: &mut Transaction,
+        revision: ControlRevision,
+        result: &SavedResult<T>,
+        operation_id: Option<&RequestId>,
+        now: i64,
+    ) -> Result<(), PortError> {
         let value =
             serde_json::to_string(result).map_err(|_| invalid(ValidationReason::InvalidState))?;
         if value.len() > 65536 {
@@ -94,12 +341,13 @@ impl Command {
             owner: self.identity.owner.to_string(),
             actor: self.identity.actor.to_string(),
             command_key: self.identity.key.to_string(),
-            request_hash: self.hash.clone(),
+            request_hash: self.hash.to_vec(),
             target: self.operation.into(),
             expected: self.identity.expected.get() as i64,
             result_revision: Some(revision.get() as i64),
             state: "committed".into(),
             safe_result: Some(value),
+            operation_id: operation_id.map(ToString::to_string),
             expires_at: now
                 .checked_add(30 * 24 * 60 * 60 * 1000)
                 .ok_or_else(|| invalid(ValidationReason::InvalidTimestamp))?,

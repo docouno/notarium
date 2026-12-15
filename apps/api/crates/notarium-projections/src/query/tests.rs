@@ -82,6 +82,21 @@ fn grouping_distinguishes_null_bad_empty_and_absent() {
         group_key(Some(&field(FieldValue::Scalar(ScalarValue::Null)))),
         GroupKey::Value(ScalarValue::Null),
     );
+    let float_key = group_key(Some(&field(FieldValue::Scalar(ScalarValue::Number(
+        notarium_core::value::ExactNumber::from_f64(1.0).unwrap(),
+    )))));
+    let int_key = group_key(Some(&field(FieldValue::Scalar(ScalarValue::Number(
+        notarium_core::value::ExactNumber::from(1i64),
+    )))));
+    assert_eq!(
+        float_key, int_key,
+        "numeric group keys must canonicalize 1.0 and 1 identically"
+    );
+    assert_eq!(
+        serde_json::to_string(&float_key).unwrap(),
+        serde_json::to_string(&int_key).unwrap(),
+        "canonicalized numeric group keys must serialize identically across JSON/cursor encoding"
+    );
     assert_eq!(
         group_key(Some(&field(FieldValue::List(Vec::new())))),
         GroupKey::EmptyList,
@@ -323,7 +338,6 @@ async fn retained_board_pages_match_ordered_sql_ranks_and_exact_overlay() {
                 trashed_ancestor: false,
                 fields: &fields,
                 tags,
-                ability: None,
             })
             .unwrap();
     }
@@ -346,7 +360,6 @@ async fn retained_board_pages_match_ordered_sql_ranks_and_exact_overlay() {
             trashed_ancestor: false,
             fields: &observations(true, "todo", date),
             tags: &["focus".into()],
-            ability: None,
         })
         .unwrap();
     let index = IndexView::new(handle.open(&pool).unwrap(), Arc::new(delta));
@@ -405,7 +418,6 @@ async fn retained_board_pages_match_ordered_sql_ranks_and_exact_overlay() {
         rev_id: RevisionId::from_bytes([4; 16]),
         parent_folder_id: focus,
         dense_folder_id: 1,
-        ability_id: None,
         slug: "moved".into(),
         slug_fold: "moved".into(),
         title: "Moved".into(),
@@ -830,7 +842,9 @@ async fn retained_board_pages_match_ordered_sql_ranks_and_exact_overlay() {
             .is_some_and(|last| last.entity_id == id(ordinal(newest[0])))
         {
             assert_eq!(positions, mixed.cardinality() as usize);
-            assert_eq!(targets, mixed.cardinality() as usize + 4);
+            // 4 preview probes + the (mixed.cardinality() - 1) candidates
+            // strictly after `newest[0]`; pre-cursor rows are never queried.
+            assert_eq!(targets, mixed.cardinality() as usize - 1 + 4);
             saw_target_lookup = true;
         }
         cursor = Some(result.rows[0].tuple.clone());

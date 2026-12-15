@@ -2,15 +2,14 @@ use std::{
     ffi::OsStr,
     io,
     path::{Path, PathBuf},
-    sync::Arc,
 };
 
 use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::fs::{Dir, OpenOptions};
 
 use super::{
-    EntryKind, FileIdentity, FileStamp, VaultDir, conflict, entry_kind, open_child_dir, path_error,
-    platform, present, read_matching_stamp, roots, split_target, stamp_from_file, sync_dir,
+    EntryKind, FileStamp, VaultDir, conflict, entry_kind, open_child_dir, path_error, platform,
+    present, read_matching_stamp, roots, split_target, stamp_from_file, sync_dir,
     validate_slot_name,
 };
 
@@ -154,7 +153,7 @@ impl VaultDir {
         expected: &FileStamp,
         before_park: impl FnOnce(),
     ) -> io::Result<CaptureCleanup> {
-        match self.park(slot, Some(expected), before_park)? {
+        match self.park(slot, expected, before_park)? {
             Parked::Absent => Ok(CaptureCleanup::Absent),
             #[cfg(windows)]
             Parked::Disposed => Ok(CaptureCleanup::Removed),
@@ -171,70 +170,6 @@ impl VaultDir {
                 } else {
                     Ok(CaptureCleanup::Retained { path })
                 }
-            }
-        }
-    }
-
-    /// Preserve a displaced package as a coherent tree. If the selected
-    /// filesystem has no same-volume relocation, its shared slot stays intact.
-    pub fn retain_tree(&self, slot: &Path) -> io::Result<PathBuf> {
-        match self.park(slot, None, || {})? {
-            Parked::Shared(path) | Parked::Private { path, .. } => Ok(path),
-            _ => Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                "displaced package is absent from both capture locations",
-            )),
-        }
-    }
-
-    pub(crate) fn open_recovered_tree(&self, slot: &Path) -> io::Result<Option<VaultDir>> {
-        let (_, name) = split_target(slot)?;
-        validate_slot_name(name)?;
-        let Some(path) = self.recovered_capture(slot)? else {
-            return Ok(None);
-        };
-        let Some(recovery) = self.recovery.open(false)? else {
-            return Ok(None);
-        };
-        let Some(metadata) = present(recovery.symlink_metadata(name))? else {
-            return Ok(None);
-        };
-        if entry_kind(&metadata) != EntryKind::Directory {
-            return Ok(None);
-        }
-        let Some(dir) = present(open_child_dir(&recovery, name))? else {
-            return Ok(None);
-        };
-        platform::require_same_mount(&recovery, &dir)?;
-        VaultDir::new(path, dir, Arc::clone(&self.recovery), true).map(Some)
-    }
-
-    pub(crate) fn remove_recovered_empty_tree(
-        &self,
-        slot: &Path,
-        expected: FileIdentity,
-    ) -> io::Result<bool> {
-        let (_, name) = split_target(slot)?;
-        validate_slot_name(name)?;
-        let Some(recovery) = self.recovery.open(false)? else {
-            return Ok(true);
-        };
-        let Some(dir) = present(open_child_dir(&recovery, name))? else {
-            return Ok(true);
-        };
-        platform::require_same_mount(&recovery, &dir)?;
-        if platform::directory_identity(&dir)? != expected {
-            return Ok(false);
-        }
-        // A live Windows directory handle excludes delete sharing.
-        drop(dir);
-        match recovery.remove_dir(name) {
-            Err(error) if error.kind() == io::ErrorKind::DirectoryNotEmpty => Ok(false),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
-            result => {
-                result?;
-                sync_dir(&recovery)?;
-                Ok(true)
             }
         }
     }
@@ -258,7 +193,7 @@ impl VaultDir {
     fn park(
         &self,
         slot: &Path,
-        expected: Option<&FileStamp>,
+        expected: &FileStamp,
         before_park: impl FnOnce(),
     ) -> io::Result<Parked> {
         let (source_path, name) = split_target(slot)?;
@@ -318,9 +253,7 @@ impl VaultDir {
         match platform::require_same_mount(&parent, &recovery) {
             Err(error) if error.kind() == io::ErrorKind::InvalidInput => {
                 #[cfg(windows)]
-                if let Some(expected) = expected
-                    && platform::dispose_cross_volume_capture(&parent, name, expected)?
-                {
+                if platform::dispose_cross_volume_capture(&parent, name, expected)? {
                     sync_dir(&parent)?;
                     return Ok(Parked::Disposed);
                 }

@@ -8,7 +8,7 @@ use notarium_canonical::vault::VaultHandoff;
 use notarium_core::{
     DomainError,
     classes::DocClass,
-    error::PortError,
+    error::{PortError, ValidationReason},
     ids::{CommandKey, ContentDigest, LeaseEpoch, LineageEpoch, NoteId, PrincipalId, RevisionId},
     model::HistoryScope,
     ports::{Committed, MintAndPurge, MintAndPurgeResult, Mutation, NoteWritePort, Preconditions},
@@ -64,6 +64,7 @@ impl PendingMint {
                 revision: self.revision.clone(),
                 lease: self.lease,
                 lineage: self.lineage,
+                schema_revision: None,
             },
             input: MintAndPurge {
                 old_note: self.old.clone(),
@@ -94,6 +95,11 @@ impl Worker<'_> {
     ) -> Result<Conversion, VaultError> {
         self.check_stop()?;
         self.binding.scope.check(&request.identity.scope)?;
+        // Only edit_note accepts a schema precondition. Do not stage a
+        // conversion that could be replayed without the caller's condition.
+        if request.preconditions.schema_revision.is_some() {
+            return Err(DomainError::validation(ValidationReason::InvalidState).into());
+        }
         let previous = self
             .store
             .vault_observation_for(&self.config.context, &self.binding, &request.input.old_note)

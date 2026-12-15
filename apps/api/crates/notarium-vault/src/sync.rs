@@ -19,8 +19,8 @@ use notarium_core::{
     ids::{ContentDigest, NoteId, SpaceSeq},
     model::HistoryScope,
     ports::{
-        AbilityIdentity, Cancellation, Committed, LiveCollabInterceptor, MintAndPurge,
-        MintAndPurgeResult, Mutation, SpaceContext,
+        Cancellation, Committed, LiveCollabInterceptor, MintAndPurge, MintAndPurgeResult, Mutation,
+        SpaceContext,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -72,7 +72,8 @@ pub fn saved_vault(roots: &ValidatedRoots) -> Result<Option<SavedVault>, VaultEr
 
 pub struct VaultConfig {
     pub context: SpaceContext,
-    pub owned_abilities: Vec<AbilityIdentity>,
+    /// Explicit one-way bindings to active Skill notes in the selected Space.
+    pub owned_abilities: Vec<NoteId>,
     pub live_collaboration: Option<Arc<dyn LiveCollabInterceptor>>,
     /// Rebinding is an explicit host action. A root identity mismatch on
     /// normal startup requires the host to resolve the pairing.
@@ -166,9 +167,11 @@ impl VaultSupervisor {
     pub fn start(
         roots: Arc<ValidatedRoots>,
         store: CanonicalStore,
-        config: VaultConfig,
+        mut config: VaultConfig,
     ) -> Result<Self, VaultError> {
         roots.verify_current()?;
+        config.owned_abilities.sort_unstable();
+        config.owned_abilities.dedup();
         if roots.vault().is_none() {
             return Err(VaultError::NoVault);
         }
