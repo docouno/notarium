@@ -77,12 +77,16 @@ snapshot retains its own time limit.
 
 ### Pending CAS retirements
 
-Backup checks the entire installation for pending retirements before accepting
-a cut. Completed retirement records can accumulate, so `blob_retirements` is
-indexed status-first on `(status, space_id)` to keep both global and per-Space
-pending lookups O(1). The canonical SQLite backup participant also prepares its
-schema, history and retirement queries on the source connection during
-preparation with zero lock wait.
+Backup checks each Space when acquiring a hold and the entire installation
+before accepting a cut. Both databases index pending retirements that can
+affect live CAS data by `space_id`. The partial index excludes completed
+records and private upload discards. SQLite uses `INDEXED BY` for both probes
+so statistics from `ANALYZE` cannot switch them to a scan of unrelated rows.
+The regression test limits each probe to fewer than 100 SQLite VM steps
+before and after `ANALYZE` with 100,000 completed retirements and up to 10,000
+pending private discards. The SQLite backup participant also prepares its
+schema, history and retirement queries on the source connection with zero lock
+wait before pausing writers.
 
 ### Ordinary edits and interaction measurements
 
@@ -172,7 +176,7 @@ acceptance with the settings used by the deployment.
 | Search a Space | Search measures lexical p95 <40 ms and hybrid p95 <95 ms on its specified corpus. Verify authorized results and lexical fallback at the 150 ms embedding deadline. Time the first useful visible results through the client separately. [Search](https://github.com/docouno/notarium/issues/6) |
 | Type together or save an open note | Collaboration measures local echo, durable update acknowledgement and delivery to the second editor separately. The <3 ms coalesced checkpoint applies to the intercepted path. Verify that acknowledged edits survive restart. [Collaboration](https://github.com/docouno/notarium/issues/7) |
 | Switch chat branch or undo a Keeper run | Chats and Keepers measure the correct 50-entry window, command receipt and visibility of restored notes. Measure time to the first provider token separately. Keep the selected tier’s chat-window and rollback p95 limits as component checks. Apply the [Keeper per-call limits](agents.md#first-keeper-rollback) to the public supervisor rollback. [Chats and Keepers](https://github.com/docouno/notarium/issues/8) |
-| Edit while an import or backup runs | Jobs measure foreground read/save tails during background work, the export manifest read <50 ms, the applicable backend and tier’s confirmed paired pause, archive completion and verified restore. [Jobs and backup](https://github.com/docouno/notarium/issues/9) |
+| Edit while an import or backup runs | Jobs measure foreground read/save tails during background work, the export SQL cut <50 ms, the applicable backend and tier’s confirmed paired pause, archive completion and verified restore. [Jobs and backup](https://github.com/docouno/notarium/issues/9) |
 | Save from an external editor or switch branches | Vault measures filesystem change to durable receipt and visible revision. Track convergence and ID preservation across the 300-file checkout. The <500 ms sidecar shutdown check times the flush and release after parent exit. [Vault and sidecar](https://github.com/docouno/notarium/issues/10) |
 
 For ordinary note saves the scale suite specifies p95 <12 ms on local NVMe

@@ -1,5 +1,9 @@
 # Control backup participant
 
+The installation coordinator uses the control participant alongside canonical
+storage. See [archive jobs and recovery](archive-jobs.md) for the paired archive,
+external keyring verification and offline restore entry points.
+
 `ControlBackup::new` composes an existing `ControlStore`, validated `Keyring`,
 `DataRoot` and explicit `BackupConfig`. It implements the core
 `BackupParticipantPort` for trusted Backup/Restore maintenance authority. It does
@@ -10,8 +14,9 @@ registrations before serving restored state.
 ## Snapshot protocol
 
 1. `prepare` admits one active control backup per `ControlBackup` instance. It
-   opens the staging files, takes the artifact recovery lock and validates the
-   key canaries. SQLite attempts a best-effort WAL truncating checkpoint.
+   opens the private temporary spool directory, cleans up abandoned `.pending`
+   markers under the stable owner lock, and validates the key canaries. SQLite
+   attempts a best-effort WAL truncating checkpoint.
    PostgreSQL executes the witness query once in autocommit on its dedicated
    connection to warm the plan, then starts a read-only repeatable-read
    transaction. The transaction takes its snapshot on the query in `open_cut`.
@@ -27,18 +32,21 @@ registrations before serving restored state.
    The same snapshot must contain no Space creation or lifecycle operation in
    `pending` or `canonical` state. A paired restore rotates Space histories and
    could invalidate the catalog receipt needed to complete such an operation.
-   In this case Control aborts the cut, releases its writer pause and returns
-   `Unavailable` with `NotCommitted` and `RetryAdvice::After`. The coordinator
-   releases the remaining gates and holds, lets the operation finish and starts
-   a fresh backup attempt.
-5. `resume` releases the writer pause while retaining the source snapshot.
+   In this case Control reports `Unavailable` with `NotCommitted` and
+   `RetryAdvice::After` as it starts releasing the failed cut. The coordinator
+   can resume the peer immediately. Release both pauses and holds before
+   starting a fresh attempt.
+5. Always call `resume` after `open_cut`, including on failure. On a failed
+   cut this waits for resource cleanup. On success it releases the writer
+   pause while retaining the source snapshot.
    PostgreSQL confirms the advisory unlock and releases local writer admission.
    The worker owns the source transaction and the unlocked private socket until
    cleanup. SQLite retains its read transaction on the same native connection.
    Later commits cannot change the cut.
-6. `spool` produces a complete local artifact, checks it, fsyncs it and computes a
-   streaming BLAKE3 digest before releasing the source. `close` waits for actual
-   local resource cleanup. Packaging and upload do not retain a database snapshot.
+6. `spool` produces a complete private temporary spool (`TemporaryBackupSpool`),
+   checks it, fsyncs it and computes a streaming BLAKE3 digest before releasing
+   the source. `TemporaryBackupSpool::close` awaits actual local resource
+   cleanup. Packaging and upload do not retain a database snapshot.
 
 The coordinator obtains control then canonical write gates in a fixed order and
 keeps both paused until both snapshots are pinned. A control-only snapshot does
@@ -47,9 +55,11 @@ not establish consistency of the two-store pair.
 A dedicated owner thread holds all native handles. Its own Tokio runtime drives
 PostgreSQL I/O independently of the caller's runtime. Dropping an active phase or
 in-flight operation signals cancellation independently of the bounded command
-queue. Stale completed phase handles cannot cancel their successor. An unread
-spool reply remains participant-owned: receipt acceptance and abort race through
-one atomic ownership transition.
+queue. Stale completed phase handles cannot cancel their successor. Dropping an unread spool reply
+or the last spool handle hands cleanup to a dedicated worker without waiting.
+Explicitly closing the last handle waits for cleanup to finish.
+The owner reports the cleanup result after closing native resources and its
+runtime, using the session's completion signal.
 
 A background task on the owner runtime monitors event-driven cancellation,
 deadlines and retention even while the caller is idle, tracking PostgreSQL spool
@@ -84,25 +94,31 @@ Raw key files, their pointer file and plaintext credentials are excluded from
 database artifacts. Encrypted database values and canaries are included; recovery
 requires separately retained key files.
 
-## Artifacts and stream format
+## Temporary spools and stream format
 
-Artifacts live under `<DataRoot>/staging/artifacts/control/`. Participant directories
-are private, files are created exclusively with owner-only permissions, and
-regular-file reads and metadata have explicit bounds. The stable owner lock is
-never unlinked. A durable `.pending` marker authorizes cleanup of only that
-artifact's incomplete files. Recovery preserves unrelated files and completed
-artifacts; an existing durable `.ready` marker wins over a leftover pending marker.
-Identifier collisions fail without taking ownership of existing files.
+Private working spools live under `<DataRoot>/staging/artifacts/control/`.
+Participant directories are private, files are created exclusively with
+owner-only permissions, and regular-file reads and metadata have explicit
+bounds. The stable owner lock is never unlinked. Recovery locks each `.pending`
+marker and checks that its name still identifies the same file. An interrupted
+marker write permits removal of the marker alone. A complete marker authorizes
+cleanup of that spool's incomplete or abandoned files. Identifier collisions
+fail without taking ownership of existing files.
 
-`BackupSpool` identifies the artifact by typed ID, kind, byte count, witness and
-complete-file digest. `open_artifact` resolves only this owned namespace, verifies
-the complete digest and returns a file positioned at the start. Callers cannot
-supply arbitrary paths. The packaging consumer owns accepted artifacts and their
-eventual retention/deletion policy.
+`TemporaryBackupSpool` carries typed metadata (`BackupSpool`: ID, kind, byte
+count, witness and complete-file digest) alongside a private lease on the file
+after the database worker finishes. Readers open the participant-owned spool
+file via `TemporaryBackupSpool::path()` while holding a handle clone, without
+supplying arbitrary paths to the participant, and raw host paths are omitted
+from `Debug` output. Dropping or calling `close`
+releases the file once the last reader exits, and the `.pending` marker lets
+recovery remove abandoned spools after an unclean process exit.
 
 `SqliteSnapshotV1` is a standalone SQLite database produced with the safe native
 backup API in bounded page steps. Destination close and integrity checking occur
-before its source cut is released. No database-wide RAM serialization is used.
+before its source cut is released. During integrity checking, SQLite checks
+cancellation, the deadline and the pinned WAL limit every 2,048 VM steps.
+No database-wide RAM serialization is used.
 
 `PostgresSpoolV1` is a versioned length-delimited JSON frame stream: header/witness,
 each target table in schema order, typed rows in primary-key order, per-table
@@ -119,9 +135,10 @@ references in its transaction; stream parsing alone does not publish a ready epo
 ## Restore cursors
 
 `restore_cursors` validates `ServicePurpose::Restore` authority and rejects
-duplicate Space IDs. Because control storage does not persist per-owner or
-per-session delta cursors, no cursor rows are mutated during restore; repeating
-the same restore input is idempotent. Clients holding canonical change-log
+duplicate Space IDs. It rebinds completed Space creation receipts to restored
+histories in a single transaction. Lifecycle commands retain their original
+history binding. Control stores no per-owner or per-session delta cursor rows.
+Repeating the same restore input is idempotent. Clients holding canonical change-log
 cursors detect history incarnation shifts via `HistoryIncarnationMismatch` and
 must re-seed after restore.
 
@@ -141,10 +158,10 @@ concurrent writes. They report prepare, drain, pause and spool separately, with
 p50/p95/p99/max and raw samples in `apps/api/target/backup-latency-*.json`.
 Pause includes writer drain through actual resume; reporting excludes neither
 slow commits nor outliers. PostgreSQL uses an isolated local Unix socket, not a
-production network profile. The paired release benchmark uses both control
-and canonical participants. It reports the inclusive coordination interval
-and the interval from the first
-acknowledged safe point through both resume acknowledgements. Target pause
-budgets are defined per backend and hardware tier in
-[Canonical storage and CAS](storage.md) and
-[Storage performance and integration targets](storage-performance.md).
+production network profile. The [paired participant benchmark](storage.md)
+reports the inclusive coordination interval and the interval from the first
+acknowledged safe point through both resume acknowledgements. Its confirmed
+pause p95 limits are 1 ms for SQLite and 2 ms (High) or 3.5 ms (Medium) for
+PostgreSQL. The [full archive workload](archive-jobs.md) runs `run_backup`
+under concurrent note and chat writes. Its confirmed pause p95 limits are
+1 ms for SQLite and 1 ms (High) or 2.5 ms (Medium) for PostgreSQL.

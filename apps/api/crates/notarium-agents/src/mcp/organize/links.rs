@@ -231,16 +231,6 @@ async fn metadata_snapshot(
     Ok(found)
 }
 
-fn stable_alias(title: &str) -> Option<&str> {
-    // A historical title can be larger than any newly authored title.
-    // The stable ID is sufficient without a display label.
-    let title = title.trim();
-    if title.len() > notarium_core::document::MAX_NOTE_TITLE_BYTES {
-        return None;
-    }
-    notarium_syntax::extract::validate_link_label(title).ok()
-}
-
 async fn resolve(
     call: &ToolCallContext<'_>,
     provider: Option<&ToolCallContext<'_>>,
@@ -284,7 +274,9 @@ async fn resolve(
                 current
                     .provenance
                     .as_ref()
-                    .and_then(|data| stable_alias(&data.title))
+                    .and_then(|data| {
+                        notarium_syntax::extract::validate_link_label(&data.title).ok()
+                    })
                     .map(|title| TargetAlias {
                         title: title.to_owned(),
                         revision: current.metadata.revision().clone(),
@@ -1144,17 +1136,16 @@ mod tests {
     }
 
     #[test]
-    fn stable_alias_skips_oversized_historical_titles_without_truncating() {
+    fn stable_link_labels_accept_a_full_title_and_omit_invalid_markup() {
+        use notarium_syntax::extract::validate_link_label;
         let title = "é".repeat(notarium_core::document::MAX_NOTE_TITLE_BYTES / 2);
-        assert_eq!(stable_alias(&format!("  {title} ")), Some(title.as_str()));
-        assert!(stable_alias(&format!("{title}x")).is_none());
-        assert!(stable_alias("A|B").is_none());
+        assert_eq!(validate_link_label(&title).unwrap(), title);
         let target = NoteId::from_bytes([2; 16]);
         assert_eq!(
             format_link_line(
                 "related",
                 &LinkTarget::Note(target.clone()),
-                stable_alias(&format!("{title}x"))
+                validate_link_label("A|B").ok()
             )
             .unwrap(),
             format!("- related: [[{target}]]\n"),

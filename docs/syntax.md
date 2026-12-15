@@ -16,9 +16,11 @@ On creation or content edits, the selected note title may occupy up to
 If neither provides a title, the filename stem supplies it. Other headings
 remain part of the document and do not count toward the title limit.
 
-An oversized title returns `TitleTooLong` before the write commits. To keep a
-long heading in the body, set a shorter explicit `title`. Existing revisions
-retain the complete stored title.
+The selected title must contain no U+0000, including after decoding YAML
+escapes. Such a title returns `DisallowedCodePoint`. An oversized title returns
+`TitleTooLong` before the write commits. To keep a long heading in the body,
+set a shorter explicit `title`. Stored revisions enforce the same 64 KiB title
+bound on both encode and decode.
 
 ## Units, origins and live editing
 
@@ -220,7 +222,8 @@ owners. [Development](development.md) describes reproducing the library gates.
 
 One Markdown event/range analysis supplies headings, containers, blocks and code
 masks. Wiki links retain stable IDs or complete relative/absolute directory and
-leaf targets, labels and source spans. Escaped text, inline/fenced code and link
+leaf targets, labels and source spans. External URI targets are excluded before
+applying the limit of 4,096 internal links per document. Escaped text, inline/fenced code and link
 destinations produce no links or hashtags. Lookup keys use canonical Unicode
 normalization and full case folding; exported Unicode-version constants identify
 the pinned tables. Original source spelling is never normalized in place.

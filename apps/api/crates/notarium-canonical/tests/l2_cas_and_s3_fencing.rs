@@ -2,6 +2,9 @@
 
 mod support;
 
+#[path = "l2_cas_and_s3_fencing/gc.rs"]
+mod gc;
+
 #[cfg(unix)]
 #[path = "l2_cas_and_s3_fencing/local_directories.rs"]
 mod local_directories;
@@ -45,6 +48,8 @@ use crate::support::{
 #[derive(Debug)]
 enum VersionReadFault {
     NotFound,
+    Deadline,
+    MisplacedMarker(TerminalMarkerMeta),
     Pause(oneshot::Sender<()>, oneshot::Receiver<()>),
 }
 
@@ -58,7 +63,13 @@ struct AuditingFaultS3Transport {
     unconditional_data_puts: AtomicUsize,
     unversioned_cas_deletes: AtomicUsize,
     strip_if_none_match: AtomicBool,
+    block_markers: AtomicBool,
+    blocked_deletes: Mutex<Option<Vec<String>>>,
+    strip_put_version: AtomicBool,
+    strip_get_version: AtomicBool,
     drop_next_cas_put_response: AtomicBool,
+    interrupted_cas_reads: AtomicUsize,
+    truncate_next_versions_list: AtomicBool,
     versioning_on_next_marker: Mutex<Option<notarium_canonical::S3Config>>,
     recorded_cas_put_keys: Mutex<Vec<String>>,
     version_read_fault: Mutex<Option<(String, VersionReadFault)>>,
@@ -72,7 +83,13 @@ impl AuditingFaultS3Transport {
             unconditional_data_puts: AtomicUsize::new(0),
             unversioned_cas_deletes: AtomicUsize::new(0),
             strip_if_none_match: AtomicBool::new(false),
+            block_markers: AtomicBool::new(false),
+            blocked_deletes: Mutex::new(None),
+            strip_put_version: AtomicBool::new(false),
+            strip_get_version: AtomicBool::new(false),
             drop_next_cas_put_response: AtomicBool::new(false),
+            interrupted_cas_reads: AtomicUsize::new(0),
+            truncate_next_versions_list: AtomicBool::new(false),
             versioning_on_next_marker: Mutex::new(None),
             recorded_cas_put_keys: Mutex::new(Vec::new()),
             version_read_fault: Mutex::new(None),
@@ -112,6 +129,13 @@ impl S3Transport for AuditingFaultS3Transport {
             if is_cas_key && req.method == Method::PUT {
                 let is_marker = TerminalMarkerMeta::is_terminal_marker(&req.body);
                 if is_marker {
+                    if self.block_markers.load(Ordering::SeqCst) {
+                        return Err(notarium_canonical::codec::unavailable_retryable(
+                            "injected_marker_failure",
+                            "simulated temporary marker failure",
+                            std::time::Duration::from_millis(50),
+                        ));
+                    }
                     let change = self.versioning_on_next_marker.lock().unwrap().take();
                     if let Some(cfg) = change {
                         admin_set_bucket_versioning(&cfg, "Enabled").await?;
@@ -130,15 +154,41 @@ impl S3Transport for AuditingFaultS3Transport {
             }
 
             if is_cas_key && req.method == Method::GET {
+                if self
+                    .interrupted_cas_reads
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                    .is_ok()
+                {
+                    return Err(notarium_canonical::codec::unavailable_retryable(
+                        "injected_lost_origin_read",
+                        "simulated interrupted origin GET",
+                        std::time::Duration::from_millis(1),
+                    ));
+                }
                 let fault = self.version_read_fault.lock().unwrap().take_if(|(vid, _)| {
                     req.query.iter().any(|(k, v)| k == "versionId" && v == vid)
                 });
                 match fault {
+                    Some((_, VersionReadFault::Deadline)) => {
+                        return Err(notarium_canonical::codec::deadline_not_committed(
+                            "version_read_deadline",
+                            "simulated version read timeout",
+                        ));
+                    }
                     Some((_, VersionReadFault::NotFound)) => {
                         return Ok(S3RawResponse {
                             status: 404,
                             headers: Default::default(),
                             body: Bytes::new(),
+                        });
+                    }
+                    Some((vid, VersionReadFault::MisplacedMarker(marker))) => {
+                        let mut headers = std::collections::BTreeMap::new();
+                        headers.insert("x-amz-version-id".to_owned(), vid);
+                        return Ok(S3RawResponse {
+                            status: 200,
+                            headers,
+                            body: marker.encode()?.into(),
                         });
                     }
                     Some((_, VersionReadFault::Pause(reached, resume))) => {
@@ -150,12 +200,20 @@ impl S3Transport for AuditingFaultS3Transport {
             }
 
             if is_cas_key && req.method == Method::DELETE {
-                let has_vid = req
+                let version = req
                     .query
                     .iter()
-                    .any(|(qk, qv)| qk == "versionId" && !qv.is_empty());
-                if !has_vid {
+                    .find(|(qk, qv)| qk == "versionId" && !qv.is_empty());
+                if version.is_none() {
                     self.unversioned_cas_deletes.fetch_add(1, Ordering::SeqCst);
+                }
+                if let Some(blocked) = self.blocked_deletes.lock().unwrap().as_mut() {
+                    blocked.push(version.expect("exact DELETE").1.clone());
+                    return Ok(S3RawResponse {
+                        status: 503,
+                        headers: Default::default(),
+                        body: Bytes::new(),
+                    });
                 }
             }
 
@@ -166,7 +224,30 @@ impl S3Transport for AuditingFaultS3Transport {
                     .drop_next_cas_put_response
                     .swap(false, Ordering::SeqCst);
 
-            let resp = self.inner.send(req).await?;
+            // Only strip unversioned PUT/GET headers used by upload confirmation
+            // and reconciliation; version-pinned retirement GETs (?versionId=...)
+            // must echo their requested versionId to verify the returned body.
+            let is_versioned_get = req.query.iter().any(|(key, _)| key == "versionId");
+            let strip_version = is_cas_key
+                && ((req.method == Method::PUT && self.strip_put_version.load(Ordering::SeqCst))
+                    || (req.method == Method::GET
+                        && !is_versioned_get
+                        && self.strip_get_version.load(Ordering::SeqCst)));
+            let list_versions = req.query.iter().any(|(key, _)| key == "versions");
+            let mut resp = self.inner.send(req).await?;
+            if list_versions
+                && self
+                    .truncate_next_versions_list
+                    .swap(false, Ordering::SeqCst)
+            {
+                assert_eq!(resp.status, 200);
+                let end = "</IsTruncated>";
+                let offset = std::str::from_utf8(&resp.body).unwrap().find(end).unwrap();
+                resp.body.truncate(offset + end.len());
+            }
+            if strip_version {
+                resp.headers.remove("x-amz-version-id");
+            }
             if should_drop_resp {
                 return Err(notarium_canonical::codec::unavailable_retryable(
                     "injected_lost_put_response",
@@ -177,6 +258,47 @@ impl S3Transport for AuditingFaultS3Transport {
             Ok(resp)
         })
     }
+}
+
+#[tokio::test]
+async fn restore_checks_version_history_even_when_current_keys_are_empty() {
+    use notarium_canonical::blobs::s3::require_empty_prefix;
+    let fixtures = StorageTestFixtures::load_required();
+    let config = fixtures.s3_config(
+        fixtures.fresh_s3_bucket("restore-prefix"),
+        S3BucketModePolicy::DetectFromBucket,
+    );
+    admin_ensure_bucket(&config, Some("Enabled")).await.unwrap();
+    let audit = AuditingFaultS3Transport::new(ReqwestS3Transport::new(&config).unwrap());
+    let check = || require_empty_prefix(audit.as_ref(), config.bucket_mode_policy, "R&D/");
+    check().await.unwrap();
+    audit
+        .truncate_next_versions_list
+        .store(true, Ordering::SeqCst);
+    assert!(matches!(check().await, Err(PortError::Unavailable(_))));
+
+    // Remove the original version explicitly, leaving only the delete marker.
+    let object = |method, query| {
+        audit.send(S3RawRequest {
+            method,
+            key: Some("R&D/old".into()),
+            query,
+            headers: vec![],
+            body: Bytes::new(),
+        })
+    };
+    let original = object(Method::PUT, vec![])
+        .await
+        .unwrap()
+        .version_id()
+        .unwrap();
+    let marker = object(Method::DELETE, vec![]).await.unwrap();
+    assert!(marker.version_id().is_some());
+    let removed = object(Method::DELETE, vec![("versionId".into(), original)])
+        .await
+        .unwrap();
+    assert_eq!(removed.status, 204);
+    assert_validation_err(&check().await, ValidationReason::InvalidState);
 }
 
 async fn init_test_space(store: &CanonicalStore, seed: u8) -> (HistoryScope, LeaseEpoch) {
@@ -716,7 +838,7 @@ async fn l2_s3_minio_ce_modes_negative_controls_and_fencing_races() {
 
         // Simulate a crashed staging attempt that registered publication + 2 parts in PG, uploaded part 0,
         // and NEVER uploaded part 1 (`upload_confirmed = 0`).
-        let manual_pub_id = format!("pub_unsent_{mode_idx}");
+        let manual_pub_id = format!("pub_{mode_idx:032x}");
         let part0_key = format!(
             "spaces/{}/cas-v1/{manual_pub_id}/0",
             scope.space_id.as_str()
@@ -835,13 +957,35 @@ async fn l2_s3_minio_ce_modes_negative_controls_and_fencing_races() {
                     .unwrap();
             assert_eq!((saved, completed), (None, 0));
 
+            // Repeat failed exact DELETEs after the fence is in place. The first
+            // attempt above lost its read before the version journal committed.
+            let drive = || store.drive_retirement_to_completion(&scope, epoch2, &ret_id);
+            *audit_transport.blocked_deletes.lock().unwrap() = Some(Vec::new());
+            for _ in 0..3 {
+                assert!(matches!(drive().await, Err(PortError::Unavailable(_))));
+            }
+            assert_eq!(
+                audit_transport.blocked_deletes.lock().unwrap().take(),
+                Some(vec![vid.clone(); 3])
+            );
+            assert_eq!(
+                audit_transport
+                    .recorded_cas_put_keys
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|key| **key == part0_key)
+                    .count(),
+                2,
+                "one data PUT and one marker PUT across all attempts"
+            );
+
             // Pause the first driver at the listed data GET. The peer journals and deletes
             // that exact version, then the first driver receives the real MinIO 404.
             let (reached, paused) = oneshot::channel();
             let (release, resume) = oneshot::channel();
             *audit_transport.version_read_fault.lock().unwrap() =
                 Some((vid.clone(), VersionReadFault::Pause(reached, resume)));
-            let drive = || store.drive_retirement_to_completion(&scope, epoch2, &ret_id);
             let peer = async {
                 paused.await.unwrap();
                 drive().await.expect("peer retirement");
@@ -1035,27 +1179,23 @@ async fn l2_s3_minio_ce_modes_negative_controls_and_fencing_races() {
             );
             drop(store);
             rt.shutdown().await.unwrap();
+            // v1.0 bucket mode is immutable: switching an unversioned bucket to
+            // Enabled fails closed on retiring/reading parts that lack a real
+            // S3 version ID (no live `?versionId=null` upgrade path).
             let (reopened, runtime) =
                 CanonicalRuntime::open_with_s3_transport(cfg, Some(audit_transport.clone()))
                     .await
                     .unwrap();
-            reopened
-                .advance_space_lease(
-                    &maintenance_ctx(ServicePurpose::Revocation),
-                    &scope,
-                    epoch2.checked_next().unwrap(),
-                )
-                .await
-                .unwrap();
-            assert_eq!(
+            assert!(
                 reopened
-                    .execute_diagnostic_read_sql_for_test(
-                        None,
-                        "SELECT COUNT(*) FROM blob_retirements WHERE status = 'pending'"
+                    .advance_space_lease(
+                        &maintenance_ctx(ServicePurpose::Revocation),
+                        &scope,
+                        epoch2.checked_next().unwrap(),
                     )
                     .await
-                    .unwrap(),
-                0
+                    .is_err(),
+                "Enabled bucket must fail closed on pending retirement lacking an s3_version_id"
             );
             assert_eq!(
                 audit_transport
@@ -1070,6 +1210,191 @@ async fn l2_s3_minio_ce_modes_negative_controls_and_fencing_races() {
         }
         fixtures.drop_pg_schema(&pg_schema).await;
     }
+}
+
+#[tokio::test]
+async fn local_gc_quarantine_survives_restart_and_reacquisition() {
+    use notarium_core::{ids::BackupId, ports::BackupParticipantPort};
+
+    let fixture = TempDataRoot::new("quarantine");
+    let config = CanonicalConfig::local_default(sample_installation_id(98), fixture.data_root());
+    let (store, runtime) = CanonicalRuntime::open(config.clone()).await.unwrap();
+    let (scope, epoch) = init_test_space(&store, 98).await;
+    let raw = b"A refcounted blob with an ordinary orphan lifecycle";
+    let prepared = store.prepare_blob(raw).unwrap();
+    let digest = prepared.digest();
+    let note = NoteId::from_bytes([99; 16]);
+    let bind = |store: CanonicalStore| {
+        let (scope, prepared, note) = (scope.clone(), prepared.clone(), note.clone());
+        async move {
+            let ticket = store.stage_blob(&scope, epoch, &prepared).await.unwrap();
+            store
+                .commit_blob_reference_claim(
+                    &scope,
+                    epoch,
+                    BlobReferenceClaim {
+                        owner_kind: BlobOwnerKind::NoteRevision,
+                        owner_id: note.to_string(),
+                        owner_rev_id: "quarantine-reacquisition".into(),
+                        resource_key: "carrier".into(),
+                        ticket,
+                    },
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+    };
+    let sweep = |store: CanonicalStore| {
+        let scope = scope.clone();
+        async move {
+            store
+                .sweep_blob_gc(
+                    &maintenance_ctx(ServicePurpose::Backup).budget,
+                    &scope,
+                    epoch,
+                    None,
+                )
+                .await
+                .unwrap()
+        }
+    };
+    bind(store.clone()).await;
+    let publication = store
+        .active_blob_publication_id_for_test(&scope.space_id, digest)
+        .await
+        .unwrap()
+        .unwrap();
+    let path = fixture.data_root().blob(&scope.space_id, &publication);
+    let physical = || zstd::stream::decode_all(std::fs::File::open(&path).unwrap()).unwrap();
+    store
+        .release_blob_owner_references(&scope, epoch, BlobOwnerKind::NoteRevision, note.as_str())
+        .await
+        .unwrap();
+    assert_eq!(sweep(store.clone()).await.quarantined, 1);
+    assert_eq!(sweep(store.clone()).await.inspected, 0);
+    assert_eq!(physical(), raw);
+
+    runtime.shutdown().await.unwrap();
+    let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
+    let observer = rusqlite::Connection::open(fixture.data_root().canonical()).unwrap();
+    observer
+        .busy_timeout(std::time::Duration::from_secs(3))
+        .unwrap();
+    let stamp = || {
+        observer.query_row("SELECT quarantined_at_ms FROM blob_catalog WHERE space_id=?1 AND content_blake3=?2",
+        rusqlite::params![scope.space_id.as_str(), digest.as_bytes().as_slice()], |row| row.get::<_, Option<i64>>(0)).unwrap()
+    };
+    assert!(stamp().is_some());
+    assert_eq!(physical(), raw);
+    bind(store.clone()).await;
+    assert_eq!(stamp(), None);
+    assert_eq!(store.read_verified_blob(&scope, digest).await.unwrap(), raw);
+    assert_eq!(sweep(store.clone()).await.inspected, 0);
+    store
+        .release_blob_owner_references(&scope, epoch, BlobOwnerKind::NoteRevision, note.as_str())
+        .await
+        .unwrap();
+    assert_eq!(sweep(store.clone()).await.quarantined, 1);
+
+    // An old stamp is seeded explicitly so the wait stays deterministic. First
+    // confirm 24h stays inside the 5-minute safety margin without any hold.
+    const EXPECTED_QUARANTINE_MS: i64 = 86_700_000;
+    let age = |millis| {
+        observer.execute("UPDATE blob_catalog SET quarantined_at_ms=CAST(unixepoch('subsec')*1000 AS INTEGER)-?1 WHERE space_id=?2 AND content_blake3=?3",
+            rusqlite::params![millis, scope.space_id.as_str(), digest.as_bytes().as_slice()]).unwrap();
+    };
+    age(86_400_000);
+    assert_eq!(sweep(store.clone()).await.retirements, 0);
+    assert_eq!(physical(), raw);
+
+    // Take two independent holds on the mature candidate and release them one by one.
+    let mut prepared_a = store
+        .prepare(
+            maintenance_ctx(ServicePurpose::Backup),
+            BackupId::from_bytes([4; 16]),
+            store.default_backup_budget(),
+        )
+        .await
+        .unwrap();
+    let hold_a = prepared_a.acquire_hold().await.unwrap();
+    let mut prepared_b = store
+        .prepare(
+            maintenance_ctx(ServicePurpose::Backup),
+            BackupId::from_bytes([5; 16]),
+            store.default_backup_budget(),
+        )
+        .await
+        .unwrap();
+    let hold_b = prepared_b.acquire_hold().await.unwrap();
+    age(EXPECTED_QUARANTINE_MS);
+    assert_eq!(sweep(store.clone()).await.retirements, 0);
+    assert_eq!(physical(), raw);
+    hold_a.release().await.unwrap();
+    prepared_a.abort().await.unwrap();
+    assert_eq!(sweep(store.clone()).await.retirements, 0);
+    assert_eq!(physical(), raw);
+    hold_b.release().await.unwrap();
+    prepared_b.abort().await.unwrap();
+    assert_eq!(sweep(store.clone()).await.retirements, 1);
+    // Wait for both physical unlink and catalog retirement finalization so
+    // the setup UPDATE deterministically mutates the retired catalog row.
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            let finalized: bool = observer
+                .query_row(
+                    "SELECT EXISTS (
+                         SELECT 1 FROM blob_catalog
+                         WHERE space_id = ?1 AND content_blake3 = ?2
+                           AND admission_state = 'open' AND blob_state = 'retired'
+                           AND current_publication_id IS NULL
+                     )",
+                    rusqlite::params![scope.space_id.as_str(), digest.as_bytes().as_slice()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            if !path.exists() && finalized {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // Simulate a retired catalog row whose historical compressed_size differs
+    // from fresh bulk Zstd (e.g. after streaming restore), then re-publish the
+    // same digest and verify blob_catalog.compressed_size tracks the new file.
+    let updated = observer
+        .execute(
+            "UPDATE blob_catalog SET compressed_size = 999999
+             WHERE space_id = ?1 AND content_blake3 = ?2
+               AND admission_state = 'open' AND blob_state = 'retired'
+               AND current_publication_id IS NULL",
+            rusqlite::params![scope.space_id.as_str(), digest.as_bytes().as_slice()],
+        )
+        .unwrap();
+    assert_eq!(updated, 1, "expected retired catalog row to be updated");
+    bind(store.clone()).await;
+    let (catalog_compressed, pub_compressed): (i64, i64) = observer
+        .query_row(
+            "SELECT c.compressed_size, p.compressed_size
+             FROM blob_catalog c
+             JOIN blob_publications p
+               ON p.space_id = c.space_id AND p.publication_id = c.current_publication_id
+             WHERE c.space_id = ?1 AND c.content_blake3 = ?2",
+            rusqlite::params![scope.space_id.as_str(), digest.as_bytes().as_slice()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        catalog_compressed, pub_compressed,
+        "re-publishing over a retired catalog row must refresh compressed_size"
+    );
+    assert_ne!(catalog_compressed, 999_999);
+
+    runtime.shutdown().await.unwrap();
 }
 
 #[test]
@@ -1366,8 +1691,10 @@ async fn local_cas_mismatched_sqlite_pair_refuses_open_without_deleting_blobs() 
         "mismatched existing SQL open must NEVER delete physical CAS blobs"
     );
 
-    // 4. Even if `.pairing.json` is absent (pre-pairing legacy CAS), an empty SQL dir
-    //    or different SQLite DB still fails closed without deleting files.
+    // 4. Removing `.pairing.json` from a populated local CAS fails closed for
+    //    every opener (including the original DB; v1 never silently adopts an
+    //    unmarked populated CAS) without deleting any blob files.
+    let saved_pairing = fs::read(&pairing_file).unwrap();
     fs::remove_file(&pairing_file).unwrap();
     assert!(
         CanonicalRuntime::open(make_pair(&sql_legacy, &blob_a))
@@ -1380,19 +1707,27 @@ async fn local_cas_mismatched_sqlite_pair_refuses_open_without_deleting_blobs() 
             .is_err()
     );
     assert!(
+        CanonicalRuntime::open(make_pair(&sql_a, &blob_a))
+            .await
+            .is_err(),
+        "populated local CAS without .pairing.json must fail closed"
+    );
+    assert!(
+        !pairing_file.exists(),
+        "failed open must never recreate .pairing.json"
+    );
+    assert!(
         blob_path.is_file(),
-        "unmarked populated CAS must survive mismatched opens intact"
+        "unmarked populated CAS must survive rejected opens intact"
     );
 
-    // 5. Returning the original `(sql_a, blob_a)` pair succeeds, restores `.pairing.json`,
-    //    and reads the original note body cleanly.
+    // 5. Restoring `.pairing.json` on the original `(sql_a, blob_a)` pair
+    //    succeeds and reads the original note body cleanly.
+    fs::write(&pairing_file, &saved_pairing).unwrap();
     let (reopened, reopened_rt) = CanonicalRuntime::open(make_pair(&sql_a, &blob_a))
         .await
         .expect("restoring original SQLite + CAS pair must succeed");
-    assert!(
-        pairing_file.is_file(),
-        "valid pair reopen must re-bind blobs/.pairing.json"
-    );
+    assert!(pairing_file.is_file());
     let snap = reopened
         .get_note(
             owner_ctx.clone(),
@@ -1569,6 +1904,7 @@ async fn local_cas_pairing_rejects_empty_cas_unreadable_dir_and_partial_unmarked
     {
         use std::os::unix::fs::PermissionsExt;
         let pairing_file = blob_a.data_root().root().join("blobs/.pairing.json");
+        let saved_pairing = fs::read(&pairing_file).unwrap();
         fs::remove_file(&pairing_file).unwrap();
         let space_dir = blob_a
             .data_root()
@@ -1592,6 +1928,14 @@ async fn local_cas_pairing_rejects_empty_cas_unreadable_dir_and_partial_unmarked
             !pairing_file.exists(),
             "failed pre-open scan must not stamp .pairing.json"
         );
+        // Clean-slate v1: populated CAS without `.pairing.json` fails closed even with its own SQLite DB.
+        assert!(
+            CanonicalRuntime::open(make_pair(&sql_a, &blob_a))
+                .await
+                .is_err(),
+            "populated local CAS missing .pairing.json must fail closed"
+        );
+        fs::write(&pairing_file, &saved_pairing).unwrap();
 
         // Case 4: Leaf `.zst` symlink in an otherwise empty unmarked CAS must fail
         // closed during pre-open scan instead of being treated as an empty CAS.

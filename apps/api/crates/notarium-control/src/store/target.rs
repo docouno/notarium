@@ -145,6 +145,67 @@ pub struct TargetPage {
     pub continuation: Option<TargetPosition>,
 }
 
+pub enum TargetValue<'a> {
+    Null,
+    Integer(i64),
+    Real(f64),
+    Text(&'a str),
+    Bytes(&'a [u8]),
+}
+
+trait AsTargetValue {
+    const PG_TYPE: &'static str;
+    const NOT_NULL: bool;
+
+    fn target_value(&self) -> TargetValue<'_>;
+}
+
+impl AsTargetValue for i64 {
+    const PG_TYPE: &'static str = "bigint";
+    const NOT_NULL: bool = true;
+
+    fn target_value(&self) -> TargetValue<'_> {
+        TargetValue::Integer(*self)
+    }
+}
+
+impl AsTargetValue for f64 {
+    const PG_TYPE: &'static str = "double precision";
+    const NOT_NULL: bool = true;
+
+    fn target_value(&self) -> TargetValue<'_> {
+        TargetValue::Real(*self)
+    }
+}
+
+impl AsTargetValue for String {
+    const PG_TYPE: &'static str = "text";
+    const NOT_NULL: bool = true;
+
+    fn target_value(&self) -> TargetValue<'_> {
+        TargetValue::Text(self)
+    }
+}
+
+impl AsTargetValue for Vec<u8> {
+    const PG_TYPE: &'static str = "bytea";
+    const NOT_NULL: bool = true;
+
+    fn target_value(&self) -> TargetValue<'_> {
+        TargetValue::Bytes(self)
+    }
+}
+
+impl<T: AsTargetValue> AsTargetValue for Option<T> {
+    const PG_TYPE: &'static str = T::PG_TYPE;
+    const NOT_NULL: bool = false;
+
+    fn target_value(&self) -> TargetValue<'_> {
+        self.as_ref()
+            .map_or(TargetValue::Null, AsTargetValue::target_value)
+    }
+}
+
 macro_rules! target_tables {
     ($(
         $variant:ident ($row_ty:ident, $table_str:literal) {
@@ -194,6 +255,42 @@ macro_rules! target_tables {
                     $(Self::$variant => $table_str,)+
                 }
             }
+
+            pub(crate) const fn pg_columns(self) -> &'static [(&'static str, &'static str, bool)] {
+                match self {
+                    $(Self::$variant => &[
+                        $((
+                            stringify!($col),
+                            <$col_ty as AsTargetValue>::PG_TYPE,
+                            <$col_ty as AsTargetValue>::NOT_NULL,
+                        ),)+
+                    ],)+
+                }
+            }
+
+            /// Visit a verified SQLite snapshot using the same typed columns
+            /// and per-record rules as the logical Control backup stream.
+            pub fn visit_sqlite_snapshot(
+                self,
+                db: &rusqlite::Connection,
+                mut visit: impl FnMut(TargetRecord) -> Result<(), PortError>,
+            ) -> Result<(), PortError> {
+                let sql = match self {
+                    $(Self::$variant => concat!("SELECT ", $cols_sql, " FROM ", $table_str),)+
+                };
+                let mut statement = db.prepare(sql).map_err(super::sqlite_snapshot_error)?;
+                let mut rows = statement.query([]).map_err(super::sqlite_snapshot_error)?;
+                while let Some(row) = rows.next().map_err(super::sqlite_snapshot_error)? {
+                    let record = match self {
+                        $(Self::$variant => TargetRecord::$variant {
+                            $($col: row.get(stringify!($col)).map_err(super::sqlite_snapshot_error)?,)+
+                        },)+
+                    };
+                    record.validate()?;
+                    visit(record)?;
+                }
+                Ok(())
+            }
         }
 
         #[derive(Clone, Serialize, Deserialize)]
@@ -233,6 +330,21 @@ macro_rules! target_tables {
             pub fn table(&self) -> TargetTable {
                 match self {
                     $(Self::$variant { .. } => TargetTable::$variant,)+
+                }
+            }
+
+            /// Exact serialized byte count charged by [`super::TargetImport::append`].
+            pub fn encoded_size(&self) -> Result<usize, PortError> {
+                super::encoded_size(self)
+            }
+
+            /// One named logical column for offline relational validation.
+            pub fn relational_value(&self, name: &str) -> Result<TargetValue<'_>, PortError> {
+                match self {
+                    $(Self::$variant { $($col,)+ } => match name {
+                        $(stringify!($col) => Ok($col.target_value()),)+
+                        _ => Err(invalid(ValidationReason::InvalidState)),
+                    },)+
                 }
             }
 

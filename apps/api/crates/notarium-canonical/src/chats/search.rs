@@ -1,8 +1,7 @@
 //! Search admission for active chat entries and bounded historical seed pages.
 
 use super::{
-    ThreadAccessRow, entry_effective_taint_mask, jump_to_ancestor_at_depth_tx, load_entry_depth_tx,
-    load_thread_heads_batch_tx,
+    ThreadAccessRow, jump_to_ancestor_at_depth_tx, load_entry_depth_tx, load_thread_heads_batch_tx,
 };
 use crate::{
     CanonicalStore,
@@ -545,7 +544,7 @@ impl CanonicalStore {
             .rows
             .into_iter()
             .map(|(thread, entry)| {
-                let mask = entry_effective_taint_mask(thread.taint_mask(), entry.tainted());
+                let mask = thread.taint_mask();
                 Ok(((thread.thread_id, entry.seq()?), mask))
             })
             .collect::<Result<_, PortError>>()?;
@@ -681,11 +680,8 @@ impl CanonicalStore {
             planned.remaining = overflow_from_cap;
         }
         if let Some(boundary) = err_boundary {
-            for (thread, row) in &kept_rows {
-                boundary.stage_bits(entry_effective_taint_mask(
-                    thread.taint_mask(),
-                    row.tainted(),
-                ));
+            for (thread, _) in &kept_rows {
+                boundary.stage_bits(thread.taint_mask());
             }
         }
         let entries_to_fetch: Vec<&Entry> = kept_rows.iter().map(|(_, row)| row).collect();
@@ -722,7 +718,7 @@ impl CanonicalStore {
             let Some(text) = hydrated.remove(&(thread.thread_id.clone(), row.seq()?)) else {
                 continue;
             };
-            let mask = entry_effective_taint_mask(thread.taint_mask(), row.tainted());
+            let mask = thread.taint_mask();
             taint_mask |= mask;
             hits.push(make_hit(
                 &thread.thread_id,
@@ -901,8 +897,7 @@ impl CanonicalStore {
                         match reach {
                             ReachCheck::Verified => {
                                 let seq = row.seq()?;
-                                let mask =
-                                    entry_effective_taint_mask(head.taint_mask(), row.tainted());
+                                let mask = head.taint_mask();
                                 verified_overflow = Some(((head.thread_id, seq), mask));
                                 break;
                             }
@@ -941,7 +936,7 @@ impl CanonicalStore {
                     for (head, row, tip, depth) in remaining_jumps {
                         let seq = row.seq()?;
                         if landed.get(&(head.thread_id.clone(), tip, depth)) == Some(&seq) {
-                            let mask = entry_effective_taint_mask(head.taint_mask(), row.tainted());
+                            let mask = head.taint_mask();
                             overflow_witness = Some(((head.thread_id, seq), mask));
                             break;
                         }

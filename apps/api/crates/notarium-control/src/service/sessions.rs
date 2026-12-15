@@ -17,6 +17,8 @@ use notarium_core::{
 };
 use std::collections::BTreeSet;
 
+mod archive;
+
 const TOUCH_WINDOW_MS: i64 = 60 * 60 * 1000;
 
 pub(super) fn selected(
@@ -57,6 +59,7 @@ pub(super) enum CredentialAuthority {
     Human {
         credential: AuthenticatedCredential,
         source: GrantId,
+        expires_at_ms: Option<i64>,
     },
     Bearer {
         credential: BearerCredential,
@@ -319,7 +322,9 @@ impl ControlService {
                 async {
                     let tx = rtx.inner_mut();
                     let user = user_read(tx, prior.principal().as_str()).await?;
-                    let CredentialAuthority::Human { credential, source } = self
+                    let CredentialAuthority::Human {
+                        credential, source, ..
+                    } = self
                         .credential_authority(tx, &user, credential, false)
                         .await?
                     else {
@@ -414,7 +419,9 @@ impl ControlService {
             .credential_authority(tx, current_user, credential, lock)
             .await?
         {
-            CredentialAuthority::Human { credential, source } => {
+            CredentialAuthority::Human {
+                credential, source, ..
+            } => {
                 self.human_context(
                     tx,
                     current_user,
@@ -492,11 +499,13 @@ impl ControlService {
             AuthenticatedCredential::ScheduledRun { .. }
             | AuthenticatedCredential::SearchIndexing { .. } => Err(denied()),
             AuthenticatedCredential::Session(id) => {
-                live_session(&session(tx, id.as_str()).await?, current_user, now)?;
+                let current = session(tx, id.as_str()).await?;
+                live_session(&current, current_user, now)?;
                 let source = grant("session", id.as_str());
                 Ok(CredentialAuthority::Human {
                     credential: AuthenticatedCredential::Session(id),
                     source,
+                    expires_at_ms: Some(current.expires_at),
                 })
             }
             AuthenticatedCredential::TrustedNone => {
@@ -507,6 +516,7 @@ impl ControlService {
                 Ok(CredentialAuthority::Human {
                     credential: AuthenticatedCredential::TrustedNone,
                     source: grant("none", &current_user.user_id),
+                    expires_at_ms: None,
                 })
             }
             AuthenticatedCredential::Pat(id) => {

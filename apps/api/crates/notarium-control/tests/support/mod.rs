@@ -706,7 +706,7 @@ impl ControlCatalogPort for Catalog {
     }
 }
 pub struct Revoker {
-    registry: notarium_control::CancellationRegistry,
+    pub registry: notarium_control::CancellationRegistry,
     pub fail: AtomicBool,
     pub gate: AtomicBool,
     pub entered: tokio::sync::Semaphore,
@@ -881,12 +881,13 @@ pub struct Fixture {
     pub revoker: Arc<Revoker>,
     pub clock: Arc<Clock>,
     pub root: Option<PathBuf>,
+    socket: Option<PathBuf>,
     admin: Option<sqlx::PgConnection>,
     database: String,
 }
 impl Fixture {
     pub async fn new(pg: bool, label: &str) -> Self {
-        let (store, observer, root, admin, database) = if pg {
+        let (store, observer, root, socket, admin, database) = if pg {
             let file = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                 .join("../../../../.artifacts/control-db-fixture/active.json");
             let descriptor: serde_json::Value =
@@ -910,10 +911,13 @@ impl Fixture {
                 .execute(&mut admin)
                 .await
                 .unwrap();
-            let store =
-                ControlStore::postgres(PostgresConfig::unix_socket(socket, &database, "postgres"))
-                    .await
-                    .unwrap();
+            let store = ControlStore::postgres(PostgresConfig::unix_socket(
+                socket.clone(),
+                &database,
+                "postgres",
+            ))
+            .await
+            .unwrap();
             let mut observer = sqlx::PgConnection::connect_with(&options.database(&database))
                 .await
                 .unwrap();
@@ -925,6 +929,7 @@ impl Fixture {
                 store,
                 Observer::Postgres(observer),
                 None,
+                Some(socket),
                 Some(admin),
                 database,
             )
@@ -953,6 +958,7 @@ impl Fixture {
                 Observer::Sqlite(observer),
                 Some(root),
                 None,
+                None,
                 String::new(),
             )
         };
@@ -960,6 +966,7 @@ impl Fixture {
             store,
             observer,
             root,
+            socket,
             admin,
             database,
             catalog: Arc::default(),
@@ -1039,6 +1046,31 @@ impl Fixture {
             1
         );
         (ctx, request)
+    }
+
+    #[allow(
+        dead_code,
+        reason = "only archive isolation tests reopen under repeatable read"
+    )]
+    pub async fn set_postgres_default_repeatable_read(&mut self) {
+        let admin = self.admin.as_mut().expect("postgres fixture");
+        let socket = self.socket.clone().expect("postgres socket");
+        sqlx::QueryBuilder::<sqlx::Postgres>::new("ALTER DATABASE ")
+            .push(&self.database)
+            .push(" SET default_transaction_isolation = 'repeatable read'")
+            .build()
+            .execute(admin)
+            .await
+            .unwrap();
+        let next = ControlStore::postgres(PostgresConfig::unix_socket(
+            socket,
+            &self.database,
+            "postgres",
+        ))
+        .await
+        .unwrap();
+        let old = std::mem::replace(&mut self.store, next);
+        old.close().await;
     }
 
     pub async fn close(mut self) {

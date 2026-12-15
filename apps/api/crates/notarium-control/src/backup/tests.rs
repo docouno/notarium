@@ -88,6 +88,126 @@ fn incomplete(data: &DataRoot) -> usize {
         })
         .count()
 }
+
+#[tokio::test]
+async fn resume_without_a_cut_waits_for_cleanup_before_readmission() {
+    use crate::store::fence::FileFence;
+    use std::task::{Context, Waker};
+
+    let _guard = crate::TEST_RESOURCE_LOCK.lock().await;
+    for pg in [false, true] {
+        let (fixture, participant, data) = fixture(pg, "backup_no_cut").await;
+        let limits = participant.default_budget();
+        let backup = BackupId::from_bytes([60; 16]);
+        for cancelled in [false, true] {
+            let ctx = context(ServicePurpose::Backup);
+            let cancel = ctx.budget.cancellation.clone();
+            let mut prepared = participant
+                .prepare(ctx, backup.clone(), limits)
+                .await
+                .unwrap();
+            let hold = prepared.acquire_hold().await.unwrap();
+            let pause = prepared.pause_writes().await.unwrap();
+
+            let metrics = participant.metrics.clone();
+            let owner = data.staging().join("control/owner.lock");
+            let resume = tokio::task::spawn_blocking(move || {
+                // Stop cleanup before the permit is released. Taking the artifact
+                // lock proves the worker has already processed the resume or abort.
+                let _metrics = metrics.lock().unwrap();
+                if cancelled {
+                    cancel.cancel();
+                }
+                let mut resume = pause.resume();
+                let mut cx = Context::from_waker(Waker::noop());
+                assert!(resume.as_mut().poll(&mut cx).is_pending());
+                let deadline = OperationBudget::new(budget());
+                let _owner =
+                    FileFence::acquire(&owner, true, || deadline.check(CommitEffect::NotCommitted))
+                        .unwrap();
+                assert!(resume.as_mut().poll(&mut cx).is_pending());
+                resume
+            })
+            .await
+            .unwrap();
+            if cancelled {
+                assert!(matches!(resume.await, Err(PortError::Cancelled(_))));
+            } else {
+                resume.await.unwrap();
+            }
+            assert_eq!(participant.admission.available_permits(), 1);
+            assert_eq!(incomplete(&data), 0);
+            prepared.abort().await.unwrap();
+            hold.release().await.unwrap();
+        }
+        drop(participant);
+        fixture.close().await;
+        if pg {
+            fs::remove_dir_all(data.root()).unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn temporary_spool_outlives_its_worker_and_is_reclaimed_by_the_last_reader() {
+    let _guard = crate::TEST_RESOURCE_LOCK.lock().await;
+    for pg in [false, true] {
+        let (fixture, participant, data) = fixture(pg, "backup_temporary_lease").await;
+        let limits = participant.default_budget();
+        let mut prepared = participant
+            .prepare(
+                context(ServicePurpose::Backup),
+                BackupId::from_bytes([61; 16]),
+                limits,
+            )
+            .await
+            .unwrap();
+        let hold = prepared.acquire_hold().await.unwrap();
+        let mut pause = prepared.pause_writes().await.unwrap();
+        let mut snapshot = pause.open_cut().await.unwrap();
+        pause.resume().await.unwrap();
+        let spool = snapshot
+            .spool(limits, Cancellation::default())
+            .await
+            .unwrap();
+        snapshot.close().await.unwrap();
+        hold.release().await.unwrap();
+        idle(&participant).await;
+        let reader = spool.clone();
+        let path = spool.path().to_owned();
+        let debug = format!("{spool:?}");
+        assert!(
+            !debug.contains(&path.to_string_lossy().into_owned()),
+            "TemporaryBackupSpool Debug must not leak raw host paths: {debug}"
+        );
+        spool.close().await.unwrap();
+
+        let next = participant
+            .prepare(
+                context(ServicePurpose::Backup),
+                BackupId::from_bytes([62; 16]),
+                limits,
+            )
+            .await
+            .unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().len(), reader.receipt().bytes);
+        next.abort().await.unwrap();
+        let resume = artifacts::stall_spool_cleanup();
+        let mut closing = Box::pin(reader.close());
+        assert!(futures_util::poll!(&mut closing).is_pending());
+        assert!(path.exists());
+        resume.await;
+        closing.await.unwrap();
+        assert!(!path.exists());
+        assert_eq!(incomplete(&data), 0);
+        drop(participant);
+        fixture.close().await;
+        if pg {
+            fs::remove_dir_all(data.root()).unwrap();
+        }
+    }
+}
+
 async fn exercise(pg: bool) {
     let (mut fixture, participant, data) = fixture(
         pg,
@@ -128,27 +248,22 @@ async fn exercise(pg: bool) {
             .await,
         "after"
     );
-    let receipt = snapshot
+    let spool = snapshot
         .spool(limits, Cancellation::default())
         .await
         .unwrap();
     snapshot.close().await.unwrap();
     hold.release().await.unwrap();
     idle(&participant).await;
+    let receipt = spool.receipt().clone();
     assert!(receipt.bytes > 0);
-    assert_eq!(incomplete(&data), 0);
-    let (saved, file) = participant
-        .open_artifact(context(ServicePurpose::Backup), receipt.artifact.clone())
-        .await
-        .unwrap();
-    assert_eq!(saved.digest, receipt.digest);
     // Neither raw key bytes nor key-file encodings belong to a database backup.
-    let bytes = fs::read(
-        data.staging()
-            .join("control")
-            .join(format!("{}.data", receipt.artifact)),
-    )
-    .unwrap();
+    let bytes = fs::read(spool.path()).unwrap();
+    assert_eq!(bytes.len() as u64, receipt.bytes);
+    assert_eq!(
+        ContentDigest::from_bytes(*blake3::hash(&bytes).as_bytes()),
+        receipt.digest
+    );
     let key: Vec<u8> = (0..32).collect();
     assert!(!bytes.windows(key.len()).any(|window| window == key));
     assert!(!bytes.windows(64).any(
@@ -157,11 +272,8 @@ async fn exercise(pg: bool) {
     match receipt.kind {
         BackupArtifactKind::SqliteSnapshotV1 => {
             assert!(!pg);
-            drop(file);
             let connection = rusqlite::Connection::open_with_flags(
-                data.staging()
-                    .join("control")
-                    .join(format!("{}.data", receipt.artifact)),
+                spool.path(),
                 rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
             )
             .unwrap();
@@ -180,6 +292,7 @@ async fn exercise(pg: bool) {
         }
         BackupArtifactKind::PostgresSpoolV1 => {
             assert!(pg);
+            let file = fs::File::open(spool.path()).unwrap();
             let mut reader = SpoolReader::open(file).unwrap();
             let mut users = 0;
             while let Some(record) = reader.next_record().unwrap() {
@@ -192,8 +305,8 @@ async fn exercise(pg: bool) {
             assert!(reader.next_record().unwrap().is_none());
         }
     }
-    // Abandoned phases clean themselves without removing completed artifacts or
-    // unrelated files in the staging directory.
+    // Abandoned phases clean themselves without removing a live temporary spool
+    // or unrelated files in the staging directory.
     fs::write(data.staging().join("control/unrelated.txt"), b"keep").unwrap();
     for phase in 0..3 {
         let mut prepared = participant
@@ -220,18 +333,15 @@ async fn exercise(pg: bool) {
         }
         hold.release().await.unwrap();
         idle(&participant).await;
-        assert_eq!(incomplete(&data), 0);
+        assert!(spool.path().exists());
         update(fixture.store.clone(), "live").await;
     }
     assert_eq!(
         fs::read(data.staging().join("control/unrelated.txt")).unwrap(),
         b"keep"
     );
-    participant
-        .open_artifact(context(ServicePurpose::Backup), receipt.artifact.clone())
-        .await
-        .unwrap();
-    // A crash leaves a durable pending marker; recovery removes only its files.
+    // A crash leaves a durable pending marker; recovery removes only its files
+    // and never collides with a live temporary spool.
     let abandoned = ArtifactId::from_bytes([88; 16]);
     {
         let mut owner = artifacts::Artifacts::open(&data, || Ok(())).unwrap();
@@ -245,7 +355,10 @@ async fn exercise(pg: bool) {
             .begin(&abandoned, &BackupId::from_bytes([88; 16]))
             .unwrap();
     }
-    assert_eq!(incomplete(&data), 2);
+    assert_eq!(incomplete(&data), 4);
+    let spool_path = spool.path().to_owned();
+    spool.close().await.unwrap();
+    assert!(!spool_path.exists());
     // A tiny spool budget aborts the complete operation and releases the cut.
     let mut prepared = participant
         .prepare(
@@ -271,10 +384,6 @@ async fn exercise(pg: bool) {
     hold.release().await.unwrap();
     idle(&participant).await;
     assert_eq!(incomplete(&data), 0);
-    participant
-        .open_artifact(context(ServicePurpose::Backup), receipt.artifact.clone())
-        .await
-        .unwrap();
     // Backend-specific retention metrics are never silently substituted.
     let mut mismatch = limits;
     mismatch.retention = if pg {
@@ -355,6 +464,7 @@ async fn reject_unfinished_cut(mut prepared: Box<dyn PreparedBackup>, data: &Dat
             if error.effect() == CommitEffect::NotCommitted
                 && matches!(error.retry(), RetryAdvice::After(delay) if !delay.is_zero())
     ));
+    assert!(matches!(pause.resume().await, Err(PortError::Cancelled(_))));
     hold.release().await.unwrap();
     assert_eq!(incomplete(data), 0);
 }
@@ -454,13 +564,14 @@ async fn unfinished_space_operations(pg: bool) {
     let mut pause = prepared.pause_writes().await.unwrap();
     let mut snapshot = pause.open_cut().await.unwrap();
     pause.resume().await.unwrap();
-    let receipt = snapshot
+    let spool = snapshot
         .spool(limits, Cancellation::default())
         .await
         .unwrap();
     snapshot.close().await.unwrap();
     hold.release().await.unwrap();
-    assert!(receipt.bytes > 0);
+    assert!(spool.receipt().bytes > 0);
+    spool.close().await.unwrap();
     assert_eq!(incomplete(&data), 0);
     drop(recovered);
     drop(participant);
@@ -479,6 +590,48 @@ async fn sqlite_backup_retries_unfinished_space_operations() {
 async fn postgres_backup_retries_unfinished_space_operations() {
     let _guard = crate::TEST_RESOURCE_LOCK.lock().await;
     unfinished_space_operations(true).await;
+}
+
+async fn rejected_pin_before_cleanup(
+    participant: &ControlBackup,
+    mut pause: Box<dyn PausedBackup>,
+    caller: Cancellation,
+) {
+    // Keep the worker in cleanup after it releases the writer fences and
+    // before it returns the backup permit or acknowledges shutdown.
+    let metrics = participant.metrics.clone();
+    let (locked, ready) = tokio::sync::oneshot::channel();
+    let (release, wait) = tokio::sync::oneshot::channel();
+    let blocker = tokio::task::spawn_blocking(move || {
+        let _metrics = metrics.lock().unwrap();
+        locked.send(()).unwrap();
+        let _ = wait.blocking_recv();
+    });
+    ready.await.unwrap();
+    let mut writer = Box::pin(update(participant.store.clone(), "during-cleanup"));
+    assert!(futures_util::poll!(&mut writer).is_pending());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        assert!(matches!(
+            pause.open_cut().await,
+            Err(PortError::Unavailable(_))
+        ));
+        assert!(pause.open_cut().await.is_err());
+    })
+    .await
+    .expect("pin rejection must precede cleanup acknowledgement");
+    let mut resume = pause.resume();
+    assert!(futures_util::poll!(&mut resume).is_pending());
+    tokio::time::timeout(Duration::from_secs(5), writer)
+        .await
+        .expect("cleanup must not block writers");
+    assert!(futures_util::poll!(&mut resume).is_pending());
+    assert_eq!(participant.admission.available_permits(), 0);
+    assert!(!caller.is_cancelled());
+    release.send(()).unwrap();
+    blocker.await.unwrap();
+    assert!(matches!(resume.await, Err(PortError::Cancelled(_))));
+    assert_eq!(participant.admission.available_permits(), 1);
+    assert!(!caller.is_cancelled());
 }
 
 async fn faults(pg: bool) {
@@ -591,8 +744,7 @@ async fn faults(pg: bool) {
         assert_eq!(fixture.observer.count("SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND state='idle in transaction'").await, 0);
     }
 
-    // A completed spool left unread in the reply channel is still owned by the
-    // participant. Dropping that pending future must remove even its ready marker.
+    // Dropping an unread spool reply queues cleanup without waiting for it.
     let mut prepared = participant
         .prepare(
             context(ServicePurpose::Backup),
@@ -608,15 +760,19 @@ async fn faults(pg: bool) {
     let mut spool = snapshot.spool(limits, Cancellation::default());
     assert!(futures_util::poll!(&mut spool).is_pending());
     let until = Instant::now() + Duration::from_secs(5);
-    while !fs::read_dir(data.staging().join("control"))
-        .unwrap()
-        .filter_map(Result::ok)
-        .any(|entry| entry.file_name().to_string_lossy().ends_with(".ready"))
-    {
-        assert!(Instant::now() < until, "worker did not offer stable spool");
+    while participant.admission.available_permits() == 0 {
+        assert!(
+            Instant::now() < until,
+            "worker did not finish temporary spool"
+        );
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
+    let resume = artifacts::stall_spool_cleanup();
     drop(spool);
+    // Recovery must not claim the files while the close worker is still busy.
+    drop(artifacts::Artifacts::open(&data, || Ok(())).unwrap());
+    assert_eq!(incomplete(&data), 2);
+    resume.await;
     snapshot.close().await.unwrap();
     drop(prepared);
     hold.release().await.unwrap();
@@ -688,7 +844,7 @@ async fn faults(pg: bool) {
         fixture.observer.execute("COMMIT").await;
         let mut snapshot = pin.await.unwrap();
         pause.resume().await.unwrap();
-        let receipt = snapshot
+        let spool = snapshot
             .spool(limits, Cancellation::default())
             .await
             .unwrap();
@@ -696,9 +852,7 @@ async fn faults(pg: bool) {
         drop(prepared);
         hold.release().await.unwrap();
         let db = rusqlite::Connection::open_with_flags(
-            data.staging()
-                .join("control")
-                .join(format!("{}.data", receipt.artifact)),
+            spool.path(),
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
         )
         .unwrap();
@@ -712,15 +866,14 @@ async fn faults(pg: bool) {
             "native-committed"
         );
         drop(db);
+        spool.close().await.unwrap();
     }
 
     // A keyring change between preparation and pin invalidates the witness.
+    let ctx = context(ServicePurpose::Backup);
+    let caller = ctx.budget.cancellation.clone();
     let mut prepared = participant
-        .prepare(
-            context(ServicePurpose::Backup),
-            BackupId::from_bytes([42; 16]),
-            limits,
-        )
+        .prepare(ctx, BackupId::from_bytes([42; 16]), limits)
         .await
         .unwrap();
     let hold = prepared.acquire_hold().await.unwrap();
@@ -736,12 +889,17 @@ async fn faults(pg: bool) {
     )
     .unwrap();
     tx.commit().await.unwrap();
-    let mut pause = prepared.pause_writes().await.unwrap();
-    assert!(pause.open_cut().await.is_err());
-    drop(pause);
-    drop(prepared);
+    let pause = prepared.pause_writes().await.unwrap();
+    rejected_pin_before_cleanup(&participant, pause, caller).await;
+    assert_eq!(
+        fixture
+            .observer
+            .text("SELECT display_name FROM users WHERE username='backup'")
+            .await,
+        "during-cleanup"
+    );
+    prepared.abort().await.unwrap();
     hold.release().await.unwrap();
-    idle(&participant).await;
     assert_eq!(incomplete(&data), 0);
     update(fixture.store.clone(), "witness-cleaned").await;
     drop(participant);
@@ -759,6 +917,142 @@ async fn sqlite_backup_cancellation_retention_and_witness() {
 async fn postgres_backup_cancellation_retention_and_witness() {
     let _guard = crate::TEST_RESOURCE_LOCK.lock().await;
     faults(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn postgres_stalled_snapshot_reports_the_retention_limit_after_cleanup() {
+    let _guard = crate::TEST_RESOURCE_LOCK.lock().await;
+    let (mut fixture, participant, data) = fixture(true, "backup_retention").await;
+    let mut limits = participant.default_budget();
+    let mut prepared = participant
+        .prepare(
+            context(ServicePurpose::Backup),
+            BackupId::from_bytes([52; 16]),
+            limits,
+        )
+        .await
+        .unwrap();
+    let hold = prepared.acquire_hold().await.unwrap();
+    let mut pause = prepared.pause_writes().await.unwrap();
+    let mut snapshot = pause.open_cut().await.unwrap();
+    pause.resume().await.unwrap();
+
+    // Keep the read pending past the retention limit, but let ROLLBACK
+    // complete within its independent grace period.
+    fixture.observer.execute("BEGIN").await;
+    fixture
+        .observer
+        .execute("LOCK TABLE users IN ACCESS EXCLUSIVE MODE")
+        .await;
+    limits.retention = BackupRetentionBudget::PostgresSnapshot {
+        max_age: Duration::from_millis(300),
+    };
+    let (result, ()) = tokio::join!(snapshot.spool(limits, Cancellation::default()), async {
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        fixture.observer.execute("ROLLBACK").await;
+    });
+    let error = result.unwrap_err();
+    assert_eq!(error, invalid(ValidationReason::BudgetExceeded));
+    snapshot.close().await.unwrap();
+    hold.release().await.unwrap();
+    drop(prepared);
+    idle(&participant).await;
+    assert_eq!(incomplete(&data), 0);
+    drop(participant);
+    fixture.close().await;
+    fs::remove_dir_all(data.root()).unwrap();
+}
+
+#[tokio::test]
+async fn postgres_late_rollback_failure_survives_the_final_cleanup_ack() {
+    let _guard = crate::TEST_RESOURCE_LOCK.lock().await;
+    let (fixture, mut participant, data) = fixture(true, "backup_rollback_ack").await;
+    participant.fail_late_rollback = true;
+    let limits = participant.default_budget();
+    let mut prepared = participant
+        .prepare(
+            context(ServicePurpose::Backup),
+            BackupId::from_bytes([57; 16]),
+            limits,
+        )
+        .await
+        .unwrap();
+    let hold = prepared.acquire_hold().await.unwrap();
+    let mut pause = prepared.pause_writes().await.unwrap();
+    let mut snapshot = pause.open_cut().await.unwrap();
+    pause.resume().await.unwrap();
+    let error = snapshot
+        .spool(limits, Cancellation::default())
+        .await
+        .unwrap_err();
+    assert!(
+        participant.late_rollback_injected.load(Ordering::SeqCst),
+        "injection must trigger only after copy and sync reach close_source"
+    );
+    assert_eq!(error, failure());
+    assert_eq!(snapshot.close().await, Err(error));
+    hold.release().await.unwrap();
+    drop(prepared);
+    idle(&participant).await;
+    assert_eq!(incomplete(&data), 0);
+    drop(participant);
+    fixture.close().await;
+    fs::remove_dir_all(data.root()).unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn sqlite_pin_wal_budget_exceeded_survives_worker_exit() {
+    let _guard = crate::TEST_RESOURCE_LOCK.lock().await;
+    let (fixture, participant, data) = fixture(false, "backup_pin_wal_budget").await;
+    let mut limits = participant.default_budget();
+    limits.retention = BackupRetentionBudget::SqliteWal {
+        max_pinned_bytes: 1,
+    };
+    let mut prepared = participant
+        .prepare(
+            context(ServicePurpose::Backup),
+            BackupId::from_bytes([58; 16]),
+            limits,
+        )
+        .await
+        .unwrap();
+    let hold = prepared.acquire_hold().await.unwrap();
+    // Grow the WAL past max_pinned_bytes between prepare() and pause_writes().
+    update(fixture.store.clone(), "wal-over-limit").await;
+    let mut pause = prepared.pause_writes().await.unwrap();
+    let snapshot = pause.open_cut().await.unwrap();
+    let resume_err = pause.resume().await.unwrap_err();
+    assert_eq!(resume_err, invalid(ValidationReason::BudgetExceeded));
+    snapshot.close().await.unwrap();
+    hold.release().await.unwrap();
+    drop(prepared);
+    idle(&participant).await;
+    assert_eq!(incomplete(&data), 0);
+    // Subsequent backup with normal budget succeeds, confirming participant availability.
+    let normal = participant.default_budget();
+    let mut next = participant
+        .prepare(
+            context(ServicePurpose::Backup),
+            BackupId::from_bytes([59; 16]),
+            normal,
+        )
+        .await
+        .unwrap();
+    let next_hold = next.acquire_hold().await.unwrap();
+    let mut next_pause = next.pause_writes().await.unwrap();
+    let mut next_snap = next_pause.open_cut().await.unwrap();
+    next_pause.resume().await.unwrap();
+    let spool = next_snap
+        .spool(normal, Cancellation::default())
+        .await
+        .unwrap();
+    spool.close().await.unwrap();
+    next_snap.close().await.unwrap();
+    next_hold.release().await.unwrap();
+    drop(next);
+    idle(&participant).await;
+    drop(participant);
+    fixture.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -871,7 +1165,7 @@ async fn sqlite_backup_fences_another_process_and_keeps_its_cut() {
         .unwrap();
     assert!(status.success());
     assert!(data.root().join("child-committed").exists());
-    let receipt = snapshot
+    let spool = snapshot
         .spool(limits, Cancellation::default())
         .await
         .unwrap();
@@ -879,9 +1173,7 @@ async fn sqlite_backup_fences_another_process_and_keeps_its_cut() {
     drop(prepared);
     hold.release().await.unwrap();
     let db = rusqlite::Connection::open_with_flags(
-        data.staging()
-            .join("control")
-            .join(format!("{}.data", receipt.artifact)),
+        spool.path(),
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
     )
     .unwrap();
@@ -895,6 +1187,7 @@ async fn sqlite_backup_fences_another_process_and_keeps_its_cut() {
         "before"
     );
     drop(db);
+    spool.close().await.unwrap();
     drop(participant);
     fixture.close().await;
 }
@@ -942,6 +1235,90 @@ async fn postgres_prepare_observes_cancellation_before_worker_launch() {
         "prepare ignored cancellation until the blocked installation read completed"
     );
     assert!(cancelled, "prepare must preserve the cancellation outcome");
+}
+
+#[test]
+fn postgres_snapshot_age_is_checked_at_rollback_without_the_watchdog() {
+    let limits = BackupBudget {
+        deadline: Duration::from_secs(30),
+        retention: BackupRetentionBudget::PostgresSnapshot {
+            max_age: Duration::from_millis(5),
+        },
+        max_spool_bytes: 1024,
+    };
+    let session = session::Session::new(budget(), limits, None);
+    session.check().unwrap();
+    session.mark_pinned().unwrap();
+    // Model a delayed ROLLBACK reply with no progress from the watchdog.
+    std::thread::sleep(Duration::from_millis(10));
+    session.unpin();
+    session.finish_tracking().unwrap();
+    assert_eq!(
+        session.check(),
+        Err(invalid(ValidationReason::BudgetExceeded))
+    );
+    assert_eq!(session.check_async_caller(), session.check());
+}
+
+#[tokio::test]
+async fn sqlite_integrity_scan_interrupts_with_the_original_budget_error() {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+    let _guard = crate::TEST_RESOURCE_LOCK.lock().await;
+    let (fixture, participant, data) = fixture(false, "backup_integrity").await;
+    let mut limits = participant.default_budget();
+    limits.retention = BackupRetentionBudget::SqliteWal {
+        max_pinned_bytes: 1,
+    };
+    let copy = rusqlite::Connection::open_in_memory().unwrap();
+    copy.execute_batch(
+        "CREATE TABLE items(id INTEGER NOT NULL UNIQUE);
+         WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<4096)
+         INSERT INTO items SELECT n FROM seq;",
+    )
+    .unwrap();
+
+    // Grow the observed WAL during PRAGMA preparation, after the last preflight.
+    // No background task runs here. Only the SQLite callback can record the failure.
+    let wal = data.root().join("verification-wal");
+    let file = fs::File::create(&wal).unwrap();
+    let session = session::Session::new(budget(), limits, Some(wal.clone()));
+    session.mark_pinned().unwrap();
+    session.check().unwrap();
+    copy.authorizer(Some(move |ctx: AuthContext<'_>| {
+        if let AuthAction::Pragma {
+            pragma_name: "integrity_check",
+            ..
+        } = ctx.action
+        {
+            file.set_len(2).unwrap();
+        }
+        Authorization::Allow
+    }))
+    .unwrap();
+    let error = sqlite::verify_destination(&copy, &session).unwrap_err();
+    assert_eq!(error, invalid(ValidationReason::BudgetExceeded));
+    session.unpin();
+    assert_eq!(session.check(), Err(error));
+
+    let cancelled = session::Session::new(budget(), limits, Some(wal.clone()));
+    let token = Cancellation::default();
+    cancelled.spool_budget(limits, token.clone()).unwrap();
+    token.cancel();
+    assert!(matches!(
+        sqlite::verify_destination(&copy, &cancelled),
+        Err(PortError::Cancelled(_))
+    ));
+    let mut expired = budget();
+    expired.remaining = Duration::ZERO;
+    let expired = session::Session::new(expired, limits, Some(wal));
+    assert!(matches!(
+        sqlite::verify_destination(&copy, &expired),
+        Err(PortError::DeadlineExceeded(_))
+    ));
+    drop(copy);
+    drop(participant);
+    fixture.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -992,4 +1369,156 @@ async fn sqlite_pinned_cut_close_survives_concurrent_interrupts() {
 
     drop(participant);
     fixture.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn postgres_failed_pin_releases_write_barriers_before_source_close() {
+    let _guard = crate::TEST_RESOURCE_LOCK.lock().await;
+    let (mut fixture, participant, data) = fixture(true, "backup_pin_barrier").await;
+    let ctx = context(ServicePurpose::Backup);
+    let cancellation = ctx.budget.cancellation.clone();
+    let mut prepared = participant
+        .prepare(
+            ctx,
+            BackupId::from_bytes([53; 16]),
+            participant.default_budget(),
+        )
+        .await
+        .unwrap();
+    let hold = prepared.acquire_hold().await.unwrap();
+    let mut pause = prepared.pause_writes().await.unwrap();
+
+    // Block only the keyring catalog read so independent Control table writes
+    // remain unblocked once backup write barriers are released.
+    fixture.observer.execute("BEGIN").await;
+    fixture
+        .observer
+        .execute("LOCK TABLE secret_keyring IN ACCESS EXCLUSIVE MODE")
+        .await;
+    let pin = tokio::spawn(async move {
+        let outcome = pause.open_cut().await;
+        (pause, outcome)
+    });
+    let until = Instant::now() + Duration::from_secs(2);
+    let Backend::Postgres { pool, .. } = &fixture.store.backend else {
+        unreachable!()
+    };
+    while sqlx::query_scalar::<_, i64>(
+        "SELECT count(*) FROM pg_stat_activity
+         WHERE datname=current_database() AND wait_event_type='Lock'
+           AND query LIKE '%secret_keyring%'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap()
+        == 0
+    {
+        assert!(Instant::now() < until, "pin did not reach secret_keyring");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+
+    cancellation.cancel();
+    let (pause, pin_outcome) = pin.await.unwrap();
+    assert!(matches!(pin_outcome, Err(PortError::Cancelled(_))));
+
+    // While secret_keyring is still locked and source rollback cannot finish,
+    // an ordinary Control write to users must succeed immediately.
+    let write_ok = tokio::time::timeout(
+        Duration::from_secs(1),
+        update(fixture.store.clone(), "after-pin-cancel"),
+    )
+    .await;
+    let still_closing = participant.admission.available_permits() == 0;
+    fixture.observer.execute("ROLLBACK").await;
+    write_ok.expect("write barriers stayed held while waiting for failed PG pin source close");
+    assert!(
+        still_closing,
+        "source cleanup should still be unwinding until the catalog lock releases"
+    );
+    drop(pause);
+    hold.release().await.unwrap();
+    idle(&participant).await;
+    assert_eq!(
+        fixture
+            .observer
+            .text("SELECT display_name FROM users WHERE username='backup'")
+            .await,
+        "after-pin-cancel"
+    );
+    drop(participant);
+    fixture.close().await;
+    fs::remove_dir_all(data.root()).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn postgres_cancelled_busy_pause_drops_lock_socket_immediately() {
+    let _guard = crate::TEST_RESOURCE_LOCK.lock().await;
+    let (mut fixture, participant, data) = fixture(true, "backup_busy_pause_cancel").await;
+    let ctx = context(ServicePurpose::Backup);
+    let cancellation = ctx.budget.cancellation.clone();
+    let mut prepared = participant
+        .prepare(
+            ctx,
+            BackupId::from_bytes([54; 16]),
+            participant.default_budget(),
+        )
+        .await
+        .unwrap();
+    let hold = prepared.acquire_hold().await.unwrap();
+
+    // Hold the cross-pod backup lock from another PG session so LOCK_SQL blocks.
+    let crate::test_support::Observer::Postgres(observer) = &mut fixture.observer else {
+        unreachable!()
+    };
+    sqlx::query("SELECT pg_advisory_lock($1)")
+        .bind(crate::store::BACKUP_LOCK)
+        .execute(&mut *observer)
+        .await
+        .unwrap();
+    let mut pause = tokio::spawn(async move {
+        let outcome = prepared.pause_writes().await;
+        (prepared, outcome.map(|_| ()))
+    });
+    let until = Instant::now() + Duration::from_secs(2);
+    let Backend::Postgres { pool, .. } = &fixture.store.backend else {
+        unreachable!()
+    };
+    while sqlx::query_scalar::<_, i64>(
+        "SELECT count(*) FROM pg_stat_activity
+         WHERE datname=current_database() AND wait_event_type='Lock'
+           AND query LIKE '%pg_advisory_lock%'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap()
+        == 0
+    {
+        assert!(Instant::now() < until, "pause did not reach BACKUP_LOCK");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+
+    let started = Instant::now();
+    cancellation.cancel();
+    let (prepared, pause_outcome) = tokio::time::timeout(Duration::from_secs(2), &mut pause)
+        .await
+        .expect("cancelled busy pause waited for CLEANUP_GRACE")
+        .unwrap();
+    assert!(matches!(pause_outcome, Err(PortError::Cancelled(_))));
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "busy pause cleanup should drop dirty lock socket instead of waiting 5s: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(participant.admission.available_permits(), 1);
+    drop(prepared);
+    hold.release().await.unwrap();
+    sqlx::query("SELECT pg_advisory_unlock($1)")
+        .bind(crate::store::BACKUP_LOCK)
+        .execute(&mut *observer)
+        .await
+        .unwrap();
+    update(fixture.store.clone(), "after-busy-pause-cancel").await;
+    drop(participant);
+    fixture.close().await;
+    fs::remove_dir_all(data.root()).unwrap();
 }

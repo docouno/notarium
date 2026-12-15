@@ -19,7 +19,6 @@ use notarium_core::{
     },
     model::{HistoryScope, Lifecycle, NoteRef},
     ports::{CallBudget, GetNote, NoteSnapshot, SpaceContext},
-    query::{FieldObservation, FieldSchema, FieldValue},
     receipt::CausalBasis,
 };
 use rusqlite::{OptionalExtension, params};
@@ -29,13 +28,15 @@ use crate::{
     CanonicalStore, SpaceRecord,
     blobs::FastLocalBlobReadPlan,
     codec::{
-        MAX_MSGPACK_DECODE_BYTES, RevisionMetadataEnvelope, RevisionMetadataPayload,
-        cancelled_not_committed, deadline_not_committed, decode_msgpack_bounded,
-        decode_timestamp_parts, doc_class_from_db, evaluate_fields_with_schema, i64_to_space_seq,
+        RevisionMetadataEnvelope, RevisionMetadataPayload, cancelled_not_committed,
+        deadline_not_committed, decode_timestamp_parts, doc_class_from_db, i64_to_space_seq,
         internal_not_committed, lifecycle_from_db, unavailable_retryable,
     },
     dialect::sqlite::open_rusqlite_readonly_connection,
-    domain::common::{CurrentSpaceSchema, FolderAncestryFacts, MAX_FOLDER_DEPTH, NoteHeadRow},
+    domain::{
+        common::{FolderAncestryFacts, MAX_FOLDER_DEPTH, NoteHeadRow, SpaceSchemaRow},
+        notes::NoteFieldsRead,
+    },
     runtime::{FolderHeadRow, SqlDriverState},
     wal::{SqliteWalCoordinator, read_cancelled},
 };
@@ -643,24 +644,15 @@ pub(crate) async fn get_note_sqlite_local_fast(
                         .then_some(nm.parent_folder_id);
                     let effective_lc = live_effective_lc;
 
-                    let fields: BTreeMap<String, FieldObservation<FieldValue>> =
-                        if live_head.doc_class == DocClass::EncryptedNote {
-                            BTreeMap::new()
-                        } else {
-                            let cur_schema =
-                                load_current_space_schema_rusqlite(conn, &scope.space_id)?;
-                            if cur_schema.as_ref().map(|s| &s.schema_revision)
-                                == nm.schema_revision.as_ref()
-                            {
-                                nm.evaluated_fields
-                            } else {
-                                evaluate_fields_with_schema(
-                                    nm.raw_fields.as_ref(),
-                                    nm.diagnostics.first(),
-                                    cur_schema.as_ref().map(|s| &s.fields),
-                                )
-                            }
-                        };
+                    let fields = if live_head.doc_class == DocClass::EncryptedNote {
+                        NoteFieldsRead::Stored(BTreeMap::new())
+                    } else {
+                        NoteFieldsRead::Live {
+                            schema: load_current_space_schema_rusqlite(conn, &scope.space_id)?,
+                            raw: nm.raw_fields,
+                            cached: Some((nm.schema_revision, nm.evaluated_fields)),
+                        }
+                    };
 
                     let (raw_size, pub_id) =
                         load_active_blob_meta_rusqlite(conn, &scope.space_id, digest)?;
@@ -702,6 +694,10 @@ pub(crate) async fn get_note_sqlite_local_fast(
                     provenance,
                     fast_local_read,
                 )) => {
+                    let fields = match fields.evaluate(diagnostics.first()) {
+                        Ok(fields) => fields,
+                        Err(err) => return Ok((Err(err), boundary)),
+                    };
                     let (eager_raw, deferred) = if byte_size <= 64 * 1024 {
                         let pub_id = fast_local_read.publication_id().to_owned();
                         match fast_local_read.read_verified_or_not_found() {
@@ -1391,7 +1387,7 @@ fn load_active_blob_meta_rusqlite(
 fn load_current_space_schema_rusqlite(
     conn: &rusqlite::Connection,
     space_id: &SpaceId,
-) -> Result<Option<CurrentSpaceSchema>, PortError> {
+) -> Result<Option<SpaceSchemaRow>, PortError> {
     let mut stmt = conn
         .prepare_cached(
             "SELECT schema_rev_id, schema_note_id, descriptor_msgpack, descriptor_fingerprint
@@ -1401,35 +1397,14 @@ fn load_current_space_schema_rusqlite(
         )
         .map_err(|err| internal_not_committed("sqlite_load_space_schema", err.to_string()))?;
 
-    let raw_opt = stmt
-        .query_row(params![space_id.as_str()], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, Vec<u8>>(2)?,
-                r.get::<_, Vec<u8>>(3)?,
-            ))
-        })
-        .optional()
-        .map_err(|err| map_interrupt_or_internal(err, "sqlite_load_space_schema"))?;
-
-    let Some((rev_raw, note_raw, msgpack, fp_bytes)) = raw_opt else {
-        return Ok(None);
-    };
-    let schema_revision = RevisionId::parse(&rev_raw)
-        .map_err(|_| internal_not_committed("corrupt_schema_rev", "invalid schema_rev_id"))?;
-    let schema_note_id = NoteId::parse(&note_raw)
-        .map_err(|_| internal_not_committed("corrupt_schema_note", "invalid schema_note_id"))?;
-    let arr: [u8; 32] = fp_bytes.try_into().map_err(|_| {
-        internal_not_committed("corrupt_schema_fp", "descriptor_fingerprint != 32B")
-    })?;
-    let fields: BTreeMap<String, FieldSchema> =
-        decode_msgpack_bounded(&msgpack, MAX_MSGPACK_DECODE_BYTES)?;
-
-    Ok(Some(CurrentSpaceSchema {
-        schema_revision,
-        schema_note_id,
-        descriptor_fingerprint: ContentDigest::from_bytes(arr),
-        fields,
-    }))
+    stmt.query_row(params![space_id.as_str()], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, Vec<u8>>(2)?,
+            r.get::<_, Vec<u8>>(3)?,
+        ))
+    })
+    .optional()
+    .map_err(|err| map_interrupt_or_internal(err, "sqlite_load_space_schema"))
 }

@@ -42,6 +42,262 @@ async fn account_context(
         budget(),
     )
 }
+
+#[tokio::test]
+async fn postgres_archive_effect_rechecks_both_sessions_before_notify_arrives() {
+    let _serial = AUTH_TEST_LOCK.lock().await;
+    let mut fixture = Fixture::new(true, "archive_revocation").await;
+    let worker = fixture.service(AuthenticationMode::Password).await.unwrap();
+    let bootstrap = worker
+        .bootstrap(
+            empty(),
+            budget(),
+            BootstrapAccount {
+                username: "operator".into(),
+                email: None,
+                display_name: "Operator".into(),
+                password: Some(secret("initial password")),
+            },
+        )
+        .await
+        .unwrap();
+    let owner = bootstrap.session.unwrap();
+    let reader = worker
+        .login(
+            budget(),
+            PasswordLogin {
+                identifier: "operator".into(),
+                password: secret("initial password"),
+            },
+        )
+        .await
+        .unwrap();
+    let personal = bootstrap.account.personal_space.unwrap();
+    let history = fixture.catalog.entries.lock().unwrap()[&personal]
+        .2
+        .history
+        .clone();
+    let origin = account_context(&worker, owner.token.expose()).await;
+    let caller = account_context(&worker, reader.token.expose()).await;
+    let origin = JobDelegation::capture(origin.auth(), &history).unwrap();
+    let caller = JobDelegation::capture(caller.auth(), &history).unwrap();
+    let RegisteredArchiveReaders {
+        lease: read_lease, ..
+    } = worker
+        .register_archive_readers(budget(), &caller, &origin)
+        .await
+        .unwrap();
+    let (_, job_lease) = worker
+        .register_archive_job(budget(), &origin)
+        .await
+        .unwrap();
+    let (_, unaffected) = worker
+        .register_archive_job(budget(), &caller)
+        .await
+        .unwrap();
+    read_lease.revalidate_archive().await.unwrap();
+    job_lease.revalidate_archive().await.unwrap();
+
+    // Another pod commits logout. The worker's registry has no PG listener.
+    fixture.revoker = Default::default();
+    let other = fixture.service(AuthenticationMode::Password).await.unwrap();
+    other
+        .logout(evidence(AuthEvidenceKind::Session, owner.token.expose()))
+        .await
+        .unwrap();
+    for lease in [read_lease, job_lease.into()] {
+        lease.check().expect("local revocation has not arrived");
+        denied(lease.revalidate_archive().await);
+    }
+    unaffected.revalidate_archive().await.unwrap();
+    fixture
+        .observer
+        .execute("UPDATE space_admission SET admission_epoch=admission_epoch+1")
+        .await;
+    denied(unaffected.revalidate_archive().await);
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn postgres_archive_registration_reads_committed_under_repeatable_read_default() {
+    let _serial = AUTH_TEST_LOCK.lock().await;
+    let mut fixture = Fixture::new(true, "archive_read_committed").await;
+    let service = fixture.service(AuthenticationMode::Password).await.unwrap();
+    let bootstrap = service
+        .bootstrap(
+            empty(),
+            budget(),
+            BootstrapAccount {
+                username: "rr-operator".into(),
+                email: None,
+                display_name: "RR Operator".into(),
+                password: Some(secret("initial password")),
+            },
+        )
+        .await
+        .unwrap();
+    let session = bootstrap.session.unwrap();
+    let personal = bootstrap.account.personal_space.unwrap();
+    let history = fixture.catalog.entries.lock().unwrap()[&personal]
+        .2
+        .history
+        .clone();
+    let account = account_context(&service, session.token.expose()).await;
+    let delegation = JobDelegation::capture(account.auth(), &history).unwrap();
+    drop(service);
+
+    // Force new connections to default to REPEATABLE READ and reopen ControlStore.
+    fixture.set_postgres_default_repeatable_read().await;
+    let rr_service = fixture.service(AuthenticationMode::Password).await.unwrap();
+
+    // Block register_archive_readers on its first statement (pg_advisory_xact_lock_shared).
+    // Under bare BEGIN + REPEATABLE READ, that statement would freeze the snapshot
+    // before the concurrent session revocation commits.
+    let Observer::Postgres(observer) = &mut fixture.observer else {
+        unreachable!()
+    };
+    let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *observer)
+        .await
+        .unwrap();
+    sqlx::query("SELECT pg_advisory_lock($1)")
+        .bind(0x4e54_4354_524c_i64)
+        .execute(&mut *observer)
+        .await
+        .unwrap();
+    let reg = tokio::spawn({
+        let delegation = delegation.clone();
+        async move {
+            rr_service
+                .register_archive_readers(budget(), &delegation, &delegation)
+                .await
+        }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let blocked: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)))",
+            )
+            .bind(blocker_pid)
+            .fetch_one(&mut *observer)
+            .await
+            .unwrap();
+            if blocked {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("register_archive_readers must block on the advisory fence before revoking");
+    sqlx::query("UPDATE v1_control.sessions SET revoked_at = 1")
+        .execute(&mut *observer)
+        .await
+        .unwrap();
+    sqlx::query("SELECT pg_advisory_unlock($1)")
+        .bind(0x4e54_4354_524c_i64)
+        .execute(&mut *observer)
+        .await
+        .unwrap();
+
+    denied(reg.await.unwrap());
+    fixture.close().await;
+}
+
+async fn verify_archive_lease_caller_cancellation_classification(pg: bool) {
+    let _serial = AUTH_TEST_LOCK.lock().await;
+    let fixture = Fixture::new(
+        pg,
+        if pg {
+            "archive_caller_cancel_pg"
+        } else {
+            "archive_caller_cancel_sqlite"
+        },
+    )
+    .await;
+    let service = fixture.service(AuthenticationMode::Password).await.unwrap();
+    let bootstrap = service
+        .bootstrap(
+            empty(),
+            budget(),
+            BootstrapAccount {
+                username: "cancel-operator".into(),
+                email: None,
+                display_name: "Cancel Operator".into(),
+                password: Some(secret("initial password")),
+            },
+        )
+        .await
+        .unwrap();
+    let session = bootstrap.session.unwrap();
+    let personal = bootstrap.account.personal_space.unwrap();
+    let history = fixture.catalog.entries.lock().unwrap()[&personal]
+        .2
+        .history
+        .clone();
+    let account = account_context(&service, session.token.expose()).await;
+    let delegation = JobDelegation::capture(account.auth(), &history).unwrap();
+
+    // 1. Caller cancellation on a live, non-revoked session must report
+    // `PortError::Cancelled` (never `DomainError::AuthenticationFailed`).
+    let caller_cancel = Cancellation::default();
+    let mut caller_budget = budget();
+    caller_budget.cancellation = caller_cancel.clone();
+    let (_, caller_lease) = service
+        .register_archive_job(caller_budget, &delegation)
+        .await
+        .unwrap();
+    caller_lease.check().unwrap();
+    caller_lease.revalidate_archive().await.unwrap();
+    caller_cancel.cancel();
+    assert!(matches!(caller_lease.check(), Err(PortError::Cancelled(_))));
+    assert!(matches!(
+        caller_lease.revalidate_archive().await,
+        Err(PortError::Cancelled(_))
+    ));
+
+    // 2. Transient authority loss must preserve `PortError::Unavailable` both
+    // during outage and after `mark_authority_healthy()`.
+    let (_, outage_lease) = service
+        .register_archive_job(budget(), &delegation)
+        .await
+        .unwrap();
+    fixture.revoker.registry.mark_authority_lost();
+    assert!(matches!(
+        outage_lease.revalidate_archive().await,
+        Err(PortError::Unavailable(_))
+    ));
+    fixture.revoker.registry.mark_authority_healthy();
+    assert!(matches!(
+        outage_lease.revalidate_archive().await,
+        Err(PortError::Unavailable(_))
+    ));
+
+    // 3. Genuine revocation still surfaces `DomainError::AuthenticationFailed`
+    // consistently across both `check()` and `revalidate_archive()`.
+    let (_, revoked_lease) = service
+        .register_archive_job(budget(), &delegation)
+        .await
+        .unwrap();
+    service
+        .logout(evidence(AuthEvidenceKind::Session, session.token.expose()))
+        .await
+        .unwrap();
+    denied(revoked_lease.check());
+    denied(revoked_lease.revalidate_archive().await);
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn sqlite_archive_lease_caller_cancellation_is_not_authentication_failed() {
+    verify_archive_lease_caller_cancellation_classification(false).await;
+}
+
+#[tokio::test]
+async fn postgres_archive_lease_caller_cancellation_is_not_authentication_failed() {
+    verify_archive_lease_caller_cancellation_classification(true).await;
+}
+
 async fn lifecycle(pg: bool) {
     let _serial = AUTH_TEST_LOCK.lock().await;
     let mut fixture = Fixture::new(pg, "lifecycle").await;

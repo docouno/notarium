@@ -11,6 +11,7 @@ use std::{
 };
 
 use crate::dialect::postgres::{StorePgConnection, StorePgPool};
+use cap_fs_ext::MetadataExt;
 use notarium_core::{
     DomainError,
     auth::{Space, SpaceKind, SpaceLifecycle},
@@ -49,6 +50,24 @@ use crate::{
 // Ordinary source snapshots are bounded below 250 ms in both storage profiles.
 pub(crate) const PG_READ_SNAPSHOT_LIMIT: Duration = Duration::from_millis(240);
 
+tokio::task_local! {
+    // Scoped to import preparation, never to the writer or ZIP producer.
+    pub(crate) static IMPORT_BLOCKING: Arc<tokio::sync::Semaphore>;
+}
+
+/// Acquire under the preparation deadline and move the permit into the
+/// blocking closure. Interactive callers do not share the archive pool.
+pub(crate) async fn import_blocking_permit()
+-> Result<Option<tokio::sync::OwnedSemaphorePermit>, PortError> {
+    let Ok(pool) = IMPORT_BLOCKING.try_with(Arc::clone) else {
+        return Ok(None);
+    };
+    pool.acquire_owned()
+        .await
+        .map(Some)
+        .map_err(|err| internal_not_committed("archive_blocking_pool_closed", err.to_string()))
+}
+
 // An arbitrarily long caller budget still permits admission. Keep representable
 // instants and leave room for Tokio's millisecond timer rounding.
 pub(crate) fn deadline_after(
@@ -58,6 +77,71 @@ pub(crate) fn deadline_after(
     now.checked_add(duration)
         .filter(|at| at.checked_add(Duration::from_millis(1)).is_some())
         .unwrap_or_else(|| tokio::time::sleep(duration).deadline())
+}
+
+pub(crate) fn check_restore_remaining(
+    budget: (&notarium_core::ports::Cancellation, tokio::time::Instant),
+    op: &'static str,
+) -> Result<Duration, PortError> {
+    let (cancel, ends) = budget;
+    if cancel.is_cancelled() {
+        return Err(crate::codec::cancelled_not_committed(
+            op,
+            "restore bootstrap cancelled",
+        ));
+    }
+    let remaining = ends.saturating_duration_since(tokio::time::Instant::now());
+    if remaining.is_zero() {
+        return Err(crate::codec::deadline_not_committed(
+            op,
+            "restore bootstrap deadline exceeded",
+        ));
+    }
+    Ok(remaining)
+}
+
+pub(crate) async fn bounded_restore_step<
+    T,
+    F: std::future::Future<Output = Result<T, PortError>>,
+>(
+    restore_ctx: Option<(&notarium_core::ports::Cancellation, tokio::time::Instant)>,
+    op: &'static str,
+    effect: notarium_core::error::CommitEffect,
+    fut: F,
+) -> Result<T, PortError> {
+    let Some((cancel, ends)) = restore_ctx else {
+        return fut.await;
+    };
+    check_restore_remaining((cancel, ends), op)?;
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(crate::codec::cancelled_with_effect(
+            op,
+            "restore bootstrap cancelled",
+            effect,
+        )),
+        () = tokio::time::sleep_until(ends) => Err(crate::codec::deadline_with_effect(
+            op,
+            "restore bootstrap deadline exceeded",
+            effect,
+        )),
+        res = fut => res,
+    }
+}
+
+/// Both database clocks truncate to milliseconds. Starting before the sample
+/// round trip gives a conservative local cutoff for a subsequent synchronous effect.
+pub(crate) fn database_expiry_deadline(
+    sampled_at: tokio::time::Instant,
+    now_ms: i64,
+    expires_ms: i64,
+) -> tokio::time::Instant {
+    let millis = if expires_ms > now_ms {
+        expires_ms.abs_diff(now_ms).saturating_sub(1)
+    } else {
+        0
+    };
+    deadline_after(sampled_at, Duration::from_millis(millis))
 }
 
 fn pg_read_caller_deadline(
@@ -90,7 +174,7 @@ pub(crate) fn pg_read_error(stage: &'static str, error: sqlx::Error) -> PortErro
     {
         return deadline_not_committed(stage, "PostgreSQL read statement was canceled");
     }
-    internal_not_committed(stage, error.to_string())
+    crate::codec::sql_not_committed(stage, error)
 }
 
 async fn pg_read_cancelled(budget: Option<&CallBudget>) -> PortError {
@@ -117,9 +201,30 @@ pub(crate) struct VisibilityCommitPause {
     resume: tokio::sync::oneshot::Receiver<()>,
 }
 
+/// Opaque filesystem identity `(device, inode)` for matching a local data root
+/// against a co-located archive scratch/object directory.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub struct DirectoryIdentity {
+    dev: u64,
+    ino: u64,
+}
+
+impl DirectoryIdentity {
+    pub fn for_path(path: &std::path::Path) -> Result<Self, PortError> {
+        let meta = cap_std::fs::Dir::open_ambient_dir(path, cap_std::ambient_authority())
+            .and_then(|dir| dir.dir_metadata())
+            .map_err(|err| internal_not_committed("directory_identity", err.to_string()))?;
+        Ok(Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+        })
+    }
+}
+
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum SqlDriverState {
     Sqlite {
+        root_identity: DirectoryIdentity,
         writer: Arc<Mutex<Option<sqlx::SqliteConnection>>>,
         disclosures: disclosure::DisclosureLocks,
         fast_read_pool: crate::sqlite_fast::SqliteFastReadPool,
@@ -155,15 +260,22 @@ pub(crate) struct CanonicalInner {
     pub collab_interceptor: OnceLock<Arc<dyn notarium_core::ports::LiveCollabInterceptor>>,
     pub room_fences: Arc<crate::domain::RoomFenceTable>,
     pub job_reads: crate::peers::JobReadRegistry,
+    #[cfg(feature = "test-support")]
+    pub export_descriptor_bytes_read: std::sync::atomic::AtomicU64,
+    #[cfg(feature = "test-support")]
+    pub export_policy_bytes_read: std::sync::atomic::AtomicU64,
+    #[cfg(feature = "test-support")]
+    pub export_selection_reads: std::sync::atomic::AtomicU64,
     pub backup_shutdown: notarium_core::ports::Cancellation,
     pub backup_executor: tokio::runtime::Handle,
     pub backup_local_holds:
         std::sync::Mutex<std::collections::HashSet<notarium_core::ids::BackupId>>,
-    pub backup_spool_roots: std::sync::Mutex<Vec<std::path::PathBuf>>,
     pub backup_spool_override: std::sync::Mutex<Option<std::path::PathBuf>>,
     lease_recoveries: std::sync::Mutex<
         std::collections::HashMap<(HistoryScope, LeaseEpoch), lease::RecoveryWaiters>,
     >,
+    pub gc_retirements: Arc<tokio::sync::Semaphore>,
+    pub reused_publications: Arc<crate::blobs::ReusedPublications>,
     pub retirement_workers: crate::blobs::retirement_worker::RetirementWorkers,
     pub backup_cleanups: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
     pub backup_cleanups_closed: AtomicBool,
@@ -603,7 +715,14 @@ struct OpeningRuntime(Option<CanonicalRuntime>);
 
 impl OpeningRuntime {
     fn stop(&mut self) -> Option<tokio::task::JoinHandle<Result<(), PortError>>> {
-        self.0.take().map(CanonicalRuntime::start_shutdown)
+        self.stop_bounded(None)
+    }
+
+    fn stop_bounded(
+        &mut self,
+        bound: Option<Duration>,
+    ) -> Option<tokio::task::JoinHandle<Result<(), PortError>>> {
+        self.0.take().map(|rt| rt.start_shutdown_bounded(bound))
     }
 }
 
@@ -684,8 +803,49 @@ impl CanonicalRuntime {
         config: CanonicalConfig,
         custom_s3_transport: Option<Arc<dyn S3Transport>>,
     ) -> Result<(CanonicalStore, Self), PortError> {
+        Self::open_internal(config, custom_s3_transport, None).await
+    }
+
+    /// Open a PostgreSQL canonical runtime against an unpublished restore
+    /// target.
+    ///
+    /// Caller preconditions:
+    /// - Must hold the exclusive PostgreSQL session advisory lock
+    ///   (`CLOUD_RESTORE_LOCK`) so live writers and readers cannot open the
+    ///   target database concurrently; this skips the shared-lock readiness
+    ///   probe performed by [`Self::open`].
+    /// - Supports only [`SqlBackendConfig::Postgres`] (local SQLite configs
+    ///   fail with [`ValidationReason::ScopeMismatch`]).
+    /// - Bounds every bootstrap and recovery phase by `budget` (remaining
+    ///   wall-clock time and cancellation) and uses bounded teardown on open
+    ///   failure so the caller's restore lock is never pinned indefinitely.
+    pub async fn open_for_restore(
+        config: CanonicalConfig,
+        authority: &notarium_core::ports::ServiceAuthority,
+        budget: &CallBudget,
+    ) -> Result<(CanonicalStore, Self), PortError> {
+        authority.require(notarium_core::ports::ServicePurpose::Restore)?;
+        if !matches!(config.sql, SqlBackendConfig::Postgres { .. }) {
+            return Err(DomainError::validation(ValidationReason::ScopeMismatch).into());
+        }
+        Box::pin(Self::open_internal(config, None, Some(budget))).await
+    }
+
+    async fn open_internal(
+        config: CanonicalConfig,
+        custom_s3_transport: Option<Arc<dyn S3Transport>>,
+        restore_budget: Option<&CallBudget>,
+    ) -> Result<(CanonicalStore, Self), PortError> {
         config.validate_storage_profile()?;
         config.validate_timer_intervals()?;
+        let restore_ends =
+            restore_budget.map(|b| deadline_after(tokio::time::Instant::now(), b.remaining));
+        let restore_ctx = restore_budget
+            .zip(restore_ends)
+            .map(|(b, ends)| (&b.cancellation, ends));
+        if let Some(ctx) = restore_ctx {
+            check_restore_remaining(ctx, "restore_open")?;
+        }
         let mut locks = Vec::new();
         match (&config.sql, &config.blobs) {
             (
@@ -694,10 +854,26 @@ impl CanonicalRuntime {
                     data_root: blob_root,
                 },
             ) => {
+                // The restore marker is installed before moving v1/ into
+                // place. Check again after taking the lock inside v1/ so an
+                // intervening publication cannot expose only one component.
+                let check_restore =
+                    |root: &notarium_core::epoch::DataRoot| match std::fs::symlink_metadata(
+                        root.restore_guard(),
+                    ) {
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                        _ => Err(DomainError::MigrationInProgress),
+                    };
+                check_restore(data_root)?;
+                if blob_root != data_root {
+                    check_restore(blob_root)?;
+                }
                 locks.push(DataRootOwnerLock::acquire(data_root)?);
                 if blob_root != data_root {
                     locks.push(DataRootOwnerLock::acquire(blob_root)?);
+                    check_restore(blob_root)?;
                 }
+                check_restore(data_root)?;
                 let db_path = data_root.canonical();
                 let sqlite_unbootstrapped = match std::fs::metadata(&db_path) {
                     Ok(meta) if meta.len() == 0 => true,
@@ -730,8 +906,13 @@ impl CanonicalRuntime {
             }
         }
 
-        let blobs =
-            BlobBackendDriver::open_deferred_staging(&config.blobs, custom_s3_transport).await?;
+        let blobs = bounded_restore_step(
+            restore_ctx,
+            "restore_open_blobs",
+            notarium_core::error::CommitEffect::NotCommitted,
+            BlobBackendDriver::open_deferred_staging(&config.blobs, custom_s3_transport),
+        )
+        .await?;
 
         let (sql, witness, sqlite_pairing) = match &config.sql {
             SqlBackendConfig::Sqlite {
@@ -739,12 +920,14 @@ impl CanonicalRuntime {
                 read_pool_size,
                 ..
             } => {
+                let root_identity = DirectoryIdentity::for_path(data_root.root())?;
                 let (writer, fast_readers, read_pool, bootstrap) =
                     open_and_bootstrap_sqlite(data_root, &config.installation_id, *read_pool_size)
                         .await?;
                 let db_path = data_root.canonical();
                 (
                     SqlDriverState::Sqlite {
+                        root_identity,
                         disclosures: Default::default(),
                         writer: Arc::new(Mutex::new(Some(writer))),
                         fast_read_pool: crate::sqlite_fast::SqliteFastReadPool::new(
@@ -763,12 +946,19 @@ impl CanonicalRuntime {
                 pool_size,
                 statement_timeout,
             } => {
-                let (pool, witness, _validated_schema) = open_and_bootstrap_postgres(
+                let (pool, witness, _validated_schema) = Box::pin(open_and_bootstrap_postgres(
                     connect,
                     schema,
                     &config.installation_id,
+                    match &config.blobs {
+                        BlobBackendConfig::S3(remote) => {
+                            Some(crate::blobs::s3::namespace_fingerprint(remote)?)
+                        }
+                        BlobBackendConfig::Local { .. } => None,
+                    },
                     *pool_size,
-                )
+                    restore_ctx,
+                ))
                 .await?;
                 (
                     SqlDriverState::Postgres {
@@ -812,12 +1002,21 @@ impl CanonicalRuntime {
             collab_interceptor: OnceLock::new(),
             room_fences: Arc::new(crate::domain::RoomFenceTable::default()),
             job_reads: crate::peers::JobReadRegistry::default(),
+            #[cfg(feature = "test-support")]
+            export_descriptor_bytes_read: Default::default(),
+            #[cfg(feature = "test-support")]
+            export_policy_bytes_read: Default::default(),
+            #[cfg(feature = "test-support")]
+            export_selection_reads: Default::default(),
             backup_shutdown: Default::default(),
             backup_executor: tokio::runtime::Handle::current(),
             backup_local_holds: Default::default(),
-            backup_spool_roots: Default::default(),
             backup_spool_override: std::sync::Mutex::new(None),
             lease_recoveries: Default::default(),
+            gc_retirements: Arc::new(tokio::sync::Semaphore::new(
+                crate::blobs::gc::MAX_GC_RETIREMENTS,
+            )),
+            reused_publications: Default::default(),
             retirement_workers: Default::default(),
             backup_cleanups: std::sync::Mutex::new(Vec::new()),
             backup_cleanups_closed: AtomicBool::new(false),
@@ -869,30 +1068,38 @@ impl CanonicalRuntime {
         let store = CanonicalStore {
             inner: Arc::clone(&inner),
         };
-        let recovered = async {
-            if let Some((pairing, freshly)) = sqlite_pairing {
-                store
-                    .verify_or_bind_local_cas_pairing(&pairing, freshly)
-                    .await?;
-            }
-            crate::backup::recover_backup_state(&store).await?;
-            crate::peers::reconcile_collab_fences_on_startup(&store).await?;
-            crate::domain::purge::resume_pending_purges_on_startup(&store).await?;
-            let _ = store.sweep_local_cas_orphans_on_startup().await?;
-            if let BlobBackendDriver::Local(local) = &store.inner.blobs {
-                let local = Arc::clone(local);
-                store
-                    .run_local_cas_blocking("local_cas_clean_staging_join", move || {
-                        local.clean_staging_orphans()
-                    })
-                    .await??;
-            }
-            store.rotate_local_open_session_id().await?;
-            Ok::<(), PortError>(())
-        }
+        let recovered = bounded_restore_step(
+            restore_ctx,
+            "restore_runtime_recovery",
+            notarium_core::error::CommitEffect::Unknown,
+            Box::pin(async {
+                if let Some((pairing, freshly)) = sqlite_pairing {
+                    store
+                        .verify_or_bind_local_cas_pairing(&pairing, freshly)
+                        .await?;
+                }
+                crate::backup::recover_backup_state(&store).await?;
+                crate::peers::reconcile_collab_fences_on_startup(&store).await?;
+                crate::domain::purge::resume_pending_purges_on_startup(&store).await?;
+                let _ = store.sweep_local_cas_orphans_on_startup().await?;
+                if let BlobBackendDriver::Local(local) = &store.inner.blobs {
+                    let local = Arc::clone(local);
+                    store
+                        .run_local_cas_blocking("local_cas_clean_staging_join", move || {
+                            local.clean_staging_orphans()
+                        })
+                        .await??;
+                }
+                store.rotate_local_open_session_id().await?;
+                Ok::<(), PortError>(())
+            }),
+        )
         .await;
         if let Err(error) = recovered {
-            let cleanup = opening.stop().expect("opening runtime owns shutdown");
+            let bound = restore_ctx.map(|_| Duration::from_millis(500));
+            let cleanup = opening
+                .stop_bounded(bound)
+                .expect("opening runtime owns shutdown");
             if let result @ (Err(_) | Ok(Err(_))) = cleanup.await {
                 tracing::error!(
                     ?result,
@@ -912,26 +1119,61 @@ impl CanonicalRuntime {
         &self.inner.config.installation_id
     }
 
-    fn start_shutdown(self) -> tokio::task::JoinHandle<Result<(), PortError>> {
+    fn start_shutdown_bounded(
+        self,
+        bound: Option<Duration>,
+    ) -> tokio::task::JoinHandle<Result<(), PortError>> {
         self.inner.backup_shutdown.cancel();
         let executor = self.inner.backup_executor.clone();
-        executor.spawn(Box::pin(self.drain_shutdown()))
+        executor.spawn(Box::pin(self.drain_shutdown_bounded(bound)))
     }
 
     pub async fn shutdown(self) -> Result<(), PortError> {
-        self.start_shutdown()
+        self.start_shutdown_bounded(None)
             .await
             .map_err(|error| internal_not_committed("canonical_shutdown_join", error.to_string()))?
     }
 
-    async fn drain_shutdown(self) -> Result<(), PortError> {
+    /// Tear down an unpublished PostgreSQL restore runtime with a wall-clock
+    /// bound across writer/visibility draining, background cleanup tasks, and
+    /// pool closing so `CLOUD_RESTORE_LOCK` is never pinned indefinitely on a
+    /// stalled database socket.
+    ///
+    /// Timed-out background cleanup tasks are aborted and cleanup registration
+    /// is atomically closed under the cleanup mutex. On local SQLite backends
+    /// the timeout is ignored and this behaves identically to [`Self::shutdown`]
+    /// so local `DataRootOwnerLock` exclusivity is always preserved before
+    /// release.
+    pub async fn shutdown_bounded(self, timeout: Duration) -> Result<(), PortError> {
+        self.start_shutdown_bounded(Some(timeout))
+            .await
+            .map_err(|error| internal_not_committed("canonical_shutdown_join", error.to_string()))?
+    }
+
+    async fn drain_shutdown_bounded(self, bound: Option<Duration>) -> Result<(), PortError> {
+        let deadline = match (&self.inner.sql, bound) {
+            (SqlDriverState::Postgres { .. }, Some(limit)) => {
+                Some(deadline_after(tokio::time::Instant::now(), limit))
+            }
+            _ => None,
+        };
         // Phase 1: Stop admission and drain writers, visibility gates, and backup-hold workers.
         let _draining = self.inner.yield_pg_writer();
-        self.inner.live_visibility.close_and_drain().await;
-        if let Some(coord) = self.inner.writer_coord.get() {
-            coord.drain_and_shutdown().await;
+        if await_bounded(deadline, self.inner.live_visibility.close_and_drain())
+            .await
+            .is_none()
+        {
+            tracing::warn!("bounded canonical shutdown timed out draining live visibility gates");
         }
-        let _holds_drained = self.inner.backup_hold_workers.write().await;
+        if let Some(coord) = self.inner.writer_coord.get()
+            && !coord.drain_and_shutdown_bounded(deadline).await
+        {
+            tracing::warn!("bounded canonical shutdown timed out draining writer coordinator");
+        }
+        let _holds_drained = await_bounded(deadline, self.inner.backup_hold_workers.write()).await;
+        if _holds_drained.is_none() {
+            tracing::warn!("bounded canonical shutdown timed out draining backup hold workers");
+        }
 
         // Phase 2: Drain all background backup/retirement cleanup tasks and atomically close admission.
         loop {
@@ -949,14 +1191,48 @@ impl CanonicalRuntime {
                 }
                 std::mem::take(&mut *tasks)
             };
-            for task in pending {
-                let _ = task.await;
+            let mut timed_out = false;
+            let mut iter = pending.into_iter();
+            while let Some(task) = iter.next() {
+                match deadline {
+                    Some(ends) => {
+                        let abort = task.abort_handle();
+                        if tokio::time::timeout_at(ends, task).await.is_err() {
+                            tracing::warn!(
+                                "bounded canonical shutdown timed out waiting for backup cleanup"
+                            );
+                            abort.abort();
+                            for remaining in iter {
+                                remaining.abort();
+                            }
+                            timed_out = true;
+                            break;
+                        }
+                    }
+                    None => {
+                        let _ = task.await;
+                    }
+                }
+            }
+            if timed_out {
+                let mut tasks = self
+                    .inner
+                    .backup_cleanups
+                    .lock()
+                    .expect("backup cleanups mutex");
+                self.inner
+                    .backup_cleanups_closed
+                    .store(true, Ordering::SeqCst);
+                for remaining in tasks.drain(..) {
+                    remaining.abort();
+                }
+                break;
             }
         }
 
         // Phase 3: Stop WAL maintenance, close SQL pools, and release data-root ownership.
         if let Some(wal) = self.inner.wal_coord.get() {
-            wal.shutdown().await;
+            let _ = await_bounded(deadline, wal.shutdown()).await;
         }
         self.inner.shutting_down.store(true, Ordering::SeqCst);
         match &self.inner.sql {
@@ -987,27 +1263,68 @@ impl CanonicalRuntime {
                     .expect("pg fast_read_conn mutex")
                     .take();
                 drop(cached_r);
-                pool.close().await;
+                let _ = await_bounded(deadline, pool.close()).await;
             }
         }
         // Drain any in-flight local CAS blocking operations (including startup
         // staging/orphan sweeps if `open` was cancelled), permanently close the
         // gate so late callers cannot enter after shutdown, drop cached CAS
         // directory descriptors, and then release the exclusive `DataRootOwnerLock`.
-        let mut cas_closed = self.inner.local_cas_op_gate.write().await;
-        *cas_closed = true;
-        if let BlobBackendDriver::Local(local) = &self.inner.blobs {
-            local.clear_cached_dirs();
+        if let Some(mut cas_closed) =
+            await_bounded(deadline, self.inner.local_cas_op_gate.write()).await
+        {
+            *cas_closed = true;
+            if let BlobBackendDriver::Local(local) = &self.inner.blobs {
+                local.clear_cached_dirs();
+            }
+            let mut locks = self.inner.owner_locks.lock().await;
+            locks.clear();
+            drop(locks);
+            drop(cas_closed);
+        } else {
+            let mut locks = self.inner.owner_locks.lock().await;
+            locks.clear();
         }
-        let mut locks = self.inner.owner_locks.lock().await;
-        locks.clear();
-        drop(locks);
-        drop(cas_closed);
         Ok(())
     }
 }
 
+async fn await_bounded<F: std::future::Future>(
+    deadline: Option<tokio::time::Instant>,
+    fut: F,
+) -> Option<F::Output> {
+    match deadline {
+        Some(ends) => tokio::time::timeout_at(ends, fut).await.ok(),
+        None => Some(fut.await),
+    }
+}
+
 impl CanonicalStore {
+    /// Configured S3 request timeout when backed by cloud blobs, or `None` on
+    /// local storage.
+    pub fn s3_request_timeout(&self) -> Option<Duration> {
+        match &self.inner.config.blobs {
+            BlobBackendConfig::Local { .. } => None,
+            BlobBackendConfig::S3(config) => Some(config.request_timeout),
+        }
+    }
+
+    /// Local archives belong to the SQLite owner's data root, even if CAS
+    /// uses a separate volume. Cloud workers share only the S3 namespace.
+    pub fn accepts_archive_namespace(
+        &self,
+        local_root: DirectoryIdentity,
+        archives: Option<&crate::blobs::s3::S3BlobStore>,
+    ) -> bool {
+        match (&self.inner.sql, &self.inner.blobs, archives) {
+            (SqlDriverState::Sqlite { root_identity, .. }, _, None) => *root_identity == local_root,
+            (_, BlobBackendDriver::S3(content), Some(archives)) => {
+                !content.overlaps_namespace(archives)
+            }
+            _ => false,
+        }
+    }
+
     pub fn installation_id(&self) -> &InstallationId {
         &self.inner.config.installation_id
     }
@@ -1024,6 +1341,49 @@ impl CanonicalStore {
         self.inner
             .downward_compaction_fallback_hits
             .load(Ordering::Acquire)
+    }
+
+    #[cfg(feature = "test-support")]
+    pub async fn stall_shutdown_gates_for_test(
+        &self,
+        space: &SpaceId,
+    ) -> tokio::sync::oneshot::Receiver<()> {
+        let inner = Arc::clone(&self.inner);
+        let space = space.clone();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let (aborted_tx, aborted_rx) = tokio::sync::oneshot::channel();
+        let task = self.inner.backup_executor.spawn(async move {
+            let _aborted_signal = aborted_tx;
+            let _vis = inner.live_visibility.for_write(vec![space]).await;
+            let _commit_gate = if let Some(writer) = inner.writer_coord.get() {
+                Some(writer.acquire_commit_read_guard().await)
+            } else {
+                None
+            };
+            let _hold = inner.backup_hold_workers.clone().read_owned().await;
+            let _ = ready_tx.send(());
+            std::future::pending::<()>().await;
+        });
+        crate::backup::register_cleanup_task(&self.inner, task);
+        ready_rx.await.expect("stalled shutdown gates acquired");
+        aborted_rx
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn register_delayed_cleanup_for_test(
+        &self,
+        delay: Duration,
+    ) -> (Arc<AtomicBool>, tokio::sync::oneshot::Receiver<()>) {
+        let completed = Arc::new(AtomicBool::new(false));
+        let completed_bg = Arc::clone(&completed);
+        let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel();
+        let task = self.inner.backup_executor.spawn(async move {
+            let _dropped = dropped_tx;
+            tokio::time::sleep(delay).await;
+            completed_bg.store(true, Ordering::Release);
+        });
+        crate::backup::register_cleanup_task(&self.inner, task);
+        (completed, dropped_rx)
     }
 
     pub(crate) async fn run_local_cas_blocking<T, F>(
@@ -1084,6 +1444,14 @@ impl CanonicalStore {
         let sid = space_id.clone();
         self.with_read_tx(|tx| Box::pin(async move { load_space_record(tx, &sid).await }))
             .await
+    }
+
+    pub async fn read_space_with_budget(
+        &self,
+        space_id: &SpaceId,
+        budget: &CallBudget,
+    ) -> Result<SpaceRecord, PortError> {
+        self.read_space_fast_or_pool(space_id, Some(budget)).await
     }
 
     pub(crate) async fn read_space_fast_or_pool(
@@ -1250,6 +1618,39 @@ impl CanonicalStore {
         self.with_write_tx_for_space(None, op).await
     }
 
+    /// Global, idempotent cleanup has no single Space queue. Mark the result
+    /// unknown if its budget expires after permission to commit was granted.
+    pub(crate) async fn with_cleanup_tx<F, T>(
+        &self,
+        budget: &CallBudget,
+        deadline: crate::domain::common::CommandDeadline,
+        op: F,
+    ) -> Result<T, PortError>
+    where
+        F: for<'c> FnOnce(&'c mut BackendConn<'_>) -> crate::BoxFuture<'c, Result<T, PortError>>,
+        T: Send + 'static,
+    {
+        let committing = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&committing);
+        let worker_budget = budget.clone();
+        let run = self.with_write_tx(move |tx| {
+            let body = op(tx);
+            Box::pin(async move {
+                let value = body.await?;
+                deadline.remaining(&worker_budget)?;
+                flag.store(true, Ordering::Release);
+                Ok(value)
+            })
+        });
+        match deadline.wait(budget, || run).await {
+            Ok(result) => result,
+            Err(error) if committing.load(Ordering::Acquire) => Err(
+                crate::codec::unknown_commit_outcome("cleanup_commit_outcome", error.to_string()),
+            ),
+            Err(error) => Err(error),
+        }
+    }
+
     pub(crate) async fn with_write_tx_for_space<F, T>(
         &self,
         space: Option<SpaceId>,
@@ -1259,18 +1660,6 @@ impl CanonicalStore {
         F: for<'c> FnOnce(&'c mut BackendConn<'_>) -> crate::BoxFuture<'c, Result<T, PortError>>,
     {
         self.with_visibility_write_tx(space, None, op, Ok).await
-    }
-
-    pub(crate) async fn with_write_tx_for_space_during_shutdown<F, T>(
-        &self,
-        space: Option<SpaceId>,
-        op: F,
-    ) -> Result<T, PortError>
-    where
-        F: for<'c> FnOnce(&'c mut BackendConn<'_>) -> crate::BoxFuture<'c, Result<T, PortError>>,
-    {
-        self.with_visibility_write_tx_inner(space, None, op, Ok, true)
-            .await
     }
 
     pub(crate) async fn with_visibility_write_tx<F, T, R>(
@@ -1283,26 +1672,7 @@ impl CanonicalStore {
     where
         F: for<'c> FnOnce(&'c mut BackendConn<'_>) -> crate::BoxFuture<'c, Result<T, PortError>>,
     {
-        self.with_visibility_write_tx_inner(space, visible_space, op, after_commit, false)
-            .await
-    }
-
-    async fn with_visibility_write_tx_inner<F, T, R>(
-        &self,
-        space: Option<SpaceId>,
-        visible_space: Option<SpaceId>,
-        op: F,
-        after_commit: impl FnOnce(T) -> Result<R, PortError>,
-        allow_during_shutdown: bool,
-    ) -> Result<R, PortError>
-    where
-        F: for<'c> FnOnce(&'c mut BackendConn<'_>) -> crate::BoxFuture<'c, Result<T, PortError>>,
-    {
-        if allow_during_shutdown {
-            self.ensure_not_terminating()?;
-        } else {
-            self.ensure_open()?;
-        }
+        self.ensure_open()?;
         // Never hold the writer safe point or a database connection while waiting
         // for a provider that has already pinned this Space.
         let _space;
@@ -1318,13 +1688,8 @@ impl CanonicalStore {
         } else {
             None
         };
-        self.with_write_tx_unfenced_inner(
-            visible_space.map(|space| vec![space]),
-            op,
-            after_commit,
-            allow_during_shutdown,
-        )
-        .await
+        self.with_write_tx_unfenced(visible_space.map(|space| vec![space]), op, after_commit)
+            .await
     }
 
     pub(crate) async fn with_write_tx_unfenced<F, T, R>(
@@ -1336,25 +1701,7 @@ impl CanonicalStore {
     where
         F: for<'c> FnOnce(&'c mut BackendConn<'_>) -> crate::BoxFuture<'c, Result<T, PortError>>,
     {
-        self.with_write_tx_unfenced_inner(spaces, op, after_commit, false)
-            .await
-    }
-
-    async fn with_write_tx_unfenced_inner<F, T, R>(
-        &self,
-        spaces: Option<Vec<SpaceId>>,
-        op: F,
-        after_commit: impl FnOnce(T) -> Result<R, PortError>,
-        allow_during_shutdown: bool,
-    ) -> Result<R, PortError>
-    where
-        F: for<'c> FnOnce(&'c mut BackendConn<'_>) -> crate::BoxFuture<'c, Result<T, PortError>>,
-    {
-        if allow_during_shutdown {
-            self.ensure_not_terminating()?;
-        } else {
-            self.ensure_open()?;
-        }
+        self.ensure_open()?;
         let mut visibility = match spaces {
             Some(spaces) => Some(self.inner.live_visibility.for_write(spaces).await),
             None => None,
@@ -1369,29 +1716,13 @@ impl CanonicalStore {
                         Duration::from_millis(100),
                     )
                 })?;
-                self.inner
-                    .drain_pending_sqlite_commit_if_needed(conn)
-                    .await?;
-                let mut conn = BackendConn::Sqlite(conn);
-                let mut transaction = WriteTransaction::begin(&mut conn).await?;
-                let value = match op(&mut transaction.conn()).await {
-                    Ok(value) => value,
-                    Err(error) => {
-                        transaction.rollback().await;
-                        return Err(error);
+                self.write_sqlite_transaction(conn, op, || {
+                    if let Some(visibility) = visibility.as_mut() {
+                        visibility.committing();
                     }
-                };
-                if let Some(visibility) = visibility.as_mut() {
-                    visibility.committing();
-                }
-                let commit_seq = SqliteCommitSeqGuard::begin(&self.inner);
-                let commit_res = transaction.commit().await;
-                commit_seq.finish();
-                commit_res?;
-                if let Some(wal) = self.inner.wal_coord.get() {
-                    wal.note_writer_commit();
-                }
-                value
+                    Ok(())
+                })
+                .await?
             }
             SqlDriverState::Postgres { pool, .. } => {
                 let mut pooled = pool.acquire().await.map_err(|err| {
@@ -1429,6 +1760,46 @@ impl CanonicalStore {
             visibility.published(self, &[]).await;
         }
         after_commit(value)
+    }
+
+    pub(crate) async fn write_sqlite_transaction<F, T>(
+        &self,
+        connection: &mut sqlx::SqliteConnection,
+        op: F,
+        authorize_commit: impl FnOnce() -> Result<(), PortError>,
+    ) -> Result<T, PortError>
+    where
+        F: for<'c> FnOnce(&'c mut BackendConn<'_>) -> crate::BoxFuture<'c, Result<T, PortError>>,
+    {
+        self.inner
+            .drain_pending_sqlite_commit_if_needed(connection)
+            .await?;
+        let mut conn = BackendConn::Sqlite(connection);
+        let mut transaction = WriteTransaction::begin(&mut conn).await?;
+        let value = match op(&mut transaction.conn()).await {
+            Ok(value) => value,
+            Err(error) => {
+                transaction.rollback().await;
+                return Err(error);
+            }
+        };
+        if let Err(error) = authorize_commit() {
+            if !transaction.rollback().await {
+                return Err(internal_not_committed(
+                    "sqlite_write_rollback",
+                    "SQLite rollback was not acknowledged",
+                ));
+            }
+            return Err(error);
+        }
+        let commit_seq = SqliteCommitSeqGuard::begin(&self.inner);
+        let commit_res = transaction.commit().await;
+        commit_seq.finish();
+        commit_res?;
+        if let Some(wal) = self.inner.wal_coord.get() {
+            wal.note_writer_commit();
+        }
+        Ok(value)
     }
 
     pub fn wal_telemetry(&self) -> Option<WalTelemetrySnapshot> {
@@ -1765,14 +2136,6 @@ impl CanonicalStore {
         self.with_read_tx_budget(None, op).await
     }
 
-    pub(crate) async fn with_read_tx_during_shutdown<F, T>(&self, op: F) -> Result<T, PortError>
-    where
-        F: for<'c> FnOnce(&'c mut BackendConn<'_>) -> crate::BoxFuture<'c, Result<T, PortError>>,
-    {
-        self.execute_read_transaction_inner(None, None, op, true)
-            .await
-    }
-
     pub(crate) async fn with_read_tx_budget<F, T>(
         &self,
         budget: Option<&CallBudget>,
@@ -1802,7 +2165,7 @@ impl CanonicalStore {
                 .projection_read_metrics
                 .measure(std::any::type_name::<F>());
             let result = self
-                .execute_read_transaction_inner(budget, extra_pg_sql, op, false)
+                .execute_read_transaction_inner(budget, extra_pg_sql, op)
                 .await;
             if let Some(measurement) = &mut measurement {
                 measurement.complete(result.as_ref().err().map(PortError::code));
@@ -1810,7 +2173,7 @@ impl CanonicalStore {
             result
         }
         #[cfg(not(feature = "test-support"))]
-        self.execute_read_transaction_inner(budget, extra_pg_sql, op, false)
+        self.execute_read_transaction_inner(budget, extra_pg_sql, op)
             .await
     }
 
@@ -1819,16 +2182,11 @@ impl CanonicalStore {
         budget: Option<&CallBudget>,
         extra_pg_sql: Option<&'static str>,
         op: F,
-        allow_during_shutdown: bool,
     ) -> Result<T, PortError>
     where
         F: for<'c> FnOnce(&'c mut BackendConn<'_>) -> crate::BoxFuture<'c, Result<T, PortError>>,
     {
-        if allow_during_shutdown {
-            self.ensure_not_terminating()?;
-        } else {
-            self.ensure_open()?;
-        }
+        self.ensure_open()?;
         match &self.inner.sql {
             SqlDriverState::Sqlite { read_pool, .. } => {
                 let wal = self.inner.wal_coord.get().ok_or_else(|| {
@@ -1988,6 +2346,28 @@ impl CanonicalStore {
         &self,
         spec: CreateFolderSpec,
     ) -> Result<(FolderRef, RevisionId, SpaceSeq), PortError> {
+        self.create_folder_inner(spec, None).await
+    }
+
+    pub(crate) async fn create_folder_import(
+        &self,
+        spec: CreateFolderSpec,
+        budget: &CallBudget,
+        deadline: crate::domain::common::CommandDeadline,
+        guard: crate::peers::archive_import::ImportFolderCommit,
+    ) -> Result<(FolderRef, RevisionId, SpaceSeq), PortError> {
+        self.create_folder_inner(spec, Some(((budget, deadline), guard)))
+            .await
+    }
+
+    async fn create_folder_inner(
+        &self,
+        spec: CreateFolderSpec,
+        import: Option<(
+            (&CallBudget, crate::domain::common::CommandDeadline),
+            crate::peers::archive_import::ImportFolderCommit,
+        )>,
+    ) -> Result<(FolderRef, RevisionId, SpaceSeq), PortError> {
         self.inner
             .check_writer_epoch(&spec.scope.space_id, spec.active_epoch)?;
         let slug_fold = normalize_slug_key(&spec.slug)?;
@@ -2009,6 +2389,7 @@ impl CanonicalStore {
         let scope = spec.scope.clone();
         let active_epoch = spec.active_epoch;
 
+        let (budget, import_guard) = import.unzip();
         let intent = PreparedWriteIntent {
             scope,
             active_epoch,
@@ -2018,6 +2399,12 @@ impl CanonicalStore {
             required_semantic_cut: None,
             execute: Box::new(move |tx, item_ctx| {
                 Box::pin(async move {
+                    if let Some(guard) = import_guard {
+                        guard.fence.scope.check(&spec.scope)?;
+                        let record = load_space_record(tx, &spec.scope.space_id).await?;
+                        let until = guard.check_tx(tx, &record).await?;
+                        item_ctx.guard_archive_commit(Some(guard.authority), until);
+                    }
                     let parent_id = spec
                         .parent
                         .clone()
@@ -2214,6 +2601,9 @@ impl CanonicalStore {
                 })
             }),
         };
+        if let Some((budget, deadline)) = budget {
+            return self.submit_archive_command(budget, deadline, intent).await;
+        }
         let budget = crate::writer::internal_unbounded_budget();
         let deadline = deadline_after(tokio::time::Instant::now(), budget.remaining);
         self.submit_write_command_until(&budget, deadline, intent, None)
@@ -2918,7 +3308,7 @@ pub(crate) async fn load_space_record(
             .bind(space_id.as_str())
             .fetch_optional(&mut **conn)
             .await
-            .map_err(|err| internal_not_committed("sqlite_load_space", err.to_string()))?
+            .map_err(|err| crate::codec::sql_not_committed("sqlite_load_space", err))?
             .ok_or(DomainError::ResourceNotFound)?;
             (
                 row.get("history_incarnation"),
@@ -3019,6 +3409,14 @@ pub(crate) async fn load_space_record_for_update_opt(
     tx: &mut BackendConn<'_>,
     space_id: &SpaceId,
 ) -> Result<Option<SpaceRecord>, PortError> {
+    lock_and_load_space_outer_tx(tx, space_id, false).await
+}
+
+pub(crate) async fn lock_and_load_space_outer_tx(
+    tx: &mut BackendConn<'_>,
+    space_id: &SpaceId,
+    skip_locked: bool,
+) -> Result<Option<SpaceRecord>, PortError> {
     match tx {
         BackendConn::Sqlite(_) => match load_space_record(tx, space_id).await {
             Ok(rec) => Ok(Some(rec)),
@@ -3026,11 +3424,15 @@ pub(crate) async fn load_space_record_for_update_opt(
             Err(other) => Err(other),
         },
         BackendConn::Postgres(conn) => {
-            let row_opt = sqlx::query(
+            let row_opt = sqlx::query(if skip_locked {
                 "SELECT history_incarnation, root_folder_id, slug, space_kind, owner_id,
                         lifecycle_state, active_epoch, last_seq, created_at_sec, created_at_nsec
-                 FROM spaces WHERE space_id = $1 FOR NO KEY UPDATE",
-            )
+                 FROM spaces WHERE space_id = $1 FOR NO KEY UPDATE SKIP LOCKED"
+            } else {
+                "SELECT history_incarnation, root_folder_id, slug, space_kind, owner_id,
+                        lifecycle_state, active_epoch, last_seq, created_at_sec, created_at_nsec
+                 FROM spaces WHERE space_id = $1 FOR NO KEY UPDATE"
+            })
             .bind(space_id.as_str())
             .fetch_optional(&mut **conn)
             .await
@@ -4131,6 +4533,177 @@ mod seqlock_tests {
     impl Drop for TestDir {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    async fn prepare_large_note(
+        codec: crate::blobs::BlobCodecTag,
+        cancellation: notarium_core::ports::Cancellation,
+    ) -> Result<(), PortError> {
+        use crate::domain::{common::CommandDeadline, notes::analyze_and_prepare_carrier_async};
+        use notarium_core::{classes::DocClass, ids::RequestId};
+
+        let budget = CallBudget {
+            request: RequestId::from_bytes([1; 16]),
+            cancellation,
+            remaining: Duration::from_secs(5),
+        };
+        analyze_and_prepare_carrier_async(
+            CommandDeadline::start(&budget, "prepare"),
+            &budget,
+            &"x".repeat(64 * 1024 + 1),
+            DocClass::UserDoc,
+            "note",
+            codec,
+            None,
+        )
+        .await
+        .map(drop)
+    }
+
+    #[test]
+    fn cancelled_import_keeps_its_slot_until_the_running_encoder_exits() {
+        use crate::blobs::{BEFORE_ZSTD_ENCODE, BlobCodecTag};
+        use notarium_core::ports::Cancellation;
+        use tokio::sync::{Semaphore, oneshot};
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            // Pause only this runtime's blocking thread inside the encoder.
+            let (started, running) = oneshot::channel();
+            let (finish, release) = oneshot::channel();
+            tokio::task::spawn_blocking(move || {
+                BEFORE_ZSTD_ENCODE.set(Some(Box::new(move || {
+                    started.send(()).unwrap();
+                    let _ = release.blocking_recv();
+                })));
+            })
+            .await
+            .unwrap();
+            let pool = Arc::new(Semaphore::new(1));
+            let cancel = Cancellation::default();
+            let prepare = IMPORT_BLOCKING.scope(
+                pool.clone(),
+                prepare_large_note(BlobCodecTag::LocalZstdV1, cancel.clone()),
+            );
+            tokio::pin!(prepare);
+            tokio::select! {
+                result = &mut prepare => panic!("encoder exited before release: {result:?}"),
+                entered = running => entered.unwrap(),
+            }
+            assert_eq!(pool.available_permits(), 0);
+            cancel.cancel();
+            assert!(matches!(prepare.await, Err(PortError::Cancelled(_))));
+            assert_eq!(pool.available_permits(), 0);
+            finish.send(()).unwrap();
+            let _recovered = tokio::time::timeout(Duration::from_secs(5), pool.acquire())
+                .await
+                .unwrap()
+                .unwrap();
+        });
+    }
+
+    #[tokio::test]
+    async fn cancelled_import_before_admission_owns_no_staging_files_at_high_load() {
+        use crate::blobs::BlobCodecTag;
+        use futures_util::FutureExt;
+        use notarium_core::{epoch::DataRoot, ports::Cancellation};
+        use tokio::sync::Semaphore;
+
+        let dir = TestDir::new("import-slots");
+        let (store, runtime) = CanonicalRuntime::open(CanonicalConfig::local_default(
+            InstallationId::from_bytes([82; 16]),
+            DataRoot::new(&dir.0),
+        ))
+        .await
+        .unwrap();
+        let scope = HistoryScope {
+            space_id: SpaceId::from_bytes([83; 16]),
+            incarnation: HistoryIncarnation::from_bytes([84; 16]),
+        };
+        let epoch = LeaseEpoch::new(1).unwrap();
+        let pressure = store
+            .inner
+            .writer()
+            .unwrap()
+            .enter_write_op(&scope.space_id, 32);
+        let first = store.prepare_blob(b"small").unwrap();
+        let stage = || store.stage_blob_for_batch(&scope, epoch, &first);
+        let staging_count = || {
+            std::fs::read_dir(dir.0.join("blobs/.staging"))
+                .unwrap()
+                .count()
+        };
+        let interactive = stage().await.unwrap();
+        assert_eq!(staging_count(), 1, "interactive writes still presync");
+
+        let pool = Arc::new(Semaphore::new(1));
+        let occupied = pool.try_acquire().unwrap();
+        let pending = IMPORT_BLOCKING
+            .scope(pool.clone(), stage())
+            .now_or_never()
+            .expect("local import staging must only retain the compressed frame")
+            .unwrap();
+        assert_eq!(staging_count(), 1);
+
+        // Cancel while preparing the next item, before handing the first to the writer.
+        let cancel = Cancellation::default();
+        let local = IMPORT_BLOCKING.scope(pool.clone(), async {
+            let _first = pending;
+            prepare_large_note(BlobCodecTag::LocalZstdV1, cancel.clone()).await
+        });
+        let cloud = IMPORT_BLOCKING.scope(
+            pool.clone(),
+            prepare_large_note(BlobCodecTag::S3ChunkedV1, Cancellation::default()),
+        );
+        tokio::pin!(local, cloud);
+        tokio::select! {
+            biased;
+            _ = &mut local => panic!("Local preparation bypassed the slot"),
+            _ = &mut cloud => panic!("Cloud preparation bypassed the slot"),
+            result = prepare_large_note(BlobCodecTag::LocalZstdV1, Cancellation::default()) => {
+                result.expect("interactive work must remain independent");
+            }
+        }
+        cancel.cancel();
+        assert!(matches!(local.await, Err(PortError::Cancelled(_))));
+        assert_eq!(staging_count(), 1);
+        drop(occupied);
+        cloud.await.unwrap();
+        assert_eq!(pool.available_permits(), 1);
+        drop(interactive);
+        assert_eq!(staging_count(), 0);
+        drop(pressure);
+        runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_incomplete_restore_blocks_both_local_storage_roots() {
+        use notarium_core::epoch::DataRoot;
+
+        let sql = TestDir::new("restore-sql");
+        let cas = TestDir::new("restore-cas");
+        for blocked in [&sql.0, &cas.0] {
+            let marker = DataRoot::new(blocked).restore_guard();
+            std::fs::write(&marker, b"restoring").unwrap();
+            let mut config = CanonicalConfig::local_default(
+                InstallationId::from_bytes([88; 16]),
+                DataRoot::new(&sql.0),
+            );
+            config.blobs = BlobBackendConfig::Local {
+                data_root: DataRoot::new(&cas.0),
+            };
+            assert!(matches!(
+                CanonicalRuntime::open(config).await,
+                Err(PortError::Domain(DomainError::MigrationInProgress))
+            ));
+            assert!(!sql.0.join("v1").exists());
+            assert!(!cas.0.join("v1").exists());
+            std::fs::remove_file(marker).unwrap();
         }
     }
 

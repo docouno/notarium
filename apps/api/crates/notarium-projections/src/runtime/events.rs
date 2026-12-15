@@ -116,13 +116,18 @@ impl ProjectionEngine {
         &self,
         scope: &HistoryScope,
         seq: SpaceSeq,
-        kind: SpaceEventKind,
+        mut kind: SpaceEventKind,
         generation: ProjectionGeneration,
     ) {
         // The freeze gates delivery. The old worker may still acknowledge and
         // enqueue its durable command, and the tag survives a racing flip.
         if self.generation.load().store.generation() != generation {
             return;
+        }
+        // A preflight path is private to the submitting credential. Strip it
+        // before any shared queue retains the event, even for full-access readers.
+        if let SpaceEventKind::Job(job) = &mut kind {
+            job.import_diagnostic = None;
         }
         let scrubbable = !matches!(
             kind,

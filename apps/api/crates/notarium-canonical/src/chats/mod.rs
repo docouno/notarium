@@ -21,8 +21,7 @@ pub mod preparation_test {
         static PAUSE: Cell<Option<Arc<Barrier>>>;
     }
 
-    /// Let a competing command commit after this command's receipt miss and
-    /// before its prefix validation or first proof page.
+    /// Pause after a receipt miss and optional blob staging, before writer admission.
     pub async fn pause_once<T>(barrier: Arc<Barrier>, command: impl Future<Output = T>) -> T {
         PAUSE.scope(Cell::new(Some(barrier)), command).await
     }
@@ -44,9 +43,10 @@ use std::{
 };
 
 pub(crate) use content::{
-    DerivedChatEntryMeta, load_current_chats_for_egress_space_batch_tx,
+    DerivedChatEntryMeta, decode_turn, load_current_chats_for_egress_space_batch_tx,
     verify_confirmed_chat_step_tx,
 };
+pub use content::{ModelTurn, verify_chat_body, verify_chat_egress_scope};
 use notarium_core::{
     DomainError,
     auth::{EngineAuthContext, PrincipalKind, Space, SpaceKind, SpaceLifecycle},
@@ -100,6 +100,7 @@ use submission::{StoredQueuedChatMetadataV1, StoredUserChatSubmissionV1, UserInp
 pub const PENDING_CHAT_QUEUE_LIMIT: u8 = 16;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct StoredChatThreadV1 {
     id: ChatThreadId,
     space: SpaceId,
@@ -108,26 +109,14 @@ struct StoredChatThreadV1 {
     project_folder: Option<FolderId>,
     head: ThreadEntrySeq,
     revision: RevisionId,
-    #[serde(default)]
     updated_seq: SpaceSeq,
-    tainted: bool,
-    #[serde(default)]
     taint_mask: u32,
-    #[serde(default)]
     title: String,
-    #[serde(default)]
     active_run: Option<AgentRunId>,
 }
 
 impl From<StoredChatThreadV1> for ChatThread {
     fn from(s: StoredChatThreadV1) -> Self {
-        let taint_mask = if s.taint_mask != 0 {
-            s.taint_mask
-        } else if s.tainted {
-            notarium_core::auth::TAINT_EXTERNAL_SPACE
-        } else {
-            0
-        };
         Self {
             id: s.id,
             space: s.space,
@@ -137,8 +126,8 @@ impl From<StoredChatThreadV1> for ChatThread {
             head: s.head,
             revision: s.revision,
             updated_seq: s.updated_seq,
-            tainted: s.tainted,
-            taint_mask,
+            tainted: s.taint_mask != 0,
+            taint_mask: s.taint_mask,
             title: s.title.into(),
             active_run: s.active_run,
         }
@@ -823,34 +812,9 @@ pub(crate) fn decode_chat_taint_mask(raw: i64) -> u32 {
 }
 
 /// Authoritative thread taint mask merge across live `chat_threads` state and
-/// a historical `ThreadRevisionMetadata` snapshot.
-///
-/// Legacy revisions predating explicit `taint_mask` serialization store
-/// `(tainted: true, taint_mask: 0)`. Keeping `rev_explicit_mask` and
-/// `rev_tainted` separate prevents fabricating `TAINT_EXTERNAL_SPACE` when the
-/// live head already records a more specific mask (e.g. `TAINT_SECRET_CONTENT`).
-pub(crate) fn merge_thread_taint_mask(
-    live_mask: u32,
-    rev_explicit_mask: u32,
-    rev_tainted: bool,
-) -> u32 {
-    let mut mask = live_mask | rev_explicit_mask;
-    if mask == 0 && rev_tainted {
-        mask = notarium_core::auth::TAINT_EXTERNAL_SPACE;
-    }
-    mask
-}
-
-/// Authoritative per-entry taint mask combining the thread's monotonic mask
-/// with the entry's boolean `ext_space_tainted` flag.
-pub(crate) fn entry_effective_taint_mask(thread_mask: u32, entry_tainted: bool) -> u32 {
-    if thread_mask != 0 {
-        thread_mask
-    } else if entry_tainted {
-        notarium_core::auth::TAINT_EXTERNAL_SPACE
-    } else {
-        0
-    }
+/// a `ThreadRevisionMetadata` snapshot.
+pub(crate) fn merge_thread_taint_mask(live_mask: u32, rev_explicit_mask: u32) -> u32 {
+    live_mask | rev_explicit_mask
 }
 
 impl ThreadHeadRow {
@@ -1398,6 +1362,11 @@ fn build_ancestors_vec(
     v
 }
 
+/// Thread titles retain their original spelling in the head and its revisions.
+pub fn valid_chat_title(title: &str) -> bool {
+    !title.trim().is_empty() && !title.contains('\0')
+}
+
 async fn create_chat_impl(
     store: &CanonicalStore,
     ctx: SpaceContext,
@@ -1409,7 +1378,7 @@ async fn create_chat_impl(
     if request.input.owner != *ctx.auth().principal() {
         return Err(DomainError::validation(ValidationReason::InvalidAuthority).into());
     }
-    if request.input.title.trim().is_empty() || request.input.title.contains('\0') {
+    if !valid_chat_title(&request.input.title) {
         return Err(DomainError::validation(ValidationReason::InvalidRange).into());
     }
 
@@ -1519,7 +1488,6 @@ async fn create_chat_impl(
                     project_folder_id: input.project_folder.clone(),
                     title: input.title.clone(),
                     head_leaf_seq: ThreadEntrySeq::ZERO,
-                    tainted,
                     taint_mask: caller_taint_bits,
                 }
                 .encode_for_creation()?;
@@ -1622,7 +1590,6 @@ async fn create_chat_impl(
                     head: ThreadEntrySeq::ZERO,
                     revision: rev_id.clone(),
                     updated_seq: seq,
-                    tainted,
                     taint_mask: caller_taint_bits,
                 };
                 let receipt = MutationReceiptToken::new(scope.clone(), seq)?;
@@ -1676,7 +1643,7 @@ async fn create_chat_impl(
             return boundary.finish_err_with_deadline(ctx.auth(), &deadline, &ctx.budget, err);
         }
     };
-    let committed_mask = merge_thread_taint_mask(0, stored.value.taint_mask, stored.value.tainted);
+    let committed_mask = merge_thread_taint_mask(0, stored.value.taint_mask);
     if committed_mask != 0 {
         ctx.auth().taint().mark_bits(committed_mask);
     }
@@ -1776,7 +1743,6 @@ async fn fork_chat_impl(
                 let leaf_i64 = input.parent.get() as i64;
                 let th_taint_mask = th.taint_mask();
                 let taint_mask: i64 = i64::from(th_taint_mask);
-                let ever_tainted = th_taint_mask != 0;
 
                 match tx {
                     BackendConn::Sqlite(conn) => {
@@ -1829,7 +1795,6 @@ async fn fork_chat_impl(
                         project_folder_id: th.project_folder.clone(),
                         title: th.title.clone(),
                         head_leaf_seq: input.parent,
-                        tainted: ever_tainted,
                         taint_mask: th_taint_mask,
                     },
                 ))
@@ -1865,7 +1830,6 @@ async fn fork_chat_impl(
                     head: input.parent,
                     revision: new_rev.clone(),
                     updated_seq: seq,
-                    tainted: ever_tainted,
                     taint_mask: th_taint_mask,
                 };
                 item_ctx.record_delivery_taint(auth.clone(), fork_taint);
@@ -1920,7 +1884,7 @@ async fn fork_chat_impl(
             return boundary.finish_err_with_deadline(ctx.auth(), &deadline, &ctx.budget, err);
         }
     };
-    let committed_mask = merge_thread_taint_mask(0, stored.value.taint_mask, stored.value.tainted);
+    let committed_mask = merge_thread_taint_mask(0, stored.value.taint_mask);
     if committed_mask != 0 {
         ctx.auth().taint().mark_bits(committed_mask);
     }
@@ -2099,9 +2063,6 @@ async fn append_chat_impl(
         content::require_human_text(text)?;
     }
 
-    #[cfg(feature = "test-support")]
-    preparation_test::pause().await;
-
     let ChatInputBody::Text(text) = &request.input.body;
     let large_text = if text.len() as u64 > ChatInputBody::INLINE_MAX_BYTES {
         authorize_chat_write_on_space(ctx.auth(), &space_rec.space)?;
@@ -2119,6 +2080,9 @@ async fn append_chat_impl(
     } else {
         None
     };
+    #[cfg(feature = "test-support")]
+    preparation_test::pause().await;
+
     let discard = large_text.as_ref().and_then(StagedBlobTicket::discard);
     let scope = space_rec.scope.clone();
     let active_epoch = space_rec.active_epoch;
@@ -2612,11 +2576,7 @@ async fn compute_entry_egress_tx(
     }
 
     merged.merge_from(delta);
-    let mut total_spaces = merged.spaces();
-    total_spaces.insert(space_id.clone());
-    if total_spaces.len() > notarium_core::ports::MAX_PROVIDER_SOURCE_SPACES {
-        return Err(DomainError::validation(ValidationReason::InvalidLimit).into());
-    }
+    content::check_egress_spaces(space_id, &merged)?;
     let preserve_exact_skills = matches!(auth.kind(), PrincipalKind::Keeper(_));
     let (collapse_notes, collapse_folders) =
         merged.plan_bucket_collapse_with_options(preserve_exact_skills);
@@ -3058,7 +3018,6 @@ async fn append_chat_tx(
             project_folder_id: th.project_folder.clone(),
             title: th.title.clone(),
             head_leaf_seq: entry_seq,
-            tainted: thread_tainted,
             taint_mask: new_taint_bits,
         }))
         .encode()?;
@@ -4063,7 +4022,6 @@ async fn consume_chat_input_impl(
                     }
                 }
 
-                let thread_tainted = effective_tainted;
                 let taint_mask = i64::from(new_taint_bits);
                 update_thread_after_append_tx(
                     tx,
@@ -4087,7 +4045,6 @@ async fn consume_chat_input_impl(
                         project_folder_id: th.project_folder.clone(),
                         title: th.title.clone(),
                         head_leaf_seq: entry_seq,
-                        tainted: thread_tainted,
                         taint_mask: new_taint_bits,
                     },
                 ))
@@ -4575,7 +4532,6 @@ async fn redact_chat_entry_impl(
                         project_folder_id: th.project_folder.clone(),
                         title: th.title.clone(),
                         head_leaf_seq: th.head_leaf_seq,
-                        tainted: th_taint_mask != 0,
                         taint_mask: th_taint_mask,
                     },
                 ))
@@ -5581,6 +5537,33 @@ mod tests {
         receipt::CommandIdentity,
     };
     use std::time::Duration;
+
+    #[test]
+    fn stored_thread_rejects_a_second_taint_field() {
+        use crate::codec::{MAX_MSGPACK_DECODE_BYTES, decode_msgpack_bounded, encode_msgpack};
+
+        let mut map = serde_json::to_value(StoredChatThreadV1 {
+            id: ChatThreadId::from_bytes([1; 16]),
+            space: SpaceId::from_bytes([2; 16]),
+            kind: ChatThreadKind::Personal,
+            owner: PrincipalId::from_bytes([3; 16]),
+            project_folder: None,
+            head: ThreadEntrySeq::ZERO,
+            revision: RevisionId::from_bytes([4; 16]),
+            updated_seq: SpaceSeq::ZERO,
+            taint_mask: 0,
+            title: "Thread".into(),
+            active_run: None,
+        })
+        .unwrap();
+        let decode = |map: &serde_json::Value| {
+            let bytes = encode_msgpack(map).unwrap();
+            decode_msgpack_bounded::<StoredChatThreadV1>(&bytes, MAX_MSGPACK_DECODE_BYTES)
+        };
+        assert!(!ChatThread::from(decode(&map).unwrap()).tainted);
+        map["tainted"] = true.into();
+        assert!(matches!(decode(&map), Err(PortError::Internal(_))));
+    }
 
     #[tokio::test]
     async fn thread_access_batch_reads_only_admission_fields() {

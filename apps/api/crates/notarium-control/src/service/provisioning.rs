@@ -1,7 +1,7 @@
 use super::{
     AuthenticationMode, ControlService,
     authority::*,
-    commands::{Command, SavedResult},
+    commands::{Command, CommandBinding, SavedResult},
     passwords::normalize_account,
     spaces::valid_space_name,
 };
@@ -22,38 +22,20 @@ use notarium_core::{
     ids::*,
     model::HistoryScope,
     ports::{control::*, *},
-    receipt::AccountCommandIdentity,
+    receipt::{AccountCommandIdentity, ChangeCursor},
 };
 use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize)]
-pub(super) struct SpaceReceipt(
-    pub(super) Space,
-    pub(super) HistoryScope,
-    SpaceSeq,
-    #[serde(default)] Option<String>,
-);
+pub(super) struct SpaceReceipt(pub(super) Space, pub(super) HistoryScope, SpaceSeq, String);
 
-#[cfg(test)]
-#[test]
-fn old_space_receipts_decode_without_a_slug() {
-    let id = SpaceId::from_bytes([1; 16]);
-    let history = HistoryScope {
-        space_id: id.clone(),
-        incarnation: HistoryIncarnation::from_bytes([2; 16]),
-    };
-    let space = Space {
-        id,
-        kind: SpaceKind::Shared,
-        lifecycle: SpaceLifecycle::Active,
-    };
-    let raw = serde_json::to_string(&(&space, &history, SpaceSeq::ZERO)).unwrap();
-    let SpaceReceipt(stored_space, stored_history, last_seq, slug) =
-        serde_json::from_str(&raw).unwrap();
-    assert_eq!(stored_space, space);
-    assert_eq!(stored_history, history);
-    assert_eq!(last_seq, SpaceSeq::ZERO);
-    assert!(slug.is_none());
+impl SpaceReceipt {
+    fn check_cut(&self, cursor: &ChangeCursor) -> Result<(), PortError> {
+        if self.1.space_id != cursor.scope.space_id || self.2 > cursor.after {
+            return Err(invalid(ValidationReason::InvalidCutoff));
+        }
+        Ok(())
+    }
 }
 
 pub(super) fn save_space_receipt(value: &CatalogSpace) -> Result<String, PortError> {
@@ -61,7 +43,7 @@ pub(super) fn save_space_receipt(value: &CatalogSpace) -> Result<String, PortErr
         value.space.clone(),
         value.history.clone(),
         value.last_seq,
-        Some(value.slug.clone()),
+        value.slug.clone(),
     ))
     .map_err(|_| invalid(ValidationReason::InvalidState))
 }
@@ -150,14 +132,7 @@ impl ControlOperationsRow {
         let receipt = match self.canonical_receipt.as_deref() {
             None if self.state == "committed" => return Err(invalid_state()),
             None => None,
-            Some(raw) => {
-                // Older receipts are three-element tuples without a slug.
-                let receipt = closed_json::<SpaceReceipt>(raw).or_else(|_| {
-                    closed_json::<(Space, HistoryScope, SpaceSeq)>(raw)
-                        .map(|(space, history, seq)| SpaceReceipt(space, history, seq, None))
-                })?;
-                Some(receipt)
-            }
+            Some(raw) => Some(closed_json::<SpaceReceipt>(raw)?),
         };
         Ok((payload, receipt))
     }
@@ -175,6 +150,107 @@ impl ControlOperationsRow {
             return Err(invalid(ValidationReason::InvalidState));
         }
         Ok((pending, receipt))
+    }
+
+    pub(crate) fn restored_creation_receipt(
+        &self,
+        cursor: &ChangeCursor,
+    ) -> Result<Option<String>, PortError> {
+        let (_, Some(mut receipt)) = self.decode_creation()? else {
+            return Err(invalid(ValidationReason::InvalidState));
+        };
+        receipt.check_cut(cursor)?;
+        if receipt.1 == cursor.scope {
+            return Ok(None);
+        }
+        // Keep the original creation result, including its sequence and slug.
+        receipt.1.incarnation = cursor.scope.incarnation;
+        serde_json::to_string(&receipt)
+            .map(Some)
+            .map_err(|_| invalid(ValidationReason::InvalidState))
+    }
+}
+
+/// Immutable facts from a verified operation. Only a Personal Space binds
+/// the historical owner to the current account. A command may have expired.
+#[derive(Debug)]
+pub struct BackupOperationLinks {
+    /// Position of the matching Canonical Space in the verified cut.
+    pub history_index: usize,
+    pub kind: SpaceKind,
+    pub owner: PrincipalId,
+    pub command: Option<ContentDigest>,
+}
+
+impl TargetRecord {
+    /// Validate one retained Control operation against the paired Canonical
+    /// cut, ordered by Space ID. Backup cannot pin unfinished operations.
+    pub fn verify_backup_operation(
+        self,
+        histories: &[ChangeCursor],
+    ) -> Result<BackupOperationLinks, PortError> {
+        let Self::ControlOperations {
+            operation_id,
+            command_key,
+            kind,
+            target_space,
+            state,
+            payload_hash,
+            payload,
+            canonical_receipt,
+            next_action,
+            updated_at,
+        } = self
+        else {
+            return Err(invalid(ValidationReason::InvalidState));
+        };
+        let row = ControlOperationsRow {
+            operation_id,
+            command_key,
+            kind,
+            target_space,
+            state,
+            payload_hash,
+            payload,
+            canonical_receipt,
+            next_action,
+            updated_at,
+        };
+        if row.state != "committed" {
+            return Err(invalid(ValidationReason::InvalidState));
+        }
+        let (receipt, owner, binding) = match row.kind.as_str() {
+            "create-space" => {
+                let (pending, receipt) = row.decode_creation()?;
+                let binding = pending.command_binding()?;
+                (receipt, pending.owner, binding)
+            }
+            "lifecycle" => {
+                let (pending, receipt) = row.decode_lifecycle()?;
+                let binding = pending.command_binding()?;
+                (receipt, pending.owner, Some(binding))
+            }
+            _ => return Err(invalid(ValidationReason::InvalidState)),
+        };
+        let receipt = receipt.ok_or_else(|| invalid(ValidationReason::InvalidState))?;
+        let index = histories
+            .binary_search_by(|cursor| cursor.scope.space_id.cmp(&receipt.1.space_id))
+            .map_err(|_| invalid(ValidationReason::InvalidCutoff))?;
+        let cursor = &histories[index];
+        // Lifecycle receipts stay bound to the command's original history
+        // across restores. Only creation replay exposes the current history.
+        if row.kind == "create-space" {
+            cursor.scope.check(&receipt.1)?;
+        }
+        receipt.check_cut(cursor)?;
+        Ok(BackupOperationLinks {
+            history_index: index,
+            kind: receipt.0.kind,
+            owner,
+            command: binding
+                .map(|value| value.digest(&row.operation_id))
+                .transpose()?,
+        })
     }
 }
 
@@ -220,26 +296,30 @@ impl PendingSpace {
         }
     }
 
-    pub(super) fn check_command(
-        &self,
-        row: &ControlCommandsRow,
-        space: &SpaceId,
-        account: Option<&PrincipalId>,
-    ) -> Result<(), PortError> {
-        let matches = match (self.kind, account) {
-            (SpaceKind::Personal, Some(owner)) => self.identity() == identity(owner, space),
-            (SpaceKind::Shared, None) => Command::new(
-                self.identity(),
-                "create-space",
-                (&self.space, self.kind, &self.name),
-            )?
-            .matches(row),
-            _ => false,
-        };
-        if !matches || self.space != *space {
-            return Err(invalid(ValidationReason::InvalidState));
+    pub(super) fn command_binding(&self) -> Result<Option<CommandBinding>, PortError> {
+        match self.kind {
+            SpaceKind::Personal => {
+                if self.identity() != identity(&self.owner, &self.space) {
+                    return Err(invalid(ValidationReason::InvalidState));
+                }
+                Ok(Some(CommandBinding::Personal(
+                    self.owner.clone(),
+                    self.space.clone(),
+                )))
+            }
+            SpaceKind::Shared => {
+                let command = Command::new(
+                    self.identity(),
+                    "create-space",
+                    (&self.space, self.kind, &self.name),
+                )?;
+                Ok(Some(CommandBinding::Shared(
+                    command.into(),
+                    self.space.clone(),
+                )))
+            }
+            SpaceKind::Instance => Ok(None),
         }
-        Ok(())
     }
 }
 
@@ -422,29 +502,11 @@ pub(super) async fn stage_space(
     Ok(id)
 }
 impl ControlService {
-    pub(super) async fn load_space_receipt(
-        &self,
-        budget: &OperationBudget,
-        request: &RequestId,
+    pub(super) fn load_space_receipt(
         receipt: Option<SpaceReceipt>,
     ) -> Result<CatalogSpace, PortError> {
         let SpaceReceipt(space, history, last_seq, slug) =
             receipt.ok_or_else(|| invalid(ValidationReason::InvalidState))?;
-        let slug = match slug {
-            Some(slug) => slug,
-            None => {
-                // Historical receipts predate Space slugs in this DTO.
-                let current = budget
-                    .run(
-                        self.catalog
-                            .space(budget.context(request.clone()), space.id.clone()),
-                        CommitEffect::Unknown,
-                    )
-                    .await?;
-                current.history.check(&history)?;
-                current.slug
-            }
-        };
         Ok(CatalogSpace {
             space,
             slug,
@@ -467,68 +529,6 @@ impl ControlService {
             self.finish_space_operation(budget, &RequestId::parse(&pending.operation_id)?)
                 .await?;
         }
-        // Idempotently provision the singleton Instance Space on upgraded
-        // installations that already have an admin account but predate `instance_space`.
-        let has_instance: Option<(String,)> = budget
-            .run(
-                async {
-                    read_rows!(
-                        &self.store.backend,
-                        (String,),
-                        fetch_optional,
-                        "SELECT space_id FROM instance_space WHERE singleton=1",
-                        "SELECT space_id FROM v1_control.instance_space WHERE singleton=1";
-                    )
-                },
-                CommitEffect::NotCommitted,
-            )
-            .await?;
-        if has_instance.is_some() {
-            return Ok(());
-        }
-        let mut tx = self.store.write(budget.clone()).await?;
-        let staged = budget
-            .run(
-                async {
-                    if let Transaction::Postgres(inner) = tx.inner_mut() {
-                        sqlx::query("SELECT pg_advisory_xact_lock($1)")
-                            .bind(0x4e54_424f_4f54_i64)
-                            .execute(&mut **inner)
-                            .await
-                            .map_err(database)?;
-                    }
-                    let existing: Option<(String,)> = rows!(
-                        tx.inner_mut(),
-                        (String,),
-                        fetch_optional,
-                        "SELECT space_id FROM instance_space WHERE singleton=1",
-                        "SELECT space_id FROM v1_control.instance_space WHERE singleton=1";
-                    )?;
-                    if existing.is_some() {
-                        return Ok(None);
-                    }
-                    let admin: Option<UsersRow> = rows!(
-                        tx.inner_mut(),
-                        UsersRow,
-                        fetch_optional,
-                        "SELECT * FROM users WHERE is_admin=1 ORDER BY created_at,user_id LIMIT 1",
-                        "SELECT * FROM v1_control.users WHERE is_admin=1 ORDER BY created_at,user_id LIMIT 1";
-                    )?;
-                    let Some(admin) = admin else {
-                        return Ok(None);
-                    };
-                    let space_id = SpaceId::from_bytes(token::random()?);
-                    let now = self.clock.now_ms()?;
-                    let op = stage_instance(tx.inner_mut(), &admin, space_id, now).await?;
-                    Ok(Some(op))
-                },
-                CommitEffect::NotCommitted,
-            )
-            .await?;
-        budget.commit_tx(tx).await?;
-        if let Some(op) = staged {
-            self.finish_space_operation(budget, &op).await?;
-        }
         Ok(())
     }
     pub(super) async fn finish_space_operation(
@@ -542,7 +542,7 @@ impl ControlService {
             },CommitEffect::Unknown).await?;
             let (pending, receipt) = row.decode_creation()?;
             if row.state=="committed" {
-                return self.load_space_receipt(budget, id, receipt).await;
+                return Self::load_space_receipt(receipt);
             }
             let identity = catalog_identity(id, pending.identity());
             let catalog=budget.run(self.catalog.ensure_space(budget.context(id.clone()),EnsureCatalogSpace{identity,owner:pending.owner.clone(),space:CreateSpace{id:pending.space.clone(),kind:pending.kind,name:pending.name.clone()}}),CommitEffect::Unknown).await?;

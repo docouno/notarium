@@ -14,62 +14,116 @@ use notarium_core::{
 };
 use serde::{Serialize, de::DeserializeOwned};
 
-/// A paused schedule may resume at its saved due. Every retained run must
-/// precede that due, and its slot must stay covered by the monotonic edit
-/// guard after retention removes the receipt. An exhausted calendar has no
-/// due, and an overdue catch-up may legitimately precede the last edit.
+/// The bounded subset of a schedule needed to check retained runs.
+#[derive(sqlx::FromRow)]
+pub struct ScheduleRunGuard {
+    owner_id: String,
+    space_id: String,
+    deleted_at: Option<i64>,
+    revision: i64,
+    config_revision: i64,
+    updated_at: i64,
+    next_slot_utc_ms: Option<i64>,
+}
+
+impl ScheduleRunGuard {
+    /// Project a validated schedule without retaining its prompt or approvals.
+    pub fn from_schedule(row: &TargetRecord) -> Result<Self, PortError> {
+        let TargetRecord::AgentSchedules {
+            owner_id,
+            space_id,
+            deleted_at,
+            revision,
+            config_revision,
+            updated_at,
+            next_slot_utc_ms,
+            ..
+        } = row
+        else {
+            return Err(invalid(ValidationReason::InvalidState));
+        };
+        Ok(Self {
+            owner_id: owner_id.clone(),
+            space_id: space_id.clone(),
+            deleted_at: *deleted_at,
+            revision: *revision,
+            config_revision: *config_revision,
+            updated_at: *updated_at,
+            next_slot_utc_ms: *next_slot_utc_ms,
+        })
+    }
+
+    /// A paused schedule may resume at its saved due. Every retained run must
+    /// precede that due, and its slot must stay covered by the monotonic edit
+    /// guard after retention removes the receipt. An exhausted calendar has no
+    /// due, and an overdue catch-up may legitimately precede the last edit.
+    pub fn check_run(
+        &self,
+        schedule_id: &str,
+        slot_utc_ms: i64,
+        keeper_log_id: Option<&str>,
+        keeper_project_folder_id: Option<&str>,
+    ) -> Result<(), PortError> {
+        if self.deleted_at.is_none()
+            && (self.revision == self.config_revision
+                || slot_utc_ms > self.updated_at
+                || self.next_slot_utc_ms.is_some_and(|due| slot_utc_ms >= due))
+        {
+            return Err(invalid(ValidationReason::InvalidState));
+        }
+        let Some(log) = keeper_log_id else {
+            // Historical runs without logs have no project binding.
+            return Ok(());
+        };
+        let project = keeper_project_folder_id.map(FolderId::parse).transpose()?;
+        let expected = schedule_log_id(
+            &ScheduleId::parse(schedule_id)?,
+            &self.owner_id,
+            &SpaceId::parse(&self.space_id)?,
+            project.as_ref(),
+        );
+        if log != expected.as_str() {
+            return Err(invalid(ValidationReason::InvalidState));
+        }
+        Ok(())
+    }
+}
+
 pub(super) async fn validate_schedule_slots(tx: &mut Transaction) -> Result<(), PortError> {
     #[derive(sqlx::FromRow)]
     struct Run {
         schedule_id: String,
-        owner_id: String,
-        space_id: String,
+        #[sqlx(flatten)]
+        schedule: ScheduleRunGuard,
+        slot_utc_ms: i64,
         keeper_log_id: Option<String>,
         keeper_project_folder_id: Option<String>,
-        slot_conflict: bool,
     }
 
     // Stream one join, including tombstones whose audit is still readable.
     // The owner and Space are immutable. The project belongs to the run.
     let mut runs = match tx {
         Transaction::Sqlite(conn) => sqlx::query_as::<_, Run>(
-            "SELECT s.schedule_id,s.owner_id,s.space_id,r.keeper_log_id,r.keeper_project_folder_id,
-                s.deleted_at IS NULL AND (s.revision=s.config_revision OR r.slot_utc_ms>s.updated_at
-                    OR (s.next_slot_utc_ms IS NOT NULL AND r.slot_utc_ms>=s.next_slot_utc_ms)) AS slot_conflict
+            "SELECT s.schedule_id,s.owner_id,s.space_id,s.deleted_at,s.revision,s.config_revision,
+                    s.updated_at,s.next_slot_utc_ms,r.slot_utc_ms,r.keeper_log_id,r.keeper_project_folder_id
              FROM agent_schedules s JOIN agent_schedule_runs r ON r.schedule_id=s.schedule_id",
         )
         .fetch(&mut **conn),
         Transaction::Postgres(conn) => sqlx::query_as::<_, Run>(
-            "SELECT s.schedule_id,s.owner_id,s.space_id,r.keeper_log_id,r.keeper_project_folder_id,
-                s.deleted_at IS NULL AND (s.revision=s.config_revision OR r.slot_utc_ms>s.updated_at
-                    OR (s.next_slot_utc_ms IS NOT NULL AND r.slot_utc_ms>=s.next_slot_utc_ms)) AS slot_conflict
+            "SELECT s.schedule_id,s.owner_id,s.space_id,s.deleted_at,s.revision,s.config_revision,
+                    s.updated_at,s.next_slot_utc_ms,r.slot_utc_ms,r.keeper_log_id,r.keeper_project_folder_id
              FROM v1_control.agent_schedules s JOIN v1_control.agent_schedule_runs r ON r.schedule_id=s.schedule_id",
         )
         .fetch(&mut **conn),
     };
     while let Some(run) = runs.try_next().await.map_err(database_not_committed)? {
         tokio::task::consume_budget().await;
-        if run.slot_conflict {
-            return Err(invalid(ValidationReason::InvalidState));
-        }
-        let Some(log) = run.keeper_log_id else {
-            // Historical runs without logs have no project binding.
-            continue;
-        };
-        let project = run
-            .keeper_project_folder_id
-            .as_deref()
-            .map(FolderId::parse)
-            .transpose()?;
-        let expected = schedule_log_id(
-            &ScheduleId::parse(&run.schedule_id)?,
-            &run.owner_id,
-            &SpaceId::parse(&run.space_id)?,
-            project.as_ref(),
-        );
-        if log != expected.as_str() {
-            return Err(invalid(ValidationReason::InvalidState));
-        }
+        run.schedule.check_run(
+            &run.schedule_id,
+            run.slot_utc_ms,
+            run.keeper_log_id.as_deref(),
+            run.keeper_project_folder_id.as_deref(),
+        )?;
     }
     Ok(())
 }

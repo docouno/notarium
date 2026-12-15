@@ -12,11 +12,10 @@ use notarium_core::{
     ids::{AgentRunId, FolderId, LeaseEpoch, NoteId, ViewKey},
     patch::CarrierEditOrigin,
     ports::{
-        BoardDelta, ChangeRead, ChangeReadResult, ContentJobPort, CreateNote, EditNote,
-        EventBusPort, GroupCount, GroupKey, MaintenanceContext, MoveBoardCard, MoveNote,
-        NoteRevision, NoteWritePort, PageLimit, RankExpectation, ServiceAuthority, ServicePurpose,
-        SpaceContext, SpaceEvent, SpaceEventKind, StructuralReadPort, ViewGraphPort, ViewQuery,
-        ViewRef, ViewResult,
+        BoardDelta, ChangeRead, ChangeReadResult, CreateNote, EditNote, EventBusPort, GroupCount,
+        GroupKey, MaintenanceContext, MoveBoardCard, MoveNote, NoteRevision, NoteWritePort,
+        PageLimit, RankExpectation, ServiceAuthority, ServicePurpose, SpaceContext, SpaceEvent,
+        SpaceEventKind, StructuralReadPort, ViewGraphPort, ViewQuery, ViewRef, ViewResult,
     },
     query::{FieldFilterAstV1, Predicate, ReadRequest},
     receipt::{AwaitWatermarks, CausalBasis, ChangeCursor},
@@ -1405,6 +1404,7 @@ async fn mixed_provider_ceiling_board_hides_unranked_cards(
                 completed_units: 0,
                 total_units: None,
                 lease: notarium_core::ids::LeaseEpoch::new(1).unwrap(),
+                import_diagnostic: None,
                 artifacts: Vec::new(),
             }),
         },
@@ -1754,44 +1754,73 @@ async fn mixed_provider_ceiling_board_hides_unranked_cards(
         )
         .await
         .unwrap();
+    struct TestArchiveLease;
+    impl notarium_core::ports::RevocationLease for TestArchiveLease {
+        fn check(&self) -> Result<(), PortError> {
+            Ok(())
+        }
+    }
+    impl notarium_core::ports::ArchiveRevocationLease for TestArchiveLease {
+        fn revalidate_archive(&self) -> notarium_core::ports::PortFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+    let archive_owner = SpaceContext::new(
+        notarium_core::auth::EngineAuthContext::for_human(
+            notarium_core::auth::VerifiedHuman::attest(
+                ab_owner.auth().principal().clone(),
+                ab_owner.auth().grant().clone(),
+                ab_owner.auth().spaces().clone(),
+                false,
+            )
+            .with_human_management(true)
+            .with_credential(notarium_core::auth::AuthenticatedCredential::TrustedNone),
+        ),
+        ab_scope.clone(),
+        budget(),
+    )
+    .unwrap();
     let skill_export_job = store
-        .create_job(
-            ab_owner.clone(),
+        .create_archive_job(
+            archive_owner.clone(),
             mutation(
-                &ab_owner,
+                &archive_owner,
                 notarium_core::ports::ContentJobKind::Export {
                     notes: vec![skill_note],
                     encrypted: false,
                 },
             ),
+            Box::new(TestArchiveLease),
         )
         .await
         .unwrap()
         .value;
     let encrypted_job = store
-        .create_job(
-            ab_owner.clone(),
+        .create_archive_job(
+            archive_owner.clone(),
             mutation(
-                &ab_owner,
+                &archive_owner,
                 notarium_core::ports::ContentJobKind::Export {
                     notes: Vec::new(),
                     encrypted: true,
                 },
             ),
+            Box::new(TestArchiveLease),
         )
         .await
         .unwrap()
         .value;
     let plain_job = store
-        .create_job(
-            ab_owner.clone(),
+        .create_archive_job(
+            archive_owner.clone(),
             mutation(
-                &ab_owner,
+                &archive_owner,
                 notarium_core::ports::ContentJobKind::Export {
                     notes: Vec::new(),
                     encrypted: false,
                 },
             ),
+            Box::new(TestArchiveLease),
         )
         .await
         .unwrap()

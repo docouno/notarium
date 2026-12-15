@@ -65,7 +65,7 @@ fn deferred_publication_retains_its_directory_and_rejects_a_replaced_binding() {
     let original = shard.with_extension("original");
     fs::rename(shard, &original).unwrap();
     fs::create_dir(shard).unwrap();
-    staged.unwrap().rename_into_place().unwrap();
+    staged.unwrap().publish_into_place().unwrap();
     assert!(!blob.exists());
     assert_eq!(
         fs::read(original.join(blob.file_name().unwrap())).unwrap(),

@@ -440,16 +440,16 @@ async fn wide_subtree_probes_children_by_parent_before_analyze() {
             }
             let mut cstmt = conn
                 .prepare(
-                    "INSERT INTO chat_entries(space_id,thread_id,entry_seq,parent_seq,kind,tool_call_id,author_id,agent_run_id,inline_text,payload_blake3,referenced_notes_json,ext_space_tainted,is_chain_node,branch_depth,anc_16_seq,anc_256_seq,revision_id,created_space_seq,checkpoint_stale,body_format,compacts_through)
-                     VALUES (?1,'thr_1',?2,?3,?4,NULL,'act_1',NULL,'hi',NULL,'[]',0,1,?2,NULL,NULL,?5,?2,0,0,?6)",
+                    "INSERT INTO chat_entries(space_id,thread_id,entry_seq,parent_seq,kind,tool_call_id,author_id,agent_run_id,inline_text,payload_blake3,referenced_notes_json,ext_space_tainted,human_origin,is_chain_node,branch_depth,anc_16_seq,anc_256_seq,revision_id,created_space_seq,checkpoint_stale,body_format,compacts_through)
+                     VALUES (?1,'thr_1',?2,?3,?4,NULL,'act_1',NULL,'hi',NULL,'[]',0,?7,1,?2,NULL,NULL,?5,?2,0,0,?6)",
                 )
                 .unwrap();
             for i in 1..=1000i64 {
                 let parent = (i > 1).then_some(i - 1);
-                let (kind, compacts_through) = if i == 10 || i == 250 {
-                    ("compaction", Some(i - 1))
+                let (kind, human_origin, compacts_through) = if i == 10 || i == 250 {
+                    ("compaction", 0i64, Some(i - 1))
                 } else {
-                    ("human", None)
+                    ("human", 1i64, None)
                 };
                 cstmt
                     .execute(rusqlite::params![
@@ -459,6 +459,7 @@ async fn wide_subtree_probes_children_by_parent_before_analyze() {
                         kind,
                         format!("rev_ch_{i:04}"),
                         compacts_through,
+                        human_origin,
                     ])
                     .unwrap();
             }
@@ -1059,6 +1060,24 @@ async fn wide_subtree_probes_children_by_parent_before_analyze() {
             }
             assert!(unlink.get_status(rusqlite::StatementStatus::VmStep) < 500);
 
+            conn.execute_batch("BEGIN").unwrap();
+            let mut finalize = conn
+                .prepare(notarium_canonical::blobs::FINALIZE_PUBLICATIONS_SQL)
+                .unwrap();
+            sample_digest[0..8].copy_from_slice(&398i64.to_be_bytes());
+            let updated = finalize
+                .execute(rusqlite::params![
+                    9999i64,
+                    scope.space_id.as_str(),
+                    &sample_digest[..],
+                    "ret_0398",
+                ])
+                .unwrap();
+            assert_eq!(updated, 1);
+            let steps = finalize.get_status(rusqlite::StatementStatus::VmStep);
+            assert!(steps < 500, "{phase} finalization used {steps} VM steps");
+            conn.execute_batch("ROLLBACK").unwrap();
+
             let retire_unused_details = conn
                 .prepare(&format!(
                     "EXPLAIN QUERY PLAN {}",
@@ -1237,10 +1256,10 @@ async fn wide_subtree_probes_children_by_parent_before_analyze() {
             sqlx::query(
                 "INSERT INTO chat_entries
                     (space_id, thread_id, entry_seq, parent_seq, revision_id, kind, author_id,
-                     inline_text, referenced_notes_json, ext_space_tainted, is_chain_node,
-                     branch_depth, created_space_seq, redacted_at_seq, checkpoint_stale,
-                     body_format, compacts_through)
-                 VALUES ($1,$2,$3,NULL,$4,$5,'u1',$6,'[]',0,0,$7,$8,$9,0,0,$10)",
+                     inline_text, referenced_notes_json, ext_space_tainted, human_origin,
+                     is_chain_node, branch_depth, created_space_seq, redacted_at_seq,
+                     checkpoint_stale, body_format, compacts_through)
+                 VALUES ($1,$2,$3,NULL,$4,$5,'u1',$6,'[]',0,0,0,$7,$8,$9,0,0,$10)",
             )
             .bind(scope.space_id.as_str())
             .bind(&th_id)
@@ -1505,7 +1524,13 @@ async fn wide_subtree_probes_children_by_parent_before_analyze() {
     .join("\n");
     assert!(
         pg_pending_ret.contains("idx_blob_retirement_targets_digest")
-            && pg_pending_ret.contains("blob_retirements_pkey")
+            && (pg_pending_ret.contains("blob_retirements_pkey")
+                || pg_pending_ret.contains("idx_blob_retirements_recovery"))
+            && pg_pending_ret.lines().any(|line| {
+                line.contains("Index Cond:")
+                    && line.contains("space_id")
+                    && line.contains("retirement_id")
+            })
             && !pg_pending_ret.contains("never executed")
             && !pg_pending_ret.contains("Seq Scan"),
         "PG16 expected digest and retirement key seeks, got:\n{pg_pending_ret}"
@@ -1539,16 +1564,73 @@ async fn wide_subtree_probes_children_by_parent_before_analyze() {
     .await
     .unwrap()
     .join("\n");
+    pg_sample_digest[24..32].copy_from_slice(&1498i64.to_be_bytes());
+    let pg_finalize = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(format!(
+        "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) {}",
+        notarium_canonical::blobs::FINALIZE_PUBLICATIONS_SQL
+    )))
+    .bind(9999i64)
+    .bind(scope.space_id.as_str())
+    .bind(&pg_sample_digest[..])
+    .bind("ret_1498")
+    .fetch_all(&mut conn)
+    .await
+    .unwrap()
+    .join("\n");
     sqlx::raw_sql(sqlx::AssertSqlSafe("ROLLBACK"))
         .execute(&mut conn)
         .await
         .unwrap();
+    assert!(
+        pg_finalize.contains("idx_blob_publications_digest_state")
+            && !pg_finalize.contains("never executed")
+            && !pg_finalize.contains("Seq Scan"),
+        "PG16 finalization must seek the retiring publication, got:\n{pg_finalize}"
+    );
     assert!(
         pg_retire_unused.contains("uq_blob_publications_active_digest")
             && pg_retire_unused.contains("idx_blob_publications_digest_state")
             && !pg_retire_unused.contains("Seq Scan"),
         "PG16 RETIRE_UNUSED_DIGEST must use both partial blob_publications indexes without Seq Scan, got:\n{pg_retire_unused}"
     );
+
+    // Keep just the last retirement pending. Probe the generic plan with
+    // the previous distribution's statistics and again after ANALYZE.
+    sqlx::query(
+        "UPDATE blob_retirements SET status='completed', completed_at_ms=5000
+         WHERE status='pending' AND retirement_id <> 'ret_1500'",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    for analyzed in [false, true] {
+        if analyzed {
+            sqlx::query("ANALYZE blob_retirements")
+                .execute(&mut conn)
+                .await
+                .unwrap();
+        }
+        let plan = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) {}",
+            notarium_canonical::domain::purge::PG_RETIREMENT_PAGE
+        )))
+        .bind(scope.space_id.as_str())
+        .bind(scope.incarnation.as_bytes().as_slice())
+        .bind("")
+        .bind(2_i64)
+        .bind(false)
+        .fetch_all(&mut conn)
+        .await
+        .unwrap()
+        .join("\n");
+        assert!(
+            plan.contains("idx_blob_retirements_recovery")
+                && plan.lines().any(|line| line.contains("Index Cond:")
+                    && line.contains("space_id =")
+                    && line.contains("retirement_id >")),
+            "PG16 retirement recovery, analyzed={analyzed}:\n{plan}"
+        );
+    }
 
     runtime.shutdown().await.unwrap();
     fixtures.drop_pg_schema(&schema).await;

@@ -26,8 +26,7 @@ pub enum HistoryIncarnationPolicy {
     SpaceRoot,
     /// Space-scoped history table rebound to the new `history_incarnation` on restore.
     RebindOnRestore,
-    /// Ephemeral idempotency table (`command_receipts`) cleared for `space_id` on restore
-    /// alongside receipt rows in `payload_owners` and `change_payloads`.
+    /// Clear ephemeral job uploads and idempotency receipts on history rotation.
     DeleteOnRestore,
     /// Active hold table (`backup_holds`) verified empty before cursor rotation.
     MustBeEmptyOnRestore,
@@ -99,6 +98,13 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
         history_incarnation: HistoryIncarnationPolicy::SpaceRoot,
     },
     TableSpec {
+        name: "archive_privacy",
+        primary_key: &["space_id"],
+        columns: &[col("space_id", Text, false), col("generation", Int, false)],
+        indexes: &[],
+        history_incarnation: HistoryIncarnationPolicy::None,
+    },
+    TableSpec {
         name: "folder_heads",
         primary_key: &["space_id", "folder_id"],
         columns: &[
@@ -129,6 +135,7 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
             "uq_folder_heads_active_project",
             "idx_folder_heads_parent_lifecycle",
             "idx_folder_heads_cover",
+            "idx_folder_heads_export_access",
             "idx_folder_heads_active_projects_id",
             "idx_folder_heads_parent_updated",
         ],
@@ -188,6 +195,7 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
             "idx_note_heads_parent_lifecycle",
             "idx_note_heads_active_skills",
             "idx_note_heads_created_seq",
+            "idx_note_heads_export_access",
             "idx_note_heads_keyset",
             "idx_note_heads_space_title_fold",
         ],
@@ -336,6 +344,7 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
             col("admission_state", Text, false),
             col("blob_state", Text, false),
             col("touched_at_ms", Int, false),
+            col("quarantined_at_ms", Int, true),
         ],
         indexes: &["idx_blob_catalog_zero_ref"],
         history_incarnation: HistoryIncarnationPolicy::None,
@@ -416,8 +425,23 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
             col("created_at_ms", Int, false),
             col("completed_at_ms", Int, true),
         ],
-        indexes: &["idx_blob_retirements_status"],
+        indexes: &[
+            "idx_blob_retirements_recovery",
+            "idx_blob_retirements_pending_live",
+        ],
         history_incarnation: HistoryIncarnationPolicy::RebindOnRestore,
+    },
+    TableSpec {
+        name: "blob_gc_retries",
+        primary_key: &["space_id", "retirement_id"],
+        columns: &[
+            col("space_id", Text, false),
+            col("retirement_id", Text, false),
+            col("retry_at_ms", Int, false),
+            col("backoff_ms", Int, false),
+        ],
+        indexes: &["idx_blob_gc_retries_due"],
+        history_incarnation: HistoryIncarnationPolicy::None,
     },
     TableSpec {
         name: "blob_retirement_targets",
@@ -451,27 +475,34 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
             col("witness_json", Text, false),
             col("created_at_ms", Int, false),
             col("owner_generation", Text, false),
+            col("scoped_export", Int, false),
         ],
         indexes: &["idx_backup_holds_space"],
         history_incarnation: HistoryIncarnationPolicy::MustBeEmptyOnRestore,
     },
     TableSpec {
-        name: "backup_artifacts",
-        primary_key: &["artifact_id"],
+        name: "archive_export_cuts",
+        primary_key: &["backup_id", "space_id"],
         columns: &[
-            col("artifact_id", Text, false),
             col("backup_id", Text, false),
-            col("installation_id", Text, false),
-            col("encoding", Text, false),
-            col("schema_version", Int, false),
-            col("artifact_rel_path", Text, false),
-            col("byte_size", Int, false),
-            col("content_blake3", Bytes, false),
-            col("witness_json", Text, false),
-            col("state", Text, false),
-            col("created_at_ms", Int, false),
+            col("space_id", Text, false),
+            col("cutoff_seq", Int, false),
         ],
-        indexes: &["idx_backup_artifacts_backup"],
+        indexes: &["idx_archive_export_cuts_space"],
+        history_incarnation: HistoryIncarnationPolicy::None,
+    },
+    TableSpec {
+        name: "archive_export_shadows",
+        primary_key: &["backup_id", "space_id", "entity_kind", "entity_id"],
+        columns: &[
+            col("backup_id", Text, false),
+            col("space_id", Text, false),
+            col("entity_kind", Text, false),
+            col("entity_id", Text, false),
+            col("payload", Text, false),
+            col("thread_title", Text, true),
+        ],
+        indexes: &[],
         history_incarnation: HistoryIncarnationPolicy::None,
     },
     TableSpec {
@@ -637,7 +668,7 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
             col("created_space_seq", Int, false),
             col("redacted_at_seq", Int, true),
             col("checkpoint_stale", Int, false),
-            col("human_origin", Int, true),
+            col("human_origin", Int, false),
             col("body_format", Int, false),
             col("compacts_through", Int, true),
             col("branch_egress_json", Text, true),
@@ -756,6 +787,9 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
             col("job_id", Text, false),
             col("job_kind", Text, false),
             col("payload_msgpack", Bytes, true),
+            col("delegation_msgpack", Bytes, true),
+            col("import_plan_digest", Bytes, true),
+            col("import_plan_msgpack", Bytes, true),
             col("payload_erased_by_purge", Int, false),
             col("required_classes_mask", Int, false),
             col("state", Text, false),
@@ -770,6 +804,7 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
             col("error_ref", Bytes, true),
             col("created_seq", Int, false),
             col("updated_seq", Int, false),
+            col("claim_space_epoch", Int, true),
         ],
         indexes: &[
             "idx_content_jobs_queued",
@@ -779,8 +814,60 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
             "idx_content_jobs_state_created_seq",
             "idx_content_jobs_mask_created_seq",
             "idx_content_jobs_state_mask_created_seq",
+            "idx_content_jobs_claim",
+            "idx_content_jobs_export_access",
+            "idx_content_jobs_reclaim",
         ],
         history_incarnation: HistoryIncarnationPolicy::None,
+    },
+    TableSpec {
+        name: "archive_artifacts",
+        primary_key: &["space_id", "artifact_id"],
+        columns: &[
+            col("space_id", Text, false),
+            col("artifact_id", Text, false),
+            col("job_id", Text, false),
+            col("privacy_generation", Int, false),
+            col("expires_at_ms", Int, false),
+            col("object_msgpack", Bytes, false),
+            col("object_namespace", Bytes, false),
+        ],
+        indexes: &["idx_archive_artifacts_expiry"],
+        history_incarnation: HistoryIncarnationPolicy::None,
+    },
+    TableSpec {
+        name: "archive_import_sources",
+        primary_key: &["space_id", "job_id"],
+        columns: &[
+            col("space_id", Text, false),
+            col("job_id", Text, false),
+            col("artifact_id", Text, false),
+            col("object_msgpack", Bytes, false),
+        ],
+        indexes: &["idx_archive_import_sources_artifact"],
+        history_incarnation: HistoryIncarnationPolicy::None,
+    },
+    TableSpec {
+        name: "archive_uploads",
+        primary_key: &["space_id", "artifact_id"],
+        columns: &[
+            col("space_id", Text, false),
+            col("artifact_id", Text, false),
+            col("job_id", Text, true),
+            col("history_incarnation", Bytes, false),
+            col("lease_epoch", Int, true),
+            col("object_kind", Text, false),
+            col("object_bytes", Int, false),
+            col("state", Text, false),
+            col("created_at_ms", Int, false),
+            col("object_namespace", Bytes, false),
+            col("put_until_ms", Int, true),
+            col("source_deadline_ms", Int, true),
+            col("source_owner", Text, true),
+            col("source_object", Bytes, true),
+        ],
+        indexes: &["idx_archive_uploads_created"],
+        history_incarnation: HistoryIncarnationPolicy::DeleteOnRestore,
     },
     TableSpec {
         name: "space_job_progress_versions",
@@ -833,7 +920,11 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
             col("created_at_ms", Int, false),
             col("updated_at_ms", Int, false),
         ],
-        indexes: &["idx_pending_purges_phase", "idx_pending_purges_successor"],
+        indexes: &[
+            "idx_pending_purges_phase",
+            "idx_pending_purges_incomplete",
+            "idx_pending_purges_successor",
+        ],
         history_incarnation: HistoryIncarnationPolicy::RebindOnRestore,
     },
     TableSpec {
@@ -975,6 +1066,23 @@ pub(crate) fn checksum_tables(
     ContentDigest::from_bytes(*hasher.finalize().as_bytes())
 }
 
+/// Runtime-only PostgreSQL projection lease table. Excluded from
+/// `CANONICAL_TABLES` (and backup archives/manifest checksum), but verified
+/// structurally alongside canonical tables on PostgreSQL.
+pub const PROJECTION_SPACE_OWNERS_SPEC: TableSpec = TableSpec {
+    name: "projection_space_owners",
+    primary_key: &["space_id"],
+    columns: &[
+        col("space_id", Text, false),
+        col("history_incarnation", Bytes, false),
+        col("active_epoch", Int, false),
+        col("process_id", Text, false),
+        col("phase", Text, false),
+    ],
+    indexes: &[],
+    history_incarnation: HistoryIncarnationPolicy::None,
+};
+
 pub fn expected_table_names() -> BTreeSet<&'static str> {
     CANONICAL_TABLES.iter().map(|t| t.name).collect()
 }
@@ -984,4 +1092,90 @@ pub fn expected_index_names() -> BTreeSet<&'static str> {
         .iter()
         .flat_map(|t| t.indexes.iter().copied())
         .collect()
+}
+
+/// 32-bit `INTEGER` columns in the PostgreSQL canonical baseline schema.
+/// Kept in parity with `POSTGRES_BASELINE_DDL` by unit test below.
+pub const NARROW_PG_INTEGERS: &[(&str, &str)] = &[
+    ("schema_meta", "singleton_id"),
+    ("schema_meta", "schema_version"),
+    ("schema_meta", "epoch_version"),
+    ("schema_meta", "initialized_at_nsec"),
+    ("schema_meta", "updated_at_nsec"),
+    ("spaces", "created_at_nsec"),
+    ("folder_heads", "is_root"),
+    ("folder_heads", "is_project"),
+    ("folder_heads", "updated_at_nsec"),
+    ("note_heads", "visibility_mask"),
+    ("note_heads", "created_at_nsec"),
+    ("note_heads", "updated_at_nsec"),
+    ("space_field_schemas", "is_current"),
+    ("space_field_schemas", "created_at_nsec"),
+    ("revisions", "created_at_nsec"),
+    ("revision_purge_fences", "created_at_nsec"),
+    ("blob_publications", "manifest_sealed"),
+    ("blob_publications", "part_count"),
+    ("blob_parts", "part_index"),
+    ("blob_parts", "upload_confirmed"),
+    ("blob_retirement_targets", "part_index"),
+    ("blob_retirement_targets", "marker_verified"),
+    ("blob_retirement_targets", "versions_deleted"),
+    ("blob_retirement_targets", "target_completed"),
+    ("backup_holds", "scoped_export"),
+    ("command_receipts", "envelope_version"),
+    ("change_payloads", "erased_by_purge"),
+    ("agent_run_heads", "updated_at_nsec"),
+    ("chat_threads", "created_at_nsec"),
+    ("chat_threads", "updated_at_nsec"),
+    ("chat_entries", "ext_space_tainted"),
+    ("chat_entries", "is_chain_node"),
+    ("chat_entries", "branch_depth"),
+    ("chat_entries", "checkpoint_stale"),
+    ("chat_entries", "human_origin"),
+    ("chat_entries", "body_format"),
+    ("chat_pending_inputs", "mentions_agent"),
+    ("content_jobs", "payload_erased_by_purge"),
+    ("content_jobs", "required_classes_mask"),
+    ("content_jobs", "attempts"),
+    ("space_job_progress_versions", "required_classes_mask"),
+];
+
+pub fn is_pg_narrow_int(table: &str, column: &str) -> bool {
+    NARROW_PG_INTEGERS.contains(&(table, column))
+}
+
+pub fn expected_pg_column_type(table: &str, col: &ColumnSpec) -> &'static str {
+    match col.kind {
+        LogicalColKind::Int if is_pg_narrow_int(table, col.name) => "integer",
+        LogicalColKind::Int => "bigint",
+        LogicalColKind::Text => "text",
+        LogicalColKind::Bytes => "bytea",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::schema::POSTGRES_BASELINE_DDL;
+
+    #[test]
+    fn narrow_pg_integers_match_postgres_baseline_ddl() {
+        let mut from_ddl = BTreeSet::new();
+        for table in CANONICAL_TABLES {
+            let pg_start = format!("CREATE TABLE IF NOT EXISTS {} (", table.name);
+            let (_, rest) = POSTGRES_BASELINE_DDL
+                .split_once(&pg_start)
+                .unwrap_or_else(|| panic!("missing table {}", table.name));
+            let (body, _) = rest.split_once("\n)").unwrap();
+            for line in body.lines() {
+                let mut words = line.split_ascii_whitespace();
+                let Some(name) = words.next() else { continue };
+                if words.next().map(|t| t.trim_end_matches(',')) == Some("INTEGER") {
+                    from_ddl.insert((table.name, name));
+                }
+            }
+        }
+        let compiled: BTreeSet<(&str, &str)> = NARROW_PG_INTEGERS.iter().copied().collect();
+        assert_eq!(compiled, from_ddl);
+    }
 }

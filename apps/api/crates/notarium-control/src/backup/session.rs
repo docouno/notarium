@@ -10,20 +10,25 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
 use tokio::sync::{Notify, mpsc};
 pub(crate) struct Session {
     pub(crate) operation: OperationBudget,
-    pub(crate) receipt: AtomicU8,
     pub(crate) interrupts: Mutex<Vec<rusqlite::InterruptHandle>>,
     original: Cancellation,
     local: Cancellation,
     spool_cancellation: Mutex<Option<Cancellation>>,
     limits: Mutex<BackupBudget>,
     pinned: Mutex<Option<Instant>>,
+    #[cfg(test)]
+    pub(super) fail_late_rollback: AtomicBool,
+    #[cfg(test)]
+    pub(super) spool_copied: AtomicBool,
+    #[cfg(test)]
+    pub(super) late_rollback_injected: Mutex<Option<Arc<AtomicBool>>>,
     started: Instant,
     remaining: Duration,
     wal: Option<PathBuf>,
@@ -36,7 +41,6 @@ pub(crate) struct Session {
     failure: Mutex<Option<PortError>>,
     notify: Notify,
     watch_notify: Notify,
-    worker: Mutex<Option<std::thread::JoinHandle<()>>>,
     commands: Mutex<Option<mpsc::WeakSender<Command>>>,
 }
 impl Session {
@@ -54,13 +58,18 @@ impl Session {
         let started = Instant::now();
         Arc::new(Self {
             operation: OperationBudget::new(call),
-            receipt: AtomicU8::new(0),
             interrupts: Mutex::new(Vec::new()),
             original,
             local,
             spool_cancellation: Mutex::new(None),
             limits: Mutex::new(limits),
             pinned: Mutex::new(None),
+            #[cfg(test)]
+            fail_late_rollback: AtomicBool::new(false),
+            #[cfg(test)]
+            spool_copied: AtomicBool::new(false),
+            #[cfg(test)]
+            late_rollback_injected: Mutex::new(None),
             started,
             remaining,
             wal,
@@ -73,16 +82,11 @@ impl Session {
             failure: Mutex::new(None),
             notify: Notify::new(),
             watch_notify: Notify::new(),
-            worker: Mutex::new(None),
             commands: Mutex::new(None),
         })
     }
     pub(crate) fn elapsed(&self) -> Duration {
         self.started.elapsed()
-    }
-    pub(crate) fn set_worker(&self, worker: std::thread::JoinHandle<()>) -> Result<(), PortError> {
-        *self.worker.lock().map_err(|_| failure())? = Some(worker);
-        Ok(())
     }
     pub(crate) fn set_commands(&self, commands: &mpsc::Sender<Command>) -> Result<(), PortError> {
         *self.commands.lock().map_err(|_| failure())? = Some(commands.downgrade());
@@ -115,7 +119,29 @@ impl Session {
             handles.clear();
         }
     }
+    #[cfg(test)]
+    pub(super) fn rollback_reply(&self, result: Result<(), PortError>) -> Result<(), PortError> {
+        if self.fail_late_rollback.load(Ordering::SeqCst)
+            && self.spool_copied.load(Ordering::SeqCst)
+        {
+            // Simulate an expired snapshot and a lost acknowledgement after
+            // the real rollback. Do not leave an open fixture transaction.
+            if let Some(flag) = self.late_rollback_injected.lock().unwrap().as_ref() {
+                flag.store(true, Ordering::SeqCst);
+            }
+            self.limits.lock().unwrap().retention = BackupRetentionBudget::PostgresSnapshot {
+                max_age: Duration::ZERO,
+            };
+            return Err(failure());
+        }
+        result
+    }
     pub(crate) fn unpin(&self) {
+        // ROLLBACK and the age timer can wake in the same scheduler turn.
+        // Save a missed deadline at the ACK, before forgetting the pin time.
+        if self.wal.is_none() {
+            self.should_interrupt();
+        }
         if let Ok(mut at) = self.pinned.lock() {
             *at = None;
         }
@@ -177,10 +203,14 @@ impl Session {
         self.watch_notify.notify_waiters();
         self.check()
     }
-    pub(crate) fn check(&self) -> Result<(), PortError> {
-        if let Some(error) = self.failure.lock().map_err(|_| failure())?.clone() {
-            return Err(error);
+    pub(super) fn check_failure(&self) -> Result<(), PortError> {
+        match self.failure.lock().map_err(|_| failure())?.clone() {
+            Some(error) => Err(error),
+            None => Ok(()),
         }
+    }
+    fn check_common(&self) -> Result<(BackupBudget, Option<Instant>), PortError> {
+        self.check_failure()?;
         if self.original.is_cancelled()
             || self
                 .spool_cancellation
@@ -194,6 +224,33 @@ impl Session {
         self.operation.check(CommitEffect::NotCommitted)?;
         let limits = *self.limits.lock().map_err(|_| failure())?;
         let pinned = *self.pinned.lock().map_err(|_| failure())?;
+        Ok((limits, pinned))
+    }
+    /// Non-blocking caller-side check for async Tokio worker threads.
+    /// Full filesystem retention and spool-size checks run on the dedicated
+    /// `control-backup` OS thread via `check()`.
+    pub(crate) fn check_async_caller(&self) -> Result<(), PortError> {
+        let (limits, pinned) = self.check_common()?;
+        let bytes = if self.in_memory_spool_bytes.load(Ordering::SeqCst) {
+            self.spool_bytes.load(Ordering::SeqCst)
+        } else {
+            self.final_bytes.load(Ordering::SeqCst)
+        };
+        let retention = match &self.wal {
+            Some(_) => BackupRetentionProgress::SqliteWal { pinned_bytes: 0 },
+            None => BackupRetentionProgress::PostgresSnapshot {
+                age: pinned.map(|at| at.elapsed()).unwrap_or_default(),
+            },
+        };
+        limits.check(BackupProgress {
+            elapsed: self.started.elapsed(),
+            retention,
+            spool_bytes: bytes,
+        })?;
+        Ok(())
+    }
+    pub(crate) fn check(&self) -> Result<(), PortError> {
+        let (limits, pinned) = self.check_common()?;
         let bytes = if self.in_memory_spool_bytes.load(Ordering::SeqCst) {
             self.spool_bytes.load(Ordering::SeqCst)
         } else {
@@ -244,17 +301,31 @@ impl Session {
         }
         delay
     }
+    pub(crate) fn record_failure(&self, error: PortError) {
+        if let Ok(mut saved) = self.failure.lock() {
+            saved.get_or_insert(error);
+        }
+    }
+    pub(crate) fn check_and_record(&self) -> Result<(), PortError> {
+        if let Err(error) = self.check() {
+            self.record_failure(error.clone());
+            return Err(error);
+        }
+        Ok(())
+    }
+    pub(super) fn should_interrupt(&self) -> bool {
+        let Err(error) = self.check() else {
+            return false;
+        };
+        self.record_failure(error);
+        true
+    }
     pub(crate) async fn watch_background(self: Arc<Self>) {
         while !self.done.load(Ordering::SeqCst) {
             let notified = self.watch_notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if let Err(error) = self.check() {
-                if let Ok(mut saved) = self.failure.lock()
-                    && saved.is_none()
-                {
-                    *saved = Some(error);
-                }
+            if self.should_interrupt() {
                 self.cancel();
                 return;
             }
@@ -293,13 +364,8 @@ impl Session {
             notified.as_mut().enable();
             let result = self.result.lock().map_err(|_| failure())?.clone();
             if let Some(result) = result {
-                let worker = self.worker.lock().map_err(|_| failure())?.take();
-                if let Some(worker) = worker {
-                    tokio::task::spawn_blocking(move || worker.join())
-                        .await
-                        .map_err(|_| failure())?
-                        .map_err(|_| failure())?;
-                }
+                // The owner sends this after dropping its resources and I/O
+                // runtime, independently of the caller's blocking pool.
                 return result;
             }
             notified.await;

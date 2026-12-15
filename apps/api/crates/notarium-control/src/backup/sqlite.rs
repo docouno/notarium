@@ -9,7 +9,7 @@ use rusqlite::{
     Connection, OpenFlags,
     backup::{Backup, StepResult},
 };
-use std::{path::Path, time::Duration};
+use std::{path::Path, sync::Arc, time::Duration};
 const EPOCH: &str = "SELECT epoch_version,state,installation_id,
     EXISTS (SELECT 1 FROM control_operations WHERE state IN ('pending','canonical'))
     FROM v1_storage_epoch WHERE singleton=1";
@@ -175,7 +175,7 @@ impl SqliteCut {
         }
         Ok(expected.clone())
     }
-    pub(crate) fn spool(&mut self, session: &Session) -> Result<(), PortError> {
+    pub(crate) fn spool(&mut self, session: &Arc<Session>) -> Result<(), PortError> {
         if !self.pinned {
             return Err(failure());
         }
@@ -199,16 +199,7 @@ impl SqliteCut {
         destination
             .execute_batch("PRAGMA journal_mode=DELETE;")
             .map_err(|_| failure())?;
-        let mut statement = destination
-            .prepare("PRAGMA integrity_check(1)")
-            .map_err(|_| failure())?;
-        let integrity: String = statement
-            .query_row([], |row| row.get(0))
-            .map_err(|_| failure())?;
-        if integrity != "ok" {
-            return Err(failure());
-        }
-        drop(statement);
+        verify_destination(destination, session)?;
         self.destination
             .take()
             .ok_or_else(failure)?
@@ -234,6 +225,7 @@ impl SqliteCut {
                     }
                 }
             }
+            session.unpin();
             self.pinned = false;
         }
         if self.barrier.close().is_err() {
@@ -249,4 +241,38 @@ impl SqliteCut {
         }
         outcome
     }
+}
+
+pub(super) fn verify_destination(
+    destination: &Connection,
+    session: &Arc<Session>,
+) -> Result<(), PortError> {
+    // The owner's watchdog cannot run while SQLite scans the copy on this thread.
+    // Let SQLite interrupt its own statement and preserve the first failure
+    // for the reply, even if the WAL shrinks before cleanup.
+    let watch = Arc::clone(session);
+    destination
+        .progress_handler(2048, Some(move || watch.should_interrupt()))
+        .map_err(|_| failure())?;
+    let interrupted = |error: rusqlite::Error| {
+        if error.sqlite_error_code() == Some(rusqlite::ErrorCode::OperationInterrupted)
+            && let Err(cause) = session.check()
+        {
+            return cause;
+        }
+        failure()
+    };
+    let integrity: String = destination
+        .query_row("PRAGMA integrity_check(1)", [], |row| row.get(0))
+        .map_err(interrupted)?;
+    let applied = crate::store::sqlite_migrations_applied(destination).map_err(|_| {
+        if let Err(cause) = session.check() {
+            return cause;
+        }
+        failure()
+    })?;
+    if integrity != "ok" || !applied {
+        return Err(failure());
+    }
+    Ok(())
 }

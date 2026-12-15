@@ -30,8 +30,8 @@ use crate::{
     codec::{
         NoteRevisionMetadata, RevisionMetadataEnvelope, RevisionMetadataPayload, doc_class_to_db,
         encode_timestamp_parts, internal_not_committed, new_prefixed_hex_id, new_revision_id,
-        normalize_slug_key, normalize_title_key, now_unix_ms, now_utc_timestamp,
-        unavailable_retryable, unknown_commit_outcome,
+        normalize_title_key, now_unix_ms, now_utc_timestamp, unavailable_retryable,
+        unknown_commit_outcome,
     },
     domain::common::{
         StoredCommittedMintAndPurgeV1, StoredCommittedNoteRevV1, active_note_sibling_exists_tx,
@@ -109,6 +109,38 @@ pub(crate) enum RetirementSelection {
     GcOnly,
 }
 
+// Pin SQLite to the unfinished work. Without current statistics it can prefer
+// the covering phase index or the retirement primary key, including all history.
+const SQLITE_RECOVERY_SPACES: &str =
+    "SELECT space_id FROM pending_purges INDEXED BY idx_pending_purges_incomplete
+     WHERE space_id>$1 AND phase <> 'completed'
+     UNION SELECT space_id FROM blob_retirements INDEXED BY idx_blob_retirements_recovery
+     WHERE space_id>$1 AND status='pending'
+     ORDER BY space_id LIMIT 128";
+
+// The retirement owner can change when a recovery adopts it. The publication's
+// creation epoch stays immutable, including across unsuccessful recovery attempts.
+macro_rules! retirement_page {
+    ($index:literal) => {
+        concat!(
+            "SELECT r.retirement_id, EXISTS(SELECT 1 FROM blob_gc_retries q
+                WHERE q.space_id=r.space_id AND q.retirement_id=r.retirement_id)
+             FROM blob_retirements r ", $index,
+            " WHERE r.space_id=$1 AND r.history_incarnation=$2 AND r.status='pending' AND r.retirement_id>$3
+               AND (NOT $5 OR r.reason='gc')
+               AND (CAST($4 AS BIGINT) IS NULL OR NOT EXISTS (
+                 SELECT 1 FROM blob_publications p WHERE p.space_id=r.space_id AND p.publication_id=r.retirement_id
+                   AND p.owner_epoch >= $4))
+             ORDER BY r.retirement_id LIMIT 128"
+        )
+    };
+}
+
+const SQLITE_RETIREMENT_PAGE: &str = retirement_page!("INDEXED BY idx_blob_retirements_recovery");
+sql_plan_const! {
+    PG_RETIREMENT_PAGE = retirement_page!("");
+}
+
 pub(crate) async fn resume_pending_purges_on_startup(
     store: &CanonicalStore,
 ) -> Result<(), PortError> {
@@ -119,31 +151,36 @@ pub(crate) async fn resume_pending_purges_on_startup(
     ) {
         return Ok(());
     }
-    const SQL: &str = "SELECT space_id FROM pending_purges WHERE (phase < 'completed' OR phase > 'completed')
-        UNION SELECT space_id FROM blob_retirements WHERE status = 'pending'
-        UNION SELECT space_id FROM blob_catalog WHERE ref_count=0 AND blob_state='active' AND admission_state='open'";
-    let spaces: Vec<String> = store
-        .with_read_tx(|tx| {
-            Box::pin(async move {
-                let BackendConn::Sqlite(conn) = tx else {
-                    unreachable!()
-                };
-                sqlx::query_scalar(SQL)
-                    .fetch_all(&mut **conn)
-                    .await
-                    .map_err(|err| internal_not_committed("scan_storage_recovery", err.to_string()))
+    let mut after = String::new();
+    loop {
+        let spaces: Vec<String> = store
+            .with_read_tx(move |tx| {
+                Box::pin(async move {
+                    let BackendConn::Sqlite(conn) = tx else {
+                        unreachable!()
+                    };
+                    sqlx::query_scalar(SQLITE_RECOVERY_SPACES)
+                        .bind(after)
+                        .fetch_all(&mut **conn)
+                        .await
+                        .map_err(|err| {
+                            internal_not_committed("scan_storage_recovery", err.to_string())
+                        })
+                })
             })
-        })
-        .await?;
-    for space in spaces {
-        let space = store.read_space(&SpaceId::parse(&space)?).await?;
-        store
-            .resume_pending_storage_for_space(
-                &space.scope,
-                space.active_epoch,
-                RetirementRecovery::Startup,
-            )
             .await?;
+        let Some(last) = spaces.last() else { break };
+        after = last.clone();
+        for space in spaces {
+            let space = store.read_space(&SpaceId::parse(&space)?).await?;
+            store
+                .resume_pending_storage_for_space(
+                    &space.scope,
+                    space.active_epoch,
+                    RetirementRecovery::Startup,
+                )
+                .await?;
+        }
     }
     Ok(())
 }
@@ -161,7 +198,6 @@ impl CanonicalStore {
             .with_write_tx_for_space(Some(scope.space_id.clone()), |tx| {
                 Box::pin(async move {
                     let space = crate::blobs::lock_and_check_space_tx(tx, &current, epoch).await?;
-                    crate::blobs::plan_unowned_active_blobs_tx(tx, &current, epoch).await?;
                     let pending = has_incomplete_pending_purges_tx(tx, &current.space_id).await?;
                     Ok((space.last_seq, pending))
                 })
@@ -261,29 +297,21 @@ impl CanonicalStore {
     ) -> Result<(), PortError> {
         let mut after = String::new();
         let mut permanent_failure = None;
+        let mut sweep_retries_woken = false;
         let gc_only = selection == RetirementSelection::GcOnly;
         let online_epoch = (recovery == RetirementRecovery::Online).then_some(epoch.get() as i64);
-        // The retirement owner can change when a recovery adopts it. The publication's
-        // creation epoch stays immutable, including across unsuccessful recovery attempts.
-        const PAGE: &str = "SELECT r.retirement_id FROM blob_retirements r
-            WHERE r.space_id=$1 AND r.history_incarnation=$2 AND r.status='pending' AND r.retirement_id>$3
-              AND (NOT $5 OR r.reason='gc')
-              AND (CAST($4 AS BIGINT) IS NULL OR NOT EXISTS (
-                SELECT 1 FROM blob_publications p WHERE p.space_id=r.space_id AND p.publication_id=r.retirement_id
-                  AND p.owner_epoch >= $4))
-            ORDER BY r.retirement_id LIMIT 128";
         loop {
             self.inner.check_writer_epoch(&scope.space_id, epoch)?;
             let current = scope.clone();
             let page_after = after.clone();
-            let ids: Vec<String> = self
+            let ids: Vec<(String, bool)> = self
                 .with_read_tx(|tx| {
                     Box::pin(async move {
                         let sid = current.space_id.as_str();
                         let inc = current.incarnation.as_bytes().as_slice();
                         match tx {
                             BackendConn::Sqlite(conn) => {
-                                sqlx::query_scalar(PAGE)
+                                sqlx::query_as(SQLITE_RETIREMENT_PAGE)
                                     .bind(sid)
                                     .bind(inc)
                                     .bind(page_after)
@@ -293,7 +321,7 @@ impl CanonicalStore {
                                     .await
                             }
                             BackendConn::Postgres(conn) => {
-                                sqlx::query_scalar(PAGE)
+                                sqlx::query_as(PG_RETIREMENT_PAGE)
                                     .bind(sid)
                                     .bind(inc)
                                     .bind(page_after)
@@ -312,7 +340,15 @@ impl CanonicalStore {
             if ids.is_empty() {
                 return permanent_failure.map_or(Ok(()), Err);
             }
-            for id in ids {
+            for (id, scheduled_gc) in ids {
+                if scheduled_gc {
+                    if !sweep_retries_woken {
+                        self.wake_gc_retries();
+                        sweep_retries_woken = true;
+                    }
+                    after = id;
+                    continue;
+                }
                 let mut attempts = self.schedule_retirements(scope, epoch, vec![id.clone()]);
                 if let Err(error) = crate::blobs::retirement_worker::outcome(&mut attempts[0]).await
                     && error != crate::blobs::held_retirement()
@@ -690,7 +726,7 @@ pub(crate) async fn mint_and_purge_impl(
         return Err(DomainError::validation(ValidationReason::InvalidState).into());
     }
     if let Some(explicit_slug) = &request.input.new_slug {
-        let _ = normalize_slug_key(explicit_slug)?;
+        super::folder_cover::validate_new_slug(explicit_slug, false)?;
     }
     // Validate the age armor and prepare the blob under the same deadline as
     // other note writes. The writer resolves an inherited slug from the old head.
@@ -954,12 +990,7 @@ pub(crate) async fn mint_and_purge_impl(
                     .new_slug
                     .clone()
                     .unwrap_or_else(|| old_head.slug.clone());
-                let succ_slug_fold = normalize_slug_key(&succ_slug)?;
-                if succ_slug_fold == super::folder_cover::SLUG {
-                    return Err(
-                        DomainError::validation(ValidationReason::InvalidPathComponent).into(),
-                    );
-                }
+                let succ_slug_fold = super::folder_cover::validate_new_slug(&succ_slug, false)?;
 
                 // Exclude `old_note` since it transitions to `'purged'` in this exact atomic transaction!
                 if active_note_sibling_exists_tx(
@@ -1356,10 +1387,16 @@ async fn finish_committed_purge(
     budget: &notarium_core::ports::CallBudget,
     deadline: &super::common::CommandDeadline,
 ) -> Result<(), PortError> {
-    deadline
+    let outcome = deadline
         .wait(budget, || drive_pending_purge_steps_2_and_3(store, pending))
         .await
-        .map_err(|err| unknown_commit_outcome("purge_completion_interrupted", err.to_string()))?
+        .map_err(|err| unknown_commit_outcome("purge_completion_interrupted", err.to_string()))?;
+    outcome.map_err(|err| {
+        unknown_commit_outcome(
+            "purge_completion_incomplete",
+            format!("Step 1 SQL fence committed; follow-up incomplete: {err}"),
+        )
+    })
 }
 
 async fn drive_pending_purge_steps_2_and_3(
@@ -1385,24 +1422,14 @@ async fn drive_pending_purge_steps_2_and_3(
                 "cas_retirement_step_failed",
             )
             .await;
-            return Err(unknown_commit_outcome(
-                "purge_step2_cas_retirement_incomplete",
-                format!("Step 1 SQL fence committed; CAS retirement incomplete: {err}"),
-            ));
+            return Err(err);
         }
     }
 
-    if let Err(err) =
-        mark_pending_purge_cas_retired(store, &exec.scope, exec.active_epoch, &exec.purge_id).await
-    {
-        return Err(unknown_commit_outcome(
-            "purge_step2_mark_cas_retired_failed",
-            format!("CAS retired, phase update failed: {err}"),
-        ));
-    }
+    mark_pending_purge_cas_retired(store, &exec.scope, exec.active_epoch, &exec.purge_id).await?;
 
     // Step 3: Mark `pending_purges` and `command_receipts` completed!
-    if let Err(err) = mark_pending_purge_completed_tx(
+    mark_pending_purge_completed_tx(
         store,
         &exec.scope,
         exec.active_epoch,
@@ -1410,13 +1437,7 @@ async fn drive_pending_purge_steps_2_and_3(
         &exec.actor_id,
         &exec.idempotency_key,
     )
-    .await
-    {
-        return Err(unknown_commit_outcome(
-            "purge_step3_complete_failed",
-            format!("CAS retired, final completion update failed: {err}"),
-        ));
-    }
+    .await?;
 
     Ok(())
 }
@@ -1846,7 +1867,8 @@ async fn execute_sql_erasure_for_old_note_tx(
                     BackendConn::Sqlite(conn) => {
                         sqlx::query(
                             "UPDATE content_jobs
-                             SET payload_msgpack = NULL, result_msgpack = NULL,
+                             SET payload_msgpack = NULL, delegation_msgpack = NULL,
+                                 result_msgpack = NULL,
                                  artifacts_json = '[]', payload_erased_by_purge = 1,
                                  required_classes_mask = required_classes_mask | ?
                              WHERE space_id = ? AND job_id = ?",
@@ -1863,7 +1885,8 @@ async fn execute_sql_erasure_for_old_note_tx(
                     BackendConn::Postgres(conn) => {
                         sqlx::query(
                             "UPDATE content_jobs
-                             SET payload_msgpack = NULL, result_msgpack = NULL,
+                             SET payload_msgpack = NULL, delegation_msgpack = NULL,
+                                 result_msgpack = NULL,
                                  artifacts_json = '[]', payload_erased_by_purge = 1,
                                  required_classes_mask = required_classes_mask | $1
                              WHERE space_id = $2 AND job_id = $3",
@@ -1884,8 +1907,6 @@ async fn execute_sql_erasure_for_old_note_tx(
     }
 
     receipt_pointers::clear(tx, scope, &erased_detail_ids).await?;
-    scrub_legacy_mint_and_purge_receipts_tx(tx, scope, &old_head.note_id, &erased_detail_ids)
-        .await?;
 
     // Erase all payload_owners referencing `old_note`!
     match tx {
@@ -1962,7 +1983,6 @@ async fn execute_sql_erasure_for_old_note_tx(
     // 5c. Scrub any prior MintAndPurge pending_purges rows where this purged note was
     //     recorded as the encrypted successor so neither its RevisionId nor un-scrubbed
     //     receipt detail survives hard purge or leaks into subsequent backups.
-    scrub_pending_purge_successor_receipts_tx(tx, scope, &old_head.note_id).await?;
     match tx {
         BackendConn::Sqlite(conn) => {
             sqlx::query(
@@ -2033,22 +2053,20 @@ async fn ensure_no_active_backup_holds_for_purge_tx(
     space_id: &SpaceId,
 ) -> Result<(), PortError> {
     let hold_exists: Option<i64> = match tx {
-        BackendConn::Sqlite(conn) => {
-            sqlx::query_scalar("SELECT 1 FROM backup_holds WHERE space_id = ? LIMIT 1")
-                .bind(space_id.as_str())
-                .fetch_optional(&mut **conn)
-                .await
-                .map_err(|err| {
-                    internal_not_committed("sqlite_purge_check_holds", err.to_string())
-                })?
-        }
-        BackendConn::Postgres(conn) => {
-            sqlx::query_scalar("SELECT 1::BIGINT FROM backup_holds WHERE space_id = $1 LIMIT 1")
-                .bind(space_id.as_str())
-                .fetch_optional(&mut **conn)
-                .await
-                .map_err(|err| crate::runtime::pg_read_error("pg_purge_check_holds", err))?
-        }
+        BackendConn::Sqlite(conn) => sqlx::query_scalar(
+            "SELECT 1 FROM backup_holds WHERE space_id = ? AND scoped_export=0 LIMIT 1",
+        )
+        .bind(space_id.as_str())
+        .fetch_optional(&mut **conn)
+        .await
+        .map_err(|err| internal_not_committed("sqlite_purge_check_holds", err.to_string()))?,
+        BackendConn::Postgres(conn) => sqlx::query_scalar(
+            "SELECT 1::BIGINT FROM backup_holds WHERE space_id = $1 AND scoped_export=0 LIMIT 1",
+        )
+        .bind(space_id.as_str())
+        .fetch_optional(&mut **conn)
+        .await
+        .map_err(|err| crate::runtime::pg_read_error("pg_purge_check_holds", err))?,
     };
     if hold_exists.is_some() {
         return Err(unavailable_retryable(
@@ -2296,149 +2314,6 @@ async fn load_completed_receipt_for_idempotency(
         .await
 }
 
-async fn scrub_command_receipt_envelope_for_note_tx(
-    tx: &mut BackendConn<'_>,
-    space_id: &SpaceId,
-    incarnation: Option<&[u8]>,
-    actor_id: &str,
-    idempotency_key: &str,
-    purged_note: &NoteId,
-) -> Result<(), PortError> {
-    let zero_rev = RevisionId::from_bytes([0u8; 16]);
-    let rows: Vec<(Vec<u8>, Vec<u8>)> = match (&mut *tx, incarnation) {
-        (BackendConn::Sqlite(conn), Some(inc)) => {
-            let found = sqlx::query(
-                "SELECT history_incarnation, sanitized_envelope_msgpack FROM command_receipts
-                 WHERE space_id = ? AND history_incarnation = ? AND actor_id = ? AND idempotency_key = ?",
-            )
-            .bind(space_id.as_str())
-            .bind(inc)
-            .bind(actor_id)
-            .bind(idempotency_key)
-            .fetch_all(&mut **conn)
-            .await
-            .map_err(|err| internal_not_committed("sqlite_load_legacy_rcpt", err.to_string()))?;
-            found
-                .into_iter()
-                .map(|r| {
-                    (
-                        r.get("history_incarnation"),
-                        r.get("sanitized_envelope_msgpack"),
-                    )
-                })
-                .collect()
-        }
-        (BackendConn::Sqlite(conn), None) => {
-            let found = sqlx::query(
-                "SELECT history_incarnation, sanitized_envelope_msgpack FROM command_receipts
-                 WHERE space_id = ? AND actor_id = ? AND idempotency_key = ?",
-            )
-            .bind(space_id.as_str())
-            .bind(actor_id)
-            .bind(idempotency_key)
-            .fetch_all(&mut **conn)
-            .await
-            .map_err(|err| internal_not_committed("sqlite_load_legacy_rcpt", err.to_string()))?;
-            found
-                .into_iter()
-                .map(|r| {
-                    (
-                        r.get("history_incarnation"),
-                        r.get("sanitized_envelope_msgpack"),
-                    )
-                })
-                .collect()
-        }
-        (BackendConn::Postgres(conn), Some(inc)) => {
-            let found = sqlx::query(
-                "SELECT history_incarnation, sanitized_envelope_msgpack FROM command_receipts
-                 WHERE space_id = $1 AND history_incarnation = $2 AND actor_id = $3 AND idempotency_key = $4",
-            )
-            .bind(space_id.as_str())
-            .bind(inc)
-            .bind(actor_id)
-            .bind(idempotency_key)
-            .fetch_all(&mut **conn)
-            .await
-            .map_err(|err| internal_not_committed("pg_load_legacy_rcpt", err.to_string()))?;
-            found
-                .into_iter()
-                .map(|r| {
-                    (
-                        r.get("history_incarnation"),
-                        r.get("sanitized_envelope_msgpack"),
-                    )
-                })
-                .collect()
-        }
-        (BackendConn::Postgres(conn), None) => {
-            let found = sqlx::query(
-                "SELECT history_incarnation, sanitized_envelope_msgpack FROM command_receipts
-                 WHERE space_id = $1 AND actor_id = $2 AND idempotency_key = $3",
-            )
-            .bind(space_id.as_str())
-            .bind(actor_id)
-            .bind(idempotency_key)
-            .fetch_all(&mut **conn)
-            .await
-            .map_err(|err| internal_not_committed("pg_load_legacy_rcpt", err.to_string()))?;
-            found
-                .into_iter()
-                .map(|r| {
-                    (
-                        r.get("history_incarnation"),
-                        r.get("sanitized_envelope_msgpack"),
-                    )
-                })
-                .collect()
-        }
-    };
-    for (inc_bytes, raw_blob) in rows {
-        let Ok(mut stored) = rmp_serde::from_slice::<StoredCommittedMintAndPurgeV1>(&raw_blob)
-        else {
-            continue;
-        };
-        if &stored.new_note.note != purged_note || stored.new_note.revision == zero_rev {
-            continue;
-        }
-        stored.new_note.revision = zero_rev.clone();
-        let scrubbed = CanonicalStore::encode_command_outcome(&stored)?;
-        match tx {
-            BackendConn::Sqlite(conn) => {
-                sqlx::query(
-                    "UPDATE command_receipts SET sanitized_envelope_msgpack = ?
-                     WHERE space_id = ? AND history_incarnation = ? AND actor_id = ? AND idempotency_key = ?",
-                )
-                .bind(scrubbed.as_slice())
-                .bind(space_id.as_str())
-                .bind(inc_bytes.as_slice())
-                .bind(actor_id)
-                .bind(idempotency_key)
-                .execute(&mut **conn)
-                .await
-                .map_err(|err| {
-                    internal_not_committed("sqlite_scrub_legacy_rcpt", err.to_string())
-                })?;
-            }
-            BackendConn::Postgres(conn) => {
-                sqlx::query(
-                    "UPDATE command_receipts SET sanitized_envelope_msgpack = $1
-                     WHERE space_id = $2 AND history_incarnation = $3 AND actor_id = $4 AND idempotency_key = $5",
-                )
-                .bind(scrubbed.as_slice())
-                .bind(space_id.as_str())
-                .bind(inc_bytes.as_slice())
-                .bind(actor_id)
-                .bind(idempotency_key)
-                .execute(&mut **conn)
-                .await
-                .map_err(|err| internal_not_committed("pg_scrub_legacy_rcpt", err.to_string()))?;
-            }
-        }
-    }
-    Ok(())
-}
-
 async fn distinct_rank_incarnations_tx(
     tx: &mut BackendConn<'_>,
     space_id: &SpaceId,
@@ -2468,128 +2343,6 @@ async fn distinct_rank_incarnations_tx(
     }
 }
 
-async fn distinct_receipt_incarnations_tx(
-    tx: &mut BackendConn<'_>,
-    space_id: &SpaceId,
-) -> Result<Vec<Vec<u8>>, PortError> {
-    const SQL: &str = "WITH RECURSIVE histories(h) AS (
-            SELECT (SELECT history_incarnation FROM command_receipts WHERE space_id=$1 ORDER BY history_incarnation LIMIT 1)
-            UNION ALL
-            SELECT (SELECT r.history_incarnation FROM command_receipts r
-                    WHERE r.space_id=$1 AND r.history_incarnation > histories.h
-                    ORDER BY r.history_incarnation LIMIT 1)
-            FROM histories WHERE h IS NOT NULL
-        )
-        SELECT h FROM histories WHERE h IS NOT NULL";
-    match tx {
-        BackendConn::Sqlite(conn) => sqlx::query_scalar(SQL)
-            .bind(space_id.as_str())
-            .fetch_all(&mut **conn)
-            .await
-            .map_err(|err| internal_not_committed("sqlite_receipt_incarnations", err.to_string())),
-        BackendConn::Postgres(conn) => sqlx::query_scalar(SQL)
-            .bind(space_id.as_str())
-            .fetch_all(&mut **conn)
-            .await
-            .map_err(|err| internal_not_committed("pg_receipt_incarnations", err.to_string())),
-    }
-}
-
-async fn scrub_legacy_mint_and_purge_receipts_tx(
-    tx: &mut BackendConn<'_>,
-    scope: &HistoryScope,
-    purged_note: &NoteId,
-    erased_detail_ids: &[String],
-) -> Result<(), PortError> {
-    let pairs: Vec<(&str, &str)> = erased_detail_ids
-        .iter()
-        .filter_map(|detail| detail.strip_prefix("rcpt_pay:")?.split_once(':'))
-        .collect();
-    if pairs.is_empty() {
-        return Ok(());
-    }
-    let incarnations = distinct_receipt_incarnations_tx(tx, &scope.space_id).await?;
-    for (actor, key) in pairs {
-        for inc in &incarnations {
-            scrub_command_receipt_envelope_for_note_tx(
-                tx,
-                &scope.space_id,
-                Some(inc.as_slice()),
-                actor,
-                key,
-                purged_note,
-            )
-            .await?;
-        }
-    }
-    Ok(())
-}
-
-async fn scrub_pending_purge_successor_receipts_tx(
-    tx: &mut BackendConn<'_>,
-    scope: &HistoryScope,
-    purged_note: &NoteId,
-) -> Result<(), PortError> {
-    let keys: Vec<(Vec<u8>, String, String)> = match tx {
-        BackendConn::Sqlite(conn) => {
-            let rows = sqlx::query(
-                "SELECT history_incarnation, actor_id, idempotency_key
-                 FROM pending_purges WHERE space_id = ? AND new_note_id IS NOT NULL AND new_note_id = ?",
-            )
-            .bind(scope.space_id.as_str())
-            .bind(purged_note.as_str())
-            .fetch_all(&mut **conn)
-            .await
-            .map_err(|err| {
-                internal_not_committed("sqlite_load_successor_pending_purges", err.to_string())
-            })?;
-            rows.into_iter()
-                .map(|r| {
-                    (
-                        r.get("history_incarnation"),
-                        r.get("actor_id"),
-                        r.get("idempotency_key"),
-                    )
-                })
-                .collect()
-        }
-        BackendConn::Postgres(conn) => {
-            let rows = sqlx::query(
-                "SELECT history_incarnation, actor_id, idempotency_key
-                 FROM pending_purges WHERE space_id = $1 AND new_note_id IS NOT NULL AND new_note_id COLLATE \"C\" = $2",
-            )
-            .bind(scope.space_id.as_str())
-            .bind(purged_note.as_str())
-            .fetch_all(&mut **conn)
-            .await
-            .map_err(|err| {
-                internal_not_committed("pg_load_successor_pending_purges", err.to_string())
-            })?;
-            rows.into_iter()
-                .map(|r| {
-                    (
-                        r.get("history_incarnation"),
-                        r.get("actor_id"),
-                        r.get("idempotency_key"),
-                    )
-                })
-                .collect()
-        }
-    };
-    for (inc, actor, key) in keys {
-        scrub_command_receipt_envelope_for_note_tx(
-            tx,
-            &scope.space_id,
-            Some(&inc),
-            &actor,
-            &key,
-            purged_note,
-        )
-        .await?;
-    }
-    Ok(())
-}
-
 async fn mark_pending_purge_cas_retired(
     store: &CanonicalStore,
     scope: &HistoryScope,
@@ -2616,7 +2369,7 @@ async fn mark_pending_purge_cas_retired(
                         .execute(&mut **conn)
                         .await
                         .map_err(|err| {
-                            internal_not_committed("sqlite_mark_cas_retired", err.to_string())
+                            crate::codec::sql_not_committed("sqlite_mark_cas_retired", err)
                         })?;
                     }
                     BackendConn::Postgres(conn) => {
@@ -2631,7 +2384,7 @@ async fn mark_pending_purge_cas_retired(
                         .execute(&mut **conn)
                         .await
                         .map_err(|err| {
-                            internal_not_committed("pg_mark_cas_retired", err.to_string())
+                            crate::codec::sql_not_committed("pg_mark_cas_retired", err)
                         })?;
                     }
                 }
@@ -2674,7 +2427,7 @@ async fn mark_pending_purge_completed_tx(
                         .execute(&mut **conn)
                         .await
                         .map_err(|err| {
-                            internal_not_committed("sqlite_complete_pending_purge", err.to_string())
+                            crate::codec::sql_not_committed("sqlite_complete_pending_purge", err)
                         })?;
 
                         sqlx::query(
@@ -2689,7 +2442,7 @@ async fn mark_pending_purge_completed_tx(
                         .execute(&mut **conn)
                         .await
                         .map_err(|err| {
-                            internal_not_committed("sqlite_complete_purge_receipt", err.to_string())
+                            crate::codec::sql_not_committed("sqlite_complete_purge_receipt", err)
                         })?;
                     }
                     BackendConn::Postgres(conn) => {
@@ -2706,7 +2459,7 @@ async fn mark_pending_purge_completed_tx(
                         .execute(&mut **conn)
                         .await
                         .map_err(|err| {
-                            internal_not_committed("pg_complete_pending_purge", err.to_string())
+                            crate::codec::sql_not_committed("pg_complete_pending_purge", err)
                         })?;
 
                         sqlx::query(
@@ -2721,7 +2474,7 @@ async fn mark_pending_purge_completed_tx(
                         .execute(&mut **conn)
                         .await
                         .map_err(|err| {
-                            internal_not_committed("pg_complete_purge_receipt", err.to_string())
+                            crate::codec::sql_not_committed("pg_complete_purge_receipt", err)
                         })?;
                     }
                 }
@@ -2801,13 +2554,74 @@ pub(crate) async fn has_incomplete_pending_purges_tx(
             .bind(space_id.as_str())
             .fetch_one(&mut **conn)
             .await
-            .map_err(|err| {
-                internal_not_committed("sqlite_check_incomplete_purges", err.to_string())
-            }),
+            .map_err(|err| crate::codec::sql_not_committed("sqlite_check_incomplete_purges", err)),
         BackendConn::Postgres(conn) => sqlx::query_scalar(PENDING)
             .bind(space_id.as_str())
             .fetch_one(&mut **conn)
             .await
-            .map_err(|err| internal_not_committed("pg_check_incomplete_purges", err.to_string())),
+            .map_err(|err| crate::runtime::pg_read_error("pg_check_incomplete_purges", err)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rusqlite::{Connection, StatementStatus, named_params};
+
+    use super::{SQLITE_RECOVERY_SPACES, SQLITE_RETIREMENT_PAGE};
+
+    #[test]
+    fn recovery_seeks_sparse_work_past_completed_history() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(crate::schema::SQLITE_BASELINE_DDL)
+            .unwrap();
+        db.execute_batch(
+            "INSERT INTO spaces VALUES
+                ('p',zeroblob(16),'root','p','p','shared','owner','active',1,1,0,'{}',0,0),
+                ('s',zeroblob(16),'root','s','s','shared','owner','active',1,1,0,'{}',0,0);
+             WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<10000)
+             INSERT INTO pending_purges SELECT 'p','purge_'||i,zeroblob(16),'owner','key',
+                zeroblob(32),'old',NULL,NULL,1,'completed','[]',X'',NULL,0,0 FROM n;
+             INSERT INTO blob_retirements SELECT 's','ret_'||purge_id,zeroblob(16),
+                1,'gc',NULL,'completed',0,1 FROM pending_purges;
+             INSERT INTO pending_purges VALUES ('p','purge_z',zeroblob(16),'owner','key',
+                zeroblob(32),'old',NULL,NULL,1,'sql_erased','[]',X'',NULL,0,0);
+             INSERT INTO blob_retirements VALUES ('s','ret_z',zeroblob(16),1,'gc',NULL,'pending',0,NULL);",
+        ).unwrap();
+        for analyzed in [false, true] {
+            if analyzed {
+                db.execute_batch("ANALYZE").unwrap();
+            }
+            let mut spaces = db.prepare(SQLITE_RECOVERY_SPACES).unwrap();
+            let found = spaces
+                .query_map([""], |row| row.get::<_, String>(0))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            assert_eq!(found, ["p", "s"]);
+            let steps = spaces.get_status(StatementStatus::VmStep);
+            assert!(steps < 300, "{steps} steps for Spaces, analyzed={analyzed}");
+
+            for epoch in [None, Some(1_i64)] {
+                let mut page = db.prepare(SQLITE_RETIREMENT_PAGE).unwrap();
+                let found = page
+                    .query_map(
+                        named_params! {
+                            "$1": "s", "$2": [0_u8; 16].as_slice(), "$3": "",
+                            "$4": epoch, "$5": epoch.is_some()
+                        },
+                        |row| row.get::<_, String>(0),
+                    )
+                    .unwrap()
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .unwrap();
+                assert_eq!(found, ["ret_z"]);
+                assert_eq!(page.get_status(StatementStatus::Sort), 0);
+                let steps = page.get_status(StatementStatus::VmStep);
+                assert!(
+                    steps < 300,
+                    "{steps} steps for retirements, analyzed={analyzed}"
+                );
+            }
+        }
     }
 }

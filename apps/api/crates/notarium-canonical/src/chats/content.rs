@@ -34,14 +34,25 @@ impl BodyFormat {
     pub(super) fn db(self) -> i32 {
         self as i32
     }
+
+    fn from_db(format: i32, kind: &str) -> Result<Self, PortError> {
+        match (format, kind) {
+            (0, _) => Ok(Self::Plain),
+            (1, "model") => Ok(Self::Model),
+            _ => Err(internal_not_committed(
+                "chat_body_format",
+                "wrong chat payload format",
+            )),
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
-pub(super) struct ModelTurn {
-    pub(super) text: String,
+pub struct ModelTurn {
+    pub text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    interruption: Option<CompletionFinish>,
-    tool_calls: Vec<ProviderToolCall>,
+    pub interruption: Option<CompletionFinish>,
+    pub tool_calls: Vec<ProviderToolCall>,
 }
 
 pub(super) struct PreparedProposal {
@@ -201,6 +212,29 @@ pub(super) fn decode_egress_scope(raw: Option<&str>) -> Result<BranchEgressScope
     }
 }
 
+pub(super) fn check_egress_spaces(
+    space: &SpaceId,
+    scope: &BranchEgressScope,
+) -> Result<(), PortError> {
+    let mut total_spaces = scope.spaces();
+    total_spaces.insert(space.clone());
+    if total_spaces.len() > notarium_core::ports::MAX_PROVIDER_SOURCE_SPACES {
+        return Err(DomainError::validation(ValidationReason::InvalidLimit).into());
+    }
+    Ok(())
+}
+
+/// Check a persisted anchor with the transcript decoder and storage limits.
+/// The referenced resources and grants may have changed since the append.
+pub fn verify_chat_egress_scope(space: &SpaceId, raw: &str) -> Result<(), PortError> {
+    if raw.len() > BranchEgressScope::MAX_BYTES {
+        return Err(DomainError::validation(ValidationReason::InvalidLimit).into());
+    }
+    let scope = decode_egress_scope(Some(raw))?;
+    scope.validate(BranchEgressScope::MAX_WITNESSES)?;
+    check_egress_spaces(space, &scope)
+}
+
 pub(super) fn authorize_recorded_egress_delta(
     space: &SpaceId,
     auth: &EngineAuthContext,
@@ -210,11 +244,7 @@ pub(super) fn authorize_recorded_egress_delta(
         return Err(DomainError::validation(ValidationReason::InvalidQuery).into());
     }
     delta.validate(BranchEgressScope::MAX_WITNESSES)?;
-    let mut total_spaces = delta.spaces();
-    total_spaces.insert(space.clone());
-    if total_spaces.len() > notarium_core::ports::MAX_PROVIDER_SOURCE_SPACES {
-        return Err(DomainError::validation(ValidationReason::InvalidLimit).into());
-    }
+    check_egress_spaces(space, delta)?;
     for note in &delta.notes {
         if auth.is_instance_space(&note.reference.space_id) && note.class != DocClass::Skill {
             return Err(DomainError::AccessDenied.into());
@@ -486,7 +516,7 @@ fn transcript(
     anchors: &HashMap<i64, Arc<BranchEgressScope>>,
     empty_scope: &Arc<BranchEgressScope>,
 ) -> Result<CanonicalChatContent, PortError> {
-    let taint_mask = entry_effective_taint_mask(thread.taint_mask(), row.ext_space_tainted != 0);
+    let taint_mask = thread.taint_mask();
     let mut content = CanonicalChatContent::from_canonical_mask(
         space.clone(),
         thread.thread_id.clone(),
@@ -582,8 +612,7 @@ pub(crate) async fn load_current_chats_for_egress_space_batch_tx(
         let rows = load_space_payloads_chunk_tx(tx, &space.scope.space_id, chunk).await?;
         for (thread_id, row) in rows {
             let thread = heads.get(&thread_id).ok_or(DomainError::ResourceNotFound)?;
-            let entry_taint_mask =
-                entry_effective_taint_mask(thread.taint_mask(), row.ext_space_tainted != 0);
+            let entry_taint_mask = thread.taint_mask();
             let read_taint = auth.check_chat_thread_read_mask(
                 &space.space,
                 &thread_id,
@@ -785,20 +814,24 @@ fn decode_model(text: &str) -> Result<ModelTurn, PortError> {
         .map_err(|error| internal_not_committed("decode_chat_model", error.to_string()))
 }
 
+/// Verify the stored format and decode any supplied structured body.
+/// A caller checking CAS references can supply the body once per digest.
+pub fn verify_chat_body(format: i32, kind: &str, body: Option<&str>) -> Result<(), PortError> {
+    if BodyFormat::from_db(format, kind)? == BodyFormat::Model
+        && let Some(text) = body
+    {
+        decode_model(text)?;
+    }
+    Ok(())
+}
+
 /// Decode the durable body before exposing transcript or search text.
-pub(super) fn decode_turn(format: i32, kind: &str, body: String) -> Result<ModelTurn, PortError> {
-    let text = match (format, kind) {
-        (0, _) => body,
-        (1, "model") => return decode_model(&body),
-        _ => {
-            return Err(internal_not_committed(
-                "chat_body_format",
-                "wrong chat payload format",
-            ));
-        }
-    };
+pub(crate) fn decode_turn(format: i32, kind: &str, body: String) -> Result<ModelTurn, PortError> {
+    if BodyFormat::from_db(format, kind)? == BodyFormat::Model {
+        return decode_model(&body);
+    }
     Ok(ModelTurn {
-        text,
+        text: body,
         tool_calls: Vec::new(),
         interruption: None,
     })
@@ -868,16 +901,6 @@ pub(super) async fn read_chat_contents(
                     require_leaf_exists_tx(tx, &scope.space_id, &request.thread, request.leaf)
                         .await?;
                     let payloads = load_branch_payloads(tx, &scope.space_id, &request).await?;
-                    if taint_mask == 0 && payloads.iter().any(|row| row.ext_space_tainted != 0) {
-                        boundary.merge(auth.check_chat_thread_read_mask(
-                            &space.space,
-                            &request.thread,
-                            thread.kind,
-                            &thread.owner,
-                            thread.project_folder.as_ref(),
-                            notarium_core::auth::TAINT_EXTERNAL_SPACE,
-                        )?);
-                    }
                     let mut anchor_bytes = 0usize;
                     let egress_scopes = load_egress_scopes_for_rows_tx(
                         tx,
@@ -1894,6 +1917,34 @@ async fn load_branch_payloads(
         }
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod format_tests {
+    use super::{decode_turn, verify_chat_body};
+
+    #[test]
+    fn stored_formats_match_transcript_decoding() {
+        let structured =
+            r#"{"text":"answer","tool_calls":[{"id":"call","name":"read","arguments":{}}]}"#;
+        for kind in ["human", "model", "tool", "compaction"] {
+            verify_chat_body(0, kind, Some("plain")).unwrap();
+            assert_eq!(decode_turn(0, kind, "plain".into()).unwrap().text, "plain");
+            verify_chat_body(0, kind, None).unwrap();
+            assert_eq!(verify_chat_body(1, kind, None).is_ok(), kind == "model");
+            assert_eq!(
+                verify_chat_body(1, kind, Some(structured)).is_ok(),
+                kind == "model"
+            );
+            assert_eq!(
+                decode_turn(1, kind, structured.into()).is_ok(),
+                kind == "model"
+            );
+        }
+        verify_chat_body(0, "redacted", None).unwrap();
+        assert!(verify_chat_body(1, "redacted", None).is_err());
+        assert!(verify_chat_body(1, "model", Some(r#"{"text":"missing calls"}"#)).is_err());
+    }
 }
 
 #[cfg(test)]

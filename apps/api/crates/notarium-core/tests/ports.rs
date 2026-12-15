@@ -380,6 +380,7 @@ fn paginated_seed_and_jobs_preserve_their_own_identity_types_and_cut() {
                     completed_units: 0,
                     total_units: None,
                     lease: LeaseEpoch::ZERO,
+                    import_diagnostic: None,
                     artifacts: vec![],
                 })
                 .collect(),
@@ -1487,6 +1488,13 @@ struct SnapshotFixture {
     guard: PhaseGuard,
     witness: BackupWitness,
 }
+struct NoopSpoolOwner;
+impl TemporaryBackupOwner for NoopSpoolOwner {
+    fn close(self: Box<Self>) -> PortFuture<'static, ()> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
 impl BackupSnapshot for SnapshotFixture {
     fn witness(&self) -> &BackupWitness {
         &self.witness
@@ -1495,7 +1503,7 @@ impl BackupSnapshot for SnapshotFixture {
         &mut self,
         budget: BackupBudget,
         cancellation: Cancellation,
-    ) -> PortFuture<'_, BackupSpool> {
+    ) -> PortFuture<'_, TemporaryBackupSpool> {
         Box::pin(async move {
             assert_eq!(self.guard.state.lock().unwrap().pauses, 0);
             budget.check(BackupProgress {
@@ -1506,13 +1514,18 @@ impl BackupSnapshot for SnapshotFixture {
             if cancellation.is_cancelled() {
                 return Err(DomainError::ResourceNotFound.into());
             }
-            Ok(BackupSpool {
+            let receipt = BackupSpool {
                 artifact: ArtifactId::from_bytes([1; 16]),
                 kind: BackupArtifactKind::SqliteSnapshotV1,
                 bytes: 30,
                 digest: ContentDigest::from_bytes([1; 32]),
                 witness: self.witness.clone(),
-            })
+            };
+            Ok(TemporaryBackupSpool::new(
+                receipt,
+                std::path::PathBuf::from("fixture.spool"),
+                NoopSpoolOwner,
+            ))
         })
     }
     fn close(self: Box<Self>) -> PortFuture<'static, ()> {
@@ -1527,6 +1540,11 @@ struct PreparedFixture {
     fail: bool,
 }
 impl PreparedBackup for PreparedFixture {
+    fn abort(self: Box<Self>) -> PortFuture<'static, ()> {
+        drop(self);
+        Box::pin(async { Ok(()) })
+    }
+
     fn acquire_hold(&mut self) -> PortFuture<'_, Box<dyn BackupHold>> {
         Box::pin(async {
             Ok(Box::new(HoldFixture {

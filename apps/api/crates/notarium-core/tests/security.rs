@@ -4136,6 +4136,44 @@ fn normalize_invariants_and_external_narrowing_tiers() {
 }
 
 #[test]
+fn archive_delegation_cannot_recover_dropped_privileges_or_escape_its_source() {
+    let history = HistoryScope {
+        space_id: SpaceId::from_bytes([1; 16]),
+        incarnation: HistoryIncarnation::from_bytes([1; 16]),
+    };
+    let actor = |role, session| {
+        EngineAuthContext::for_human(
+            VerifiedHuman::attest(
+                PrincipalId::from_bytes([1; 16]),
+                GrantId::from_bytes([1; 16]),
+                grants(role),
+                true,
+            )
+            .with_human_management(true)
+            .with_credential(AuthenticatedCredential::Session(AuthSessionId::from_bytes(
+                [session; 16],
+            ))),
+        )
+    };
+    let source = actor(SpaceRole::Editor, 1);
+    let delegation = JobDelegation::capture(&source, &history).unwrap();
+    let promoted = delegation.limit(&actor(SpaceRole::Owner, 1)).unwrap();
+    assert_eq!(promoted.spaces().len(), 1);
+    assert_eq!(promoted.spaces()[&history.space_id].role, SpaceRole::Editor);
+    assert!(!promoted.human_management());
+    assert!(!promoted.has_cap(Cap::AbilityWrite));
+    let demoted = delegation.limit(&actor(SpaceRole::Viewer, 1)).unwrap();
+    assert!(demoted.spaces()[&history.space_id].write_classes.is_empty());
+    assert!(delegation.limit(&actor(SpaceRole::Editor, 2)).is_err());
+    let derived = source.for_pat(grants(SpaceRole::Editor)).unwrap();
+    assert!(JobDelegation::capture(&derived, &history).is_none());
+    assert!(delegation.limit(&derived).is_err());
+    source.taint().mark_external_read();
+    assert!(JobDelegation::capture(&source, &history).is_none());
+    assert!(delegation.limit(&source).is_err());
+}
+
+#[test]
 fn job_kind_and_ability_mute_ssot_guards_fail_closed() {
     use notarium_core::ports::{AbilityIdentity, ContentJobKind};
 
@@ -4209,6 +4247,32 @@ fn job_kind_and_ability_mute_ssot_guards_fail_closed() {
         encrypted: false,
     };
 
+    for encrypted in [false, true] {
+        let whole = ContentJobKind::ExportSpace { encrypted };
+        assert_eq!(
+            human_with_enc.can_view_job_kind(&space, &whole),
+            Err(DomainError::ResourceNotFound)
+        );
+        assert_eq!(
+            human_with_enc.authorize_job_write(&space, Some(&whole)),
+            Err(DomainError::AccessDenied)
+        );
+        let complete = EngineAuthContext::for_human(VerifiedHuman::attest(
+            principal.clone(),
+            grant_id.clone(),
+            BTreeMap::from([(
+                space_id.clone(),
+                SpaceGrant {
+                    read_classes: DocClass::all(),
+                    ..grant_with_enc.clone()
+                },
+            )]),
+            false,
+        ));
+        assert_eq!(complete.can_view_job_kind(&space, &whole), Ok(()));
+        assert_eq!(complete.authorize_job_write(&space, Some(&whole)), Ok(()));
+    }
+
     // Encrypted export requires DocClass::EncryptedNote AND DirectHuman (never Keeper/AgentRun/InAppProvider/PAT).
     assert_eq!(
         human_with_enc.can_view_job_kind(&space, &enc_export),
@@ -4222,11 +4286,6 @@ fn job_kind_and_ability_mute_ssot_guards_fail_closed() {
         human_with_enc.authorize_job_write(&space, Some(&enc_export)),
         Ok(())
     );
-    assert_eq!(
-        human_with_enc.authorize_job_write(&space, Some(&ContentJobKind::Backup)),
-        Ok(())
-    );
-
     assert_eq!(
         human_no_enc.can_view_job_kind(&space, &enc_export),
         Err(DomainError::ResourceNotFound)
@@ -4248,8 +4307,7 @@ fn job_kind_and_ability_mute_ssot_guards_fail_closed() {
         Ok(())
     );
 
-    // Autonomous runs (Keeper, AgentRun, InAppProvider), external PATs, memory-only grants,
-    // and non-Owner Editors for Backup/Restore are rejected by positive allowlist.
+    // Autonomous runs, external PATs and memory-only grants cannot mutate Space jobs.
     assert_eq!(
         iap_run.can_view_job_kind(&space, &enc_export),
         Err(DomainError::ResourceNotFound)
@@ -4304,10 +4362,19 @@ fn job_kind_and_ability_mute_ssot_guards_fail_closed() {
         editor_human.authorize_job_write(&space, Some(&ContentJobKind::Reindex)),
         Ok(())
     );
-    assert_eq!(
-        editor_human.authorize_job_write(&space, Some(&ContentJobKind::Backup)),
-        Err(DomainError::AccessDenied)
-    );
+    for maintenance in [
+        ContentJobKind::Backup,
+        ContentJobKind::Restore {
+            artifact: ArtifactId::from_bytes([0xE6; 16]),
+        },
+    ] {
+        for actor in [&human_with_enc, &editor_human] {
+            assert_eq!(
+                actor.authorize_job_write(&space, Some(&maintenance)),
+                Err(DomainError::AccessDenied)
+            );
+        }
+    }
     let mem_only_human = EngineAuthContext::for_human(VerifiedHuman::attest(
         principal.clone(),
         grant_id.clone(),

@@ -219,6 +219,7 @@ The server runs as UID 1000, defaults to `PORT=3000` and serves `/health`. Overr
 
 Desktop output lives in `apps/desktop/release/`. The executable
 `resources/notarium-sidecar` sits beside `app.asar`. It does not yet implement
-the protected desktop service. Both sidecar and migrator support only `--help`
-and exit 2 for normal invocation. The starter desktop connects to the development
-API through its platform bridge.
+the protected desktop service. The sidecar and migrator expose `--help`
+and exit 2 for normal invocation. Archive operations can start the sidecar as
+an internal [SQLite verification process](archive-jobs.md). The starter desktop
+connects to the development API through its platform bridge.

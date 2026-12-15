@@ -18866,6 +18866,136 @@ async fn postgres_mcp_schema_fence_mute_cas_and_recent_activity_pagination() {
     Box::pin(exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(true)).await;
 }
 
+async fn check_encrypted_export_access(
+    fixture: &RuntimeFixture,
+    human: &AccountContext,
+    personal_scope: &SpaceContext,
+    pg: bool,
+) {
+    let owner_id = fixture.human.auth().principal();
+    let no_enc_auth = human
+        .auth()
+        .restrict_read_classes(
+            &personal_scope.scope().space_id,
+            &BTreeSet::from([DocClass::UserDoc, DocClass::Skill]),
+        )
+        .unwrap();
+    let no_enc_scope =
+        SpaceContext::new(no_enc_auth, personal_scope.scope().clone(), budget()).unwrap();
+    let register = async |ctx: &SpaceContext| {
+        let delegation =
+            notarium_core::auth::JobDelegation::capture(ctx.auth(), ctx.scope()).unwrap();
+        fixture
+            .control
+            .register_archive_job(budget(), &delegation)
+            .await
+            .unwrap()
+    };
+    let (limited, registration) = register(&no_enc_scope).await;
+    let enc_create_denied = fixture
+        .canonical
+        .create_archive_job(
+            limited,
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal_scope.scope().clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([
+                        0xFD, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
+                    ]),
+                    hash: ContentDigest::from_bytes([0xFD; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: notarium_core::ports::ContentJobKind::Export {
+                    notes: vec![],
+                    encrypted: true,
+                },
+            },
+            registration,
+        )
+        .await;
+    assert!(
+        matches!(
+            enc_create_denied,
+            Err(PortError::Domain(DomainError::AccessDenied))
+        ),
+        "pg={pg}: encrypted export without EncryptedNote read must fail AccessDenied, got {enc_create_denied:?}"
+    );
+    // Positive control: human with EncryptedNote creates the job, then caller without EncryptedNote
+    // cannot list or cancel it.
+    let (full, registration) = register(personal_scope).await;
+    let enc_job = fixture
+        .canonical
+        .create_archive_job(
+            full,
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal_scope.scope().clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([
+                        0xFD, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3,
+                    ]),
+                    hash: ContentDigest::from_bytes([0xFD; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: notarium_core::ports::ContentJobKind::Export {
+                    notes: vec![],
+                    encrypted: true,
+                },
+            },
+            registration,
+        )
+        .await
+        .expect("human with EncryptedNote must create encrypted Export job")
+        .value;
+    let listed_no_enc = fixture
+        .canonical
+        .list_jobs(
+            no_enc_scope.clone(),
+            notarium_core::query::ReadRequest::Open {
+                query: notarium_core::ports::JobQuery {
+                    states: vec![],
+                    limit: PageLimit::new(50).unwrap(),
+                },
+                causal: CausalBasis::Await(Default::default()),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        !listed_no_enc.items.iter().any(|j| j.id == enc_job.id),
+        "pg={pg}: list_jobs without EncryptedNote must hide encrypted Export jobs"
+    );
+    let cancel_no_enc = fixture
+        .canonical
+        .cancel_job(
+            no_enc_scope,
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal_scope.scope().clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([
+                        0xFD, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4,
+                    ]),
+                    hash: ContentDigest::from_bytes([0xFD; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: notarium_core::ports::CancelJob {
+                    job: enc_job.id,
+                    expected_lease: enc_job.lease,
+                },
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            cancel_no_enc,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "pg={pg}: cancel_job(Export encrypted=true) without EncryptedNote must fail ResourceNotFound, got {cancel_no_enc:?}"
+    );
+}
+
 async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: bool) {
     use notarium_canonical::UpdateSpaceSchema;
     use notarium_core::{
@@ -19787,115 +19917,14 @@ async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: b
     }
 
     // 9. Canonical `Export { encrypted: true }` requires `DocClass::EncryptedNote` across
-    //    `create_job`, `list_jobs`, and `cancel_job`.
-    let no_enc_auth = human
-        .auth()
-        .restrict_read_classes(
-            &personal_scope.scope().space_id,
-            &BTreeSet::from([DocClass::UserDoc, DocClass::Skill]),
-        )
-        .unwrap();
-    let no_enc_scope =
-        SpaceContext::new(no_enc_auth, personal_scope.scope().clone(), budget()).unwrap();
-    let enc_create_denied = fixture
-        .canonical
-        .create_job(
-            no_enc_scope.clone(),
-            Mutation {
-                identity: CommandIdentity {
-                    scope: personal_scope.scope().clone(),
-                    actor: owner_id.clone(),
-                    key: CommandKey::from_bytes([
-                        0xFD, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
-                    ]),
-                    hash: ContentDigest::from_bytes([0xFD; 32]),
-                },
-                preconditions: Preconditions::default(),
-                input: notarium_core::ports::ContentJobKind::Export {
-                    notes: vec![],
-                    encrypted: true,
-                },
-            },
-        )
-        .await;
-    assert!(
-        matches!(
-            enc_create_denied,
-            Err(PortError::Domain(DomainError::AccessDenied))
-        ),
-        "pg={pg}: create_job(Export encrypted=true) without EncryptedNote read must fail AccessDenied, got {enc_create_denied:?}"
-    );
-    // Positive control: human with EncryptedNote creates the job, then caller without EncryptedNote
-    // cannot list or cancel it.
-    let enc_job = fixture
-        .canonical
-        .create_job(
-            personal_scope.clone(),
-            Mutation {
-                identity: CommandIdentity {
-                    scope: personal_scope.scope().clone(),
-                    actor: owner_id.clone(),
-                    key: CommandKey::from_bytes([
-                        0xFD, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3,
-                    ]),
-                    hash: ContentDigest::from_bytes([0xFD; 32]),
-                },
-                preconditions: Preconditions::default(),
-                input: notarium_core::ports::ContentJobKind::Export {
-                    notes: vec![],
-                    encrypted: true,
-                },
-            },
-        )
-        .await
-        .expect("human with EncryptedNote must create encrypted Export job")
-        .value;
-    let listed_no_enc = fixture
-        .canonical
-        .list_jobs(
-            no_enc_scope.clone(),
-            notarium_core::query::ReadRequest::Open {
-                query: notarium_core::ports::JobQuery {
-                    states: vec![],
-                    limit: PageLimit::new(50).unwrap(),
-                },
-                causal: CausalBasis::Await(Default::default()),
-            },
-        )
-        .await
-        .unwrap();
-    assert!(
-        !listed_no_enc.items.iter().any(|j| j.id == enc_job.id),
-        "pg={pg}: list_jobs without EncryptedNote must hide encrypted Export jobs"
-    );
-    let cancel_no_enc = fixture
-        .canonical
-        .cancel_job(
-            no_enc_scope,
-            Mutation {
-                identity: CommandIdentity {
-                    scope: personal_scope.scope().clone(),
-                    actor: owner_id.clone(),
-                    key: CommandKey::from_bytes([
-                        0xFD, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4,
-                    ]),
-                    hash: ContentDigest::from_bytes([0xFD; 32]),
-                },
-                preconditions: Preconditions::default(),
-                input: notarium_core::ports::CancelJob {
-                    job: enc_job.id,
-                    expected_lease: enc_job.lease,
-                },
-            },
-        )
-        .await;
-    assert!(
-        matches!(
-            cancel_no_enc,
-            Err(PortError::Domain(DomainError::ResourceNotFound))
-        ),
-        "pg={pg}: cancel_job(Export encrypted=true) without EncryptedNote must fail ResourceNotFound, got {cancel_no_enc:?}"
-    );
+    //    `create_archive_job`, `list_jobs`, and `cancel_job`.
+    Box::pin(check_encrypted_export_access(
+        &fixture,
+        &human,
+        &personal_scope,
+        pg,
+    ))
+    .await;
 
     // 10. Deterministic pre-write validation in `rename_note` (`title: "index"`) and
     //     `edit_note` (`findReplace` miss) fails BEFORE journaling `note_route`:

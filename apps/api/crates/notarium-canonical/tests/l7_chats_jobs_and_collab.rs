@@ -2,6 +2,8 @@
 
 #[path = "l7_chats_jobs_and_collab/agent_turns.rs"]
 mod agent_turns;
+#[path = "l7_chats_jobs_and_collab/archive_commit.rs"]
+mod archive_commit;
 #[path = "l7_chats_jobs_and_collab/authority.rs"]
 mod authority;
 #[path = "l7_chats_jobs_and_collab/pg_read_cancellation.rs"]
@@ -3062,39 +3064,133 @@ async fn run_jobs_and_collab_lifecycle_suite(store: &CanonicalStore, sqlite: boo
         .await
         .unwrap();
 
+    let listed_for = async |class| {
+        store
+            .archive_job_scopes(
+                &make_budget(),
+                class,
+                None,
+                None,
+                PageLimit::new(64).unwrap(),
+            )
+            .await
+            .unwrap()
+            .scopes
+            .contains(&scope)
+    };
+    use notarium_canonical::ArchiveJobClass;
+    assert!(!listed_for(ArchiveJobClass::Export).await);
+    assert!(!listed_for(ArchiveJobClass::Import).await);
+    let selection = vec![secret_note.clone(), secret_note.clone()];
     let export_create_mutation = next_mutation(
         &scope,
         &owner,
         ContentJobKind::Export {
-            notes: vec![secret_note.clone()],
+            notes: selection.clone(),
             encrypted: false,
         },
     );
     let job_export = store
-        .create_job(
-            owner_ctx(&scope, owner.clone()),
+        .create_archive_job(
+            with_archive_credential(owner_ctx(&scope, owner.clone())),
             export_create_mutation.clone(),
+            Box::new(OkArchiveLease),
         )
         .await
         .expect("create Export job");
     let repeated = store
-        .create_job(
-            owner_ctx(&scope, owner.clone()),
+        .create_archive_job(
+            with_archive_credential(owner_ctx(&scope, owner.clone())),
             export_create_mutation.clone(),
+            Box::new(OkArchiveLease),
         )
         .await
         .unwrap();
     assert!(!job_export.replayed);
     assert!(repeated.replayed);
     assert_eq!(job_export.receipt, repeated.receipt);
+    // Only authorization and ownership deduplicate the selection. The original
+    // request still determines command identity, receipt and stored payload.
+    let mut shortened = export_create_mutation.clone();
+    shortened.input = ContentJobKind::Export {
+        notes: vec![secret_note.clone()],
+        encrypted: false,
+    };
+    assert!(matches!(
+        store
+            .create_archive_job(
+                with_archive_credential(owner_ctx(&scope, owner.clone())),
+                shortened,
+                Box::new(OkArchiveLease),
+            )
+            .await,
+        Err(PortError::Domain(DomainError::IdempotencyKeyReused))
+    ));
     let job_export = job_export.value;
-    let job_backup = store
-        .create_job(
-            owner_ctx(&scope, owner.clone()),
-            next_mutation(&scope, &owner, ContentJobKind::Backup),
+    assert!(listed_for(ArchiveJobClass::Export).await);
+    assert!(!listed_for(ArchiveJobClass::Import).await);
+    assert!(
+        !store
+            .archive_job_scopes(
+                &make_budget(),
+                ArchiveJobClass::Export,
+                Some(&scope.space_id),
+                None,
+                PageLimit::new(1).unwrap()
+            )
+            .await
+            .unwrap()
+            .scopes
+            .contains(&scope)
+    );
+    let source = ArtifactId::from_bytes([0xB2; 16]);
+    for maintenance in [
+        ContentJobKind::Backup,
+        ContentJobKind::Restore {
+            artifact: source.clone(),
+        },
+    ] {
+        assert!(matches!(
+            store
+                .create_job(
+                    owner_ctx(&scope, owner.clone()),
+                    next_mutation(&scope, &owner, maintenance),
+                )
+                .await,
+            Err(PortError::Domain(DomainError::AccessDenied))
+        ));
+    }
+    let staged_ctx = with_archive_credential(owner_ctx(&scope, owner.clone()));
+    let namespace = ContentDigest::from_bytes([0xB2; 32]);
+    store
+        .reserve_archive_source_upload(&staged_ctx, source.clone(), 16, namespace)
+        .await
+        .expect("reserve import source");
+    store
+        .finish_archive_source_upload(
+            &staged_ctx,
+            notarium_canonical::peers::archive_import::ArchiveObject {
+                id: source.clone(),
+                kind: notarium_canonical::peers::archive_import::ArchiveObjectKind::Source,
+                installation: store.installation_id().clone(),
+                scope: scope.clone(),
+                namespace,
+                bytes: 16,
+                digest: ContentDigest::from_bytes([0xB3; 32]),
+                segments: Vec::new(),
+            },
+            Box::new(OkArchiveLease),
         )
         .await
-        .expect("create Backup job")
+        .expect("finish import source");
+    let job_import = store
+        .create_archive_job(
+            with_archive_credential(owner_ctx(&scope, owner.clone())),
+            next_mutation(&scope, &owner, ContentJobKind::Import { artifact: source }),
+            Box::new(OkArchiveLease),
+        )
+        .await
+        .expect("create Import job")
         .value;
     let job_reindex = store
         .create_job(
@@ -3111,6 +3207,13 @@ async fn run_jobs_and_collab_lifecycle_suite(store: &CanonicalStore, sqlite: boo
         .await
         .expect("get_job");
     assert_eq!(fetched_export.state, JobState::Queued);
+    for job in [&job_export, &repeated.value, &fetched_export] {
+        assert_eq!(job.total_units, Some(2));
+        assert!(matches!(
+            &job.kind,
+            ContentJobKind::Export { notes, encrypted: false } if notes == &selection
+        ));
+    }
 
     let page1 = store
         .list_jobs(
@@ -3176,7 +3279,7 @@ async fn run_jobs_and_collab_lifecycle_suite(store: &CanonicalStore, sqlite: boo
         listed_ids,
         BTreeSet::from([
             job_export.id.clone(),
-            job_backup.id.clone(),
+            job_import.id.clone(),
             job_reindex.id.clone()
         ])
     );
@@ -3202,7 +3305,7 @@ async fn run_jobs_and_collab_lifecycle_suite(store: &CanonicalStore, sqlite: boo
 
     tokio::time::sleep(Duration::from_millis(10)).await;
 
-    // Note: queued jobs come before expired-running or ordered by created_seq! Let's cancel `job_backup`
+    // Note: queued jobs come before expired-running or ordered by created_seq! Let's cancel `job_import`
     // and `job_reindex` first so `job_export` (expired running) is stolen cleanly by `worker-2`!
     // First test `cancel_job` with WRONG lease fails closed:
     let bad_cancel = store
@@ -3212,7 +3315,7 @@ async fn run_jobs_and_collab_lifecycle_suite(store: &CanonicalStore, sqlite: boo
                 &scope,
                 &owner,
                 CancelJob {
-                    job: job_backup.id.clone(),
+                    job: job_import.id.clone(),
                     expected_lease: LeaseEpoch::new(99).unwrap(),
                 },
             ),
@@ -3227,8 +3330,8 @@ async fn run_jobs_and_collab_lifecycle_suite(store: &CanonicalStore, sqlite: boo
                 &scope,
                 &owner,
                 CancelJob {
-                    job: job_backup.id.clone(),
-                    expected_lease: job_backup.lease,
+                    job: job_import.id.clone(),
+                    expected_lease: job_import.lease,
                 },
             ),
         )
@@ -3252,6 +3355,41 @@ async fn run_jobs_and_collab_lifecycle_suite(store: &CanonicalStore, sqlite: boo
         .await
         .expect("cancel reindex job");
 
+    assert!(listed_for(ArchiveJobClass::Export).await);
+    assert!(!listed_for(ArchiveJobClass::Import).await);
+
+    // Expiration alone fences effects, even before the next worker claims it.
+    tokio::time::sleep(Duration::from_millis(2)).await;
+    let expired_heartbeat = store
+        .heartbeat_job_lease(
+            &make_budget(),
+            &scope,
+            &claim1.job.id,
+            "worker-1",
+            claim1.job.lease,
+            Duration::from_secs(30),
+            0,
+            None,
+        )
+        .await;
+    assert_validation_err(&expired_heartbeat, ValidationReason::InvalidAuthority);
+    let expired_completion = store
+        .complete_job(
+            &make_budget(),
+            &scope,
+            &claim1.job.id,
+            "worker-1",
+            claim1.job.lease,
+            JobCompletionOutcome::Succeeded {
+                completed_units: 1,
+                total_units: Some(1),
+                artifacts: vec![ArtifactId::from_bytes([0xEE; 16])],
+                result_msgpack: None,
+            },
+        )
+        .await;
+    assert_validation_err(&expired_completion, ValidationReason::InvalidAuthority);
+
     // Now `worker-2` steals expired `job_export` (`attempts == 2`, `lease_epoch` incremented)!
     let claim2 = store
         .claim_next_job(&make_budget(), &scope, "worker-2", Duration::from_secs(30))
@@ -3261,6 +3399,8 @@ async fn run_jobs_and_collab_lifecycle_suite(store: &CanonicalStore, sqlite: boo
     assert_eq!(claim2.job.id, job_export.id);
     assert_eq!(claim2.attempts, 2);
     assert!(claim2.job.lease > claim1.job.lease);
+
+    assert!(!listed_for(ArchiveJobClass::Export).await);
 
     // `heartbeat_job_lease` updates progress without advancing `spaces.last_seq`!
     let progress_cursor = store
@@ -3416,10 +3556,14 @@ async fn run_jobs_and_collab_lifecycle_suite(store: &CanonicalStore, sqlite: boo
         }
         other => panic!("expected Export job kind, got {other:?}"),
     }
-    // Replaying the purged `create_job` mutation with the purged `secret_note` fails closed
+    // Replaying the purged `create_archive_job` mutation with the purged `secret_note` fails closed
     // with `ResourceNotFound` (preventing purged note existence probes).
     let replayed_create = store
-        .create_job(owner_ctx(&scope, owner.clone()), export_create_mutation)
+        .create_archive_job(
+            with_archive_credential(owner_ctx(&scope, owner.clone())),
+            export_create_mutation,
+            Box::new(OkArchiveLease),
+        )
         .await;
     assert!(
         matches!(
@@ -3451,8 +3595,8 @@ async fn run_jobs_and_collab_lifecycle_suite(store: &CanonicalStore, sqlite: boo
         .await
         .unwrap();
     let job_export_to_cancel = store
-        .create_job(
-            owner_ctx(&scope, owner.clone()),
+        .create_archive_job(
+            with_archive_credential(owner_ctx(&scope, owner.clone())),
             next_mutation(
                 &scope,
                 &owner,
@@ -3461,6 +3605,7 @@ async fn run_jobs_and_collab_lifecycle_suite(store: &CanonicalStore, sqlite: boo
                     encrypted: false,
                 },
             ),
+            Box::new(OkArchiveLease),
         )
         .await
         .expect("create second export job for cancel replay")
@@ -3572,12 +3717,12 @@ async fn run_jobs_and_collab_lifecycle_suite(store: &CanonicalStore, sqlite: boo
         "erased Export job must be omitted from non-EncryptedNote list_jobs"
     );
 
-    // Queue + claim a hidden encrypted Export and a visible Backup job, then verify
+    // Queue + claim a hidden encrypted Export and a visible Reindex job, then verify
     // heartbeat on the hidden job does NOT stale `no_enc_ctx`'s cursor whereas
-    // heartbeat on the visible Backup job DOES stale it.
+    // heartbeat on the visible Reindex job DOES stale it.
     let hidden_running_export = store
-        .create_job(
-            owner_ctx(&scope, owner.clone()),
+        .create_archive_job(
+            with_archive_credential(owner_ctx(&scope, owner.clone())),
             next_mutation(
                 &scope,
                 &owner,
@@ -3586,17 +3731,18 @@ async fn run_jobs_and_collab_lifecycle_suite(store: &CanonicalStore, sqlite: boo
                     encrypted: true,
                 },
             ),
+            Box::new(OkArchiveLease),
         )
         .await
         .expect("create encrypted export")
         .value;
-    let visible_running_backup = store
+    let visible_running_reindex = store
         .create_job(
             owner_ctx(&scope, owner.clone()),
-            next_mutation(&scope, &owner, ContentJobKind::Backup),
+            next_mutation(&scope, &owner, ContentJobKind::Reindex),
         )
         .await
-        .expect("create visible backup")
+        .expect("create visible reindex")
         .value;
     let claimed_a = store
         .claim_next_job(&make_budget(), &scope, "worker-hb", Duration::from_secs(30))
@@ -3614,7 +3760,7 @@ async fn run_jobs_and_collab_lifecycle_suite(store: &CanonicalStore, sqlite: boo
         (claimed_b, claimed_a)
     };
     assert_eq!(hidden_claim.job.id, hidden_running_export.id);
-    assert_eq!(visible_claim.job.id, visible_running_backup.id);
+    assert_eq!(visible_claim.job.id, visible_running_reindex.id);
 
     let no_enc_cursor = store
         .list_jobs(
@@ -3668,7 +3814,7 @@ async fn run_jobs_and_collab_lifecycle_suite(store: &CanonicalStore, sqlite: boo
             Some(5),
         )
         .await
-        .expect("heartbeat visible backup");
+        .expect("heartbeat visible reindex");
     let now_stale = store
         .list_jobs(
             no_enc_ctx(),
@@ -4736,17 +4882,34 @@ async fn exercise_interrupted_queue_upload(
     let (current, current_rt) = if cancel {
         (lease_owner, None)
     } else {
-        let (current, rt) = CanonicalRuntime::open_with_s3_transport(cfg, Some(audit.clone()))
-            .await
-            .unwrap();
-        current
+        let (current, current_rt) =
+            CanonicalRuntime::open_with_s3_transport(cfg, Some(audit.clone()))
+                .await
+                .unwrap();
+        let lease_result = current
             .advance_space_lease(
                 &support::maintenance_ctx(ServicePurpose::Revocation),
                 &scope,
                 epoch.checked_next().unwrap(),
             )
-            .await
-            .unwrap();
+            .await;
+        if enable_at_cut {
+            // v1.0 bucket mode is immutable: enabling versioning mid-flight over an
+            // unversioned object must fail closed without `?versionId=null` deletes.
+            assert!(
+                lease_result.is_err(),
+                "mid-flight Unversioned -> Enabled transition must fail closed"
+            );
+            let _ = release.send(());
+            let _ = old_task.await;
+            drop(current);
+            current_rt.shutdown().await.unwrap();
+            drop(lease_owner);
+            rt.shutdown().await.unwrap();
+            fixtures.drop_pg_schema(&schema).await;
+            return;
+        }
+        lease_result.unwrap();
         assert_eq!(
             current
                 .recover_active_run(
@@ -4770,7 +4933,7 @@ async fn exercise_interrupted_queue_upload(
             ThreadEntrySeq::ZERO,
         )
         .await;
-        (current, Some(rt))
+        (current, Some(current_rt))
     };
     let accepted = current
         .submit_user_chat_input(owner_ctx(&scope, actor.clone()), input(0xe2))
@@ -4845,12 +5008,8 @@ async fn exercise_interrupted_queue_upload(
     let marker = audit.origin.send(get(None)).await.unwrap();
     assert_eq!(marker.status, 200);
     assert!(TerminalMarkerMeta::is_terminal_marker(&marker.body));
-    if uploaded && (versioned || enable_at_cut) {
-        let old_version = if enable_at_cut {
-            "null".to_owned()
-        } else {
-            version_id.unwrap()
-        };
+    if uploaded && versioned {
+        let old_version = version_id.unwrap();
         assert_eq!(
             audit
                 .origin
@@ -7839,13 +7998,15 @@ async fn check_redaction_spine_budget(store: &CanonicalStore, ctx: &SpaceContext
              INSERT INTO chat_entries (
                  space_id, thread_id, entry_seq, parent_seq, revision_id, kind,
                  author_id, inline_text, referenced_notes_json, ext_space_tainted,
-                 is_chain_node, branch_depth, anc_16_seq, anc_256_seq, created_space_seq,
-                 compacts_through
+                 human_origin, is_chain_node, branch_depth, anc_16_seq, anc_256_seq,
+                 created_space_seq, compacts_through
              )
              SELECT '{space}', '{id}', g, CASE WHEN g = 1 THEN NULL WHEN g IN (4, 261) THEN 1 ELSE g - 1 END,
                     'rev_' || CAST(10000000 + g AS TEXT) || '000000000000000000000000',
                     CASE WHEN checkpoint THEN 'compaction' ELSE 'human' END,
-                    '{}', 'text', '[]', 0, 1, depth,
+                    '{}', 'text', '[]', 0,
+                    CASE WHEN checkpoint THEN 0 ELSE 1 END,
+                    1, depth,
                     CASE WHEN depth = 16 THEN 1 WHEN depth > 16 THEN g - 16 END,
                     CASE WHEN depth = 256 THEN 1 WHEN depth > 256 THEN g - 256 END,
                     1, CASE WHEN checkpoint THEN g - 1 END
@@ -9429,5 +9590,1721 @@ async fn postgres_chat_replay_after_pushdown_and_adaptive_redaction() {
         "PostgreSQL downward CTE must use idx_chat_entries_parent, got:\n{pg_plan_joined}"
     );
     conn.close().await.unwrap();
+    fixtures.drop_pg_schema(&schema).await;
+}
+
+struct OkArchiveLease;
+impl notarium_core::ports::RevocationLease for OkArchiveLease {
+    fn check(&self) -> Result<(), PortError> {
+        Ok(())
+    }
+}
+impl notarium_core::ports::ArchiveRevocationLease for OkArchiveLease {
+    fn revalidate_archive(&self) -> notarium_core::ports::PortFuture<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+fn with_archive_credential(ctx: SpaceContext) -> SpaceContext {
+    let auth = ctx.auth();
+    let verified = VerifiedHuman::attest(
+        auth.principal().clone(),
+        auth.grant().clone(),
+        auth.spaces().clone(),
+        false,
+    )
+    .with_credential(notarium_core::auth::AuthenticatedCredential::TrustedNone);
+    SpaceContext::new(
+        EngineAuthContext::for_human(verified),
+        ctx.scope().clone(),
+        ctx.budget,
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn oversized_export_jobs_are_rejected_and_hidden_exports_preserve_pagination() {
+    use notarium_canonical::{ArchiveJobClass, codec};
+    use notarium_core::ids::SpaceId;
+
+    let fixtures = StorageTestFixtures::load_required();
+    let local = TempDataRoot::new("oversized-export");
+    let schema = fixtures.fresh_pg_schema();
+    let installation = sample_installation_id(0xd3);
+    let sqlite = CanonicalConfig::local_default(installation.clone(), local.data_root());
+    let pg = fixtures.open_pg_s3_config(installation, &schema).await;
+    let note = sample_note_id(0xd3);
+    let notes = vec![note.clone(); codec::MAX_MSGPACK_DECODE_BYTES / note.as_str().len() + 1];
+
+    for (config, postgres) in [(sqlite, false), (pg, true)] {
+        let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
+        let owner = sample_principal_id(0xd3);
+        let scope = store
+            .create_space(CreateSpaceSpec {
+                space_id: sample_space_id(0xd3),
+                incarnation: sample_incarnation(0xd3),
+                root_folder_id: sample_folder_id(0xd3),
+                slug: "oversized-export".into(),
+                kind: SpaceKind::Personal,
+                owner: owner.clone(),
+                active_epoch: LeaseEpoch::new(1).unwrap(),
+                initial_last_seq: SpaceSeq::ZERO,
+                created_at: None,
+            })
+            .await
+            .unwrap()
+            .scope;
+        let ctx = || owner_ctx(&scope, owner.clone());
+        let cut = store.read_space(&scope.space_id).await.unwrap().last_seq;
+        // Direct `create_job` rejects archive kinds without delegation.
+        let non_delegated = store
+            .create_job(
+                ctx(),
+                next_mutation(
+                    &scope,
+                    &owner,
+                    ContentJobKind::ExportSpace { encrypted: false },
+                ),
+            )
+            .await;
+        assert_validation_err(&non_delegated, ValidationReason::InvalidAuthority);
+
+        // Oversized Export selection is rejected before per-note checks.
+        let rejected = store
+            .create_archive_job(
+                with_archive_credential(ctx()),
+                next_mutation(
+                    &scope,
+                    &owner,
+                    ContentJobKind::Export {
+                        notes: notes.clone(),
+                        encrypted: false,
+                    },
+                ),
+                Box::new(OkArchiveLease),
+            )
+            .await;
+        assert_validation_err(&rejected, ValidationReason::BudgetExceeded);
+        assert_eq!(
+            store.read_space(&scope.space_id).await.unwrap().last_seq,
+            cut
+        );
+
+        let enqueue_reindex = async || {
+            store
+                .create_job(
+                    ctx(),
+                    next_mutation(&scope, &owner, ContentJobKind::Reindex),
+                )
+                .await
+                .unwrap()
+                .value
+                .id
+        };
+        let earlier = enqueue_reindex().await;
+        let healthy = store
+            .create_archive_job(
+                with_archive_credential(ctx()),
+                next_mutation(
+                    &scope,
+                    &owner,
+                    ContentJobKind::ExportSpace { encrypted: false },
+                ),
+                Box::new(OkArchiveLease),
+            )
+            .await
+            .unwrap()
+            .value;
+
+        // Schema CHECK enforces the 4 MiB payload_msgpack bound at the database layer.
+        let oversized = vec![0u8; codec::MAX_MSGPACK_DECODE_BYTES + 1];
+        let schema_reject_err = if postgres {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "UPDATE \"{schema}\".content_jobs SET payload_msgpack=$1 WHERE space_id=$2 AND job_id=$3"
+            )))
+            .bind(&oversized)
+            .bind(scope.space_id.as_str())
+            .bind(healthy.id.as_str())
+            .execute(&mut fixtures.open_raw_pg().await)
+            .await
+            .is_err()
+        } else {
+            sqlx::query(
+                "UPDATE content_jobs SET payload_msgpack=$1 WHERE space_id=$2 AND job_id=$3",
+            )
+            .bind(&oversized)
+            .bind(scope.space_id.as_str())
+            .bind(healthy.id.as_str())
+            .execute(&mut local.open_raw_sqlite().await)
+            .await
+            .is_err()
+        };
+        assert!(
+            schema_reject_err,
+            "DDL CHECK must reject >4 MiB payload_msgpack"
+        );
+
+        let queued_jobs = || ReadRequest::Open {
+            query: JobQuery {
+                states: vec![JobState::Queued],
+                limit: PageLimit::new(8).unwrap(),
+            },
+            causal: CausalBasis::Exact(ReceiptSet::default()),
+        };
+        let queued = store.list_jobs(ctx(), queued_jobs()).await.unwrap();
+        assert_eq!(
+            queued.items.iter().map(|job| &job.id).collect::<Vec<_>>(),
+            vec![&healthy.id, &earlier]
+        );
+
+        // A whole-Space export still requires all classes when encrypted=false.
+        let restricted = |class| {
+            let mut grants = ctx().auth().spaces().clone();
+            grants
+                .get_mut(&scope.space_id)
+                .unwrap()
+                .read_classes
+                .remove(&class);
+            SpaceContext::new(
+                EngineAuthContext::for_human(VerifiedHuman::attest(
+                    owner.clone(),
+                    ctx().auth().grant().clone(),
+                    grants,
+                    false,
+                )),
+                scope.clone(),
+                make_budget(),
+            )
+            .unwrap()
+        };
+        for missing in DocClass::all() {
+            let reader = restricted(missing);
+            assert!(matches!(
+                store.get_job(reader.clone(), healthy.id.clone()).await,
+                Err(PortError::Domain(DomainError::ResourceNotFound))
+            ));
+            let queued = store.list_jobs(reader, queued_jobs()).await.unwrap();
+            assert_eq!(queued.items.len(), 1, "missing {missing:?}");
+            assert_eq!(queued.items[0].id, earlier);
+        }
+        let reader = restricted(DocClass::EncryptedNote);
+        let later = enqueue_reindex().await;
+        let first = store
+            .list_jobs(
+                reader.clone(),
+                ReadRequest::Open {
+                    query: JobQuery {
+                        states: vec![JobState::Queued, JobState::Running],
+                        limit: PageLimit::new(1).unwrap(),
+                    },
+                    causal: CausalBasis::Exact(ReceiptSet::default()),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(first.items.len(), 1);
+        assert_eq!(first.items[0].id, later);
+        let cursor = first.next.expect("another visible job after hidden export");
+        assert_eq!(cursor.last.entity_id, later);
+        let next = store
+            .list_jobs(reader, ReadRequest::Continue { cursor })
+            .await
+            .unwrap();
+        assert_eq!(next.items.len(), 1);
+        assert_eq!(next.items[0].id, earlier);
+        assert!(next.next.is_none());
+
+        let claim = async || {
+            store
+                .claim_next_archive_job(
+                    &make_budget(),
+                    &scope,
+                    "export-worker",
+                    Duration::from_secs(30),
+                    ArchiveJobClass::Export,
+                )
+                .await
+                .unwrap()
+        };
+        let poll = async |after: Option<&SpaceId>, through: Option<&SpaceId>| {
+            store
+                .archive_job_scopes(
+                    &make_budget(),
+                    ArchiveJobClass::Export,
+                    after,
+                    through,
+                    PageLimit::new(1).unwrap(),
+                )
+                .await
+                .unwrap()
+        };
+        // After wrapping, a drained Space still bounds discovery. A Space
+        // exactly at the boundary can be claimed, even on a full page.
+        let drained = sample_space_id(0xd2);
+        let wrapped = poll(None, Some(&drained)).await;
+        assert!(wrapped.scopes.is_empty());
+        assert!(wrapped.next.is_none());
+        let inclusive = poll(None, Some(&scope.space_id)).await;
+        assert_eq!(inclusive.scopes, std::slice::from_ref(&scope));
+        assert!(inclusive.next.is_none());
+
+        let claimed = claim().await.unwrap().job;
+        assert_eq!(claimed.id, healthy.id);
+        assert_eq!(claimed.state, JobState::Running);
+        // A live lease consumes one visited Space even when there is no runnable job.
+        // The worker must advance before polling the next page.
+        let visited = poll(None, None).await;
+        assert!(visited.scopes.is_empty());
+        assert_eq!(visited.next.as_ref(), Some(&scope.space_id));
+        let end = poll(visited.next.as_ref(), None).await;
+        assert!(end.scopes.is_empty());
+        assert!(end.next.is_none());
+        let wrapped = poll(None, Some(&drained)).await;
+        assert!(wrapped.scopes.is_empty());
+        assert!(wrapped.next.is_none());
+
+        if postgres {
+            let enqueue = async || {
+                store
+                    .create_archive_job(
+                        with_archive_credential(ctx()),
+                        next_mutation(
+                            &scope,
+                            &owner,
+                            ContentJobKind::ExportSpace { encrypted: false },
+                        ),
+                        Box::new(OkArchiveLease),
+                    )
+                    .await
+                    .unwrap()
+                    .value
+                    .id
+            };
+            let first = enqueue().await;
+            let second = enqueue().await;
+            let mut lock = fixtures.open_raw_pg().await;
+            let lock_sql = format!(
+                "SELECT 1 FROM \"{schema}\".content_jobs WHERE space_id=$1 AND job_id=$2 FOR UPDATE"
+            );
+            let lock_job = async |conn: &mut sqlx::PgConnection, job: &JobId| {
+                sqlx::query("BEGIN").execute(&mut *conn).await.unwrap();
+                sqlx::query(sqlx::AssertSqlSafe(lock_sql.as_str()))
+                    .bind(scope.space_id.as_str())
+                    .bind(job.as_str())
+                    .fetch_one(&mut *conn)
+                    .await
+                    .unwrap();
+            };
+            lock_job(&mut lock, &first).await;
+            assert_eq!(claim().await.unwrap().job.id, second);
+            sqlx::query("ROLLBACK").execute(&mut lock).await.unwrap();
+            assert_eq!(claim().await.unwrap().job.id, first);
+
+            let expire_sql = format!(
+                "UPDATE \"{schema}\".content_jobs SET lease_until_ms=$1 WHERE space_id=$2 AND job_id=$3"
+            );
+            let expire = async |conn: &mut sqlx::PgConnection, job: &JobId, until: i64| {
+                sqlx::query(sqlx::AssertSqlSafe(expire_sql.as_str()))
+                    .bind(until)
+                    .bind(scope.space_id.as_str())
+                    .bind(job.as_str())
+                    .execute(&mut *conn)
+                    .await
+                    .unwrap();
+            };
+            expire(&mut lock, &first, 1).await;
+            expire(&mut lock, &second, 0).await;
+            assert_eq!(claim().await.unwrap().job.id, second);
+            expire(&mut lock, &second, 0).await;
+            lock_job(&mut lock, &second).await;
+            assert_eq!(claim().await.unwrap().job.id, first);
+            sqlx::query("ROLLBACK").execute(&mut lock).await.unwrap();
+            assert_eq!(claim().await.unwrap().job.id, second);
+        }
+        runtime.shutdown().await.unwrap();
+    }
+    fixtures.drop_pg_schema(&schema).await;
+}
+
+#[tokio::test]
+async fn paged_archive_export_keeps_chat_appends_out_of_the_cut() {
+    use notarium_canonical::UpdateSpaceSchema;
+    use notarium_canonical::peers::{
+        archive_export::{ExportChatBody, ExportData, StoredExport},
+        archive_import::{ArchiveObject, ArchiveObjectKind},
+    };
+    let local = TempDataRoot::new("paged-archive-export");
+    let fixtures = StorageTestFixtures::load_required();
+    let schema = fixtures.fresh_pg_schema();
+    let pg = fixtures
+        .open_pg_s3_config(sample_installation_id(0xb9), &schema)
+        .await;
+    let sqlite = CanonicalConfig::local_default(sample_installation_id(0xb8), local.data_root());
+    for config in [sqlite, pg] {
+        let postgres = matches!(
+            config.sql,
+            notarium_canonical::SqlBackendConfig::Postgres { .. }
+        );
+        let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
+        let owner = sample_principal_id(0xb7);
+        let scope = store
+            .create_space(CreateSpaceSpec {
+                space_id: sample_space_id(0xb7),
+                incarnation: sample_incarnation(0xb7),
+                root_folder_id: sample_folder_id(0xb7),
+                slug: "paged-export".into(),
+                kind: SpaceKind::Personal,
+                owner: owner.clone(),
+                active_epoch: LeaseEpoch::new(1).unwrap(),
+                initial_last_seq: SpaceSeq::ZERO,
+                created_at: None,
+            })
+            .await
+            .unwrap()
+            .scope;
+        let ctx = || owner_ctx(&scope, owner.clone());
+        let deepest = sample_note_id(0xd1);
+        store
+            .create_note(
+                ctx(),
+                next_mutation(
+                    &scope,
+                    &owner,
+                    CreateNote {
+                        folder_page: false,
+                        note: deepest.clone(),
+                        parent: None,
+                        slug: "deep".into(),
+                        class: DocClass::UserDoc,
+                        carrier: "# Deep\n".into(),
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+        let original_schema = "# Schema at the cut\n";
+        let schema_note = sample_note_id(0xbe);
+        let installed_schema = store
+            .update_space_schema(
+                ctx(),
+                next_mutation(
+                    &scope,
+                    &owner,
+                    UpdateSpaceSchema {
+                        schema_note: schema_note.clone(),
+                        parent: None,
+                        slug: "original-schema".into(),
+                        carrier: original_schema.into(),
+                        schema: BTreeMap::new(),
+                        expected_schema_revision: None,
+                    },
+                ),
+            )
+            .await
+            .unwrap()
+            .value;
+        store
+            .delete_note(
+                ctx(),
+                next_mutation(
+                    &scope,
+                    &owner,
+                    notarium_core::ports::DeleteNote {
+                        note: schema_note,
+                        disposition: notarium_core::ports::DeleteDisposition::Trash,
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+        let first = sample_note_id(0xb7);
+        store
+            .create_note(
+                ctx(),
+                next_mutation(
+                    &scope,
+                    &owner,
+                    CreateNote {
+                        folder_page: false,
+                        note: first.clone(),
+                        parent: None,
+                        slug: "before".into(),
+                        class: DocClass::UserDoc,
+                        carrier: "# Before\n\nKeep this cut.\n".into(),
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+        let thread = sample_thread_id(0xb7);
+        store
+            .create_chat(
+                ctx(),
+                next_mutation(
+                    &scope,
+                    &owner,
+                    CreateChat {
+                        thread: thread.clone(),
+                        kind: ChatThreadKind::Personal,
+                        owner: owner.clone(),
+                        project_folder: None,
+                        title: "Versioned chat".into(),
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+        let append = |parent, text: &str| {
+            next_mutation(
+                &scope,
+                &owner,
+                AppendChat {
+                    thread: thread.clone(),
+                    parent,
+                    kind: ChatEntryKind::Human,
+                    body: ChatInputBody::Text(text.into()),
+                    tool_calls: Vec::new(),
+                    compacts_through: None,
+                    egress_delta: None,
+                    interruption: None,
+                    proposed_diff: None,
+                    proposed_effect: None,
+                    referenced_notes: Vec::new(),
+                    tainted: false,
+                },
+            )
+        };
+        let entry = store
+            .append_chat(ctx(), append(ThreadEntrySeq::ZERO, "visible at the cut"))
+            .await
+            .unwrap()
+            .value;
+        // The selected leaf can precede the last retained branch.
+        let writer = ctx();
+        let chat_taint_mask =
+            notarium_core::auth::TAINT_SECRET_CONTENT | notarium_core::auth::TAINT_EXTERNAL_SPACE;
+        writer.auth().taint().mark_bits(chat_taint_mask);
+        let sibling = store
+            .append_chat(writer, append(entry.seq, "other branch"))
+            .await
+            .unwrap()
+            .value;
+        store
+            .fork_chat(
+                ctx(),
+                next_mutation(
+                    &scope,
+                    &owner,
+                    ForkChat {
+                        thread: thread.clone(),
+                        parent: entry.seq,
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+        let job = store
+            .create_archive_job(
+                with_archive_credential(ctx()),
+                next_mutation(
+                    &scope,
+                    &owner,
+                    ContentJobKind::ExportSpace { encrypted: false },
+                ),
+                Box::new(OkArchiveLease),
+            )
+            .await
+            .unwrap()
+            .value;
+        let claim = store
+            .claim_next_job(
+                &make_budget(),
+                &scope,
+                "export-probe",
+                Duration::from_secs(30),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(claim.job.id, job.id);
+        let check_schema =
+            |entries: &[notarium_canonical::peers::archive_export::ExportEntry]| {
+                let entry = entries
+                    .iter()
+                    .find(|entry| entry.path == ".notarium/fields/schema.yaml")
+                    .unwrap();
+                assert!(
+                    matches!(entry.data, ExportData::Blob(hash) if hash == notarium_syntax::content_digest(original_schema))
+                );
+                assert!(
+                    !entries
+                        .iter()
+                        .any(|entry| entry.path == "original-schema.md")
+                );
+            };
+        let compact = store.capture_archive_export(&ctx(), &claim).await.unwrap();
+        check_schema(&compact.entries);
+        assert!(compact.entries.iter().any(|entry| entry.path == "deep.md"));
+        assert!(compact.entries.iter().any(|entry| {
+            matches!(&entry.data, ExportData::Chat(chat)
+                if chat.header.taint_mask() == chat_taint_mask)
+        }));
+        compact.release().await.unwrap();
+
+        // Bulk-load the valid depth boundary to exercise both snapshot readers
+        // without benchmarking 256 individual folder mutations.
+        let mut parent = sample_folder_id(0xb7);
+        let mut deep_folders = Vec::new();
+        for depth in 1_u128..=256 {
+            let folder = notarium_core::ids::FolderId::from_bytes(depth.to_be_bytes());
+            deep_folders.push(format!(
+                "('{}','{folder}','{parent}',0,'x','x','x',0,'active',0,'rev_{depth:032x}',0,0,0,0)",
+                scope.space_id
+            ));
+            parent = folder;
+        }
+        store.execute_diagnostic_write_sql_for_test(&format!(
+            "INSERT INTO folder_heads(space_id,folder_id,parent_folder_id,is_root,slug,slug_fold,display_name,
+             is_project,lifecycle_state,rev_seq,head_rev_id,created_seq,updated_seq,updated_at_sec,updated_at_nsec)
+             VALUES {}", deep_folders.join(",")
+        )).await.unwrap();
+        store.execute_diagnostic_write_sql_for_test(&format!(
+            "UPDATE note_heads SET parent_folder_id='{parent}' WHERE space_id='{}' AND note_id='{deepest}'", scope.space_id
+        )).await.unwrap();
+        let deep_path = format!("{}deep.md", "x/".repeat(256));
+        let deep = store.capture_archive_export(&ctx(), &claim).await.unwrap();
+        check_schema(&deep.entries);
+        assert!(deep.entries.iter().any(|entry| entry.path == deep_path));
+        deep.release().await.unwrap();
+
+        // The caller can run out of time between registration and page one.
+        // An abandoned manifest must also release its registered cut.
+        let mut short = ctx();
+        short.budget.remaining = Duration::from_millis(250);
+        let mut registered = false;
+        let stalled = tokio::time::timeout(
+            Duration::from_secs(3),
+            store.capture_archive_export_paged(&short, &claim, async {
+                registered = true;
+                std::future::pending().await
+            }),
+        )
+        .await
+        .expect("capture must stop at the caller deadline");
+        assert!(registered);
+        assert!(matches!(stalled, Err(PortError::DeadlineExceeded(_))));
+        let cuts = format!(
+            "UPDATE archive_export_cuts SET cutoff_seq=cutoff_seq WHERE space_id='{}'",
+            scope.space_id
+        );
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while store
+                .execute_diagnostic_write_sql_for_test(&cuts)
+                .await
+                .unwrap()
+                != 0
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("timed-out export cut leaked");
+
+        // The first registration commits, but the writer loses the ACK.
+        // Only the fresh cut may be visible when page reads begin.
+        let faults = store.writer_faults().unwrap();
+        let lose_ack = &faults.drop_auxiliary_commit_response_once;
+        lose_ack.store(true, std::sync::atomic::Ordering::SeqCst);
+        let recovered = store
+            .capture_archive_export_paged(&ctx(), &claim, async {
+                assert!(!lose_ack.load(std::sync::atomic::Ordering::SeqCst));
+                assert_eq!(store.execute_diagnostic_write_sql_for_test(&cuts).await?, 1);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        check_schema(&recovered.entries);
+        recovered.release().await.unwrap();
+        assert_eq!(
+            store
+                .execute_diagnostic_write_sql_for_test(&cuts)
+                .await
+                .unwrap(),
+            0
+        );
+
+        let rename = |note, slug: &str| {
+            next_mutation(
+                &scope,
+                &owner,
+                notarium_core::ports::RenameNote {
+                    plan: None,
+                    note,
+                    slug: slug.into(),
+                    title: None,
+                },
+            )
+        };
+        let mut latest_leaf = None;
+        let cut = store
+            .capture_archive_export_paged(
+                &ctx(),
+                &claim,
+                Box::pin(async {
+                    store
+                        .update_space_schema(
+                            ctx(),
+                            next_mutation(
+                                &scope,
+                                &owner,
+                                UpdateSpaceSchema {
+                                    schema_note: sample_note_id(0xbd),
+                                    parent: None,
+                                    slug: "new-schema".into(),
+                                    carrier: "# After the cut\n".into(),
+                                    schema: BTreeMap::new(),
+                                    expected_schema_revision: Some(
+                                        installed_schema.schema_revision,
+                                    ),
+                                },
+                            ),
+                        )
+                        .await?;
+                    latest_leaf = Some(
+                        store
+                            .append_chat(ctx(), append(entry.seq, "written after the cut"))
+                            .await?
+                            .value
+                            .seq,
+                    );
+                    store.rename_note(ctx(), rename(first, "after")).await?;
+                    store
+                        .create_note(
+                            ctx(),
+                            next_mutation(
+                                &scope,
+                                &owner,
+                                CreateNote {
+                                    folder_page: false,
+                                    note: sample_note_id(0xbc),
+                                    parent: None,
+                                    slug: "new-after-cut".into(),
+                                    class: DocClass::UserDoc,
+                                    carrier: "# New\n\nNot in the retained snapshot.\n".into(),
+                                },
+                            ),
+                        )
+                        .await?;
+                    Ok(())
+                }),
+            )
+            .await
+            .unwrap();
+        eprintln!("versioned export registration: {:?}", cut.snapshot_elapsed);
+        assert!(cut.snapshot_elapsed < Duration::from_millis(50));
+        assert_eq!(cut.entries.len(), 4);
+        check_schema(&cut.entries);
+        assert!(cut.entries.iter().any(|entry| entry.path == deep_path));
+        assert!(cut.entries.iter().any(|entry| entry.path == "before.md"));
+        let (header, chat) = cut
+            .entries
+            .iter()
+            .find_map(|entry| {
+                if let ExportData::PagedChat(header, chat) = &entry.data {
+                    Some((header, chat))
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        assert_eq!(header.head, entry.seq.get());
+        let contents = chat.page(&store, &make_budget(), 0).await.unwrap();
+        assert_eq!(contents.len(), 2);
+        assert_eq!(header.taint_mask(), chat_taint_mask);
+        assert_eq!(contents[1].seq, sibling.seq.get());
+        assert_eq!(contents[1].parent, Some(entry.seq.get()));
+        assert!(
+            matches!(&contents[0].body, ExportChatBody::Inline(text) if text == "visible at the cut")
+        );
+        assert!(
+            chat.page(&store, &make_budget(), sibling.seq.get())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let latest_revision = store
+            .read_chat(
+                ctx(),
+                ChatRead {
+                    after: None,
+                    thread: thread.clone(),
+                    leaf: latest_leaf.unwrap(),
+                    before: None,
+                    max_entries: PageLimit::new(1).unwrap(),
+                },
+            )
+            .await
+            .unwrap()
+            .thread
+            .revision;
+        store
+            .redact_chat_entry(
+                ctx(),
+                next_mutation(
+                    &scope,
+                    &owner,
+                    RedactChatEntry {
+                        thread: thread.clone(),
+                        entry: entry.seq,
+                        expected_thread_revision: latest_revision,
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+        assert!(chat.page(&store, &make_budget(), 0).await.is_err());
+        let shadows = format!(
+            "UPDATE archive_export_shadows SET payload=payload WHERE backup_id='{}'",
+            cut.hold_id.as_str(),
+        );
+        assert_eq!(
+            store
+                .execute_diagnostic_write_sql_for_test(&shadows)
+                .await
+                .unwrap(),
+            0
+        );
+        cut.release().await.unwrap();
+        let purge_cut = store
+            .capture_archive_export_paged(&ctx(), &claim, async { Ok(()) })
+            .await
+            .unwrap();
+        store
+            .delete_note(
+                ctx(),
+                next_mutation(
+                    &scope,
+                    &owner,
+                    notarium_core::ports::DeleteNote {
+                        note: sample_note_id(0xb7),
+                        disposition: notarium_core::ports::DeleteDisposition::Purge,
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+        assert!(
+            store
+                .read_verified_blob(
+                    &scope,
+                    notarium_syntax::content_digest("# Before\n\nKeep this cut.\n"),
+                )
+                .await
+                .is_err()
+        );
+        let shadows = format!(
+            "UPDATE archive_export_shadows SET payload=payload WHERE backup_id='{}'",
+            purge_cut.hold_id.as_str(),
+        );
+        assert_eq!(
+            store
+                .execute_diagnostic_write_sql_for_test(&shadows)
+                .await
+                .unwrap(),
+            0
+        );
+        purge_cut.release().await.unwrap();
+
+        // Five heads include one purged note and a trashed old carrier.
+        // Two ordinary notes, the installed schema and one chat fit exactly.
+        let exact = store
+            .capture_archive_export_paged_with_limit(&ctx(), &claim, 4, async { Ok(()) })
+            .await
+            .unwrap();
+        assert_eq!(exact.entries.len(), 4);
+        exact.release().await.unwrap();
+        let too_many = store
+            .capture_archive_export_paged_with_limit(&ctx(), &claim, 3, async { Ok(()) })
+            .await
+            .map(drop);
+        assert_validation_err(&too_many, ValidationReason::BudgetExceeded);
+
+        // A rename advances the note revision even when the bytes stay the
+        // same. A rename after registration must only affect the next cut.
+        let schema_body = "# After the cut\n";
+        let installed = notarium_syntax::content_digest(schema_body);
+        let schema_id = sample_note_id(0xbd);
+        let check_carrier = async |public: Option<(&str, ContentDigest)>,
+                                   rename_to: Option<&str>| {
+            for paged in [false, true] {
+                let snapshot = if paged {
+                    store
+                        .capture_archive_export_paged(&ctx(), &claim, async {
+                            if let Some(slug) = rename_to {
+                                store
+                                    .rename_note(ctx(), rename(schema_id.clone(), slug))
+                                    .await?;
+                            }
+                            Ok(())
+                        })
+                        .await
+                } else {
+                    store.capture_archive_export(&ctx(), &claim).await
+                }
+                .unwrap();
+                let blob = |path: &str| {
+                    snapshot.entries.iter().find_map(|entry| match entry.data {
+                        ExportData::Blob(hash) if entry.path == path => Some(hash),
+                        _ => None,
+                    })
+                };
+                assert_eq!(blob(".notarium/fields/schema.yaml"), Some(installed));
+                assert_eq!(snapshot.entries.len(), 4 + usize::from(public.is_some()));
+                if let Some((path, digest)) = public {
+                    assert_eq!(blob(path), Some(digest));
+                }
+                snapshot.release().await.unwrap();
+            }
+        };
+        check_carrier(None, Some("renamed-schema")).await;
+        check_carrier(Some(("renamed-schema.md", installed)), Some("new-schema")).await;
+        // Returning to the installed slug still leaves a distinct revision.
+        check_carrier(Some(("new-schema.md", installed)), None).await;
+
+        let edited = "A newer note body.\n";
+        let end = schema_body.len();
+        let plan = patch::plan(
+            schema_body,
+            frontmatter::analyze(schema_body, DocClass::UserDoc)
+                .unwrap()
+                .carrier
+                .body,
+            vec![(
+                CarrierEditOrigin::Body,
+                ByteSpan::new(end, end).unwrap(),
+                edited.into(),
+            )],
+        )
+        .unwrap();
+        store
+            .edit_note(
+                ctx(),
+                next_mutation(
+                    &scope,
+                    &owner,
+                    EditNote {
+                        note: schema_id.clone(),
+                        plan,
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+        let edited_digest = notarium_syntax::content_digest(&format!("{schema_body}{edited}"));
+        check_carrier(Some(("new-schema.md", edited_digest)), None).await;
+
+        let delete_schema = async |disposition| {
+            store
+                .delete_note(
+                    ctx(),
+                    next_mutation(
+                        &scope,
+                        &owner,
+                        notarium_core::ports::DeleteNote {
+                            note: sample_note_id(0xbd),
+                            disposition,
+                        },
+                    ),
+                )
+                .await
+                .unwrap();
+        };
+        delete_schema(notarium_core::ports::DeleteDisposition::Trash).await;
+        let with_schema = store.capture_archive_export(&ctx(), &claim).await.unwrap();
+        assert!(
+            with_schema
+                .entries
+                .iter()
+                .any(|entry| entry.path == ".notarium/fields/schema.yaml")
+        );
+        let generation = with_schema.generation;
+        with_schema.release().await.unwrap();
+        delete_schema(notarium_core::ports::DeleteDisposition::Purge).await;
+        assert!(
+            store
+                .check_export_generation(&make_budget(), &scope, generation)
+                .await
+                .is_err()
+        );
+        let after_purge = store.capture_archive_export(&ctx(), &claim).await.unwrap();
+        assert!(
+            after_purge
+                .entries
+                .iter()
+                .all(|entry| entry.path != ".notarium/fields/schema.yaml")
+        );
+        let object = ArchiveObject {
+            installation: store.installation_id().clone(),
+            namespace: ContentDigest::from_bytes([1; 32]),
+            scope: scope.clone(),
+            id: notarium_core::ids::ArtifactId::from_bytes([1; 16]),
+            kind: ArchiveObjectKind::Export,
+            digest: ContentDigest::from_bytes([2; 32]),
+            bytes: 1,
+            segments: Vec::new(),
+        };
+        let reader = |encrypted: bool| {
+            let mut grant = ctx().auth().spaces()[&scope.space_id].clone();
+            if !encrypted {
+                grant.read_classes.remove(&DocClass::EncryptedNote);
+                grant.write_classes.remove(&DocClass::EncryptedNote);
+            }
+            let verified = VerifiedHuman::attest(
+                owner.clone(),
+                GrantId::from_bytes([8; 16]),
+                BTreeMap::from([(scope.space_id.clone(), grant)]),
+                true,
+            )
+            .with_credential(notarium_core::auth::AuthenticatedCredential::TrustedNone);
+            SpaceContext::new(
+                EngineAuthContext::for_human(verified),
+                scope.clone(),
+                make_budget(),
+            )
+            .unwrap()
+        };
+        let download_ctx = || reader(true);
+        assert!(matches!(
+            store
+                .open_committed_export(download_ctx(), &object.id, async |_| Err(
+                    DomainError::AccessDenied.into()
+                ))
+                .await,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ));
+        let publish = async |kind, object: ArchiveObject, chat_taint_mask| {
+            let publication_job = store
+                .create_archive_job(
+                    download_ctx(),
+                    next_mutation(&scope, &owner, kind),
+                    Box::new(Registration {
+                        entered: Default::default(),
+                        released: Default::default(),
+                    }),
+                )
+                .await
+                .unwrap()
+                .value;
+            let publication_claim = store
+                .claim_next_job(
+                    &make_budget(),
+                    &scope,
+                    "publication-test",
+                    Duration::from_secs(30),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(publication_claim.job.id, publication_job.id);
+            let id = object.id.clone();
+            store
+                .reserve_archive_upload(
+                    &ctx(),
+                    &publication_claim,
+                    id.clone(),
+                    object.kind.clone(),
+                    object.bytes,
+                    object.namespace,
+                )
+                .await
+                .unwrap();
+            store
+                .complete_archive_job(
+                    &make_budget(),
+                    &scope,
+                    &publication_claim,
+                    JobCompletionOutcome::Exported(
+                        notarium_canonical::peers::archive_export::ExportPublication {
+                            descriptor: StoredExport {
+                                object,
+                                chat_taint_mask,
+                            },
+                            cut: after_purge.seq,
+                            privacy_generation: after_purge.generation,
+                            files: 1,
+                        },
+                    ),
+                    ArchiveCommitAuthority::new(Box::new(Registration {
+                        entered: Default::default(),
+                        released: Default::default(),
+                    })),
+                )
+                .await
+                .unwrap();
+            id
+        };
+        let selected = publish(
+            ContentJobKind::Export {
+                notes: vec![sample_note_id(0xbc)],
+                encrypted: true,
+            },
+            ArchiveObject {
+                id: ArtifactId::from_bytes([2; 16]),
+                ..object.clone()
+            },
+            0,
+        )
+        .await;
+        assert!(matches!(
+            store
+                .open_committed_export(reader(false), &selected, async |_| Ok(download_ctx()))
+                .await,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ));
+        store
+            .open_committed_export(download_ctx(), &selected, async |_| {
+                Err(DomainError::AccessDenied.into())
+            })
+            .await
+            .unwrap();
+        let id = publish(
+            ContentJobKind::ExportSpace { encrypted: false },
+            object,
+            chat_taint_mask,
+        )
+        .await;
+        let pointer = store
+            .open_committed_export(download_ctx(), &id, async |_| {
+                Err(DomainError::AccessDenied.into())
+            })
+            .await
+            .unwrap();
+        assert_eq!(pointer.chat_taint_mask(), chat_taint_mask);
+        enum StopAction {
+            Cancel(notarium_core::ports::Cancellation),
+            Delay(Duration),
+        }
+        struct StopOnCheck {
+            calls: std::sync::atomic::AtomicUsize,
+            action: StopAction,
+        }
+        impl RevocationLease for StopOnCheck {
+            fn check(&self) -> Result<(), PortError> {
+                // Skip the first check inside `authorize_export_chunk` so we exercise
+                // cancellation/deadline enforcement at the `handoff_export_chunk` boundary.
+                if self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                    return Ok(());
+                }
+                match &self.action {
+                    StopAction::Cancel(request) => request.cancel(),
+                    StopAction::Delay(duration) => std::thread::sleep(*duration),
+                }
+                Ok(())
+            }
+        }
+        impl notarium_core::ports::ArchiveRevocationLease for StopOnCheck {
+            fn revalidate_archive(&self) -> notarium_core::ports::PortFuture<'_, ()> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+        let cancelled = make_budget();
+        let cancel = StopOnCheck {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            action: StopAction::Cancel(cancelled.cancellation.clone()),
+        };
+        let mut expiring = make_budget();
+        expiring.remaining = Duration::from_millis(250);
+        let delay = StopOnCheck {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            action: StopAction::Delay(expiring.remaining + Duration::from_millis(1)),
+        };
+        for (call, registration) in [(cancelled, cancel), (expiring, delay)] {
+            let readers = notarium_core::ports::RegisteredArchiveReaders {
+                caller: download_ctx(),
+                origin: None,
+                lease: Arc::new(registration),
+            };
+            let permit = store
+                .authorize_export_chunk(&pointer, &call, &readers)
+                .await
+                .unwrap();
+            let (send, queue) = tokio::sync::oneshot::channel();
+            let result = store
+                .handoff_export_chunk(&call, permit, move || {
+                    send.send(b'x').unwrap();
+                    Ok(())
+                })
+                .await;
+            if call.cancellation.is_cancelled() {
+                assert!(matches!(result, Err(PortError::Cancelled(_))));
+            } else {
+                assert!(matches!(result, Err(PortError::DeadlineExceeded(_))));
+            }
+            assert!(queue.await.is_err());
+        }
+        let readers = notarium_core::ports::RegisteredArchiveReaders {
+            caller: download_ctx(),
+            origin: None,
+            lease: Arc::new(Registration {
+                entered: Default::default(),
+                released: Default::default(),
+            }),
+        };
+        let transfer = make_budget();
+        let permit = store
+            .authorize_export_chunk(&pointer, &transfer, &readers)
+            .await
+            .unwrap();
+        let (send, mut queue) = tokio::sync::mpsc::channel(1);
+        let slot = send.reserve_owned().await.unwrap();
+        let cancel = transfer.cancellation.clone();
+        store
+            .handoff_export_chunk(&transfer, permit, move || {
+                slot.send(b'x');
+                cancel.cancel();
+                Ok(())
+            })
+            .await
+            .expect("an enqueued chunk has a committed receipt");
+        assert_eq!(queue.try_recv().unwrap(), b'x');
+        after_purge.release().await.unwrap();
+
+        // Each title exceeds a whole page of short titles. An append must
+        // preserve the first thread's unescaped title and its original tip.
+        let changed = sample_thread_id(0xc0);
+        let unchanged = sample_thread_id(0xc1);
+        let escaped = "\u{1}".repeat(2 * 1024 * 1024);
+        let plain = "x".repeat(escaped.len());
+        for (id, title) in [(&changed, &escaped), (&unchanged, &plain)] {
+            store
+                .create_chat(
+                    ctx(),
+                    next_mutation(
+                        &scope,
+                        &owner,
+                        CreateChat {
+                            thread: id.clone(),
+                            kind: ChatThreadKind::Personal,
+                            owner: owner.clone(),
+                            project_folder: None,
+                            title: title.clone(),
+                        },
+                    ),
+                )
+                .await
+                .unwrap();
+        }
+        let titles = store
+            .capture_archive_export_paged(
+                &ctx(),
+                &claim,
+                Box::pin(async {
+                    let mut mutation = append(ThreadEntrySeq::ZERO, "after the title cut");
+                    mutation.input.thread = changed.clone();
+                    store.append_chat(ctx(), mutation).await?;
+                    Ok(())
+                }),
+            )
+            .await
+            .unwrap();
+        for (id, title) in [(&changed, &escaped), (&unchanged, &plain)] {
+            let (header, entries) = titles
+                .entries
+                .iter()
+                .find_map(|file| match &file.data {
+                    ExportData::PagedChat(header, entries) if header.thread == *id => {
+                        Some((header, entries))
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            assert!(header.title == *title);
+            assert_eq!(header.head, 0);
+            assert!(
+                entries
+                    .page(&store, &make_budget(), 0)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        let raw_title = format!(
+            "UPDATE archive_export_shadows SET payload=payload
+             WHERE backup_id='{}' AND entity_kind='thread' AND entity_id='{changed}'
+               AND octet_length(thread_title)={} AND octet_length(payload)<1024",
+            titles.hold_id.as_str(),
+            escaped.len()
+        );
+        assert_eq!(
+            store
+                .execute_diagnostic_write_sql_for_test(&raw_title)
+                .await
+                .unwrap(),
+            1
+        );
+        titles.release().await.unwrap();
+
+        use notarium_canonical::peers::archive_import::ArchiveCommitAuthority;
+        use notarium_canonical::{ArchiveJobClass, JobCompletionOutcome};
+        use notarium_core::{
+            error::{CommitEffect, PortError},
+            ports::{MaintenanceContext, RevocationLease, ServiceAuthority, ServicePurpose},
+        };
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        store
+            .advance_space_lease(
+                &MaintenanceContext {
+                    authority: ServiceAuthority::admit(ServicePurpose::Revocation),
+                    budget: make_budget(),
+                },
+                &scope,
+                LeaseEpoch::new(2).unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            store
+                .heartbeat_job_lease(
+                    &make_budget(),
+                    &scope,
+                    &job.id,
+                    &claim.lease_owner,
+                    claim.job.lease,
+                    Duration::from_secs(30),
+                    0,
+                    None,
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            store
+                .archive_job_scopes(
+                    &make_budget(),
+                    ArchiveJobClass::Export,
+                    None,
+                    None,
+                    PageLimit::new(64).unwrap()
+                )
+                .await
+                .unwrap()
+                .scopes
+                .contains(&scope),
+            "a live worker lease from the previous Space epoch is immediately reclaimable",
+        );
+        let new_claim = store
+            .claim_next_archive_job(
+                &make_budget(),
+                &scope,
+                "second-export-probe",
+                Duration::from_secs(30),
+                ArchiveJobClass::Export,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(new_claim.job.id, job.id);
+        assert!(new_claim.job.lease > claim.job.lease);
+
+        struct Registration {
+            entered: Arc<AtomicBool>,
+            released: Arc<AtomicBool>,
+        }
+        impl RevocationLease for Registration {
+            fn check(&self) -> Result<(), PortError> {
+                self.entered.store(true, Ordering::Release);
+                Ok(())
+            }
+        }
+        impl notarium_core::ports::ArchiveRevocationLease for Registration {
+            fn revalidate_archive(&self) -> notarium_core::ports::PortFuture<'_, ()> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+        impl Drop for Registration {
+            fn drop(&mut self) {
+                self.released.store(true, Ordering::Release);
+            }
+        }
+        let entered = Arc::new(AtomicBool::new(false));
+        let released = Arc::new(AtomicBool::new(false));
+        let authority = ArchiveCommitAuthority::new(Box::new(Registration {
+            entered: entered.clone(),
+            released: released.clone(),
+        }));
+        let fault = store.writer_faults().unwrap();
+        fault
+            .pre_commit_space_delays
+            .lock()
+            .await
+            .insert(scope.space_id.clone(), Duration::from_millis(350));
+        let mut budget = make_budget();
+        budget.remaining = Duration::from_secs(5);
+        let cancelled = budget.cancellation.clone();
+        let writer = store.clone();
+        let writing_scope = scope.clone();
+        let waiter = tokio::spawn(async move {
+            writer
+                .complete_archive_job(
+                    &budget,
+                    &writing_scope,
+                    &new_claim,
+                    JobCompletionOutcome::Failed {
+                        completed_units: 0,
+                        total_units: None,
+                        error_ref: notarium_core::ids::ContentDigest::from_bytes([0; 32]),
+                    },
+                    authority,
+                )
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !entered.load(Ordering::Acquire) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        cancelled.cancel();
+        assert!(
+            matches!(waiter.await.unwrap(), Err(PortError::Internal(failure)) if failure.effect() == CommitEffect::Unknown)
+        );
+        assert!(!released.load(Ordering::Acquire));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !released.load(Ordering::Acquire) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            store.get_job(ctx(), job.id).await.unwrap().state,
+            notarium_core::ports::JobState::Failed
+        );
+        if postgres {
+            let selected = store
+                .create_archive_job(
+                    with_archive_credential(ctx()),
+                    next_mutation(
+                        &scope,
+                        &owner,
+                        ContentJobKind::Export {
+                            notes: vec![sample_note_id(0xbc)],
+                            encrypted: false,
+                        },
+                    ),
+                    Box::new(OkArchiveLease),
+                )
+                .await
+                .unwrap()
+                .value;
+            let claim = store
+                .claim_next_job(
+                    &make_budget(),
+                    &scope,
+                    "budget-probe",
+                    Duration::from_secs(30),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(claim.job.id, selected.id);
+            let mut lock = fixtures.open_raw_pg().await;
+            sqlx::query("BEGIN").execute(&mut lock).await.unwrap();
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "LOCK TABLE \"{schema}\".folder_heads IN ACCESS EXCLUSIVE MODE"
+            )))
+            .execute(&mut lock)
+            .await
+            .unwrap();
+            let result = store.capture_archive_export(&ctx(), &claim).await.map(drop);
+            sqlx::query("ROLLBACK").execute(&mut lock).await.unwrap();
+            assert_validation_err(&result, ValidationReason::BudgetExceeded);
+        }
+        runtime.shutdown().await.unwrap();
+    }
+    fixtures.drop_pg_schema(&schema).await;
+}
+
+#[tokio::test]
+async fn shared_space_export_filters_peer_personal_chats_and_handoff_avoids_wal_writes() {
+    use notarium_canonical::peers::{
+        archive_export::{ExportPublication, StoredExport},
+        archive_import::{ArchiveCommitAuthority, ArchiveObject, ArchiveObjectKind},
+    };
+    use notarium_core::ports::RegisteredArchiveReaders;
+
+    let fixtures = StorageTestFixtures::load_required();
+    let local = TempDataRoot::new("shared-export-chats");
+    let schema = fixtures.fresh_pg_schema();
+    let installation = sample_installation_id(0xe7);
+    let sqlite = CanonicalConfig::local_default(installation.clone(), local.data_root());
+    let pg = fixtures
+        .open_pg_s3_config(installation.clone(), &schema)
+        .await;
+
+    for (config, postgres) in [(sqlite, false), (pg, true)] {
+        let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
+        let member_a = sample_principal_id(0xe7);
+        let member_b = sample_principal_id(0xe8);
+        let scope = store
+            .create_space(CreateSpaceSpec {
+                space_id: sample_space_id(0xe7),
+                incarnation: sample_incarnation(0xe7),
+                root_folder_id: sample_folder_id(0xe7),
+                slug: "shared-export".into(),
+                kind: SpaceKind::Shared,
+                owner: member_a.clone(),
+                active_epoch: LeaseEpoch::new(1).unwrap(),
+                initial_last_seq: SpaceSeq::ZERO,
+                created_at: None,
+            })
+            .await
+            .unwrap()
+            .scope;
+        let ctx_for = |principal: &PrincipalId, role: SpaceRole, grant_seed: u8| {
+            let verified = VerifiedHuman::attest(
+                principal.clone(),
+                GrantId::from_bytes([grant_seed; 16]),
+                BTreeMap::from([(
+                    scope.space_id.clone(),
+                    SpaceGrant {
+                        role,
+                        read_classes: DocClass::all(),
+                        write_classes: DocClass::all(),
+                        project_root: None,
+                    },
+                )]),
+                false,
+            )
+            .with_credential(notarium_core::auth::AuthenticatedCredential::TrustedNone);
+            SpaceContext::new(
+                EngineAuthContext::for_human(verified),
+                scope.clone(),
+                make_budget(),
+            )
+            .unwrap()
+        };
+        let ctx_a = || ctx_for(&member_a, SpaceRole::Owner, 0xe7);
+        let ctx_b = || ctx_for(&member_b, SpaceRole::Editor, 0xe8);
+
+        let own_thread = sample_thread_id(0xe1);
+        let peer_thread = sample_thread_id(0xe2);
+        let group_thread = sample_thread_id(0xe3);
+        for (ctx, principal, thread, kind, title, body) in [
+            (
+                ctx_a(),
+                &member_a,
+                &own_thread,
+                ChatThreadKind::Personal,
+                "Member A Private",
+                "member a private message",
+            ),
+            (
+                ctx_b(),
+                &member_b,
+                &peer_thread,
+                ChatThreadKind::Personal,
+                "Member B Private",
+                "member b secret message",
+            ),
+            (
+                ctx_a(),
+                &member_a,
+                &group_thread,
+                ChatThreadKind::SpaceGroup,
+                "Team Group",
+                "shared group message",
+            ),
+        ] {
+            store
+                .create_chat(
+                    ctx.clone(),
+                    next_mutation(
+                        &scope,
+                        principal,
+                        CreateChat {
+                            thread: thread.clone(),
+                            kind,
+                            owner: principal.clone(),
+                            project_folder: None,
+                            title: title.into(),
+                        },
+                    ),
+                )
+                .await
+                .unwrap();
+            store
+                .append_chat(
+                    ctx,
+                    next_mutation(
+                        &scope,
+                        principal,
+                        AppendChat {
+                            tool_calls: Vec::new(),
+                            compacts_through: None,
+                            egress_delta: None,
+                            interruption: None,
+                            proposed_diff: None,
+                            proposed_effect: None,
+                            thread: thread.clone(),
+                            parent: ThreadEntrySeq::ZERO,
+                            kind: ChatEntryKind::Human,
+                            body: ChatInputBody::Text(body.into()),
+                            referenced_notes: Vec::new(),
+                            tainted: false,
+                        },
+                    ),
+                )
+                .await
+                .unwrap();
+        }
+
+        let job = store
+            .create_archive_job(
+                ctx_a(),
+                next_mutation(
+                    &scope,
+                    &member_a,
+                    ContentJobKind::ExportSpace { encrypted: false },
+                ),
+                Box::new(OkArchiveLease),
+            )
+            .await
+            .unwrap()
+            .value;
+        let claim = store
+            .claim_next_job(
+                &make_budget(),
+                &scope,
+                "shared-export-worker",
+                Duration::from_secs(30),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(claim.job.id, job.id);
+
+        let expected_paths: BTreeSet<String> = BTreeSet::from([
+            format!("chats/{own_thread}.jsonl"),
+            format!("chats/{group_thread}.jsonl"),
+        ]);
+        let peer_path = format!("chats/{peer_thread}.jsonl");
+
+        // Compact cut includes member A's Personal chat and SpaceGroup chat,
+        // while excluding member B's Personal chat without failing.
+        let compact = store
+            .capture_archive_export(&ctx_a(), &claim)
+            .await
+            .unwrap();
+        let compact_paths: BTreeSet<String> =
+            compact.entries.iter().map(|e| e.path.clone()).collect();
+        assert_eq!(compact_paths, expected_paths);
+        assert!(!compact_paths.contains(&peer_path));
+        compact.release().await.unwrap();
+
+        // Versioned paged cut applies the exact same visibility filter.
+        let paged = store
+            .capture_archive_export_paged(&ctx_a(), &claim, async { Ok(()) })
+            .await
+            .unwrap();
+        let paged_paths: BTreeSet<String> = paged.entries.iter().map(|e| e.path.clone()).collect();
+        assert_eq!(paged_paths, expected_paths);
+        assert!(!paged_paths.contains(&peer_path));
+        let cut_seq = paged.seq;
+        let cut_gen = paged.generation;
+        paged.release().await.unwrap();
+
+        // Publish and hand off a chunk; on SQLite, handoff must emit zero WAL
+        // writes and never bump `sqlite_commit_generation`.
+        let artifact_id = ArtifactId::from_bytes([0xe7; 16]);
+        let namespace = ContentDigest::from_bytes([0xe7; 32]);
+        store
+            .reserve_archive_upload(
+                &ctx_a(),
+                &claim,
+                artifact_id.clone(),
+                ArchiveObjectKind::Export,
+                64,
+                namespace,
+            )
+            .await
+            .unwrap();
+        store
+            .complete_archive_job(
+                &make_budget(),
+                &scope,
+                &claim,
+                JobCompletionOutcome::Exported(ExportPublication {
+                    descriptor: StoredExport {
+                        object: ArchiveObject {
+                            id: artifact_id.clone(),
+                            kind: ArchiveObjectKind::Export,
+                            installation: installation.clone(),
+                            scope: scope.clone(),
+                            namespace,
+                            bytes: 64,
+                            digest: ContentDigest::from_bytes([0xe9; 32]),
+                            segments: Vec::new(),
+                        },
+                        chat_taint_mask: 0,
+                    },
+                    cut: cut_seq,
+                    privacy_generation: cut_gen,
+                    files: 2,
+                }),
+                ArchiveCommitAuthority::new(Box::new(OkArchiveLease)),
+            )
+            .await
+            .unwrap();
+
+        let pointer = store
+            .open_committed_export(ctx_a(), &artifact_id, async |_| {
+                Err(DomainError::AccessDenied.into())
+            })
+            .await
+            .unwrap();
+        let readers = RegisteredArchiveReaders {
+            caller: ctx_a(),
+            origin: None,
+            lease: Arc::new(OkArchiveLease),
+        };
+        let gen_before = store.sqlite_commit_generation();
+        let auth_gen_before = store.sqlite_auth_commit_generation();
+        for _ in 0..4 {
+            let chunk_budget = make_budget();
+            let permit = store
+                .authorize_export_chunk(&pointer, &chunk_budget, &readers)
+                .await
+                .unwrap();
+            let delivered = Arc::new(AtomicBool::new(false));
+            let flag = Arc::clone(&delivered);
+            store
+                .handoff_export_chunk(&chunk_budget, permit, move || {
+                    flag.store(true, Ordering::SeqCst);
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            assert!(delivered.load(Ordering::SeqCst));
+        }
+        if !postgres {
+            assert_eq!(
+                store.sqlite_commit_generation(),
+                gen_before,
+                "handoff_export_chunk must not write to WAL or bump sqlite_commit_generation"
+            );
+            assert_eq!(
+                store.sqlite_auth_commit_generation(),
+                auth_gen_before,
+                "handoff_export_chunk must not bump sqlite_auth_commit_generation"
+            );
+        }
+        runtime.shutdown().await.unwrap();
+    }
     fixtures.drop_pg_schema(&schema).await;
 }

@@ -646,6 +646,7 @@ pub enum ServicePurpose {
     Telemetry,
     Backup,
     Restore,
+    Fsck,
     CollabRecovery,
     ChatRecovery,
 }

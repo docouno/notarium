@@ -1,10 +1,10 @@
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use notarium_core::{
@@ -34,9 +34,10 @@ use crate::{
         unknown_commit_outcome,
     },
     config::WriterConfig,
+    peers::archive_import::{ArchiveAdmission, check_admission},
     runtime::{
         CanonicalInner, SpaceRecord, SqlDriverState, are_any_notes_purge_fenced_tx,
-        load_space_record_for_update_opt,
+        lock_and_load_space_outer_tx,
     },
     sql_exec::{BackendConn, PgTransactionLease, WriteTransaction},
 };
@@ -50,6 +51,7 @@ pub struct CommandIdentitySpec {
     pub command_key: CommandKey,
     pub command_hash: ContentDigest,
     fingerprint_proof: Option<Arc<fingerprint::ConfirmedCommandProof>>,
+    pub(crate) archive_admission: Option<Arc<crate::peers::archive_import::ArchiveAdmission>>,
     pub(crate) require_receipt_detail: bool,
     pub(crate) authority: Option<Arc<replay::ReplayAuthority>>,
 }
@@ -61,6 +63,7 @@ impl CommandIdentitySpec {
             command_hash,
             authority: None,
             fingerprint_proof: None,
+            archive_admission: None,
             require_receipt_detail: false,
         }
     }
@@ -152,6 +155,7 @@ pub struct ItemExecCtx {
     pending_dir_syncs: PendingDirSyncs,
     retained_tickets: Vec<StagedBlobTicket>,
     retained_guards: Vec<Box<dyn Send>>,
+    archive_commit: Option<crate::peers::archive_import::ArchiveCommitGuard>,
     after_commit: Vec<CommitAction>,
     delivery_taint: Option<
         Box<(
@@ -216,6 +220,16 @@ impl ItemExecCtx {
     /// the outer SQL batch transaction commits or rolls back.
     pub fn retain_until_batch_commit<G: Send + 'static>(&mut self, guard: G) {
         self.retained_guards.push(Box::new(guard));
+    }
+
+    pub(crate) fn guard_archive_commit(
+        &mut self,
+        authority: Option<crate::peers::archive_import::ArchiveCommitAuthority>,
+        expires: i64,
+    ) {
+        self.archive_commit = Some(crate::peers::archive_import::ArchiveCommitGuard::new(
+            authority, expires,
+        ));
     }
 
     pub(crate) fn on_commit(&mut self, action: impl FnOnce() + Send + 'static) {
@@ -288,6 +302,14 @@ impl From<PreparedWriteIntent> for BatchWriteIntent {
 }
 
 impl BatchWriteIntent {
+    fn archive_admission(&self) -> Option<&Arc<crate::peers::archive_import::ArchiveAdmission>> {
+        self.prepared
+            .idempotency
+            .as_ref()?
+            .archive_admission
+            .as_ref()
+    }
+
     fn canonical_effect(&self) -> Option<&AuthorityGuard> {
         self.canonical_effect.as_ref().or_else(|| {
             self.prepared
@@ -387,6 +409,7 @@ enum QueuedWriteEntry {
     Group {
         space_id: SpaceId,
         intents: Vec<PreparedWriteIntent>,
+        mode: GroupMode,
         reservation: QueueReservation,
         reply_tx: oneshot::Sender<BatchGroupReply>,
     },
@@ -399,6 +422,7 @@ enum QueuedWriteEntry {
 #[derive(Default)]
 pub struct WriterFaultState {
     pub drop_commit_response_once: AtomicBool,
+    pub drop_auxiliary_commit_response_once: AtomicBool,
     pub rollback_commit_response_once: AtomicBool,
     pub drop_room_open_response_once: AtomicBool,
     pub room_wal_admission_pause_once: std::sync::Mutex<Option<RoomWalAdmissionPause>>,
@@ -408,6 +432,63 @@ pub struct WriterFaultState {
     pub safe_point_blocked_waiters: AtomicUsize,
     pub safe_point_blocked_notify: Notify,
     pub pre_commit_space_delays: Mutex<HashMap<SpaceId, Duration>>,
+    pub archive_ack: Mutex<Option<Arc<ArchiveAckGate>>>,
+}
+
+#[cfg(feature = "test-support")]
+impl WriterFaultState {
+    pub(crate) async fn delay_before_commit(&self, space: &SpaceId) {
+        let delay = self
+            .pre_commit_space_delays
+            .lock()
+            .await
+            .get(space)
+            .copied();
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
+    }
+}
+
+/// Test-only rendezvous after SQL durability and before the caller's reply.
+#[cfg(feature = "test-support")]
+pub struct ArchiveAckGate {
+    remaining: AtomicUsize,
+    durable: Notify,
+    resume: Notify,
+}
+
+#[cfg(feature = "test-support")]
+impl ArchiveAckGate {
+    pub fn new(items: usize) -> Self {
+        assert!(items > 0);
+        Self {
+            remaining: AtomicUsize::new(items),
+            durable: Notify::new(),
+            resume: Notify::new(),
+        }
+    }
+
+    pub async fn wait_until_durable(&self) {
+        self.durable.notified().await;
+    }
+
+    pub fn resume(&self) {
+        self.resume.notify_one();
+    }
+
+    async fn after_batch(&self, items: usize) {
+        let before = self
+            .remaining
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |remaining| {
+                Some(remaining.saturating_sub(items))
+            })
+            .expect("the update always succeeds");
+        if before > 0 && before <= items {
+            self.durable.notify_one();
+            self.resume.notified().await;
+        }
+    }
 }
 
 #[cfg(not(feature = "test-support"))]
@@ -436,13 +517,21 @@ async fn maybe_pause_active_sql(faults: &WriterFaultState, guard: Option<&Author
     let Some(guard) = guard else {
         return;
     };
+    pause_active_sql(faults, guard.cancellation()).await;
+}
+
+#[cfg(feature = "test-support")]
+async fn pause_active_sql(
+    faults: &WriterFaultState,
+    cancellation: &notarium_core::ports::Cancellation,
+) {
     let pause = faults
         .active_sql_pause_once
         .lock()
         .expect("active sql pause mutex")
         .take();
     if let Some(pause) = pause {
-        let _ = pause.entered.send(guard.cancellation().clone());
+        let _ = pause.entered.send(cancellation.clone());
         let _ = pause.release.await;
     }
 }
@@ -507,6 +596,45 @@ struct QueueReservation {
     _space: Option<crate::runtime::disclosure::SpaceMutation>,
 }
 
+enum GroupMode {
+    Shared,
+    Isolated,
+    ArchiveClaim(Box<ArchiveClaim>),
+}
+
+type PendingClaims = std::sync::Mutex<HashSet<(SpaceId, crate::ArchiveJobClass)>>;
+
+// A timed-out poll can still be queued behind a slow writer. Reserve its
+// Space and class until the writer settles, including after caller drop.
+struct ArchiveClaim {
+    key: (SpaceId, crate::ArchiveJobClass),
+    deadline: crate::domain::common::CommandDeadline,
+    budget: CallBudget,
+    pending: Arc<PendingClaims>,
+}
+
+impl Drop for ArchiveClaim {
+    fn drop(&mut self) {
+        self.pending
+            .lock()
+            .expect("pending claims")
+            .remove(&self.key);
+    }
+}
+
+impl ArchiveClaim {
+    fn check(&self, reply: &oneshot::Sender<BatchGroupReply>) -> Result<(), PortError> {
+        self.deadline.remaining(&self.budget)?;
+        if reply.is_closed() {
+            return Err(cancelled_not_committed(
+                "archive_claim_abandoned",
+                "archive worker stopped waiting for a claim",
+            ));
+        }
+        Ok(())
+    }
+}
+
 struct StagedByteReservation {
     limiter: Arc<StagedByteLimiter>,
     bytes: u64,
@@ -526,7 +654,7 @@ impl Drop for StagedByteReservation {
 impl StagedByteLimiter {
     fn new(max_bytes: u64) -> Self {
         Self {
-            max_bytes: max_bytes.max(1024),
+            max_bytes,
             in_flight: AtomicU64::new(0),
             notify: Notify::new(),
         }
@@ -668,6 +796,7 @@ pub struct WriteCoordinator {
     faults: FaultHandle,
     batch_telemetry: TelemetryHandle,
     mode: CoordinatorMode,
+    pending_claims: Arc<PendingClaims>,
 }
 
 struct WriterWait<'a> {
@@ -718,7 +847,7 @@ impl<'a> WriterWait<'a> {
 impl WriteCoordinator {
     pub(crate) fn start(inner: &Arc<CanonicalInner>) -> Arc<Self> {
         let cfg = inner.config.writer;
-        let byte_limiter = Arc::new(StagedByteLimiter::new(cfg.max_staged_bytes));
+        let byte_limiter = Arc::new(StagedByteLimiter::new(cfg.staged_byte_limit()));
         let commit_gate = Arc::new(RwLock::new(()));
         let faults = FaultHandle::default();
         let batch_telemetry = TelemetryHandle::default();
@@ -757,6 +886,7 @@ impl WriteCoordinator {
             faults,
             batch_telemetry,
             mode,
+            pending_claims: Arc::default(),
         })
     }
 
@@ -829,6 +959,32 @@ impl WriteCoordinator {
         &self.batch_telemetry
     }
 
+    async fn wait_for_idle_write_ops(&self) {
+        loop {
+            let active = |tracker: &&Arc<ActiveWriteOpTracker>| {
+                tracker.active_ops.load(Ordering::Acquire) > 0
+            };
+            let tracker = match &self.mode {
+                CoordinatorMode::Sqlite { tracker, .. } => Some(tracker).filter(active).cloned(),
+                CoordinatorMode::Postgres { spaces } => spaces
+                    .lock()
+                    .expect("pg spaces")
+                    .values()
+                    .map(|state| &state.tracker)
+                    .find(active)
+                    .cloned(),
+            };
+            let Some(tracker) = tracker else { return };
+            let notified = tracker.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if tracker.active_ops.load(Ordering::Acquire) != 0 {
+                notified.await;
+            }
+            tokio::task::yield_now().await;
+        }
+    }
+
     /// Acquires an exclusive writer safe point between Phase-2 batch commits without dropping queued items.
     pub async fn acquire_safe_point(&self) -> WriterSafePointGuard {
         let guard = Arc::clone(&self.commit_gate).write_owned().await;
@@ -899,10 +1055,11 @@ impl WriteCoordinator {
         if let Some(guard) = intent.canonical_effect() {
             guard.check()?;
         }
+        check_admission(intent.archive_admission().map(Arc::as_ref))?;
         let is_idempotent = intent.replay_safe();
 
         let (reply_tx, reply_rx) = oneshot::channel();
-        // Once sent through `permit.send(...)`, the item is admitted: caller drop/cancel NEVER aborts commit!
+        // After enqueue the writer owns settlement, including any admission checks.
         let entry = if intent.room_wal.is_some() {
             QueuedWriteEntry::RoomWal {
                 intent,
@@ -955,12 +1112,13 @@ impl WriteCoordinator {
 
     /// Enqueues an ordered group of prepared intents for a single Space (`AcceptBatch` / `LinkMany`)
     /// so all items execute sequentially in input order inside one outer transaction with per-item `SAVEPOINT`s.
-    pub(crate) async fn submit_batch_raw(
+    async fn submit_batch_raw(
         &self,
         inner: &Arc<CanonicalInner>,
         budget: &CallBudget,
         space_id: &SpaceId,
         intents: Vec<PreparedWriteIntent>,
+        mode: GroupMode,
     ) -> Result<(Vec<Result<RawWriteOutcome, PortError>>, SpaceSeq), PortError> {
         let wait = WriterWait::from_budget(budget);
         for intent in &intents {
@@ -994,6 +1152,7 @@ impl WriteCoordinator {
         permit.send(QueuedWriteEntry::Group {
             space_id: space_id.clone(),
             intents,
+            mode,
             reservation: reserved_bytes,
             reply_tx,
         });
@@ -1215,7 +1374,20 @@ impl WriteCoordinator {
 
     /// Stops new command admission, drains and flushes all accepted items cleanly, and joins workers.
     pub async fn drain_and_shutdown(&self) {
+        let _ = self.drain_and_shutdown_bounded(None).await;
+    }
+
+    /// Stops new command admission, drains accepted items, and joins workers.
+    /// When `deadline` is `Some(ends)`, timed-out PostgreSQL Space writer
+    /// workers are aborted rather than detached and `commit_gate.write()` is
+    /// bounded by `ends`. Returns `true` if all phases completed before
+    /// `deadline`.
+    pub(crate) async fn drain_and_shutdown_bounded(
+        &self,
+        deadline: Option<tokio::time::Instant>,
+    ) -> bool {
         self.accepting.store(false, Ordering::SeqCst);
+        let mut completed = true;
         match &self.mode {
             CoordinatorMode::Sqlite { tx, worker, .. } => {
                 let sender = tx.lock().expect("sqlite writer tx mutex").take();
@@ -1234,12 +1406,41 @@ impl WriteCoordinator {
                     drop(tx);
                     handles.push(worker);
                 }
-                for h in handles {
-                    let _ = h.await;
+                let mut iter = handles.into_iter();
+                while let Some(worker) = iter.next() {
+                    match deadline {
+                        Some(ends) => {
+                            let abort = worker.abort_handle();
+                            if tokio::time::timeout_at(ends, worker).await.is_err() {
+                                abort.abort();
+                                for remaining in iter {
+                                    remaining.abort();
+                                }
+                                completed = false;
+                                break;
+                            }
+                        }
+                        None => {
+                            let _ = worker.await;
+                        }
+                    }
                 }
             }
         }
-        let _ = self.commit_gate.write().await;
+        match deadline {
+            Some(ends) => {
+                if tokio::time::timeout_at(ends, self.commit_gate.write())
+                    .await
+                    .is_err()
+                {
+                    completed = false;
+                }
+            }
+            None => {
+                let _ = self.commit_gate.write().await;
+            }
+        }
+        completed
     }
 }
 
@@ -1538,9 +1739,97 @@ impl crate::CanonicalStore {
     where
         R: Serialize + DeserializeOwned + Send + 'static,
     {
+        self.submit_write_group(budget, space_id, intents, GroupMode::Shared)
+            .await
+    }
+
+    pub(crate) async fn submit_archive_write_batch<R>(
+        &self,
+        budget: &CallBudget,
+        space_id: &SpaceId,
+        intents: Vec<PreparedWriteIntent>,
+    ) -> Result<(Vec<Result<(R, bool), PortError>>, SpaceSeq), PortError>
+    where
+        R: Serialize + DeserializeOwned + Send + 'static,
+    {
+        self.submit_write_group(budget, space_id, intents, GroupMode::Isolated)
+            .await
+    }
+
+    pub(crate) async fn submit_archive_command<R>(
+        &self,
+        budget: &CallBudget,
+        deadline: crate::domain::common::CommandDeadline,
+        intent: PreparedWriteIntent,
+    ) -> Result<R, PortError>
+    where
+        R: Serialize + DeserializeOwned + Send + 'static,
+    {
+        let mut budget = budget.clone();
+        budget.remaining = deadline.remaining(&budget)?;
+        self.submit_isolated_command(&budget, intent, GroupMode::Isolated)
+            .await
+    }
+
+    pub(crate) async fn submit_archive_claim<R>(
+        &self,
+        budget: &CallBudget,
+        deadline: crate::domain::common::CommandDeadline,
+        class: crate::ArchiveJobClass,
+        intent: PreparedWriteIntent,
+    ) -> Result<R, PortError>
+    where
+        R: Serialize + DeserializeOwned + Send + 'static,
+    {
+        let mut budget = budget.clone();
+        budget.remaining = deadline.remaining(&budget)?;
+        let key = (intent.scope.space_id.clone(), class);
+        let pending = Arc::clone(&self.inner.writer()?.pending_claims);
+        if !pending.lock().expect("pending claims").insert(key.clone()) {
+            return Err(DomainError::validation(ValidationReason::NotReady).into());
+        }
+        let claim = Box::new(ArchiveClaim {
+            key,
+            deadline,
+            budget: budget.clone(),
+            pending,
+        });
+        self.submit_isolated_command(&budget, intent, GroupMode::ArchiveClaim(claim))
+            .await
+    }
+
+    async fn submit_isolated_command<R>(
+        &self,
+        budget: &CallBudget,
+        intent: PreparedWriteIntent,
+        mode: GroupMode,
+    ) -> Result<R, PortError>
+    where
+        R: Serialize + DeserializeOwned + Send + 'static,
+    {
+        let space = intent.scope.space_id.clone();
+        let (mut items, _) = self
+            .submit_write_group(budget, &space, vec![intent], mode)
+            .await?;
+        let (value, _) = items.pop().ok_or_else(|| {
+            internal_not_committed("archive_writer_reply", "missing archive writer outcome")
+        })??;
+        Ok(value)
+    }
+
+    async fn submit_write_group<R>(
+        &self,
+        budget: &CallBudget,
+        space_id: &SpaceId,
+        intents: Vec<PreparedWriteIntent>,
+        mode: GroupMode,
+    ) -> Result<(Vec<Result<(R, bool), PortError>>, SpaceSeq), PortError>
+    where
+        R: Serialize + DeserializeOwned + Send + 'static,
+    {
         let writer = self.inner.writer()?;
         let (raw_items, effective_cut) = writer
-            .submit_batch_raw(&self.inner, budget, space_id, intents)
+            .submit_batch_raw(&self.inner, budget, space_id, intents, mode)
             .await?;
         let mut decoded = Vec::with_capacity(raw_items.len());
         let mut pending_taints = Vec::new();
@@ -1587,6 +1876,32 @@ impl crate::CanonicalStore {
     #[cfg(feature = "test-support")]
     pub fn has_active_sqlite_writes_for_test(&self) -> Result<bool, PortError> {
         Ok(self.inner.writer()?.has_active_sqlite_ops())
+    }
+
+    /// Observes admitted writes for up to 20 ms while both writer gates remain open.
+    /// This is a scheduling hint. The paired pause still acquires both safe points.
+    pub(crate) async fn wait_for_backup_write_gap(
+        &self,
+        budget: &CallBudget,
+    ) -> Result<(), PortError> {
+        let started = Instant::now();
+        let writer = self.inner.writer()?;
+        let wait = Duration::from_millis(20).min(budget.remaining);
+        tokio::select! {
+            biased;
+            () = budget.cancellation.cancelled() => {
+                return Err(cancelled_not_committed("backup_writer_wait", "backup stopped before pausing"));
+            }
+            () = writer.wait_for_idle_write_ops() => {}
+            () = tokio::time::sleep(wait) => {}
+        }
+        if started.elapsed() >= budget.remaining {
+            return Err(deadline_not_committed(
+                "backup_writer_wait",
+                "backup deadline elapsed before pausing",
+            ));
+        }
+        Ok(())
     }
 
     #[cfg(feature = "test-support")]
@@ -1649,6 +1964,20 @@ fn reject_queued_entry(entry: QueuedWriteEntry, err: PortError) {
 
 fn compute_pipelined_batch_target(active_ops: usize, max_items: usize) -> usize {
     active_ops.clamp(1, max_items)
+}
+
+fn is_isolated(entry: &QueuedWriteEntry) -> bool {
+    if let QueuedWriteEntry::Single { intent, .. } = entry {
+        return intent.archive_admission().is_some();
+    }
+    matches!(
+        entry,
+        QueuedWriteEntry::Standalone(_)
+            | QueuedWriteEntry::Group {
+                mode: GroupMode::Isolated | GroupMode::ArchiveClaim(_),
+                ..
+            }
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1775,16 +2104,22 @@ async fn run_batch_worker_loop(
 
         let mut item_count = entry_logical_len(&first);
         let mut batch = Vec::with_capacity(max_items.min(64));
+        // An archive commit can abort its whole transaction at the lease
+        // fence. Keep it separate from ordinary writes in both directions.
+        let isolated = is_isolated(&first);
         batch.push(first);
 
-        let initial_target =
-            compute_pipelined_batch_target(tracker.active_ops.load(Ordering::Acquire), max_items);
+        let initial_target = if isolated {
+            item_count
+        } else {
+            compute_pipelined_batch_target(tracker.active_ops.load(Ordering::Acquire), max_items)
+        };
 
         // Drain up to `initial_target` so high-concurrency writer cohorts naturally split into
         // two double-buffered platoons (zero idle gap between Phase 2 and Phase 1!).
         while item_count < initial_target {
             match rx.try_recv() {
-                Ok(entry @ QueuedWriteEntry::Standalone(_)) => {
+                Ok(entry) if is_isolated(&entry) => {
                     pending = Some(entry);
                     break;
                 }
@@ -1810,7 +2145,7 @@ async fn run_batch_worker_loop(
                 );
                 while item_count < active_target {
                     match rx.try_recv() {
-                        Ok(entry @ QueuedWriteEntry::Standalone(_)) => {
+                        Ok(entry) if is_isolated(&entry) => {
                             pending = Some(entry);
                             break;
                         }
@@ -1829,7 +2164,7 @@ async fn run_batch_worker_loop(
                     biased;
                     maybe_entry = rx.recv() => {
                         match maybe_entry {
-                            Some(entry @ QueuedWriteEntry::Standalone(_)) => {
+                            Some(entry) if is_isolated(&entry) => {
                                 pending = Some(entry);
                                 break;
                             }
@@ -2315,6 +2650,17 @@ async fn flush_standalone_entry(
             {
                 pool.park_writer(connection);
             }
+            #[cfg(feature = "test-support")]
+            if faults
+                .drop_auxiliary_commit_response_once
+                .swap(false, Ordering::AcqRel)
+            {
+                let _ = reply_tx.send(Err(unknown_commit_non_idempotent(
+                    "standalone_commit_ack",
+                    "injected loss after SQL commit",
+                )));
+                return;
+            }
             let final_res = after_commit(value);
             drop(reservation);
             let _ = reply_tx.send(final_res);
@@ -2434,6 +2780,7 @@ async fn flush_single_batch(
     let mut reserved_list = Vec::with_capacity(batch.len());
     let mut reply_targets = Vec::with_capacity(batch.len());
     let mut group_spaces = Vec::new();
+    let mut claim = None;
     let mut intents: Vec<BatchWriteIntent> = Vec::with_capacity(batch.len());
 
     // Mailbox admission can precede a local owner drain. This guard keeps the
@@ -2477,7 +2824,11 @@ async fn flush_single_batch(
                 intents: group_intents,
                 reservation,
                 reply_tx,
+                mode,
             } => {
+                if let GroupMode::ArchiveClaim(guard) = mode {
+                    claim = Some(guard);
+                }
                 if let Err(error) = group_intents.iter().try_for_each(|intent| {
                     inner.check_writer_epoch(&intent.scope.space_id, intent.active_epoch)
                 }) {
@@ -2505,6 +2856,12 @@ async fn flush_single_batch(
     if reply_targets.is_empty() {
         return;
     }
+    let waiting = claim.as_deref().map(|claim| {
+        let [ReplyTarget::Group { reply_tx, .. }] = reply_targets.as_slice() else {
+            unreachable!("an archive claim runs alone")
+        };
+        (claim, reply_tx)
+    });
     visibility.committing();
     let mut clean_pg_connection = None;
     let exec_result = match &inner.sql {
@@ -2525,6 +2882,7 @@ async fn flush_single_batch(
                             &mut backend,
                             intents,
                             &group_spaces,
+                            waiting,
                             cfg,
                             faults,
                         )
@@ -2553,6 +2911,7 @@ async fn flush_single_batch(
                         &mut backend,
                         intents,
                         &group_spaces,
+                        waiting,
                         cfg,
                         faults,
                     )
@@ -2562,7 +2921,7 @@ async fn flush_single_batch(
                         BatchExecOutcome::Committed {
                             conn_clean: true,
                             ..
-                        }
+                        } | BatchExecOutcome::CleanAbort(_)
                     ) {
                         lease.complete();
                         clean_pg_connection = Some(pooled);
@@ -2594,9 +2953,12 @@ async fn flush_single_batch(
             }
             visibility.published(&store, visibility_windows).await;
         }
-        BatchExecOutcome::AbortedBeforeCommit(_) => visibility.aborted(),
+        BatchExecOutcome::AbortedBeforeCommit(_) | BatchExecOutcome::CleanAbort(_) => {
+            visibility.aborted();
+        }
         BatchExecOutcome::UnknownCommit { .. } => visibility.invalidate(),
     }
+    drop(claim);
     drop(reserved_list);
 
     match exec_result {
@@ -2751,7 +3113,7 @@ async fn flush_single_batch(
                 }
             }
         }
-        BatchExecOutcome::AbortedBeforeCommit(err) => {
+        BatchExecOutcome::AbortedBeforeCommit(err) | BatchExecOutcome::CleanAbort(err) => {
             for target in reply_targets {
                 match target {
                     ReplyTarget::Single { reply_tx } => {
@@ -2778,6 +3140,7 @@ pub(crate) enum BatchExecOutcome {
         diag_reason: String,
     },
     AbortedBeforeCommit(PortError),
+    CleanAbort(PortError),
 }
 
 pub(crate) fn visibility_windows(
@@ -2816,9 +3179,21 @@ async fn execute_batch_on_conn(
     tx: &mut BackendConn<'_>,
     intents: Vec<BatchWriteIntent>,
     group_spaces: &[SpaceId],
+    claim: Option<(&ArchiveClaim, &oneshot::Sender<BatchGroupReply>)>,
     cfg: WriterConfig,
     faults: &WriterFaultState,
 ) -> BatchExecOutcome {
+    if let Some((claim, reply)) = claim
+        && let Err(error) = claim.check(reply)
+    {
+        return BatchExecOutcome::CleanAbort(error);
+    }
+    // The isolated command may have waited for a safe point or a connection.
+    if let [intent] = intents.as_slice()
+        && let Err(error) = check_admission(intent.archive_admission().map(Arc::as_ref))
+    {
+        return BatchExecOutcome::CleanAbort(error);
+    }
     let is_sqlite = matches!(tx, BackendConn::Sqlite(_));
     let mut transaction = match WriteTransaction::begin(tx).await {
         Ok(transaction) => transaction,
@@ -2832,6 +3207,8 @@ async fn execute_batch_on_conn(
     // Retain all StagedBlobTickets and runtime lock guards until AFTER outer COMMIT/ROLLBACK!
     let mut batch_retained_tickets: Vec<StagedBlobTicket> = Vec::new();
     let mut batch_retained_guards: Vec<Box<dyn Send>> = Vec::new();
+    let mut archive_commits = Vec::new();
+    let mut archive_admission = None;
     let mut batch_authority_guards: Vec<(usize, AuthorityGuard)> = Vec::new();
     let mut slots: Vec<ItemOutcomeSlot> = Vec::with_capacity(intents.len());
 
@@ -2847,7 +3224,7 @@ async fn execute_batch_on_conn(
 
     for gspace in group_spaces {
         if !space_states.contains_key(gspace) {
-            match lock_and_load_space_outer_tx(tx, gspace).await {
+            match lock_and_load_space_outer_tx(tx, gspace, claim.is_some()).await {
                 Ok(Some(rec)) => {
                     let init_seq = rec.last_seq;
                     space_states.insert(
@@ -2861,6 +3238,18 @@ async fn execute_batch_on_conn(
                             changes: crate::projection_fence::VisibilityChanges::default(),
                         },
                     );
+                }
+                Ok(None) if claim.is_some() && tx.is_postgres() => {
+                    // SKIP LOCKED returns no row for either a busy or a missing Space.
+                    let error = match crate::runtime::load_space_record(tx, gspace).await {
+                        Ok(_) => DomainError::validation(ValidationReason::NotReady).into(),
+                        Err(error) => error,
+                    };
+                    return if transaction.rollback().await {
+                        BatchExecOutcome::CleanAbort(error)
+                    } else {
+                        BatchExecOutcome::AbortedBeforeCommit(error)
+                    };
                 }
                 Ok(None) => {
                     space_states.insert(gspace.clone(), SpaceBatchEntry::Missing);
@@ -2877,12 +3266,24 @@ async fn execute_batch_on_conn(
     let use_savepoints = intents.len() > 1;
 
     for intent in intents {
+        // Keep this registration through rollback too. Receipt replays skip
+        // the domain closure that would normally install a commit guard.
+        if let Some(admission) = intent.archive_admission() {
+            if use_savepoints {
+                transaction.rollback().await;
+                return BatchExecOutcome::AbortedBeforeCommit(internal_not_committed(
+                    "archive_admission",
+                    "archive enqueue must be isolated",
+                ));
+            }
+            archive_admission = Some(Arc::clone(admission));
+        }
         let space_id = intent.prepared.scope.space_id.clone();
 
         // Lock Space row OUTSIDE item savepoint on first encounter in this batch so a rolled-back
         // item savepoint on PostgreSQL never drops the batch's `SELECT ... FOR UPDATE` row lock!
         if !space_states.contains_key(&space_id) {
-            match lock_and_load_space_outer_tx(tx, &space_id).await {
+            match lock_and_load_space_outer_tx(tx, &space_id, false).await {
                 Ok(Some(rec)) => {
                     let init_seq = rec.last_seq;
                     space_states.insert(
@@ -2935,6 +3336,7 @@ async fn execute_batch_on_conn(
                 dir_syncs,
                 retained_tickets,
                 retained_guards,
+                archive_commit,
                 authority_guard,
                 after_commit: item_after_commit,
             }) => {
@@ -2960,6 +3362,7 @@ async fn execute_batch_on_conn(
                 batch_dir_syncs.merge(&dir_syncs);
                 batch_retained_tickets.extend(retained_tickets);
                 batch_retained_guards.extend(retained_guards);
+                archive_commits.extend(archive_commit);
                 after_commit.extend(item_after_commit);
                 let slot_idx = slots.len();
                 if let Some(guard) = authority_guard {
@@ -3013,13 +3416,7 @@ async fn execute_batch_on_conn(
     // and allows deterministic epoch takeover right before Space A's coalesced `spaces.last_seq` bump).
     #[cfg(feature = "test-support")]
     for space_id in space_states.keys() {
-        let delay_opt = {
-            let map = faults.pre_commit_space_delays.lock().await;
-            map.get(space_id).copied()
-        };
-        if let Some(delay) = delay_opt {
-            tokio::time::sleep(delay).await;
-        }
+        faults.delay_before_commit(space_id).await;
     }
 
     // Coalesced per-Space `spaces.last_seq` bump checking `history_incarnation`, `active_epoch`, and `last_seq`.
@@ -3053,9 +3450,7 @@ async fn execute_batch_on_conn(
         }
     }
 
-    let mut newly_published_local: Vec<(SpaceId, String)> = Vec::new();
     let mut committed_local_markers: Vec<(SpaceId, String)> = Vec::new();
-    let mut seen_pubs = std::collections::HashSet::new();
     let mut seen_markers = std::collections::HashSet::new();
     for ticket in &batch_retained_tickets {
         if !ticket.is_local_reused()
@@ -3064,43 +3459,55 @@ async fn execute_batch_on_conn(
         {
             committed_local_markers.push((ticket.space_id.clone(), ticket.publication_id.clone()));
         }
-        if !ticket.is_local_reused()
-            && ticket.deferred_local_key.is_some()
-            && seen_pubs.insert((ticket.space_id.clone(), ticket.publication_id.clone()))
-        {
-            newly_published_local.push((ticket.space_id.clone(), ticket.publication_id.clone()));
-        }
     }
-    // Coalesced Wave A: flush blob data durability (`fdatasync` / `F_FULLFSYNC`) + atomic `rename`
-    // for all batch-staged local CAS temp files BEFORE directory `fsync` and SQL `COMMIT`!
-    match store
+    // Wave A publishes without replacing existing files. Rollback owns only
+    // the paths actually created by this batch, including deduplicated tickets.
+    let newly_published_local = match store
         .publish_deferred_local_tickets_async(&batch_retained_tickets)
         .await
     {
-        Ok(extra_dirs) => {
+        Ok((extra_dirs, published)) => {
             batch_dir_syncs.merge(&extra_dirs);
+            published
         }
         Err(pub_err) => {
             transaction.rollback().await;
-            store
-                .unlink_uncommitted_local_publications_async(newly_published_local)
-                .await;
             drop(batch_retained_tickets);
             drop(batch_retained_guards);
             return BatchExecOutcome::AbortedBeforeCommit(pub_err);
         }
-    }
+    };
 
     // Coalesced Wave B: local CAS directory fsync BEFORE SQL COMMIT!
     if let Err(sync_err) = store.flush_pending_local_dirs_async(&batch_dir_syncs).await {
-        transaction.rollback().await;
-        store
-            .unlink_uncommitted_local_publications_async(newly_published_local)
-            .await;
+        if transaction.rollback().await {
+            store
+                .unlink_uncommitted_local_publications_async(newly_published_local)
+                .await;
+        }
         drop(batch_retained_tickets);
         drop(batch_retained_guards);
         drop(batch_authority_guards);
         return BatchExecOutcome::AbortedBeforeCommit(sync_err);
+    }
+
+    #[cfg(feature = "test-support")]
+    if let Some(admission) = &archive_admission {
+        pause_active_sql(faults, admission.cancellation()).await;
+    }
+    let settlement = match &archive_admission {
+        Some(admission) => admission.settle(tx).await,
+        None => {
+            crate::peers::archive_import::ArchiveCommitGuard::settle(tx, &archive_commits).await
+        }
+    };
+    if let Err(err) = settlement {
+        if transaction.rollback().await {
+            store
+                .unlink_uncommitted_local_publications_async(newly_published_local)
+                .await;
+        }
+        return BatchExecOutcome::AbortedBeforeCommit(err);
     }
 
     // Re-check every retained AuthorityGuard right before the outer SQL COMMIT
@@ -3117,9 +3524,11 @@ async fn execute_batch_on_conn(
         if !revoked_map.is_empty() {
             let conn_clean = transaction.rollback().await;
             drop(after_commit);
-            store
-                .unlink_uncommitted_local_publications_async(newly_published_local)
-                .await;
+            if conn_clean {
+                store
+                    .unlink_uncommitted_local_publications_async(newly_published_local)
+                    .await;
+            }
             drop(batch_retained_tickets);
             drop(batch_retained_guards);
             drop(batch_authority_guards);
@@ -3155,6 +3564,18 @@ async fn execute_batch_on_conn(
         }
     }
 
+    // An isolated claim has no staged publications. Unlike an admitted
+    // content mutation, it is useful only while the worker is still waiting.
+    if let Some((claim, reply)) = claim
+        && let Err(error) = claim.check(reply)
+    {
+        return if transaction.rollback().await {
+            BatchExecOutcome::CleanAbort(error)
+        } else {
+            BatchExecOutcome::AbortedBeforeCommit(error)
+        };
+    }
+
     // Commit outer SQL transaction bracketed by SQLite's seqlock commit
     // generation (even->odd before COMMIT, odd->even strictly after COMMIT and
     // BEFORE releasing fence guards or publishing broadcasts) so linearizable
@@ -3172,9 +3593,21 @@ async fn execute_batch_on_conn(
     }
     match commit_res {
         Ok(()) => {
+            if store.uses_s3_blobs() {
+                for ticket in &batch_retained_tickets {
+                    ticket.confirm_publication();
+                }
+            }
             store
                 .clear_local_inflight_markers_async(committed_local_markers)
                 .await;
+            #[cfg(feature = "test-support")]
+            if !archive_commits.is_empty() {
+                let gate = faults.archive_ack.lock().await.clone();
+                if let Some(gate) = gate {
+                    gate.after_batch(archive_commits.len()).await;
+                }
+            }
             for action in after_commit {
                 action.settle(true);
             }
@@ -3265,6 +3698,7 @@ struct SingleItemSuccess {
     dir_syncs: PendingDirSyncs,
     retained_tickets: Vec<StagedBlobTicket>,
     retained_guards: Vec<Box<dyn Send>>,
+    archive_commit: Option<crate::peers::archive_import::ArchiveCommitGuard>,
     authority_guard: Option<AuthorityGuard>,
     after_commit: Vec<CommitAction>,
 }
@@ -3277,6 +3711,8 @@ async fn execute_single_item_in_savepoint(
     expires_at_ms: i64,
     #[cfg_attr(not(feature = "test-support"), allow(unused_variables))] faults: &WriterFaultState,
 ) -> Result<SingleItemSuccess, ItemFailure> {
+    // Check again after taking the Space lock, including on receipt replay.
+    check_admission(intent.archive_admission().map(Arc::as_ref))?;
     let (space_rec, current_effective_cut) = match space_entry {
         SpaceBatchEntry::Missing => return Err(DomainError::ResourceNotFound.into()),
         SpaceBatchEntry::Loaded {
@@ -3355,6 +3791,7 @@ async fn execute_single_item_in_savepoint(
                     dir_syncs: PendingDirSyncs::default(),
                     retained_tickets: Vec::new(),
                     retained_guards: Vec::new(),
+                    archive_commit: None,
                     authority_guard: item_guard,
                     after_commit: Vec::new(),
                     item_changes: crate::projection_fence::VisibilityChanges::default(),
@@ -3409,6 +3846,7 @@ async fn execute_single_item_in_savepoint(
         pending_dir_syncs: PendingDirSyncs::default(),
         retained_tickets: Vec::new(),
         retained_guards: Vec::new(),
+        archive_commit: None,
         after_commit: Vec::new(),
         delivery_taint: None,
     };
@@ -3437,6 +3875,7 @@ async fn execute_single_item_in_savepoint(
             dir_syncs: item_ctx.pending_dir_syncs,
             retained_tickets: item_ctx.retained_tickets,
             retained_guards: item_ctx.retained_guards,
+            archive_commit: item_ctx.archive_commit,
             authority_guard: item_guard,
             after_commit: item_ctx.after_commit,
         });
@@ -3526,16 +3965,10 @@ async fn execute_single_item_in_savepoint(
         dir_syncs: item_ctx.pending_dir_syncs,
         retained_tickets: item_ctx.retained_tickets,
         retained_guards: item_ctx.retained_guards,
+        archive_commit: item_ctx.archive_commit,
         authority_guard: item_guard,
         after_commit: item_ctx.after_commit,
     })
-}
-
-async fn lock_and_load_space_outer_tx(
-    tx: &mut BackendConn<'_>,
-    space_id: &SpaceId,
-) -> Result<Option<SpaceRecord>, PortError> {
-    load_space_record_for_update_opt(tx, space_id).await
 }
 
 pub(crate) struct StoredReceiptRow {
@@ -3711,6 +4144,54 @@ async fn lookup_active_command_receipt_tx(
     Ok(Some(receipt))
 }
 
+/// A selection can own thousands of notes through both the job and its
+/// receipt. Bound each SQL statement and recheck admission between pages.
+pub(crate) async fn insert_job_owners_tx(
+    tx: &mut BackendConn<'_>,
+    space: &SpaceId,
+    kind: &str,
+    id: &str,
+    notes: &[NoteId],
+    admission: Option<&ArchiveAdmission>,
+) -> Result<(), PortError> {
+    let page_size = if tx.is_postgres() { 1024 } else { 200 };
+    for page in notes.chunks(page_size) {
+        check_admission(admission)?;
+        match tx {
+            BackendConn::Sqlite(conn) => {
+                let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+                    "INSERT OR IGNORE INTO payload_owners (space_id,payload_kind,payload_id,note_id) ",
+                );
+                qb.push_values(page, |mut b, note| {
+                    b.push_bind(space.as_str())
+                        .push_bind(kind)
+                        .push_bind(id)
+                        .push_bind(note.as_str());
+                });
+                qb.build().execute(&mut **conn).await.map_err(|err| {
+                    internal_not_committed("sqlite_job_payload_owner", err.to_string())
+                })?;
+            }
+            BackendConn::Postgres(conn) => {
+                let note_ids: Vec<_> = page.iter().map(NoteId::as_str).collect();
+                sqlx::query(
+                    "INSERT INTO payload_owners (space_id,payload_kind,payload_id,note_id)
+                     SELECT $1,$2,$3,note_id FROM UNNEST($4::text[]) AS note_id
+                     ON CONFLICT DO NOTHING",
+                )
+                .bind(space.as_str())
+                .bind(kind)
+                .bind(id)
+                .bind(&note_ids[..])
+                .execute(&mut **conn)
+                .await
+                .map_err(|err| internal_not_committed("pg_job_payload_owner", err.to_string()))?;
+            }
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn persist_payloads_command_events_and_receipt_tx(
     tx: &mut BackendConn<'_>,
@@ -3730,6 +4211,8 @@ async fn persist_payloads_command_events_and_receipt_tx(
     receipt_owner_note_ids: &[NoteId],
     expires_at_ms: i64,
 ) -> Result<(), PortError> {
+    let admission = idemp_opt.and_then(|identity| identity.archive_admission.as_deref());
+    check_admission(admission)?;
     let seq_i64 = last_seq.get() as i64;
     let rcpt_meta = idemp_opt.map(|idemp| {
         let owner_key = format!("{}:{}", idemp.actor.as_str(), idemp.command_key.as_str());
@@ -3752,8 +4235,21 @@ async fn persist_payloads_command_events_and_receipt_tx(
         }
     }
     if let Some((_, ref owner_key, Some(_))) = rcpt_meta {
-        for nid in receipt_owner_note_ids {
-            all_owners.push(("command_receipt", owner_key.as_str(), nid.as_str()));
+        if admission.is_some() {
+            insert_job_owners_tx(
+                tx,
+                &scope.space_id,
+                "command_receipt",
+                owner_key,
+                receipt_owner_note_ids,
+                admission,
+            )
+            .await?;
+            check_admission(admission)?;
+        } else {
+            for nid in receipt_owner_note_ids {
+                all_owners.push(("command_receipt", owner_key.as_str(), nid.as_str()));
+            }
         }
     }
     all_owners.sort_unstable_by_key(|&(pkind, pid, nid)| (nid, pkind, pid));
@@ -4177,6 +4673,50 @@ mod tests {
     };
 
     #[tokio::test]
+    async fn backup_write_wait_keeps_admission_open_and_observes_release() {
+        let root = std::env::temp_dir()
+            .join(crate::codec::new_prefixed_hex_id("backup-writers-test-").unwrap());
+        std::fs::create_dir_all(&root).unwrap();
+        let config = CanonicalConfig::local_default(
+            InstallationId::from_bytes([1; 16]),
+            DataRoot::new(&root),
+        );
+        let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
+        let writer = store.inner.writer().unwrap();
+        let space = SpaceId::from_bytes([2; 16]);
+        let budget = CallBudget {
+            request: RequestId::from_bytes([3; 16]),
+            remaining: Duration::from_secs(5),
+            cancellation: Cancellation::default(),
+        };
+
+        let write = writer.enter_write_op(&space, 1);
+        let mut wait = Box::pin(store.wait_for_backup_write_gap(&budget));
+        assert!(futures_util::poll!(&mut wait).is_pending());
+        assert!(writer.commit_gate.try_write().is_ok());
+        drop(write);
+        wait.await.unwrap();
+
+        let write = writer.enter_write_op(&space, 1);
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            store.wait_for_backup_write_gap(&budget),
+        )
+        .await
+        .expect("continuous activity must not prevent a backup attempt")
+        .unwrap();
+
+        let mut wait = Box::pin(store.wait_for_backup_write_gap(&budget));
+        assert!(futures_util::poll!(&mut wait).is_pending());
+        budget.cancellation.cancel();
+        assert!(matches!(wait.await, Err(PortError::Cancelled(_))));
+        drop(write);
+        drop(store);
+        runtime.shutdown().await.unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
     async fn abandoned_admission_and_auxiliary_transactions_release_their_resources() {
         let root =
             std::env::temp_dir().join(crate::codec::new_prefixed_hex_id("writer-test-").unwrap());
@@ -4225,6 +4765,7 @@ mod tests {
                 &budget,
                 &scope.space_id,
                 vec![intent()],
+                GroupMode::Shared,
             ));
             assert!(futures_util::poll!(&mut group).is_pending());
             assert_eq!(writer.byte_limiter.in_flight.load(Ordering::Acquire), 1024);
@@ -4300,6 +4841,104 @@ mod tests {
             .await
             .unwrap();
         drop(store);
+        runtime.shutdown().await.unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn expired_archive_group_cannot_roll_back_neighboring_interactive_writes() {
+        let root = std::env::temp_dir()
+            .join(crate::codec::new_prefixed_hex_id("archive-isolation-").unwrap());
+        let cfg = CanonicalConfig::local_default(
+            InstallationId::from_bytes([1; 16]),
+            DataRoot::new(&root),
+        );
+        let (store, runtime) = CanonicalRuntime::open(cfg).await.unwrap();
+        let rec = store
+            .create_space(crate::CreateSpaceSpec {
+                space_id: SpaceId::from_bytes([2; 16]),
+                incarnation: HistoryIncarnation::from_bytes([3; 16]),
+                root_folder_id: FolderId::from_bytes([4; 16]),
+                slug: "archive-isolation".into(),
+                kind: notarium_core::auth::SpaceKind::Shared,
+                owner: PrincipalId::from_bytes([5; 16]),
+                active_epoch: LeaseEpoch::new(1).unwrap(),
+                initial_last_seq: SpaceSeq::ZERO,
+                created_at: None,
+            })
+            .await
+            .unwrap();
+
+        let payload =
+            crate::blobs::PreparedBlobSource::prepare(b"expired-import", store.blob_codec())
+                .unwrap();
+        let ticket = store
+            .stage_blob_for_batch(&rec.scope, rec.active_epoch, &payload)
+            .await
+            .unwrap();
+        let path = DataRoot::new(&root).blob(&rec.scope.space_id, ticket.publication_id());
+        let intent = |tag: u8, archive: Option<StagedBlobTicket>| PreparedWriteIntent {
+            scope: rec.scope.clone(),
+            active_epoch: rec.active_epoch,
+            idempotency: None,
+            source_note_ids: Vec::new(),
+            staged_bytes: archive.as_ref().map_or(0, |ticket| ticket.compressed_size),
+            required_semantic_cut: None,
+            execute: Box::new(move |_, ctx| {
+                Box::pin(async move {
+                    if let Some(ticket) = archive {
+                        ctx.record_staged_ticket(ticket);
+                        ctx.guard_archive_commit(None, 0);
+                    }
+                    Ok(ItemCommitArtifacts {
+                        command_id: format!("cmd_{tag}"),
+                        command_kind: "isolation_probe".into(),
+                        events: vec![BatchEventDraft {
+                            space_seq: ctx.alloc_next_seq()?,
+                            entity_type: "note".into(),
+                            entity_id: NoteId::from_bytes([tag; 16]).to_string(),
+                            op_kind: "edit".into(),
+                            rev_id: RevisionId::from_bytes([tag; 16]),
+                            lifecycle: Lifecycle::Active,
+                            doc_class: Some(DocClass::UserDoc),
+                        }],
+                        ..ItemCommitArtifacts::unsequenced(vec![tag])
+                    })
+                })
+            }),
+        };
+        // Poll all three submissions in order on one runtime thread before the writer runs.
+        let budget = internal_unbounded_budget();
+        let deadline = crate::domain::common::CommandDeadline::start(&budget, "archive_command");
+        let (first, failed, last) = tokio::join!(
+            biased;
+            store.submit_write_command::<u8>(&budget, intent(1, None)),
+            store.submit_archive_command::<u8>(&budget, deadline, intent(2, Some(ticket.clone()))),
+            store.submit_write_command::<u8>(&budget, intent(3, None)),
+        );
+        assert_eq!(first.unwrap(), 1);
+        assert!(
+            matches!(failed, Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+            if diagnostic.reason == ValidationReason::InvalidAuthority)
+        );
+        assert_eq!(last.unwrap(), 3);
+        assert!(
+            ticket.take_deferred_local_staging().is_none(),
+            "publication attempted"
+        );
+        assert!(
+            !path.try_exists().unwrap(),
+            "expired import left a CAS orphan"
+        );
+        assert_eq!(
+            store
+                .read_space(&rec.scope.space_id)
+                .await
+                .unwrap()
+                .last_seq
+                .get(),
+            rec.last_seq.get() + 2
+        );
         runtime.shutdown().await.unwrap();
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -4559,6 +5198,7 @@ mod tests {
                 &mut backend,
                 vec![slot0, slot1, slot2],
                 &[],
+                None,
                 WriterConfig::default(),
                 &WriterFaultState::default(),
             )
@@ -4639,7 +5279,7 @@ mod tests {
             })
             .await
             .unwrap();
-        let live_dirs = store
+        let (live_dirs, _) = store
             .publish_deferred_local_tickets_async(std::slice::from_ref(&live_ticket))
             .await
             .unwrap();
@@ -4665,7 +5305,7 @@ mod tests {
             .unwrap();
         let orphan_pub_id = orphan_ticket.publication_id().to_owned();
         let orphan_blob_path = DataRoot::new(&root).blob(&space_id, &orphan_pub_id);
-        let orphan_dirs = store
+        let (orphan_dirs, _) = store
             .publish_deferred_local_tickets_async(std::slice::from_ref(&orphan_ticket))
             .await
             .unwrap();

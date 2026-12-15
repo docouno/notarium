@@ -77,7 +77,7 @@ pages. Import decodes account creation, Space creation and lifecycle command
 receipts and operations using the replay types. It verifies payload hashes and
 versions, and requires a canonical receipt for each committed operation. The
 receipt must match the target Space and, for lifecycle changes, its history
-incarnation. Older receipts may omit the slug. At finish, a streaming join
+incarnation. At finish, a streaming join
 checks the operation ID, kind, Space and command identity, including the
 derived personal Space identity for account creation. Either side may arrive
 first on separate pages. Import also checks the immutable Space kind of every

@@ -355,6 +355,7 @@ fn canonical_fixture_methods_are_only_enabled_for_tests() {
     for target_crate in [
         "notarium-agents",
         "notarium-canonical",
+        "notarium-jobs",
         "notarium-projections",
         "notarium-search",
     ] {
@@ -444,6 +445,7 @@ fn fixture_api_gate_rejects_transitive_features_gate_defaults_and_renamed_deps()
     for target_crate in [
         "notarium-agents",
         "notarium-canonical",
+        "notarium-jobs",
         "notarium-projections",
         "notarium-search",
     ] {

@@ -148,6 +148,25 @@ pub(super) enum ManagerScope {
     AllowSpaceNarrowed,
     TargetScoped,
 }
+pub(super) fn membership_grant(role: &str) -> Result<SpaceGrant, PortError> {
+    let role = match role {
+        "owner" => SpaceRole::Owner,
+        "editor" => SpaceRole::Editor,
+        "viewer" => SpaceRole::Viewer,
+        _ => return Err(denied()),
+    };
+    Ok(SpaceGrant {
+        role,
+        read_classes: DocClass::all(),
+        write_classes: if role == SpaceRole::Viewer {
+            Default::default()
+        } else {
+            DocClass::all()
+        },
+        project_root: None,
+    })
+}
+
 pub(super) struct ActiveSpaceGrants {
     pub spaces: BTreeMap<SpaceId, SpaceGrant>,
     pub space_versions: BTreeMap<SpaceId, (AuthorityVersion, AuthorityVersion)>,
@@ -404,26 +423,8 @@ impl ControlService {
         let mut spaces = BTreeMap::new();
         let mut space_versions = BTreeMap::new();
         for (space_id, role_str, admission_epoch, revision) in memberships {
-            let role = match role_str.as_str() {
-                "owner" => SpaceRole::Owner,
-                "editor" => SpaceRole::Editor,
-                "viewer" => SpaceRole::Viewer,
-                _ => return Err(denied()),
-            };
             let space_id = SpaceId::parse(&space_id)?;
-            spaces.insert(
-                space_id.clone(),
-                SpaceGrant {
-                    role,
-                    read_classes: DocClass::all(),
-                    write_classes: if role == SpaceRole::Viewer {
-                        Default::default()
-                    } else {
-                        DocClass::all()
-                    },
-                    project_root: None,
-                },
-            );
+            spaces.insert(space_id.clone(), membership_grant(&role_str)?);
             space_versions.insert(space_id, (admission_epoch as u64, revision as u64));
         }
         let instance_row = Self::active_instance_space(tx, lock).await?;

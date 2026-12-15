@@ -600,6 +600,9 @@ fn view_error_status(error: &PortError) -> Option<&'static str> {
         | ValidationReason::TokenBudgetExceeded
         | ValidationReason::InvalidState
         | ValidationReason::BudgetExceeded
+        | ValidationReason::InvalidArchive
+        | ValidationReason::UnsupportedArchiveEntry
+        | ValidationReason::ArchivePathConflict
         | ValidationReason::ScopeMismatch => None,
     }
 }

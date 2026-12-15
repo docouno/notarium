@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 pub const SUPPORTED_V1_EPOCH: u32 = 1;
 pub const CLOUD_CONTROL_SCHEMA: &str = "v1_control";
 pub const CLOUD_CANONICAL_SCHEMA: &str = "v1_canonical";
+/// Database-wide PostgreSQL advisory lock, exclusive for restore and shared for bootstrap.
+pub const CLOUD_RESTORE_LOCK: i64 = 608_338_971_816_154_308;
 
 /// Deterministic two-hex-digit local CAS shard derived from a publication ID.
 pub fn local_blob_shard(publication_id: &str) -> String {
@@ -36,6 +38,9 @@ impl DataRoot {
     }
     pub fn manifest(&self) -> PathBuf {
         self.0.join("v1-epoch.json")
+    }
+    pub fn restore_guard(&self) -> PathBuf {
+        self.0.join("v1-restore-in-progress")
     }
     pub fn blob(&self, space: &SpaceId, publication_id: &str) -> PathBuf {
         self.0

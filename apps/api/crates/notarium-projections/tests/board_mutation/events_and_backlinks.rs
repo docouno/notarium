@@ -210,6 +210,7 @@ pub(super) async fn exercise(store: &CanonicalStore, runtime: &ProjectorRuntime)
         completed_units: 0,
         total_units: None,
         lease: LeaseEpoch::new(1).unwrap(),
+        import_diagnostic: None,
         artifacts: Vec::new(),
     }));
     assert!(bus.publish(projection_context(), marker()).await.is_err());

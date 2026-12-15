@@ -322,6 +322,17 @@ async fn l1_postgres_bootstrap_idempotence_and_fail_closed_guards() {
     .execute(&mut raw)
     .await
     .unwrap();
+    let sliceable: bool = sqlx::query_scalar(
+        "SELECT attstorage = 'e' FROM pg_catalog.pg_attribute
+         WHERE attrelid = 'collab_sessions'::regclass AND attname = 'yrs_snapshot_blob'",
+    )
+    .fetch_one(&mut raw)
+    .await
+    .unwrap();
+    assert!(
+        sliceable,
+        "checkpoint reads must not inflate the entire TOAST value"
+    );
     let reference_indexes: Vec<String> = sqlx::query_scalar(
         "SELECT indexdef FROM pg_indexes WHERE schemaname=current_schema()
          AND tablename='blob_references' ORDER BY indexname",
@@ -340,8 +351,8 @@ async fn l1_postgres_bootstrap_idempotence_and_fail_closed_guards() {
     }
     sqlx::raw_sql(
         "INSERT INTO spaces VALUES ('sp_00000000000000000000000000000001',decode('00000000000000000000000000000000','hex'),'root','home','home','personal','owner','active',1,0,0,'{}',0,0);
-         INSERT INTO content_jobs(space_id,job_id,job_kind,state,lease_epoch,artifacts_json,result_msgpack,created_seq,updated_seq)
-         VALUES ('sp_00000000000000000000000000000001','j','backup','queued',0,'[]',decode(repeat('aa',8192),'hex'),1,1);
+         INSERT INTO content_jobs(space_id,job_id,job_kind,payload_msgpack,state,lease_epoch,artifacts_json,result_msgpack,created_seq,updated_seq)
+         VALUES ('sp_00000000000000000000000000000001','j','backup',decode('80','hex'),'queued',0,'[]',decode(repeat('aa',8192),'hex'),1,1);
          INSERT INTO account_catalog_receipts VALUES ('owner','actor','key',decode(repeat('00',32),'hex'),decode(repeat('aa',4096),'hex'))",
     )
     .execute(&mut raw)
@@ -2867,4 +2878,149 @@ async fn sqlite_space_projects_budget_preserves_the_public_proof() {
     );
 
     runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn postgres_catalog_rejects_tampered_triggers_and_function_attributes() {
+    let fixtures = StorageTestFixtures::load_required();
+    let schema = fixtures.fresh_pg_schema();
+    let cfg = fixtures
+        .open_pg_s3_config(sample_installation_id(54), &schema)
+        .await;
+    let (_, runtime) = CanonicalRuntime::open(cfg.clone()).await.unwrap();
+    runtime.shutdown().await.unwrap();
+
+    let mut admin = fixtures.open_raw_pg().await;
+    let rogue_fn = format!("rogue_trigger_fn_{schema}");
+    let cases: &[(&str, String, String)] = &[
+        (
+            "cross-schema rogue trigger",
+            format!(
+                "CREATE FUNCTION public.\"{rogue_fn}\"() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END; $$;
+                 CREATE TRIGGER rogue_cross_schema AFTER INSERT ON \"{schema}\".note_heads
+                 FOR EACH ROW EXECUTE FUNCTION public.\"{rogue_fn}\"();"
+            ),
+            format!(
+                "DROP TRIGGER rogue_cross_schema ON \"{schema}\".note_heads;
+                 DROP FUNCTION public.\"{rogue_fn}\"();"
+            ),
+        ),
+        (
+            "disabled WHEN (false) clause",
+            format!(
+                "CREATE OR REPLACE TRIGGER archive_privacy_folder_heads
+                 AFTER UPDATE OF lifecycle_state ON \"{schema}\".folder_heads
+                 FOR EACH ROW WHEN (false)
+                 EXECUTE FUNCTION \"{schema}\".notarium_bump_archive_privacy();"
+            ),
+            format!(
+                "CREATE OR REPLACE TRIGGER archive_privacy_folder_heads
+                 AFTER UPDATE OF lifecycle_state ON \"{schema}\".folder_heads
+                 FOR EACH ROW WHEN (OLD.lifecycle_state = 'active' AND NEW.lifecycle_state <> 'active')
+                 EXECUTE FUNCTION \"{schema}\".notarium_bump_archive_privacy();"
+            ),
+        ),
+        (
+            "RESET search_path on trigger function",
+            format!("ALTER FUNCTION \"{schema}\".notarium_bump_archive_privacy() RESET search_path"),
+            format!(
+                "ALTER FUNCTION \"{schema}\".notarium_bump_archive_privacy() SET search_path = \"{schema}\""
+            ),
+        ),
+        (
+            "SECURITY DEFINER on trigger function",
+            format!("ALTER FUNCTION \"{schema}\".notarium_bump_archive_privacy() SECURITY DEFINER"),
+            format!("ALTER FUNCTION \"{schema}\".notarium_bump_archive_privacy() SECURITY INVOKER"),
+        ),
+        (
+            "non-volatile STABLE trigger function",
+            format!("ALTER FUNCTION \"{schema}\".notarium_bump_archive_privacy() STABLE"),
+            format!("ALTER FUNCTION \"{schema}\".notarium_bump_archive_privacy() VOLATILE"),
+        ),
+        (
+            "DISABLE TRIGGER",
+            format!(
+                "ALTER TABLE \"{schema}\".folder_heads DISABLE TRIGGER archive_privacy_folder_heads"
+            ),
+            format!(
+                "ALTER TABLE \"{schema}\".folder_heads ENABLE TRIGGER archive_privacy_folder_heads"
+            ),
+        ),
+        (
+            "widened INTEGER column to BIGINT",
+            format!("ALTER TABLE \"{schema}\".note_heads ALTER COLUMN created_at_nsec TYPE BIGINT"),
+            format!(
+                "ALTER TABLE \"{schema}\".note_heads ALTER COLUMN created_at_nsec TYPE INTEGER"
+            ),
+        ),
+        (
+            "non-unique replacement of uq_spaces_slug_fold",
+            format!(
+                "DROP INDEX \"{schema}\".uq_spaces_slug_fold; \
+                 CREATE INDEX uq_spaces_slug_fold ON \"{schema}\".spaces (slug_fold)"
+            ),
+            format!(
+                "DROP INDEX \"{schema}\".uq_spaces_slug_fold; \
+                 CREATE UNIQUE INDEX uq_spaces_slug_fold ON \"{schema}\".spaces (slug_fold)"
+            ),
+        ),
+        (
+            "same-uniqueness expression-cast replacement of uq_spaces_slug_fold",
+            format!(
+                "DROP INDEX \"{schema}\".uq_spaces_slug_fold; \
+                 CREATE UNIQUE INDEX uq_spaces_slug_fold ON \"{schema}\".spaces ((slug_fold::name))"
+            ),
+            format!(
+                "DROP INDEX \"{schema}\".uq_spaces_slug_fold; \
+                 CREATE UNIQUE INDEX uq_spaces_slug_fold ON \"{schema}\".spaces (slug_fold)"
+            ),
+        ),
+        (
+            "revisions primary key with INCLUDE column",
+            format!(
+                "ALTER TABLE \"{schema}\".revisions DROP CONSTRAINT revisions_pkey; \
+                 ALTER TABLE \"{schema}\".revisions ADD CONSTRAINT revisions_pkey PRIMARY KEY (space_id) INCLUDE (rev_id)"
+            ),
+            format!(
+                "ALTER TABLE \"{schema}\".revisions DROP CONSTRAINT revisions_pkey; \
+                 ALTER TABLE \"{schema}\".revisions ADD CONSTRAINT revisions_pkey PRIMARY KEY (space_id, rev_id)"
+            ),
+        ),
+        (
+            "renamed projection_space_owners.process_id column",
+            format!(
+                "ALTER TABLE \"{schema}\".projection_space_owners \
+                 RENAME COLUMN process_id TO moved_process_id"
+            ),
+            format!(
+                "ALTER TABLE \"{schema}\".projection_space_owners \
+                 RENAME COLUMN moved_process_id TO process_id"
+            ),
+        ),
+    ];
+
+    for (label, tamper_sql, restore_sql) in cases {
+        sqlx::raw_sql(sqlx::AssertSqlSafe(tamper_sql.clone()))
+            .execute(&mut admin)
+            .await
+            .unwrap();
+        let rejected = CanonicalRuntime::open(cfg.clone()).await;
+        assert!(
+            matches!(
+                &rejected,
+                Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+                    if diagnostic.reason == ValidationReason::InvalidState
+            ),
+            "verify_postgres_catalog must reject {label} with InvalidState, got {rejected:?}"
+        );
+        sqlx::raw_sql(sqlx::AssertSqlSafe(restore_sql.clone()))
+            .execute(&mut admin)
+            .await
+            .unwrap();
+    }
+
+    // Confirm catalog re-opens cleanly once restored.
+    let (_, runtime) = CanonicalRuntime::open(cfg).await.unwrap();
+    runtime.shutdown().await.unwrap();
+    fixtures.drop_pg_schema(&schema).await;
 }

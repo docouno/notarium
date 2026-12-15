@@ -440,11 +440,7 @@ impl<'a> ChangeVisibility<'a> {
                     let RevisionMetadataPayload::Thread(meta) = old.metadata.payload else {
                         return Err(DomainError::validation(ValidationReason::InvalidState).into());
                     };
-                    let mask = crate::chats::merge_thread_taint_mask(
-                        live_mask,
-                        meta.taint_mask,
-                        meta.tainted,
-                    );
+                    let mask = crate::chats::merge_thread_taint_mask(live_mask, meta.taint_mask);
                     Ok(self.auth.check_chat_thread_read_mask(
                         space,
                         id,

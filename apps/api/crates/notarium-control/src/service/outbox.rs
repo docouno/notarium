@@ -431,6 +431,7 @@ impl ControlService {
                     mark_budget
                         .run(
                             async {
+                                settle_archive_effects(mark_tx.inner_mut()).await?;
                                 for event_id in &delivered_ids {
                                     execute!(
                                         mark_tx.inner_mut(),
@@ -680,6 +681,19 @@ impl ControlService {
     }
 }
 
+// A PostgreSQL archive COMMIT can still be in flight after a registry
+// lease is cancelled. Wait for the database effect before marking delivery.
+async fn settle_archive_effects(tx: &mut Transaction) -> Result<(), PortError> {
+    if let Transaction::Postgres(conn) = tx {
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(ARCHIVE_REVOCATION_FENCE)
+            .execute(&mut **conn)
+            .await
+            .map_err(|_| unavailable("archive revocation settlement", CommitEffect::Unknown))?;
+    }
+    Ok(())
+}
+
 async fn deliver_revocation_parts(
     store: &crate::store::ControlStore,
     revoker: &Arc<dyn SessionRevocationPort>,
@@ -725,6 +739,7 @@ async fn deliver_revocation_parts(
         budget
             .run(
                 async {
+                    settle_archive_effects(tx.inner_mut()).await?;
                     execute!(tx.inner_mut(),
                         "UPDATE revocation_events SET delivered_at=$1 WHERE event_id=$2 AND delivered_at IS NULL",
                         "UPDATE v1_control.revocation_events SET delivered_at=$1 WHERE event_id=$2 AND delivered_at IS NULL";

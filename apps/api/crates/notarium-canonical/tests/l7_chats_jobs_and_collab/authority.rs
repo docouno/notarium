@@ -55,7 +55,11 @@ pub(super) async fn check(store: &CanonicalStore) {
         )
     };
     let hidden = store
-        .create_job(admitted.clone(), hidden_export())
+        .create_archive_job(
+            with_archive_credential(admitted.clone()),
+            hidden_export(),
+            Box::new(OkArchiveLease),
+        )
         .await
         .unwrap()
         .value;
@@ -104,10 +108,13 @@ pub(super) async fn check(store: &CanonicalStore) {
         .unwrap()
         .value
         .id;
-    store
-        .create_job(admitted.clone(), hidden_export())
-        .await
-        .unwrap();
+    Box::pin(store.create_archive_job(
+        with_archive_credential(admitted.clone()),
+        hidden_export(),
+        Box::new(OkArchiveLease),
+    ))
+    .await
+    .unwrap();
     let visible_new = store
         .create_job(
             admitted.clone(),
@@ -117,10 +124,13 @@ pub(super) async fn check(store: &CanonicalStore) {
         .unwrap()
         .value
         .id;
-    store
-        .create_job(admitted.clone(), hidden_export())
-        .await
-        .unwrap();
+    Box::pin(store.create_archive_job(
+        with_archive_credential(admitted.clone()),
+        hidden_export(),
+        Box::new(OkArchiveLease),
+    ))
+    .await
+    .unwrap();
 
     let mut grants = admitted.auth().spaces().clone();
     let grant = grants.get_mut(&scope.space_id).unwrap();
@@ -266,8 +276,8 @@ yPC8DpksHoMx+2Y=\n\
         .await
         .unwrap();
     let enc_export_job = store
-        .create_job(
-            admitted.clone(),
+        .create_archive_job(
+            with_archive_credential(admitted.clone()),
             next_mutation(
                 &scope,
                 &owner,
@@ -276,6 +286,7 @@ yPC8DpksHoMx+2Y=\n\
                     encrypted: false,
                 },
             ),
+            Box::new(OkArchiveLease),
         )
         .await
         .unwrap()
@@ -659,7 +670,7 @@ yPC8DpksHoMx+2Y=\n\
     // while C remains queued.
     store
         .execute_diagnostic_write_sql_for_test(&format!(
-            "UPDATE content_jobs SET state='running', lease_owner='w1', lease_epoch=1, lease_until_ms=1000 \
+            "UPDATE content_jobs SET state='running', lease_owner='w1', lease_epoch=1, lease_until_ms=1000, claim_space_epoch=1 \
              WHERE space_id='{}' AND job_id='{}'",
             claim_order_scope.space_id.as_str(),
             job_a.id.as_str()
@@ -668,7 +679,7 @@ yPC8DpksHoMx+2Y=\n\
         .unwrap();
     store
         .execute_diagnostic_write_sql_for_test(&format!(
-            "UPDATE content_jobs SET state='running', lease_owner='w2', lease_epoch=1, lease_until_ms=500 \
+            "UPDATE content_jobs SET state='running', lease_owner='w2', lease_epoch=1, lease_until_ms=500, claim_space_epoch=1 \
              WHERE space_id='{}' AND job_id='{}'",
             claim_order_scope.space_id.as_str(),
             job_b.id.as_str()
@@ -745,7 +756,7 @@ yPC8DpksHoMx+2Y=\n\
     // expired jobs so it falls outside the `LIMIT 65` lease-ordered probe.
     store
         .execute_diagnostic_write_sql_for_test(&format!(
-            "UPDATE content_jobs SET state='running', lease_owner='w-old', lease_epoch=1, lease_until_ms=5000 \
+            "UPDATE content_jobs SET state='running', lease_owner='w-old', lease_epoch=1, lease_until_ms=5000, claim_space_epoch=1 \
              WHERE space_id='{}' AND job_id='{}'",
             fallback_scope.space_id.as_str(),
             earliest_expired.id.as_str()
@@ -755,7 +766,7 @@ yPC8DpksHoMx+2Y=\n\
     for (idx, job) in later_expired.iter().enumerate() {
         store
             .execute_diagnostic_write_sql_for_test(&format!(
-                "UPDATE content_jobs SET state='running', lease_owner='w-new', lease_epoch=1, lease_until_ms={} \
+                "UPDATE content_jobs SET state='running', lease_owner='w-new', lease_epoch=1, lease_until_ms={}, claim_space_epoch=1 \
                  WHERE space_id='{}' AND job_id='{}'",
                 100 + idx as i64,
                 fallback_scope.space_id.as_str(),

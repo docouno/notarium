@@ -21,6 +21,9 @@ use std::{
     },
 };
 
+mod job_delegation;
+pub use job_delegation::JobDelegation;
+
 /// Secrets cross typed service boundaries without Debug or serialization leaks.
 pub struct SecretString(zeroize::Zeroizing<String>);
 impl SecretString {
@@ -2846,8 +2849,7 @@ impl EngineAuthContext {
         Ok(())
     }
 
-    /// Exhaustive positive allowlist for Space-level content jobs (`Export`,
-    /// `Import`, `Backup`, `Restore`, `Reindex`, `Reembed`): only an interactive
+    /// Exhaustive positive allowlist for Space-level content jobs. Only an interactive
     /// `DirectHuman` (never `Pat`, `OAuth`, `Keeper`, `AgentRun`, `SearchIndexing`,
     /// `InAppProvider`, `proposal_read`, or `inactive_management_space`) may read
     /// or mutate Space-level content jobs.
@@ -2857,7 +2859,8 @@ impl EngineAuthContext {
                 if self.in_app_provider.is_none()
                     && !self.proposal_read
                     && self.inactive_management_space.is_none()
-                    && self.keeper_log().is_none() =>
+                    && self.keeper_log().is_none()
+                    && self.chat_audience.is_none() =>
             {
                 true
             }
@@ -2875,7 +2878,7 @@ impl EngineAuthContext {
     /// Enforces the exhaustive `DirectHuman` allowlist, whole-Space membership
     /// (never project-pinned), active Space lifecycle, non-Instance access, and
     /// blocks `Export { encrypted: true, .. }` unless the caller holds
-    /// `DocClass::EncryptedNote` read access.
+    /// `DocClass::EncryptedNote` read access. A Space export requires every class.
     pub fn can_view_job_kind(&self, space: &Space, kind: &ContentJobKind) -> DomainResult<()> {
         if !self.is_direct_human_job_actor() {
             return Err(DomainError::ResourceNotFound);
@@ -2888,6 +2891,11 @@ impl EngineAuthContext {
             return Err(DomainError::ResourceNotFound);
         }
         self.can_view_chat(space, None, false)?;
+        if matches!(kind, ContentJobKind::ExportSpace { .. })
+            && grant.read_classes != DocClass::all()
+        {
+            return Err(DomainError::ResourceNotFound);
+        }
         if matches!(
             kind,
             ContentJobKind::Export {
@@ -2926,11 +2934,10 @@ impl EngineAuthContext {
         self.check_chat_read(space, None, false)
     }
 
-    /// Authorizes creating or cancelling a Space-level content job using an
-    /// exhaustive positive allowlist: only an interactive `DirectHuman` with
-    /// whole-Space corpus write authority (`DocClass::UserDoc`, unpinned) may
-    /// mutate Space jobs; `Backup`/`Restore` require `SpaceRole::Owner`;
-    /// encrypted `Export` requires `DocClass::EncryptedNote` read access.
+    /// Only an interactive `DirectHuman` with unpinned `DocClass::UserDoc` write
+    /// access may create or cancel Space jobs. Encrypted exports also require
+    /// `DocClass::EncryptedNote` read access. Backup and restore use separate
+    /// installation maintenance authority, even for a Space owner.
     pub fn authorize_job_write(
         &self,
         space: &Space,
@@ -2956,7 +2963,10 @@ impl EngineAuthContext {
         if let Some(job_kind) = kind {
             match job_kind {
                 ContentJobKind::Backup | ContentJobKind::Restore { .. } => {
-                    if grant.role != SpaceRole::Owner {
+                    return Err(DomainError::AccessDenied);
+                }
+                ContentJobKind::ExportSpace { .. } => {
+                    if grant.read_classes != DocClass::all() {
                         return Err(DomainError::AccessDenied);
                     }
                 }

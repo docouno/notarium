@@ -176,8 +176,12 @@ See [history and causal reads](core-contracts.md#history-and-causal-reads).
 
 ## Links and graph
 
-A stable note ID in the current format resolves only to that identity. A
-legacy-shaped name checks for an exact live legacy ID before applying the
+External URI targets create no link candidates or graph edges.
+
+A stable note ID in the current format resolves only to that identity.
+A bare folder ID never creates a note edge or backlink. Qualify the name
+with a path such as `./<id>.md` to link to a note named after a folder ID.
+A legacy-shaped name checks for an exact live legacy ID before applying the
 human-name rules. An unqualified name tries its source folder, then the Space's
 filenames, titles, frontmatter slugs, authored aliases and historical note
 aliases. Explicit paths preserve their directory qualification. They check
@@ -274,9 +278,7 @@ erasure barriers.
 For each new PostgreSQL node using a persistent local mmap volume, call
 `PostgresProjectionCache::provision(root)` once on its intended cache volume.
 Save the returned `expected_id` in durable node configuration outside that
-volume before starting the projector. For an existing node upgraded from a
-path-only configuration, record the 32-character ID from
-`v1/projection_cache_id` on its verified original volume. Pass
+volume before starting the projector. Pass
 `PostgresProjectionCache { root, expected_id }` to
 `ProjectorRuntime::start_postgres` on every start. Stateless nodes backed by an
 ephemeral local cache directory (such as a pod `emptyDir`) can instead call

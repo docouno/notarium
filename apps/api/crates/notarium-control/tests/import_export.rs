@@ -639,8 +639,13 @@ async fn verify(store: ControlStore, mut observer: Observer) {
             .unwrap();
         let was_pending = {
             let mut append = Box::pin(import.append(&records));
-            std::future::poll_fn(|cx| std::task::Poll::Ready(append.as_mut().poll(cx).is_pending()))
-                .await
+            match futures_util::poll!(&mut append) {
+                std::task::Poll::Pending => true,
+                std::task::Poll::Ready(result) => {
+                    result.expect("append failed before suspension");
+                    false
+                }
+            }
         };
         if !was_pending {
             drop(import);
@@ -693,22 +698,26 @@ async fn verify(store: ControlStore, mut observer: Observer) {
     observer
         .execute("UPDATE users SET revision=revision+1")
         .await;
-    let mut dropped_pending = false;
-    for _ in 0..64 {
-        let mut page = Box::pin(cut.page(TargetTable::Users, None, 200));
-        let was_pending =
-            std::future::poll_fn(|cx| std::task::Poll::Ready(page.as_mut().poll(cx).is_pending()))
-                .await;
-        if was_pending {
-            dropped_pending = true;
-            break;
+    // A page takes the transaction and export slot before it enters the
+    // cooperative SQL wait. Force that wait to yield even for a cached row.
+    let mut cut = tokio::spawn(async move {
+        while tokio::task::coop::has_budget_remaining() {
+            tokio::task::consume_budget().await;
         }
-    }
-    assert!(
-        dropped_pending,
-        "expected cut.page() to suspend at least once so dropping an in-flight page future is exercised"
-    );
-    tokio::time::sleep(Duration::from_millis(100)).await;
+        {
+            let mut page = Box::pin(cut.page(TargetTable::Users, None, 200));
+            match futures_util::poll!(&mut page) {
+                std::task::Poll::Pending => {}
+                std::task::Poll::Ready(Err(err)) => {
+                    panic!("page failed before suspension: {err:?}")
+                }
+                std::task::Poll::Ready(Ok(_)) => panic!("page bypassed the cooperative wait"),
+            }
+        }
+        cut
+    })
+    .await
+    .unwrap();
     observer.snapshot_released().await;
     // Dropping an in-flight page future must also release the single export slot
     // immediately even while `cut` is still retained.

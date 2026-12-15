@@ -815,7 +815,7 @@ pub const OTHER_HUMAN_ON_BRANCH_SQL: &str =
         WHERE p.parent_seq > $4
           AND e.space_id = $1 AND e.thread_id = $2 AND e.entry_seq = p.parent_seq
     ) SELECT CAST(CASE WHEN EXISTS (
-        SELECT 1 FROM path WHERE author_id <> $5 AND COALESCE(human_origin, 1) = 1
+        SELECT 1 FROM path WHERE author_id <> $5 AND human_origin = 1
     ) THEN 1 ELSE 0 END AS BIGINT)";
 
 pub(super) async fn other_human_on_branch(

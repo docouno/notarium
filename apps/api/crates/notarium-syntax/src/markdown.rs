@@ -63,6 +63,12 @@ pub fn note_title<'a>(
             .map(|heading| heading.title.trim())
             .filter(|s| !s.is_empty())
     });
+    // An escaped YAML scalar can decode to NUL even in a valid text carrier.
+    if title.is_some_and(|s| s.contains('\0')) {
+        return Err(DomainError::validation(
+            ValidationReason::DisallowedCodePoint,
+        ));
+    }
     if title.is_some_and(|s| s.len() > MAX_NOTE_TITLE_BYTES) {
         return Err(DomainError::validation(ValidationReason::TitleTooLong));
     }
@@ -387,6 +393,15 @@ fn note_title_limits_only_the_selected_text() {
         note_title(header.fields.as_ref(), &md.headings).map(|_| ())
     };
     let error = Err(DomainError::validation(ValidationReason::TitleTooLong));
+    for escaped in [r"\0", r"\x00", r"\u0000", r"\U00000000"] {
+        assert_eq!(
+            check(&format!("---\ntitle: \"A{escaped}B\"\n---\n# Fallback\n")),
+            Err(DomainError::validation(
+                ValidationReason::DisallowedCodePoint
+            ))
+        );
+    }
+    assert_eq!(check("---\ntitle: 'A\\0B'\n---\n"), Ok(()));
     assert_eq!(check(&format!("# **{at_limit}**\n")), Ok(()));
     assert_eq!(
         check(&format!("---\ntitle: '  {at_limit}  '\n---\n# {over}")),

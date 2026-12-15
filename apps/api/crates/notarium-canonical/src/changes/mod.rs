@@ -36,8 +36,8 @@ use crate::{
     codec::{
         EFFECT_MAX_NOTES, EFFECT_PAYLOAD_BUDGET_BYTES, MAX_MSGPACK_DECODE_BYTES,
         NoteRevisionMetadata, RevisionMetadataPayload, ThreadRevisionMetadata,
-        decode_msgpack_bounded, doc_class_from_db, encode_msgpack, i64_to_space_seq,
-        internal_not_committed, lifecycle_from_db,
+        decode_msgpack_bounded, doc_class_from_db, encode_msgpack, encode_msgpack_bounded,
+        i64_to_space_seq, internal_not_committed, lifecycle_from_db,
     },
     runtime::{
         CanonicalStore, load_space_record, read_immutable_revision_tx, validate_snapshot_cutoff_tx,
@@ -159,34 +159,6 @@ impl EffectEnvelopeV1 {
     }
 }
 
-#[derive(Default)]
-struct EffectBuffer {
-    bytes: Vec<u8>,
-    exceeded: bool,
-}
-
-impl std::io::Write for EffectBuffer {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        if bytes.len() > EFFECT_PAYLOAD_BUDGET_BYTES - self.bytes.len() {
-            self.exceeded = true;
-            return Err(std::io::ErrorKind::WriteZero.into());
-        }
-        let required = self.bytes.len() + bytes.len();
-        if required > self.bytes.capacity() {
-            let capacity = required
-                .max(self.bytes.capacity() * 2)
-                .clamp(32, EFFECT_PAYLOAD_BUDGET_BYTES);
-            self.bytes.reserve_exact(capacity - self.bytes.len());
-        }
-        self.bytes.extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 /// Builds a bounded `ChangePayloadDraft` (`<= 64 KiB`, `<= 8` distinct notes), degrading oversized
 /// or >8-note summaries into `AwaitProjection` while preserving all `owner_note_ids` for purge erasure.
 pub fn build_effect_payload_draft(
@@ -237,22 +209,17 @@ pub fn build_effect_payload_draft(
         body: normalized_body,
     };
 
-    let mut buffer = EffectBuffer::default();
-    let encoded = match rmp_serde::encode::write_named(&mut buffer, &env) {
-        Ok(()) => buffer.bytes,
-        Err(_) if buffer.exceeded => {
-            env.body = EffectBodyV1::AwaitProjection {
-                reason: StoredAwaitReasonV1::PayloadBudget,
-            };
-            encode_msgpack(&env)?
-        }
-        Err(err) => {
-            return Err(internal_not_committed(
-                "msgpack_encode_effect",
-                err.to_string(),
-            ));
-        }
-    };
+    let encoded =
+        match encode_msgpack_bounded::<EFFECT_PAYLOAD_BUDGET_BYTES>(&env, "msgpack_encode_effect")?
+        {
+            Some(bytes) => bytes,
+            None => {
+                env.body = EffectBodyV1::AwaitProjection {
+                    reason: StoredAwaitReasonV1::PayloadBudget,
+                };
+                encode_msgpack(&env)?
+            }
+        };
 
     Ok(ChangePayloadDraft {
         payload_id,
@@ -1154,19 +1121,14 @@ impl CanonicalStore {
                                 latest_complete_in_page = Some(seq);
                             }
 
-                            let entity = parse_change_entity(&row.entity_type, &row.entity_id)?;
-                            let kind = parse_change_kind(&row.op_kind)?;
-                            let revision = RevisionId::parse(&row.rev_id).map_err(|_| {
-                                internal_not_committed(
-                                    "corrupt_change_rev",
-                                    "invalid rev_id in change_log",
-                                )
-                            })?;
-                            let lifecycle = lifecycle_from_db(&row.lifecycle_state)?;
-                            let class = match &row.doc_class {
-                                Some(s) => Some(doc_class_from_db(s)?),
-                                None => None,
-                            };
+                            let (entity, kind, revision, lifecycle, class) = decode_change_event(
+                                &row.entity_type,
+                                &row.entity_id,
+                                &row.op_kind,
+                                &row.rev_id,
+                                &row.lifecycle_state,
+                                row.doc_class.as_deref(),
+                            )?;
 
                             let effect = match &row.payload_id {
                                 None => default_effect_for_op(&row.entity_type, &row.op_kind),
@@ -1423,7 +1385,6 @@ impl CanonicalStore {
                         struct PendingSeedThread {
                             thread: ChatThread,
                             rev_explicit_mask: u32,
-                            rev_tainted: bool,
                         }
                         let mut collected_notes: Vec<PendingSeedNote> = Vec::new();
                         let mut collected_threads: Vec<PendingSeedThread> = Vec::new();
@@ -1645,7 +1606,6 @@ impl CanonicalStore {
                                         project_folder_id,
                                         title,
                                         head_leaf_seq,
-                                        tainted,
                                         taint_mask: rev_explicit_mask,
                                     }) = rev_rec.metadata.payload
                                     else {
@@ -1654,7 +1614,7 @@ impl CanonicalStore {
                                             "non-thread metadata on thread revision",
                                         ));
                                     };
-                                    let rev_tainted = tainted || rev_explicit_mask != 0;
+                                    let rev_tainted = rev_explicit_mask != 0;
 
                                     if let Some(auth) = &auth_in
                                         && auth
@@ -1701,7 +1661,6 @@ impl CanonicalStore {
                                             taint_mask: rev_explicit_mask,
                                         },
                                         rev_explicit_mask,
-                                        rev_tainted: tainted,
                                     });
                                 }
 
@@ -1855,7 +1814,6 @@ impl CanonicalStore {
                                 let effective_mask = crate::chats::merge_thread_taint_mask(
                                     live_mask,
                                     item.rev_explicit_mask,
-                                    item.rev_tainted,
                                 );
                                 item.thread.taint_mask = effective_mask;
                                 item.thread.tainted = effective_mask != 0;
@@ -1874,7 +1832,6 @@ impl CanonicalStore {
                                 let effective_mask = crate::chats::merge_thread_taint_mask(
                                     live_mask,
                                     item.rev_explicit_mask,
-                                    item.rev_tainted,
                                 );
                                 item.thread.taint_mask = effective_mask;
                                 item.thread.tainted = effective_mask != 0;
@@ -2056,6 +2013,27 @@ async fn load_log_rows(
     preload_revisions: bool,
     with_provenance: bool,
 ) -> Result<(Vec<RawChangeLogRow>, bool), PortError> {
+    load_log_rows_with_budget(
+        tx,
+        after,
+        through,
+        limit,
+        preload_revisions,
+        with_provenance,
+        notarium_core::document::MAX_BATCH_METADATA_BYTES,
+    )
+    .await
+}
+
+async fn load_log_rows_with_budget(
+    tx: &mut BackendConn<'_>,
+    after: &ChangeCursor,
+    through: SpaceSeq,
+    limit: PageLimit,
+    preload_revisions: bool,
+    with_provenance: bool,
+    mut title_remaining: usize,
+) -> Result<(Vec<RawChangeLogRow>, bool), PortError> {
     use futures_util::TryStreamExt;
 
     let sql = if preload_revisions {
@@ -2099,7 +2077,6 @@ async fn load_log_rows(
     let size = usize::from(limit.get());
     let mut rows = Vec::with_capacity(size);
     let mut has_more = false;
-    let mut title_remaining = notarium_core::document::MAX_BATCH_METADATA_BYTES;
     macro_rules! read_rows {
         ($conn:expr, $int:ty, $error:expr) => {{
             let mut stream = sqlx::query(sql)
@@ -2188,6 +2165,35 @@ async fn load_log_rows(
         }),
     }
     Ok((rows, has_more))
+}
+
+/// Decode the event fields shared by change pages and offline verification.
+/// A job or purge can publish a revision ID without a retained revision row.
+pub fn decode_change_event(
+    entity_type: &str,
+    entity_id: &str,
+    op_kind: &str,
+    rev_id: &str,
+    lifecycle_state: &str,
+    doc_class: Option<&str>,
+) -> Result<
+    (
+        EntityId,
+        ChangeKind,
+        RevisionId,
+        Lifecycle,
+        Option<DocClass>,
+    ),
+    PortError,
+> {
+    let entity = parse_change_entity(entity_type, entity_id)?;
+    let kind = parse_change_kind(op_kind)?;
+    let revision = RevisionId::parse(rev_id).map_err(|_| {
+        internal_not_committed("corrupt_change_rev", "invalid rev_id in change_log")
+    })?;
+    let lifecycle = lifecycle_from_db(lifecycle_state)?;
+    let class = doc_class.map(doc_class_from_db).transpose()?;
+    Ok((entity, kind, revision, lifecycle, class))
 }
 
 fn parse_change_entity(entity_type: &str, entity_id: &str) -> Result<EntityId, PortError> {
@@ -2834,13 +2840,15 @@ async fn change_log_projects_receipts_and_defers_revision_errors() {
         }
     }
 
-    // Reuse a single snapshot to model 65 moves of a historical 2 MiB title.
-    // The last revision must use the ordinary per-row visibility fallback.
+    // Reuse a single snapshot to model 65 moves at MAX_NOTE_TITLE_BYTES against
+    // a 64-title preload budget. The last revision must use the per-row fallback.
     let RevisionMetadataPayload::Note(fields) = &mut metadata.payload else {
         unreachable!()
     };
-    fields.title = "x".repeat(2 * 1024 * 1024);
-    fields.byte_size = fields.title.len() as u64 + 3;
+    let max_title = notarium_core::document::MAX_NOTE_TITLE_BYTES;
+    fields.title = "x".repeat(max_title);
+    fields.raw_fields = Some(BTreeMap::new());
+    fields.byte_size = max_title as u64 + 3;
     sqlx::query("UPDATE snapshot SET metadata_msgpack = ?1")
         .bind(metadata.encode().unwrap())
         .execute(&mut conn)
@@ -2864,13 +2872,14 @@ async fn change_log_projects_receipts_and_defers_revision_errors() {
     };
     let through = SpaceSeq::new(67).unwrap();
     let mut tx = BackendConn::Sqlite(&mut conn);
-    let (rows, more) = load_log_rows(
+    let (rows, more) = load_log_rows_with_budget(
         &mut tx,
         &after,
         through,
         PageLimit::new(65).unwrap(),
         true,
         true,
+        64 * max_title,
     )
     .await
     .unwrap();

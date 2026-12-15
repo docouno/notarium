@@ -4,9 +4,7 @@ use std::sync::Arc;
 use notarium_core::{
     DomainError,
     auth::SpaceLifecycle,
-    classes::{
-        ClassEgressFence, ClassifiedDocument, ClassifiedMetadata, DocClass, authorize_field_key,
-    },
+    classes::{ClassEgressFence, ClassifiedDocument, ClassifiedMetadata, DocClass},
     document::charge_metadata,
     error::{Diagnostic, PortError, ValidationReason},
     ids::{
@@ -41,9 +39,9 @@ use crate::{
     },
     codec::{
         NoteRevisionMetadata, RevisionMetadataEnvelope, RevisionMetadataPayload, doc_class_to_db,
-        encode_timestamp_parts, evaluate_fields_with_schema, internal_not_committed,
-        lifecycle_to_db, new_prefixed_hex_id, new_revision_id, normalize_slug_key,
-        normalize_title_key, now_utc_timestamp, unavailable_retryable,
+        encode_schema_descriptor, encode_timestamp_parts, evaluate_fields_with_schema,
+        internal_not_committed, lifecycle_to_db, new_prefixed_hex_id, new_revision_id,
+        normalize_slug_key, normalize_title_key, now_utc_timestamp, unavailable_retryable,
     },
     domain::common::{
         CommandDeadline, FolderAncestryCache, NoteHeadRow, SpaceSchemaRevision,
@@ -54,8 +52,7 @@ use crate::{
         enforce_abilities_folder_note_cap_tx, extract_agent_run_from_auth, insert_note_alias_tx,
         is_note_room_active_tx, load_current_space_schema_tx, load_folder_ancestry_tx,
         load_note_head_row_opt_tx, load_note_head_row_tx, note_rank_version_digest,
-        schema_descriptor_bytes_and_fingerprint, upsert_agent_run_head_tx,
-        validate_mutation_identity,
+        upsert_agent_run_head_tx, validate_mutation_identity,
     },
     runtime::{
         insert_revision_row, is_note_purge_fenced_tx, load_space_record,
@@ -346,11 +343,13 @@ pub(crate) async fn analyze_and_prepare_carrier_async(
     }
     deadline
         .prepare(budget, || async {
+            let permit = crate::runtime::import_blocking_permit().await?;
             let carrier = carrier.to_owned();
             let slug = slug.to_owned();
             // Dropping the wait aborts work still queued in the blocking pool.
             let mut task = tokio::task::JoinSet::new();
             task.spawn_blocking(move || {
+                let _permit = permit;
                 analyze_carrier_metadata(&carrier, class, &slug, preparsed_hdr, || {
                     PreparedBlobSource::prepare(carrier.as_bytes(), codec)
                 })
@@ -807,6 +806,87 @@ struct CreateNoteIntentFields {
     placement_response: bool,
 }
 
+pub(crate) fn validate_import_note(note: &CreateNote) -> Result<String, PortError> {
+    // An untrusted ZIP cannot publish abilities or assign a folder cover.
+    if note.class == DocClass::Skill || note.folder_page {
+        return Err(DomainError::validation(ValidationReason::UnsupportedArchiveEntry).into());
+    }
+    super::folder_cover::validate_create(note)
+}
+
+/// Validate in staging using the writer's carrier, schema and metadata limits.
+pub(crate) fn preflight_import_note(
+    note: &CreateNote,
+    parent: &notarium_core::ids::FolderId,
+    is_root_child: bool,
+    schema: Option<&super::common::CurrentSpaceSchema>,
+    codec: BlobCodecTag,
+    staged_byte_limit: u64,
+) -> Result<(), PortError> {
+    let slug_fold = validate_import_note(note)?;
+    let info = analyze_carrier_metadata(&note.carrier, note.class, &note.slug, None, || {
+        PreparedBlobSource::prepare(note.carrier.as_bytes(), codec)
+    })?;
+    if info.prepared_blob.compressed_size() > staged_byte_limit {
+        return Err(DomainError::validation(ValidationReason::BudgetExceeded).into());
+    }
+    let metadata = created_note_metadata(
+        note.note.clone(),
+        note.slug.clone(),
+        note.class,
+        false,
+        parent,
+        is_root_child,
+        slug_fold,
+        info,
+        schema,
+    );
+    RevisionMetadataEnvelope::v1(RevisionMetadataPayload::Note(metadata)).encode()?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn created_note_metadata(
+    note_id: NoteId,
+    slug: String,
+    class: DocClass,
+    folder_page: bool,
+    parent: &notarium_core::ids::FolderId,
+    is_root_child: bool,
+    slug_fold: String,
+    info: PreparedCarrierInfo,
+    schema: Option<&super::common::CurrentSpaceSchema>,
+) -> NoteRevisionMetadata {
+    let evaluated_fields = if class == DocClass::EncryptedNote {
+        BTreeMap::new()
+    } else {
+        evaluate_fields_with_schema(
+            info.raw_fields.as_ref(),
+            info.diagnostics.first(),
+            schema.map(|value| &value.fields),
+        )
+    };
+    NoteRevisionMetadata {
+        folder_page,
+        note_id,
+        parent_folder_id: parent.clone(),
+        is_root_child,
+        slug,
+        slug_fold,
+        title: info.title,
+        doc_class: class,
+        lifecycle: Lifecycle::Active,
+        visibility_mask: 0,
+        byte_size: info.byte_size,
+        content_digest: Some(info.prepared_blob.digest),
+        schema_revision: schema.map(|value| value.schema_revision.clone()),
+        raw_fields: info.raw_fields,
+        evaluated_fields,
+        diagnostics: info.diagnostics,
+        logical_updated_at: None,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_create_note_intent(
     scope: &notarium_core::model::HistoryScope,
@@ -1066,16 +1146,17 @@ fn build_create_note_core_intent(
                 }
 
                 let current_schema = load_current_space_schema_tx(tx, &scope_cl.space_id).await?;
-                let eval_fields = if input.class == DocClass::EncryptedNote {
-                    BTreeMap::new()
-                } else {
-                    evaluate_fields_with_schema(
-                        info.raw_fields.as_ref(),
-                        info.diagnostics.first(),
-                        current_schema.as_ref().map(|s| &s.fields),
-                    )
-                };
-
+                let metadata = created_note_metadata(
+                    input.note.clone(),
+                    input.slug,
+                    input.class,
+                    input.folder_page,
+                    &parent_id,
+                    !created_folders && anc.is_root_child,
+                    slug_fold,
+                    info,
+                    current_schema.as_ref(),
+                );
                 let run_opt = extract_agent_run_from_auth(&auth);
                 let cover_event = if input.folder_page {
                     let cover_seq = item_ctx.alloc_next_seq()?;
@@ -1094,29 +1175,10 @@ fn build_create_note_core_intent(
                 } else {
                     None
                 };
-                let changed_fields = changed_note_fields(&EvaluatedFields::new(), &eval_fields);
-                let meta = RevisionMetadataEnvelope::v1(RevisionMetadataPayload::Note(
-                    NoteRevisionMetadata {
-                        folder_page: input.folder_page,
-                        note_id: input.note.clone(),
-                        parent_folder_id: parent_id.clone(),
-                        is_root_child: !created_folders && anc.is_root_child,
-                        slug: input.slug,
-                        slug_fold,
-                        title: info.title,
-                        doc_class: input.class,
-                        lifecycle: Lifecycle::Active,
-                        visibility_mask: 0,
-                        byte_size: info.byte_size,
-                        content_digest: Some(digest),
-                        schema_revision: current_schema.map(|s| s.schema_revision),
-                        raw_fields: info.raw_fields,
-                        evaluated_fields: eval_fields,
-                        diagnostics: info.diagnostics,
-                        logical_updated_at: None,
-                    },
-                ))
-                .encode()?;
+                let changed_fields =
+                    changed_note_fields(&EvaluatedFields::new(), &metadata.evaluated_fields);
+                let meta = RevisionMetadataEnvelope::v1(RevisionMetadataPayload::Note(metadata))
+                    .encode()?;
 
                 insert_revision_row(
                     tx,
@@ -6792,12 +6854,7 @@ pub(crate) async fn update_space_schema_impl(
         crate::domain::common::CommandDeadline::start(&ctx.budget, "update_space_schema");
     validate_mutation_identity(&ctx, &request.identity)?;
     let slug_fold = normalize_slug_key(&request.input.slug)?;
-    for field_key in request.input.schema.keys() {
-        authorize_field_key(field_key)?;
-    }
-
-    let (descriptor_msgpack, descriptor_fp) =
-        schema_descriptor_bytes_and_fingerprint(&request.input.schema)?;
+    let (descriptor_msgpack, descriptor_fp) = encode_schema_descriptor(&request.input.schema)?;
     let info = analyze_and_prepare_carrier_async(
         deadline,
         &ctx.budget,
@@ -7405,6 +7462,74 @@ pub(crate) async fn update_space_schema_impl(
     Ok(stored.into_committed(replayed))
 }
 
+// Keep the schema row from the authorized note snapshot. A large descriptor
+// and its generated observations can take longer to decode than the SQL lease.
+pub(crate) enum NoteFieldsRead {
+    Stored(EvaluatedFields),
+    Live {
+        schema: Option<super::common::SpaceSchemaRow>,
+        raw: Option<BTreeMap<String, YamlValue>>,
+        cached: Option<(Option<RevisionId>, EvaluatedFields)>,
+    },
+}
+
+impl NoteFieldsRead {
+    pub(crate) fn evaluate(
+        self,
+        diagnostic: Option<&Diagnostic>,
+    ) -> Result<EvaluatedFields, PortError> {
+        match self {
+            Self::Stored(fields) => Ok(fields),
+            Self::Live {
+                schema,
+                raw,
+                cached,
+            } => {
+                let schema = schema.map(super::common::decode_space_schema).transpose()?;
+                if let Some((revision, fields)) = cached
+                    && revision.as_ref() == schema.as_ref().map(|s| &s.schema_revision)
+                {
+                    return Ok(fields);
+                }
+                Ok(evaluate_fields_with_schema(
+                    raw.as_ref(),
+                    diagnostic,
+                    schema.as_ref().map(|s| &s.fields),
+                ))
+            }
+        }
+    }
+
+    async fn finish(
+        self,
+        diagnostic: Option<&Diagnostic>,
+        deadline: &CommandDeadline,
+        budget: &notarium_core::ports::CallBudget,
+    ) -> Result<EvaluatedFields, PortError> {
+        const ASYNC_SCHEMA_THRESHOLD_BYTES: usize = 64 * 1024;
+        if !matches!(
+            &self,
+            Self::Live { schema: Some((_, _, descriptor, _)), .. }
+                if descriptor.len() > ASYNC_SCHEMA_THRESHOLD_BYTES
+        ) {
+            return self.evaluate(diagnostic);
+        }
+        let diagnostic = diagnostic.cloned();
+        deadline
+            .prepare(budget, || async move {
+                let mut work = tokio::task::JoinSet::new();
+                work.spawn_blocking(move || self.evaluate(diagnostic.as_ref()));
+                work.join_next()
+                    .await
+                    .expect("one field evaluation")
+                    .map_err(|err| {
+                        internal_not_committed("schema_evaluation_join", err.to_string())
+                    })?
+            })
+            .await
+    }
+}
+
 pub(super) async fn get_note_impl(
     store: &CanonicalStore,
     mut ctx: SpaceContext,
@@ -7597,21 +7722,17 @@ pub(super) async fn get_note_impl(
                         boundary.merge(auth.check_read(&facts)?);
                     }
 
-                    // Re-evaluate against live Space schema if reading live head!
-                    let fields: BTreeMap<String, FieldObservation<FieldValue>> =
-                        if live_head.doc_class == DocClass::EncryptedNote {
-                            BTreeMap::new()
-                        } else if target_rev_id == live_head.head_rev_id {
-                            let cur_schema =
-                                load_current_space_schema_tx(tx, &scope.space_id).await?;
-                            evaluate_fields_with_schema(
-                                nm.raw_fields.as_ref(),
-                                nm.diagnostics.first(),
-                                cur_schema.as_ref().map(|s| &s.fields),
-                            )
-                        } else {
-                            nm.evaluated_fields
-                        };
+                    let fields = if live_head.doc_class == DocClass::EncryptedNote {
+                        NoteFieldsRead::Stored(BTreeMap::new())
+                    } else if target_rev_id == live_head.head_rev_id {
+                        NoteFieldsRead::Live {
+                            schema: super::common::read_space_schema_tx(tx, &scope.space_id, None).await?,
+                            raw: nm.raw_fields,
+                            cached: None,
+                        }
+                    } else {
+                        NoteFieldsRead::Stored(nm.evaluated_fields)
+                    };
 
                     let fast_local_read = store_in
                         .try_prepare_local_blob_read_in_tx(tx, &scope.space_id, digest)
@@ -7663,6 +7784,9 @@ pub(super) async fn get_note_impl(
     };
     let mut pending_taint = boundary;
     let post_res: Result<(NoteSnapshot, notarium_core::auth::PendingTaint), PortError> = async {
+        let fields = fields
+            .finish(diagnostics.first(), deadline, &ctx.budget)
+            .await?;
         ctx.budget.remaining = deadline
             .remaining(&ctx.budget)
             .map_err(|err| record_failure("blob", err))?;

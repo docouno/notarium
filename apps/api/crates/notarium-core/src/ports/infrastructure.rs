@@ -10,7 +10,12 @@ use crate::{
     receipt::*,
 };
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeSet, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 pub trait StructuralSnapshot: Send + Sync {
     fn cut(&self) -> &SnapshotCut;
@@ -774,6 +779,9 @@ pub enum RevocationReason {
     SpaceClosed,
     CredentialRemoved,
 }
+/// Transaction lock shared by canonical archive effects and Control delivery.
+/// Both Cloud participants use the same primary PostgreSQL database.
+pub const ARCHIVE_REVOCATION_FENCE: i64 = 0x4e54_4152_435f_5631;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RevocationNotice {
@@ -833,6 +841,37 @@ pub trait RevocationLease: Send + Sync {
     fn check(&self) -> Result<(), crate::error::PortError>;
 }
 
+/// Revocation lease bound to an archive job or download. Requires an explicit
+/// distributed authority refresh under the shared archive settlement fence.
+pub trait ArchiveRevocationLease: RevocationLease {
+    /// Refresh distributed authority under the shared archive settlement lock.
+    /// The caller still checks the synchronous lease before the effect.
+    fn revalidate_archive(&self) -> PortFuture<'_, ()>;
+}
+
+/// Dual-credential archive read registration sharing one revocation lease and
+/// one expiry boundary. `origin` is `Some` only when caller and original
+/// exporter differ in credential or delegated ceiling.
+#[derive(Clone)]
+pub struct RegisteredArchiveReaders {
+    pub caller: SpaceContext,
+    pub origin: Option<SpaceContext>,
+    pub lease: Arc<dyn ArchiveRevocationLease>,
+}
+
+impl std::fmt::Debug for RegisteredArchiveReaders {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RegisteredArchiveReaders")
+            .field("has_origin", &self.origin.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Format limits shared by paired backup producers and consumers.
+pub const MAX_BACKUP_SPACES: usize = 65_536;
+pub const MAX_BACKUP_KEYS: usize = 4096;
+pub const MAX_BACKUP_SQLITE_IMAGE_BYTES: u64 = 10 * 1024 * 1024 * 1024;
+
 #[derive(Clone, Copy, Debug)]
 pub struct BackupBudget {
     pub deadline: Duration,
@@ -861,7 +900,10 @@ impl BackupBudget {
             (
                 BackupRetentionBudget::SqliteWal { max_pinned_bytes },
                 BackupRetentionProgress::SqliteWal { pinned_bytes },
-            ) => pinned_bytes > max_pinned_bytes,
+            ) => {
+                pinned_bytes > max_pinned_bytes
+                    || progress.spool_bytes > MAX_BACKUP_SQLITE_IMAGE_BYTES
+            }
             (
                 BackupRetentionBudget::PostgresSnapshot { max_age },
                 BackupRetentionProgress::PostgresSnapshot { age },
@@ -910,6 +952,68 @@ pub struct BackupSpool {
     pub witness: BackupWitness,
 }
 
+/// Participant-owned async cleanup hook for a [`TemporaryBackupSpool`].
+/// Implementations also retain a best-effort `Drop` fallback if the caller
+/// drops the last handle without calling [`TemporaryBackupSpool::close`].
+pub trait TemporaryBackupOwner: Send + Sync + 'static {
+    fn close(self: Box<Self>) -> PortFuture<'static, ()>;
+}
+
+/// Private working file for an in-process backup consumer. Keep a lease alive
+/// for every reader. Call [`Self::close`] on the last lease to reclaim the
+/// file asynchronously off the caller's executor; dropping the last lease
+/// triggers best-effort participant cleanup.
+#[derive(Clone)]
+pub struct TemporaryBackupSpool {
+    inner: Arc<TemporaryBackupFile>,
+}
+
+struct TemporaryBackupFile {
+    receipt: BackupSpool,
+    path: PathBuf,
+    owner: Box<dyn TemporaryBackupOwner>,
+}
+
+impl std::fmt::Debug for TemporaryBackupSpool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TemporaryBackupSpool")
+            .field("artifact", &self.inner.receipt.artifact)
+            .field("kind", &self.inner.receipt.kind)
+            .field("bytes", &self.inner.receipt.bytes)
+            .field("digest", &self.inner.receipt.digest)
+            .finish_non_exhaustive()
+    }
+}
+
+impl TemporaryBackupSpool {
+    pub fn new(receipt: BackupSpool, path: PathBuf, owner: impl TemporaryBackupOwner) -> Self {
+        Self {
+            inner: Arc::new(TemporaryBackupFile {
+                receipt,
+                path,
+                owner: Box::new(owner),
+            }),
+        }
+    }
+
+    pub fn receipt(&self) -> &BackupSpool {
+        &self.inner.receipt
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.inner.path
+    }
+
+    /// Release this handle. If it is the last live handle, asynchronously
+    /// reclaim the temporary spool file and await participant cleanup.
+    pub async fn close(self) -> Result<(), crate::error::PortError> {
+        if let Some(file) = Arc::into_inner(self.inner) {
+            file.owner.close().await?;
+        }
+        Ok(())
+    }
+}
+
 /// Dropping any phase must abort and release the resources it owns. Implementations
 /// retain source snapshots until stable spool or abort, and CAS holds through copy.
 pub trait BackupParticipantPort: Send + Sync {
@@ -931,6 +1035,8 @@ pub trait BackupParticipantPort: Send + Sync {
 pub trait PreparedBackup: Send {
     fn acquire_hold(&mut self) -> PortFuture<'_, Box<dyn BackupHold>>;
     fn pause_writes(&mut self) -> PortFuture<'_, Box<dyn PausedBackup>>;
+    /// Acknowledge the cleanup of resources still owned by this phase.
+    fn abort(self: Box<Self>) -> PortFuture<'static, ()>;
 }
 pub trait BackupHold: Send {
     fn witness(&self) -> &BackupWitness;
@@ -950,6 +1056,6 @@ pub trait BackupSnapshot: Send {
         &mut self,
         budget: BackupBudget,
         cancellation: Cancellation,
-    ) -> PortFuture<'_, BackupSpool>;
+    ) -> PortFuture<'_, TemporaryBackupSpool>;
     fn close(self: Box<Self>) -> PortFuture<'static, ()>;
 }

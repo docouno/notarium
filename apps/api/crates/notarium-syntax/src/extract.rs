@@ -13,7 +13,7 @@ use notarium_core::{
     error::{Diagnostic, ValidationReason},
     ids::*,
     patch::{CarrierEditOrigin, CarrierPatchPlan},
-    ports::LinkTarget,
+    ports::{ImportDiagnostic, LinkTarget},
     span::ByteSpan,
     value::YamlValue,
 };
@@ -74,6 +74,16 @@ pub fn extract(
     }))
 }
 
+/// Return the complete set of rebinding candidates or fail preflight. A
+/// truncated list could leave ambiguous links after a successful import.
+pub fn import_wikilinks(
+    source: &str,
+    parsed: &markdown::MarkdownAnalysis,
+) -> DomainResult<Vec<WikiTarget>> {
+    let (links, _) = scan_links(source, &parsed.text_ranges, LinkScan::Import)?;
+    Ok(links)
+}
+
 /// Combine explicit field edits and permitted view-ID insertions on one original
 /// carrier. Ordinary incomplete views remain authored text with local diagnostics.
 pub fn finalize_document(
@@ -132,6 +142,36 @@ fn links_and_tags(
     source: &str,
     ranges: &[ByteSpan],
 ) -> DomainResult<(Vec<WikiTarget>, Vec<TagKey>)> {
+    scan_links(source, ranges, LinkScan::Document)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LinkScan {
+    Document,
+    Import,
+}
+
+// Check the whole target before splitting it into path components. A colon
+// in a title such as "P/Release:v1" or "Release: v1" belongs to the name.
+fn external_wikilink(target: &str) -> bool {
+    if target.starts_with("//") {
+        return true;
+    }
+    let Some((scheme, rest)) = target.split_once(':') else {
+        return false;
+    };
+    let mut scheme = scheme.bytes();
+    scheme.next().is_some_and(|byte| byte.is_ascii_alphabetic())
+        && scheme.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'))
+        && !rest.is_empty()
+        && !rest.contains(char::is_whitespace)
+}
+
+fn scan_links(
+    source: &str,
+    ranges: &[ByteSpan],
+    mode: LinkScan,
+) -> DomainResult<(Vec<WikiTarget>, Vec<TagKey>)> {
     let mut merged = Vec::<ByteSpan>::new();
     for range in ranges {
         if let Some(previous) = merged.last_mut()
@@ -161,13 +201,31 @@ fn links_and_tags(
                 let raw = &source[index + 2..end];
                 let (target, label) = raw
                     .split_once('|')
-                    .map_or((raw, None), |(t, l)| (t, Some(l.to_owned())));
+                    .map_or((raw, None), |(t, l)| (t, Some(l)));
                 let target = target.trim();
                 if !target.is_empty()
                     && !target.contains(['\r', '\n'])
-                    && links.len() < MAX_EXTRACTED_LINKS
+                    && !external_wikilink(target)
                 {
-                    let kind = if let Ok(id) = NoteId::parse(target) {
+                    if mode == LinkScan::Import {
+                        // A relative path can climb to the root and descend
+                        // once. Bound the number of allocated path segments.
+                        if links.len() == MAX_EXTRACTED_LINKS
+                            || target.matches('/').count() > 2 * ImportDiagnostic::MAX_PATH_DEPTH
+                        {
+                            return Err(DomainError::validation(ValidationReason::BudgetExceeded));
+                        }
+                    } else if links.len() == MAX_EXTRACTED_LINKS {
+                        index = end + 2;
+                        continue;
+                    }
+                    // Import assigns fresh v1 IDs. A legacy-shaped token can
+                    // still refer to a human-readable name in the archive.
+                    let id = match mode {
+                        LinkScan::Import => NoteId::parse_v1(target),
+                        LinkScan::Document => NoteId::parse(target),
+                    };
+                    let kind = if let Ok(id) = id {
                         WikiTargetKind::StableNoteId(id)
                     } else {
                         let mut parts: Vec<_> = target.split('/').collect();
@@ -184,13 +242,18 @@ fn links_and_tags(
                         WikiTargetKind::NamePath {
                             absolute: target.starts_with('/'),
                             directory,
-                            leaf_key: lookup_key(leaf),
+                            leaf_key: match mode {
+                                LinkScan::Import => {
+                                    normalize_wikilink_leaf(target).unwrap_or_default()
+                                }
+                                LinkScan::Document => lookup_key(leaf),
+                            },
                         }
                     };
                     links.push(WikiTarget {
                         span: ByteSpan::new(index, end + 2)?,
                         raw: target.into(),
-                        label,
+                        label: label.map(str::to_owned),
                         target: kind,
                     });
                 }
@@ -198,7 +261,8 @@ fn links_and_tags(
                 continue;
             }
             let ch = rest.chars().next().expect("nonempty text range");
-            if ch == '#'
+            if mode == LinkScan::Document
+                && ch == '#'
                 && !escaped(source, index)
                 && source[..index]
                     .chars()
@@ -235,10 +299,14 @@ fn links_and_tags(
     ))
 }
 
-/// Canonical leaf lookup key for a wikilink target: takes the final path
-/// component, normalizes via `lookup_key`, strips trailing `.md`, and rejects
-/// empty or dot-traversal names (`""`, `"."`, `".."`).
+/// Canonical note lookup key for a wikilink target. A bare v1 folder ID
+/// identifies a folder, but a path can name a note with that same stem.
+/// Normalize the final component, strip a trailing `.md` and reject empty
+/// or dot-traversal names (`""`, `"."`, `".."`).
 pub fn normalize_wikilink_leaf(raw: &str) -> Option<String> {
+    if FolderId::parse_v1(raw).is_ok() {
+        return None;
+    }
     let leaf = lookup_key(raw.rsplit('/').next().unwrap_or_default());
     let leaf = leaf.strip_suffix(".md").unwrap_or(&leaf);
     (!matches!(leaf, "" | "." | "..")).then(|| leaf.to_owned())
@@ -323,12 +391,16 @@ pub const MAX_AUTHORED_ALIASES_PER_NOTE: usize = 64;
 
 /// Extracts normalized wikilink candidate keys from parsed YAML frontmatter
 /// (`slug` and up to `MAX_AUTHORED_ALIASES_PER_NOTE` string `aliases`),
-/// filtering empty and dot-only keys (`""`, `"."`, `".."`).
+/// skipping empty and dot-only keys (`""`, `"."`, `".."`) and keys containing NUL.
 pub fn authored_frontmatter_link_keys(
     fields: &std::collections::BTreeMap<String, notarium_core::value::YamlValue>,
 ) -> (Option<String>, Vec<String>) {
     let normalize = |raw: &str| {
-        let key = crate::unicode::lookup_key(raw);
+        // YAML escapes can decode to NUL, which PostgreSQL text cannot store.
+        if raw.contains('\0') {
+            return None;
+        }
+        let key = lookup_key(raw);
         (!matches!(key.as_str(), "" | "." | "..")).then_some(key)
     };
     let slug = fields.get("slug").and_then(|value| match value {
@@ -355,9 +427,9 @@ pub fn authored_frontmatter_link_keys(
 
 /// Validates an authored wikilink name (`LinkTarget::AuthoredName`).
 ///
-/// Rejects stable `NoteId` / `FolderId` tokens and path/fragment navigation
-/// characters (`/`, `#`, `.`, `..`, `\`, control chars) so authored links can
-/// never forge a `WikiTargetKind::StableNoteId` edge or traverse folders.
+/// Rejects external URIs, stable `NoteId` / `FolderId` tokens and path/fragment
+/// navigation characters (`/`, `#`, `.`, `..`, `\`, control chars). The name
+/// must round-trip as a local, unqualified wikilink.
 pub fn validate_authored_link_name(raw: &str) -> DomainResult<&str> {
     let name = validate_link_label(raw)?;
     if name.contains(['/', '#'])
@@ -411,6 +483,58 @@ mod round_trip_tests {
     use super::*;
 
     #[test]
+    fn authored_keys_skip_decoded_nul_without_changing_yaml_values() {
+        for escaped in [r"\0", r"\x00", r"\u0000", r"\U00000000"] {
+            let source = format!(
+                "---\nslug: \"A{escaped}B\"\naliases: [First, \"C{escaped}D\", Last, 'A\\0B']\n---\n"
+            );
+            let fields = frontmatter::analyze(&source, DocClass::UserDoc)
+                .unwrap()
+                .fields
+                .unwrap();
+            let (slug, aliases) = authored_frontmatter_link_keys(&fields);
+            assert_eq!(slug, None);
+            assert_eq!(aliases, ["first", "last", r"a\0b"]);
+            assert_eq!(fields["slug"], YamlValue::String("A\0B".into()));
+        }
+    }
+
+    #[test]
+    fn external_wikilinks_leave_the_internal_link_budget_intact() {
+        let mut source = "[[//P/A| #ignored]] ".repeat(MAX_EXTRACTED_LINKS);
+        source.push_str("[[mailto:a@example.org|Mail]] [[/P/X:v3|Notes]] #kept");
+        let parsed = markdown::analyze(&source, ByteSpan::new(0, source.len()).unwrap()).unwrap();
+        let (links, tags) = links_and_tags(&source, &parsed.text_ranges).unwrap();
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].span.slice(&source).unwrap(), "[[/P/X:v3|Notes]]");
+        assert_eq!(links[0].label.as_deref(), Some("Notes"));
+        assert_eq!(links, import_wikilinks(&source, &parsed).unwrap());
+        assert_eq!(tags.len(), 1);
+        assert_eq!(tags[0].key, "kept");
+    }
+
+    #[test]
+    fn import_keeps_named_targets_with_the_same_leaf_as_projection() {
+        let source = "[[01:23]] [[A_B:v1]] [[Release: v2]] [[../P/X:v3.MD]] \
+                      [[//P/X]] [[urn:example:value]] [[a+b.1-z://host/name]]";
+        let parsed = markdown::analyze(source, ByteSpan::new(0, source.len()).unwrap()).unwrap();
+        let links = import_wikilinks(source, &parsed).unwrap();
+        assert_eq!(
+            links
+                .iter()
+                .map(|link| link.raw.as_str())
+                .collect::<Vec<_>>(),
+            ["01:23", "A_B:v1", "Release: v2", "../P/X:v3.MD"]
+        );
+        for link in links {
+            let WikiTargetKind::NamePath { leaf_key, .. } = link.target else {
+                panic!("expected a named link");
+            };
+            assert_eq!(leaf_key, normalize_wikilink_leaf(&link.raw).unwrap());
+        }
+    }
+
+    #[test]
     fn generated_links_must_survive_reference_definitions_in_the_body() {
         let note = NoteId::from_bytes([7; 16]);
         let target = LinkTarget::Note(note.clone());
@@ -462,6 +586,8 @@ mod round_trip_tests {
             validate_authored_link_name("code`title").is_err(),
             "authored link name with backtick must fail round-trip validation"
         );
+        assert!(validate_authored_link_name("mailto:a@example.org").is_err());
+        assert!(validate_authored_link_name("Release: v2").is_ok());
         for bad_leaf in [".md", "..md", "...md", ".MD"] {
             assert!(
                 validate_authored_link_name(bad_leaf).is_err(),

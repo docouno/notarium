@@ -555,15 +555,9 @@ fn analyze_scanned(
         diagnostic,
     })
 }
-fn check_class(value: Option<&YamlValue>, expected: DocClass) -> DomainResult<()> {
+fn class_value(value: Option<&YamlValue>) -> DomainResult<Option<DocClass>> {
     let declared = match value {
-        None => {
-            return if expected == DocClass::EncryptedNote {
-                Err(failure(ValidationReason::ClassMismatch))
-            } else {
-                Ok(())
-            };
-        }
+        None => return Ok(None),
         Some(YamlValue::String(name)) => match name.as_str() {
             "user-doc" => DocClass::UserDoc,
             "encrypted-note" => DocClass::EncryptedNote,
@@ -574,7 +568,24 @@ fn check_class(value: Option<&YamlValue>, expected: DocClass) -> DomainResult<()
         },
         _ => return Err(failure(ValidationReason::AmbiguousClass)),
     };
-    if declared == expected {
+    Ok(Some(declared))
+}
+
+/// Read the declared class of an untrusted archive carrier using the same
+/// class evidence as normal frontmatter validation.
+pub fn declared_class(source: &str) -> DomainResult<DocClass> {
+    let carrier = Carrier::scan(source)?;
+    let Some(range) = carrier.yaml else {
+        return Ok(DocClass::UserDoc);
+    };
+    let declared = yaml::class_declaration(range.slice(source)?)?;
+    Ok(class_value(declared.as_ref())?.unwrap_or(DocClass::UserDoc))
+}
+
+fn check_class(value: Option<&YamlValue>, expected: DocClass) -> DomainResult<()> {
+    if class_value(value)?.map_or(expected != DocClass::EncryptedNote, |class| {
+        class == expected
+    }) {
         Ok(())
     } else {
         Err(failure(ValidationReason::ClassMismatch))
@@ -1072,6 +1083,28 @@ pub fn unset_field(source: &str, expected: DocClass, key: &str) -> DomainResult<
 #[cfg(test)]
 mod root_writeability_tests {
     use super::*;
+
+    #[test]
+    fn empty_yaml_has_no_class_but_non_mapping_documents_remain_ambiguous() {
+        for yaml in ["", "  \n", "# class: skill\n", "  # comment\r\n\r\n"] {
+            let source = format!("---\n{yaml}---\nbody\n");
+            assert_eq!(declared_class(&source), Ok(DocClass::UserDoc));
+            assert!(analyze(&source, DocClass::UserDoc).unwrap().writable);
+        }
+        for yaml in [
+            "null",
+            "~",
+            "[class]",
+            "class: []",
+            "class: skill\nclass: user-doc",
+        ] {
+            let source = format!("---\n{yaml}\n---\nbody\n");
+            assert_eq!(
+                declared_class(&source),
+                Err(failure(ValidationReason::AmbiguousClass))
+            );
+        }
+    }
 
     #[test]
     fn explicit_null_tilde_and_tagged_roots_are_not_writable() {

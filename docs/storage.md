@@ -44,7 +44,8 @@ combinations such as PostgreSQL with local CAS or SQLite with S3):
   based on provisional data. Its own guard refusal still takes precedence.
 
 `CanonicalRuntime::open` acquires lifetime `DataRootOwnerLock` guards where
-local storage is used, verifies local SQLite/CAS pairing (`blobs/.pairing.json`)
+local storage is used, verifies local SQLite/CAS pairing (`blobs/.pairing.json`,
+failing closed if a populated local CAS is missing its pairing identity)
 before bootstrapping or running orphan cleanup, verifies or bootstraps the
 schema transactionally and reconciles interrupted collaboration room fences.
 SQLite resumes pending blob retirements and sweeps only local CAS publications
@@ -184,11 +185,15 @@ closed.
 Key schema invariants enforced directly in the v1 baseline:
 
 - `blob_catalog` (`WITHOUT ROWID` on SQLite) tracks per-Space active publication
-  IDs, ref counts and admission state; `blob_references` indexes owners by
-  `(space_id, content_blake3)` and `(space_id, owner_kind, owner_id)`;
-  `blob_retirements` indexes pending work by `(status, space_id)` for backup
-  and recovery. A new retirement skips earlier plans while digest admission
-  is open. Retries look up `blob_retirement_targets` by Space and digest,
+  IDs, ref counts and admission state. `blob_references` indexes owners by
+  `(space_id, content_blake3)` and `(space_id, owner_kind, owner_id)`.
+  Recovery uses partial indexes on `pending_purges (space_id)` for incomplete
+  purges and `blob_retirements (space_id, retirement_id)` for pending
+  retirements. SQLite startup can find affected Spaces and page through their
+  retirements without scanning completed work.
+  Backup uses a separate partial index on `space_id` for pending retirements
+  that can affect live CAS data. A new retirement skips earlier plans while
+  digest admission is open. Retries look up `blob_retirement_targets` by Space and digest,
   excluding private upload discards, and check the matching plans for pending
   work in the current history even after the last part has been deleted.
   Before local unlink, the worker rechecks the exact retirement and publication
@@ -267,11 +272,9 @@ rule under their writer savepoints.
 - **Immutable revisions and command-end cuts:** `revisions` stores complete
   immutable MessagePack metadata snapshots (`RevisionMetadataEnvelope`) for
   notes, folders, schemas, view rank overlays and chat threads.
-  Note revision metadata has a 128 MiB limit on both write and read. This fits
-  historical titles as large as the 64 MiB document, raw and evaluated fields,
-  identity data and the rollback timestamp. Creating or editing content
-  enforces the [64 KiB note title limit](syntax.md#note-titles) separately.
-  Other revision envelopes have a 4 MiB limit on both write and read.
+  All revision metadata envelopes (`RevisionMetadataEnvelope`) have a uniform
+  4 MiB limit on both write and read, and note titles enforce the
+  [64 KiB note title limit](syntax.md#note-titles) on both encode and decode.
   Chat creation reserves room inside that limit for the largest encoded
   entry sequence and taint mask so later appends can advance the head.
   Other MessagePack messages keep the 4 MiB default or their own smaller limits.
@@ -343,8 +346,13 @@ accessed strictly through capability-confined `cap-std` directory handles
    file data (`fdatasync` / `F_FULLFSYNC`).
 2. Create a session-scoped crash-intent marker
    `blobs/.staging/pub.<space_id>.<publication_id>.inflight` recording the
-   opened SQLite database's `schema_meta.open_session_id`, then atomically
-   `rename` write-once into `blobs/<space_id>/<shard>/<publication_id>.zst`.
+   opened SQLite database's `schema_meta.open_session_id`. Sync the marker file
+   and, on Unix, the staging directory before publishing. Hard-link the
+   synced inode to `blobs/<space_id>/<shard>/<publication_id>.zst` without
+   replacing an existing file, then remove the temporary name. If that
+   removal fails, abort publication and undo the new link. Keep the crash
+   marker until removal of the new link is confirmed. The local CAS
+   filesystem must support hard links.
 3. Coalesce and `fsync` modified shard/staging directories before SQL `COMMIT`.
 
 Because each publication uses a unique immutable path, concurrent staging and
@@ -354,7 +362,7 @@ digest lock table or `.quarantine` directory. Reads resolve the active
 compressed frame integrity, uncompressed byte length and full `BLAKE3` digest
 (failing closed on corruption or missing active files). Security `Purge` and
 explicit zero-ref retirement immediately unlink retired publication files and
-sync their shard directory; freshly-renamed uncommitted files from rolled-back
+sync their shard directory. Newly published, uncommitted files from rolled-back
 batches or late revocations are unlinked immediately after SQL rollback, and
 committed publications clear their `.inflight` marker best-effort after commit.
 At startup under `DataRootOwnerLock`, orphan GC inspects only `.inflight`-marked
@@ -385,31 +393,38 @@ retirements and re-uploads never collide:
   `x-amz-content-sha256`. Multipart upload APIs and `CopyObject` are never used.
   On `412 Precondition Failed` or ambiguous transport EOF, the adapter performs
   an origin `GET` and cryptographically verifies the stored frame before sealing.
-- Two bucket modes are supported (`NeverVersioned` and `Enabled`); `Suspended`
-  bucket versioning is rejected fail-closed, and startup runs a conditional
-  write conformance probe (`If-None-Match: *` duplicate `PUT` must reject).
-  Startup sends each conditional write once. A transport interruption during
-  the origin read of that probe key allows one repeat within the original GET
-  timeout. An unexpected HTTP status or payload fails the probe immediately.
+  In an `Enabled` bucket a new part needs an exact non-null version ID from the
+  write response or a verified origin read.
+- Two immutable v1 bucket modes are supported (`NeverVersioned` and `Enabled`);
+  `Suspended` bucket versioning and live `NeverVersioned -> Enabled` mode drift
+  are rejected fail-closed (explicit `versionId=null` object deletes are never
+  issued), and startup runs a conditional write conformance probe
+  (`If-None-Match: *` duplicate `PUT` must reject).
+  Startup and part reconciliation send each conditional write once. If the
+  following origin read encounters a transient transport error, the adapter
+  can repeat that GET once within the original timeout. A received status or
+  payload is evaluated immediately.
 - During retirement, the publication transitions to `Retiring`, blocking new
   part registrations or reference binds, writes a permanent nonsecret normal
   object (`NOTARIUM_RETIRED_BLOB_V1`) over every registered part key (including
   registered-but-unsent keys) instead of relying on S3 `DeleteMarker`s, and—on
-  `Enabled` buckets—enumerates `ListObjectVersions` to issue exact `versionId`
-  `DELETE` calls for prior data versions while preserving the terminal marker.
-  If recovery and a command replay overlap, a data version can disappear between
+  `Enabled` buckets—enumerates `ListObjectVersions` to issue exact non-null
+  `versionId` `DELETE` calls for prior data versions while preserving the
+  terminal marker.
+  A retry in a versioned bucket reuses an existing current marker for the
+  same Space, publication and part, even across retirement plans. If recovery
+  and a command replay overlap, a data version can disappear between
   listing and reading it. The writer skips a missing version only after a fresh
   listing of that key confirms its absence. Before confirming retirement, the
   writer verifies that every remaining version is a terminal marker, including
   the latest version.
 
-If versioning changes during retirement, the operation stays pending. After a
-restart with the detected `Enabled` mode, the writer resumes from the durable
-retirement record and verifies removal of every data version. Objects written
-before versioning was enabled can have the explicit S3 version ID `null`; their
-removal uses `DELETE ?versionId=null` and preserves the terminal marker.
-An explicit never-versioned policy requires reconfiguration before takeover of
-a bucket that has since enabled versioning.
+Bucket versioning mode is fixed for the lifetime of a v1 bucket. If a bucket's
+versioning state drifts mid-flight (such as enabling versioning over existing
+unversioned `versionId=null` objects or suspending versioning), retirement fails
+closed rather than issuing ambiguous `DELETE ?versionId=null` calls.
+An explicit never-versioned policy likewise rejects a bucket that has enabled
+versioning.
 
 ### `Purge` and `MintAndPurge`
 
@@ -590,7 +605,7 @@ recoverable.
   [Live collaboration](collab.md#carrier-and-durability)
 - **Job pagination, claiming, and visibility.** `content_jobs` stores a 5-bit
   `required_classes_mask` (including `EncryptedNote` whenever plaintext
-  `Export` touches an encrypted note) backed by seven indexes:
+  `Export` touches an encrypted note) backed by seven generic access indexes:
   `idx_content_jobs_created_seq` and `idx_content_jobs_state_created_seq` for
   full-access `list_jobs`,
   `idx_content_jobs_mask_created_seq` and `idx_content_jobs_state_mask_created_seq`
@@ -607,6 +622,12 @@ recoverable.
   until the first expired lease). Compact table `space_job_progress_versions` (at most 32 mask rows
   per Space, bumped on heartbeat progress changes) backs `job_progress_digest` in
   O(1) without scanning `content_jobs`.
+  Archive workers use class-specific partial indexes for queued and reclaimable
+  jobs. Workers compare the first lease in index order from each reclaimable
+  range with the oldest queued job by creation sequence and job ID. PostgreSQL
+  skips locked rows within each range. The stored Space epoch fences a worker after takeover, even before
+  its original lease expires. Export downloads use a separate partial index for
+  successful jobs whose payload is still readable. See [archive jobs](archive-jobs.md).
   `list_jobs` filters caller-readable jobs in a single keyset query with no
   unbounded scan, and cursor continuations fail closed (`CursorStale`) if the cut
   advances, caller `read_classes` changes, or a heartbeat changes progress
@@ -656,9 +677,8 @@ recoverable.
   `TAINT_SECRET_CONTENT = 1 << 1` (secret-only proposals persist
   `TAINT_SECRET_CONTENT` without fabricating bit 0, while explicit
   `AppendChat { tainted: true }` adds `TAINT_EXTERNAL_SPACE`). Every persisted
-  `ThreadRevisionMetadata` stores the exact `taint_mask` alongside its legacy
-  boolean flag so recovery and batched `ChangeRead::Seed` replay restore the
-  exact bitmask. Once a thread acquires any taint bit, every subsequent read,
+  `ThreadRevisionMetadata` stores the exact `taint_mask` so recovery and
+  batched `ChangeRead::Seed` replay restore the exact bitmask. Once a thread acquires any taint bit, every subsequent read,
   fork, append, claim, queued-input replay, post-admission state-disclosing
   error, and direct-write gate on that thread inherits the exact monotonic mask
   through a unified `BoundaryTaint` guard; clean autonomous writes start a new
@@ -682,10 +702,18 @@ recoverable.
   omitted from restored data. SQLite copies 16 pages per step and releases an
   idle cut when its deadline or logical WAL retention budget expires. Reusing
   already allocated WAL space still consumes that budget. PostgreSQL streams cursor
-  rows in slices of up to 64 KiB. Both participants release their source after
-  durable spool or abort. A canonical artifact ID resolves on its original spool
-  volume, where lookup checks file size and BLAKE3 before returning the path.
-  Startup reconciles abandoned holds and pending local artifacts.
+  rows in slices of up to 64 KiB. It stores room checkpoints without TOAST
+  compression so each slice can be read directly. After flushing the complete
+  stream, Canonical confirms the PostgreSQL rollback before synchronizing the
+  spool file and publishing it as a private `TemporaryBackupSpool`. Calling
+  `TemporaryBackupSpool::close` reclaims the temporary spool file and its
+  `.pending` lease asynchronously off the caller's blocking pool; dropping the
+  last lease runs best-effort cleanup.
+  Startup reconciles abandoned holds and `.pending` local artifacts. PostgreSQL
+  maintenance also reaps holds whose ownership lock was lost. An unacknowledged
+  hold commit is reconciled using its exact generation once the old session ends.
+  A Local hold whose release timed out waiting for a writer retains ownership
+  while the runtime retries cleanup of its exact generation.
   The offline `notarium_canonical::backup::decode_postgres_spool_v1_bounded`
   API verifies the trailer and validates the clean `v1` baseline manifest
   checksum (`schema::POSTGRES_BASELINE_DDL`). It returns typed rows in table
@@ -696,11 +724,13 @@ recoverable.
   and chat entries through temporary tables so foreign keys resolve parents
   that appear later in the archive. Opening the target with the original
   installation ID validates the schema witness before serving.
-  Before serving the restored database, call `restore_cursors` with each
-  original cutoff and a fresh history incarnation. The same transaction
-  rotates the writer epoch and fences active rooms, retaining their snapshots,
+  For installation recovery use [`run_restore`](archive-jobs.md). It rotates
+  the history incarnation and writer epoch as part of recovery. Only callers
+  applying `import_rows` directly need to call `restore_cursors` before serving
+  the target. Supply each original cutoff and a fresh history incarnation.
+  The transaction rotates the writer epoch and fences active rooms, retaining their snapshots,
   lineages and unapplied updates for explicit recovery. An interruption before
-  COMMIT has effect `NotCommitted`. During COMMIT it has effect `Unknown`;
+  COMMIT has effect `NotCommitted`. During COMMIT it has effect `Unknown`. Always
   inspect the persisted incarnation before deciding whether to retry. The
   runtime publishes its new writer grants and room fences after the database
   acknowledges the commit, including when the requesting future was dropped.

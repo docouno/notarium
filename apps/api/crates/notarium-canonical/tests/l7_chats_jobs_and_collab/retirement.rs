@@ -185,6 +185,31 @@ async fn held_redactions(
         Err(PortError::Domain(DomainError::ResourceNotFound))
     ));
     assert_eq!(pending(store).await, 1);
+
+    // Peer reads have ended, but the paired backup can finish the exact
+    // publication it captured before the final chat reference disappeared.
+    let budget = support::maintenance_ctx(ServicePurpose::Backup).budget;
+    let backup_id = BackupId::from_bytes([seed; 16]);
+    let (writer, mut reader) = tokio::sync::mpsc::channel(1);
+    let (result, bytes) = tokio::join!(
+        async {
+            let result = store
+                .stream_held_blob(&budget, &backup_id, &scope, digest, &writer)
+                .await;
+            drop(writer);
+            result
+        },
+        async {
+            let mut bytes = Vec::new();
+            while let Some(chunk) = reader.recv().await {
+                bytes.extend_from_slice(&chunk);
+            }
+            bytes
+        }
+    );
+    assert_eq!(result.unwrap(), text.len() as u64);
+    assert_eq!(bytes, text.as_bytes());
+
     match physical {
         QueuePhysical::Local(root) => assert!(root.blob(&scope.space_id, &pub_id).is_file()),
         QueuePhysical::S3(audit) => {
@@ -264,15 +289,15 @@ async fn redaction_with_backup_hold_preserves_shared_owners_and_reclaims_after_r
                 .assert_discarded(&store, &held.scope, &held.text, false)
                 .await;
         }
-        // Previous releases could persist a zero-owner active digest without a retirement.
-        let (legacy, actor, legacy_thread) = create_thread(&store, 0xda).await;
+        // Model a second redaction sealed just before an unclean shutdown.
+        let (other, actor, other_thread) = create_thread(&store, 0xda).await;
         let old_body = "retained before the last owner was released ".repeat(850);
         let old_digest = store.prepare_blob(old_body.as_bytes()).unwrap().digest();
         let old_entry = store
             .append_chat(
-                owner_ctx(&legacy, actor.clone()),
+                owner_ctx(&other, actor.clone()),
                 next_mutation(
-                    &legacy,
+                    &other,
                     &actor,
                     AppendChat {
                         tool_calls: Vec::new(),
@@ -281,7 +306,7 @@ async fn redaction_with_backup_hold_preserves_shared_owners_and_reclaims_after_r
                         interruption: None,
                         proposed_diff: None,
                         proposed_effect: None,
-                        thread: legacy_thread.clone(),
+                        thread: other_thread.clone(),
                         parent: ThreadEntrySeq::ZERO,
                         kind: ChatEntryKind::Human,
                         body: ChatInputBody::Text(old_body.clone()),
@@ -295,16 +320,16 @@ async fn redaction_with_backup_hold_preserves_shared_owners_and_reclaims_after_r
             .value;
         let released = store
             .release_blob_owner_references(
-                &legacy,
+                &other,
                 LeaseEpoch::new(1).unwrap(),
                 notarium_canonical::blobs::BlobOwnerKind::ChatEntry,
-                &format!("{}:{}", legacy_thread.as_str(), old_entry.seq.get()),
+                &format!("{}:{}", other_thread.as_str(), old_entry.seq.get()),
             )
             .await
             .unwrap();
         assert_eq!(released, vec![old_digest]);
         assert!(matches!(
-            store.read_verified_blob(&legacy, old_digest).await,
+            store.read_verified_blob(&other, old_digest).await,
             Err(PortError::Domain(DomainError::ResourceNotFound))
         ));
         let HeldRedaction {
@@ -313,6 +338,10 @@ async fn redaction_with_backup_hold_preserves_shared_owners_and_reclaims_after_r
             _source: backup,
             hold,
         } = held_redactions(&store, &physical, 0xd9).await;
+        store
+            .seal_retirement_for_test(&other, LeaseEpoch::new(1).unwrap(), old_digest)
+            .await
+            .unwrap();
         // Keep the physical pin until owner shutdown cancels its cleanup tasks.
         rt.shutdown().await.unwrap();
         drop(hold);
@@ -322,7 +351,7 @@ async fn redaction_with_backup_hold_preserves_shared_owners_and_reclaims_after_r
             .await
             .unwrap();
         if cloud {
-            for target in [&scope, &legacy] {
+            for target in [&scope, &other] {
                 reopened
                     .advance_space_lease(
                         &support::maintenance_ctx(ServicePurpose::Revocation),
@@ -334,7 +363,7 @@ async fn redaction_with_backup_hold_preserves_shared_owners_and_reclaims_after_r
             }
         }
         physical
-            .assert_discarded(&reopened, &legacy, &old_body, false)
+            .assert_discarded(&reopened, &other, &old_body, false)
             .await;
         wait_for_cleanup(&reopened).await;
         physical
@@ -775,6 +804,10 @@ async fn lease_turnover_respects_budget_and_recovers_beyond_a_local_pin() {
                 None
             };
             let mut ctx = support::maintenance_ctx(ServicePurpose::Revocation);
+            store
+                .seal_retirement_for_test(&scope, old, prepared.digest())
+                .await
+                .unwrap();
             ctx.budget.remaining = if cancel {
                 Duration::from_secs(5)
             } else {
@@ -787,7 +820,13 @@ async fn lease_turnover_respects_budget_and_recovers_beyond_a_local_pin() {
                 tokio::spawn(async move { active.advance_space_lease(&ctx, &target, next).await });
             if !pg {
                 tokio::time::timeout(Duration::from_secs(2), async {
-                    while pending(&store).await == 0 {
+                    while store
+                        .read_space(&scope.space_id)
+                        .await
+                        .unwrap()
+                        .active_epoch
+                        != next
+                    {
                         tokio::task::yield_now().await;
                     }
                 })
@@ -1132,6 +1171,10 @@ async fn restored_retirements_release_terminal_workers_and_serve_other_spaces() 
             .await
             .unwrap();
         assert_eq!(released, vec![digest]);
+        store
+            .seal_retirement_for_test(&scope, old, digest)
+            .await
+            .unwrap();
         let path = root.data_root().blob(&scope.space_id, &pub_id);
         assert!(path.is_file());
         let head = store.read_space(&scope.space_id).await.unwrap().last_seq;
@@ -1273,6 +1316,10 @@ async fn seed_startup_retirement(config: &CanonicalConfig) -> (HistoryScope, Str
         .await
         .unwrap();
     assert_eq!(released, vec![digest]);
+    store
+        .seal_retirement_for_test(&scope, LeaseEpoch::new(1).unwrap(), digest)
+        .await
+        .unwrap();
     runtime.shutdown().await.unwrap();
     (scope, pub_id)
 }

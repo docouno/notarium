@@ -899,6 +899,7 @@ async fn postgres_projection_reads() {
 
 async fn check_seed_page_budget(store: &CanonicalStore) {
     use notarium_canonical::projection_read::ProjectionAliasCursor;
+    use notarium_core::document::{MAX_BATCH_METADATA_BYTES, MAX_NOTE_TITLE_BYTES};
 
     let projection = maintenance_ctx(ServicePurpose::Projection);
     let actor = sample_principal_id(41);
@@ -933,31 +934,34 @@ async fn check_seed_page_budget(store: &CanonicalStore) {
         true,
     ));
     let human = SpaceContext::new(auth, scope.clone(), projection.budget.clone()).unwrap();
-    // Use synthetic historical rows above the title limit for new documents.
-    // Two multibyte headings fit the cap by character count but exceed it
-    // in bytes. An oversized heading must advance alone, including at a cut
-    // that predates the moves.
-    let titles = [
-        "first".to_owned(),
-        "ж".repeat(1_100_000),
-        "я".repeat(1_100_000),
-        "x".repeat(4 * 1024 * 1024 + 1),
-        "last".to_owned(),
-    ];
-    let notes = titles
-        .iter()
-        .enumerate()
-        .map(|(i, title)| SyntheticNoteSpec {
-            note_id: sample_note_id(i as u8),
-            parent_folder: None,
-            slug: format!("old-{i}"),
-            title: title.clone(),
-            doc_class: DocClass::UserDoc,
-            lifecycle: Lifecycle::Active,
-            carrier: format!("# {title}\n"),
-            fields: BTreeMap::new(),
-        })
-        .collect();
+    // Exactly 64 full-length UTF-8 titles fit the 4 MiB alias page. The
+    // revision page also charges the rest of each encoded metadata record.
+    let suffix = "ж".repeat((MAX_NOTE_TITLE_BYTES - 2) / 2);
+    let title = |i: u8| format!("{i:02}{suffix}");
+    let note = |i: u8, title: String| SyntheticNoteSpec {
+        note_id: sample_note_id(i),
+        parent_folder: None,
+        slug: format!("old-{i:02}"),
+        carrier: format!("# {title}\n"),
+        title,
+        doc_class: DocClass::UserDoc,
+        lifecycle: Lifecycle::Active,
+        fields: BTreeMap::new(),
+    };
+    let rejected = store
+        .commit_synthetic_note_batch_for_test(
+            scope,
+            epoch,
+            &actor,
+            vec![note(0, format!("{}!", title(0)))],
+        )
+        .await;
+    assert_validation_err(&rejected, ValidationReason::InvalidRange);
+    assert_eq!(
+        store.read_space(&scope.space_id).await.unwrap().last_seq,
+        SpaceSeq::ZERO
+    );
+    let notes = (0..65).map(|i| note(i, title(i))).collect();
     let (batch, created) = store
         .commit_synthetic_note_batch_for_test(scope, epoch, &actor, notes)
         .await
@@ -987,8 +991,8 @@ async fn check_seed_page_budget(store: &CanonicalStore) {
             .await
             .unwrap();
     }
-    // A card retains the title and path at the requested cut, including
-    // repeated slots. The 4 MiB + 1 historical title fits once but not 32 times.
+    // Repeated slots retain the pre-move title and path. When titles alone
+    // fill the result budget, including the paths must exceed it.
     let cut = SnapshotCut {
         scope: scope.clone(),
         generation: ProjectionGeneration::new(1).unwrap(),
@@ -1006,11 +1010,15 @@ async fn check_seed_page_budget(store: &CanonicalStore) {
     assert_eq!(cards.len(), 3);
     for (card, index) in cards.iter().zip([3, 0, 3]) {
         let card = card.as_ref().unwrap();
-        assert!(card.title == titles[index]);
-        assert_eq!(card.path, format!("old-{index}.md"));
+        assert!(card.title == title(index));
+        assert_eq!(card.path, format!("old-{index:02}.md"));
     }
     let oversized = store
-        .hydrate_cards(human, cut, vec![sample_note_id(3); 32])
+        .hydrate_cards(
+            human,
+            cut,
+            vec![sample_note_id(3); MAX_BATCH_METADATA_BYTES / MAX_NOTE_TITLE_BYTES],
+        )
         .await
         .map(|cards| cards.len());
     assert_validation_err(&oversized, ValidationReason::BudgetExceeded);
@@ -1019,7 +1027,7 @@ async fn check_seed_page_budget(store: &CanonicalStore) {
     let limit = PageLimit::new(200).unwrap();
     let mut notes_after = None;
     let mut aliases_after = None;
-    for range in [0..2, 2..3, 3..4, 4..5] {
+    for (note_range, alias_range) in [(0..63, 0..64), (63..65, 64..65)] {
         let notes = store
             .read_projection_notes_page(&projection, scope, batch.last_seq, notes_after, limit)
             .await
@@ -1028,27 +1036,29 @@ async fn check_seed_page_budget(store: &CanonicalStore) {
             .read_projection_aliases_page(&projection, scope, head, aliases_after, limit)
             .await
             .unwrap();
-        assert_eq!(notes.rows.len(), range.len());
-        assert_eq!(aliases.rows.len(), range.len());
-        for (index, i) in range.clone().enumerate() {
-            let note = &notes.rows[index].metadata;
-            assert_eq!(note.note_id, sample_note_id(i as u8));
-            assert_eq!(note.slug, format!("old-{i}"));
-            assert!(note.title == titles[i]);
-            let ProjectionAlias::Note(alias) = &aliases.rows[index] else {
+        assert_eq!(notes.rows.len(), note_range.len());
+        assert_eq!(aliases.rows.len(), alias_range.len());
+        for (row, i) in notes.rows.iter().zip(note_range.clone()) {
+            assert_eq!(row.metadata.note_id, sample_note_id(i));
+            assert_eq!(row.metadata.slug, format!("old-{i:02}"));
+            assert!(row.metadata.title == title(i));
+        }
+        for (row, i) in aliases.rows.iter().zip(alias_range.clone()) {
+            let ProjectionAlias::Note(alias) = row else {
                 panic!("expected a note alias");
             };
-            assert_eq!(alias.target_note_id, note.note_id);
-            assert!(alias.old_title_norm == titles[i]);
+            assert_eq!(alias.target_note_id, sample_note_id(i));
+            assert_eq!(alias.old_slug_fold, format!("old-{i:02}"));
+            assert!(alias.old_title_norm == title(i));
         }
         notes_after = notes.next;
         aliases_after = aliases.next;
-        if range.end < titles.len() {
-            assert_eq!(notes_after, Some(sample_note_id((range.end - 1) as u8)));
+        if note_range.end < 65 {
+            assert_eq!(notes_after, Some(sample_note_id(note_range.end - 1)));
             assert!(matches!(
                 &aliases_after,
                 Some(ProjectionAliasCursor::Note(cursor))
-                    if cursor.target_note_id == sample_note_id((range.end - 1) as u8)
+                    if cursor.target_note_id == sample_note_id(alias_range.end - 1)
             ));
         } else {
             assert!(notes_after.is_none());

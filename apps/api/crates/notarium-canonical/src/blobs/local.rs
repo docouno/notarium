@@ -22,10 +22,18 @@ use notarium_core::{
     ids::{ContentDigest, SpaceId},
 };
 
-use crate::{blobs::decode_zstd_verified, codec::internal_not_committed};
+use crate::{
+    blobs::{MAX_LOCAL_COMPRESSED_READ_BYTES, decode_zstd_verified},
+    codec::internal_not_committed,
+};
 
 pub(crate) enum LocalBlobReadOutcome {
     Bytes(Vec<u8>),
+    NotFound(String),
+}
+
+pub(super) enum LocalBlobOpenOutcome {
+    Opened(cap_std::fs::File, u64),
     NotFound(String),
 }
 
@@ -101,7 +109,6 @@ impl DeferredLocalStaging {
     ) -> Result<Vec<PreparedLocalStagingEntry>, PortError> {
         let mut entries = Vec::with_capacity(items.len());
         for item in items {
-            let space_id_str = item.space_id.as_str().to_owned();
             let space_id = item.space_id;
             let publication_id = item.publication_id;
             let (item_dirs, temp_file) = item.local.stage_physical_file_deferred(
@@ -110,8 +117,6 @@ impl DeferredLocalStaging {
                 &item.compressed_frame,
             )?;
             entries.push(PreparedLocalStagingEntry {
-                space_id_str,
-                publication_id,
                 item_dirs,
                 temp_file,
             });
@@ -121,8 +126,6 @@ impl DeferredLocalStaging {
 }
 
 pub struct PreparedLocalStagingEntry {
-    pub space_id_str: String,
-    pub publication_id: String,
     pub item_dirs: PendingDirSyncs,
     pub temp_file: Option<DeferredLocalTempFile>,
 }
@@ -144,8 +147,14 @@ impl PinnedDir {
             dir: Dir::from_std_file(file.into_std()),
         })
     }
+    #[cfg(unix)]
     fn sync(&self) -> io::Result<()> {
         self.dir.try_clone()?.into_std_file().sync_all()
+    }
+
+    #[cfg(not(unix))]
+    fn sync(&self) -> io::Result<()> {
+        Ok(())
     }
 }
 
@@ -158,17 +167,20 @@ pub struct DeferredLocalTempFile {
     slot: Option<u32>,
     tmp_file: Option<cap_std::fs::File>,
     tmp_name: String,
-    space_id: String,
+    tmp_unlinked: bool,
+    #[cfg(test)]
+    pub(super) fail_staging_unlink: bool,
+    #[cfg(test)]
+    pub(super) fail_marker_sync: bool,
+    space_id: SpaceId,
     publication_id: String,
     file_name: String,
-    published: bool,
 }
 
 impl std::fmt::Debug for DeferredLocalTempFile {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DeferredLocalTempFile")
             .field("file_name", &self.file_name)
-            .field("published", &self.published)
             .finish()
     }
 }
@@ -184,50 +196,88 @@ impl DeferredLocalTempFile {
         Ok(())
     }
 
+    fn unlink_staging(&self) -> io::Result<()> {
+        #[cfg(test)]
+        if self.fail_staging_unlink {
+            return Err(io::Error::other("injected staging unlink failure"));
+        }
+        self.staging_dir.dir.remove_file(&self.tmp_name)
+    }
+
+    fn persist_marker(&self, mut marker: cap_std::fs::File) -> io::Result<()> {
+        if let Some(session_id) = self.open_session_id.as_deref() {
+            marker.write_all(session_id.as_bytes())?;
+        }
+        #[cfg(test)]
+        if self.fail_marker_sync {
+            return Err(io::Error::other("injected marker sync failure"));
+        }
+        // Startup can only reclaim an uncatalogued link with a durable owner.
+        marker.sync_all()?;
+        self.staging_dir.sync()
+    }
+
     /// Wave A2: records a positive crash-intent marker in `blobs/.staging` and
-    /// atomically renames the already-synced `.staging/*.tmp` file into `blobs/`.
-    /// Startup orphan GC only unlinks publications carrying an unresolved marker.
-    pub fn rename_into_place(mut self) -> Result<(), PortError> {
+    /// links the synced inode without clobbering an existing publication.
+    /// Only a new link belongs to this batch if it later rolls back.
+    pub fn publish_into_place(mut self) -> Result<(SpaceId, String), PortError> {
         if let Some(file) = self.tmp_file.take() {
             sync_blob_file(&file)?;
             drop(file);
         }
-        let inflight_name = inflight_marker_name(&self.space_id, &self.publication_id);
+        let inflight_name = inflight_marker_name(self.space_id.as_str(), &self.publication_id);
         let mut opts = cap_std::fs::OpenOptions::new();
         opts.write(true).create_new(true).follow(FollowSymlinks::No);
-        let mut marker = self
+        let marker = self
             .staging_dir
             .dir
             .open_with(&inflight_name, &opts)
             .map_err(|err| internal_not_committed("local_cas_inflight_create", err.to_string()))?;
-        if let Some(session_id) = self.open_session_id.as_deref()
-            && let Err(err) = marker.write_all(session_id.as_bytes())
-        {
-            drop(marker);
+        if let Err(err) = self.persist_marker(marker) {
             let _ = self.staging_dir.dir.remove_file(&inflight_name);
             return Err(internal_not_committed(
                 "local_cas_inflight_write",
                 err.to_string(),
             ));
         }
-        drop(marker);
         if let Err(err) =
             self.staging_dir
                 .dir
-                .rename(&self.tmp_name, &self.shard_dir.dir, &self.file_name)
+                .hard_link(&self.tmp_name, &self.shard_dir.dir, &self.file_name)
         {
             let _ = self.staging_dir.dir.remove_file(&inflight_name);
-            return Err(internal_not_committed("local_cas_rename", err.to_string()));
+            return Err(internal_not_committed("local_cas_publish", err.to_string()));
         }
-        self.published = true;
-        Ok(())
+        // Retirement knows only the final name. Never commit a second link
+        // in staging. Roll back our new link through its pinned directory,
+        // retaining the crash marker if cleanup cannot be confirmed.
+        if let Err(err) = self.unlink_staging() {
+            if self
+                .shard_dir
+                .dir
+                .remove_file(&self.file_name)
+                .and_then(|()| self.shard_dir.sync())
+                .is_ok()
+            {
+                let _ = self.staging_dir.dir.remove_file(&inflight_name);
+            }
+            return Err(internal_not_committed(
+                "local_cas_unlink_tmp",
+                err.to_string(),
+            ));
+        }
+        self.tmp_unlinked = true;
+        Ok((
+            self.space_id.clone(),
+            std::mem::take(&mut self.publication_id),
+        ))
     }
 }
 
 impl Drop for DeferredLocalTempFile {
     fn drop(&mut self) {
         self.tmp_file.take();
-        if !self.published
+        if !self.tmp_unlinked
             && let Ok(closed) = self.op_gate.try_read()
             && !*closed
         {
@@ -816,72 +866,6 @@ impl LocalBlobStore {
         Ok(Some(parsed))
     }
 
-    /// Verifies in O(1) extra memory that every `(space_id, pub_id)` exists as a
-    /// regular `.zst` publication file on disk without following symlinks.
-    pub fn verify_publications_on_disk(
-        &self,
-        pubs: &[(SpaceId, String)],
-    ) -> Result<bool, PortError> {
-        let blobs_dir = match self.open_dir("blobs", false) {
-            Ok(dir) => dir,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(pubs.is_empty()),
-            Err(err) => {
-                return Err(internal_not_committed(
-                    "local_cas_pairing_dir",
-                    err.to_string(),
-                ));
-            }
-        };
-        for (space_id, pub_id) in pubs {
-            if !safe_component(pub_id) {
-                return Ok(false);
-            }
-            let space_name = space_id.as_str();
-            let space_dir = match blobs_dir.dir.open_dir_nofollow(space_name) {
-                Ok(dir) => dir,
-                Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
-                Err(err) => {
-                    return Err(internal_not_committed(
-                        "local_cas_scan_open_space",
-                        format!("{space_name}: {err}"),
-                    ));
-                }
-            };
-            let shard_name = local_blob_shard(pub_id);
-            let shard_dir = match space_dir.open_dir_nofollow(&shard_name) {
-                Ok(dir) => dir,
-                Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
-                Err(err) => {
-                    return Err(internal_not_committed(
-                        "local_cas_scan_open_shard",
-                        format!("{space_name}/{shard_name}: {err}"),
-                    ));
-                }
-            };
-            let file_name = format!("{pub_id}.zst");
-            let meta = match shard_dir.symlink_metadata(&file_name) {
-                Ok(meta) => meta,
-                Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
-                Err(err) => {
-                    return Err(internal_not_committed(
-                        "local_cas_scan_file_stat",
-                        format!("{space_name}/{shard_name}/{file_name}: {err}"),
-                    ));
-                }
-            };
-            if meta.file_type().is_symlink() {
-                return Err(internal_not_committed(
-                    "local_cas_scan_symlink_rejected",
-                    format!("{space_name}/{shard_name}/{file_name}"),
-                ));
-            }
-            if !meta.is_file() {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    }
-
     pub fn write_pairing_identity(
         &self,
         pairing: &crate::schema::LocalCasPairingIdentity,
@@ -931,13 +915,13 @@ impl LocalBlobStore {
         let (pending, temp) =
             self.stage_physical_file_deferred(space_id, publication_id, compressed_frame)?;
         if let Some(temp) = temp {
-            temp.rename_into_place()?;
+            temp.publish_into_place()?;
         }
         Ok(pending)
     }
 
     /// Writes `compressed_frame` to a same-filesystem `.staging/` temp file so `WriteBatchActor`
-    /// can coalesce `fdatasync` + atomic `rename` across the entire batch before directory `fsync` and SQL `COMMIT`.
+    /// can coalesce file and directory syncs across a batch before SQL commit.
     pub fn stage_physical_file_deferred(
         &self,
         space_id: &SpaceId,
@@ -1041,10 +1025,14 @@ impl LocalBlobStore {
                 slot: Some(slot),
                 tmp_file: Some(tmp_file),
                 tmp_name,
-                space_id: space_id.as_str().to_owned(),
+                tmp_unlinked: false,
+                #[cfg(test)]
+                fail_staging_unlink: false,
+                #[cfg(test)]
+                fail_marker_sync: false,
+                space_id: space_id.clone(),
                 publication_id: publication_id.to_owned(),
                 file_name,
-                published: false,
             }),
         ))
     }
@@ -1077,19 +1065,31 @@ impl LocalBlobStore {
         expected_digest: ContentDigest,
         expected_raw_size: u64,
     ) -> Result<LocalBlobReadOutcome, PortError> {
-        match self.read_compressed_or_not_found(space_id, publication_id)? {
-            LocalBlobReadOutcome::Bytes(compressed) => Ok(LocalBlobReadOutcome::Bytes(
-                decode_zstd_verified(&compressed, None, expected_raw_size, expected_digest)?,
-            )),
-            LocalBlobReadOutcome::NotFound(detail) => Ok(LocalBlobReadOutcome::NotFound(detail)),
-        }
+        let (mut file, len) = match self.open_compressed(space_id, publication_id)? {
+            LocalBlobOpenOutcome::Opened(file, len) => (file, len),
+            LocalBlobOpenOutcome::NotFound(detail) => {
+                return Ok(LocalBlobReadOutcome::NotFound(detail));
+            }
+        };
+        let len = usize::try_from(len).map_err(|_| {
+            internal_not_committed("local_cas_read_too_large", "blob exceeds usize")
+        })?;
+        let mut compressed = vec![0u8; len];
+        file.read_exact(&mut compressed)
+            .map_err(|err| internal_not_committed("local_cas_read_bytes", err.to_string()))?;
+        Ok(LocalBlobReadOutcome::Bytes(decode_zstd_verified(
+            &compressed,
+            None,
+            expected_raw_size,
+            expected_digest,
+        )?))
     }
 
-    fn read_compressed_or_not_found(
+    pub(super) fn open_compressed(
         &self,
         space_id: &SpaceId,
         publication_id: &str,
-    ) -> Result<LocalBlobReadOutcome, PortError> {
+    ) -> Result<LocalBlobOpenOutcome, PortError> {
         validate_safe_component(space_id.as_str())?;
         validate_safe_component(publication_id)?;
         let shard = local_blob_shard(publication_id);
@@ -1099,7 +1099,7 @@ impl LocalBlobStore {
         let shard = match self.open_dir(&shard_rel, false) {
             Ok(dir) => dir,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                return Ok(LocalBlobReadOutcome::NotFound(format!("{shard_rel}: {e}")));
+                return Ok(LocalBlobOpenOutcome::NotFound(format!("{shard_rel}: {e}")));
             }
             Err(e) => {
                 return Err(internal_not_committed(
@@ -1115,7 +1115,7 @@ impl LocalBlobStore {
         &self,
         shard: &PinnedDir,
         name: &str,
-    ) -> Result<LocalBlobReadOutcome, PortError> {
+    ) -> Result<LocalBlobOpenOutcome, PortError> {
         let options = &mut OpenOptions::new();
         options.read(true).follow(FollowSymlinks::No).nonblock(true);
         // Reject non-regular files before open (in particular FIFOs), then verify
@@ -1123,7 +1123,7 @@ impl LocalBlobStore {
         let stat = match shard.dir.symlink_metadata(name) {
             Ok(meta) => meta,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                return Ok(LocalBlobReadOutcome::NotFound(e.to_string()));
+                return Ok(LocalBlobOpenOutcome::NotFound(e.to_string()));
             }
             Err(e) => {
                 return Err(internal_not_committed("local_cas_read_stat", e.to_string()));
@@ -1135,7 +1135,7 @@ impl LocalBlobStore {
                 name,
             ));
         }
-        let mut file = match match shard.dir.open_with(name, options) {
+        let file = match match shard.dir.open_with(name, options) {
             Err(e) if is_fd_exhausted_io_err(&e) => {
                 self.evict_some_cached_dirs(64);
                 shard.dir.open_with(name, options)
@@ -1144,7 +1144,7 @@ impl LocalBlobStore {
         } {
             Ok(f) => f,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                return Ok(LocalBlobReadOutcome::NotFound(e.to_string()));
+                return Ok(LocalBlobOpenOutcome::NotFound(e.to_string()));
             }
             Err(e) => {
                 return Err(internal_not_committed("local_cas_read_open", e.to_string()));
@@ -1159,9 +1159,6 @@ impl LocalBlobStore {
                 name,
             ));
         }
-        const MAX_LOCAL_COMPRESSED_READ_BYTES: u64 = crate::blobs::MAX_BLOB_DECODE_BYTES
-            + (crate::blobs::MAX_BLOB_DECODE_BYTES / 128)
-            + 1024;
         if meta.len() > MAX_LOCAL_COMPRESSED_READ_BYTES {
             return Err(internal_not_committed(
                 "local_cas_read_too_large",
@@ -1171,14 +1168,7 @@ impl LocalBlobStore {
                 ),
             ));
         }
-        let len = usize::try_from(meta.len()).map_err(|_| {
-            internal_not_committed("local_cas_read_too_large", "blob exceeds usize")
-        })?;
-        let mut compressed = vec![0u8; len];
-        file.read_exact(&mut compressed)
-            .map_err(|err| internal_not_committed("local_cas_read_bytes", err.to_string()))?;
-
-        Ok(LocalBlobReadOutcome::Bytes(compressed))
+        Ok(LocalBlobOpenOutcome::Opened(file, meta.len()))
     }
 
     /// Deletes `blobs/<space>/<aa>/<pub_id>.zst` and syncs the shard directory.

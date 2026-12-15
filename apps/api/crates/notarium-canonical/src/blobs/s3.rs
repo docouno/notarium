@@ -10,7 +10,7 @@ use notarium_core::{
     model::HistoryScope,
 };
 use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
-use quick_xml::{events::Event, reader::Reader};
+use quick_xml::{events::Event, name::QName, reader::Reader};
 use sha2::{Digest, Sha256};
 use time::{OffsetDateTime, macros::format_description};
 use url::Url;
@@ -86,6 +86,18 @@ pub struct S3RawResponse {
 }
 
 impl S3RawResponse {
+    /// Preserve retry advice before interpreting a response as stored state.
+    pub fn check_available(self) -> Result<Self, PortError> {
+        if matches!(self.status, 408 | 429 | 500..=599) {
+            return Err(unavailable_retryable(
+                "s3_request_failed",
+                format!("S3 request returned HTTP {}", self.status),
+                Duration::from_millis(50),
+            ));
+        }
+        Ok(self)
+    }
+
     fn into_object_bytes(self, physical_key: &str) -> Result<Bytes, PortError> {
         if self.status != 200 {
             return Err(unavailable_retryable(
@@ -103,12 +115,41 @@ impl S3RawResponse {
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty() && s != "null")
     }
+
+    /// True when the response carries any S3 versioning header (`x-amz-delete-marker: true`
+    /// or any non-empty `x-amz-version-id`, including `"null"` on a suspended bucket).
+    pub fn has_versioning_headers(&self) -> bool {
+        self.headers
+            .get("x-amz-delete-marker")
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
+            || self
+                .headers
+                .get("x-amz-version-id")
+                .is_some_and(|v| !v.trim().is_empty())
+    }
 }
 
 /// Abstract S3 HTTP transport allowing deterministic fault-injection wrappers in L2/L5 suites
 /// while executing real SigV4 requests against MinIO CE / S3 endpoints.
 pub trait S3Transport: Send + Sync + std::fmt::Debug {
     fn send<'a>(&'a self, req: S3RawRequest) -> BoxFuture<'a, Result<S3RawResponse, PortError>>;
+    /// The limit applies to successful payloads. Keep error statuses without
+    /// buffering an XML error document against a potentially tiny part budget.
+    fn send_bounded<'a>(
+        &'a self,
+        req: S3RawRequest,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<S3RawResponse, PortError>> {
+        Box::pin(async move {
+            let mut response = self.send(req).await?;
+            if !(200..300).contains(&response.status) {
+                response.body = Bytes::new();
+            } else if response.body.len() > limit {
+                return Err(DomainError::validation(ValidationReason::BudgetExceeded).into());
+            }
+            Ok(response)
+        })
+    }
 }
 
 /// Pure-Rust `reqwest` + `rustls` (`ring`) + AWS SigV4 S3 transport.
@@ -182,6 +223,14 @@ impl ReqwestS3Transport {
 
 impl S3Transport for ReqwestS3Transport {
     fn send<'a>(&'a self, req: S3RawRequest) -> BoxFuture<'a, Result<S3RawResponse, PortError>> {
+        self.send_bounded(req, usize::MAX)
+    }
+
+    fn send_bounded<'a>(
+        &'a self,
+        req: S3RawRequest,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<S3RawResponse, PortError>> {
         Box::pin(async move {
             forbid_multipart_and_copy(&req)?;
 
@@ -197,7 +246,17 @@ impl S3Transport for ReqwestS3Transport {
                 &req.query,
             )?;
 
-            let payload_hash = hex::encode(Sha256::digest(&req.body));
+            const ASYNC_SHA256_THRESHOLD_BYTES: usize = 64 * 1024;
+            let payload_hash = if req.body.len() > ASYNC_SHA256_THRESHOLD_BYTES {
+                let body = req.body.clone();
+                tokio::task::spawn_blocking(move || hex::encode(Sha256::digest(&body)))
+                    .await
+                    .map_err(|err| {
+                        internal_not_committed("s3_sha256_blocking_join", err.to_string())
+                    })?
+            } else {
+                hex::encode(Sha256::digest(&req.body))
+            };
             let content_length = req.body.len().to_string();
 
             let mut headers_map: BTreeMap<String, String> = BTreeMap::new();
@@ -239,7 +298,7 @@ impl S3Transport for ReqwestS3Transport {
                 rb = rb.body(req.body);
             }
 
-            let resp = rb.send().await.map_err(|err| {
+            let mut resp = rb.send().await.map_err(|err| {
                 unavailable_retryable(
                     "s3_http_send_failed",
                     err.to_string(),
@@ -266,16 +325,35 @@ impl S3Transport for ReqwestS3Transport {
                     .is_some_and(|(directory, _)| {
                         directory.rsplit('/').next() == Some(PROBE_DIRECTORY)
                     });
-            let body = if rejected_probe {
+            let read_error = |err: reqwest::Error| {
+                unavailable_retryable(
+                    "s3_http_read_body",
+                    err.to_string(),
+                    Duration::from_millis(50),
+                )
+            };
+            let body = if rejected_probe || (limit != usize::MAX && !resp.status().is_success()) {
                 Bytes::new()
+            } else if limit != usize::MAX {
+                let exceeded = || DomainError::validation(ValidationReason::BudgetExceeded);
+                let expected = resp.content_length().unwrap_or(limit as u64);
+                if expected > limit as u64 {
+                    return Err(exceeded().into());
+                }
+                // A compressed part can be just over 4 MiB. Growing the buffer
+                // geometrically can consume the whole 8 MiB export budget
+                // before decoding starts. Cap reservations for other callers.
+                let frame = zstd::zstd_safe::compress_bound(super::S3_MAX_RAW_CHUNK_BYTES);
+                let mut bytes = bytes::BytesMut::with_capacity((expected as usize).min(frame));
+                while let Some(chunk) = resp.chunk().await.map_err(read_error)? {
+                    if chunk.len() > limit.saturating_sub(bytes.len()) {
+                        return Err(exceeded().into());
+                    }
+                    bytes.extend_from_slice(&chunk);
+                }
+                bytes.freeze()
             } else {
-                resp.bytes().await.map_err(|err| {
-                    unavailable_retryable(
-                        "s3_http_read_body",
-                        err.to_string(),
-                        Duration::from_millis(50),
-                    )
-                })?
+                resp.bytes().await.map_err(read_error)?
             };
 
             Ok(S3RawResponse {
@@ -358,8 +436,32 @@ impl S3BlobStore {
         &self.normalized_prefix
     }
 
+    pub(crate) fn overlaps_namespace(&self, other: &Self) -> bool {
+        // Compare bucket names independently of endpoint aliases. An empty
+        // prefix covers the entire bucket, and prefixes end at a boundary.
+        self.config.bucket == other.config.bucket
+            && (self.normalized_prefix.starts_with(&other.normalized_prefix)
+                || other.normalized_prefix.starts_with(&self.normalized_prefix))
+    }
+
+    pub fn request_timeout(&self) -> std::time::Duration {
+        self.config.request_timeout
+    }
+
     pub fn bucket_mode(&self) -> S3BucketMode {
         self.bucket_mode
+    }
+
+    /// Classify transient storage failures before validating object contents.
+    pub async fn request_bounded(
+        &self,
+        request: S3RawRequest,
+        limit: usize,
+    ) -> Result<S3RawResponse, PortError> {
+        self.transport
+            .send_bounded(request, limit)
+            .await?
+            .check_available()
     }
 
     pub fn transport(&self) -> &Arc<dyn S3Transport> {
@@ -382,21 +484,27 @@ impl S3BlobStore {
         Ok(())
     }
 
-    async fn read_conformance_probe(&self, key: &str) -> Result<S3RawResponse, PortError> {
+    // A server can close the connection after rejecting a conditional PUT.
+    // Retry an interrupted origin GET once within its original deadline.
+    // An HTTP response is conclusive and the PUT is never repeated here.
+    async fn read_after_put(&self, key: &str, limit: usize) -> Result<S3RawResponse, PortError> {
         let read = || {
-            self.transport.send(S3RawRequest {
-                method: Method::GET,
-                key: Some(key.to_owned()),
-                query: Vec::new(),
-                headers: Vec::new(),
-                body: Bytes::new(),
-            })
+            self.transport.send_bounded(
+                S3RawRequest {
+                    method: Method::GET,
+                    key: Some(key.to_owned()),
+                    query: Vec::new(),
+                    headers: Vec::new(),
+                    body: Bytes::new(),
+                },
+                limit,
+            )
         };
         let started = tokio::time::Instant::now();
         let budget = self.config.request_timeout;
         let result = tokio::time::timeout(budget, read()).await.map_err(|_| {
             unavailable_retryable(
-                "s3_conformance_read_timeout",
+                "s3_origin_read_timeout",
                 "origin GET timed out",
                 Duration::from_millis(50),
             )
@@ -459,7 +567,7 @@ impl S3BlobStore {
             })
             .await?;
 
-        let get_back = self.read_conformance_probe(&probe_key).await;
+        let get_back = self.read_after_put(&probe_key, usize::MAX).await;
 
         // Best-effort cleanup of the dedicated conformance probe object (outside `spaces/*/cas-v1/`).
         let cleanup_query = match (self.bucket_mode, first_vid.as_deref()) {
@@ -521,11 +629,17 @@ impl S3BlobStore {
                     "application/octet-stream".to_owned(),
                 ),
             ],
-            body: Bytes::copy_from_slice(&part.compressed),
+            body: part.compressed.clone(),
         };
 
         match self.transport.send(put_req).await {
-            Ok(resp) if resp.status == 200 || resp.status == 201 => Ok(resp.version_id()),
+            Ok(resp) if resp.status == 200 || resp.status == 201 => {
+                if self.bucket_mode == S3BucketMode::Enabled && resp.version_id().is_none() {
+                    // Recover a stripped PUT header only from a verified, versioned origin read.
+                    return self.reconcile_registered_part(physical_key, part).await;
+                }
+                self.check_part_version(&resp)
+            }
             Ok(resp) if resp.status == 412 || resp.status == 409 => {
                 self.reconcile_registered_part(physical_key, part).await
             }
@@ -559,20 +673,24 @@ impl S3BlobStore {
         }
     }
 
+    fn check_part_version(&self, resp: &S3RawResponse) -> Result<Option<String>, PortError> {
+        if self.bucket_mode == S3BucketMode::NeverVersioned && resp.has_versioning_headers() {
+            return Err(DomainError::validation(ValidationReason::InvalidAuthority).into());
+        }
+        let version = resp.version_id();
+        if version.is_some() != (self.bucket_mode == S3BucketMode::Enabled) {
+            return Err(DomainError::validation(ValidationReason::InvalidAuthority).into());
+        }
+        Ok(version)
+    }
+
     async fn reconcile_registered_part(
         &self,
         physical_key: &str,
         part: &PreparedBlobPart,
     ) -> Result<Option<String>, PortError> {
         let resp = self
-            .transport
-            .send(S3RawRequest {
-                method: Method::GET,
-                key: Some(physical_key.to_owned()),
-                query: Vec::new(),
-                headers: Vec::new(),
-                body: Bytes::new(),
-            })
+            .read_after_put(physical_key, super::S3_MAX_COMPRESSED_PART_BYTES)
             .await?;
 
         if resp.status == 404 {
@@ -601,15 +719,18 @@ impl S3BlobStore {
             ));
         }
 
+        let version_id = self.check_part_version(&resp)?;
+
         // Full cryptographic verification: compressed length + bounded Zstd + raw length + BLAKE3.
-        let version_id = resp.version_id();
         const ASYNC_DECODE_THRESHOLD_BYTES: u64 = 64 * 1024;
         if part.raw_size > ASYNC_DECODE_THRESHOLD_BYTES {
+            let permit = crate::runtime::import_blocking_permit().await?;
             let body = resp.body;
             let expected_compressed = Some(part.compressed.len() as u64);
             let expected_raw = part.raw_size;
             let expected_digest = part.part_blake3;
             tokio::task::spawn_blocking(move || {
+                let _permit = permit;
                 decode_zstd_verified(&body, expected_compressed, expected_raw, expected_digest)
             })
             .await
@@ -706,13 +827,7 @@ impl S3BlobStore {
             let resp = crate::blobs::run_blob_io_with_deadline(
                 budget,
                 deadline,
-                self.transport.send(S3RawRequest {
-                    method: Method::GET,
-                    key: Some(part.physical_key.clone()),
-                    query: Vec::new(),
-                    headers: Vec::new(),
-                    body: Bytes::new(),
-                }),
+                self.get_object(&part.physical_key, None),
             )
             .await?;
 
@@ -838,12 +953,28 @@ impl S3BlobStore {
         target: &RetirementTargetRow,
         marker: &TerminalMarkerMeta,
     ) -> Result<(), PortError> {
-        self.ensure_valid_cas_key(&target.physical_key)?;
-        let marker_bytes = Bytes::from(marker.encode()?);
+        if !super::valid_publication(&target.publication_id)
+            || marker.space_id != scope.space_id.as_str()
+            || marker.publication_id != target.publication_id
+            || marker.part_index != target.part_index
+            || target.physical_key
+                != super::s3_part_key(
+                    self.application_prefix(),
+                    &scope.space_id,
+                    &target.publication_id,
+                    target.part_index,
+                )
+        {
+            return Err(internal_not_committed(
+                "s3_invalid_cas_key",
+                "retirement key or marker does not match the registered part",
+            ));
+        }
 
         // Re-verify Space epoch & zero backup holds before issuing S3 retirement I/O.
         let scope_pre = scope.clone();
         let private_upload = retirement_id == target.publication_id;
+        let reason = marker.reason;
         store
             .with_read_tx(|tx| {
                 Box::pin(async move {
@@ -855,32 +986,35 @@ impl S3BlobStore {
                         );
                     }
                     if !private_upload {
-                        ensure_no_backup_holds_tx(tx, &scope_pre.space_id).await?;
+                        ensure_no_backup_holds_tx(tx, &scope_pre.space_id, reason).await?;
                     }
                     Ok(())
                 })
             })
             .await?;
 
-        // Step 1: Write unconditional normal-object terminal marker (fences any future If-None-Match:* PUT).
-        let marker_version = self
-            .put_terminal_marker(&target.physical_key, marker_bytes.clone())
-            .await?;
-
         match self.bucket_mode {
             S3BucketMode::NeverVersioned => {
-                if marker_version.is_some() {
+                let marker_resp = self
+                    .put_terminal_marker(&target.physical_key, marker)
+                    .await?;
+                if marker_resp.has_versioning_headers() {
                     return Err(internal_not_committed(
                         "s3_bucket_mode_drift",
                         "versioned marker on a NeverVersioned bucket",
                     ));
                 }
-                // Verify origin GET returns the terminal marker (never data bytes or 404).
-                let head_bytes = self
-                    .get_object(&target.physical_key, None)
-                    .await?
-                    .into_object_bytes(&target.physical_key)?;
-                if !TerminalMarkerMeta::is_terminal_marker(&head_bytes) {
+                // Verify origin GET returns the unversioned terminal marker
+                // (never data bytes, 404, or versioned headers).
+                let head_resp = self.get_object(&target.physical_key, None).await?;
+                if head_resp.has_versioning_headers() {
+                    return Err(internal_not_committed(
+                        "s3_bucket_mode_drift",
+                        "versioned object header observed on a NeverVersioned bucket",
+                    ));
+                }
+                let head_bytes = head_resp.into_object_bytes(&target.physical_key)?;
+                if !marker.fences_same_part(&head_bytes)? {
                     return Err(unavailable_retryable(
                         "s3_marker_verify_failed",
                         "origin GET after marker overwrite did not return terminal marker",
@@ -910,29 +1044,34 @@ impl S3BlobStore {
                     .await
             }
             S3BucketMode::Enabled => {
-                // Step 2: List all versions of this exact physical key; ensure latest is a terminal marker.
-                let mut versions = self.list_exact_key_versions(&target.physical_key).await?;
-                let latest_is_marker = match versions.iter().find(|v| v.is_latest) {
-                    Some(latest) if !latest.is_delete_marker => {
-                        let body = self
-                            .get_object(&target.physical_key, Some(&latest.version_id))
-                            .await?
-                            .into_object_bytes(&target.physical_key)?;
-                        TerminalMarkerMeta::is_terminal_marker(&body)
-                    }
-                    _ => false,
+                // A failed DELETE or a lost marker PUT reply can leave the fence
+                // in place, even before its journal entry has committed.
+                let current = self.get_object(&target.physical_key, None).await?;
+                let needs_marker = if current.status == 404 {
+                    true
+                } else {
+                    let body = current.into_object_bytes(&target.physical_key)?;
+                    !marker.fences_same_part(&body)?
                 };
-
-                if !latest_is_marker {
-                    self.put_terminal_marker(&target.physical_key, marker_bytes)
+                if needs_marker {
+                    self.put_terminal_marker(&target.physical_key, marker)
                         .await?;
-                    versions = self.list_exact_key_versions(&target.physical_key).await?;
                 }
 
-                let mut data_vids: Vec<String> =
-                    target.data_version_ids.clone().unwrap_or_default();
-
+                // Identify the exact data versions and verify the fence before deletion.
+                let versions = self.list_exact_key_versions(&target.physical_key).await?;
+                let mut data_vids = Vec::new();
+                let mut fenced = false;
                 for entry in &versions {
+                    if entry.version_id.is_empty() || entry.version_id == "null" {
+                        return Err(internal_not_committed(
+                            "s3_bucket_mode_drift",
+                            format!(
+                                "null S3 versionId on Enabled bucket key '{}' indicates unsupported live versioning transition",
+                                target.physical_key
+                            ),
+                        ));
+                    }
                     if entry.is_delete_marker {
                         return Err(internal_not_committed(
                             "s3_unexpected_delete_marker",
@@ -957,11 +1096,26 @@ impl S3BlobStore {
                         continue;
                     }
                     let body = response.into_object_bytes(&target.physical_key)?;
-                    if !TerminalMarkerMeta::is_terminal_marker(&body)
-                        && !data_vids.contains(&entry.version_id)
-                    {
+                    if marker.fences_same_part(&body)? {
+                        fenced |= entry.is_latest;
+                    } else if !data_vids.contains(&entry.version_id) {
                         data_vids.push(entry.version_id.clone());
                     }
+                }
+                if !fenced {
+                    return Err(unavailable_retryable(
+                        "s3_marker_verify_failed",
+                        "expected a terminal marker at the latest S3 version",
+                        Duration::from_millis(50),
+                    ));
+                }
+                if let Some(recorded) = &target.data_version_ids
+                    && data_vids.iter().any(|id| !recorded.contains(id))
+                {
+                    return Err(internal_not_committed(
+                        "s3_retirement_plan_changed",
+                        "unregistered data version appeared after fencing",
+                    ));
                 }
 
                 // Step 3: Persist exact data versionIds durably before issuing any exact-version DELETE.
@@ -1011,11 +1165,20 @@ impl S3BlobStore {
                             format!("DeleteMarker found on '{}'", target.physical_key),
                         ));
                     }
+                    if entry.version_id.is_empty() || entry.version_id == "null" {
+                        return Err(internal_not_committed(
+                            "s3_bucket_mode_drift",
+                            format!(
+                                "null/unversioned object version found on '{}'; v1.0 bucket versioning mode is immutable",
+                                target.physical_key
+                            ),
+                        ));
+                    }
                     let body = self
                         .get_object(&target.physical_key, Some(&entry.version_id))
                         .await?
                         .into_object_bytes(&target.physical_key)?;
-                    if !TerminalMarkerMeta::is_terminal_marker(&body) {
+                    if !marker.fences_same_part(&body)? {
                         return Err(unavailable_retryable(
                             "s3_data_version_survived_delete",
                             format!(
@@ -1064,8 +1227,8 @@ impl S3BlobStore {
     async fn put_terminal_marker(
         &self,
         physical_key: &str,
-        marker_bytes: Bytes,
-    ) -> Result<Option<String>, PortError> {
+        marker: &TerminalMarkerMeta,
+    ) -> Result<S3RawResponse, PortError> {
         let resp = self
             .transport
             .send(S3RawRequest {
@@ -1076,7 +1239,7 @@ impl S3BlobStore {
                     "content-type".to_owned(),
                     "application/octet-stream".to_owned(),
                 )],
-                body: marker_bytes,
+                body: marker.encode()?.into(),
             })
             .await?;
 
@@ -1087,7 +1250,7 @@ impl S3BlobStore {
                 Duration::from_millis(50),
             ));
         }
-        Ok(resp.version_id())
+        Ok(resp)
     }
 
     async fn get_object(
@@ -1097,17 +1260,41 @@ impl S3BlobStore {
     ) -> Result<S3RawResponse, PortError> {
         let mut query = Vec::new();
         if let Some(vid) = version_id {
+            if vid.is_empty() || vid == "null" {
+                return Err(internal_not_committed(
+                    "s3_bucket_mode_drift",
+                    format!(
+                        "refusing S3 GetObject with null/empty versionId on '{physical_key}'; v1.0 bucket versioning mode is immutable"
+                    ),
+                ));
+            }
             query.push(("versionId".to_owned(), vid.to_owned()));
         }
-        self.transport
-            .send(S3RawRequest {
-                method: Method::GET,
-                key: Some(physical_key.to_owned()),
-                query,
-                headers: Vec::new(),
-                body: Bytes::new(),
-            })
-            .await
+        let resp = self
+            .request_bounded(
+                S3RawRequest {
+                    method: Method::GET,
+                    key: Some(physical_key.to_owned()),
+                    query,
+                    headers: Vec::new(),
+                    body: Bytes::new(),
+                },
+                super::S3_MAX_COMPRESSED_PART_BYTES,
+            )
+            .await?;
+        if let Some(expected_vid) = version_id
+            && resp.status == 200
+            && resp.version_id().as_deref() != Some(expected_vid)
+        {
+            return Err(internal_not_committed(
+                "s3_version_id_mismatch",
+                format!(
+                    "S3 GetObject for '{physical_key}' requested versionId '{expected_vid}' but observed {:?}",
+                    resp.headers.get("x-amz-version-id")
+                ),
+            ));
+        }
+        Ok(resp)
     }
 
     async fn delete_exact_version(
@@ -1115,10 +1302,10 @@ impl S3BlobStore {
         physical_key: &str,
         version_id: &str,
     ) -> Result<(), PortError> {
-        if version_id.is_empty() {
+        if version_id.is_empty() || version_id == "null" {
             return Err(internal_not_committed(
                 "s3_invalid_exact_version_delete",
-                "refusing S3 DeleteObject without an explicit versionId",
+                "refusing S3 DeleteObject without a real versionId",
             ));
         }
         let resp = self
@@ -1149,11 +1336,36 @@ impl S3BlobStore {
         &self,
         physical_key: &str,
     ) -> Result<Vec<S3ObjectVersionEntry>, PortError> {
+        const MAX_LIST_VERSIONS_PAGES: usize = 1_024;
+        const MAX_LIST_VERSIONS_ENTRIES: usize = 100_000;
+        self.list_exact_key_versions_bounded(
+            physical_key,
+            MAX_LIST_VERSIONS_PAGES,
+            MAX_LIST_VERSIONS_ENTRIES,
+        )
+        .await
+    }
+
+    async fn list_exact_key_versions_bounded(
+        &self,
+        physical_key: &str,
+        max_pages: usize,
+        max_entries: usize,
+    ) -> Result<Vec<S3ObjectVersionEntry>, PortError> {
+        const MAX_LIST_VERSIONS_XML_BYTES: usize = 4 * 1024 * 1024;
+
         let mut all = Vec::new();
         let mut key_marker: Option<String> = None;
         let mut version_id_marker: Option<String> = None;
+        let mut seen_cursors: std::collections::HashSet<(String, Option<String>)> =
+            std::collections::HashSet::new();
+        let mut pages = 0usize;
 
         loop {
+            if pages >= max_pages {
+                return Err(DomainError::validation(ValidationReason::BudgetExceeded).into());
+            }
+            pages += 1;
             let mut query = vec![
                 ("versions".to_owned(), String::new()),
                 ("prefix".to_owned(), physical_key.to_owned()),
@@ -1167,13 +1379,16 @@ impl S3BlobStore {
 
             let resp = self
                 .transport
-                .send(S3RawRequest {
-                    method: Method::GET,
-                    key: None,
-                    query,
-                    headers: Vec::new(),
-                    body: Bytes::new(),
-                })
+                .send_bounded(
+                    S3RawRequest {
+                        method: Method::GET,
+                        key: None,
+                        query,
+                        headers: Vec::new(),
+                        body: Bytes::new(),
+                    },
+                    MAX_LIST_VERSIONS_XML_BYTES,
+                )
                 .await?;
 
             if resp.status != 200 {
@@ -1184,23 +1399,30 @@ impl S3BlobStore {
                 ));
             }
 
-            let xml_str = std::str::from_utf8(&resp.body)
-                .map_err(|err| internal_not_committed("s3_list_versions_utf8", err.to_string()))?;
-            let page = parse_list_object_versions_xml(xml_str)?;
+            let page = parse_list_object_versions_xml(response_xml(&resp)?)?;
+            if page.prefix.as_deref() != Some(physical_key) {
+                return Err(invalid_s3_xml());
+            }
 
             for entry in page.entries {
+                if !entry.key.starts_with(physical_key) {
+                    return Err(invalid_s3_xml());
+                }
                 if entry.key == physical_key {
+                    if all.len() >= max_entries {
+                        return Err(
+                            DomainError::validation(ValidationReason::BudgetExceeded).into()
+                        );
+                    }
                     all.push(entry);
                 }
             }
 
             if page.is_truncated {
-                let next_km = page.next_key_marker.ok_or_else(|| {
-                    internal_not_committed(
-                        "s3_list_versions_missing_marker",
-                        "IsTruncated=true without NextKeyMarker",
-                    )
-                })?;
+                let next_km = page.next_key_marker.ok_or_else(invalid_s3_xml)?;
+                if !seen_cursors.insert((next_km.clone(), page.next_version_id_marker.clone())) {
+                    return Err(invalid_s3_xml());
+                }
                 key_marker = Some(next_km);
                 version_id_marker = page.next_version_id_marker;
             } else {
@@ -1281,6 +1503,23 @@ pub async fn admin_set_bucket_versioning(config: &S3Config, status: &str) -> Res
     Ok(())
 }
 
+/// Durable, non-secret identity used by the Cloud restore readiness gate.
+pub fn namespace_fingerprint(
+    config: &S3Config,
+) -> Result<notarium_core::ids::ContentDigest, PortError> {
+    let prefix = normalize_app_prefix(&config.application_prefix)?;
+    let identity = format!(
+        "{}\n{}\n{}\n{}",
+        config.endpoint,
+        config.region,
+        config.bucket,
+        prefix.trim_end_matches('/')
+    );
+    Ok(notarium_core::ids::ContentDigest::from_bytes(
+        *blake3::hash(identity.as_bytes()).as_bytes(),
+    ))
+}
+
 fn normalize_app_prefix(raw: &str) -> Result<String, PortError> {
     let trimmed = raw.trim_matches('/');
     if trimmed.is_empty() {
@@ -1308,11 +1547,9 @@ pub async fn resolve_bucket_mode(
 
     match resp.status {
         200 => {
-            let xml_str = std::str::from_utf8(&resp.body)
-                .map_err(|err| internal_not_committed("s3_versioning_xml_utf8", err.to_string()))?;
-            let status_opt = parse_bucket_versioning_xml(xml_str)?;
+            let status_opt = parse_bucket_versioning_xml(response_xml(&resp)?)?;
             match status_opt.as_deref() {
-                None | Some("") => match policy {
+                None => match policy {
                     S3BucketModePolicy::DetectFromBucket
                     | S3BucketModePolicy::ExplicitNeverVersioned => {
                         Ok(S3BucketMode::NeverVersioned)
@@ -1363,45 +1600,174 @@ pub async fn resolve_bucket_mode(
     }
 }
 
-fn parse_bucket_versioning_xml(xml: &str) -> Result<Option<String>, PortError> {
-    let mut reader = Reader::from_str(xml);
-    let mut in_status = false;
-    let mut status_val: Option<String> = None;
-
-    loop {
-        match reader.read_event() {
-            Ok(Event::Start(e)) => {
-                if local_tag_name(e.name().as_ref()) == b"Status" {
-                    in_status = true;
-                }
-            }
-            Ok(Event::End(e)) => {
-                if local_tag_name(e.name().as_ref()) == b"Status" {
-                    in_status = false;
-                }
-            }
-            Ok(Event::Text(e)) if in_status => {
-                let decoded = e
-                    .decode()
-                    .map_err(|err| internal_not_committed("s3_xml_decode", err.to_string()))?;
-                let unescaped = quick_xml::escape::unescape(&decoded)
-                    .map_err(|err| internal_not_committed("s3_xml_unescape", err.to_string()))?;
-                status_val = Some(unescaped.trim().to_owned());
-            }
-            Ok(Event::Eof) => break,
-            Ok(_) => {}
-            Err(err) => {
-                return Err(internal_not_committed(
-                    "s3_versioning_xml_parse",
-                    err.to_string(),
-                ));
-            }
+/// Verify the current keys and, in a versioned bucket, the full history
+/// before reserving a restore namespace. No conformance writes are allowed yet.
+pub async fn require_empty_prefix(
+    transport: &dyn S3Transport,
+    policy: S3BucketModePolicy,
+    prefix: &str,
+) -> Result<(), PortError> {
+    let list = |query| {
+        transport.send_bounded(
+            S3RawRequest {
+                method: Method::GET,
+                key: None,
+                query: vec![
+                    query,
+                    ("max-keys".into(), "1".into()),
+                    ("prefix".into(), prefix.to_owned()),
+                ],
+                headers: Vec::new(),
+                body: Bytes::new(),
+            },
+            64 * 1024,
+        )
+    };
+    let objects = list(("list-type".into(), "2".into()))
+        .await?
+        .check_available()?;
+    if objects.status != 200 || !empty_object_listing(response_xml(&objects)?, prefix)? {
+        return Err(DomainError::validation(ValidationReason::InvalidState).into());
+    }
+    if resolve_bucket_mode(transport, policy).await? == S3BucketMode::Enabled {
+        let versions = list(("versions".into(), String::new()))
+            .await?
+            .check_available()?;
+        if versions.status != 200 {
+            return Err(DomainError::validation(ValidationReason::InvalidState).into());
+        }
+        let page = parse_list_object_versions_xml(response_xml(&versions)?)?;
+        if page.prefix.as_deref() != Some(prefix) || page.is_truncated || !page.entries.is_empty() {
+            return Err(DomainError::validation(ValidationReason::InvalidState).into());
         }
     }
-    Ok(status_val)
+    Ok(())
+}
+
+// HTTP 200 can still carry an incomplete XML response. It proves neither
+// emptiness nor successful retirement and must leave the GC retry pending.
+fn invalid_s3_xml() -> PortError {
+    unavailable_retryable(
+        "s3_invalid_xml",
+        "invalid or incomplete S3 response",
+        Duration::from_millis(50),
+    )
+}
+
+fn response_xml(response: &S3RawResponse) -> Result<&str, PortError> {
+    std::str::from_utf8(&response.body).map_err(|_| invalid_s3_xml())
+}
+
+fn read_xml_fields(
+    reader: &mut Reader<&[u8]>,
+    mut visit: impl FnMut(&mut Reader<&[u8]>, QName<'_>) -> Result<(), PortError>,
+) -> Result<(), PortError> {
+    loop {
+        match reader.read_event().map_err(|_| invalid_s3_xml())? {
+            Event::Start(e) => visit(reader, e.name())?,
+            Event::End(_) => return Ok(()),
+            Event::Text(e) if e.iter().all(u8::is_ascii_whitespace) => {}
+            Event::Comment(_) | Event::PI(_) => {}
+            _ => return Err(invalid_s3_xml()),
+        }
+    }
+}
+
+fn read_s3_document(
+    xml: &str,
+    root: &[u8],
+    mut visit: impl FnMut(&mut Reader<&[u8]>, QName<'_>) -> Result<(), PortError>,
+) -> Result<(), PortError> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().expand_empty_elements = true;
+    let mut declared = false;
+    let mut complete = false;
+    loop {
+        match reader.read_event().map_err(|_| invalid_s3_xml())? {
+            Event::Decl(_) if !declared && !complete => declared = true,
+            Event::Start(e) if !complete && e.local_name().as_ref() == root => {
+                read_xml_fields(&mut reader, &mut visit)?;
+                complete = true;
+            }
+            Event::Text(e) if e.iter().all(u8::is_ascii_whitespace) => {}
+            Event::Comment(_) | Event::PI(_) => {}
+            Event::Eof if complete => return Ok(()),
+            _ => return Err(invalid_s3_xml()),
+        }
+    }
+}
+
+fn read_scalar(
+    reader: &mut Reader<&[u8]>,
+    tag: QName<'_>,
+    field: &mut Option<String>,
+) -> Result<(), PortError> {
+    // References split text events. Decode once, preserving spaces in keys and IDs.
+    let raw = reader.read_text(tag).map_err(|_| invalid_s3_xml())?;
+    if field.is_some() || raw.contains('<') {
+        return Err(invalid_s3_xml());
+    }
+    *field = Some(
+        quick_xml::escape::unescape(&raw)
+            .map_err(|_| invalid_s3_xml())?
+            .into_owned(),
+    );
+    Ok(())
+}
+
+fn parse_bool(field: Option<String>) -> Result<bool, PortError> {
+    field
+        .and_then(|s| s.trim().parse().ok())
+        .ok_or_else(invalid_s3_xml)
+}
+
+fn parse_bucket_versioning_xml(xml: &str) -> Result<Option<String>, PortError> {
+    let mut status = None;
+    let mut mfa_delete = None;
+    read_s3_document(xml, b"VersioningConfiguration", |reader, tag| {
+        let field = match tag.local_name().as_ref() {
+            b"Status" => &mut status,
+            b"MFADelete" | b"MfaDelete" => &mut mfa_delete,
+            _ => return Err(invalid_s3_xml()),
+        };
+        read_scalar(reader, tag, field)
+    })?;
+    if status.as_deref().is_some_and(|s| s.trim().is_empty()) {
+        return Err(invalid_s3_xml());
+    }
+    Ok(status.map(|s| s.trim().to_owned()))
+}
+
+fn empty_object_listing(xml: &str, prefix: &str) -> Result<bool, PortError> {
+    let mut listed = None;
+    let mut count = None;
+    let mut truncated = None;
+    let mut next = None;
+    read_s3_document(xml, b"ListBucketResult", |reader, tag| {
+        let mut ignored = None;
+        let field = match tag.local_name().as_ref() {
+            b"Prefix" => &mut listed,
+            b"KeyCount" => &mut count,
+            b"IsTruncated" => &mut truncated,
+            b"NextContinuationToken" => &mut next,
+            b"Contents" | b"CommonPrefixes" => {
+                return Err(DomainError::validation(ValidationReason::InvalidState).into());
+            }
+            b"Name" | b"MaxKeys" | b"Delimiter" | b"EncodingType" | b"StartAfter"
+            | b"ContinuationToken" => &mut ignored,
+            _ => return Err(invalid_s3_xml()),
+        };
+        read_scalar(reader, tag, field)
+    })?;
+    let truncated = parse_bool(truncated)?;
+    Ok(listed.as_deref() == Some(prefix)
+        && count.as_deref() == Some("0")
+        && !truncated
+        && next.is_none_or(|s| s.is_empty()))
 }
 
 struct ParsedVersionsPage {
+    prefix: Option<String>,
     is_truncated: bool,
     next_key_marker: Option<String>,
     next_version_id_marker: Option<String>,
@@ -1409,116 +1775,63 @@ struct ParsedVersionsPage {
 }
 
 fn parse_list_object_versions_xml(xml: &str) -> Result<ParsedVersionsPage, PortError> {
-    let mut reader = Reader::from_str(xml);
-    let mut stack: Vec<Vec<u8>> = Vec::new();
-
-    let mut is_truncated = false;
+    let mut prefix = None;
+    let mut is_truncated = None;
     let mut next_key_marker = None;
     let mut next_version_id_marker = None;
     let mut entries = Vec::new();
-
-    let mut cur_is_del_marker = false;
-    let mut cur_key: Option<String> = None;
-    let mut cur_vid: Option<String> = None;
-    let mut cur_latest = false;
-
-    loop {
-        match reader.read_event() {
-            Ok(Event::Start(e)) => {
-                let name = local_tag_name(e.name().as_ref()).to_vec();
-                if name == b"Version" {
-                    cur_is_del_marker = false;
-                    cur_key = None;
-                    cur_vid = None;
-                    cur_latest = false;
-                } else if name == b"DeleteMarker" {
-                    cur_is_del_marker = true;
-                    cur_key = None;
-                    cur_vid = None;
-                    cur_latest = false;
-                }
-                stack.push(name);
-            }
-            Ok(Event::End(e)) => {
-                let raw_name = e.name();
-                let name = local_tag_name(raw_name.as_ref());
-                if name == b"Version" || name == b"DeleteMarker" {
-                    let key = cur_key.take().ok_or_else(|| {
-                        internal_not_committed("s3_versions_xml_missing_key", "entry missing Key")
-                    })?;
-                    let version_id = cur_vid.take().filter(|v| !v.is_empty()).ok_or_else(|| {
-                        internal_not_committed(
-                            "s3_versions_xml_missing_id",
-                            "entry missing VersionId",
-                        )
-                    })?;
-                    entries.push(S3ObjectVersionEntry {
-                        key,
-                        version_id,
-                        is_latest: cur_latest,
-                        is_delete_marker: cur_is_del_marker,
-                    });
-                }
-                stack.pop();
-            }
-            Ok(Event::Text(e)) => {
-                let decoded = e
-                    .decode()
-                    .map_err(|err| internal_not_committed("s3_versions_decode", err.to_string()))?;
-                let val = quick_xml::escape::unescape(&decoded)
-                    .map_err(|err| internal_not_committed("s3_versions_unescape", err.to_string()))?
-                    .into_owned();
-                let len = stack.len();
-                if len >= 2 {
-                    let parent = stack[len - 2].as_slice();
-                    let leaf = stack[len - 1].as_slice();
-                    if parent == b"ListVersionsResult" {
-                        match leaf {
-                            b"IsTruncated" => {
-                                is_truncated = val.trim().eq_ignore_ascii_case("true");
-                            }
-                            b"NextKeyMarker" if !val.is_empty() => {
-                                next_key_marker = Some(val);
-                            }
-                            b"NextVersionIdMarker" if !val.is_empty() => {
-                                next_version_id_marker = Some(val);
-                            }
-                            _ => {}
+    read_s3_document(xml, b"ListVersionsResult", |reader, tag| {
+        let mut ignored = None;
+        let field = match tag.local_name().as_ref() {
+            b"Version" | b"DeleteMarker" => {
+                let mut key = None;
+                let mut version_id = None;
+                let mut latest = None;
+                read_xml_fields(reader, |reader, tag| {
+                    let field = match tag.local_name().as_ref() {
+                        b"Key" => &mut key,
+                        b"VersionId" => &mut version_id,
+                        b"IsLatest" => &mut latest,
+                        _ => {
+                            reader.read_to_end(tag).map_err(|_| invalid_s3_xml())?;
+                            return Ok(());
                         }
-                    } else if parent == b"Version" || parent == b"DeleteMarker" {
-                        match leaf {
-                            b"Key" => cur_key = Some(val),
-                            b"VersionId" => cur_vid = Some(val.trim().to_owned()),
-                            b"IsLatest" => cur_latest = val.trim().eq_ignore_ascii_case("true"),
-                            _ => {}
-                        }
-                    }
-                }
+                    };
+                    read_scalar(reader, tag, field)
+                })?;
+                entries.push(S3ObjectVersionEntry {
+                    key: key.filter(|s| !s.is_empty()).ok_or_else(invalid_s3_xml)?,
+                    version_id: version_id
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(invalid_s3_xml)?,
+                    is_latest: parse_bool(latest)?,
+                    is_delete_marker: tag.local_name().as_ref() == b"DeleteMarker",
+                });
+                return Ok(());
             }
-            Ok(Event::Eof) => break,
-            Ok(_) => {}
-            Err(err) => {
-                return Err(internal_not_committed(
-                    "s3_versions_xml_parse",
-                    err.to_string(),
-                ));
-            }
-        }
+            b"Prefix" => &mut prefix,
+            b"IsTruncated" => &mut is_truncated,
+            b"NextKeyMarker" => &mut next_key_marker,
+            b"NextVersionIdMarker" => &mut next_version_id_marker,
+            b"Name" | b"MaxKeys" | b"Delimiter" | b"EncodingType" | b"KeyMarker"
+            | b"VersionIdMarker" => &mut ignored,
+            _ => return Err(invalid_s3_xml()),
+        };
+        read_scalar(reader, tag, field)
+    })?;
+    let is_truncated = parse_bool(is_truncated)?;
+    let next_key_marker = next_key_marker.filter(|s| !s.is_empty());
+    let next_version_id_marker = next_version_id_marker.filter(|s| !s.is_empty());
+    if !is_truncated && (next_key_marker.is_some() || next_version_id_marker.is_some()) {
+        return Err(invalid_s3_xml());
     }
-
     Ok(ParsedVersionsPage {
+        prefix,
         is_truncated,
         next_key_marker,
         next_version_id_marker,
         entries,
     })
-}
-
-fn local_tag_name(qname: &[u8]) -> &[u8] {
-    match qname.iter().rposition(|b| *b == b':') {
-        Some(pos) => &qname[pos + 1..],
-        None => qname,
-    }
 }
 
 fn format_amz_date(now: OffsetDateTime) -> Result<String, PortError> {
@@ -1681,6 +1994,187 @@ fn hmac_sha256(key: &[u8], data: &[u8]) -> Result<[u8; 32], PortError> {
 mod tests {
     use super::*;
 
+    fn http_store(listener: &tokio::net::TcpListener, budget_ms: u64) -> S3BlobStore {
+        let config = S3Config {
+            endpoint: format!("http://{}", listener.local_addr().unwrap()),
+            region: "test-region".into(),
+            bucket: "probe-test".into(),
+            application_prefix: "app".into(),
+            addressing: S3AddressingStyle::PathStyle,
+            credentials: S3Credentials {
+                access_key_id: "test-key".into(),
+                secret_access_key: "test-secret".into(),
+                session_token: None,
+            },
+            custom_ca_pem: None,
+            unix_socket: None,
+            bucket_mode_policy: S3BucketModePolicy::DetectFromBucket,
+            request_timeout: Duration::from_millis(budget_ms),
+        };
+        let transport = Arc::new(ReqwestS3Transport::new(&config).unwrap());
+        S3BlobStore {
+            config,
+            normalized_prefix: "app/".into(),
+            bucket_mode: S3BucketMode::NeverVersioned,
+            transport,
+        }
+    }
+
+    #[tokio::test]
+    async fn import_reconciliation_uses_a_slot_only_after_the_origin_get() {
+        use crate::{
+            blobs::{BlobCodecTag, PreparedBlobSource},
+            runtime::IMPORT_BLOCKING,
+        };
+
+        #[derive(Debug)]
+        struct Origin(std::sync::Mutex<Option<Bytes>>);
+        impl S3Transport for Origin {
+            fn send<'a>(
+                &'a self,
+                req: S3RawRequest,
+            ) -> BoxFuture<'a, Result<S3RawResponse, PortError>> {
+                Box::pin(async move {
+                    let (status, body) = if req.method == Method::PUT {
+                        (412, Bytes::new())
+                    } else {
+                        assert_eq!(req.method, Method::GET);
+                        (200, self.0.lock().unwrap().take().unwrap())
+                    };
+                    Ok(S3RawResponse {
+                        status,
+                        body,
+                        headers: BTreeMap::new(),
+                    })
+                })
+            }
+        }
+
+        let blob = PreparedBlobSource::prepare(&vec![1; 64 * 1024 + 1], BlobCodecTag::S3ChunkedV1)
+            .unwrap();
+        let part = &blob.s3_parts[0];
+        let origin = Arc::new(Origin(std::sync::Mutex::new(Some(Bytes::copy_from_slice(
+            &part.compressed,
+        )))));
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let mut store = http_store(&listener, 5_000);
+        store.transport = origin.clone();
+        let pool = Arc::new(tokio::sync::Semaphore::new(1));
+        let occupied = pool.try_acquire().unwrap();
+        let reconcile = IMPORT_BLOCKING.scope(
+            pool.clone(),
+            store.put_part_if_absent_or_reconcile("app/spaces/sp_1/cas-v1/pub_1/0", part),
+        );
+        tokio::pin!(reconcile);
+        assert!(futures_util::poll!(&mut reconcile).is_pending());
+        assert!(
+            origin.0.lock().unwrap().is_none(),
+            "GET must not wait for a slot"
+        );
+        drop(occupied);
+        assert!(
+            pool.try_acquire().is_err(),
+            "decode must be queued for the slot"
+        );
+        assert_eq!(reconcile.await.unwrap(), None);
+        assert_eq!(pool.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn bounded_part_get_retains_only_the_requested_frame() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let size = crate::blobs::S3_MAX_RAW_CHUNK_BYTES + 1;
+        for with_length in [true, false] {
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .unwrap();
+            let store = http_store(&listener, 5_000);
+            let serve = async {
+                let mut socket = BufReader::new(listener.accept().await.unwrap().0);
+                let mut line = String::new();
+                while socket.read_line(&mut line).await.unwrap() > 0 && line != "\r\n" {
+                    line.clear();
+                }
+                let mut header = "HTTP/1.1 200 OK\r\nConnection: close\r\n".to_owned();
+                if with_length {
+                    header.push_str(&format!("Content-Length: {size}\r\n"));
+                }
+                header.push_str("\r\n");
+                socket.get_mut().write_all(header.as_bytes()).await.unwrap();
+                let chunk = [1; 16 * 1024];
+                for pos in (0..size).step_by(chunk.len()) {
+                    socket
+                        .get_mut()
+                        .write_all(&chunk[..(size - pos).min(chunk.len())])
+                        .await
+                        .unwrap();
+                }
+            };
+            let request = S3RawRequest {
+                method: Method::GET,
+                key: Some("app/spaces/sp_1/cas-v1/pub_1/0".into()),
+                query: Vec::new(),
+                headers: Vec::new(),
+                body: Bytes::new(),
+            };
+            let ((), response) = tokio::time::timeout(Duration::from_secs(8), async {
+                tokio::join!(serve, store.request_bounded(request, size))
+            })
+            .await
+            .unwrap();
+            let body = response.unwrap().body;
+            assert_eq!(body.len(), size);
+            let allocation = body.try_into_mut().unwrap();
+            assert_eq!(allocation.capacity(), size);
+        }
+    }
+
+    #[tokio::test]
+    async fn bounded_part_get_classifies_status_before_payload_size() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        for status in [503, 429, 404, 200] {
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .unwrap();
+            let store = http_store(&listener, 2_000);
+            let request = S3RawRequest {
+                method: Method::GET,
+                key: Some("app/spaces/sp_1/cas-v1/pub_1/0".into()),
+                query: Vec::new(),
+                headers: Vec::new(),
+                body: Bytes::new(),
+            };
+            let serve = async {
+                let mut socket = BufReader::new(listener.accept().await.unwrap().0);
+                let mut line = String::new();
+                while socket.read_line(&mut line).await.unwrap() > 0 && line != "\r\n" {
+                    line.clear();
+                }
+                let reply = format!("HTTP/1.1 {status} status\r\nContent-Length: 5\r\n\r\nlarge");
+                socket.get_mut().write_all(reply.as_bytes()).await.unwrap();
+            };
+            let ((), result) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(serve, store.request_bounded(request, 1))
+            })
+            .await
+            .expect("bounded GET should finish");
+            match status {
+                200 => assert_eq!(
+                    result.unwrap_err(),
+                    PortError::Domain(DomainError::validation(ValidationReason::BudgetExceeded))
+                ),
+                404 => assert_eq!(result.unwrap().status, 404),
+                _ => assert!(
+                    matches!(result, Err(PortError::Unavailable(f)) if matches!(f.retry(), RetryAdvice::After(_)))
+                ),
+            }
+        }
+    }
+
     #[tokio::test]
     async fn conformance_probe_retries_only_incomplete_reads_within_budget() {
         use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -1705,29 +2199,7 @@ mod tests {
             let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
                 .await
                 .unwrap();
-            let config = S3Config {
-                endpoint: format!("http://{}", listener.local_addr().unwrap()),
-                region: "test-region".into(),
-                bucket: "probe-test".into(),
-                application_prefix: "app".into(),
-                addressing: S3AddressingStyle::PathStyle,
-                credentials: S3Credentials {
-                    access_key_id: "test-key".into(),
-                    secret_access_key: "test-secret".into(),
-                    session_token: None,
-                },
-                custom_ca_pem: None,
-                unix_socket: None,
-                bucket_mode_policy: S3BucketModePolicy::DetectFromBucket,
-                request_timeout: Duration::from_millis(budget_ms),
-            };
-            let transport = Arc::new(ReqwestS3Transport::new(&config).unwrap());
-            let store = S3BlobStore {
-                config,
-                normalized_prefix: "app/".into(),
-                bucket_mode: S3BucketMode::NeverVersioned,
-                transport,
-            };
+            let store = http_store(&listener, budget_ms);
             let serve = async {
                 let mut operations = vec![
                     ("PUT", "200 OK\r\nContent-Length: 0\r\n\r\n"),
@@ -1857,31 +2329,94 @@ mod tests {
         let list_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
         <ListVersionsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
             <IsTruncated>true</IsTruncated>
-            <NextKeyMarker>spaces/sp_1/cas-v1/pub_1/0</NextKeyMarker>
-            <NextVersionIdMarker>v1</NextVersionIdMarker>
+            <NextKeyMarker> R&amp;D/spaces/sp_1/cas-v1/pub_1/0 </NextKeyMarker>
+            <NextVersionIdMarker>v &amp; 1</NextVersionIdMarker>
             <Version>
-                <Key>spaces/sp_1/cas-v1/pub_1/0</Key>
+                <Key> R&amp;D/spaces/sp_1/cas-v1/pub_1/0 </Key>
                 <VersionId>v2</VersionId>
                 <IsLatest>true</IsLatest>
+                <Owner><ID>unrelated</ID></Owner>
             </Version>
-            <Version>
-                <Key>spaces/sp_1/cas-v1/pub_1/0</Key>
-                <VersionId>v1</VersionId>
-                <IsLatest>false</IsLatest>
-            </Version>
+            <s:DeleteMarker xmlns:s="http://s3.amazonaws.com/doc/2006-03-01/">
+                <s:Key> R&#38;D/spaces/sp_1/cas-v1/pub_1/0 </s:Key>
+                <s:VersionId>v &#x26; 1</s:VersionId>
+                <s:IsLatest>false</s:IsLatest>
+            </s:DeleteMarker>
         </ListVersionsResult>"#;
         let parsed = parse_list_object_versions_xml(list_xml).unwrap();
         assert!(parsed.is_truncated);
-        assert_eq!(
-            parsed.next_key_marker.as_deref(),
-            Some("spaces/sp_1/cas-v1/pub_1/0")
-        );
-        assert_eq!(parsed.next_version_id_marker.as_deref(), Some("v1"));
+        let key = " R&D/spaces/sp_1/cas-v1/pub_1/0 ";
+        assert_eq!(parsed.next_key_marker.as_deref(), Some(key));
+        assert_eq!(parsed.next_version_id_marker.as_deref(), Some("v & 1"));
         assert_eq!(parsed.entries.len(), 2);
+        assert!(parsed.entries.iter().all(|entry| entry.key == key));
         assert!(parsed.entries[0].is_latest);
+        assert!(!parsed.entries[0].is_delete_marker);
         assert_eq!(parsed.entries[0].version_id, "v2");
         assert!(!parsed.entries[1].is_latest);
-        assert_eq!(parsed.entries[1].version_id, "v1");
+        assert!(parsed.entries[1].is_delete_marker);
+        assert_eq!(parsed.entries[1].version_id, "v & 1");
+    }
+
+    #[test]
+    fn mode_and_prefix_checks_require_complete_s3_documents() {
+        for invalid in [
+            "",
+            "<Error/>",
+            "<VersioningConfiguration>",
+            "<VersioningConfiguration><Status>Enabled</Status>",
+            "<VersioningConfiguration/><Status>Enabled</Status>",
+            "<VersioningConfiguration><Status/></VersioningConfiguration>",
+            "<VersioningConfiguration><Status>Suspended</Status><Status>Enabled</Status></VersioningConfiguration>",
+        ] {
+            assert!(
+                matches!(
+                    parse_bucket_versioning_xml(invalid),
+                    Err(PortError::Unavailable(_))
+                ),
+                "{invalid}"
+            );
+        }
+        let page = r#"<s:ListBucketResult xmlns:s="http://s3.amazonaws.com/doc/2006-03-01/">
+            <s:Prefix>R&amp;D/</s:Prefix><s:KeyCount>0</s:KeyCount>
+            <s:IsTruncated>false</s:IsTruncated>"#;
+        let empty = format!("{page}</s:ListBucketResult>");
+        assert!(empty_object_listing(&empty, "R&D/").unwrap());
+        assert!(!empty_object_listing(&empty, "other/").unwrap());
+        for invalid in [
+            page.to_owned(),
+            format!("{empty}<Error/>"),
+            format!("{page}<KeyCount>1</KeyCount></s:ListBucketResult>"),
+            format!("{page}<s:Contents><Key>R&amp;D/key</Key></s:Contents></s:ListBucketResult>"),
+            format!("{page}<CommonPrefixes/></s:ListBucketResult>"),
+        ] {
+            assert!(empty_object_listing(&invalid, "R&D/").is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn list_versions_requires_a_complete_page_even_when_no_versions_match() {
+        let empty = "<ListVersionsResult><IsTruncated>false</IsTruncated></ListVersionsResult>";
+        assert!(
+            parse_list_object_versions_xml(empty)
+                .unwrap()
+                .entries
+                .is_empty()
+        );
+        for invalid in [
+            "",
+            "<Error/>",
+            "<ListVersionsResult/>",
+            "<ListVersionsResult><IsTruncated>false</IsTruncated>",
+            "<ListVersionsResult><IsTruncated>false</IsTruncated><Version><Key>R&amp;D",
+            "<ListVersionsResult><IsTruncated>no</IsTruncated></ListVersionsResult>",
+            "<ListVersionsResult><IsTruncated>false</IsTruncated><Version/></ListVersionsResult>",
+        ] {
+            assert!(
+                matches!(parse_list_object_versions_xml(invalid), Err(PortError::Unavailable(f)) if matches!(f.retry(), RetryAdvice::After(_))),
+                "{invalid}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -1971,5 +2506,318 @@ mod tests {
             ),
             "unexpected error: {cap_err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn s3_cas_hardening_checks_version_headers_prefix_and_bounded_reads() {
+        #[derive(Debug)]
+        struct FixedReplyTransport {
+            replies: std::sync::Mutex<std::collections::VecDeque<S3RawResponse>>,
+            seen_limit: std::sync::atomic::AtomicUsize,
+        }
+
+        impl S3Transport for FixedReplyTransport {
+            fn send<'a>(
+                &'a self,
+                _req: S3RawRequest,
+            ) -> BoxFuture<'a, Result<S3RawResponse, PortError>> {
+                Box::pin(async { Ok(self.replies.lock().unwrap().pop_front().unwrap()) })
+            }
+
+            fn send_bounded<'a>(
+                &'a self,
+                req: S3RawRequest,
+                limit: usize,
+            ) -> BoxFuture<'a, Result<S3RawResponse, PortError>> {
+                self.seen_limit
+                    .store(limit, std::sync::atomic::Ordering::Release);
+                Box::pin(async move {
+                    let response = self.send(req).await?;
+                    if (200..300).contains(&response.status) && response.body.len() > limit {
+                        return Err(
+                            DomainError::validation(ValidationReason::BudgetExceeded).into()
+                        );
+                    }
+                    Ok(response)
+                })
+            }
+        }
+
+        let make_store_with = |bucket_mode: S3BucketMode, replies: Vec<S3RawResponse>| {
+            let transport = Arc::new(FixedReplyTransport {
+                replies: std::sync::Mutex::new(replies.into()),
+                seen_limit: std::sync::atomic::AtomicUsize::new(0),
+            });
+            let store = S3BlobStore {
+                config: S3Config {
+                    endpoint: "http://127.0.0.1:9000".into(),
+                    region: "us-east-1".into(),
+                    bucket: "unit-test".into(),
+                    application_prefix: String::new(),
+                    addressing: S3AddressingStyle::PathStyle,
+                    credentials: S3Credentials {
+                        access_key_id: "k".into(),
+                        secret_access_key: "s".into(),
+                        session_token: None,
+                    },
+                    custom_ca_pem: None,
+                    unix_socket: None,
+                    bucket_mode_policy: S3BucketModePolicy::DetectFromBucket,
+                    request_timeout: Duration::from_secs(5),
+                },
+                normalized_prefix: String::new(),
+                bucket_mode,
+                transport: transport.clone(),
+            };
+            (store, transport)
+        };
+        let make_store = |reply: S3RawResponse| make_store_with(S3BucketMode::Enabled, vec![reply]);
+
+        // 1. `has_versioning_headers` catches `"null"`, real version IDs, and delete markers.
+        let mut null_headers = BTreeMap::new();
+        null_headers.insert("x-amz-version-id".to_owned(), "null".to_owned());
+        assert!(
+            S3RawResponse {
+                status: 200,
+                headers: null_headers,
+                body: Bytes::new(),
+            }
+            .has_versioning_headers()
+        );
+        let mut dm_headers = BTreeMap::new();
+        dm_headers.insert("x-amz-delete-marker".to_owned(), "true".to_owned());
+        assert!(
+            S3RawResponse {
+                status: 204,
+                headers: dm_headers,
+                body: Bytes::new(),
+            }
+            .has_versioning_headers()
+        );
+        assert!(
+            !S3RawResponse {
+                status: 200,
+                headers: BTreeMap::new(),
+                body: Bytes::new(),
+            }
+            .has_versioning_headers()
+        );
+
+        // 2. Version-specific `get_object` rejects missing or mismatched `x-amz-version-id`.
+        let mut wrong_vid = BTreeMap::new();
+        wrong_vid.insert("x-amz-version-id".to_owned(), "marker-v2".to_owned());
+        for headers in [wrong_vid, BTreeMap::new()] {
+            let (store, _) = make_store(S3RawResponse {
+                status: 200,
+                headers,
+                body: Bytes::from_static(b"payload"),
+            });
+            let err = store
+                .get_object("spaces/sp_1/cas-v1/pub_1/0", Some("data-v1"))
+                .await
+                .unwrap_err();
+            assert!(matches!(err, PortError::Internal(_)), "got {err:?}");
+        }
+
+        // 3. `list_exact_key_versions` rejects mismatched/missing `<Prefix>`,
+        //    entries outside the requested prefix, and cyclic continuation cursors (`A -> B -> A`).
+        for xml in [
+            "<ListVersionsResult><Prefix>other/key</Prefix><IsTruncated>false</IsTruncated></ListVersionsResult>",
+            "<ListVersionsResult><IsTruncated>false</IsTruncated></ListVersionsResult>",
+            "<ListVersionsResult><Prefix>spaces/sp_1/cas-v1/pub_1/0</Prefix><IsTruncated>false</IsTruncated><Version><Key>spaces/sp_1/cas-v1/other/0</Key><VersionId>v1</VersionId><IsLatest>true</IsLatest></Version></ListVersionsResult>",
+        ] {
+            let (store, _) = make_store(S3RawResponse {
+                status: 200,
+                headers: BTreeMap::new(),
+                body: Bytes::from(xml.as_bytes().to_vec()),
+            });
+            let err = store
+                .list_exact_key_versions("spaces/sp_1/cas-v1/pub_1/0")
+                .await
+                .unwrap_err();
+            assert!(matches!(err, PortError::Unavailable(_)), "got {err:?}");
+        }
+        let (store, _) = make_store_with(
+            S3BucketMode::Enabled,
+            vec![
+                S3RawResponse {
+                    status: 200,
+                    headers: BTreeMap::new(),
+                    body: Bytes::from_static(
+                        b"<ListVersionsResult><Prefix>spaces/sp_1/cas-v1/pub_1/0</Prefix><IsTruncated>true</IsTruncated><NextKeyMarker>kA</NextKeyMarker><NextVersionIdMarker>vA</NextVersionIdMarker></ListVersionsResult>",
+                    ),
+                },
+                S3RawResponse {
+                    status: 200,
+                    headers: BTreeMap::new(),
+                    body: Bytes::from_static(
+                        b"<ListVersionsResult><Prefix>spaces/sp_1/cas-v1/pub_1/0</Prefix><IsTruncated>true</IsTruncated><NextKeyMarker>kB</NextKeyMarker><NextVersionIdMarker>vB</NextVersionIdMarker></ListVersionsResult>",
+                    ),
+                },
+                S3RawResponse {
+                    status: 200,
+                    headers: BTreeMap::new(),
+                    body: Bytes::from_static(
+                        b"<ListVersionsResult><Prefix>spaces/sp_1/cas-v1/pub_1/0</Prefix><IsTruncated>true</IsTruncated><NextKeyMarker>kA</NextKeyMarker><NextVersionIdMarker>vA</NextVersionIdMarker></ListVersionsResult>",
+                    ),
+                },
+            ],
+        );
+        let err = store
+            .list_exact_key_versions("spaces/sp_1/cas-v1/pub_1/0")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, PortError::Unavailable(_)), "got {err:?}");
+        // Oversized XML page is bounded via `send_bounded` (4 MiB).
+        let (store, transport) = make_store(S3RawResponse {
+            status: 200,
+            headers: BTreeMap::new(),
+            body: Bytes::from(vec![b' '; 4 * 1024 * 1024 + 1]),
+        });
+        let err = store
+            .list_exact_key_versions("spaces/sp_1/cas-v1/pub_1/0")
+            .await
+            .unwrap_err();
+        assert_eq!(
+            transport
+                .seen_limit
+                .load(std::sync::atomic::Ordering::Acquire),
+            4 * 1024 * 1024
+        );
+        assert!(matches!(
+            err,
+            PortError::Domain(DomainError::ValidationFailed { diagnostic })
+                if diagnostic.reason == ValidationReason::BudgetExceeded
+        ));
+        // Page and entry caps permit exact limits and fail closed with `BudgetExceeded` at limit + 1.
+        let page_ok_xml = |truncated: bool, marker: &str, vid: &str| {
+            let next = if truncated {
+                format!("<NextKeyMarker>{marker}</NextKeyMarker>")
+            } else {
+                String::new()
+            };
+            S3RawResponse {
+                status: 200,
+                headers: BTreeMap::new(),
+                body: Bytes::from(format!(
+                    "<ListVersionsResult><Prefix>spaces/sp_1/cas-v1/pub_1/0</Prefix><IsTruncated>{truncated}</IsTruncated>{next}<Version><Key>spaces/sp_1/cas-v1/pub_1/0</Key><VersionId>{vid}</VersionId><IsLatest>true</IsLatest></Version></ListVersionsResult>"
+                )),
+            }
+        };
+        let (store, _) = make_store_with(
+            S3BucketMode::Enabled,
+            vec![page_ok_xml(true, "m1", "v1"), page_ok_xml(false, "", "v2")],
+        );
+        let exact = store
+            .list_exact_key_versions_bounded("spaces/sp_1/cas-v1/pub_1/0", 2, 2)
+            .await
+            .unwrap();
+        assert_eq!(exact.len(), 2);
+        let (store, _) = make_store_with(
+            S3BucketMode::Enabled,
+            vec![page_ok_xml(true, "m1", "v1"), page_ok_xml(true, "m2", "v2")],
+        );
+        let page_err = store
+            .list_exact_key_versions_bounded("spaces/sp_1/cas-v1/pub_1/0", 2, 10)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            page_err,
+            PortError::Domain(DomainError::ValidationFailed { diagnostic })
+                if diagnostic.reason == ValidationReason::BudgetExceeded
+        ));
+        let (store, _) = make_store_with(
+            S3BucketMode::Enabled,
+            vec![page_ok_xml(true, "m1", "v1"), page_ok_xml(false, "", "v2")],
+        );
+        let entry_err = store
+            .list_exact_key_versions_bounded("spaces/sp_1/cas-v1/pub_1/0", 10, 1)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            entry_err,
+            PortError::Domain(DomainError::ValidationFailed { diagnostic })
+                if diagnostic.reason == ValidationReason::BudgetExceeded
+        ));
+
+        // 3b. NeverVersioned PUT and reconciliation GET reject `x-amz-version-id: null`.
+        let prepared = crate::blobs::PreparedBlobSource::prepare(
+            b"unversioned-put",
+            crate::blobs::BlobCodecTag::S3ChunkedV1,
+        )
+        .unwrap();
+        let part_payload = &prepared.s3_parts[0];
+        let mut null_vid = BTreeMap::new();
+        null_vid.insert("x-amz-version-id".to_owned(), "null".to_owned());
+        let (store, _) = make_store_with(
+            S3BucketMode::NeverVersioned,
+            vec![S3RawResponse {
+                status: 200,
+                headers: null_vid.clone(),
+                body: Bytes::new(),
+            }],
+        );
+        let err = store
+            .put_part_if_absent_or_reconcile("spaces/sp_1/cas-v1/pub_1/0", part_payload)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            PortError::Domain(DomainError::ValidationFailed { diagnostic })
+                if diagnostic.reason == ValidationReason::InvalidAuthority
+        ));
+        let (store, _) = make_store_with(
+            S3BucketMode::NeverVersioned,
+            vec![
+                S3RawResponse {
+                    status: 412,
+                    headers: BTreeMap::new(),
+                    body: Bytes::new(),
+                },
+                S3RawResponse {
+                    status: 200,
+                    headers: null_vid,
+                    body: part_payload.compressed.clone(),
+                },
+            ],
+        );
+        let err = store
+            .put_part_if_absent_or_reconcile("spaces/sp_1/cas-v1/pub_1/0", part_payload)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            PortError::Domain(DomainError::ValidationFailed { diagnostic })
+                if diagnostic.reason == ValidationReason::InvalidAuthority
+        ));
+
+        // 4. `read_verified_chunked` uses `send_bounded` capped at `S3_MAX_COMPRESSED_PART_BYTES`.
+        let (store, transport) = make_store(S3RawResponse {
+            status: 200,
+            headers: BTreeMap::new(),
+            body: Bytes::from(vec![0u8; crate::blobs::S3_MAX_COMPRESSED_PART_BYTES + 1]),
+        });
+        let part = S3ManifestPart {
+            part_index: 0,
+            raw_size: 16,
+            compressed_size: 16,
+            part_blake3: ContentDigest::from_bytes([7; 32]),
+            physical_key: "spaces/sp_1/cas-v1/pub_1/0".into(),
+        };
+        let err = store
+            .read_verified_chunked(ContentDigest::from_bytes([8; 32]), 16, &[part])
+            .await
+            .unwrap_err();
+        assert_eq!(
+            transport
+                .seen_limit
+                .load(std::sync::atomic::Ordering::Acquire),
+            crate::blobs::S3_MAX_COMPRESSED_PART_BYTES
+        );
+        assert!(matches!(
+            err,
+            PortError::Domain(DomainError::ValidationFailed { diagnostic })
+                if diagnostic.reason == ValidationReason::BudgetExceeded
+        ));
     }
 }

@@ -1,5 +1,5 @@
 use super::*;
-use notarium_core::error::RetryAdvice;
+use notarium_core::error::{CommitEffect, OperationalFailure, RetryAdvice};
 use tokio::sync::{oneshot, watch};
 
 type Key = (HistoryScope, LeaseEpoch, String);
@@ -7,9 +7,12 @@ pub(crate) type Attempt = watch::Receiver<Option<Result<(), PortError>>>;
 pub(crate) type HandoffSender = oneshot::Sender<Vec<Attempt>>;
 
 #[derive(Default)]
-pub(crate) struct RetirementWorkers(std::sync::Mutex<HashMap<Key, Attempt>>);
+pub(crate) struct RetirementWorkers {
+    running: std::sync::Mutex<HashMap<Key, Attempt>>,
+    pub(super) retries: super::gc_retry::Dispatcher,
+}
 
-struct Work {
+pub(super) struct Work {
     store: crate::CanonicalStore,
     key: Key,
     outcome: watch::Sender<Option<Result<(), PortError>>>,
@@ -20,7 +23,7 @@ impl Drop for Work {
         self.store
             .inner
             .retirement_workers
-            .0
+            .running
             .lock()
             .expect("retirement workers")
             .remove(&self.key);
@@ -51,6 +54,23 @@ pub(crate) fn retry_after(error: &PortError) -> Option<Duration> {
     }
 }
 
+fn is_transient_not_committed(error: &PortError) -> bool {
+    matches!(
+        error,
+        PortError::DeadlineExceeded(failure) | PortError::Unavailable(failure)
+            if failure.effect() == CommitEffect::NotCommitted
+                && failure.retry() == RetryAdvice::Never
+    )
+}
+
+/// Retry delay for fixed-epoch background recovery loops. Shared SQL reads and
+/// writes report `RetryAdvice::Never` to external callers, whereas idempotent
+/// recovery scans over a fixed epoch can safely back off and retry transient
+/// non-committed failures.
+pub(crate) fn recovery_retry_after(error: &PortError) -> Option<Duration> {
+    retry_after(error).or_else(|| is_transient_not_committed(error).then_some(Duration::ZERO))
+}
+
 pub(crate) async fn outcome(attempt: &mut Attempt) -> Result<(), PortError> {
     attempt
         .wait_for(Option::is_some)
@@ -78,48 +98,92 @@ impl crate::CanonicalStore {
         epoch: LeaseEpoch,
         ids: Vec<String>,
     ) -> Vec<Attempt> {
+        self.schedule_retirements_with_slot(scope, epoch, ids, None)
+    }
+
+    pub(super) fn schedule_retirements_with_slot(
+        &self,
+        scope: &HistoryScope,
+        epoch: LeaseEpoch,
+        ids: Vec<String>,
+        sweep_slot: Option<tokio::sync::OwnedSemaphorePermit>,
+    ) -> Vec<Attempt> {
         let mut pending = Vec::new();
         let mut attempts = Vec::with_capacity(ids.len());
-        {
-            let mut running = self
-                .inner
-                .retirement_workers
-                .0
-                .lock()
-                .expect("retirement workers");
-            for id in ids {
-                let key = (scope.clone(), epoch, id);
-                if let Some(attempt) = running.get(&key) {
-                    attempts.push(attempt.clone());
-                    continue;
-                }
-                let (outcome, attempt) = watch::channel(None);
-                running.insert(key.clone(), attempt.clone());
-                attempts.push(attempt);
-                pending.push(Work {
-                    store: self.clone(),
-                    key,
-                    outcome,
-                });
-            }
+        for id in ids {
+            let (attempt, work) = self.reserve_retirement(scope, epoch, id);
+            attempts.push(attempt);
+            pending.extend(work);
         }
         if !pending.is_empty() {
             let shutdown = self.inner.backup_shutdown.clone();
             let is_s3 = matches!(self.inner.blobs, BlobBackendDriver::S3(_));
             let _ = crate::backup::spawn_cleanup_task_if_open(&self.inner, async move {
+                let run = async {
+                    if let Some(slot) = sweep_slot {
+                        for work in pending {
+                            if shutdown.is_cancelled() {
+                                return;
+                            }
+                            let store = work.store.clone();
+                            if work.sweep_attempt().await {
+                                store.wake_gc_retries();
+                            }
+                        }
+                        drop(slot);
+                    } else {
+                        run(pending, shutdown.clone()).await;
+                    }
+                };
                 if is_s3 {
                     let s = shutdown.clone();
                     tokio::select! {
                         biased;
                         () = s.cancelled() => {},
-                        () = run(pending, shutdown) => {},
+                        () = run => {},
                     }
                 } else {
-                    run(pending, shutdown).await;
+                    run.await;
                 }
             });
         }
         attempts
+    }
+
+    pub(super) fn reserve_retirement(
+        &self,
+        scope: &HistoryScope,
+        epoch: LeaseEpoch,
+        id: String,
+    ) -> (Attempt, Option<Work>) {
+        let mut running = self
+            .inner
+            .retirement_workers
+            .running
+            .lock()
+            .expect("retirement workers");
+        let key = (scope.clone(), epoch, id);
+        if let Some(attempt) = running.get(&key) {
+            return (attempt.clone(), None);
+        }
+        let (outcome, attempt) = watch::channel(None);
+        running.insert(key.clone(), attempt.clone());
+        (
+            attempt,
+            Some(Work {
+                store: self.clone(),
+                key,
+                outcome,
+            }),
+        )
+    }
+
+    #[cfg(feature = "test-support")]
+    pub async fn hold_sqlite_reader_for_test(&self) -> impl Drop {
+        let crate::runtime::SqlDriverState::Sqlite { read_pool, .. } = &self.inner.sql else {
+            panic!("expected SQLite");
+        };
+        read_pool.acquire().await.expect("reserve SQLite reader")
     }
 
     #[cfg(feature = "test-support")]
@@ -136,10 +200,90 @@ impl crate::CanonicalStore {
     pub fn active_retirement_workers_for_test(&self) -> usize {
         self.inner
             .retirement_workers
-            .0
+            .running
             .lock()
             .expect("retirement workers")
             .len()
+    }
+}
+
+impl Work {
+    async fn attempt(&self) -> Result<(), PortError> {
+        let (scope, epoch, id) = &self.key;
+        match self
+            .store
+            .drive_retirement_to_completion(scope, *epoch, id)
+            .await
+        {
+            Err(PortError::Domain(DomainError::ResourceNotFound)) => Ok(()),
+            // Shared SQL boundaries cannot promise replay of arbitrary
+            // commands. These workers have sealed targets and a durable ID.
+            Err(error) if is_transient_not_committed(&error) => {
+                let failure = match &error {
+                    PortError::DeadlineExceeded(failure) | PortError::Unavailable(failure) => {
+                        failure
+                    }
+                    _ => unreachable!(),
+                };
+                let retry = OperationalFailure::new(
+                    failure.diagnostic_ref(),
+                    failure.effect(),
+                    RetryAdvice::RetrySameCommand,
+                    true,
+                )
+                .expect("retirement retries use a durable ID");
+                Err(if matches!(error, PortError::DeadlineExceeded(_)) {
+                    PortError::DeadlineExceeded(retry)
+                } else {
+                    PortError::Unavailable(retry)
+                })
+            }
+            result => result,
+        }
+    }
+
+    pub(super) async fn retry_if_due(self) -> Result<Option<Duration>, PortError> {
+        // The first attempt may have postponed or finished this ID after the scan.
+        let (scope, _, id) = &self.key;
+        let wait = self.store.gc_retry_wait(&scope.space_id, id).await?;
+        if wait == Some(Duration::ZERO) {
+            return Ok(self
+                .sweep_attempt()
+                .await
+                .then_some(Duration::from_millis(250)));
+        }
+        let result = wait.map_or(Ok(()), |delay| {
+            Err(unavailable_retryable(
+                "gc_retry_delayed",
+                "retirement is waiting for its next attempt",
+                delay,
+            ))
+        });
+        let outcome = self.outcome.clone();
+        drop(self);
+        outcome.send_replace(Some(result));
+        Ok(wait)
+    }
+
+    pub(super) async fn sweep_attempt(self) -> bool {
+        let result = self.attempt().await;
+        let (scope, epoch, id) = &self.key;
+        let mut retry = false;
+        if let Err(error) = &result {
+            let delay = retry_after(error);
+            retry = delay.is_some();
+            if !retry {
+                tracing::warn!(?error, space = %scope.space_id.as_str(), retirement = id, "durable retirement stopped");
+            }
+            if let Err(update) = self.store.defer_gc_retry(scope, *epoch, id, delay).await {
+                tracing::warn!(?update, "could not update the GC retry schedule");
+                retry = true;
+            }
+        }
+        let outcome = self.outcome.clone();
+        drop(self);
+        outcome.send_replace(Some(result));
+        retry
     }
 }
 
@@ -152,15 +296,8 @@ async fn run(mut pending: Vec<Work>, shutdown: notarium_core::ports::Cancellatio
             if shutdown.is_cancelled() {
                 return;
             }
-            let (scope, epoch, id) = &work.key;
-            let result = match work
-                .store
-                .drive_retirement_to_completion(scope, *epoch, id)
-                .await
-            {
-                Err(PortError::Domain(DomainError::ResourceNotFound)) => Ok(()),
-                result => result,
-            };
+            let (scope, _, id) = &work.key;
+            let result = work.attempt().await;
             if shutdown.is_cancelled() {
                 return;
             }

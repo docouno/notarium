@@ -1,7 +1,8 @@
 # Architecture
 
 The only Cargo workspace root is `apps/api/Cargo.toml`. Its 14 explicit members
-use edition 2024 and Rust 1.99.1, with unsafe code denied in first-party crates.
+use edition 2024 and Rust 1.99.1, with unsafe code denied in first-party crates
+and narrowly quarantined to audited leaf modules where required.
 The default member is `notarium-bin`; its default binary is `notariumd`.
 `notariumd` and `notarium-sidecar` use `mimalloc::MiMalloc`.
 
@@ -82,6 +83,9 @@ helpers behind `test-support` enforced by `fitness-gates`.
 Collaboration tests cover wire framing, CRDT policy, carrier round-trips and dual-dialect room recovery.
 Agent tests cover tool schemas, stream replay and calendar rules. Fitness tests
 exercise agent services with SQLite, PostgreSQL and offline provider fixtures.
+Archive jobs confine unsafe code to the read-only SQLite range VFS module
+(`sqlite_range.rs`), forbid unsafe overrides across the remaining 16 modules
+and integration tests, and verify that quarantine through `fitness-gates`.
 
 `notarium-control` owns the same baseline tables in SQLite and the PostgreSQL
 `v1_control` schema. Its typed target records support offline import and paged
@@ -97,15 +101,20 @@ its matching account-state service. Control owns episodes, reference contexts,
 per-user ability mutes, schedule claims and
 content-free telemetry. Agents owns the
 tool loop and ticker. `ControlBackup` implements the control participant's writer fence,
-pinned snapshots and stable artifacts. A paired canonical/control
-backup and archive coordinator remains a separate integration. See
+pinned snapshots and private temporary spools. [Archive jobs](archive-jobs.md)
+coordinate the two storage participants for online backup and offline restore,
+implement `ContentJobPort` over canonical storage, and provide verification,
+ZIP import and export, and CAS quarantine. See
 [control services](control.md).
 
 ## Client and delivery boundaries
 
 `notarium-http` owns code-first OpenAPI 3.1 declarations, emitted into
 `packages/api-contract`. Starter TypeScript interfaces are consumed through that
-package. Product SDK generation and transport APIs come later.
+package. Because `notarium-http` cannot directly depend on `notarium-jobs`,
+the planned streaming upload and download routes will define narrow transport
+traits in `notarium-http`. The composition root in `notarium-bin` will connect
+them to `ArchiveJobs`. These routes and product SDK generation are pending.
 
 The shared React client has no Electron privileges. Main/preload/renderer belong
 to one desktop app, which packages the Rust sidecar as an external resource.

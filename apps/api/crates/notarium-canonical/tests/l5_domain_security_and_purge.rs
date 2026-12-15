@@ -2809,6 +2809,87 @@ async fn l5_domain_crud_batches_packages_and_security_parity() {
     }
 }
 
+async fn check_mint_slug_limits(store: &CanonicalStore, ctx: &SpaceContext) {
+    let scope = ctx.scope();
+    let owner = ctx.auth().principal();
+    let old = sample_note_id(83);
+    let successor = sample_note_id(84);
+    let plaintext = "# Before encryption\n";
+    let created = store
+        .create_note(
+            ctx.clone(),
+            next_mutation(
+                scope,
+                owner,
+                CreateNote {
+                    note: old.clone(),
+                    parent: None,
+                    slug: "before-encryption".into(),
+                    class: DocClass::UserDoc,
+                    carrier: plaintext.into(),
+                    folder_page: false,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let mint = |new_slug| {
+        next_mutation(
+            scope,
+            owner,
+            MintAndPurge {
+                old_note: old.clone(),
+                expected_revision: created.value.revision.clone(),
+                new_note: successor.clone(),
+                new_slug,
+                encrypted_carrier: valid_encrypted_carrier("Portable name"),
+            },
+        )
+    };
+    let read = |note| GetNote {
+        note,
+        revision: None,
+        causal: CausalBasis::Exact(ReceiptSet::default()),
+    };
+    let too_long = "x".repeat(253);
+    let rejected = store
+        .mint_and_purge(ctx.clone(), mint(Some(too_long.clone())))
+        .await;
+    assert_validation_err(&rejected, ValidationReason::FilenameTooLong);
+
+    // Simulate a corrupted head whose slug fits only without the Markdown extension.
+    let changed = store
+        .execute_diagnostic_write_sql_for_test(&format!(
+            "UPDATE note_heads SET slug='{too_long}', slug_fold='{too_long}'
+             WHERE space_id='{}' AND note_id='{}'",
+            scope.space_id.as_str(),
+            old.as_str()
+        ))
+        .await
+        .unwrap();
+    assert_eq!(changed, 1);
+    let rejected = store.mint_and_purge(ctx.clone(), mint(None)).await;
+    assert_validation_err(&rejected, ValidationReason::FilenameTooLong);
+    assert_eq!(
+        store.read_space(&scope.space_id).await.unwrap().last_seq,
+        created.receipt.seq()
+    );
+    let saved = store
+        .get_note(ctx.clone(), read(old.clone()))
+        .await
+        .unwrap();
+    assert_eq!(saved.document.revision(), &created.value.revision);
+    assert_eq!(saved.document.explicit_read(ctx.auth()).unwrap(), plaintext);
+
+    let exact = "x".repeat(252);
+    store
+        .mint_and_purge(ctx.clone(), mint(Some(exact.clone())))
+        .await
+        .unwrap();
+    let saved = store.get_note(ctx.clone(), read(successor)).await.unwrap();
+    assert_eq!(saved.provenance.unwrap().path, format!("{exact}.md"));
+}
+
 async fn run_purge_and_mint_suite(
     store: &CanonicalStore,
 ) -> (
@@ -3188,6 +3269,8 @@ async fn run_purge_and_mint_suite(
         }
     ));
 
+    check_mint_slug_limits(store, &ctx).await;
+
     // `MintAndPurge`: active room blocks BEFORE creating `new_note`; once closed, atomically mints + purges + replays idempotently!
     let old_plain = sample_note_id(73);
     let plain_secret =
@@ -3203,7 +3286,7 @@ async fn run_purge_and_mint_suite(
                     folder_page: false,
                     note: old_plain.clone(),
                     parent: None,
-                    slug: "sensitive-doc".to_owned(),
+                    slug: "s".repeat(252),
                     class: DocClass::UserDoc,
                     carrier: plain_secret.to_owned(),
                 },
@@ -3229,7 +3312,7 @@ async fn run_purge_and_mint_suite(
                     old_note: old_plain.clone(),
                     expected_revision: old_created.value.revision.clone(),
                     new_note: successor.clone(),
-                    new_slug: None, // reuse `sensitive-doc` slug!
+                    new_slug: None,
                     encrypted_carrier: valid_encrypted_carrier("Encrypted Successor"),
                 },
             ),

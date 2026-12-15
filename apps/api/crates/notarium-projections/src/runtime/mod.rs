@@ -1884,6 +1884,7 @@ mod event_scrub_tests {
                 completed_units: 0,
                 total_units: None,
                 lease: notarium_core::ids::LeaseEpoch::new(1).unwrap(),
+                import_diagnostic: None,
                 artifacts: Vec::new(),
             }),
         });

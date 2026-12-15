@@ -5,7 +5,7 @@ use std::{
 
 use notarium_core::{
     DomainError, DomainResult,
-    classes::DocClass,
+    classes::{DocClass, authorize_field_key},
     error::{
         CommitEffect, Diagnostic, OperationalFailure, PortError, RetryAdvice, ValidationReason,
     },
@@ -22,9 +22,6 @@ use notarium_syntax::unicode::lookup_key;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 pub const MAX_MSGPACK_DECODE_BYTES: usize = 4 * 1024 * 1024;
-// Historical notes can hold a full-carrier heading plus raw and evaluated
-// fields, identity and clocks. New writes validate the title separately.
-const MAX_NOTE_REVISION_METADATA_BYTES: usize = 2 * notarium_core::document::MAX_BLOB_BYTES;
 pub const EFFECT_PAYLOAD_BUDGET_BYTES: usize = 64 * 1024;
 pub const EFFECT_MAX_NOTES: usize = 8;
 
@@ -48,6 +45,51 @@ pub fn internal_not_committed(tag: &str, detail: impl AsRef<str>) -> PortError {
     PortError::Internal(failure)
 }
 
+pub(crate) fn is_transient_sql_error(err: &sqlx::Error) -> bool {
+    match err {
+        sqlx::Error::Io(_) | sqlx::Error::PoolTimedOut => true,
+        sqlx::Error::Database(db) => {
+            if let Some(pg) = db.try_downcast_ref::<sqlx::postgres::PgDatabaseError>() {
+                matches!(
+                    pg.code(),
+                    "57014" | "55P03" | "40001" | "40P01" // cancellation, lock, serialization, deadlock
+                        | "08000" | "08003" | "08006" | "57P01" | "57P02" | "57P03"
+                )
+            } else {
+                // SQLite extended result codes carry the primary code in the low byte.
+                db.code()
+                    .and_then(|code| code.parse::<i32>().ok())
+                    .is_some_and(|code| {
+                        matches!(
+                            code & 0xff,
+                            libsqlite3_sys::SQLITE_BUSY
+                                | libsqlite3_sys::SQLITE_LOCKED
+                                | libsqlite3_sys::SQLITE_INTERRUPT
+                        )
+                    })
+            }
+        }
+        _ => false,
+    }
+}
+
+// Losing the connection before COMMIT is a dependency failure. Only the
+// owner of an idempotent operation may opt in to a retry.
+pub(crate) fn sql_not_committed(stage: &'static str, err: sqlx::Error) -> PortError {
+    if !is_transient_sql_error(&err) {
+        return internal_not_committed(stage, err.to_string());
+    }
+    PortError::Unavailable(
+        OperationalFailure::new(
+            diagnostic_digest(stage, &err.to_string()),
+            CommitEffect::NotCommitted,
+            RetryAdvice::Never,
+            false,
+        )
+        .expect("the SQL boundary does not promise a retry"),
+    )
+}
+
 pub fn unavailable_retryable(tag: &str, detail: impl AsRef<str>, after: Duration) -> PortError {
     let failure = OperationalFailure::new(
         diagnostic_digest(tag, detail.as_ref()),
@@ -59,10 +101,14 @@ pub fn unavailable_retryable(tag: &str, detail: impl AsRef<str>, after: Duration
     PortError::Unavailable(failure)
 }
 
-pub fn cancelled_not_committed(tag: &str, detail: impl AsRef<str>) -> PortError {
+pub(crate) fn cancelled_with_effect(
+    tag: &str,
+    detail: impl AsRef<str>,
+    effect: CommitEffect,
+) -> PortError {
     let failure = OperationalFailure::new(
         diagnostic_digest(tag, detail.as_ref()),
-        CommitEffect::NotCommitted,
+        effect,
         RetryAdvice::Never,
         false,
     )
@@ -70,15 +116,27 @@ pub fn cancelled_not_committed(tag: &str, detail: impl AsRef<str>) -> PortError 
     PortError::Cancelled(failure)
 }
 
-pub fn deadline_not_committed(tag: &str, detail: impl AsRef<str>) -> PortError {
+pub fn cancelled_not_committed(tag: &str, detail: impl AsRef<str>) -> PortError {
+    cancelled_with_effect(tag, detail, CommitEffect::NotCommitted)
+}
+
+pub(crate) fn deadline_with_effect(
+    tag: &str,
+    detail: impl AsRef<str>,
+    effect: CommitEffect,
+) -> PortError {
     let failure = OperationalFailure::new(
         diagnostic_digest(tag, detail.as_ref()),
-        CommitEffect::NotCommitted,
+        effect,
         RetryAdvice::Never,
         false,
     )
     .expect("non-idempotent deadline");
     PortError::DeadlineExceeded(failure)
+}
+
+pub fn deadline_not_committed(tag: &str, detail: impl AsRef<str>) -> PortError {
+    deadline_with_effect(tag, detail, CommitEffect::NotCommitted)
 }
 
 pub fn unknown_commit_outcome(tag: &str, detail: impl AsRef<str>) -> PortError {
@@ -214,6 +272,44 @@ pub fn encode_msgpack<T: Serialize>(value: &T) -> Result<Vec<u8>, PortError> {
         .map_err(|err| internal_not_committed("msgpack_encode", err.to_string()))
 }
 
+#[derive(Default)]
+struct MsgpackBuffer<const LIMIT: usize> {
+    bytes: Vec<u8>,
+    exceeded: bool,
+}
+
+impl<const LIMIT: usize> std::io::Write for MsgpackBuffer<LIMIT> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if bytes.len() > LIMIT - self.bytes.len() {
+            self.exceeded = true;
+            return Err(std::io::ErrorKind::WriteZero.into());
+        }
+        let required = self.bytes.len() + bytes.len();
+        if required > self.bytes.capacity() {
+            let capacity = required.max(self.bytes.capacity() * 2).clamp(32, LIMIT);
+            self.bytes.reserve_exact(capacity - self.bytes.len());
+        }
+        self.bytes.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+pub(crate) fn encode_msgpack_bounded<const LIMIT: usize>(
+    value: &impl Serialize,
+    error_code: &'static str,
+) -> Result<Option<Vec<u8>>, PortError> {
+    let mut buffer = MsgpackBuffer::<LIMIT>::default();
+    match rmp_serde::encode::write_named(&mut buffer, value) {
+        Ok(()) => Ok(Some(buffer.bytes)),
+        Err(_) if buffer.exceeded => Ok(None),
+        Err(err) => Err(internal_not_committed(error_code, err.to_string())),
+    }
+}
+
 pub fn decode_msgpack_bounded<T: DeserializeOwned>(
     bytes: &[u8],
     max_bytes: usize,
@@ -226,6 +322,60 @@ pub fn decode_msgpack_bounded<T: DeserializeOwned>(
     }
     rmp_serde::from_slice(bytes)
         .map_err(|err| internal_not_committed("msgpack_decode", err.to_string()))
+}
+
+pub(crate) fn encode_schema_descriptor(
+    schema: &BTreeMap<String, FieldSchema>,
+) -> Result<(Vec<u8>, ContentDigest), PortError> {
+    for key in schema.keys() {
+        authorize_field_key(key)?;
+    }
+    let bytes = encode_msgpack_bounded::<MAX_MSGPACK_DECODE_BYTES>(schema, "schema_encode")?
+        .ok_or_else(|| DomainError::validation(ValidationReason::InvalidRange))?;
+    let fingerprint = schema_fingerprint(&bytes);
+    Ok((bytes, fingerprint))
+}
+
+fn schema_fingerprint(bytes: &[u8]) -> ContentDigest {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"notarium-space-schema-v1:");
+    hasher.update(bytes);
+    ContentDigest::from_bytes(*hasher.finalize().as_bytes())
+}
+
+pub(crate) fn decode_schema_descriptor(
+    bytes: &[u8],
+    expected: &[u8],
+) -> Result<(BTreeMap<String, FieldSchema>, ContentDigest), PortError> {
+    let corrupt = || internal_not_committed("corrupt_schema", "invalid schema descriptor");
+    if bytes.len() > MAX_MSGPACK_DECODE_BYTES {
+        return Err(corrupt());
+    }
+    let fingerprint = schema_fingerprint(bytes);
+    if fingerprint.as_bytes() != expected {
+        return Err(corrupt());
+    }
+    let mut decoder = rmp_serde::Deserializer::from_read_ref(bytes);
+    // The map, field struct and type variant are the only containers in v1.
+    // Bound even ignored fields before decoding untrusted backup contents.
+    decoder.set_max_depth(4);
+    let fields =
+        BTreeMap::<String, FieldSchema>::deserialize(&mut decoder).map_err(|_| corrupt())?;
+    Ok((fields, fingerprint))
+}
+
+/// Check the exact writer encoding as well as decoding and the fingerprint.
+/// This rejects duplicate fields and trailing data in an untrusted snapshot.
+pub fn verify_schema_descriptor(bytes: &[u8], expected: &[u8]) -> Result<(), PortError> {
+    let (fields, _) = decode_schema_descriptor(bytes, expected)?;
+    let (canonical, _) = encode_schema_descriptor(&fields)?;
+    if canonical != bytes {
+        return Err(internal_not_committed(
+            "corrupt_schema",
+            "noncanonical schema descriptor",
+        ));
+    }
+    Ok(())
 }
 
 pub fn group_key_hex(group: &GroupKey) -> Result<(Vec<u8>, String), PortError> {
@@ -335,33 +485,30 @@ impl RevisionMetadataEnvelope {
         }
     }
 
-    fn byte_limit(&self) -> usize {
-        match &self.payload {
-            RevisionMetadataPayload::Note(_) => MAX_NOTE_REVISION_METADATA_BYTES,
-            _ => MAX_MSGPACK_DECODE_BYTES,
-        }
-    }
-
     pub fn encode(&self) -> Result<Vec<u8>, PortError> {
-        let bytes = encode_msgpack(self)?;
-        if bytes.len() > self.byte_limit() {
+        if let RevisionMetadataPayload::Note(meta) = &self.payload
+            && meta.title.len() > notarium_core::document::MAX_NOTE_TITLE_BYTES
+        {
             return Err(DomainError::validation(ValidationReason::InvalidRange).into());
         }
-        Ok(bytes)
+        let bytes = encode_msgpack_bounded::<MAX_MSGPACK_DECODE_BYTES>(self, "msgpack_encode")?;
+        bytes.ok_or_else(|| DomainError::validation(ValidationReason::InvalidRange).into())
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, PortError> {
-        let decoded: Self = decode_msgpack_bounded(bytes, MAX_NOTE_REVISION_METADATA_BYTES)?;
-        if bytes.len() > decoded.byte_limit() {
-            return Err(internal_not_committed(
-                "msgpack_size_limit",
-                "revision metadata exceeds its payload limit",
-            ));
-        }
+        let decoded: Self = decode_msgpack_bounded(bytes, MAX_MSGPACK_DECODE_BYTES)?;
         if decoded.version != Self::VERSION {
             return Err(internal_not_committed(
                 "unsupported_revision_metadata_version",
                 format!("version {}", decoded.version),
+            ));
+        }
+        if let RevisionMetadataPayload::Note(meta) = &decoded.payload
+            && meta.title.len() > notarium_core::document::MAX_NOTE_TITLE_BYTES
+        {
+            return Err(internal_not_committed(
+                "invalid_note_title_length",
+                "note revision title exceeds MAX_NOTE_TITLE_BYTES",
             ));
         }
         Ok(decoded)
@@ -423,6 +570,7 @@ pub struct FolderRevisionMetadata {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ThreadRevisionMetadata {
     pub thread_id: ChatThreadId,
     pub kind: ChatThreadKind,
@@ -430,15 +578,13 @@ pub struct ThreadRevisionMetadata {
     pub project_folder_id: Option<FolderId>,
     pub title: String,
     pub head_leaf_seq: ThreadEntrySeq,
-    pub tainted: bool,
-    #[serde(default)]
     pub taint_mask: u32,
 }
 
 impl ThreadRevisionMetadata {
     pub(crate) fn encode_for_creation(self) -> Result<Vec<u8>, PortError> {
         // The title and scope stay fixed. Only the head and taint mask can
-        // grow in MessagePack. The boolean always takes one byte.
+        // grow in MessagePack.
         let initial = encode_msgpack(&(self.head_leaf_seq, self.taint_mask))?.len();
         let widest = encode_msgpack(&(ThreadEntrySeq::MAX, u32::MAX))?.len();
         let bytes = RevisionMetadataEnvelope::v1(RevisionMetadataPayload::Thread(self)).encode()?;
@@ -460,7 +606,6 @@ pub struct RankRevisionMetadata {
     pub placement_actor_id: PrincipalId,
     pub placement_run_id: Option<AgentRunId>,
     pub is_pma_normalization: bool,
-    #[serde(default)]
     pub removed: bool,
 }
 
@@ -617,23 +762,71 @@ fn convert_yaml_scalar(
 mod tests {
     use super::*;
 
-    fn thread_revision(size: usize) -> RevisionMetadataEnvelope {
-        let envelope = |title| {
-            RevisionMetadataEnvelope::v1(RevisionMetadataPayload::Thread(ThreadRevisionMetadata {
-                thread_id: ChatThreadId::from_bytes([1; 16]),
-                kind: ChatThreadKind::Personal,
-                owner_id: PrincipalId::from_bytes([2; 16]),
-                project_folder_id: None,
-                title,
-                head_leaf_seq: ThreadEntrySeq::ZERO,
-                tainted: false,
-                taint_mask: 0,
-            }))
+    #[test]
+    fn schema_descriptor_cannot_outgrow_its_reader() {
+        use notarium_core::query::{FieldType, ScalarType};
+
+        let schema = |size| {
+            BTreeMap::from([(
+                "x".repeat(size),
+                FieldSchema {
+                    kind: FieldType::List(ScalarType::String),
+                    nullable: true,
+                },
+            )])
         };
+        let overhead = encode_msgpack(&schema(65_536)).unwrap().len() - 65_536;
+        let largest_key = MAX_MSGPACK_DECODE_BYTES - overhead;
+        let fields = schema(largest_key);
+        let (mut bytes, digest) = encode_schema_descriptor(&fields).unwrap();
+        assert_eq!(bytes.len(), MAX_MSGPACK_DECODE_BYTES);
+        let decoded = decode_schema_descriptor(&bytes, digest.as_bytes()).unwrap();
+        assert_eq!(decoded, (fields, digest));
+        assert!(encode_schema_descriptor(&schema(largest_key + 1)).is_err());
+        bytes.push(0xc0);
+        assert!(decode_schema_descriptor(&bytes, digest.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn archive_descriptor_requires_the_complete_writer_encoding() {
+        let mut bytes = encode_msgpack(&BTreeMap::<String, FieldSchema>::new()).unwrap();
+        bytes.push(0xc0);
+        let digest = schema_fingerprint(&bytes);
+        // A prefix decoder succeeds and the checksum covers all bytes.
+        assert!(rmp_serde::from_slice::<BTreeMap<String, FieldSchema>>(&bytes).is_ok());
+        assert!(verify_schema_descriptor(&bytes, digest.as_bytes()).is_err());
+    }
+
+    fn thread_envelope(title: String) -> RevisionMetadataEnvelope {
+        RevisionMetadataEnvelope::v1(RevisionMetadataPayload::Thread(ThreadRevisionMetadata {
+            thread_id: ChatThreadId::from_bytes([1; 16]),
+            kind: ChatThreadKind::Personal,
+            owner_id: PrincipalId::from_bytes([2; 16]),
+            project_folder_id: None,
+            title,
+            head_leaf_seq: ThreadEntrySeq::ZERO,
+            taint_mask: 0,
+        }))
+    }
+
+    #[test]
+    fn thread_revision_rejects_a_second_taint_field() {
+        let current = thread_envelope("Thread".into());
+        let mut map = serde_json::to_value(&current).unwrap();
+        let decode = |map: &serde_json::Value| {
+            let bytes = encode_msgpack(map).unwrap();
+            RevisionMetadataEnvelope::decode(&bytes)
+        };
+        assert_eq!(decode(&map).unwrap(), current);
+        map["payload"]["data"]["tainted"] = true.into();
+        assert!(matches!(decode(&map), Err(PortError::Internal(_))));
+    }
+
+    fn thread_revision(size: usize) -> RevisionMetadataEnvelope {
         // Both strings use a str32 prefix, so only their content length changes.
-        let probe = encode_msgpack(&envelope("x".repeat(size))).unwrap();
+        let probe = encode_msgpack(&thread_envelope("x".repeat(size))).unwrap();
         let overhead = probe.len() - size;
-        envelope("x".repeat(size - overhead))
+        thread_envelope("x".repeat(size - overhead))
     }
 
     #[test]

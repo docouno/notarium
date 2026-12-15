@@ -93,6 +93,26 @@ async fn await_pool_recovery(store: &ControlStore) {
     );
 }
 #[tokio::test]
+async fn sqlite_owned_rechecks_restore_guard_before_creating_database() {
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = PathBuf::from(std::env::var_os("CARGO_TARGET_DIR").expect("use pinned runner"))
+        .join(format!("control-tests/restore-guard-{unique}"));
+    std::fs::create_dir_all(root.join("v1")).unwrap();
+    let data = DataRoot::new(&root);
+    check_restore_guard(&data.restore_guard()).unwrap();
+    std::fs::write(data.restore_guard(), b"restore in progress").unwrap();
+    assert!(matches!(
+        ControlStore::sqlite_owned(data.control(), data.restore_guard()).await,
+        Err(PortError::Domain(DomainError::MigrationInProgress))
+    ));
+    assert!(!data.control().exists());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
 async fn sqlite_cancelled_begin_recovers_without_pool_leak() {
     let unique = SystemTime::now()
         .duration_since(UNIX_EPOCH)

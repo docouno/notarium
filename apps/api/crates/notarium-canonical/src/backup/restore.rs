@@ -279,6 +279,7 @@ async fn rotate_rows(
     for cur in restored {
         epochs.push(validate_restore_cursor_tx(tx, cur).await?);
     }
+    super::sql::clear_provisional_uploads_tx(tx, restored).await?;
     let fences = RoomFenceTable::default();
     let mut retirements = Vec::new();
     for (cur, epoch) in restored.iter().zip(epochs.iter().copied()) {
