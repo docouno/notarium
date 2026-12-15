@@ -152,6 +152,64 @@ async fn markdown_named_directory_does_not_block_independent_trash() {
     fixture.runtime.shutdown().await.unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_directory_replacing_a_published_note_does_not_block_independent_trash() {
+    let fixture = Fixture::open().await;
+    let guide = fixture.create("Guide", 51).await;
+    let other = fixture.create("other", 52).await;
+    let path = fixture.root.join("Guide.md");
+    let other_path = fixture.root.join("other.md");
+    let worker = fixture.start();
+    ready(&mut worker.status(), |_| {
+        path.exists() && other_path.exists()
+    })
+    .await;
+    worker.shutdown().await.unwrap();
+
+    let saved = fixture.root.with_file_name("saved.md");
+    fs::rename(&path, &saved).unwrap();
+    fs::create_dir(&path).unwrap();
+    let asset = path.join("asset.txt");
+    fs::write(&asset, "external").unwrap();
+    let worker = fixture.start();
+    let mut status = worker.status();
+    let before = ready(&mut status, |_| true).await;
+    assert!(
+        before
+            .conflicts
+            .iter()
+            .any(|issue| issue.path == "Guide.md"),
+        "{before:?}"
+    );
+    fs::remove_file(&other_path).unwrap();
+    let after = tokio::time::timeout(
+        Duration::from_secs(8),
+        ready(&mut status, |state| state.cursor > before.cursor),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("the directory held unrelated Trash: {:?}", status.borrow()));
+    assert!(
+        fixture
+            .store
+            .read_vault_note(&context(&fixture.scope), &other)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_binding(&fixture, &guide, "Guide.md").await;
+    assert!(
+        after.conflicts.iter().any(|issue| issue.path == "Guide.md"),
+        "{after:?}"
+    );
+    assert_eq!(fs::read_to_string(asset).unwrap(), "external");
+    fs::rename(&path, fixture.root.with_file_name("assets")).unwrap();
+    fs::rename(saved, &path).unwrap();
+    ready(&mut status, |state| state.conflicts.is_empty()).await;
+    assert_eq!(disk_id(&path), Some(guide));
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
 async fn assert_later_trash(
     fixture: &Fixture,
     status: &mut watch::Receiver<VaultStatus>,

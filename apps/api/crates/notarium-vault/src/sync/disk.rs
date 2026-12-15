@@ -293,6 +293,15 @@ impl Worker<'_> {
                             }
                             if kind == Some(EntryKind::Directory) {
                                 candidates.extend(self.inventory(&path)?);
+                                if is_note(&path)
+                                    && let Ok(key) = vault_path(&path)
+                                    && self
+                                        .observation_at(&key)
+                                        .await?
+                                        .is_some_and(|old| old.path.relative == key.relative)
+                                {
+                                    candidates.insert(path);
+                                }
                                 continue;
                             }
                         }
@@ -366,7 +375,10 @@ impl Worker<'_> {
             if issue.reason == ConflictReason::CiphertextConflict
                 && let Some(copy) = &issue.preserved_path
                 && changed.is_none_or(|paths| copy.ancestors().any(|parent| paths.contains(parent)))
-                && matches!(self.vault.entry_kind_exact(copy), Ok(None))
+                && matches!(
+                    self.note_probe(copy, self.vault.entry_kind_exact(copy)),
+                    Ok(None)
+                )
             {
                 resolved.push(PathBuf::from(&issue.path));
             }
@@ -570,7 +582,13 @@ impl Worker<'_> {
                     continue;
                 }
                 Err(error) if path_error(&error) => {
-                    self.inventory_incomplete = true;
+                    // A directory occupying a bound filename is a local
+                    // conflict. Its accessible subtree was already scanned.
+                    if error.kind() != io::ErrorKind::InvalidInput
+                        || self.vault.open_dir(&relative).is_err()
+                    {
+                        self.inventory_incomplete = true;
+                    }
                     self.conflict(&relative, ConflictReason::UnsafePath, None)?;
                     continue;
                 }
@@ -793,10 +811,12 @@ impl Worker<'_> {
     fn note_probe<T>(&self, path: &Path, result: io::Result<Option<T>>) -> io::Result<Option<T>> {
         match result {
             Err(error)
-                if error.kind() == io::ErrorKind::NotADirectory
-                    && path.ancestors().skip(1).any(|parent| {
-                        matches!(self.vault.entry_kind(parent), Ok(Some(EntryKind::File)))
-                    }) =>
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotADirectory | io::ErrorKind::InvalidInput
+                ) && path.ancestors().skip(1).any(|parent| {
+                    matches!(self.vault.entry_kind(parent), Ok(Some(EntryKind::File)))
+                }) =>
             {
                 Ok(None)
             }
@@ -1387,7 +1407,7 @@ impl Worker<'_> {
     fn old_name_left(&self, old: &VaultObservation, new: &Path) -> Result<bool, VaultError> {
         let previous = Path::new(&old.path.relative);
         let entry = if previous != new && old.path.key == vault_path(new)?.key {
-            self.vault.entry_kind_exact(previous)
+            self.note_probe(previous, self.vault.entry_kind_exact(previous))
         } else {
             self.note_entry(previous)
         };

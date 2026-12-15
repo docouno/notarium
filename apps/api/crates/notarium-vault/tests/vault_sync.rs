@@ -942,7 +942,9 @@ async fn a_disputed_ciphertext_slot_stays_visible_after_the_conflict_copy() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn removing_a_completed_ciphertext_copy_clears_its_diagnostic() {
-    reconcile_diverged_ciphertext(CopyName::RemoveCopy).await;
+    for replace_parent in [true, false] {
+        reconcile_diverged_ciphertext(CopyName::RemoveCopy { replace_parent }).await;
+    }
 }
 
 fn stage_note(
@@ -981,7 +983,7 @@ fn stage_note(
 }
 
 enum CopyName {
-    RemoveCopy,
+    RemoveCopy { replace_parent: bool },
     DisputedStage,
     Free,
     FreedOffline,
@@ -1001,6 +1003,19 @@ async fn reconcile_diverged_ciphertext(name: CopyName) {
 
     let fixture = Fixture::open().await;
     let note = NoteId::from_bytes([72; 16]);
+    let (parent, directory) = if matches!(
+        name,
+        CopyName::RemoveCopy {
+            replace_parent: true
+        }
+    ) {
+        (
+            Some(material_cases::create_project(&fixture).await.0),
+            fixture.root.join("project"),
+        )
+    } else {
+        (None, fixture.root.clone())
+    };
     let initial = fixture
         .store
         .create_note(
@@ -1011,7 +1026,7 @@ async fn reconcile_diverged_ciphertext(name: CopyName) {
                 input: CreateNote {
                     folder_page: false,
                     note: note.clone(),
-                    parent: None,
+                    parent,
                     slug: "cipher".into(),
                     class: DocClass::EncryptedNote,
                     carrier: encrypted("Base", FIRST_ARMOR),
@@ -1022,7 +1037,7 @@ async fn reconcile_diverged_ciphertext(name: CopyName) {
         .unwrap();
     let supervisor = fixture.start();
     let mut status = supervisor.status();
-    let main = fixture.root.join("cipher.md");
+    let main = directory.join("cipher.md");
     ready(&mut status, |_| disk_id(&main) == Some(note.clone())).await;
     supervisor.shutdown().await.unwrap();
 
@@ -1060,7 +1075,7 @@ async fn reconcile_diverged_ciphertext(name: CopyName) {
     let ExternalObservationResult::Committed(committed) = result else {
         panic!("expected a separate canonical revision: {result:?}");
     };
-    let conflict = fixture.root.join(
+    let conflict = directory.join(
         carrier::conflict_filename("cipher", &committed.value.revision)
             .unwrap()
             .as_str(),
@@ -1103,7 +1118,7 @@ async fn reconcile_diverged_ciphertext(name: CopyName) {
         fixture.runtime.shutdown().await.unwrap();
         return;
     }
-    if !matches!(name, CopyName::Free | CopyName::RemoveCopy) {
+    if !matches!(name, CopyName::Free | CopyName::RemoveCopy { .. }) {
         fs::write(&conflict, "Someone else's file").unwrap();
         let worker = fixture.start();
         let status = ready(&mut worker.status(), |_| true).await;
@@ -1199,10 +1214,14 @@ async fn reconcile_diverged_ciphertext(name: CopyName) {
         fs::read_to_string(&main).unwrap(),
         carrier::materialize(&from_canonical, DocClass::EncryptedNote, &note).unwrap()
     );
-    if matches!(name, CopyName::RemoveCopy) {
+    if let CopyName::RemoveCopy { replace_parent } = name {
         supervisor.shutdown().await.unwrap();
         fs::remove_file(&main).unwrap();
         fs::remove_file(&conflict).unwrap();
+        if replace_parent {
+            fs::remove_dir(&directory).unwrap();
+            fs::write(&directory, "external").unwrap();
+        }
         let ctx = context(&fixture.scope);
         fixture
             .store
@@ -1232,6 +1251,9 @@ async fn reconcile_diverged_ciphertext(name: CopyName) {
                 .is_empty()
         );
         assert!(!main.exists() && !conflict.exists());
+        if replace_parent {
+            assert_eq!(fs::read_to_string(&directory).unwrap(), "external");
+        }
         worker.shutdown().await.unwrap();
         fixture.runtime.shutdown().await.unwrap();
         return;
@@ -1653,6 +1675,17 @@ async fn local_conversion_replays_its_receipt_and_keeps_the_checked_path() {
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn checkout_sized_batch_does_not_scan_unrelated_subtrees() {
+    if std::env::var_os("NOTARIUM_TEST_GIT_CHECKOUT").is_some() {
+        for siblings in [8, 800] {
+            checkout_batch(siblings, true).await;
+        }
+    } else {
+        checkout_batch(80, false).await;
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn checkout_batch(siblings: usize, with_git: bool) {
     const NOTES: u64 = 300;
     let fixture = Fixture::open().await;
     let folder = fixture.root.join("before");
@@ -1663,7 +1696,7 @@ async fn checkout_sized_batch_does_not_scan_unrelated_subtrees() {
     fs::create_dir(&folder).unwrap();
     fs::create_dir(&unrelated).unwrap();
     fs::create_dir(&git).unwrap();
-    for index in 0..80 {
+    for index in 0..siblings {
         let branch = unrelated.join(format!("folder-{index}"));
         fs::create_dir(&branch).unwrap();
         fs::write(branch.join("asset.txt"), "unrelated payload").unwrap();
@@ -1687,7 +1720,7 @@ async fn checkout_sized_batch_does_not_scan_unrelated_subtrees() {
     // An editor can update private state alongside a checkout. Its names
     // do not have to satisfy the portability rules for vault documents.
     fs::write(ignored.join("aux.json"), "{}").unwrap();
-    if std::env::var_os("NOTARIUM_TEST_GIT_CHECKOUT").is_some() {
+    if with_git {
         real_checkout(&fixture, &folder, NOTES);
     } else {
         let lock = git.join("index.lock");
@@ -1733,7 +1766,7 @@ async fn checkout_sized_batch_does_not_scan_unrelated_subtrees() {
     let folder_attempts = after.work.folder_attempts - before.work.folder_attempts;
     assert_eq!(folder_attempts, 1, "{after:?}");
     eprintln!(
-        "checkout work delta: files={NOTES}, checked={}, hashed={}, parsed={}, directories={}, folder_attempts={folder_attempts}",
+        "checkout work delta: siblings={siblings}, files={NOTES}, checked={}, hashed={}, parsed={}, directories={}, folder_attempts={folder_attempts}",
         after.work.path_checks - before.work.path_checks,
         after.work.hashed_files - before.work.hashed_files,
         after.work.parsed_carriers - before.work.parsed_carriers,

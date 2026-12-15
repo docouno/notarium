@@ -244,7 +244,7 @@ async fn reclaim_skill_path(publish_successor: bool) {
     fixture.runtime.shutdown().await.unwrap();
 }
 
-async fn create_project(fixture: &Fixture) -> (FolderId, RevisionId) {
+pub(super) async fn create_project(fixture: &Fixture) -> (FolderId, RevisionId) {
     let project = FolderId::from_bytes([62; 16]);
     let (_, revision, _) = fixture
         .store
