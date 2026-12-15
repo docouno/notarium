@@ -1747,6 +1747,65 @@ async fn replay_local_conversion(restore_plaintext: bool) {
 
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn full_reconciliation_preserves_large_canonical_notes() {
+    // Run this test in isolation to attribute the process high-water mark to it.
+    fn peak_rss() -> String {
+        fs::read_to_string("/proc/self/status")
+            .unwrap_or_default()
+            .lines()
+            .find_map(|line| line.strip_prefix("VmHWM:"))
+            .unwrap_or("unavailable")
+            .trim()
+            .to_owned()
+    }
+
+    const NOTES: u8 = 64;
+    let fixture = Fixture::open().await;
+    let body = "x".repeat(1024 * 1024 - 2);
+    let source = |index: u8| format!("{index:02}{body}");
+    for index in 1..=NOTES {
+        fixture
+            .create_with_carrier(&format!("large-{index}"), index, &source(index))
+            .await;
+    }
+    let ctx = context(&fixture.scope);
+    let head = fixture.store.vault_head(&ctx).await.unwrap();
+    let baseline = peak_rss();
+    let worker = fixture.start();
+    let mut status = worker.status();
+    let initial = ready(&mut status, |_| true).await;
+    assert_eq!(initial.cursor, head);
+    assert!(initial.conflicts.is_empty(), "{initial:?}");
+    let files = fs::read_dir(&fixture.root).unwrap().count();
+    assert_eq!(files, usize::from(NOTES));
+    let published = peak_rss();
+
+    let start = std::time::Instant::now();
+    worker.reconcile().await.unwrap();
+    let repeated = ready(&mut status, |state| {
+        state.work.enumerated_directories > initial.work.enumerated_directories
+    })
+    .await;
+    eprintln!(
+        "reconcile {NOTES} x 1 MiB in {:?}, VmHWM before startup={baseline}, \
+         after startup={published}, after reconciliation={}",
+        start.elapsed(),
+        peak_rss()
+    );
+    assert_eq!(repeated.cursor, head);
+    assert!(repeated.conflicts.is_empty(), "{repeated:?}");
+    for index in 1..=NOTES {
+        let note = NoteId::from_bytes([index; 16]);
+        let expected = carrier::materialize(&source(index), DocClass::UserDoc, &note).unwrap();
+        let path = fixture.root.join(format!("large-{index}.md"));
+        assert!(fs::read_to_string(&path).unwrap() == expected, "{path:?}");
+    }
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn checkout_sized_batch_does_not_scan_unrelated_subtrees() {
     if std::env::var_os("NOTARIUM_TEST_GIT_CHECKOUT").is_some() {
         for siblings in [8, 800] {

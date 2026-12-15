@@ -1,6 +1,7 @@
 use notarium_core::{
     DomainError,
-    auth::EngineAuthContext,
+    auth::{EngineAuthContext, SpaceKind},
+    classes::DocClass,
     error::{PortError, ValidationReason},
     ids::{ContentDigest, HistoryIncarnation, NoteId, RevisionId, SpaceSeq},
     model::{HistoryScope, PathTarget},
@@ -377,6 +378,61 @@ impl CanonicalStore {
         let note = note.clone();
         self.read_vault_state(ctx, binding, move |tx, binding| {
             Box::pin(async move { observation_for_note_tx(tx, &binding, &note).await })
+        })
+        .await
+    }
+
+    /// Active candidates plus this binding's previous publications, including
+    /// those now absent or hidden. Only read_vault_note can authorize content.
+    pub async fn vault_publication_ids(
+        &self,
+        ctx: &SpaceContext,
+        binding: &VaultBinding,
+        after: Option<&NoteId>,
+        limit: u16,
+    ) -> Result<Vec<NoteId>, PortError> {
+        let limit = check_page(limit)?;
+        let after = after.map_or("", NoteId::as_str).to_owned();
+        self.with_read_tx_budget(Some(&ctx.budget), |tx| {
+            let ctx = ctx.clone();
+            let binding = binding.clone();
+            Box::pin(async move {
+                let space = load_space_record(tx, &ctx.scope().space_id).await?;
+                require_binding_tx(tx, &ctx, &space, &binding).await?;
+                let sid = &space.scope.space_id;
+                let classes = ctx.auth().readable_classes_for_project(sid, None);
+                let allowed =
+                    |class| space.space.kind != SpaceKind::Instance && classes.contains(&class);
+                // Both inputs seek by primary key. Bound each before UNION so
+                // deduplication never has to sort the entire Space for a page.
+                let rows: Vec<String> = query!(
+                    tx,
+                    query_scalar,
+                    "WITH candidates AS (
+                       SELECT note_id FROM note_heads
+                       WHERE space_id = $1 AND note_id > $2 AND lifecycle_state = 'active'
+                         AND ((doc_class = 'user-doc' AND $3 = 1)
+                           OR (doc_class = 'encrypted-note' AND $4 = 1))
+                       ORDER BY note_id LIMIT $5
+                     ), previous AS (
+                       SELECT note_id FROM vault_observations
+                       WHERE space_id = $1 AND binding_generation = $6 AND note_id > $2
+                       ORDER BY note_id LIMIT $5
+                     )
+                     SELECT note_id FROM candidates UNION SELECT note_id FROM previous
+                     ORDER BY note_id LIMIT $5",
+                    fetch_all,
+                    sid.as_str(),
+                    &after,
+                    i32::from(allowed(DocClass::UserDoc)),
+                    i32::from(allowed(DocClass::EncryptedNote)),
+                    limit,
+                    binding.generation.as_bytes().as_slice()
+                )?;
+                rows.into_iter()
+                    .map(|id| NoteId::parse(&id).map_err(Into::into))
+                    .collect()
+            })
         })
         .await
     }

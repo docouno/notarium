@@ -1220,3 +1220,62 @@ async fn lost_move_reply_releases_the_old_path_for_a_new_note() {
     worker.shutdown().await.unwrap();
     fixture.runtime.shutdown().await.unwrap();
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn polling_detects_an_in_place_edit_with_unchanged_mtime() {
+    use std::{io::Write, os::unix::fs::PermissionsExt};
+
+    let fixture = Fixture::open().await;
+    let source = fixture.root.join("open/source.md");
+    fs::create_dir(fixture.root.join("open")).unwrap();
+    fs::write(&source, "# Initial\n").unwrap();
+    let worker = fixture.start();
+    ready(&mut worker.status(), |_| disk_id(&source).is_some()).await;
+    worker.shutdown().await.unwrap();
+    let note = disk_id(&source).unwrap();
+
+    // Install a fresh watcher after publication so its echo cannot trigger
+    // the read of the edited file. Keep the sibling inaccessible throughout.
+    let blocked = fixture.root.join("blocked");
+    fs::create_dir(&blocked).unwrap();
+    fs::set_permissions(&blocked, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read_dir(&blocked).is_ok() {
+        fs::set_permissions(&blocked, fs::Permissions::from_mode(0o700)).unwrap();
+        fixture.runtime.shutdown().await.unwrap();
+        return;
+    }
+    let worker = fixture.start();
+    let mut status = worker.status();
+    let before = ready(&mut status, |_| true).await;
+    assert!(before.conflicts.iter().any(|issue| issue.path == "blocked"));
+
+    let original = fs::read_to_string(&source).unwrap();
+    let edited = original.replace("# Initial", "# Changed");
+    assert_eq!(edited.len(), original.len());
+    let mut file = fs::OpenOptions::new().write(true).open(&source).unwrap();
+    let mtime = file.metadata().unwrap().modified().unwrap();
+    file.write_all(edited.as_bytes()).unwrap();
+    file.set_times(fs::FileTimes::new().set_modified(mtime))
+        .unwrap();
+    drop(file);
+    assert_eq!(fs::metadata(&source).unwrap().modified().unwrap(), mtime);
+
+    let accepted = tokio::time::timeout(
+        Duration::from_secs(8),
+        ready(&mut status, |state| state.cursor > before.cursor),
+    )
+    .await;
+    worker.shutdown().await.unwrap();
+    fs::set_permissions(&blocked, fs::Permissions::from_mode(0o700)).unwrap();
+    accepted.expect("polling missed a save with unchanged size and mtime");
+    let current = fixture
+        .store
+        .read_vault_note(&context(&fixture.scope), &note)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(current.carrier, "# Changed\n");
+    assert_eq!(fs::read_to_string(&source).unwrap(), edited);
+    fixture.runtime.shutdown().await.unwrap();
+}

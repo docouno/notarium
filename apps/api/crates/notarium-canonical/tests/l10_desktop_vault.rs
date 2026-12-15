@@ -823,6 +823,49 @@ async fn long_vault_keys_preserve_exact_ownership_order_and_purge_on_both_dialec
                 .unwrap();
             assert_eq!(quarantined, blocked);
         }
+        // The seed sees a new note, an active publication only once and a
+        // trashed publication that must be withdrawn. A purge has its own handoff.
+        let fresh = candidate(34, None, "fresh", "fresh body");
+        let created = store
+            .create_note(ctx.clone(), mutation(&ctx, fresh.create))
+            .await
+            .unwrap();
+        store
+            .delete_note(
+                ctx.clone(),
+                mutation(
+                    &ctx,
+                    DeleteNote {
+                        note: sibling.note.clone(),
+                        disposition: DeleteDisposition::Trash,
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+        let mut expected = [
+            second.note.clone(),
+            sibling.note.clone(),
+            created.value.note,
+        ];
+        expected.sort();
+        let page = store
+            .vault_publication_ids(&ctx, &binding, None, 2)
+            .await
+            .unwrap();
+        assert_eq!(page, expected[..2]);
+        let tail = store
+            .vault_publication_ids(&ctx, &binding, page.last(), 2)
+            .await
+            .unwrap();
+        assert_eq!(tail, expected[2..]);
+        assert!(
+            store
+                .vault_publication_ids(&ctx, &binding, tail.last(), 2)
+                .await
+                .unwrap()
+                .is_empty()
+        );
         // A retired generation still identifies its old files. Its path alone
         // cannot veto an edit to a confirmed publication in a new binding.
         let next = store
@@ -835,6 +878,12 @@ async fn long_vault_keys_preserve_exact_ownership_order_and_purge_on_both_dialec
             .await
             .unwrap();
         let mut fresh = second.clone();
+        assert!(
+            store
+                .vault_publication_ids(&ctx, &binding, None, 2)
+                .await
+                .is_err()
+        );
         fresh.path = first.path.clone();
         fresh.file.identity = ContentDigest::from_bytes([4; 32]);
         store

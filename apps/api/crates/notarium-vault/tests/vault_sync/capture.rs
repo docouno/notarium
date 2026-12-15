@@ -966,6 +966,153 @@ async fn replay_before_stamp(kind: Install, convert: bool) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unstaged_replacement_releases_a_matching_file_for_the_next_edit() {
+    let fixture = Fixture::open().await;
+    let (head, projected, record) = unstaged_replacement(&fixture, "# Original\n").await;
+    let file = fixture.root.join("inbox.md");
+    fs::write(&file, &projected).unwrap();
+    let worker = fixture.start();
+    let mut status = worker.status();
+    let recovered = ready(&mut status, |_| true).await;
+    assert!(recovered.conflicts.is_empty(), "{recovered:?}");
+    assert_eq!(fs::read_to_string(&file).unwrap(), projected);
+
+    fs::write(&file, projected.replace("Canonical", "Later edit")).unwrap();
+    let edited = ready(&mut status, |state| {
+        state.work.parsed_carriers > recovered.work.parsed_carriers
+    })
+    .await;
+    assert_eq!(
+        edited.cursor.get(),
+        recovered.cursor.get() + 1,
+        "{edited:?}"
+    );
+    assert!(edited.conflicts.is_empty(), "{edited:?}");
+    let current = fixture
+        .store
+        .read_vault_note(&context(&fixture.scope), &head.note)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(current.carrier, "# Later edit\n");
+    assert_eq!(disk_id(&file), Some(head.note));
+    assert!(!record.exists());
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unstaged_replacement_preserves_diverged_ciphertext_and_publishes_the_head() {
+    const ARMOR: &str = include_str!("../../../notarium-syntax/tests/fixtures/age-v1.asc");
+    const OTHER: &str = include_str!("../fixtures/offline-conflict.asc");
+    let fixture = Fixture::open().await;
+    let original = format!("---\nclass: encrypted-note\n---\n# Original\n\n```age\n{ARMOR}```\n");
+    let (head, projected, record) = unstaged_replacement(&fixture, &original).await;
+    let file = fixture.root.join("inbox.md");
+    let external = fs::read_to_string(&file).unwrap().replace(ARMOR, OTHER);
+    fs::write(&file, &external).unwrap();
+    let copy = carrier::conflict_filename("inbox", &head.revision).unwrap();
+    let conflict = fixture.root.join(copy.as_str());
+
+    for _ in 0..2 {
+        let worker = fixture.start();
+        let recovered = ready(&mut worker.status(), |_| true).await;
+        assert_eq!(fs::read_to_string(&conflict).unwrap(), external);
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            projected,
+            "{recovered:?}"
+        );
+        let [issue] = recovered.conflicts.as_slice() else {
+            panic!("expected only the ciphertext conflict: {recovered:?}");
+        };
+        assert_eq!(issue.path, "inbox.md");
+        assert_eq!(issue.reason, ConflictReason::CiphertextConflict);
+        assert_eq!(
+            issue.preserved_path.as_deref(),
+            Some(Path::new(copy.as_str()))
+        );
+        assert!(!record.exists());
+        assert_eq!(fs::read_dir(&fixture.root).unwrap().count(), 2);
+        worker.shutdown().await.unwrap();
+    }
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+async fn unstaged_replacement(
+    fixture: &Fixture,
+    original: &str,
+) -> (notarium_core::ports::NoteRevision, String, PathBuf) {
+    use notarium_core::ports::{ExternalObservation, ExternalObservationResult, ObservedContent};
+    use notarium_syntax::content_digest;
+
+    let target = Path::new("inbox.md");
+    let file = fixture.root.join(target);
+    fs::write(&file, original).unwrap();
+    let worker = fixture.start();
+    ready(&mut worker.status(), |_| disk_id(&file).is_some()).await;
+    worker.shutdown().await.unwrap();
+    let note = disk_id(&file).unwrap();
+    let ctx = context(&fixture.scope);
+    let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
+    let prior = fixture
+        .store
+        .vault_observation_for(&ctx, &binding, &note)
+        .await
+        .unwrap()
+        .unwrap();
+    let vault = fixture.roots.vault().unwrap();
+    let expected = vault.read(target, 8192).unwrap().unwrap().stamp;
+    let updated = original.replace("Original", "Canonical");
+    let class = carrier::inspect(&updated).unwrap().class;
+    let projected = carrier::materialize(&updated, class, &note).unwrap();
+    let carrier_digest = content_digest(&updated);
+    let result = fixture
+        .store
+        .accept_external_observation(
+            ctx,
+            Mutation {
+                identity: identity(&fixture.scope, 114),
+                preconditions: Preconditions::default(),
+                input: ExternalObservation {
+                    note: note.clone(),
+                    base_revision: prior.revision,
+                    observed_digest: carrier_digest,
+                    disk_identity: prior.file.identity,
+                    content: ObservedContent::Carrier(updated),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let ExternalObservationResult::Committed(committed) = result else {
+        panic!("expected a new canonical revision");
+    };
+
+    // Crash after the plan is durable, before creating the stage. An editor
+    // can still save the existing file while publication is interrupted.
+    let operation = ContentDigest::from_bytes([115; 32]);
+    let record = fixture
+        .roots
+        .data_root()
+        .root()
+        .join(format!("vault-notes-{}", binding.scope.space_id))
+        .join(binding.generation.to_hex())
+        .join(format!("{}.intent", operation.to_hex()));
+    let intent = serde_json::json!({
+        "scope": binding.scope, "generation": binding.generation, "id": operation, "target": target,
+        "action": { "Publish": {
+            "desired": { "note": note, "revision": committed.value.revision,
+                "carrier_digest": carrier_digest, "disk_digest": content_digest(&projected) },
+            "purpose": "Note", "expected": expected, "staged": null,
+            "retire": null, "abandoned": false,
+        }}
+    });
+    fs::write(&record, serde_json::to_vec(&intent).unwrap()).unwrap();
+    (committed.value, projected, record)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn restart_retires_the_source_of_a_confirmed_rename_once() {
     replay_confirmed_publication(Install::Move).await;
 }

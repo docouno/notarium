@@ -669,6 +669,93 @@ async fn unpatchable_edits_keep_the_old_revision_until_the_file_is_repaired() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unpatchable_user_edit_stays_in_place_across_restart() {
+    repair_after_restart("# Initial\n", &full_header(), "# Fixed\n").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unpatchable_encrypted_edit_stays_in_place_across_restart() {
+    const FIRST: &str = include_str!("../../../notarium-syntax/tests/fixtures/age-v1.asc");
+    const SECOND: &str = include_str!("../fixtures/offline-conflict.asc");
+    let initial = format!("---\nclass: encrypted-note\n---\n```age\n{FIRST}```\n");
+    let fixed = initial.replace(FIRST, SECOND);
+    // The class key and value use two of the 8192 nodes, leaving 8187
+    // sequence items before projecting the identity exceeds the budget.
+    let full = fixed.replace(
+        "class: encrypted-note\n",
+        &format!("class: encrypted-note\nvalues: [0{}]\n", ",0".repeat(8186)),
+    );
+    repair_after_restart(&initial, &full, &fixed).await;
+}
+
+async fn repair_after_restart(initial: &str, full: &str, fixed: &str) {
+    let fixture = Fixture::open().await;
+    let ctx = context(&fixture.scope);
+    let path = fixture.root.join("bound.md");
+    fs::write(&path, initial).unwrap();
+    let worker = fixture.start();
+    let mut status = worker.status();
+    let before = ready(&mut status, |_| disk_id(&path).is_some()).await;
+    let note = disk_id(&path).unwrap();
+    let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
+    let original = fixture
+        .store
+        .vault_observation_for(&ctx, &binding, &note)
+        .await
+        .unwrap()
+        .unwrap();
+    let class = carrier::inspect(initial).unwrap().class;
+    let normalized = carrier::for_observation(full, initial, class, &note).unwrap();
+    assert_eq!(normalized, full);
+    assert!(carrier::materialize(full, class, &note).is_err());
+    fs::write(&path, full).unwrap();
+    ready(&mut status, |state| {
+        conflict_at(state, "bound.md", ConflictReason::InvalidCarrier)
+    })
+    .await;
+    worker.shutdown().await.unwrap();
+
+    let worker = fixture.start();
+    let mut status = worker.status();
+    let restarted = ready(&mut status, |_| true).await;
+    assert_eq!(restarted.cursor, before.cursor);
+    assert_eq!(fixture.store.vault_head(&ctx).await.unwrap(), before.cursor);
+    let copy = carrier::conflict_filename("bound", &original.revision).unwrap();
+    assert!(!fixture.root.join(copy.as_str()).exists(), "{restarted:?}");
+    assert_eq!(fs::read_to_string(&path).unwrap(), full);
+    assert!(
+        conflict_at(&restarted, "bound.md", ConflictReason::InvalidCarrier),
+        "{restarted:?}"
+    );
+    assert_eq!(
+        fixture
+            .store
+            .vault_observation_for(&ctx, &binding, &note)
+            .await
+            .unwrap(),
+        Some(original)
+    );
+
+    fs::write(&path, fixed).unwrap();
+    let repaired = ready(&mut status, |state| {
+        state.cursor > before.cursor && disk_id(&path).as_ref() == Some(&note)
+    })
+    .await;
+    assert!(repaired.conflicts.is_empty(), "{repaired:?}");
+    assert_eq!(repaired.cursor.get(), before.cursor.get() + 1);
+    assert_binding(&fixture, &note, "bound.md").await;
+    let current = fixture
+        .store
+        .read_vault_note(&ctx, &note)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(current.carrier, fixed);
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unpatchable_imports_do_not_create_bindings_or_block_other_notes() {
     let fixture = Fixture::open().await;
     let opaque = "---\nnull\n---\nbody\n";

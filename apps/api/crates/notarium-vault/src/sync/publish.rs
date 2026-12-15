@@ -196,8 +196,33 @@ impl Worker<'_> {
                 Err(error) => return Err(error.into()),
             };
             if let Some(observed) = observed {
+                // A failed replacement can leave a plan without a staged
+                // file. Retire that plan only when the editor has changed
+                // its expected file. The next decision uses the live stamp.
+                if old_path == target
+                    && let Some(mut pending) = self.pending.iter().find(|intent| {
+                        intent.target == target && matches!(&intent.action, Action::Publish(action)
+                            if action.purpose == PublishPurpose::Note && action.desired.note == *id
+                                && action.staged.is_none()
+                                && action.expected.as_ref().is_some_and(|stamp| stamp != &observed.stamp))
+                    }).cloned()
+                    && !self.abandon_preparation(&mut pending)?
+                {
+                    return Ok(());
+                }
                 // An editor can atomically replace a file with identical bytes.
                 if !same_file(&old.file, &observed.stamp) && observed.bytes != bytes.as_bytes() {
+                    // Validation rejected this disk edit against the same
+                    // revision. It is still repairable in place, including
+                    // for encrypted notes with a valid age payload.
+                    if old.revision == current.note.revision
+                        && self
+                            .conflicts
+                            .get(&old.path.relative)
+                            .is_some_and(|issue| issue.reason == ConflictReason::InvalidCarrier)
+                    {
+                        return Ok(());
+                    }
                     let Ok(source) = super::disk::markdown(&observed) else {
                         return self.conflict(&old_path, ConflictReason::InvalidCarrier, None);
                     };

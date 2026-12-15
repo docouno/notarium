@@ -858,16 +858,21 @@ fn finish_mapping(
             }
         }
         if !insertions.is_empty() {
-            let sep = if remaining.is_empty() {
-                ""
-            } else if removed.is_empty()
-                && concrete.commas.last().is_some_and(|c| {
-                    c.start() >= remaining.last().unwrap().values.last().unwrap().end()
-                })
-            {
-                " "
-            } else {
-                ", "
+            let trailing = concrete.commas.last().filter(|comma| {
+                removed.is_empty()
+                    && remaining
+                        .last()
+                        .is_some_and(|last| comma.start() >= last.values.last().unwrap().end())
+            });
+            let (at, sep) = match trailing {
+                // Insert before a user's trailing comma so a copy can remove
+                // just the generated separator and ID, including in flow YAML.
+                Some(comma) if matches!(edits, [edit] if edit.key() == VAULT_IDENTITY_FIELD) => {
+                    (comma.start(), ", ")
+                }
+                Some(_) => (close, " "),
+                None if remaining.is_empty() => (close, ""),
+                None => (close, ", "),
             };
             let inserted_bytes: usize = sep
                 .len()
@@ -877,10 +882,7 @@ fn finish_mapping(
             if base_size.saturating_add(inserted_bytes) > yaml::MAX_YAML_BYTES {
                 return Err(DomainError::validation(ValidationReason::InvalidYaml));
             }
-            result.push((
-                span(close, close)?,
-                format!("{sep}{}", insertions.join(", ")),
-            ));
+            result.push((span(at, at)?, format!("{sep}{}", insertions.join(", "))));
         }
     } else if !insertions.is_empty() {
         let needs_leading_eol = !source.is_empty() && !source.ends_with(['\r', '\n']);
@@ -927,6 +929,11 @@ fn finish_mapping(
         } else {
             composed.push((bytes, text));
         }
+    }
+    // Validate the final text. Even a temporary blank line after a |+
+    // scalar would count as user data and fail the semantic comparison.
+    if matches!(edits, [FieldEdit::Unset { key }] if key == VAULT_IDENTITY_FIELD) {
+        remove_vault_spacing(source, &mut composed)?;
     }
     verify_mapping_splices(source, &composed, desired)?;
     Ok(composed)
@@ -1166,6 +1173,9 @@ fn remove_vault_spacing(yaml: &str, edits: &mut Vec<(ByteSpan, String)>) -> Doma
     }
     let mut start = first.start();
     let mut end = last.end();
+    if yaml[start..end].starts_with(',') && yaml[start..end].ends_with(',') {
+        end -= 1;
+    }
     if let Some(indent) = leading(yaml, start)
         && let Some(line) = crate::lines::with_endings(&yaml[end..]).next()
         && crate::lines::strip_ending(line)
@@ -1200,12 +1210,7 @@ fn patch_frontmatter_impl(
     }
     let carrier = analysis.carrier;
     let splices = if let Some(range) = carrier.yaml {
-        let yaml = range.slice(source)?;
-        let mut splices = edit_mapping(yaml, edits, carrier.eol)?;
-        if vault_identity && matches!(edits, [FieldEdit::Unset { .. }]) {
-            remove_vault_spacing(yaml, &mut splices)?;
-        }
-        splices
+        edit_mapping(range.slice(source)?, edits, carrier.eol)?
             .into_iter()
             .map(|(s, v)| {
                 Ok((

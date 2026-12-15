@@ -5,7 +5,6 @@ use notarium_core::{
     classes::DocClass,
     error::{PortError, ValidationReason},
     ids::SpaceSeq,
-    model::Lifecycle,
     ports::{ChangeKind, ChangeRead, ChangeReadResult, EntityId, PageLimit},
     receipt::ChangeCursor,
 };
@@ -116,65 +115,24 @@ impl Worker<'_> {
 
     pub(super) async fn seed(&mut self) -> Result<bool, VaultError> {
         self.unpublished_names.clear();
-        let mut request = ChangeRead::Seed {
-            scope: self.binding.scope.clone(),
-            cutoff: None,
-            limit: PageLimit::new(PAGE)?,
-        };
-        let cutoff = loop {
-            self.check_stop()?;
-            let seed = match self
-                .store
-                .read_changes(self.config.context.clone(), request)
-                .await
-            {
-                Ok(ChangeReadResult::Seed(seed)) => seed,
-                Ok(ChangeReadResult::Log(_)) => return Err(invalid_cutoff()),
-                Err(error) if needs_seed(&error) => return Ok(false),
-                Err(error) => return Err(error.into()),
-            };
-            for note in seed.notes {
-                if note.document.lifecycle() == Lifecycle::Active
-                    && allowed_class(note.document.class())
-                {
-                    self.check_stop()?;
-                    self.materialize(&note.document.reference().note_id).await?;
-                }
-            }
-            match seed.next {
-                Some(cursor) => request = ChangeRead::ContinueSeed { cursor },
-                None => break seed.cutoff.after,
-            }
-        };
-
-        // A retained binding may refer to a note erased before compaction.
-        // Discover those outputs even when the seed no longer lists the note.
+        // A page carries IDs only. Materialize rechecks the current head and
+        // authority one file at a time. Replay from the pre-scan cutoff to
+        // cover changes behind the keyset cursor while the scan was running.
+        let cutoff = self.store.vault_head(&self.config.context).await?;
         let mut after = None;
         loop {
             self.check_stop()?;
             let page = self
                 .store
-                .vault_observations(
-                    &self.config.context,
-                    &self.binding,
-                    None,
-                    after.as_deref(),
-                    PAGE,
-                )
+                .vault_publication_ids(&self.config.context, &self.binding, after.as_ref(), PAGE)
                 .await?;
             if page.is_empty() {
                 break;
             }
-            after = page.last().map(|entry| entry.path.key.clone());
-            for observation in page {
-                if self
-                    .store
-                    .read_vault_note(&self.config.context, &observation.note)
-                    .await?
-                    .is_none()
-                {
-                    self.materialize(&observation.note).await?;
-                }
+            after = page.last().cloned();
+            for id in page {
+                self.check_stop()?;
+                self.materialize(&id).await?;
             }
         }
         self.reserved

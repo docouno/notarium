@@ -283,6 +283,9 @@ when the affected path or canonical state changes, or on reconciliation.
 The worker reuses the pending file evidence between polls. A new purge fence,
 a change to the affected path or successor, and a full reconciliation refresh
 that evidence. The writer validates each admission against current SQL state.
+During reconciliation the worker pages through the IDs of readable candidates
+and prior publications. It reads one current, authorized carrier at a time
+and replays changes from the sequence recorded before the scan.
 
 Desktop publishes ordinary and encrypted notes as Markdown. The accepted
 field schema at `.notarium/fields/schema.yaml` and explicitly bound, readable
@@ -313,9 +316,11 @@ A definitive rejection ends the request, even if a conflicting name later
 becomes available.
 
 If an inaccessible subtree prevents native watch coverage, the synchronizer
-can poll the accessible paths until it restores the native watch. Inferred
-Trash and ordinary purge acknowledgement wait for a complete inventory with
-native notifications. Imports and publications at accessible paths continue.
+polls the namespace and rechecks known Markdown files through the vault root
+until it restores the native watch. This includes saves with unchanged file
+size and modification time. Inferred Trash and ordinary purge acknowledgement
+wait for a complete inventory with native notifications. Imports and
+publications at accessible paths continue.
 
 Catalog reads use current grants and canonical folder ancestry. Keyset cursors
 bind the catalog revision and filters. Account and project memory categories

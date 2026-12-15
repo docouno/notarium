@@ -133,7 +133,7 @@ enum Outcome {
 impl Worker<'_> {
     // A folder event need not include its children. The journal is the
     // only source of former paths for blocked, unbound files.
-    fn include_prior_conflicts(&self, paths: &mut HashSet<PathBuf>, directory: &Path) {
+    pub(super) fn include_prior_conflicts(&self, paths: &mut HashSet<PathBuf>, directory: &Path) {
         if self.conflicts.is_empty() {
             return;
         }

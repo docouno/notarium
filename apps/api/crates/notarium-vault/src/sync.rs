@@ -38,7 +38,7 @@ use crate::{
     },
     materials::{MaterialError, ReservedMaterials},
     paths::{GIT_LOCK, file_identity, vault_path},
-    watch::{Dirty, VaultWatch},
+    watch::{Coverage, Dirty, VaultWatch},
 };
 
 mod changes;
@@ -568,9 +568,21 @@ impl<'a> Worker<'a> {
         }
         // An installation of the native watch needs its own inventory cut.
         let needs_seed = reconcile || self.needs_inventory(dirty);
-        let restored = self
+        let coverage = self
             .watcher
             .restore_native(self.inventory_incomplete && needs_seed)?;
+        let restored = matches!(coverage, Coverage::Restored);
+        if matches!(coverage, Coverage::Poll) && !needs_seed {
+            // PollWatcher discovers namespace changes, but a save can keep
+            // the old mtime. Recheck known Markdown through the vault root
+            // without opening Git internals or attachments in the watcher.
+            dirty.paths.extend(
+                self.known
+                    .values()
+                    .map(|old| PathBuf::from(&old.path.relative)),
+            );
+            self.include_prior_conflicts(&mut dirty.paths, Path::new(""));
+        }
         // Sample before loading handoffs. A later feed read can acknowledge
         // a purge that was not visible to that query. Its head must still
         // trigger a poll, even if the cursor has already caught up.

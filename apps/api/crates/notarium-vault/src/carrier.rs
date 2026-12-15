@@ -161,6 +161,8 @@ mod tests {
             "---\nstatus: draft # keep\n\n# footer\n---\nBody\n",
             "\u{feff}---\r\n  status: draft\r\n---\r\nBody\r\n",
             "---\n{status: draft}\n---\nBody\n",
+            "---\n{status: draft,   }\n---\nBody\n",
+            "---\n{status: draft,}\n---\nBody\n",
         ] {
             let mut canonical = original.to_string();
             for (from, to) in [("draft", "active"), ("active", "done")] {
@@ -171,6 +173,23 @@ mod tests {
                 assert_eq!(for_import(&edited, class).unwrap(), canonical);
                 assert_eq!(materialize(&canonical, class, &note).unwrap(), edited);
             }
+        }
+    }
+
+    #[test]
+    fn identity_removal_preserves_trailing_newlines_in_block_scalars() {
+        let note = NoteId::from_bytes([6; 16]);
+        let class = DocClass::UserDoc;
+        for marker in ["|+", ">+"] {
+            let original = format!("---\nstatus: draft\ntext: {marker}\n  line\n---\nBody\n");
+            let projected = materialize(&original, class, &note).unwrap();
+            let edited = projected.replace("draft", "active");
+            let expected = original.replace("draft", "active");
+            assert_eq!(for_import(&edited, class).unwrap(), expected);
+            assert_eq!(
+                for_observation(&edited, &original, class, &note).unwrap(),
+                expected
+            );
         }
     }
 

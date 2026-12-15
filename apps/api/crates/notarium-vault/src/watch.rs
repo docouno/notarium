@@ -280,6 +280,12 @@ pub(crate) struct VaultWatch {
     backend: WatchBackend,
 }
 
+pub(crate) enum Coverage {
+    Unchanged,
+    Restored,
+    Poll,
+}
+
 enum WatchBackend {
     Native {
         _watcher: RecommendedWatcher,
@@ -343,28 +349,28 @@ impl VaultWatch {
         matches!(self.backend, WatchBackend::Polling { .. })
     }
 
-    pub fn restore_native(&mut self, restore_coverage: bool) -> notify::Result<bool> {
+    pub fn restore_native(&mut self, restore_coverage: bool) -> notify::Result<Coverage> {
         match &mut self.backend {
             WatchBackend::Polling { next_retry, .. } => {
                 let now = Instant::now();
                 if now < *next_retry {
-                    return Ok(false);
+                    return Ok(Coverage::Unchanged);
                 }
                 *next_retry = now + POLL_FALLBACK;
             }
-            WatchBackend::Native { .. } if !restore_coverage => return Ok(false),
+            WatchBackend::Native { .. } if !restore_coverage => return Ok(Coverage::Unchanged),
             WatchBackend::Native { .. } => {}
         }
         match native_watch(&self.inbox) {
             Ok(watcher) => {
                 self.backend = WatchBackend::Native { _watcher: watcher };
-                Ok(true)
+                Ok(Coverage::Restored)
             }
             Err(error) if inaccessible_descendant(&error, &self.inbox.root) => {
                 if !self.is_polling() {
                     self.backend = polling_watch(&self.inbox)?;
                 }
-                Ok(false)
+                Ok(Coverage::Poll)
             }
             Err(error) => Err(error),
         }
