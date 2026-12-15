@@ -397,6 +397,11 @@ impl<'a> Worker<'a> {
         Ok(())
     }
 
+    fn reported(&self, phase: SyncPhase) -> bool {
+        let last = self.status.borrow();
+        last.phase == phase && last.work == self.work && last.cursor == self.binding.cursor
+    }
+
     fn report(&self, phase: SyncPhase) {
         let mut conflicts = self.conflicts.values().cloned().collect::<Vec<_>>();
         conflicts.extend(
@@ -563,7 +568,9 @@ impl<'a> Worker<'a> {
 
     async fn sync_step(&mut self, dirty: &mut Dirty, reconcile: bool) -> Result<bool, VaultError> {
         if self.git_busy() {
-            self.report(SyncPhase::WaitingForGit);
+            if !self.reported(SyncPhase::WaitingForGit) {
+                self.report(SyncPhase::WaitingForGit);
+            }
             return Ok(reconcile);
         }
         // An installation of the native watch needs its own inventory cut.
@@ -652,14 +659,13 @@ impl<'a> Worker<'a> {
             let resumed = self.resume_deferred().await?;
             // Polling a held pin alone does not change the snapshot. Avoid
             // walking every reserved material and copying all conflicts.
-            if idle && !refresh && !resumed && matches!(coverage, Coverage::Unchanged) {
-                let last = self.status.borrow();
-                if last.phase == SyncPhase::Watching
-                    && last.work == self.work
-                    && last.cursor == self.binding.cursor
-                {
-                    return Ok(false);
-                }
+            if idle
+                && !refresh
+                && !resumed
+                && matches!(coverage, Coverage::Unchanged)
+                && self.reported(SyncPhase::Watching)
+            {
+                return Ok(false);
             }
             settled
         };

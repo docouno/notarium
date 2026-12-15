@@ -624,9 +624,7 @@ async fn assert_missing_project_skill(replace_with_file: bool) {
     }
     let marker = fixture.root.join("marker.md");
     fs::write(&marker, "# Marker\n").unwrap();
-    for _ in 0..2 {
-        status.changed().await.unwrap();
-    }
+    wait_for_quiet(&mut status).await;
     fs::remove_file(lock).unwrap();
     let settled = ready(&mut status, |state| {
         state.cursor > before.cursor && disk_id(&marker).is_some()

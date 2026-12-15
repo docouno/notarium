@@ -778,14 +778,10 @@ async fn checkout_reusing_directory_name(replacement: Option<&str>, remove_child
     let target = moved.join("doc.md");
     if remove_child {
         // Let the watcher follow the directory before deleting the child.
-        for _ in 0..2 {
-            status.changed().await.unwrap();
-        }
+        wait_for_quiet(&mut status).await;
         fs::remove_file(&target).unwrap();
     }
-    for _ in 0..2 {
-        status.changed().await.unwrap();
-    }
+    wait_for_quiet(&mut status).await;
     assert_eq!(status.borrow().cursor, before.cursor);
     fs::remove_file(lock).unwrap();
 
@@ -907,9 +903,7 @@ async fn a_second_git_lock_retries_the_remaining_moves_without_another_save() {
     fs::rename(fixture.root.join("x.md"), &a).unwrap();
     fs::rename(fixture.root.join("y.md"), &b).unwrap();
     fs::write(&b, "# Start\n\nInitial words.\n").unwrap();
-    for _ in 0..3 {
-        status.changed().await.unwrap();
-    }
+    wait_for_quiet(&mut status).await;
     fs::remove_file(&lock).unwrap();
     tokio::time::timeout(
         Duration::from_secs(10),
@@ -973,11 +967,9 @@ async fn pinned_queued_move(restart: bool) {
     fs::rename(&source, &target).unwrap();
     fs::write(&target, "# Start\n\nInitial words.\n").unwrap();
     // Let the worker drain the watcher window into its Git backlog.
-    for _ in 0..3 {
-        status.changed().await.unwrap();
-    }
+    wait_for_quiet(&mut status).await;
     worker.reconcile().await.unwrap();
-    status.changed().await.unwrap();
+    wait_for_quiet(&mut status).await;
     fs::remove_file(lock).unwrap();
     let held = ready(&mut status, |state| {
         state.work.enumerated_directories > before.work.enumerated_directories
@@ -1038,9 +1030,7 @@ async fn competing_copy(copy_name: &str, restart: bool) {
     fs::copy(&source, &copy).unwrap();
     fs::rename(&source, &target).unwrap();
     fs::write(&target, "# Start\n\nInitial words.\n").unwrap();
-    for _ in 0..3 {
-        status.changed().await.unwrap();
-    }
+    wait_for_quiet(&mut status).await;
     fs::remove_file(lock).unwrap();
     let disputed = ready(&mut status, |state| {
         [copy_name, "target.md"].iter().all(|path| {

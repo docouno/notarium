@@ -57,6 +57,17 @@ impl Worker<'_> {
         );
     }
 
+    pub(super) fn pending_copy_notes(&self) -> impl Iterator<Item = &NoteId> {
+        self.pending
+            .iter()
+            .filter_map(|intent| match &intent.action {
+                Action::Publish(action) if action.purpose == PublishPurpose::ConflictCopy => {
+                    Some(&action.desired.note)
+                }
+                _ => None,
+            })
+    }
+
     pub(super) async fn materialize(&mut self, id: &NoteId) -> Result<(), VaultError> {
         self.deferred.remove(id);
         // Even a name that never reached disk can have blocked the
@@ -218,7 +229,12 @@ impl Worker<'_> {
                     return self.conflict(&target, ConflictReason::UnresolvedPublication, None);
                 }
                 // An editor can atomically replace a file with identical bytes.
-                if !same_file(&old.file, &observed.stamp) && observed.bytes != bytes.as_bytes() {
+                let waiting_for_copy = self.pending_copy_notes().any(|note| note == id);
+                let restored_base = waiting_for_copy && old.file.digest == observed.stamp.digest;
+                if !same_file(&old.file, &observed.stamp)
+                    && observed.bytes != bytes.as_bytes()
+                    && !restored_base
+                {
                     // A change against the same base belongs to disk
                     // admission, including a save after a failed ID patch.
                     if old.revision == current.note.revision {
@@ -231,11 +247,13 @@ impl Worker<'_> {
                         .diverged(&old_path, old, &observed.stamp, source, &current)
                         .await;
                 }
+                // Returning to either the published base or the current
+                // head cancels the need for a copy, even on a rename.
+                if waiting_for_copy {
+                    self.release_former_targets(id, Some(&target), None)?;
+                }
                 if old_path == target {
                     if observed.bytes == bytes.as_bytes() {
-                        // The editor may have undone the divergent save
-                        // while a foreign file occupied the copy name.
-                        self.release_former_targets(id, Some(&target), None)?;
                         let actual = observation(&current, &target, &observed.stamp)?;
                         if &actual == old {
                             return Ok(());
@@ -251,7 +269,7 @@ impl Worker<'_> {
                 } else {
                     retire = Some((old_path, observed.stamp));
                 }
-            } else if old_path == target {
+            } else if old_path == target || self.unresolved_moves.contains_key(id) {
                 // A known path went missing between feed and watcher. Leave
                 // its absence to move/delete classification.
                 return Ok(());
@@ -1054,9 +1072,15 @@ impl Worker<'_> {
                 retire,
             )
             .await?
-            && target != relative
         {
-            self.unresolved_moves.remove(&old.note);
+            if target != relative {
+                self.unresolved_moves.remove(&old.note);
+            }
+            // The input is now safe at its last witnessed name. A newer
+            // canonical placement still needs normal pin and owner checks.
+            if note_path(&current.folders, &current.slug).is_ok_and(|path| path != target) {
+                self.deferred.insert(old.note.clone());
+            }
         }
         Ok(())
     }

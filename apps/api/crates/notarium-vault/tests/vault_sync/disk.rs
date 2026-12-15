@@ -24,6 +24,25 @@ async fn idle_worker_does_not_republish_unchanged_conflicts() {
             .await
             .is_err()
     );
+    let git = fixture.root.join(".git");
+    fs::create_dir(&git).unwrap();
+    let lock = git.join("index.lock");
+    fs::write(&lock, "").unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(8),
+        status.wait_for(|state| state.phase == SyncPhase::WaitingForGit),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(status.borrow().conflicts.len(), 300);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(650), status.changed())
+            .await
+            .is_err()
+    );
+    fs::remove_file(lock).unwrap();
+    ready(&mut status, |_| true).await;
     // An actual repair still wakes the subscriber.
     fs::remove_file(fixture.root.join("pending-0.md")).unwrap();
     ready(&mut status, |state| state.conflicts.len() == 299).await;
@@ -593,9 +612,7 @@ async fn lost_first_move_reply_preserves_the_next_headerless_rename() {
     fs::rename(fixture.root.join("x.md"), &a).unwrap();
     fs::rename(fixture.root.join("y.md"), &b).unwrap();
     fs::write(&b, "# Start\n\nInitial words.\n").unwrap();
-    for _ in 0..3 {
-        status.changed().await.unwrap();
-    }
+    wait_for_quiet(&mut status).await;
     fixture
         .store
         .writer_faults()

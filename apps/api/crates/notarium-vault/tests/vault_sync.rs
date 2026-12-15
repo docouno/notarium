@@ -231,6 +231,11 @@ fn block_native_watch(fixture: &Fixture) -> Option<PathBuf> {
 
 // Allow two complete 250 ms worker polls after the last watcher echo.
 async fn wait_for_quiet(status: &mut watch::Receiver<VaultStatus>) {
+    let phase = status.borrow().phase;
+    assert!(matches!(
+        phase,
+        SyncPhase::Watching | SyncPhase::WaitingForGit
+    ));
     tokio::time::timeout(Duration::from_secs(8), async {
         while let Ok(changed) =
             tokio::time::timeout(Duration::from_millis(650), status.changed()).await
@@ -240,7 +245,7 @@ async fn wait_for_quiet(status: &mut watch::Receiver<VaultStatus>) {
     })
     .await
     .expect("the idle worker kept reporting changes");
-    assert_eq!(status.borrow().phase, SyncPhase::Watching);
+    assert_eq!(status.borrow().phase, phase);
 }
 
 async fn ready(
@@ -1037,6 +1042,22 @@ async fn a_new_canonical_revision_retries_a_blocked_ciphertext_move() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn canonical_rename_resumes_a_blocked_ciphertext_copy() {
+    reconcile_diverged_ciphertext(CopyName::Renamed { moved: false }).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn canonical_rename_resumes_a_blocked_ciphertext_move() {
+    reconcile_diverged_ciphertext(CopyName::Renamed { moved: true }).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restoring_the_base_ciphertext_cancels_a_blocked_copy() {
+    reconcile_diverged_ciphertext(CopyName::RestoredBase { replace: false }).await;
+    reconcile_diverged_ciphertext(CopyName::RestoredBase { replace: true }).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn returning_ciphertext_offline_clears_the_previous_move_conflict() {
     reconcile_diverged_ciphertext(CopyName::MovedBack).await;
 }
@@ -1132,6 +1153,12 @@ enum CopyName {
     MovedNewRevision,
     MovedBack,
     NewRevision,
+    Renamed {
+        moved: bool,
+    },
+    RestoredBase {
+        replace: bool,
+    },
     Reverted,
     FreedOffline,
     FreedLive,
@@ -1192,6 +1219,16 @@ async fn reconcile_diverged_ciphertext(name: CopyName) {
     ready(&mut status, |_| disk_id(&main) == Some(note.clone())).await;
     supervisor.shutdown().await.unwrap();
 
+    let read_main = || {
+        fixture
+            .roots
+            .vault()
+            .unwrap()
+            .read(Path::new("cipher.md"), 8192)
+            .unwrap()
+            .unwrap()
+    };
+    let base = matches!(name, CopyName::RestoredBase { .. }).then(read_main);
     let mut from_disk = carrier::materialize(
         &encrypted("Disk edition", OTHER_ARMOR),
         DocClass::EncryptedNote,
@@ -1376,23 +1413,115 @@ async fn reconcile_diverged_ciphertext(name: CopyName) {
     }
     if matches!(
         name,
-        CopyName::FreedOffline | CopyName::FreedLive | CopyName::Reverted | CopyName::Purged { .. }
+        CopyName::FreedOffline
+            | CopyName::FreedLive
+            | CopyName::Reverted
+            | CopyName::Purged { .. }
+            | CopyName::Renamed { .. }
+            | CopyName::RestoredBase { .. }
     ) {
+        let moved = directory.join("moved.md");
+        let input = if matches!(name, CopyName::Renamed { moved: true }) {
+            fs::rename(&main, &moved).unwrap();
+            &moved
+        } else {
+            &main
+        };
         fs::write(&conflict, "Someone else's file").unwrap();
         let worker = fixture.start();
-        let status = ready(&mut worker.status(), |_| true).await;
-        assert!(
-            status
-                .conflicts
-                .iter()
-                .any(|issue| issue.reason == notarium_vault::ConflictReason::NameCollision)
-        );
-        worker.shutdown().await.unwrap();
+        let mut status = worker.status();
+        let blocked = ready(&mut status, |_| true).await;
+        assert_eq!(blocked.cursor, committed.receipt.seq());
+        assert!(blocked.conflicts.iter().any(|issue| {
+            issue.reason == ConflictReason::NameCollision
+                && issue.preserved_path.as_deref() == conflict.strip_prefix(&directory).ok()
+        }));
         assert_eq!(
             fs::read_to_string(&conflict).unwrap(),
             "Someone else's file"
         );
-        assert_eq!(fs::read_to_string(&main).unwrap(), from_disk);
+        assert_eq!(fs::read_to_string(input).unwrap(), from_disk);
+        if matches!(
+            name,
+            CopyName::Renamed { .. } | CopyName::RestoredBase { .. }
+        ) {
+            // Keep the foreign file in place. Only the canonical rename or
+            // the editor's undo should wake the stalled publication.
+            let (slug, seq) = if let Some(base) = base {
+                assert_eq!(read_main().stamp.identity, base.stamp.identity);
+                if matches!(name, CopyName::RestoredBase { replace: true }) {
+                    let replacement = directory.with_file_name("undo.md");
+                    fs::write(&replacement, base.bytes).unwrap();
+                    fs::rename(replacement, &main).unwrap();
+                } else {
+                    fs::write(&main, base.bytes).unwrap();
+                }
+                ("cipher", committed.receipt.seq())
+            } else {
+                ("renamed", fixture.rename(&note, "renamed", 74).await)
+            };
+            let relative = format!("{slug}.md");
+            let published = directory.join(&relative);
+            tokio::time::timeout(
+                Duration::from_secs(8),
+                ready(&mut status, |state| {
+                    state.cursor >= seq
+                        && fs::read_to_string(&published).is_ok_and(|text| text == projected)
+                }),
+            )
+            .await
+            .expect("the current ciphertext should publish without freeing the old copy name");
+            wait_for_quiet(&mut status).await;
+            let settled = status.borrow().clone();
+            assert_eq!(settled.cursor, seq, "{settled:?}");
+            assert_eq!(fs::read_to_string(&published).unwrap(), projected);
+            assert_eq!(
+                fs::read_to_string(&conflict).unwrap(),
+                "Someone else's file"
+            );
+            assert!(!moved.exists());
+            if matches!(name, CopyName::Renamed { .. }) {
+                assert!(!main.exists());
+                let [issue] = settled.conflicts.as_slice() else {
+                    panic!("expected only the preserved ciphertext: {settled:?}");
+                };
+                assert_eq!(issue.reason, ConflictReason::CiphertextConflict);
+                let copy = directory.join(issue.preserved_path.as_ref().unwrap());
+                assert_eq!(copy.parent(), Some(directory.as_path()));
+                assert_eq!(fs::read_to_string(copy).unwrap(), from_disk);
+                assert_eq!(fs::read_dir(&directory).unwrap().count(), 3);
+            } else {
+                assert!(settled.conflicts.is_empty(), "{settled:?}");
+                assert_eq!(fs::read_dir(&directory).unwrap().count(), 2);
+            }
+            let ctx = context(&fixture.scope);
+            let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
+            assert_eq!(binding.cursor, seq);
+            let observed = fixture
+                .store
+                .vault_observation_for(&ctx, &binding, &note)
+                .await
+                .unwrap()
+                .unwrap();
+            let head = fixture
+                .store
+                .read_vault_note(&ctx, &note)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(head.slug, slug);
+            assert_eq!(head.carrier, from_canonical);
+            assert_eq!(observed.path.relative, relative);
+            assert_eq!(observed.revision, head.note.revision);
+            assert_eq!(
+                observed.file.digest,
+                notarium_syntax::content_digest(&projected)
+            );
+            worker.shutdown().await.unwrap();
+            fixture.runtime.shutdown().await.unwrap();
+            return;
+        }
+        worker.shutdown().await.unwrap();
         if matches!(name, CopyName::Reverted) {
             fs::write(&main, &projected).unwrap();
             fs::remove_file(&conflict).unwrap();

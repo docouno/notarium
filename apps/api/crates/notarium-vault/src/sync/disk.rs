@@ -552,6 +552,8 @@ impl Worker<'_> {
         let mut candidates = Vec::new();
         let mut spelling = HashMap::new();
         let mut collisions = HashSet::new();
+        // Index once for the whole window, including large publication echoes.
+        let pending_copies: HashSet<_> = self.pending_copy_notes().cloned().collect();
         for relative in file_paths {
             self.check_stop()?;
             let Ok(path) = vault_path(&relative) else {
@@ -647,7 +649,9 @@ impl Worker<'_> {
                 && !may_be_purged
                 && !quarantined
             {
-                if self.clear_disk_conflict(&relative)? {
+                // A user can undo a divergent save in place while its copy
+                // is still blocked. The copy has its own diagnostic key.
+                if self.clear_disk_conflict(&relative)? || pending_copies.contains(&binding.note) {
                     self.materialize(&binding.note).await?;
                 }
                 continue;
@@ -1210,6 +1214,14 @@ impl Worker<'_> {
                 }
             };
         let carrier_digest = digest(normalized.as_bytes());
+        if current.note.revision != old.revision
+            && old.file.digest == stamp.digest
+            && self.pending_copy_notes().any(|note| note == &old.note)
+        {
+            // An atomic editor save can restore the same bytes on a new inode.
+            self.materialize(&old.note).await?;
+            return Ok(None);
+        }
         if current.note.revision != old.revision && current.carrier_digest != carrier_digest {
             self.diverged(relative, &old, &stamp, source, &current)
                 .await?;
