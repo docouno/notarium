@@ -224,11 +224,8 @@ impl Worker<'_> {
                     .read_disk(&prepared.target)?
                     .is_none_or(|file| file.stamp != prepared.old_file))
         {
-            self.conflict(
-                &prepared.target,
-                ConflictReason::ChangedWhilePublishing,
-                None,
-            )?;
+            // No writer admission or publication took place. Retire this
+            // request and let normal synchronization inspect the source.
             return Err(VaultError::ConversionConflict);
         }
         Ok(self

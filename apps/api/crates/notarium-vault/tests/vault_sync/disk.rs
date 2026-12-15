@@ -455,6 +455,112 @@ async fn restart_after_trash_resumes_once_the_user_moves_their_edited_file_aside
     }
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn moving_the_edited_parent_releases_the_successor_without_a_full_scan() {
+    let fixture = Fixture::open().await;
+    let relative = "before/inbox.md";
+    let target = fixture.root.join(relative);
+    let source = fixture.root.join("before");
+    let moved = fixture.root.join("after");
+    let saved = moved.join("inbox.md");
+    fs::create_dir_all(fixture.root.join("unrelated/nested/tree")).unwrap();
+    fs::create_dir(fixture.root.join(".git")).unwrap();
+    let create = async |tag: u8| {
+        let note = NoteId::from_bytes([tag; 16]);
+        fixture
+            .store
+            .create_note_at(
+                context(&fixture.scope),
+                Mutation {
+                    identity: identity(&fixture.scope, tag),
+                    preconditions: Preconditions::default(),
+                    input: CreateNoteAt {
+                        note: note.clone(),
+                        destination: NoteDestination::EnsureSuffix {
+                            base: None,
+                            suffix: "before".into(),
+                        },
+                        slug: "inbox".into(),
+                        class: DocClass::UserDoc,
+                        carrier: "# Canonical\n".into(),
+                        folder_page: false,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        note
+    };
+    let original = create(51).await;
+    let worker = fixture.start();
+    ready(&mut worker.status(), |_| {
+        disk_id(&target).as_ref() == Some(&original)
+    })
+    .await;
+    worker.shutdown().await.unwrap();
+
+    let manual = "# My external changes\n";
+    fs::write(&target, manual).unwrap();
+    fixture
+        .store
+        .delete_note(
+            context(&fixture.scope),
+            Mutation {
+                identity: identity(&fixture.scope, 52),
+                preconditions: Preconditions::default(),
+                input: DeleteNote {
+                    note: original.clone(),
+                    disposition: DeleteDisposition::Trash,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let successor = create(53).await;
+    let worker = fixture.start();
+    let mut status = worker.status();
+    let blocked = ready(&mut status, |_| true).await;
+    assert!(
+        conflict_at(&blocked, relative, ConflictReason::ChangedWhilePublishing),
+        "{blocked:?}"
+    );
+    assert_eq!(fs::read_to_string(&target).unwrap(), manual);
+
+    // Only the parent moves. No event names the former owner's file.
+    let lock = fixture.root.join(".git/index.lock");
+    fs::write(&lock, "").unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        status.wait_for(|state| state.phase == SyncPhase::WaitingForGit),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    fs::rename(&source, &moved).unwrap();
+    fs::create_dir(&source).unwrap();
+    fs::remove_file(lock).unwrap();
+
+    let settled = tokio::time::timeout(
+        Duration::from_secs(8),
+        ready(&mut status, |_| {
+            disk_id(&saved).is_some() && disk_id(&target).as_ref() == Some(&successor)
+        }),
+    )
+    .await
+    .expect("moving the edited directory must release its previous path");
+    assert!(settled.conflicts.is_empty(), "{settled:?}");
+    assert!(settled.work.enumerated_directories <= blocked.work.enumerated_directories + 3);
+    let independent = disk_id(&saved).unwrap();
+    assert_ne!(independent, original);
+    assert_ne!(independent, successor);
+    assert!(fs::read_to_string(&saved).unwrap().ends_with(manual));
+    assert_binding(&fixture, &independent, "after/inbox.md").await;
+    assert_binding(&fixture, &successor, relative).await;
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
 enum PriorFile {
     Published,
     Missing,

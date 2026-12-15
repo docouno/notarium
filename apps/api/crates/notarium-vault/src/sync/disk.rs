@@ -125,26 +125,40 @@ enum Outcome {
 }
 
 impl Worker<'_> {
+    // A folder event need not include its children. The journal is the
+    // only source of former paths for blocked, unbound files.
+    fn include_prior_conflicts(&self, paths: &mut HashSet<PathBuf>, directory: &Path) {
+        if self.conflicts.is_empty() {
+            return;
+        }
+        let prefix = directory.join("").to_string_lossy().into_owned();
+        for (name, issue) in self.conflicts.range(prefix.clone()..) {
+            if !name.starts_with(&prefix) {
+                break;
+            }
+            if issue.preserved_path.is_none()
+                && matches!(
+                    issue.reason,
+                    ConflictReason::NameCollision
+                        | ConflictReason::InvalidCarrier
+                        | ConflictReason::CanonicalDiverged
+                        | ConflictReason::ClaimedPurgedIdentity
+                        | ConflictReason::ChangedWhilePublishing
+                )
+                && is_note(Path::new(name))
+            {
+                paths.insert(PathBuf::from(name));
+            }
+        }
+    }
+
     pub(super) fn inventory(&mut self, prefix: &Path) -> Result<HashSet<PathBuf>, VaultError> {
         let mut paths = HashSet::new();
         let mut unseen = HashSet::new();
         if prefix.as_os_str().is_empty() {
-            // An unbound candidate removed while offline has neither an
-            // observation nor a directory entry to clear its diagnostic.
+            self.include_prior_conflicts(&mut paths, prefix);
             for issue in self.conflicts.values() {
-                if issue.preserved_path.is_none()
-                    && matches!(
-                        issue.reason,
-                        ConflictReason::NameCollision
-                            | ConflictReason::InvalidCarrier
-                            | ConflictReason::CanonicalDiverged
-                            | ConflictReason::ClaimedPurgedIdentity
-                            | ConflictReason::ChangedWhilePublishing
-                    )
-                    && is_note(Path::new(&issue.path))
-                {
-                    paths.insert(PathBuf::from(&issue.path));
-                } else if issue.reason == ConflictReason::UnsafePath
+                if issue.reason == ConflictReason::UnsafePath
                     && issue.preserved_path.is_none()
                     && path_use(Path::new(&issue.path)) == PathUse::Notes
                 {
@@ -263,23 +277,21 @@ impl Worker<'_> {
                             // A checkout can recreate the source folder before
                             // the watcher drains. Include its former children
                             // even when the new directory is empty.
+                            self.include_prior_conflicts(&mut candidates, &path);
                             if let Ok(prefix) = vault_path(&path) {
                                 self.add_previous_paths(&mut candidates, Some(&prefix.key))
                                     .await?;
                             }
-                            if kind.is_some() {
-                                if path.components().count() == 1 {
-                                    abilities.extend(self.reserved.blocked_abilities(&path));
-                                }
-                                candidates.extend(self.inventory(&path)?);
-                                continue;
-                            }
-                            // A removed project can hide all of its Skill files
-                            // behind a single directory event.
+                            // The old project's .abilities directory may be
+                            // absent from a replacement tree.
                             if path.components().count() == 1 {
                                 let (_, retry) =
                                     self.reserved.observe_reserved(self.vault, &path)?;
                                 abilities.extend(retry);
+                            }
+                            if kind.is_some() {
+                                candidates.extend(self.inventory(&path)?);
+                                continue;
                             }
                         }
                         Ok(_) => {}
@@ -383,18 +395,20 @@ impl Worker<'_> {
                 // SQL can already have retired the handoff while the
                 // encrypted target was temporarily missing during restart.
                 conversions.push(intent.clone());
-            } else if action.purpose == PublishPurpose::Note
-                && self
-                    .conflicts
-                    .get(intent.target.to_string_lossy().as_ref())
-                    .is_none_or(|issue| {
-                        matches!(
-                            issue.reason,
-                            ConflictReason::UnsafePath
-                                | ConflictReason::NameCollision
-                                | ConflictReason::InvalidCarrier
-                        )
-                    })
+            } else if matches!(
+                action.purpose,
+                PublishPurpose::Note | PublishPurpose::ConflictCopy
+            ) && self
+                .conflicts
+                .get(intent.target.to_string_lossy().as_ref())
+                .is_none_or(|issue| {
+                    matches!(
+                        issue.reason,
+                        ConflictReason::UnsafePath
+                            | ConflictReason::NameCollision
+                            | ConflictReason::InvalidCarrier
+                    )
+                })
             {
                 publications.insert(note.clone());
             }

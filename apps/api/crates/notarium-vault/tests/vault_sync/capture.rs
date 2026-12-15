@@ -510,6 +510,177 @@ async fn a_declined_conversion_stays_declined_but_a_lost_reply_is_recovered() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rejected_mint_recovery_allows_the_next_edit_to_the_bound_file() {
+    const ARMOR: &str = include_str!("../../../notarium-syntax/tests/fixtures/age-v1.asc");
+    let fixture = Fixture::open().await;
+    let old = fixture.create("before", 101).await;
+    let name = Path::new("before.md");
+    let target = fixture.root.join(name);
+    let worker = fixture.start();
+    let before = ready(&mut worker.status(), |_| {
+        disk_id(&target).as_ref() == Some(&old)
+    })
+    .await;
+    worker.shutdown().await.unwrap();
+
+    // Crash after the ciphertext stage was recorded, before writer admission.
+    let ctx = context(&fixture.scope);
+    let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
+    let original = fixture
+        .store
+        .vault_observation_for(&ctx, &binding, &old)
+        .await
+        .unwrap()
+        .unwrap();
+    let vault = fixture.roots.vault().unwrap();
+    let plaintext = vault.read(name, 8192).unwrap().unwrap();
+    let command = identity(&fixture.scope, 102);
+    let operation = ContentDigest::from_bytes([103; 32]);
+    let slot = VaultDir::operation_slot(name, &operation.to_hex()).unwrap();
+    let cipher = format!("---\nclass: encrypted-note\n---\n```age\n{ARMOR}```\n");
+    let staged = vault.stage(name, &slot, cipher.as_bytes()).unwrap();
+    let key = blake3::hash(command.key.as_str().as_bytes()).to_hex();
+    let record = fixture
+        .roots
+        .data_root()
+        .root()
+        .join(format!("vault-notes-{}", binding.scope.space_id))
+        .join(binding.generation.to_hex())
+        .join(format!("{key}.mint"));
+    let prepared = serde_json::json!({
+        "key": command.key, "scope": command.scope, "actor": command.actor,
+        "hash": command.hash, "operation": operation, "old": old,
+        "new": NoteId::from_bytes([102; 16]), "base": original.revision,
+        "requested_slug": null, "revision": original.revision, "lease": null,
+        "lineage": null, "target": name, "old_file": plaintext.stamp,
+        "cipher_digest": staged.digest, "staged": staged, "retiring": false,
+    });
+    fs::write(&record, serde_json::to_vec(&prepared).unwrap()).unwrap();
+
+    // A changed timestamp invalidates the prepared command. The bound file
+    // still has its original identity and bytes.
+    fs::File::open(&target)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(10_000))
+        .unwrap();
+    let worker = fixture.start();
+    let rejected = ready(&mut worker.status(), |_| true).await;
+    worker.shutdown().await.unwrap();
+    assert_eq!(rejected.cursor, before.cursor);
+    assert_eq!(fs::read(&target).unwrap(), plaintext.bytes);
+    assert!(!record.exists() && !fixture.root.join(slot).exists());
+
+    let text = fs::read_to_string(&target).unwrap();
+    fs::write(&target, text.replace("Initial words.", "Later edit.")).unwrap();
+    let worker = fixture.start();
+    let edited = ready(&mut worker.status(), |_| true).await;
+    assert!(edited.conflicts.is_empty(), "{edited:?}");
+    assert_eq!(edited.cursor.get(), before.cursor.get() + 1);
+    let current = fixture
+        .store
+        .read_vault_note(&ctx, &old)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(current.carrier, "# Start\n\nLater edit.\n");
+    assert_eq!(disk_id(&target), Some(old));
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn purging_an_unpublished_conversion_releases_the_old_path() {
+    const ARMOR: &str = include_str!("../../../notarium-syntax/tests/fixtures/age-v1.asc");
+    let fixture = Fixture::open().await;
+    let old = fixture.create("before", 101).await;
+    let target = fixture.root.join("before.md");
+    let worker = fixture.start();
+    ready(&mut worker.status(), |_| {
+        disk_id(&target).as_ref() == Some(&old)
+    })
+    .await;
+    worker.shutdown().await.unwrap();
+
+    let saved = fixture.root.with_file_name("saved.md");
+    fs::rename(&target, &saved).unwrap();
+    let original = fs::read(&saved).unwrap();
+    let ctx = context(&fixture.scope);
+    let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
+    let base = fixture
+        .store
+        .vault_observation_for(&ctx, &binding, &old)
+        .await
+        .unwrap()
+        .unwrap();
+    let successor = NoteId::from_bytes([102; 16]);
+    let cipher = format!("---\nclass: encrypted-note\n---\n```age\n{ARMOR}```\n");
+    fixture
+        .store
+        .mint_and_purge(
+            ctx.clone(),
+            Mutation {
+                identity: identity(&fixture.scope, 102),
+                preconditions: Preconditions::default(),
+                input: MintAndPurge {
+                    old_note: old,
+                    expected_revision: base.revision,
+                    new_note: successor.clone(),
+                    new_slug: None,
+                    encrypted_carrier: cipher,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let worker = fixture.start();
+    let blocked = ready(&mut worker.status(), |_| true).await;
+    assert!(
+        blocked
+            .conflicts
+            .iter()
+            .any(|issue| issue.path == "before.md"
+                && issue.reason == ConflictReason::UnresolvedPublication),
+        "{blocked:?}"
+    );
+    assert!(!target.exists());
+    worker.shutdown().await.unwrap();
+
+    // Purging the successor turns the outstanding conversion into an
+    // ordinary purge. The old name can be reused after a complete inventory.
+    fixture
+        .store
+        .delete_note(
+            ctx.clone(),
+            Mutation {
+                identity: identity(&fixture.scope, 103),
+                preconditions: Preconditions::default(),
+                input: DeleteNote {
+                    note: successor,
+                    disposition: DeleteDisposition::Purge,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let replacement = fixture.create("before", 104).await;
+    let worker = fixture.start();
+    let settled = ready(&mut worker.status(), |_| true).await;
+    assert!(
+        fixture
+            .store
+            .vault_handoffs(&ctx, &binding)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(disk_id(&target), Some(replacement), "{settled:?}");
+    assert!(settled.conflicts.is_empty(), "{settled:?}");
+    assert_eq!(fs::read(&saved).unwrap(), original);
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn restart_retires_the_source_of_a_confirmed_rename_once() {
     replay_confirmed_publication(Install::Move).await;
 }

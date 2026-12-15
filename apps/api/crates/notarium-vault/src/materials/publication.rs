@@ -468,18 +468,6 @@ impl ReservedMaterials {
             .map(|(_, target)| target)
     }
 
-    /// The subtree inventory checks files already on disk. A blocked
-    /// projection may still have no .abilities directory to discover.
-    pub(crate) fn blocked_abilities(&self, path: &Path) -> impl Iterator<Item = NoteId> {
-        self.targets_under(path)
-            .filter_map(move |target| match target {
-                Target::Ability(id, _) if self.records[target].external_change() => {
-                    Some(id.clone())
-                }
-                _ => None,
-            })
-    }
-
     /// Watcher observations only diagnose drift. They never import reserved
     /// documents or change the approved schema or ability revision.
     pub(crate) fn observe_reserved(
@@ -555,7 +543,12 @@ impl ReservedMaterials {
         let mut record = self.recover_record(vault, record, None)?;
         let path = target.path().to_owned();
         let expected = record.current.as_ref().map(|published| &published.stamp);
-        if desired.is_none() && vault.entry_kind(&path)?.is_none() {
+        // A cancelled projection that never published has no file to
+        // withdraw. The occupied path can belong to a different Skill.
+        if desired.is_none()
+            && ((expected.is_none() && record.external_change())
+                || vault.entry_kind(&path)?.is_none())
+        {
             if record.current.take().is_some() || record.conflict.is_some() {
                 record.conflict = None;
                 self.save(record)?;

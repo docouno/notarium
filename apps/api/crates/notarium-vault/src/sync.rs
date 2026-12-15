@@ -2,7 +2,7 @@
 //! acknowledgement for the selected Desktop vault.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     io,
     path::{Path, PathBuf},
     sync::Arc,
@@ -275,7 +275,7 @@ struct Worker<'a> {
     pending: Vec<Intent>,
     captures: HashMap<ContentDigest, ArchivedCapture>,
     prior_displacements: HashSet<crate::filesystem::FileIdentity>,
-    conflicts: HashMap<String, DiskConflict>,
+    conflicts: BTreeMap<String, DiskConflict>,
     deferred: HashSet<NoteId>,
     waiting_for_path: HashMap<String, PathWaiters>,
     purge_paths: HashSet<String>,
@@ -571,8 +571,15 @@ impl<'a> Worker<'a> {
             } else {
                 handoffs
             };
+            let complete = !self.inventory_incomplete;
             self.resume_disk_changes(dirty).await?;
             self.process_dirty(std::mem::take(dirty), &handoffs).await?;
+            // A transient, nonportable name may have disappeared before
+            // validation. Rebuild coverage once on the transition, without
+            // polling persistently inaccessible paths on subsequent ticks.
+            if complete && self.inventory_incomplete {
+                return Ok(true);
+            }
             let settled = self.read_changes().await?;
             self.resume_deferred().await?;
             settled

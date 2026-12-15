@@ -163,6 +163,15 @@ async fn restoring_a_manually_edited_skill_finishes_its_pending_unbind() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_skill_can_reclaim_its_path_after_a_manual_edit_and_a_successor() {
+    reclaim_skill_path(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restoring_a_skill_in_place_clears_an_unpublished_successors_conflict() {
+    reclaim_skill_path(false).await;
+}
+
+async fn reclaim_skill_path(publish_successor: bool) {
     let fixture = Fixture::open().await;
     let relative = ".abilities/audit.md";
     let path = fixture.root.join(relative);
@@ -201,28 +210,36 @@ async fn a_skill_can_reclaim_its_path_after_a_manual_edit_and_a_successor() {
     let blocked = ready(&mut status, |_| true).await;
     assert!(blocked.conflicts.iter().any(|issue| issue.path == relative));
     assert_eq!(fs::read_to_string(&path).unwrap(), "manual edit");
-    fs::rename(&path, &saved).unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
-        ready(&mut status, |_| {
-            fs::read_to_string(&path).is_ok_and(|text| text == replacement)
+    if publish_successor {
+        fs::rename(&path, &saved).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            ready(&mut status, |_| {
+                fs::read_to_string(&path).is_ok_and(|text| text == replacement)
+            })
+            .await;
+            // Wait for a complete status report after the file became visible.
+            status.changed().await.unwrap();
         })
-        .await;
-        // Wait for a complete status report after the file became visible.
-        status.changed().await.unwrap();
-    })
-    .await
-    .expect("the successor must publish when the manual edit is moved away");
-    let reassigned = status.borrow().clone();
+        .await
+        .expect("the successor must publish when the manual edit is moved away");
+        let reassigned = status.borrow().clone();
+        assert!(reassigned.conflicts.is_empty(), "{reassigned:?}");
+    }
     worker.shutdown().await.unwrap();
 
+    if !publish_successor {
+        // Undo the edit on the witnessed inode while the successor is still blocked.
+        fs::write(&path, SKILL).unwrap();
+    }
     transition(&successor, DeleteDisposition::Trash, 72).await;
     transition(&original, DeleteDisposition::Restore, 73).await;
     let worker = start_with_skill(&fixture, &original);
     let restored = ready(&mut worker.status(), |_| true).await;
     assert!(restored.conflicts.is_empty(), "{restored:?}");
     assert_eq!(fs::read_to_string(&path).unwrap(), SKILL);
-    assert_eq!(fs::read_to_string(&saved).unwrap(), "manual edit");
-    assert!(reassigned.conflicts.is_empty(), "{reassigned:?}");
+    if publish_successor {
+        assert_eq!(fs::read_to_string(&saved).unwrap(), "manual edit");
+    }
     worker.shutdown().await.unwrap();
     fixture.runtime.shutdown().await.unwrap();
 }
@@ -246,6 +263,64 @@ async fn create_project(fixture: &Fixture) -> (FolderId, RevisionId) {
         .await
         .unwrap();
     (project, revision)
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recreating_a_moved_project_reports_its_missing_skill() {
+    use notarium_vault::ConflictReason;
+
+    let fixture = Fixture::open().await;
+    let (project, _) = create_project(&fixture).await;
+    let ability = create_skill(&fixture, Some(project)).await;
+    let worker = start_with_skill(&fixture, &ability);
+    let mut status = worker.status();
+    let relative = "project/.abilities/audit.md";
+    let path = fixture.root.join(relative);
+    let before = ready(&mut status, |_| path.exists()).await;
+    assert!(before.conflicts.is_empty(), "{before:?}");
+    // Drain the publication echo before moving the entire project.
+    for _ in 0..2 {
+        status.changed().await.unwrap();
+    }
+    let git = fixture.root.join(".git");
+    fs::create_dir(&git).unwrap();
+    let lock = git.join("index.lock");
+    fs::write(&lock, "").unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        status.wait_for(|state| state.phase == SyncPhase::WaitingForGit),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    let source = fixture.root.join("project");
+    let backup = fixture.root.join("backup");
+    fs::rename(&source, &backup).unwrap();
+    fs::create_dir(&source).unwrap();
+    let marker = fixture.root.join("marker.md");
+    fs::write(&marker, "# Marker\n").unwrap();
+    for _ in 0..2 {
+        status.changed().await.unwrap();
+    }
+    fs::remove_file(lock).unwrap();
+    let settled = ready(&mut status, |state| {
+        state.cursor > before.cursor && disk_id(&marker).is_some()
+    })
+    .await;
+    assert!(
+        settled
+            .conflicts
+            .iter()
+            .any(|item| item.path == relative && item.reason == ConflictReason::ReservedMaterial),
+        "{settled:?}"
+    );
+    assert!(!path.exists());
+    let moved = backup.join(".abilities/audit.md");
+    assert_eq!(fs::read_to_string(moved).unwrap(), SKILL);
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
 }
 
 #[cfg(target_os = "linux")]

@@ -919,6 +919,22 @@ async fn restart_acknowledges_an_applied_conversion_before_publishing_the_new_he
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn diverged_ciphertext_keeps_both_complete_carriers() {
+    reconcile_diverged_ciphertext(CopyName::Free).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_blocked_ciphertext_copy_retries_the_latest_external_save() {
+    reconcile_diverged_ciphertext(CopyName::FreedOffline).await;
+    reconcile_diverged_ciphertext(CopyName::FreedLive).await;
+}
+
+enum CopyName {
+    Free,
+    FreedOffline,
+    FreedLive,
+}
+
+async fn reconcile_diverged_ciphertext(name: CopyName) {
     use notarium_core::ports::{ExternalObservation, ExternalObservationResult, ObservedContent};
     const FIRST_ARMOR: &str = include_str!("../../notarium-syntax/tests/fixtures/age-v1.asc");
     const OTHER_ARMOR: &str = include_str!("fixtures/offline-conflict.asc");
@@ -955,7 +971,7 @@ async fn diverged_ciphertext_keeps_both_complete_carriers() {
     ready(&mut status, |_| disk_id(&main) == Some(note.clone())).await;
     supervisor.shutdown().await.unwrap();
 
-    let from_disk = carrier::materialize(
+    let mut from_disk = carrier::materialize(
         &encrypted("Disk edition", OTHER_ARMOR),
         DocClass::EncryptedNote,
         &note,
@@ -994,16 +1010,53 @@ async fn diverged_ciphertext_keeps_both_complete_carriers() {
             .unwrap()
             .as_str(),
     );
+    if !matches!(name, CopyName::Free) {
+        fs::write(&conflict, "Someone else's file").unwrap();
+        let worker = fixture.start();
+        let status = ready(&mut worker.status(), |_| true).await;
+        assert!(
+            status
+                .conflicts
+                .iter()
+                .any(|issue| issue.reason == notarium_vault::ConflictReason::NameCollision)
+        );
+        worker.shutdown().await.unwrap();
+        assert_eq!(
+            fs::read_to_string(&conflict).unwrap(),
+            "Someone else's file"
+        );
+        assert_eq!(fs::read_to_string(&main).unwrap(), from_disk);
+        from_disk = from_disk.replace("Disk edition", "Latest disk edition");
+        fs::write(&main, &from_disk).unwrap();
+        if matches!(name, CopyName::FreedOffline) {
+            fs::remove_file(&conflict).unwrap();
+        }
+    }
 
     let supervisor = fixture.start();
     let mut status = supervisor.status();
-    ready(&mut status, |state| {
-        state
+    if matches!(name, CopyName::FreedLive) {
+        ready(&mut status, |_| true).await;
+        assert_eq!(
+            fs::read_to_string(&conflict).unwrap(),
+            "Someone else's file"
+        );
+        fs::remove_file(&conflict).unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(8),
+            ready(&mut status, |_| conflict.exists()),
+        )
+        .await
+        .expect("freeing the conflict name should retry publication");
+    }
+    let settled = ready(&mut status, |_| true).await;
+    assert!(
+        settled
             .conflicts
             .iter()
-            .any(|issue| issue.reason == notarium_vault::ConflictReason::CiphertextConflict)
-    })
-    .await;
+            .any(|issue| issue.reason == notarium_vault::ConflictReason::CiphertextConflict),
+        "{settled:?}"
+    );
     assert_eq!(fs::read_to_string(&conflict).unwrap(), from_disk);
     assert_eq!(
         fs::read_to_string(&main).unwrap(),

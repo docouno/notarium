@@ -276,9 +276,12 @@ impl Worker<'_> {
                 if prior.desired.same_revision_bytes(&desired)
                     && prior.purpose == purpose && !prior.abandoned)
         {
+            // Conflict copies follow the external bytes, which may change
+            // repeatedly without advancing the canonical revision.
             let superseded = matches!(&intent.action, Action::Publish(prior)
                 if prior.desired.note == desired.note && prior.purpose == purpose
-                    && (prior.abandoned || prior.desired.revision != desired.revision));
+                    && (prior.abandoned || prior.desired.revision != desired.revision
+                        || purpose == PublishPurpose::ConflictCopy));
             if !superseded || !self.abandon_preparation(intent)? {
                 self.conflict(&target, ConflictReason::UnresolvedPublication, None)?;
                 return Ok(None);
@@ -855,7 +858,9 @@ impl Worker<'_> {
                         matches!(
                             issue.reason,
                             ConflictReason::UnsafePath | ConflictReason::ClaimedPurgedIdentity
-                        )
+                        ) || (issue.reason == ConflictReason::UnresolvedPublication
+                            && issue.preserved_path.is_none()
+                            && !self.has_unresolved_purge_work(handoff))
                     })
                 {
                     self.clear_conflict(path)?;

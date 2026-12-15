@@ -205,18 +205,36 @@ async fn hold_git_lock(fixture: &Fixture, status: &mut watch::Receiver<VaultStat
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn releasing_a_folder_name_skips_removed_arrivals() {
+    release_arrivals(false).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn releasing_a_folder_name_skips_arrivals_moved_with_their_directory() {
+    tokio::time::timeout(Duration::from_secs(20), release_arrivals(true))
+        .await
+        .expect("moving the directory must release its former conflicts");
+}
+
+#[cfg(target_os = "linux")]
+async fn release_arrivals(move_group: bool) {
     use notarium_vault::ConflictReason;
 
     let fixture = Fixture::open().await;
     let owner = fixture.create("taken", 101).await;
     let occupied = fixture.root.join("taken.md");
     let folder = fixture.root.join("taken");
-    fs::create_dir(&folder).unwrap();
+    let group = if move_group {
+        folder.join("group")
+    } else {
+        folder.clone()
+    };
+    fs::create_dir_all(&group).unwrap();
     let worker = fixture.start();
     let mut status = worker.status();
     ready(&mut status, |_| disk_id(&occupied).as_ref() == Some(&owner)).await;
 
-    let removed: Vec<_> = (0..16).map(|i| folder.join(format!("{i}.md"))).collect();
+    let removed: Vec<_> = (0..16).map(|i| group.join(format!("{i}.md"))).collect();
     let live = folder.join("live.md");
     for path in removed.iter().chain([&live]) {
         fs::write(path, "# Arrival\n").unwrap();
@@ -231,13 +249,33 @@ async fn releasing_a_folder_name_skips_removed_arrivals() {
             .iter()
             .all(|issue| issue.reason == ConflictReason::NameCollision)
     );
-    for path in &removed {
-        fs::remove_file(path).unwrap();
-    }
-    let before = ready(&mut status, |state| {
-        state.conflicts.len() == 1 && state.conflicts[0].path == "taken/live.md"
-    })
-    .await;
+    let before = if move_group {
+        // The rename names only the directory. Its unbound children have
+        // no SQL observations to tell the worker which old names to release.
+        let free = fixture.root.join("free");
+        fs::rename(group, &free).unwrap();
+        let moved = ready(&mut status, |state| {
+            state.cursor > blocked.cursor
+                && removed
+                    .iter()
+                    .all(|path| disk_id(&free.join(path.file_name().unwrap())).is_some())
+        })
+        .await;
+        // Drain the new files' publication echoes before counting retries.
+        let marker = fixture.root.join("marker.md");
+        fs::write(&marker, "# Marker\n").unwrap();
+        ready(&mut status, |state| {
+            state.cursor > moved.cursor && disk_id(&marker).is_some()
+        })
+        .await
+    } else {
+        for path in &removed {
+            fs::remove_file(path).unwrap();
+        }
+        ready(&mut status, |state| state.conflicts.len() == 1).await
+    };
+    assert_eq!(before.conflicts.len(), 1, "{before:?}");
+    assert_eq!(before.conflicts[0].path, "taken/live.md");
     assert_eq!(disk_id(&live), None);
 
     // The remaining import proves that the worker drained the waiting group.
@@ -246,6 +284,48 @@ async fn releasing_a_folder_name_skips_removed_arrivals() {
     assert!(settled.conflicts.is_empty(), "{settled:?}");
     let checks = settled.work.path_checks - before.work.path_checks;
     assert!(checks < removed.len() as u64, "{checks} path checks");
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_vanished_nonportable_name_does_not_block_later_trash() {
+    let fixture = Fixture::open().await;
+    let note = fixture.create("other", 101).await;
+    let other = fixture.root.join("other.md");
+    let worker = fixture.start();
+    let mut status = worker.status();
+    let before = ready(&mut status, |_| disk_id(&other).as_ref() == Some(&note)).await;
+
+    let lock = hold_git_lock(&fixture, &mut status).await;
+    let temporary = fixture.root.join("aux.md");
+    fs::write(&temporary, "# Temporary\n").unwrap();
+    fs::remove_file(temporary).unwrap();
+    let marker = fixture.root.join("marker.md");
+    fs::write(&marker, "# Marker\n").unwrap();
+    fs::remove_file(lock).unwrap();
+    // The marker proves the worker processed the checkout window.
+    let after = ready(&mut status, |state| {
+        state.cursor > before.cursor && disk_id(&marker).is_some()
+    })
+    .await;
+    fs::remove_file(other).unwrap();
+    let settled = tokio::time::timeout(
+        Duration::from_secs(8),
+        ready(&mut status, |state| state.cursor > after.cursor),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("later Trash was blocked: {:?}", status.borrow()));
+    assert!(settled.conflicts.is_empty(), "{settled:?}");
+    assert!(
+        fixture
+            .store
+            .read_vault_note(&context(&fixture.scope), &note)
+            .await
+            .unwrap()
+            .is_none()
+    );
     worker.shutdown().await.unwrap();
     fixture.runtime.shutdown().await.unwrap();
 }
