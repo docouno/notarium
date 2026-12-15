@@ -753,7 +753,7 @@ impl Worker<'_> {
 
     async fn retire_observation(&mut self, old: VaultObservation) -> Result<(), VaultError> {
         let relative = PathBuf::from(&old.path.relative);
-        match self.read_disk(&relative) {
+        match self.read_retired_file(&relative) {
             Ok(Some(file)) if same_file(&old.file, &file.stamp) => {
                 let intent = self.plan_withdrawal(&relative, &file.stamp)?;
                 self.withdraw_bound(&intent, old).await
@@ -954,7 +954,7 @@ impl Worker<'_> {
     }
 
     fn withdraw_handoff(&mut self, path: &Path, handoff: &VaultHandoff) -> Result<(), VaultError> {
-        match self.read_disk(path) {
+        match self.read_retired_file(path) {
             Ok(Some(file)) if same_file(&handoff.observation.file, &file.stamp) => {
                 if !self.withdraw(path, &file.stamp)? {
                     self.inventory_incomplete = true;
@@ -1190,6 +1190,27 @@ impl Worker<'_> {
         })
     }
 
+    // The disk can have changed since SQL acknowledged installation. A
+    // later valid ciphertext edit is still a valid conversion destination.
+    pub(super) fn encrypted_destination(
+        &mut self,
+        path: &Path,
+        note: &NoteId,
+    ) -> Result<bool, VaultError> {
+        match self.read_disk(path) {
+            Ok(Some(file)) => Ok(super::disk::markdown(&file)
+                .ok()
+                .and_then(|text| carrier::inspect(text).ok())
+                .is_some_and(|carrier| {
+                    carrier.class == DocClass::EncryptedNote
+                        && carrier.asserted_id.as_ref().is_none_or(|id| id == note)
+                })),
+            Ok(None) => Ok(false),
+            Err(error) if path_error(&error) => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     // A later edit belongs to the installed binding. Once the SQL stamp
     // proves installation, never retry the write underneath that edit.
     // Return false only if this publication has no matching confirmation.
@@ -1214,26 +1235,11 @@ impl Worker<'_> {
         }
         // Keep the plaintext witness until the conversion has a valid
         // encrypted destination. An absent path cannot authorize cleanup.
-        if action.purpose == PublishPurpose::Conversion {
-            let valid = match self.read_disk(&intent.target) {
-                Ok(Some(file)) => super::disk::markdown(&file)
-                    .ok()
-                    .and_then(|text| carrier::inspect(text).ok())
-                    .is_some_and(|carrier| {
-                        carrier.class == DocClass::EncryptedNote
-                            && carrier
-                                .asserted_id
-                                .as_ref()
-                                .is_none_or(|id| id == &desired.note)
-                    }),
-                Ok(None) => false,
-                Err(error) if path_error(&error) => false,
-                Err(error) => return Err(error.into()),
-            };
-            if !valid {
-                self.conflict(&intent.target, ConflictReason::UnresolvedPublication, None)?;
-                return Ok(true);
-            }
+        if action.purpose == PublishPurpose::Conversion
+            && !self.encrypted_destination(&intent.target, &desired.note)?
+        {
+            self.conflict(&intent.target, ConflictReason::UnresolvedPublication, None)?;
+            return Ok(true);
         }
         let slot = publication::slot(intent)?;
         let displaced = VaultDir::displaced_slot(&slot)?;

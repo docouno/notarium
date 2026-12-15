@@ -24,10 +24,10 @@ use serde::{Deserialize, Serialize};
 use super::{FIELDS_SCHEMA_PATH, no_access, schema_yaml};
 use crate::{
     filesystem::{
-        CaptureCleanup, EntryKind, FileStamp, PublishMode, VaultDir, path_error, same_file_content,
-        sync_dir,
+        CaptureCleanup, EntryKind, FileStamp, PublishMode, VaultDir, path_error, random_digest,
+        same_file_content, sync_dir,
     },
-    journal::{open_or_create, random_digest, read_records, write_record},
+    journal::{open_or_create, read_records, write_record},
     paths::{digest, file_identity, watcher_key},
 };
 

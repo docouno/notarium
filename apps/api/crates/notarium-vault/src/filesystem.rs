@@ -67,6 +67,12 @@ pub(crate) fn path_error(error: &io::Error) -> bool {
 const STAGE_PREFIX: &str = ".notarium-stage-";
 const DISPLACED_PREFIX: &str = ".notarium-displaced-";
 
+pub(crate) fn random_digest() -> io::Result<ContentDigest> {
+    let mut bytes = [0; 32];
+    getrandom::fill(&mut bytes).map_err(|_| io::Error::other("system entropy unavailable"))?;
+    Ok(ContentDigest::from_bytes(bytes))
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 pub struct FileIdentity {
     pub volume: u64,
@@ -436,10 +442,7 @@ impl VaultDir {
                     return Ok(Publication::Conflict);
                 }
                 if mode == PublishMode::Conversion {
-                    let recovery = self.recovery.for_conversion(&parent)?;
-                    let displaced = Self::displaced_slot(slot)?;
-                    let displaced_name = displaced.file_name().expect("validated slot");
-                    self.recovery.probe(&recovery, stage_name, displaced_name)?;
+                    self.recovery.probe(&parent)?;
                 }
                 before_namespace_change();
                 let displaced = Self::displaced_slot(slot)?;
@@ -483,16 +486,9 @@ impl VaultDir {
 
     /// Verify the exact selected volume can perform an atomic conversion before
     /// admitting a local Mint-and-Purge. Probe files contain only marker bytes.
-    pub fn probe_conversion(&self, target: &Path, probe_id: &str) -> io::Result<()> {
+    pub fn probe_conversion(&self, target: &Path) -> io::Result<()> {
         let (parent, _) = self.parent(target)?;
-        let recovery = self.recovery.for_conversion(&parent)?;
-        let slot = Self::operation_slot(target, probe_id)?;
-        let displaced = Self::displaced_slot(&slot)?;
-        self.recovery.probe(
-            &recovery,
-            slot.file_name().expect("validated probe slot"),
-            displaced.file_name().expect("validated probe slot"),
-        )
+        self.recovery.probe(&parent)
     }
 
     /// Capture the actual directory entry before verification. Replaced or

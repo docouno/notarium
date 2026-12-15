@@ -31,10 +31,10 @@ use tokio::{
 };
 
 use crate::{
-    filesystem::{EntryKind, ValidatedRoots, VaultDir},
+    filesystem::{EntryKind, ValidatedRoots, VaultDir, random_digest},
     journal::{
         ArchivedCapture, ConflictReason, DiskConflict, Intent, Journal, MAX_ENTRY_BYTES,
-        PendingMove, random_digest, read_record, write_record,
+        PendingMove, read_record, write_record,
     },
     materials::{MaterialError, ReservedMaterials},
     paths::{GIT_LOCK, file_identity, vault_path},

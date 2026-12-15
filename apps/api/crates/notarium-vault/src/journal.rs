@@ -16,7 +16,7 @@ use notarium_core::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    filesystem::{FileIdentity, FileStamp, sync_dir},
+    filesystem::{FileIdentity, FileStamp, random_digest, sync_dir},
     paths::digest,
     sync::PendingMint,
 };
@@ -119,12 +119,6 @@ pub(crate) fn open_or_create(parent: &Dir, name: &str) -> io::Result<Dir> {
         }
         result => result,
     }
-}
-
-pub(crate) fn random_digest() -> io::Result<ContentDigest> {
-    let mut bytes = [0; 32];
-    getrandom::fill(&mut bytes).map_err(|_| io::Error::other("system entropy unavailable"))?;
-    Ok(ContentDigest::from_bytes(bytes))
 }
 
 fn sync(dir: &Dir) -> io::Result<()> {

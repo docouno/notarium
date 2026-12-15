@@ -19,8 +19,8 @@ use serde::{Deserialize, Serialize};
 use super::{Conversion, ConversionPublication, VaultError, Worker, disk::markdown};
 use crate::{
     carrier,
-    filesystem::{CapturedFile, FileStamp, VaultDir, path_error},
-    journal::{Action, ConflictReason, PublishPurpose, random_digest},
+    filesystem::{CapturedFile, FileStamp, VaultDir, path_error, random_digest},
+    journal::{Action, ConflictReason, PublishPurpose},
     paths::{digest, same_file},
 };
 
@@ -129,8 +129,7 @@ impl Worker<'_> {
                 DocClass::EncryptedNote,
                 &request.input.new_note,
             )?;
-            self.vault
-                .probe_conversion(&target, &random_digest()?.to_hex())?;
+            self.vault.probe_conversion(&target)?;
             PendingMint {
                 key: request.identity.key.clone(),
                 scope: request.identity.scope.clone(),
@@ -254,20 +253,20 @@ impl Worker<'_> {
                     .apply_conversion(handoff, path, successor)
                     .await;
             }
-            let observation = self
+            let Some(observation) = self
                 .store
-                .vault_observation_for(
-                    &self.config.context,
-                    &self.binding,
-                    &committed.value.new_note.note,
-                )
-                .await?;
+                .vault_observation_for(&self.config.context, &self.binding, successor)
+                .await? else {
+                return Ok(ConversionPublication::Pending);
+            };
             let capture_pending = self.captures.values().any(|capture| capture.successor.as_ref() == Some(successor));
             let publication_pending = self.pending.iter().any(|intent| matches!(
                 &intent.action, Action::Publish(action)
                     if action.purpose == PublishPurpose::Conversion && &action.desired.note == successor
             ));
-            Ok(if observation.is_none() || publication_pending {
+            Ok(if publication_pending
+                || !self.encrypted_destination(Path::new(&observation.path.relative), successor)?
+            {
                 ConversionPublication::Pending
             } else if capture_pending {
                 ConversionPublication::CleanupPending

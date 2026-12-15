@@ -154,6 +154,15 @@ async fn markdown_named_directory_does_not_block_independent_trash() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_directory_replacing_a_published_note_does_not_block_independent_trash() {
+    replace_published_note_with_directory(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_directory_replacing_a_purged_note_releases_the_handoff_and_allows_trash() {
+    replace_published_note_with_directory(true).await;
+}
+
+async fn replace_published_note_with_directory(purge: bool) {
     let fixture = Fixture::open().await;
     let guide = fixture.create("Guide", 51).await;
     let other = fixture.create("other", 52).await;
@@ -171,6 +180,44 @@ async fn a_directory_replacing_a_published_note_does_not_block_independent_trash
     fs::create_dir(&path).unwrap();
     let asset = path.join("asset.txt");
     fs::write(&asset, "external").unwrap();
+    if purge {
+        let ctx = context(&fixture.scope);
+        fixture
+            .store
+            .delete_note(
+                ctx.clone(),
+                Mutation {
+                    identity: identity(&fixture.scope, 53),
+                    preconditions: Preconditions::default(),
+                    input: DeleteNote {
+                        note: guide.clone(),
+                        disposition: DeleteDisposition::Purge,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
+        let pending = fixture.store.vault_handoffs(&ctx, &binding).await.unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].old_note, guide);
+        let worker = fixture.start();
+        let mut status = worker.status();
+        ready(&mut status, |_| true).await;
+        assert_later_trash(&fixture, &mut status, &other).await;
+        assert!(
+            fixture
+                .store
+                .vault_handoffs(&ctx, &binding)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(fs::read_to_string(asset).unwrap(), "external");
+        worker.shutdown().await.unwrap();
+        fixture.runtime.shutdown().await.unwrap();
+        return;
+    }
     let worker = fixture.start();
     let mut status = worker.status();
     let before = ready(&mut status, |_| true).await;
@@ -631,6 +678,11 @@ async fn restart_after_trash_binds_the_new_owner_when_the_old_file_remains() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restart_after_trash_publishes_the_successor_when_a_directory_is_removed() {
+    restart_with_reused_path(DeleteDisposition::Trash, PriorFile::Directory).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn restart_after_trash_resumes_once_the_user_moves_their_edited_file_aside() {
     for offline in [false, true] {
         restart_with_reused_path(DeleteDisposition::Trash, PriorFile::Edited { offline }).await;
@@ -746,6 +798,7 @@ async fn moving_the_edited_parent_releases_the_successor_without_a_full_scan() {
 enum PriorFile {
     Published,
     Missing,
+    Directory,
     Edited { offline: bool },
 }
 
@@ -766,6 +819,10 @@ async fn restart_with_reused_path(disposition: DeleteDisposition, prior: PriorFi
         let manual = "# My external changes\n";
         match prior {
             PriorFile::Missing => fs::remove_file(&path).unwrap(),
+            PriorFile::Directory => {
+                fs::remove_file(&path).unwrap();
+                fs::create_dir(&path).unwrap();
+            }
             PriorFile::Edited { .. } => fs::write(&path, manual).unwrap(),
             PriorFile::Published => {}
         }
@@ -798,6 +855,20 @@ async fn restart_with_reused_path(disposition: DeleteDisposition, prior: PriorFi
         let relative = format!("{slug}.md");
         let target = fixture.root.join(&relative);
         let worker = fixture.start();
+        if matches!(prior, PriorFile::Directory) {
+            let blocked = ready(&mut worker.status(), |_| true).await;
+            assert!(path.is_dir());
+            assert!(!blocked.conflicts.is_empty(), "{blocked:?}");
+            fs::remove_dir(&path).unwrap();
+            tokio::time::timeout(
+                Duration::from_secs(8),
+                ready(&mut worker.status(), |state| {
+                    state.conflicts.is_empty() && disk_id(&target).as_ref() == Some(&replacement)
+                }),
+            )
+            .await
+            .expect("removing the directory should release the previous owner's path");
+        }
         let worker = if let PriorFile::Edited { offline } = prior {
             let blocked = ready(&mut worker.status(), |_| true).await;
             assert!(
@@ -1075,6 +1146,15 @@ async fn folder_rename_releases_a_blocked_publication_live_and_on_restart() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reverting_invalid_bytes_in_place_clears_the_diagnostic_across_restart() {
+    repair_invalid_note(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn moving_a_repaired_note_offline_clears_the_old_diagnostic_on_restart() {
+    repair_invalid_note(true).await;
+}
+
+async fn repair_invalid_note(move_offline: bool) {
     let fixture = Fixture::open().await;
     let note = fixture.create("restore", 27).await;
     let path = fixture.root.join("restore.md");
@@ -1095,15 +1175,27 @@ async fn reverting_invalid_bytes_in_place_clears_the_diagnostic_across_restart()
         "{invalid:?}"
     );
     assert_eq!(fs::read(&path).unwrap(), [0xff, 0xfe]);
-    fs::write(&path, original).unwrap();
-    let settled = ready(&mut status, |state| state.conflicts.is_empty()).await;
-    assert_eq!(settled.cursor, before.cursor);
-    worker.shutdown().await.unwrap();
+    let relative = if move_offline {
+        worker.shutdown().await.unwrap();
+        fs::write(&path, original).unwrap();
+        fs::rename(&path, fixture.root.join("fixed.md")).unwrap();
+        "fixed.md"
+    } else {
+        fs::write(&path, original).unwrap();
+        let settled = ready(&mut status, |state| state.conflicts.is_empty()).await;
+        assert_eq!(settled.cursor, before.cursor);
+        worker.shutdown().await.unwrap();
+        "restore.md"
+    };
 
     let worker = fixture.start();
     let restarted = ready(&mut worker.status(), |_| true).await;
     assert!(restarted.conflicts.is_empty(), "{restarted:?}");
-    assert_binding(&fixture, &note, "restore.md").await;
+    assert_eq!(disk_id(&fixture.root.join(relative)).as_ref(), Some(&note));
+    assert_binding(&fixture, &note, relative).await;
+    if move_offline {
+        assert!(!path.exists());
+    }
     worker.shutdown().await.unwrap();
     fixture.runtime.shutdown().await.unwrap();
 }

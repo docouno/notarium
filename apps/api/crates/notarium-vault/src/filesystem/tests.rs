@@ -530,7 +530,7 @@ fn conversion_has_no_plaintext_copy_and_checks_atomic_support() {
     let fixture = Fixture::new();
     let roots = fixture.open();
     let vault = roots.vault().unwrap();
-    vault.probe_conversion(path(), "0101010101010101").unwrap();
+    vault.probe_conversion(path()).unwrap();
     assert!(vault.list(Path::new("")).unwrap().is_empty());
     fixture.write(NOTE, b"plaintext example");
     let expected = vault.read(path(), 32).unwrap().unwrap().stamp;

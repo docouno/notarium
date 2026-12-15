@@ -584,9 +584,7 @@ impl Worker<'_> {
                 Err(error) if path_error(&error) => {
                     // A directory occupying a bound filename is a local
                     // conflict. Its accessible subtree was already scanned.
-                    if error.kind() != io::ErrorKind::InvalidInput
-                        || self.vault.open_dir(&relative).is_err()
-                    {
+                    if !self.directory_in_place_of_note(&relative, &error) {
                         self.inventory_incomplete = true;
                     }
                     self.conflict(&relative, ConflictReason::UnsafePath, None)?;
@@ -828,6 +826,19 @@ impl Worker<'_> {
         self.note_probe(path, self.vault.entry_kind(path))
     }
 
+    fn directory_in_place_of_note(&self, path: &Path, error: &io::Error) -> bool {
+        error.kind() == io::ErrorKind::InvalidInput && self.vault.open_dir(path).is_ok()
+    }
+
+    // Only a retired owner can release a name held by a directory. The
+    // inventory still checks its children for moved files before purge.
+    pub(super) fn read_retired_file(&mut self, path: &Path) -> io::Result<Option<ObservedFile>> {
+        match self.read_disk(path) {
+            Err(error) if self.directory_in_place_of_note(path, &error) => Ok(None),
+            result => result,
+        }
+    }
+
     pub(super) fn read_disk(&mut self, relative: &Path) -> io::Result<Option<ObservedFile>> {
         self.work.path_checks += 1;
         let result = self.note_probe(relative, self.vault.read(relative, MAX_NOTE_BYTES))?;
@@ -1066,14 +1077,7 @@ impl Worker<'_> {
                 } else {
                     self.known.remove(&old.path.key);
                 }
-                if path.key == old.path.key
-                    && self
-                        .conflicts
-                        .get(old.path.relative.as_str())
-                        .is_some_and(|issue| issue.reason == ConflictReason::UnsafePath)
-                {
-                    self.clear_conflict(Path::new(&old.path.relative))?;
-                }
+                self.clear_disk_conflict(Path::new(&old.path.relative))?;
                 let current = self
                     .store
                     .vault_observation_for(&self.config.context, &self.binding, &old.note)
@@ -1390,6 +1394,11 @@ impl Worker<'_> {
             Ok(_) => {
                 self.release_binding(&old.path.key);
                 self.clear_conflict(path)
+            }
+            // Trash may have committed while an inaccessible path kept
+            // the old binding alive. Recheck its owner now that it is free.
+            Err(PortError::Domain(DomainError::ResourceNotFound)) => {
+                self.materialize(&old.note).await
             }
             Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
                 if diagnostic.reason == ValidationReason::CursorStale =>

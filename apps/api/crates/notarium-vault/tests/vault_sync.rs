@@ -763,6 +763,17 @@ async fn restart_replaces_a_proven_unapplied_stage_with_the_current_revision() {
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn restart_acknowledges_an_applied_conversion_before_publishing_the_new_head() {
+    restart_conversion(false).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restart_retries_conversion_after_an_interrupted_volume_probe() {
+    restart_conversion(true).await;
+}
+
+#[cfg(target_os = "linux")]
+async fn restart_conversion(interrupted_probe: bool) {
     use notarium_core::ports::{ExternalObservation, ExternalObservationResult, ObservedContent};
     use notarium_vault::filesystem::{Publication, PublishMode, VaultDir};
 
@@ -846,6 +857,34 @@ async fn restart_acknowledges_an_applied_conversion_before_publishing_the_new_he
     serde_json::to_writer(&file, &intent).unwrap();
     file.sync_all().unwrap();
     drop(file);
+    if interrupted_probe {
+        // The process stopped after creating the first private probe file,
+        // with the ciphertext staged and the original name still untouched.
+        vault.probe_conversion(name).unwrap();
+        let probe = fixture
+            .roots
+            .data_root()
+            .root()
+            .join("vault-recovery/.probe");
+        fs::write(probe.join(slot.file_name().unwrap()), b"").unwrap();
+        let worker = fixture.start();
+        let state = ready(&mut worker.status(), |_| true).await;
+        assert_eq!(fs::read_to_string(&path).unwrap(), bytes, "{state:?}");
+        assert_eq!(state.cursor, converted.receipt.seq());
+        assert!(state.conflicts.is_empty(), "{state:?}");
+        assert!(!record.exists() && !fixture.root.join(slot).exists());
+        assert!(
+            fixture
+                .store
+                .vault_handoffs(&ctx, &binding)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        worker.shutdown().await.unwrap();
+        fixture.runtime.shutdown().await.unwrap();
+        return;
+    }
     let published = vault
         .publish(
             name,
@@ -1599,6 +1638,17 @@ async fn a_folder_name_can_be_reused_after_the_old_folder_moves() {
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn local_conversion_replays_its_receipt_and_keeps_the_checked_path() {
+    replay_local_conversion(false).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn conversion_replay_stays_pending_when_plaintext_returns_before_restart() {
+    replay_local_conversion(true).await;
+}
+
+#[cfg(target_os = "linux")]
+async fn replay_local_conversion(restore_plaintext: bool) {
     const ARMOR: &str = include_str!("../../notarium-syntax/tests/fixtures/age-v1.asc");
     let fixture = Fixture::open().await;
     let old = fixture.create("checked-name", 41).await;
@@ -1652,12 +1702,25 @@ async fn local_conversion_replays_its_receipt_and_keeps_the_checked_path() {
         .find(|issue| issue.path == "checked-name.md")
         .and_then(|issue| issue.preserved_path.as_ref())
         .unwrap();
-    assert!(
-        fs::read_to_string(capture)
-            .unwrap()
-            .contains("Initial words.")
-    );
+    let original = fs::read_to_string(capture).unwrap();
+    assert!(original.contains("Initial words."));
     drop(editor);
+    if restore_plaintext {
+        supervisor.shutdown().await.unwrap();
+        fs::write(&target, &original).unwrap();
+        let worker = fixture.start();
+        ready(&mut worker.status(), |_| true).await;
+        let replay = worker.mint_and_purge(request).await.unwrap();
+        assert_eq!(
+            replay.committed.receipt.seq(),
+            result.committed.receipt.seq()
+        );
+        assert_eq!(replay.publication, ConversionPublication::Pending);
+        assert_eq!(fs::read_to_string(target).unwrap(), original);
+        worker.shutdown().await.unwrap();
+        fixture.runtime.shutdown().await.unwrap();
+        return;
+    }
     let repeated = supervisor.mint_and_purge(request).await.unwrap();
     assert_eq!(repeated.publication, ConversionPublication::Complete);
     assert!(!capture.exists());

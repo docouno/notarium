@@ -1,5 +1,5 @@
 use std::{
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     io,
     path::{Path, PathBuf},
 };
@@ -56,7 +56,7 @@ impl RecoveryRoot {
         Ok(Some(dir))
     }
 
-    pub(super) fn for_conversion(&self, source: &Dir) -> io::Result<Dir> {
+    fn for_conversion(&self, source: &Dir) -> io::Result<Dir> {
         let recovery = self
             .open(true)?
             .expect("create opens the recovery directory");
@@ -75,13 +75,16 @@ impl RecoveryRoot {
 
     /// Exercise the same mounted filesystem using only private probe names.
     /// A marker must never require an unlink-by-name in the shared vault.
-    pub(super) fn probe(&self, recovery: &Dir, from: &OsStr, to: &OsStr) -> io::Result<()> {
+    pub(super) fn probe(&self, source: &Dir) -> io::Result<()> {
+        let recovery = &self.for_conversion(source)?;
         let probe = roots::open_or_create_private_dir(recovery, OsStr::new(".probe"))?;
         platform::verify_private_dir(&probe)?;
-        platform::probe_conversion(&probe, from, to)?;
+        // A crash can strand a marker. A retry of the same durable intent
+        // must never depend on deleting or reusing its previous probe.
+        let id = super::random_digest()?.to_hex();
+        platform::probe_conversion(&probe, OsStr::new(&id), OsStr::new(&format!("{id}-to")))?;
 
-        let mut marker = from.to_owned();
-        marker.push("-probe");
+        let marker = OsString::from(format!("{id}-probe"));
         let mut options = OpenOptions::new();
         options
             .read(true)

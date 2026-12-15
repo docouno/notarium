@@ -105,7 +105,7 @@ async fn active_folder_at_tx(
         query_as,
         "SELECT folder_id, slug, head_rev_id FROM folder_heads
          WHERE space_id = $1 AND parent_folder_id = $2 AND slug_fold = $3
-           AND lifecycle_state = 'active'",
+           AND lifecycle_state = 'active' AND is_root = 0",
         fetch_optional,
         space.as_str(),
         parent.as_str(),
