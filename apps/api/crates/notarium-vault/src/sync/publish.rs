@@ -4,7 +4,7 @@ use notarium_canonical::vault::{VaultHandoff, VaultNote, VaultObservation};
 use notarium_core::{
     classes::DocClass,
     error::PortError,
-    ids::{ContentDigest, NoteId},
+    ids::{ContentDigest, NoteId, RevisionId},
     ports::FilenamePin,
 };
 
@@ -54,7 +54,7 @@ impl Worker<'_> {
             .await?;
         let Some(current) = self.store.read_vault_note(&self.config.context, id).await? else {
             self.journal.clear_conversion_name(id)?;
-            self.release_former_targets(id, None)?;
+            self.release_former_targets(id, None, None)?;
             if let Some(previous) = previous {
                 self.retire_observation(previous).await?;
             }
@@ -121,7 +121,11 @@ impl Worker<'_> {
         let reserved = occupied || self.purge_paths.contains(&key);
         // An unapplied plan for a successor must not hold up the purge
         // that will allow it to publish. Keep uncertain stages for recovery.
-        self.release_former_targets(id, (!reserved).then_some(&target))?;
+        self.release_former_targets(
+            id,
+            (!reserved).then_some(&target),
+            Some(&current.note.revision),
+        )?;
         if reserved || self.blocks_publication(&target, id) {
             self.waiting_for_path.entry(key).or_default().publication = Some(id.clone());
             if occupied
@@ -182,14 +186,23 @@ impl Worker<'_> {
         &mut self,
         note: &NoteId,
         target: Option<&Path>,
+        revision: Option<&RevisionId>,
     ) -> Result<(), VaultError> {
         let former = self
             .pending
             .iter()
             .filter(|intent| {
-                Some(intent.target.as_path()) != target
-                    && matches!(&intent.action, Action::Publish(action)
-                        if action.purpose == PublishPurpose::Note && &action.desired.note == note)
+                let Action::Publish(action) = &intent.action else {
+                    return false;
+                };
+                &action.desired.note == note
+                    && match action.purpose {
+                        PublishPurpose::Note => Some(intent.target.as_path()) != target,
+                        // Copy names contain the canonical revision. A newer
+                        // head cannot use a blocked preparation for the old name.
+                        PublishPurpose::ConflictCopy => Some(&action.desired.revision) != revision,
+                        PublishPurpose::Conversion => false,
+                    }
             })
             .cloned()
             .collect::<Vec<_>>();
@@ -1158,14 +1171,20 @@ impl Worker<'_> {
                             .await?;
                         if self
                             .store
-                            .vault_is_purge_fenced(
-                                &self.config.context,
-                                &self.binding,
-                                &desired.note,
-                            )
+                            .read_vault_note(&self.config.context, &desired.note)
                             .await?
+                            .is_none()
                         {
+                            // Trash can land between the rename and its SQL
+                            // confirmation. The installed stage proves which
+                            // file to withdraw, even for an in-place update.
                             self.plan_withdrawal(&intent.target, &stamp)?;
+                            if let Some(old) = expected
+                                && intent.target == Path::new(&old.path.relative)
+                                && !same_file(&old.file, &stamp)
+                            {
+                                self.forget_observation(old).await?;
+                            }
                         } else {
                             let actual = VaultObservation {
                                 note: desired.note.clone(),
@@ -1189,8 +1208,10 @@ impl Worker<'_> {
                     }
                     self.finish_publication(intent, captured)?;
                 }
-                Ok(None) if action.purpose != PublishPurpose::ConflictCopy => {
-                    if self.recover_confirmed(&intent).await? {
+                Ok(None) => {
+                    if action.purpose != PublishPurpose::ConflictCopy
+                        && self.recover_confirmed(&intent).await?
+                    {
                         continue;
                     }
                     // The seed checks same-revision destinations in materialize
@@ -1203,7 +1224,6 @@ impl Worker<'_> {
                         self.abandon_preparation(&mut intent)?;
                     }
                 }
-                Ok(None) => {}
                 Ok(Some(Placement::Conflict(path))) => {
                     self.conflict(&intent.target, ConflictReason::ChangedWhilePublishing, path)?;
                 }
@@ -1214,7 +1234,7 @@ impl Worker<'_> {
             }
         }
         // Take a fresh snapshot after publications have retired their children
-        // and any purge-fenced targets have been scheduled for withdrawal.
+        // and any inactive targets have been scheduled for withdrawal.
         let withdrawals = self
             .pending
             .iter()

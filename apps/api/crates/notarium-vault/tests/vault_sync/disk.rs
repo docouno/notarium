@@ -152,6 +152,130 @@ async fn markdown_named_directory_does_not_block_independent_trash() {
     fixture.runtime.shutdown().await.unwrap();
 }
 
+async fn assert_later_trash(
+    fixture: &Fixture,
+    status: &mut watch::Receiver<VaultStatus>,
+    other: &NoteId,
+) {
+    let path = fixture.root.join("other.md");
+    assert_eq!(disk_id(&path).as_ref(), Some(other));
+    let before = status.borrow().cursor;
+    fs::remove_file(path).unwrap();
+    let settled = tokio::time::timeout(
+        Duration::from_secs(8),
+        ready(status, |state| state.cursor > before),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("independent Trash was blocked: {:?}", status.borrow()));
+    assert!(settled.conflicts.is_empty(), "{settled:?}");
+    assert!(
+        fixture
+            .store
+            .read_vault_note(&context(&fixture.scope), other)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn moving_a_directory_with_a_nonportable_child_resumes_trash() {
+    let fixture = Fixture::open().await;
+    let other = fixture.create("other", 54).await;
+    let group = fixture.root.join("group");
+    let trash = fixture.root.join(".trash");
+    fs::create_dir(&group).unwrap();
+    fs::create_dir(&trash).unwrap();
+    fs::write(group.join("aux.md"), "# External\n").unwrap();
+    let worker = fixture.start();
+    let mut status = worker.status();
+    let blocked = ready(&mut status, |_| true).await;
+    assert!(conflict_at(
+        &blocked,
+        "group/aux.md",
+        ConflictReason::UnsafePath
+    ));
+
+    // The watcher sees the parent rename, with no event for aux.md.
+    fs::rename(group, trash.join("group")).unwrap();
+    let marker = fixture.root.join("marker.md");
+    fs::write(&marker, "# Marker\n").unwrap();
+    ready(&mut status, |state| {
+        state.cursor > blocked.cursor && disk_id(&marker).is_some()
+    })
+    .await;
+    assert_later_trash(&fixture, &mut status, &other).await;
+    let saved = trash.join("group/aux.md");
+    assert_eq!(fs::read(saved).unwrap(), b"# External\n");
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn removing_an_invalid_purge_carrier_releases_the_handoff_and_resumes_trash() {
+    let fixture = Fixture::open().await;
+    let old = fixture.create("purged", 55).await;
+    let other = fixture.create("other", 56).await;
+    let path = fixture.root.join("purged.md");
+    let worker = fixture.start();
+    ready(&mut worker.status(), |_| {
+        disk_id(&path).as_ref() == Some(&old)
+    })
+    .await;
+    worker.shutdown().await.unwrap();
+
+    fs::write(&path, [0xff, 0x80]).unwrap();
+    let ctx = context(&fixture.scope);
+    fixture
+        .store
+        .delete_note(
+            ctx.clone(),
+            Mutation {
+                identity: identity(&fixture.scope, 57),
+                preconditions: Preconditions::default(),
+                input: DeleteNote {
+                    note: old.clone(),
+                    disposition: DeleteDisposition::Purge,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let worker = fixture.start();
+    let mut status = worker.status();
+    let blocked = ready(&mut status, |_| true).await;
+    assert!(conflict_at(
+        &blocked,
+        "purged.md",
+        ConflictReason::InvalidCarrier
+    ));
+    assert_eq!(fs::read(&path).unwrap(), [0xff, 0x80]);
+    let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
+    let pending = fixture.store.vault_handoffs(&ctx, &binding).await.unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].old_note, old);
+
+    fs::remove_file(path).unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(8),
+        ready(&mut status, |state| state.conflicts.is_empty()),
+    )
+    .await
+    .expect("removing the invalid file should clear the conflict");
+    assert_later_trash(&fixture, &mut status, &other).await;
+    assert!(
+        fixture
+            .store
+            .vault_handoffs(&ctx, &binding)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn move_into_an_occupied_folder_name_is_a_local_recoverable_conflict() {
     let fixture = Fixture::open().await;

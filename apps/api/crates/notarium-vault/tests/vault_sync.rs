@@ -928,10 +928,16 @@ async fn a_blocked_ciphertext_copy_retries_the_latest_external_save() {
     reconcile_diverged_ciphertext(CopyName::FreedLive).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_blocked_ciphertext_copy_cannot_hold_the_purged_name() {
+    reconcile_diverged_ciphertext(CopyName::Purged).await;
+}
+
 enum CopyName {
     Free,
     FreedOffline,
     FreedLive,
+    Purged,
 }
 
 async fn reconcile_diverged_ciphertext(name: CopyName) {
@@ -1026,6 +1032,45 @@ async fn reconcile_diverged_ciphertext(name: CopyName) {
             "Someone else's file"
         );
         assert_eq!(fs::read_to_string(&main).unwrap(), from_disk);
+        if matches!(name, CopyName::Purged) {
+            fs::remove_file(&main).unwrap();
+            fs::remove_file(&conflict).unwrap();
+            let ctx = context(&fixture.scope);
+            fixture
+                .store
+                .delete_note(
+                    ctx.clone(),
+                    Mutation {
+                        identity: identity(&fixture.scope, 74),
+                        preconditions: Preconditions::default(),
+                        input: DeleteNote {
+                            note,
+                            disposition: DeleteDisposition::Purge,
+                        },
+                    },
+                )
+                .await
+                .unwrap();
+            let successor = fixture.create("cipher", 75).await;
+            let worker = fixture.start();
+            let settled = ready(&mut worker.status(), |_| true).await;
+            let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
+            assert!(
+                fixture
+                    .store
+                    .vault_handoffs(&ctx, &binding)
+                    .await
+                    .unwrap()
+                    .is_empty(),
+                "{settled:?}"
+            );
+            assert!(settled.conflicts.is_empty(), "{settled:?}");
+            assert_eq!(disk_id(&main), Some(successor));
+            assert!(!conflict.exists());
+            worker.shutdown().await.unwrap();
+            fixture.runtime.shutdown().await.unwrap();
+            return;
+        }
         from_disk = from_disk.replace("Disk edition", "Latest disk edition");
         fs::write(&main, &from_disk).unwrap();
         if matches!(name, CopyName::FreedOffline) {

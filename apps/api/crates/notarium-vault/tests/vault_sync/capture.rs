@@ -681,6 +681,143 @@ async fn purging_an_unpublished_conversion_releases_the_old_path() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn trash_before_publication_stamp_releases_a_new_file_for_its_successor() {
+    replay_trashed_installation(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn trash_before_publication_stamp_releases_a_replaced_file_for_its_successor() {
+    replay_trashed_installation(true).await;
+}
+
+async fn replay_trashed_installation(replace: bool) {
+    use notarium_core::ports::{ExternalObservation, ExternalObservationResult, ObservedContent};
+
+    let fixture = Fixture::open().await;
+    let ctx = context(&fixture.scope);
+    let target = Path::new("inbox.md");
+    let vault = fixture.roots.vault().unwrap();
+    let old = if replace {
+        Some(fixture.create("inbox", 113).await)
+    } else {
+        None
+    };
+    let worker = fixture.start();
+    ready(&mut worker.status(), |_| true).await;
+    worker.shutdown().await.unwrap();
+    let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
+    let expected = vault.read(target, 8192).unwrap().map(|file| file.stamp);
+    assert_eq!(expected.is_some(), replace);
+    let note = if let Some(note) = old {
+        let prior = fixture
+            .store
+            .vault_observation_for(&ctx, &binding, &note)
+            .await
+            .unwrap()
+            .unwrap();
+        let body = "# Updated before Trash\n";
+        let result = fixture
+            .store
+            .accept_external_observation(
+                ctx.clone(),
+                Mutation {
+                    identity: identity(&fixture.scope, 114),
+                    preconditions: Preconditions::default(),
+                    input: ExternalObservation {
+                        note: note.clone(),
+                        base_revision: prior.revision,
+                        observed_digest: notarium_syntax::content_digest(body),
+                        disk_identity: prior.file.identity,
+                        content: ObservedContent::Carrier(body.into()),
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        assert!(matches!(result, ExternalObservationResult::Committed(_)));
+        note
+    } else {
+        fixture.create("inbox", 113).await
+    };
+    let head = fixture
+        .store
+        .read_vault_note(&ctx, &note)
+        .await
+        .unwrap()
+        .unwrap();
+    let bytes = carrier::materialize(&head.carrier, head.class, &note).unwrap();
+    let operation = ContentDigest::from_bytes([115; 32]);
+    let slot = VaultDir::operation_slot(target, &operation.to_hex()).unwrap();
+    let staged = vault.stage(target, &slot, bytes.as_bytes()).unwrap();
+    let record = fixture
+        .roots
+        .data_root()
+        .root()
+        .join(format!("vault-notes-{}", binding.scope.space_id))
+        .join(binding.generation.to_hex())
+        .join(format!("{}.intent", operation.to_hex()));
+    let intent = serde_json::json!({
+        "scope": binding.scope, "generation": binding.generation, "id": operation, "target": target,
+        "action": { "Publish": {
+            "desired": { "note": note, "revision": head.note.revision,
+                "carrier_digest": head.carrier_digest, "disk_digest": staged.digest },
+            "purpose": "Note", "expected": expected, "staged": staged,
+            "retire": null, "abandoned": false,
+        }}
+    });
+    fs::write(&record, serde_json::to_vec(&intent).unwrap()).unwrap();
+    let mode = PublishMode::Regular;
+    let installed = vault
+        .publish(target, &slot, expected.as_ref(), &staged, mode)
+        .unwrap();
+    let Publication::Applied { displaced, .. } = installed else {
+        panic!("expected installation before the simulated crash");
+    };
+    assert_eq!(displaced.is_some(), replace);
+
+    // Crash after the rename, before SQL acknowledges the installed inode.
+    // The writer retires this note and admits a new owner while the worker is down.
+    fixture
+        .store
+        .delete_note(
+            ctx.clone(),
+            Mutation {
+                identity: identity(&fixture.scope, 116),
+                preconditions: Preconditions::default(),
+                input: DeleteNote {
+                    note,
+                    disposition: DeleteDisposition::Trash,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let successor = fixture.create("inbox", 117).await;
+    let through = fixture.store.vault_head(&ctx).await.unwrap();
+    let worker = fixture.start();
+    let mut status = worker.status();
+    let state = tokio::time::timeout(Duration::from_secs(8), ready(&mut status, |_| true))
+        .await
+        .expect("recovery should settle with the successor in place");
+    assert_eq!(state.cursor, through);
+    assert!(state.conflicts.is_empty(), "{state:?}");
+    assert_eq!(disk_id(&fixture.root.join(target)), Some(successor.clone()));
+    let current = fixture
+        .store
+        .vault_observation_at(&ctx, &binding, "inbox.md")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(current.note, successor);
+    let published = vault.read(target, 8192).unwrap().unwrap();
+    assert_eq!(current.file.digest, published.stamp.digest);
+    assert!(!record.exists() && !fixture.root.join(&slot).exists());
+    assert!(vault.recovered_capture(&slot).unwrap().is_none());
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn restart_retires_the_source_of_a_confirmed_rename_once() {
     replay_confirmed_publication(Install::Move).await;
 }

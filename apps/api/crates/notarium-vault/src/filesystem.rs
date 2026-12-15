@@ -654,7 +654,7 @@ fn split_target(path: &Path) -> io::Result<(&Path, &OsStr)> {
     Ok((parent, name))
 }
 
-fn validate_relative_path(path: &Path) -> io::Result<()> {
+pub(crate) fn validate_relative_path(path: &Path) -> io::Result<()> {
     let raw = path
         .to_str()
         .ok_or_else(|| invalid("vault filenames must be UTF-8"))?;

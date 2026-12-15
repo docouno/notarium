@@ -519,37 +519,23 @@ impl<'a> Worker<'a> {
             self.report(SyncPhase::WaitingForGit);
             return Ok(reconcile);
         }
-        let retry_blocked_subtree = self.inventory_incomplete
-            && dirty.paths.iter().any(|path| {
-                self.conflicts
-                    .get(path.to_string_lossy().as_ref())
-                    .is_some_and(|issue| {
-                        matches!(
-                            issue.reason,
-                            ConflictReason::UnsafePath
-                                | ConflictReason::ClaimedPurgedIdentity
-                                | ConflictReason::NameCollision
-                        )
-                    })
-                    || self.captures.values().any(|capture| {
-                        capture.target.starts_with(path) || capture.slot.starts_with(path)
-                    })
-            });
+        // A directory move may be the only event for a blocked child.
+        // Its diagnostic can change while the purge or inventory is held.
+        let touched = |path: &Path| path.ancestors().any(|p| dirty.paths.contains(p));
+        let retry_blocked_subtree = !dirty.paths.is_empty()
+            && (self.conflicts.values().any(|issue| {
+                (self.inventory_incomplete || issue.reason == ConflictReason::ClaimedPurgedIdentity)
+                    && touched(Path::new(&issue.path))
+            }) || (self.inventory_incomplete
+                && self
+                    .captures
+                    .values()
+                    .any(|capture| touched(&capture.target) || touched(&capture.slot))));
         // An installation of the native watch needs its own inventory cut.
         let restore_coverage =
             self.inventory_incomplete && (reconcile || dirty.rescan || retry_blocked_subtree);
         let restored = self.watcher.restore_native(restore_coverage)?;
-        // An unbound file from an old history may have blocked the very
-        // first publication. No SQL observation exists to tell us its owner.
-        let revisit_quarantine = !dirty.paths.is_empty()
-            && self.conflicts.values().any(|issue| {
-                issue.reason == ConflictReason::ClaimedPurgedIdentity
-                    && Path::new(&issue.path)
-                        .ancestors()
-                        .any(|p| dirty.paths.contains(p))
-            });
-        let needs_seed =
-            reconcile || dirty.rescan || retry_blocked_subtree || restored || revisit_quarantine;
+        let needs_seed = reconcile || dirty.rescan || retry_blocked_subtree || restored;
         let handoffs = self
             .store
             .vault_handoffs(&self.config.context, &self.binding)
@@ -574,8 +560,7 @@ impl<'a> Worker<'a> {
             let complete = !self.inventory_incomplete;
             self.resume_disk_changes(dirty).await?;
             self.process_dirty(std::mem::take(dirty), &handoffs).await?;
-            // A transient, nonportable name may have disappeared before
-            // validation. Rebuild coverage once on the transition, without
+            // Rebuild coverage once on the transition, without
             // polling persistently inaccessible paths on subsequent ticks.
             if complete && self.inventory_incomplete {
                 return Ok(true);

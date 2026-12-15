@@ -332,6 +332,78 @@ async fn a_vanished_nonportable_name_does_not_block_later_trash() {
 
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_nonportable_name_vanishing_during_seed_does_not_block_later_trash() {
+    struct DuringSeed {
+        temporary: PathBuf,
+        observed: AtomicBool,
+    }
+
+    impl LiveCollabInterceptor for DuringSeed {
+        fn filename_pin(&self, _ctx: SpaceContext, _note: NoteId) -> PortFuture<'_, FilenamePin> {
+            Box::pin(async move {
+                if !self.observed.swap(true, Ordering::AcqRel) {
+                    // The initial inventory is complete. Keep seed in progress
+                    // while the native watcher queues both events for its tail.
+                    fs::write(&self.temporary, "# Temporary\n").unwrap();
+                    fs::remove_file(&self.temporary).unwrap();
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                Ok(FilenamePin::Unpinned)
+            })
+        }
+
+        fn intercept(&self, _request: InterceptedMutation) -> PortFuture<'_, InterceptionResult> {
+            panic!("no carrier edit expected")
+        }
+
+        fn reserve_rollback(
+            &self,
+            _ctx: SpaceContext,
+            _note: NoteId,
+            _identity: CommandIdentity,
+        ) -> PortFuture<'_, RollbackReservation> {
+            panic!("no rollback expected")
+        }
+    }
+
+    let fixture = Fixture::open().await;
+    let note = fixture.create("other", 101).await;
+    let other = fixture.root.join("other.md");
+    let seed = Arc::new(DuringSeed {
+        temporary: fixture.root.join("aux.md"),
+        observed: AtomicBool::new(false),
+    });
+    let worker = fixture.start_with_collaboration(Some(seed.clone()));
+    let mut status = worker.status();
+    let before = tokio::time::timeout(
+        Duration::from_secs(8),
+        ready(&mut status, |_| disk_id(&other).as_ref() == Some(&note)),
+    )
+    .await
+    .expect("seed must settle after the temporary file disappears");
+    assert!(seed.observed.load(Ordering::Acquire));
+    fs::remove_file(other).unwrap();
+    let settled = tokio::time::timeout(
+        Duration::from_secs(8),
+        ready(&mut status, |state| state.cursor > before.cursor),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("Trash after seed was blocked: {:?}", status.borrow()));
+    assert!(settled.conflicts.is_empty(), "{settled:?}");
+    assert!(
+        fixture
+            .store
+            .read_vault_note(&context(&fixture.scope), &note)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn checkout_recreating_a_renamed_directory_trashes_its_missing_child() {
     let fixture = Fixture::open().await;
     let source = fixture.root.join("before");
