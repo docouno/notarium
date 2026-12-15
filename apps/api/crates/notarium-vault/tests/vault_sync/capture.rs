@@ -58,6 +58,11 @@ async fn interrupted_withdrawal_after_capture_republishes_the_restored_child() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_confirmed_note_intent_preserves_the_path_for_a_later_conversion() {
+    replay_with_displaced_plaintext(Replay::PendingNoteIntent).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn replay_keeps_missing_plaintext_pending_across_the_handoff_commit() {
     replay_with_displaced_plaintext(Replay::Missing).await;
 }
@@ -77,6 +82,7 @@ async fn restore_cannot_import_a_previous_generations_displaced_plaintext() {
 }
 
 enum Replay {
+    PendingNoteIntent,
     Missing,
     EditCiphertext { offline: bool },
     Restore { already_archived: bool },
@@ -103,6 +109,30 @@ async fn replay_with_displaced_plaintext(scenario: Replay) {
         .await
         .unwrap()
         .unwrap();
+    let vault = fixture.roots.vault().unwrap();
+    let plaintext = vault.read(name, 8192).unwrap().unwrap();
+    let operation = ContentDigest::from_bytes([103; 32]);
+    let journal = fixture
+        .roots
+        .data_root()
+        .root()
+        .join(format!("vault-notes-{}", binding.scope.space_id))
+        .join(binding.generation.to_hex());
+    let record = journal.join(format!("{}.intent", operation.to_hex()));
+    if let Replay::PendingNoteIntent = scenario {
+        // The worker stopped after confirming its first publication in SQL.
+        // A different client converts the same note before recovery.
+        let intent = serde_json::json!({
+            "scope": binding.scope, "generation": binding.generation, "id": operation,
+            "target": name, "action": { "Publish": {
+                "desired": { "note": old, "revision": original.revision,
+                    "carrier_digest": original.carrier_digest, "disk_digest": plaintext.stamp.digest },
+                "purpose": "Note", "expected": null, "staged": plaintext.stamp,
+                "retire": null, "abandoned": false,
+            }}
+        });
+        fs::write(&record, serde_json::to_vec(&intent).unwrap()).unwrap();
+    }
     let successor = NoteId::from_bytes([102; 16]);
     let cipher = format!("---\nclass: encrypted-note\n---\n```age\n{ARMOR}```\n");
     let request = Mutation {
@@ -124,19 +154,33 @@ async fn replay_with_displaced_plaintext(scenario: Replay) {
         .mint_and_purge(ctx.clone(), request.clone())
         .await
         .unwrap();
-    let vault = fixture.roots.vault().unwrap();
-    let plaintext = vault.read(name, 8192).unwrap().unwrap();
     let bytes = carrier::materialize(&cipher, DocClass::EncryptedNote, &successor).unwrap();
-    let operation = ContentDigest::from_bytes([103; 32]);
+    if let Replay::PendingNoteIntent = scenario {
+        let pending = fixture.store.vault_handoffs(&ctx, &binding).await.unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].observation.file, original.file);
+        let worker = fixture.start();
+        let state = ready(&mut worker.status(), |_| true).await;
+        assert_eq!(state.cursor, committed.receipt.seq());
+        assert!(
+            fixture
+                .store
+                .vault_handoffs(&ctx, &binding)
+                .await
+                .unwrap()
+                .is_empty(),
+            "{state:?}"
+        );
+        assert_eq!(disk_id(&target), Some(successor));
+        assert_eq!(fs::read_to_string(&target).unwrap(), bytes);
+        assert!(!record.exists());
+        assert!(state.conflicts.is_empty(), "{state:?}");
+        worker.shutdown().await.unwrap();
+        fixture.runtime.shutdown().await.unwrap();
+        return;
+    }
     let slot = VaultDir::operation_slot(name, &operation.to_hex()).unwrap();
     let staged = vault.stage(name, &slot, bytes.as_bytes()).unwrap();
-    let journal = fixture
-        .roots
-        .data_root()
-        .root()
-        .join(format!("vault-notes-{}", binding.scope.space_id))
-        .join(binding.generation.to_hex());
-    let record = journal.join(format!("{}.intent", operation.to_hex()));
     let archived = record.with_extension("capture");
     let intent = serde_json::json!({
         "scope": binding.scope,
@@ -745,27 +789,7 @@ async fn replay_trashed_installation(replace: bool) {
         .await
         .unwrap()
         .unwrap();
-    let bytes = carrier::materialize(&head.carrier, head.class, &note).unwrap();
-    let operation = ContentDigest::from_bytes([115; 32]);
-    let slot = VaultDir::operation_slot(target, &operation.to_hex()).unwrap();
-    let staged = vault.stage(target, &slot, bytes.as_bytes()).unwrap();
-    let record = fixture
-        .roots
-        .data_root()
-        .root()
-        .join(format!("vault-notes-{}", binding.scope.space_id))
-        .join(binding.generation.to_hex())
-        .join(format!("{}.intent", operation.to_hex()));
-    let intent = serde_json::json!({
-        "scope": binding.scope, "generation": binding.generation, "id": operation, "target": target,
-        "action": { "Publish": {
-            "desired": { "note": note, "revision": head.note.revision,
-                "carrier_digest": head.carrier_digest, "disk_digest": staged.digest },
-            "purpose": "Note", "expected": expected, "staged": staged,
-            "retire": null, "abandoned": false,
-        }}
-    });
-    fs::write(&record, serde_json::to_vec(&intent).unwrap()).unwrap();
+    let (record, slot, staged) = stage_note(&fixture, &binding, target, &head, expected.as_ref());
     let mode = PublishMode::Regular;
     let installed = vault
         .publish(target, &slot, expected.as_ref(), &staged, mode)

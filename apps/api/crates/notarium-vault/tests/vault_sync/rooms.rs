@@ -5,6 +5,7 @@ use notarium_core::ports::{
     FilenamePin, InterceptedMutation, InterceptionResult, LiveCollabInterceptor, PortFuture,
     RenameNote, RollbackReservation,
 };
+use tokio::sync::Notify;
 
 use super::*;
 
@@ -310,10 +311,22 @@ async fn a_vanished_nonportable_name_does_not_block_later_trash() {
         state.cursor > before.cursor && disk_id(&marker).is_some()
     })
     .await;
-    fs::remove_file(other).unwrap();
+    assert_later_trash(&fixture, &mut status, &note, after.cursor).await;
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+async fn assert_later_trash(
+    fixture: &Fixture,
+    status: &mut watch::Receiver<VaultStatus>,
+    note: &NoteId,
+    after: SpaceSeq,
+) {
+    fs::remove_file(fixture.root.join("other.md")).unwrap();
     let settled = tokio::time::timeout(
         Duration::from_secs(8),
-        ready(&mut status, |state| state.cursor > after.cursor),
+        ready(status, |state| state.cursor > after),
     )
     .await
     .unwrap_or_else(|_| panic!("later Trash was blocked: {:?}", status.borrow()));
@@ -321,83 +334,174 @@ async fn a_vanished_nonportable_name_does_not_block_later_trash() {
     assert!(
         fixture
             .store
-            .read_vault_note(&context(&fixture.scope), &note)
+            .read_vault_note(&context(&fixture.scope), note)
             .await
             .unwrap()
             .is_none()
     );
-    worker.shutdown().await.unwrap();
-    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[derive(Default)]
+struct PauseFirstPin {
+    paused: AtomicBool,
+    entered: Notify,
+    resume: Notify,
+}
+
+impl PauseFirstPin {
+    async fn wait(&self) {
+        tokio::time::timeout(Duration::from_secs(8), self.entered.notified())
+            .await
+            .expect("the worker must check the filename before publishing");
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn resume_seed_after_events(&self) {
+        // Let the native watcher queue the changes for the tail of this seed.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        self.resume.notify_one();
+    }
+}
+
+impl LiveCollabInterceptor for PauseFirstPin {
+    fn filename_pin(&self, _ctx: SpaceContext, _note: NoteId) -> PortFuture<'_, FilenamePin> {
+        Box::pin(async move {
+            if !self.paused.swap(true, Ordering::AcqRel) {
+                self.entered.notify_one();
+                self.resume.notified().await;
+            }
+            Ok(FilenamePin::Unpinned)
+        })
+    }
+
+    fn intercept(&self, _request: InterceptedMutation) -> PortFuture<'_, InterceptionResult> {
+        panic!("no carrier edit expected")
+    }
+
+    fn reserve_rollback(
+        &self,
+        _ctx: SpaceContext,
+        _note: NoteId,
+        _identity: CommandIdentity,
+    ) -> PortFuture<'_, RollbackReservation> {
+        panic!("no rollback expected")
+    }
 }
 
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_nonportable_name_vanishing_during_seed_does_not_block_later_trash() {
-    struct DuringSeed {
-        temporary: PathBuf,
-        observed: AtomicBool,
-    }
-
-    impl LiveCollabInterceptor for DuringSeed {
-        fn filename_pin(&self, _ctx: SpaceContext, _note: NoteId) -> PortFuture<'_, FilenamePin> {
-            Box::pin(async move {
-                if !self.observed.swap(true, Ordering::AcqRel) {
-                    // The initial inventory is complete. Keep seed in progress
-                    // while the native watcher queues both events for its tail.
-                    fs::write(&self.temporary, "# Temporary\n").unwrap();
-                    fs::remove_file(&self.temporary).unwrap();
-                    tokio::time::sleep(Duration::from_millis(200)).await;
-                }
-                Ok(FilenamePin::Unpinned)
-            })
-        }
-
-        fn intercept(&self, _request: InterceptedMutation) -> PortFuture<'_, InterceptionResult> {
-            panic!("no carrier edit expected")
-        }
-
-        fn reserve_rollback(
-            &self,
-            _ctx: SpaceContext,
-            _note: NoteId,
-            _identity: CommandIdentity,
-        ) -> PortFuture<'_, RollbackReservation> {
-            panic!("no rollback expected")
-        }
-    }
-
     let fixture = Fixture::open().await;
     let note = fixture.create("other", 101).await;
     let other = fixture.root.join("other.md");
-    let seed = Arc::new(DuringSeed {
-        temporary: fixture.root.join("aux.md"),
-        observed: AtomicBool::new(false),
-    });
+    let seed = Arc::new(PauseFirstPin::default());
     let worker = fixture.start_with_collaboration(Some(seed.clone()));
     let mut status = worker.status();
+    seed.wait().await;
+    let temporary = fixture.root.join("aux.md");
+    fs::write(&temporary, "# Temporary\n").unwrap();
+    fs::remove_file(temporary).unwrap();
+    seed.resume_seed_after_events().await;
     let before = tokio::time::timeout(
         Duration::from_secs(8),
         ready(&mut status, |_| disk_id(&other).as_ref() == Some(&note)),
     )
     .await
     .expect("seed must settle after the temporary file disappears");
-    assert!(seed.observed.load(Ordering::Acquire));
-    fs::remove_file(other).unwrap();
-    let settled = tokio::time::timeout(
+    assert_later_trash(&fixture, &mut status, &note, before.cursor).await;
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn removing_a_case_collision_during_seed_resumes_import_and_trash() {
+    let fixture = Fixture::open().await;
+    let note = fixture.create("other", 101).await;
+    let kept = fixture.root.join("invoice.md");
+    let removed = fixture.root.join("Invoice.md");
+    fs::write(&kept, "# Keep this invoice\n").unwrap();
+    fs::write(&removed, "# Duplicate\n").unwrap();
+    let seed = Arc::new(PauseFirstPin::default());
+    let worker = fixture.start_with_collaboration(Some(seed.clone()));
+    let mut status = worker.status();
+    seed.wait().await;
+    // Both names blocked import during inventory. Only the removed name
+    // gets a notification while the worker publishes the unrelated note.
+    assert_eq!(disk_id(&kept), None);
+    fs::remove_file(&removed).unwrap();
+    seed.resume_seed_after_events().await;
+    let imported = tokio::time::timeout(
         Duration::from_secs(8),
-        ready(&mut status, |state| state.cursor > before.cursor),
+        ready(&mut status, |_| disk_id(&kept).is_some()),
     )
     .await
-    .unwrap_or_else(|_| panic!("Trash after seed was blocked: {:?}", status.borrow()));
+    .unwrap_or_else(|_| panic!("the remaining invoice was blocked: {:?}", status.borrow()));
+    assert!(imported.conflicts.is_empty(), "{imported:?}");
+    let invoice = fixture
+        .store
+        .read_vault_note(&context(&fixture.scope), &disk_id(&kept).unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(invoice.carrier, "# Keep this invoice\n");
+    assert!(!removed.exists());
+    assert_later_trash(&fixture, &mut status, &note, imported.cursor).await;
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_trash_during_publication_releases_the_name_for_its_successor() {
+    let fixture = Fixture::open().await;
+    let ctx = context(&fixture.scope);
+    let target = fixture.root.join("inbox.md");
+    let pin = Arc::new(PauseFirstPin::default());
+    let worker = fixture.start_with_collaboration(Some(pin.clone()));
+    let mut status = worker.status();
+    ready(&mut status, |_| true).await;
+
+    // The feed has read the original head, but its file has no SQL stamp yet.
+    let original = fixture.create("inbox", 113).await;
+    pin.wait().await;
+    assert!(!target.exists());
+    fixture
+        .store
+        .delete_note(
+            ctx.clone(),
+            Mutation {
+                identity: identity(&fixture.scope, 116),
+                preconditions: Preconditions::default(),
+                input: DeleteNote {
+                    note: original,
+                    disposition: DeleteDisposition::Trash,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let successor = fixture.create("inbox", 117).await;
+    let through = fixture.store.vault_head(&ctx).await.unwrap();
+    pin.resume.notify_one();
+
+    let settled = tokio::time::timeout(
+        Duration::from_secs(8),
+        ready(&mut status, |state| {
+            state.cursor >= through && disk_id(&target).as_ref() == Some(&successor)
+        }),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("the successor was blocked: {:?}", status.borrow()));
     assert!(settled.conflicts.is_empty(), "{settled:?}");
-    assert!(
-        fixture
-            .store
-            .read_vault_note(&context(&fixture.scope), &note)
-            .await
-            .unwrap()
-            .is_none()
-    );
+    assert_eq!(settled.cursor, through);
+    let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
+    let current = fixture
+        .store
+        .vault_observation_at(&ctx, &binding, "inbox.md")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(current.note, successor);
     worker.shutdown().await.unwrap();
     fixture.runtime.shutdown().await.unwrap();
 }

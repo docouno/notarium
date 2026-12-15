@@ -930,14 +930,56 @@ async fn a_blocked_ciphertext_copy_retries_the_latest_external_save() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_blocked_ciphertext_copy_cannot_hold_the_purged_name() {
-    reconcile_diverged_ciphertext(CopyName::Purged).await;
+    for reuse in [false, true] {
+        reconcile_diverged_ciphertext(CopyName::Purged { reuse }).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_disputed_ciphertext_slot_stays_visible_after_the_conflict_copy() {
+    reconcile_diverged_ciphertext(CopyName::DisputedStage).await;
+}
+
+fn stage_note(
+    fixture: &Fixture,
+    binding: &notarium_canonical::vault::VaultBinding,
+    target: &Path,
+    head: &notarium_canonical::vault::VaultNote,
+    expected: Option<&notarium_vault::filesystem::FileStamp>,
+) -> (PathBuf, PathBuf, notarium_vault::filesystem::FileStamp) {
+    use notarium_vault::filesystem::VaultDir;
+    let vault = fixture.roots.vault().unwrap();
+    let note = &head.note.note;
+    let bytes = carrier::materialize(&head.carrier, head.class, note).unwrap();
+    let operation = ContentDigest::from_bytes([115; 32]);
+    let slot = VaultDir::operation_slot(target, &operation.to_hex()).unwrap();
+    let staged = vault.stage(target, &slot, bytes.as_bytes()).unwrap();
+    let record = fixture
+        .roots
+        .data_root()
+        .root()
+        .join(format!("vault-notes-{}", binding.scope.space_id))
+        .join(binding.generation.to_hex())
+        .join(format!("{}.intent", operation.to_hex()));
+    let intent = serde_json::json!({
+        "scope": binding.scope, "generation": binding.generation, "id": operation, "target": target,
+        "action": { "Publish": {
+            "desired": { "note": note, "revision": head.note.revision,
+                "carrier_digest": head.carrier_digest, "disk_digest": staged.digest },
+            "purpose": "Note", "expected": expected, "staged": staged,
+            "retire": null, "abandoned": false,
+        }}
+    });
+    fs::write(&record, serde_json::to_vec(&intent).unwrap()).unwrap();
+    (record, slot, staged)
 }
 
 enum CopyName {
+    DisputedStage,
     Free,
     FreedOffline,
     FreedLive,
-    Purged,
+    Purged { reuse: bool },
 }
 
 async fn reconcile_diverged_ciphertext(name: CopyName) {
@@ -1016,6 +1058,44 @@ async fn reconcile_diverged_ciphertext(name: CopyName) {
             .unwrap()
             .as_str(),
     );
+    if matches!(name, CopyName::DisputedStage) {
+        // The operation has an exact staged stamp, but the slot now holds
+        // a third version. Keep its location visible through the retry.
+        use notarium_vault::ConflictReason;
+        let ctx = context(&fixture.scope);
+        let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
+        let head = fixture
+            .store
+            .read_vault_note(&ctx, &note)
+            .await
+            .unwrap()
+            .unwrap();
+        let target = Path::new("cipher.md");
+        let vault = fixture.roots.vault().unwrap();
+        let expected = vault.read(target, 8192).unwrap().unwrap().stamp;
+        let (_, slot, _) = stage_note(&fixture, &binding, target, &head, Some(&expected));
+        let latest = encrypted("Late save", OTHER_ARMOR);
+        fs::write(fixture.root.join(&slot), &latest).unwrap();
+        let worker = fixture.start();
+        let settled = ready(&mut worker.status(), |_| true).await;
+        assert_eq!(fs::read_to_string(&conflict).unwrap(), from_disk);
+        assert_eq!(
+            fs::read_to_string(fixture.root.join(&slot)).unwrap(),
+            latest
+        );
+        assert!(
+            settled
+                .conflicts
+                .iter()
+                .any(|issue| issue.path == "cipher.md"
+                    && issue.reason == ConflictReason::ChangedWhilePublishing
+                    && issue.preserved_path.as_ref() == Some(&slot)),
+            "{settled:?}"
+        );
+        worker.shutdown().await.unwrap();
+        fixture.runtime.shutdown().await.unwrap();
+        return;
+    }
     if !matches!(name, CopyName::Free) {
         fs::write(&conflict, "Someone else's file").unwrap();
         let worker = fixture.start();
@@ -1032,7 +1112,7 @@ async fn reconcile_diverged_ciphertext(name: CopyName) {
             "Someone else's file"
         );
         assert_eq!(fs::read_to_string(&main).unwrap(), from_disk);
-        if matches!(name, CopyName::Purged) {
+        if let CopyName::Purged { reuse } = name {
             fs::remove_file(&main).unwrap();
             fs::remove_file(&conflict).unwrap();
             let ctx = context(&fixture.scope);
@@ -1051,7 +1131,11 @@ async fn reconcile_diverged_ciphertext(name: CopyName) {
                 )
                 .await
                 .unwrap();
-            let successor = fixture.create("cipher", 75).await;
+            let successor = if reuse {
+                Some(fixture.create("cipher", 75).await)
+            } else {
+                None
+            };
             let worker = fixture.start();
             let settled = ready(&mut worker.status(), |_| true).await;
             let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
@@ -1065,7 +1149,8 @@ async fn reconcile_diverged_ciphertext(name: CopyName) {
                 "{settled:?}"
             );
             assert!(settled.conflicts.is_empty(), "{settled:?}");
-            assert_eq!(disk_id(&main), Some(successor));
+            assert_eq!(main.exists(), reuse);
+            assert_eq!(disk_id(&main), successor);
             assert!(!conflict.exists());
             worker.shutdown().await.unwrap();
             fixture.runtime.shutdown().await.unwrap();
@@ -1528,6 +1613,8 @@ async fn checkout_sized_batch_does_not_scan_unrelated_subtrees() {
     let fixture = Fixture::open().await;
     let folder = fixture.root.join("before");
     let unrelated = fixture.root.join("unrelated");
+    let ignored = fixture.root.join(".obsidian");
+    fs::create_dir(&ignored).unwrap();
     let git = fixture.root.join(".git");
     fs::create_dir(&folder).unwrap();
     fs::create_dir(&unrelated).unwrap();
@@ -1553,6 +1640,9 @@ async fn checkout_sized_batch_does_not_scan_unrelated_subtrees() {
     tokio::time::sleep(Duration::from_millis(500)).await;
     let before = status.borrow().clone();
     let after_folder = fixture.root.join("after");
+    // An editor can update private state alongside a checkout. Its names
+    // do not have to satisfy the portability rules for vault documents.
+    fs::write(ignored.join("aux.json"), "{}").unwrap();
     if std::env::var_os("NOTARIUM_TEST_GIT_CHECKOUT").is_some() {
         real_checkout(&fixture, &folder, NOTES);
     } else {

@@ -514,34 +514,41 @@ impl<'a> Worker<'a> {
         }
     }
 
+    // Apply the same coverage rule to ordinary windows and events drained
+    // during the inventory itself, including the tail of the canonical seed.
+    fn needs_inventory(&self, dirty: &Dirty) -> bool {
+        if dirty.rescan || dirty.paths.is_empty() {
+            return dirty.rescan;
+        }
+        // A directory move may be the only event for a blocked child.
+        // Its diagnostic can change while the purge or inventory is held.
+        let touched = |path: &Path| path.ancestors().any(|p| dirty.paths.contains(p));
+        self.conflicts.values().any(|issue| {
+            (self.inventory_incomplete || issue.reason == ConflictReason::ClaimedPurgedIdentity)
+                && touched(Path::new(&issue.path))
+        }) || (self.inventory_incomplete
+            && self
+                .captures
+                .values()
+                .any(|capture| touched(&capture.target) || touched(&capture.slot)))
+    }
+
     async fn sync_step(&mut self, dirty: &mut Dirty, reconcile: bool) -> Result<bool, VaultError> {
         if self.git_busy() {
             self.report(SyncPhase::WaitingForGit);
             return Ok(reconcile);
         }
-        // A directory move may be the only event for a blocked child.
-        // Its diagnostic can change while the purge or inventory is held.
-        let touched = |path: &Path| path.ancestors().any(|p| dirty.paths.contains(p));
-        let retry_blocked_subtree = !dirty.paths.is_empty()
-            && (self.conflicts.values().any(|issue| {
-                (self.inventory_incomplete || issue.reason == ConflictReason::ClaimedPurgedIdentity)
-                    && touched(Path::new(&issue.path))
-            }) || (self.inventory_incomplete
-                && self
-                    .captures
-                    .values()
-                    .any(|capture| touched(&capture.target) || touched(&capture.slot))));
         // An installation of the native watch needs its own inventory cut.
-        let restore_coverage =
-            self.inventory_incomplete && (reconcile || dirty.rescan || retry_blocked_subtree);
-        let restored = self.watcher.restore_native(restore_coverage)?;
-        let needs_seed = reconcile || dirty.rescan || retry_blocked_subtree || restored;
+        let needs_seed = reconcile || self.needs_inventory(dirty);
+        let restored = self
+            .watcher
+            .restore_native(self.inventory_incomplete && needs_seed)?;
         let handoffs = self
             .store
             .vault_handoffs(&self.config.context, &self.binding)
             .await?;
         let pending_purge = handoffs.iter().any(|handoff| handoff.new_note.is_none());
-        let settled = if needs_seed || (pending_purge && !self.inventory_incomplete) {
+        let settled = if needs_seed || restored || (pending_purge && !self.inventory_incomplete) {
             self.report(SyncPhase::Reconciling);
             self.reconcile_all(handoffs, dirty).await?
         } else {
@@ -607,7 +614,7 @@ impl<'a> Worker<'a> {
         let mut paths = self.inventory(Path::new(""))?;
         self.add_previous_paths(&mut paths, None).await?;
         dirty.merge(self.watcher.take());
-        if dirty.rescan || self.watcher.loss() != loss || self.git_busy() {
+        if self.needs_inventory(dirty) || self.watcher.loss() != loss || self.git_busy() {
             return Ok(false);
         }
         paths.extend(self.expand(std::mem::take(&mut dirty.paths)).await?);
@@ -624,7 +631,7 @@ impl<'a> Worker<'a> {
         // pairs and process any arrivals from the inventory/import interval
         // before allowing the old paths to be classified as deletions.
         let mut tail = self.watcher.take();
-        if tail.rescan {
+        if self.needs_inventory(&tail) {
             *dirty = tail;
             return Ok(false);
         }
@@ -638,7 +645,7 @@ impl<'a> Worker<'a> {
         }
         self.resume_deferred().await?;
         let unsettled = self.watcher.take();
-        if self.watcher.loss() != loss || self.git_busy() || unsettled.rescan {
+        if self.watcher.loss() != loss || self.git_busy() || self.needs_inventory(&unsettled) {
             *dirty = unsettled;
             return Ok(false);
         }

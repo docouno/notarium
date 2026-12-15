@@ -174,10 +174,9 @@ impl Inbox {
         // In either case use directory entries at the next inventory cut.
         if !split.is_empty()
             || !untracked.is_empty()
-            || dirty
-                .paths
-                .iter()
-                .any(|path| validate_relative_path(path).is_err())
+            || dirty.paths.iter().any(|path| {
+                path_use(path) == PathUse::Notes && validate_relative_path(path).is_err()
+            })
         {
             state.loss = state.loss.wrapping_add(1);
             dirty.rescan = true;

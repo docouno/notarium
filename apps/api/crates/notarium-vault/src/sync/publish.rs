@@ -162,9 +162,17 @@ impl Worker<'_> {
                         .await;
                 }
                 if old_path == target {
-                    let actual = observation(&current, &target, &observed.stamp)?;
                     if observed.bytes == bytes.as_bytes() {
-                        return self.confirm_observation(Some(old.clone()), actual).await;
+                        let actual = observation(&current, &target, &observed.stamp)?;
+                        if &actual == old {
+                            return Ok(());
+                        }
+                        return match self.confirm_observation(previous, actual).await {
+                            Err(VaultError::Canonical(PortError::Domain(_))) => {
+                                self.conflict(&target, ConflictReason::CanonicalDiverged, None)
+                            }
+                            result => result,
+                        };
                     }
                     expected = Some(observed.stamp);
                 } else {
@@ -178,6 +186,7 @@ impl Worker<'_> {
         }
         self.place_note(target, &current, bytes, previous, expected, retire)
             .await
+            .map(|_| ())
     }
 
     // A folder rename changes the destination without changing the note's
@@ -244,10 +253,10 @@ impl Worker<'_> {
         previous: Option<VaultObservation>,
         expected: Option<FileStamp>,
         retire: Option<(PathBuf, FileStamp)>,
-    ) -> Result<(), VaultError> {
+    ) -> Result<bool, VaultError> {
         let desired = desired(current, bytes.as_bytes());
-        let Some((intent, placement)) = self.place(
-            target.clone(),
+        let Some((intent, Placement::Applied { stamp, captured })) = self.place(
+            target,
             expected,
             desired,
             PublishPurpose::Note,
@@ -255,19 +264,83 @@ impl Worker<'_> {
             bytes.as_bytes(),
         )?
         else {
-            return Ok(());
+            return Ok(false);
         };
-        let Placement::Applied { stamp, captured } = placement else {
-            return Ok(());
+        self.confirm_installation(intent, stamp, captured, previous)
+            .await
+    }
+
+    // Only a confirmed installation can replace a more specific conflict
+    // with the normal ciphertext-copy diagnostic. Replay uses the same path.
+    async fn confirm_installation(
+        &mut self,
+        intent: Intent,
+        stamp: FileStamp,
+        captured: Option<CapturedFile>,
+        previous: Option<VaultObservation>,
+    ) -> Result<bool, VaultError> {
+        let Action::Publish(action) = &intent.action else {
+            unreachable!("installation requires a publication intent");
         };
-        let actual = observation(current, &target, &stamp)?;
+        let desired = &action.desired;
+        let actual = VaultObservation {
+            note: desired.note.clone(),
+            revision: desired.revision.clone(),
+            path: vault_path(&intent.target)?,
+            file: file_stamp(&stamp),
+            carrier_digest: desired.carrier_digest,
+        };
         match self.confirm_observation(previous, actual).await {
-            Ok(()) => self.finish_publication(intent, captured).map(|_| ()),
-            Err(VaultError::Canonical(PortError::Domain(_))) => {
-                self.conflict(&target, ConflictReason::UnresolvedPublication, None)
+            Ok(()) => {
+                self.finish_publication(intent, captured)?;
+                return Ok(true);
             }
-            Err(error) => Err(error),
+            Err(VaultError::Canonical(PortError::Domain(_))) => {}
+            Err(error) => return Err(error),
         }
+        let ctx = &self.config.context;
+        if self
+            .store
+            .read_vault_note(ctx, &desired.note)
+            .await?
+            .is_some()
+        {
+            self.conflict(&intent.target, ConflictReason::UnresolvedPublication, None)?;
+            return Ok(false);
+        }
+        // Mint-and-Purge transfers the source to the conversion. Leave
+        // its exact stamp check and atomic replacement to apply_conversion.
+        if self
+            .store
+            .vault_handoffs(ctx, &self.binding)
+            .await?
+            .iter()
+            .any(|handoff| {
+                handoff.new_note.is_some()
+                    && handoff.old_note == desired.note
+                    && Path::new(&handoff.observation.path.relative) == intent.target
+            })
+        {
+            self.finish_publication(intent, captured)?;
+            return Ok(false);
+        }
+
+        // Trash can land between the rename and its SQL confirmation.
+        // Persist the installed stamp before retiring any displaced binding.
+        let old = self
+            .store
+            .vault_observation_for(ctx, &self.binding, &desired.note)
+            .await?;
+        let withdrawal = self.plan_withdrawal(&intent.target, &stamp)?;
+        if let Some(old) = old
+            && intent.target == Path::new(&old.path.relative)
+            && !same_file(&old.file, &stamp)
+        {
+            self.forget_observation(old).await?;
+        }
+        self.finish_publication(intent, captured)?;
+        self.recover_withdrawal(&withdrawal).await?;
+        Ok(false)
     }
 
     fn place(
@@ -391,6 +464,20 @@ impl Worker<'_> {
                 }
                 Err(error) => return Err(error.into()),
             }
+        }
+        // A blocked copy records a diagnostic at both the copy and
+        // the original name. Neither refers to a completed publication.
+        if action.purpose == PublishPurpose::ConflictCopy
+            && let Some(source) = self
+                .conflicts
+                .values()
+                .find(|issue| {
+                    issue.reason == ConflictReason::NameCollision
+                        && issue.preserved_path.as_ref() == Some(&intent.target)
+                })
+                .map(|issue| PathBuf::from(&issue.path))
+        {
+            self.clear_conflict(&source)?;
         }
         self.journal.finish(intent)?;
         self.pending.retain(|saved| saved.id != intent.id);
@@ -728,16 +815,20 @@ impl Worker<'_> {
             self.journal.record_conflict_copy(&conflict, &copy)?;
             self.finish_publication(intent, captured)?;
         }
-        self.place_note(
-            relative.to_owned(),
-            current,
-            bytes,
-            Some(old.clone()),
-            Some(stamp.clone()),
-            None,
-        )
-        .await?;
-        self.conflict(relative, ConflictReason::CiphertextConflict, Some(conflict))
+        if self
+            .place_note(
+                relative.to_owned(),
+                current,
+                bytes,
+                Some(old.clone()),
+                Some(stamp.clone()),
+                None,
+            )
+            .await?
+        {
+            self.conflict(relative, ConflictReason::CiphertextConflict, Some(conflict))?;
+        }
+        Ok(())
     }
 
     pub(super) async fn apply_handoffs(
@@ -1169,42 +1260,9 @@ impl Worker<'_> {
                                 &desired.note,
                             )
                             .await?;
-                        if self
-                            .store
-                            .read_vault_note(&self.config.context, &desired.note)
-                            .await?
-                            .is_none()
-                        {
-                            // Trash can land between the rename and its SQL
-                            // confirmation. The installed stage proves which
-                            // file to withdraw, even for an in-place update.
-                            self.plan_withdrawal(&intent.target, &stamp)?;
-                            if let Some(old) = expected
-                                && intent.target == Path::new(&old.path.relative)
-                                && !same_file(&old.file, &stamp)
-                            {
-                                self.forget_observation(old).await?;
-                            }
-                        } else {
-                            let actual = VaultObservation {
-                                note: desired.note.clone(),
-                                revision: desired.revision.clone(),
-                                path: vault_path(&intent.target)?,
-                                file: file_stamp(&stamp),
-                                carrier_digest: desired.carrier_digest,
-                            };
-                            if let Err(error) = self.confirm_observation(expected, actual).await {
-                                if let VaultError::Canonical(PortError::Domain(_)) = error {
-                                    self.conflict(
-                                        &intent.target,
-                                        ConflictReason::UnresolvedPublication,
-                                        None,
-                                    )?;
-                                    continue;
-                                }
-                                return Err(error);
-                            }
-                        }
+                        self.confirm_installation(intent, stamp, captured, expected)
+                            .await?;
+                        continue;
                     }
                     self.finish_publication(intent, captured)?;
                 }

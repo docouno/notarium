@@ -271,6 +271,12 @@ impl Worker<'_> {
                     }
                 }
                 PathUse::Notes => {
+                    // A checkout can replace an entire project with a single
+                    // file. The old .abilities tree still needs a drift check.
+                    if path.components().count() == 1 {
+                        let (_, retry) = self.reserved.observe_reserved(self.vault, &path)?;
+                        abilities.extend(retry);
+                    }
                     // A Markdown name is still allowed to be a directory.
                     match self.vault.entry_kind(&path) {
                         Ok(kind @ (Some(EntryKind::Directory) | None)) => {
@@ -281,13 +287,6 @@ impl Worker<'_> {
                             if let Ok(prefix) = vault_path(&path) {
                                 self.add_previous_paths(&mut candidates, Some(&prefix.key))
                                     .await?;
-                            }
-                            // The old project's .abilities directory may be
-                            // absent from a replacement tree.
-                            if path.components().count() == 1 {
-                                let (_, retry) =
-                                    self.reserved.observe_reserved(self.vault, &path)?;
-                                abilities.extend(retry);
                             }
                             if kind.is_some() {
                                 candidates.extend(self.inventory(&path)?);

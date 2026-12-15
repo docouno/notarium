@@ -268,6 +268,17 @@ async fn create_project(fixture: &Fixture) -> (FolderId, RevisionId) {
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recreating_a_moved_project_reports_its_missing_skill() {
+    assert_missing_project_skill(false).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replacing_a_moved_project_with_a_file_reports_its_missing_skill() {
+    assert_missing_project_skill(true).await;
+}
+
+#[cfg(target_os = "linux")]
+async fn assert_missing_project_skill(replace_with_file: bool) {
     use notarium_vault::ConflictReason;
 
     let fixture = Fixture::open().await;
@@ -298,7 +309,11 @@ async fn recreating_a_moved_project_reports_its_missing_skill() {
     let source = fixture.root.join("project");
     let backup = fixture.root.join("backup");
     fs::rename(&source, &backup).unwrap();
-    fs::create_dir(&source).unwrap();
+    if replace_with_file {
+        fs::write(&source, "external").unwrap();
+    } else {
+        fs::create_dir(&source).unwrap();
+    }
     let marker = fixture.root.join("marker.md");
     fs::write(&marker, "# Marker\n").unwrap();
     for _ in 0..2 {
@@ -317,6 +332,11 @@ async fn recreating_a_moved_project_reports_its_missing_skill() {
         "{settled:?}"
     );
     assert!(!path.exists());
+    if replace_with_file {
+        assert_eq!(fs::read_to_string(&source).unwrap(), "external");
+    } else {
+        assert!(source.is_dir());
+    }
     let moved = backup.join(".abilities/audit.md");
     assert_eq!(fs::read_to_string(moved).unwrap(), SKILL);
     worker.shutdown().await.unwrap();
