@@ -108,6 +108,7 @@ impl Worker<'_> {
     }
 
     pub(super) async fn seed(&mut self) -> Result<bool, VaultError> {
+        self.unpublished_names.clear();
         let mut request = ChangeRead::Seed {
             scope: self.binding.scope.clone(),
             cutoff: None,
@@ -205,6 +206,10 @@ impl Worker<'_> {
             if !self.room_pinned(&note).await? {
                 self.materialize(&note).await?;
             }
+        }
+        if self.check_renames && !self.inventory_incomplete && !self.git_busy() {
+            self.check_renames = false;
+            self.resolve_rename_cycles().await?;
         }
         Ok(())
     }

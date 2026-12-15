@@ -263,13 +263,17 @@ header and notes with unwritable frontmatter produce a conflict on the affected
 path. Other notes keep syncing. When several files claim the identity of a
 missing note, the original binding stays in place until the move is unambiguous.
 An active collaboration room holds the published filename. The synchronizer
-checks the pin on startup. A blocked disk move or deletion waits for release
-without delaying other notes. For a file without an identity header, a
+checks the pin on startup. If a room blocks a disk edit, move or deletion
+before commit, the worker retries that path after release while other notes
+continue syncing. For a file without an identity header, a
 sequence of paired rename events must lead back to the same file identity
 and the current database binding. The private journal retains verified pairs
 across restarts while a room, a collision or a writer retry delays the move.
 When a folder's spelling changes on Linux, each confirmed file moves
 individually. The previous directory and unrelated files stay in place.
+If canonical renames exchange multiple occupied names while offline, the
+worker checks all bindings and file stamps before freeing one name through
+the withdrawal journal. An external edit or a room pin pauses the exchange.
 
 An unreadable or nonportable Markdown name or folder makes the inventory
 incomplete. The worker continues syncing accessible files and waits for

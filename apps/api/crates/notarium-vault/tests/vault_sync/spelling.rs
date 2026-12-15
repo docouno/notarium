@@ -1,7 +1,6 @@
 #![cfg(target_os = "linux")]
 
 use super::*;
-use notarium_core::ports::RenameNote;
 
 async fn assert_observed(fixture: &Fixture, note: &NoteId, relative: &str) {
     let ctx = context(&fixture.scope);
@@ -24,24 +23,8 @@ async fn canonical_case_rename_retires_only_the_confirmed_spelling() {
     let mut status = worker.status();
     let old = fixture.root.join("alpha.md");
     ready(&mut status, |_| disk_id(&old).as_ref() == Some(&note)).await;
-    let committed = fixture
-        .store
-        .rename_note(
-            context(&fixture.scope),
-            Mutation {
-                identity: identity(&fixture.scope, 72),
-                preconditions: Preconditions::default(),
-                input: RenameNote {
-                    plan: None,
-                    note: note.clone(),
-                    slug: "Alpha".into(),
-                    title: None,
-                },
-            },
-        )
-        .await
-        .unwrap();
-    let state = ready(&mut status, |state| state.cursor >= committed.receipt.seq()).await;
+    let cursor = fixture.rename(&note, "Alpha", 72).await;
+    let state = ready(&mut status, |state| state.cursor >= cursor).await;
     assert!(state.conflicts.is_empty(), "{state:?}");
     assert!(!old.exists());
     assert_observed(&fixture, &note, "Alpha.md").await;
@@ -145,23 +128,7 @@ async fn offline_folder_spelling_and_note_slug_can_change_together() {
         )
         .await
         .unwrap();
-    fixture
-        .store
-        .rename_note(
-            ctx,
-            Mutation {
-                identity: identity(&fixture.scope, 75),
-                preconditions: Preconditions::default(),
-                input: RenameNote {
-                    plan: None,
-                    note: note.clone(),
-                    slug: "two".into(),
-                    title: None,
-                },
-            },
-        )
-        .await
-        .unwrap();
+    fixture.rename(&note, "two", 75).await;
 
     let worker = fixture.start();
     let state = ready(&mut worker.status(), |_| true).await;
@@ -251,24 +218,8 @@ async fn pending_replacement_binds_after_purge_of_a_blocked_rename_on_restart() 
     assert_observed(&fixture, &original, "inbox.md").await;
 
     // The canonical rename frees the slug while the old file still owns it on disk.
-    let renamed = fixture
-        .store
-        .rename_note(
-            ctx.clone(),
-            Mutation {
-                identity: identity(&fixture.scope, 78),
-                preconditions: Preconditions::default(),
-                input: RenameNote {
-                    plan: None,
-                    note: original.clone(),
-                    slug: "busy".into(),
-                    title: None,
-                },
-            },
-        )
-        .await
-        .unwrap();
-    let blocked = ready(&mut status, |state| state.cursor >= renamed.receipt.seq()).await;
+    let cursor = fixture.rename(&original, "busy", 78).await;
+    let blocked = ready(&mut status, |state| state.cursor >= cursor).await;
     let collision = |state: &VaultStatus, path: &str| {
         state
             .conflicts
@@ -316,6 +267,101 @@ async fn pending_replacement_binds_after_purge_of_a_blocked_rename_on_restart() 
     );
     assert_observed(&fixture, &replacement, "inbox.md").await;
     assert!(!blocker.exists());
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn offline_canonical_rename_cycles_converge_without_user_intervention() {
+    canonical_rename_cycle(&["a", "b"], Cycle::Clean).await;
+    canonical_rename_cycle(&["a", "b", "c"], Cycle::Clean).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn offline_canonical_rename_cycle_preserves_an_external_edit() {
+    canonical_rename_cycle(&["a", "b"], Cycle::Edited).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn offline_canonical_rename_cycle_waits_for_a_room_and_recovers_a_withdrawal() {
+    canonical_rename_cycle(&["a", "b"], Cycle::Pinned).await;
+    canonical_rename_cycle(&["a", "b", "c"], Cycle::Captured).await;
+}
+
+enum Cycle {
+    Clean,
+    Edited,
+    Pinned,
+    Captured,
+}
+
+async fn canonical_rename_cycle(names: &[&str], scenario: Cycle) {
+    let fixture = Fixture::open().await;
+    let mut notes = Vec::new();
+    for (i, name) in names.iter().enumerate() {
+        notes.push(fixture.create(name, 70 + i as u8).await);
+    }
+    let worker = fixture.start();
+    ready(&mut worker.status(), |_| true).await;
+    for (note, name) in notes.iter().zip(names) {
+        assert_observed(&fixture, note, &format!("{name}.md")).await;
+    }
+    worker.shutdown().await.unwrap();
+
+    fixture.rename(&notes[0], "temporary", 80).await;
+    for i in 1..notes.len() {
+        fixture.rename(&notes[i], names[i - 1], 80 + i as u8).await;
+    }
+    let cursor = fixture.rename(&notes[0], names.last().unwrap(), 90).await;
+    let source = fixture.root.join("a.md");
+    let original = fs::read_to_string(&source).unwrap();
+    let manual = original.replace("Initial words.", "External words.");
+    let mut close = None;
+    let mut captured = None;
+    match scenario {
+        Cycle::Clean => {}
+        Cycle::Edited => fs::write(&source, &manual).unwrap(),
+        Cycle::Pinned => close = Some(room_cases::open_session(&fixture, &notes[0]).await),
+        Cycle::Captured => {
+            captured = Some(capture_cases::capture_withdrawal(&fixture, Path::new("a.md")).await)
+        }
+    }
+    let worker = fixture.start();
+    let mut status = worker.status();
+    let seeded = ready(&mut status, |state| state.cursor >= cursor).await;
+    if matches!(scenario, Cycle::Edited | Cycle::Pinned) {
+        assert!(!seeded.conflicts.is_empty(), "{seeded:?}");
+        for (note, name) in notes.iter().zip(names) {
+            assert_observed(&fixture, note, &format!("{name}.md")).await;
+        }
+        if let Some(close) = close {
+            fixture
+                .store
+                .close_collab_session(&context(&fixture.scope).budget, close)
+                .await
+                .unwrap();
+        } else {
+            assert_eq!(fs::read_to_string(&source).unwrap(), manual);
+            fs::write(&source, original).unwrap();
+        }
+    }
+    notes.rotate_left(1);
+    let settled = tokio::time::timeout(
+        Duration::from_secs(8),
+        ready(&mut status, |state| {
+            state.conflicts.is_empty() && disk_id(&source).as_ref() == Some(&notes[0])
+        }),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("rename cycle did not settle: {:?}", status.borrow()));
+    assert_eq!(settled.cursor, cursor);
+    for (note, name) in notes.iter().zip(names) {
+        assert_observed(&fixture, note, &format!("{name}.md")).await;
+    }
+    if let Some((intent, slot, _)) = captured {
+        assert!(!intent.exists() && !fixture.root.join(slot).exists());
+    }
+    assert!(!fixture.root.join("temporary.md").exists());
     worker.shutdown().await.unwrap();
     fixture.runtime.shutdown().await.unwrap();
 }

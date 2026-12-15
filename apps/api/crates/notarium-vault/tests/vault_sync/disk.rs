@@ -1145,6 +1145,47 @@ async fn folder_rename_releases_a_blocked_publication_live_and_on_restart() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn renaming_a_hidden_note_clears_the_path_conflict_across_restart() {
+    let fixture = Fixture::open().await;
+    let note = fixture.create(".draft", 61).await;
+    let hidden = fixture.root.join(".draft.md");
+    let visible = fixture.root.join("draft.md");
+    let worker = fixture.start();
+    let initial = ready(&mut worker.status(), |_| true).await;
+    assert!(
+        conflict_at(&initial, ".draft.md", ConflictReason::UnsafePath),
+        "{initial:?}"
+    );
+    assert!(!hidden.exists());
+    worker.shutdown().await.unwrap();
+
+    let worker = fixture.start();
+    let mut status = worker.status();
+    let blocked = ready(&mut status, |_| true).await;
+    assert!(
+        conflict_at(&blocked, ".draft.md", ConflictReason::UnsafePath),
+        "{blocked:?}"
+    );
+    assert!(!hidden.exists() && !visible.exists());
+
+    let through = fixture.rename(&note, "draft", 62).await;
+    let published = ready(&mut status, |state| state.cursor >= through).await;
+    assert!(published.conflicts.is_empty(), "{published:?}");
+    assert_eq!(disk_id(&visible).as_ref(), Some(&note));
+    assert_binding(&fixture, &note, "draft.md").await;
+    worker.shutdown().await.unwrap();
+
+    let worker = fixture.start();
+    let restarted = ready(&mut worker.status(), |_| true).await;
+    assert!(restarted.conflicts.is_empty(), "{restarted:?}");
+    assert!(!hidden.exists());
+    assert_eq!(disk_id(&visible).as_ref(), Some(&note));
+    assert_binding(&fixture, &note, "draft.md").await;
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reverting_invalid_bytes_in_place_clears_the_diagnostic_across_restart() {
     repair_invalid_note(false).await;
 }

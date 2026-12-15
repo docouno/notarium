@@ -1318,7 +1318,7 @@ impl Worker<'_> {
                 }
                 return self.conflict(&edit.relative, ConflictReason::CanonicalDiverged, None);
             }
-            Err(error) => return Err(error.into()),
+            Err(error) => return self.handle_room_rejection(edit.old, error).await,
         };
         self.stamp_edit(
             &edit.relative,

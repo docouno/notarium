@@ -113,6 +113,27 @@ impl Fixture {
         .unwrap()
     }
 
+    async fn rename(&self, note: &NoteId, slug: &str, value: u8) -> SpaceSeq {
+        self.store
+            .rename_note(
+                context(&self.scope),
+                Mutation {
+                    identity: identity(&self.scope, value),
+                    preconditions: Preconditions::default(),
+                    input: notarium_core::ports::RenameNote {
+                        plan: None,
+                        note: note.clone(),
+                        slug: slug.into(),
+                        title: None,
+                    },
+                },
+            )
+            .await
+            .unwrap()
+            .receipt
+            .seq()
+    }
+
     async fn create(&self, slug: &str, value: u8) -> NoteId {
         let note = NoteId::from_bytes([value; 16]);
         self.store
@@ -1337,7 +1358,7 @@ async fn live_room_keeps_the_filename_until_its_pin_is_released() {
 
     use notarium_core::ports::{
         FilenamePin, InterceptedMutation, InterceptionResult, LiveCollabInterceptor, PortFuture,
-        RenameNote, RollbackReservation,
+        RollbackReservation,
     };
 
     struct Room(AtomicBool);
@@ -1379,24 +1400,8 @@ async fn live_room_keeps_the_filename_until_its_pin_is_released() {
     let new = fixture.root.join("after-pin.md");
     ready(&mut status, |_| disk_id(&old) == Some(note.clone())).await;
 
-    let committed = fixture
-        .store
-        .rename_note(
-            context(&fixture.scope),
-            Mutation {
-                identity: identity(&fixture.scope, 52),
-                preconditions: Preconditions::default(),
-                input: RenameNote {
-                    plan: None,
-                    note: note.clone(),
-                    slug: "after-pin".into(),
-                    title: None,
-                },
-            },
-        )
-        .await
-        .unwrap();
-    ready(&mut status, |state| state.cursor >= committed.receipt.seq()).await;
+    let cursor = fixture.rename(&note, "after-pin", 52).await;
+    ready(&mut status, |state| state.cursor >= cursor).await;
     assert_eq!(disk_id(&old), Some(note.clone()));
     assert!(!new.exists());
 

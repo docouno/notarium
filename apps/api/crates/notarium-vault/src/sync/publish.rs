@@ -1,4 +1,7 @@
-use std::path::{Path, PathBuf};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+};
 
 use notarium_canonical::vault::{VaultHandoff, VaultNote, VaultObservation};
 use notarium_core::{
@@ -45,6 +48,7 @@ impl Worker<'_> {
 
     pub(super) async fn materialize(&mut self, id: &NoteId) -> Result<(), VaultError> {
         self.deferred.remove(id);
+        self.unpublished_names.remove(id);
         if self.conversion_paths.contains(id) {
             return Ok(());
         }
@@ -68,7 +72,10 @@ impl Worker<'_> {
                     .iter()
                     .collect::<PathBuf>()
                     .join(format!("{}.md", current.slug));
-                return self.conflict(&path, ConflictReason::UnsafePath, None);
+                // This name exists only in canonical state. The seed or
+                // the next change of this note recomputes the diagnostic.
+                self.unpublished_names.insert(id.clone(), path);
+                return Ok(());
             }
         };
         let mut target = match self.journal.conversion_name(id)? {
@@ -80,6 +87,12 @@ impl Worker<'_> {
             None => preferred.clone(),
         };
         if let Some(old) = &previous {
+            // A room rejected a disk mutation without committing. Retry
+            // that observation before deciding whether the file diverged.
+            if self.deferred_disk.contains_key(id) {
+                self.deferred.insert(id.clone());
+                return Ok(());
+            }
             let published = Path::new(&old.path.relative);
             // Restore can arrive before an inaccessible folder becomes writable.
             if let Some(intent) = self
@@ -127,6 +140,7 @@ impl Worker<'_> {
             Some(&current.note.revision),
         )?;
         if reserved || self.blocks_publication(&target, id) {
+            self.check_renames |= occupied && previous.is_some();
             self.waiting_for_path.entry(key).or_default().publication = Some(id.clone());
             if occupied
                 && !self
@@ -187,6 +201,106 @@ impl Worker<'_> {
         self.place_note(target, &current, bytes, previous, expected, retire)
             .await
             .map(|_| ())
+    }
+
+    // A series of canonical renames can exchange names while the vault
+    // is offline. Follow owner -> waiter edges once per changed batch.
+    // Open chains progress through the normal binding release path.
+    pub(super) async fn resolve_rename_cycles(&mut self) -> Result<(), VaultError> {
+        let mut edges: HashMap<_, _> = self
+            .waiting_for_path
+            .iter()
+            .filter_map(|(key, waiting)| {
+                let owner = self.known.get(key)?;
+                Some((
+                    owner.note.clone(),
+                    (key.clone(), waiting.publication.clone()?),
+                ))
+            })
+            .collect();
+        for mut note in edges.keys().cloned().collect::<Vec<_>>() {
+            let mut chain = Vec::new();
+            while let Some((key, next)) = edges.remove(&note) {
+                chain.push((note, key));
+                note = next;
+            }
+            if let Some(start) = chain.iter().position(|(owner, _)| *owner == note)
+                && chain.len() - start > 1
+            {
+                self.rotate_names(&chain[start..]).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn rotate_names(&mut self, cycle: &[(NoteId, String)]) -> Result<(), VaultError> {
+        // Validate every member before withdrawing even one file. A stale
+        // waiter, room pin or independent edit leaves all bindings intact.
+        let mut first = None;
+        // Each waiter takes the preceding owner's name.
+        let mut destination = &cycle[cycle.len() - 1].1;
+        for (id, key) in cycle {
+            self.check_stop()?;
+            let Some(old) = self.known.get(key).filter(|old| &old.note == id).cloned() else {
+                return Ok(());
+            };
+            let path = Path::new(&old.path.relative);
+            if self.unresolved_moves.contains_key(id)
+                || self.deferred_disk.contains_key(id)
+                || self.conversion_paths.contains(id)
+                || self.purge_paths.contains(key)
+                || self.pending.iter().any(|intent| intent.target == path)
+                || self.conflicts.get(&old.path.relative).is_some_and(|issue| {
+                    issue.reason != ConflictReason::NameCollision || issue.preserved_path.is_some()
+                })
+                || self.room_pinned(id).await?
+            {
+                return Ok(());
+            }
+            let ctx = &self.config.context;
+            let Some(current) = self.store.read_vault_note(ctx, id).await? else {
+                return Ok(());
+            };
+            let Ok(target) = note_path(&current.folders, &current.slug) else {
+                return Ok(());
+            };
+            if vault_path(&target)?.key != *destination
+                || self.journal.conversion_name(id)?.is_some()
+                || carrier::materialize(&current.carrier, current.class, id).is_err()
+                || self
+                    .store
+                    .vault_observation_for(ctx, &self.binding, id)
+                    .await?
+                    .as_ref()
+                    != Some(&old)
+            {
+                return Ok(());
+            }
+            match self.read_disk(path) {
+                Ok(Some(file)) if same_file(&old.file, &file.stamp) => {
+                    if first.is_none() {
+                        first = Some((old, file.stamp));
+                    }
+                }
+                Ok(_) => return Ok(()),
+                Err(error) if path_error(&error) => return Ok(()),
+                Err(error) => return Err(error.into()),
+            }
+            destination = key;
+        }
+        // The withdrawal journal retains the captured file through SQL
+        // confirmation. After a crash the seed republishes any unbound head.
+        let (old, stamp) = first.expect("nonempty rename cycle");
+        let intent = self.plan_withdrawal(Path::new(&old.path.relative), &stamp)?;
+        self.withdraw_bound(&intent, old).await?;
+        for (owner, _) in cycle[1..].iter().chain(&cycle[..1]) {
+            self.check_stop()?;
+            if !self.deferred.contains(owner) {
+                break;
+            }
+            self.materialize(owner).await?;
+        }
+        Ok(())
     }
 
     // A folder rename changes the destination without changing the note's

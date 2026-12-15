@@ -149,7 +149,7 @@ async fn pinned_move(remove_header: bool) {
     fixture.runtime.shutdown().await.unwrap();
 }
 
-async fn open_session(fixture: &Fixture, note: &NoteId) -> CloseCollabSession {
+pub(super) async fn open_session(fixture: &Fixture, note: &NoteId) -> CloseCollabSession {
     let ctx = context(&fixture.scope);
     let current = fixture
         .store
@@ -948,6 +948,65 @@ async fn active_session_defers_only_its_missing_file_even_without_an_interceptor
             .is_none()
     );
     assert!(!source.exists());
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn active_session_defers_a_disk_edit_without_stalling_the_feed() {
+    let fixture = Fixture::open().await;
+    let note = fixture.create("source", 101).await;
+    let source = fixture.root.join("source.md");
+    let worker = fixture.start();
+    ready(&mut worker.status(), |_| {
+        disk_id(&source) == Some(note.clone())
+    })
+    .await;
+    worker.shutdown().await.unwrap();
+
+    let ctx = context(&fixture.scope);
+    let close = open_session(&fixture, &note).await;
+    let edited = fs::read_to_string(&source)
+        .unwrap()
+        .replace("Initial words.", "Disk edit.");
+    fs::write(&source, &edited).unwrap();
+    let worker = fixture.start();
+    let mut status = worker.status();
+    let cursor = tokio::time::timeout(
+        Duration::from_secs(8),
+        assert_unblocked(&fixture, &mut status, &note),
+    )
+    .await
+    .expect("the active room must not block sibling publication");
+    assert_eq!(fs::read_to_string(&source).unwrap(), edited);
+    let held = fixture
+        .store
+        .read_vault_note(&ctx, &note)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(held.carrier, "# Start\n\nInitial words.\n");
+
+    fixture
+        .store
+        .close_collab_session(&ctx.budget, close)
+        .await
+        .unwrap();
+    let settled = tokio::time::timeout(
+        Duration::from_secs(8),
+        ready(&mut status, |state| state.cursor > cursor),
+    )
+    .await
+    .expect("closing the room must resume the edit without another save");
+    assert!(settled.conflicts.is_empty(), "{settled:?}");
+    let current = fixture
+        .store
+        .read_vault_note(&ctx, &note)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(current.carrier, "# Start\n\nDisk edit.\n");
+    assert_eq!(fs::read_to_string(&source).unwrap(), edited);
     worker.shutdown().await.unwrap();
     fixture.runtime.shutdown().await.unwrap();
 }

@@ -276,8 +276,10 @@ struct Worker<'a> {
     captures: HashMap<ContentDigest, ArchivedCapture>,
     prior_displacements: HashSet<crate::filesystem::FileIdentity>,
     conflicts: BTreeMap<String, DiskConflict>,
+    unpublished_names: HashMap<NoteId, PathBuf>,
     deferred: HashSet<NoteId>,
     waiting_for_path: HashMap<String, PathWaiters>,
+    check_renames: bool,
     purge_paths: HashSet<String>,
     deferred_disk: HashMap<NoteId, PathBuf>,
     pending_moves: HashMap<NoteId, PendingMove>,
@@ -365,9 +367,11 @@ impl<'a> Worker<'a> {
             captures,
             prior_displacements,
             conflicts,
+            unpublished_names: HashMap::new(),
             // Startup always seeds canonical heads and rechecks live room pins.
             deferred: HashSet::new(),
             waiting_for_path: HashMap::new(),
+            check_renames: false,
             purge_paths: HashSet::new(),
             deferred_disk: HashMap::new(),
             pending_moves,
@@ -387,6 +391,11 @@ impl<'a> Worker<'a> {
 
     fn report(&self, phase: SyncPhase) {
         let mut conflicts = self.conflicts.values().cloned().collect::<Vec<_>>();
+        conflicts.extend(self.unpublished_names.values().map(|path| DiskConflict {
+            path: path.to_string_lossy().into_owned(),
+            reason: ConflictReason::UnsafePath,
+            preserved_path: None,
+        }));
         conflicts.extend(self.captures.values().map(|capture| DiskConflict {
             path: capture.target.to_string_lossy().into_owned(),
             reason: ConflictReason::CaptureUnverified,

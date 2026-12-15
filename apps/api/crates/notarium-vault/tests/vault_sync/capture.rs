@@ -6,23 +6,12 @@ use notarium_vault::{
     filesystem::{Publication, PublishMode, VaultDir},
 };
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn interrupted_withdrawal_after_capture_republishes_the_restored_child() {
+pub(super) async fn capture_withdrawal(
+    fixture: &Fixture,
+    target: &Path,
+) -> (PathBuf, PathBuf, Vec<u8>) {
     use notarium_vault::filesystem::Withdrawal;
 
-    let fixture = Fixture::open().await;
-    let note = fixture.create("restored", 106).await;
-    let target = Path::new("restored.md");
-    let file = fixture.root.join(target);
-    let worker = fixture.start();
-    let before = ready(&mut worker.status(), |_| {
-        disk_id(&file).as_ref() == Some(&note)
-    })
-    .await;
-    worker.shutdown().await.unwrap();
-
-    // The parent was restored while offline. The child's own revision and
-    // SQL binding are unchanged, but withdrawal already captured the file.
     let ctx = context(&fixture.scope);
     let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
     let vault = fixture.roots.vault().unwrap();
@@ -45,13 +34,31 @@ async fn interrupted_withdrawal_after_capture_republishes_the_restored_child() {
         vault.withdraw(target, &slot, &original.stamp).unwrap(),
         Withdrawal::Captured(_)
     ));
+    (record, slot, original.bytes)
+}
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interrupted_withdrawal_after_capture_republishes_the_restored_child() {
+    let fixture = Fixture::open().await;
+    let note = fixture.create("restored", 106).await;
+    let target = Path::new("restored.md");
+    let file = fixture.root.join(target);
+    let worker = fixture.start();
+    let before = ready(&mut worker.status(), |_| {
+        disk_id(&file).as_ref() == Some(&note)
+    })
+    .await;
+    worker.shutdown().await.unwrap();
+
+    // The parent was restored while offline. The child's own revision and
+    // SQL binding are unchanged, but withdrawal already captured the file.
+    let (record, slot, original) = capture_withdrawal(&fixture, target).await;
     let worker = fixture.start();
     let after = ready(&mut worker.status(), |_| true).await;
     assert_eq!(after.cursor, before.cursor);
     assert!(after.conflicts.is_empty(), "{after:?}");
     assert!(!record.exists() && !fixture.root.join(slot).exists());
-    assert_eq!(fs::read(&file).unwrap(), original.bytes);
+    assert_eq!(fs::read(&file).unwrap(), original);
     assert_eq!(disk_id(&file), Some(note));
     worker.shutdown().await.unwrap();
     fixture.runtime.shutdown().await.unwrap();
