@@ -659,12 +659,13 @@ pub(super) async fn stream_postgres_spool_v1(
             ));
         }
         {
-            const PROJECTION_SPACE_OWNERS_COLUMNS: usize = 5;
+            use crate::schema::manifest::PROJECTION_SPACE_OWNERS_SPEC;
+
             let expected_col_rows: usize = CANONICAL_TABLES
                 .iter()
+                .chain(std::iter::once(&PROJECTION_SPACE_OWNERS_SPEC))
                 .map(|table| table.columns.len())
-                .sum::<usize>()
-                + PROJECTION_SPACE_OWNERS_COLUMNS;
+                .sum();
             type CatalogColRow = (
                 String,
                 bool,
@@ -711,7 +712,7 @@ pub(super) async fn stream_postgres_spool_v1(
                 }
             }
             let mut expected_tables = crate::schema::manifest::expected_table_names();
-            expected_tables.insert("projection_space_owners");
+            expected_tables.insert(PROJECTION_SPACE_OWNERS_SPEC.name);
             if observed_cols.len() != expected_tables.len()
                 || !observed_cols
                     .keys()
@@ -719,7 +720,10 @@ pub(super) async fn stream_postgres_spool_v1(
             {
                 return Err(DomainError::validation(ValidationReason::InvalidState).into());
             }
-            for spec in CANONICAL_TABLES {
+            for spec in CANONICAL_TABLES
+                .iter()
+                .chain(std::iter::once(&PROJECTION_SPACE_OWNERS_SPEC))
+            {
                 let Some(cols) = observed_cols.get(spec.name) else {
                     return Err(DomainError::validation(ValidationReason::InvalidState).into());
                 };
@@ -736,6 +740,41 @@ pub(super) async fn stream_postgres_spool_v1(
                     }
                 }
             }
+            // Verify `projection_space_owners` primary key and all canonical non-PK
+            // indexes inside the same snapshot before emitting any spool bytes.
+            let owner_pk: Vec<String> = run_pg_query_bounded(
+                started,
+                budget,
+                cancellation,
+                sqlx::query_scalar(
+                    "SELECT a.attname::text
+                     FROM pg_catalog.pg_index i
+                     JOIN pg_catalog.pg_class c ON c.oid = i.indrelid
+                     JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                     JOIN unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord) ON true
+                     JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum = k.attnum
+                     WHERE n.nspname = current_schema()
+                       AND c.relname = 'projection_space_owners'
+                       AND i.indisprimary
+                     ORDER BY k.ord ASC
+                     LIMIT 2",
+                )
+                .persistent(false)
+                .fetch_all(&mut *conn),
+            )
+            .await?;
+            let owner_pk_refs: Vec<&str> = owner_pk.iter().map(String::as_str).collect();
+            if owner_pk_refs.as_slice() != PROJECTION_SPACE_OWNERS_SPEC.primary_key {
+                return Err(DomainError::validation(ValidationReason::InvalidState).into());
+            }
+            let idx_rows = run_pg_query_bounded(
+                started,
+                budget,
+                cancellation,
+                crate::schema::fetch_postgres_indexes(&mut *conn, None),
+            )
+            .await?;
+            crate::schema::check_postgres_indexes(&idx_rows)?;
             // Drop catalog buffers before encoding the backup witness so peak
             // working memory stays inside the 8 MiB spool budget.
         }

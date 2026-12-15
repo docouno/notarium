@@ -596,6 +596,9 @@ impl ArchiveStorage {
             let key = segment_key(&base, index);
             delete_segment(remote, &key, segment.version.as_deref(), cancellation).await?;
         }
+        if remote.bucket_mode() == S3BucketMode::NeverVersioned {
+            await_s3(cancellation, remote.verify_runtime_bucket_mode()).await?;
+        }
         Ok(())
     }
 
@@ -626,6 +629,9 @@ impl ArchiveStorage {
         await_s3(cancellation, remote.verify_runtime_bucket_mode()).await?;
         for index in 0..upload.bytes.div_ceil(SEGMENT_BYTES as u64) as usize {
             delete_abandoned_segment(remote, &segment_key(&base, index), cancellation).await?;
+        }
+        if remote.bucket_mode() == S3BucketMode::NeverVersioned {
+            await_s3(cancellation, remote.verify_runtime_bucket_mode()).await?;
         }
         Ok(true)
     }

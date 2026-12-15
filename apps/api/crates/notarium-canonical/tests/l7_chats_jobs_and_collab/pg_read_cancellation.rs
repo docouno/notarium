@@ -771,12 +771,16 @@ async fn pg_handoff_export_chunk_cancels_promptly_under_revocation_fence() {
                     "expected exactly one PG backend holding this schema+space export handoff locks, got {pids:?}"
                 );
                 let target_pid = pids[0];
-                let ok: bool = sqlx::query_scalar("SELECT pg_terminate_backend($1)")
+                let ok: bool = sqlx::query_scalar("SELECT pg_terminate_backend($1, 5000)")
                     .bind(target_pid)
                     .fetch_one(&mut *conn)
                     .await
                     .unwrap();
-                assert!(ok, "expected pg_terminate_backend({target_pid}) to succeed");
+                assert!(
+                    ok,
+                    "expected pg_terminate_backend({target_pid}, 5000) to succeed"
+                );
+                assert_session_closed(&mut conn, target_pid).await;
                 self.terminated_pid.store(target_pid, Ordering::Release);
                 Ok(())
             })
@@ -798,13 +802,16 @@ async fn pg_handoff_export_chunk_cancels_promptly_under_revocation_fence() {
         .unwrap();
     let delivered = Arc::new(AtomicBool::new(false));
     let delivered_flag = delivered.clone();
-    let drop_err = store
-        .handoff_export_chunk(&make_budget(), permit2, move || {
+    let drop_err = tokio::time::timeout(
+        Duration::from_secs(10),
+        store.handoff_export_chunk(&make_budget(), permit2, move || {
             delivered_flag.store(true, Ordering::Release);
             Ok(())
-        })
-        .await
-        .unwrap_err();
+        }),
+    )
+    .await
+    .expect("handoff_export_chunk must fail promptly after terminated PG backend")
+    .unwrap_err();
     let killed_pid = terminated_pid.load(Ordering::Acquire);
     assert!(killed_pid > 0);
     assert_session_closed(&mut observer, killed_pid).await;
@@ -813,8 +820,11 @@ async fn pg_handoff_export_chunk_cancels_promptly_under_revocation_fence() {
         "handoff must not deliver bytes after Canonical PG connection drops during revalidate_archive; err={drop_err:?}"
     );
     assert!(
-        !matches!(drop_err, PortError::Domain(_)),
-        "dropped PG connection must surface as an operational error, got {drop_err:?}"
+        matches!(
+            &drop_err,
+            PortError::Unavailable(failure) if failure.effect() == CommitEffect::NotCommitted
+        ),
+        "dropped PG connection must surface as Unavailable(NotCommitted), got {drop_err:?}"
     );
 
     runtime.shutdown().await.unwrap();

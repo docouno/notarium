@@ -2953,6 +2953,28 @@ async fn postgres_catalog_rejects_tampered_triggers_and_function_attributes() {
                 "ALTER TABLE \"{schema}\".note_heads ALTER COLUMN created_at_nsec TYPE INTEGER"
             ),
         ),
+        (
+            "non-unique replacement of uq_spaces_slug_fold",
+            format!(
+                "DROP INDEX \"{schema}\".uq_spaces_slug_fold; \
+                 CREATE INDEX uq_spaces_slug_fold ON \"{schema}\".spaces (slug_fold)"
+            ),
+            format!(
+                "DROP INDEX \"{schema}\".uq_spaces_slug_fold; \
+                 CREATE UNIQUE INDEX uq_spaces_slug_fold ON \"{schema}\".spaces (slug_fold)"
+            ),
+        ),
+        (
+            "renamed projection_space_owners.process_id column",
+            format!(
+                "ALTER TABLE \"{schema}\".projection_space_owners \
+                 RENAME COLUMN process_id TO moved_process_id"
+            ),
+            format!(
+                "ALTER TABLE \"{schema}\".projection_space_owners \
+                 RENAME COLUMN moved_process_id TO process_id"
+            ),
+        ),
     ];
 
     for (label, tamper_sql, restore_sql) in cases {
@@ -2962,8 +2984,12 @@ async fn postgres_catalog_rejects_tampered_triggers_and_function_attributes() {
             .unwrap();
         let rejected = CanonicalRuntime::open(cfg.clone()).await;
         assert!(
-            rejected.is_err(),
-            "verify_postgres_catalog must reject {label}"
+            matches!(
+                &rejected,
+                Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+                    if diagnostic.reason == ValidationReason::InvalidState
+            ),
+            "verify_postgres_catalog must reject {label} with InvalidState, got {rejected:?}"
         );
         sqlx::raw_sql(sqlx::AssertSqlSafe(restore_sql.clone()))
             .execute(&mut admin)

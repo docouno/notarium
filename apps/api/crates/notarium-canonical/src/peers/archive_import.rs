@@ -1056,12 +1056,14 @@ async fn check_import_tx(
     if erased || !matches!(job.kind, ContentJobKind::Import { .. }) {
         return Err(invalid(ValidationReason::InvalidAuthority));
     }
-    let sql = "SELECT import_plan_digest, import_plan_msgpack FROM content_jobs
+    let sql = "SELECT import_plan_digest, substr(import_plan_msgpack, 1, $3) FROM content_jobs
                WHERE space_id=$1 AND job_id=$2";
+    let payload_cap = (MAX_MSGPACK_DECODE_BYTES + 1) as i32;
     let row: (Option<Vec<u8>>, Option<Vec<u8>>) = crate::sql_exec::on_backend!(tx, |conn| {
         sqlx::query_as(sql)
             .bind(scope.space_id.as_str())
             .bind(job_id.as_str())
+            .bind(payload_cap)
             .fetch_one(&mut **conn)
             .await
     })
@@ -1299,12 +1301,13 @@ async fn import_source_tx(
     scope: &HistoryScope,
     job: &JobId,
 ) -> Result<ArchiveObject, PortError> {
-    const SELECT: &str =
-        "SELECT object_msgpack FROM archive_import_sources WHERE space_id=$1 AND job_id=$2";
+    const SELECT: &str = "SELECT substr(object_msgpack, 1, $3) FROM archive_import_sources WHERE space_id=$1 AND job_id=$2";
+    let payload_cap = (MAX_MSGPACK_DECODE_BYTES + 1) as i32;
     let payload: Vec<u8> = crate::sql_exec::on_backend!(tx, |conn| {
         sqlx::query_scalar(SELECT)
             .bind(scope.space_id.as_str())
             .bind(job.as_str())
+            .bind(payload_cap)
             .fetch_optional(&mut **conn)
             .await
     })

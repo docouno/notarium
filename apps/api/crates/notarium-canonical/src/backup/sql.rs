@@ -557,6 +557,78 @@ pub(super) async fn validate_restore_cursor_tx(
     Ok(space_rec.active_epoch.checked_next()?)
 }
 
+fn provisional_cleanup_queries(space_filter: &str) -> [String; 6] {
+    const IS_PUB_GC: &str = "reason = 'gc' AND substr(retirement_id, 1, 4) = 'pub_'";
+    const IS_R_PUB_GC: &str = "r.reason = 'gc' AND substr(r.retirement_id, 1, 4) = 'pub_'";
+    let pub_targets = format!(
+        "SELECT t.space_id, t.publication_id
+         FROM blob_retirement_targets t
+         JOIN blob_retirements r
+           ON r.space_id = t.space_id AND r.retirement_id = t.retirement_id
+         WHERE t.space_id {space_filter} AND {IS_R_PUB_GC}"
+    );
+    let non_pub_targets = format!(
+        "SELECT t.space_id, t.publication_id
+         FROM blob_retirement_targets t
+         JOIN blob_retirements r
+           ON r.space_id = t.space_id AND r.retirement_id = t.retirement_id
+         WHERE t.space_id {space_filter} AND NOT ({IS_R_PUB_GC})"
+    );
+    let pub_match = format!(
+        "(p.state = 'staging'
+          OR (p.state = 'retiring' AND (p.space_id, p.publication_id) IN ({pub_targets})))
+         AND (p.space_id, p.publication_id) NOT IN ({non_pub_targets})"
+    );
+    [
+        format!(
+            "DELETE FROM blob_parts
+             WHERE space_id {space_filter}
+               AND (space_id, publication_id) IN (
+                   SELECT p.space_id, p.publication_id
+                   FROM blob_publications p
+                   WHERE p.space_id {space_filter} AND {pub_match}
+               )"
+        ),
+        format!(
+            "DELETE FROM blob_publications AS p
+             WHERE p.space_id {space_filter} AND {pub_match}"
+        ),
+        format!(
+            "DELETE FROM blob_retirement_targets
+             WHERE space_id {space_filter}
+               AND EXISTS (
+                   SELECT 1 FROM blob_retirements r
+                   WHERE r.space_id = blob_retirement_targets.space_id
+                     AND r.retirement_id = blob_retirement_targets.retirement_id
+                     AND {IS_R_PUB_GC}
+               )"
+        ),
+        format!(
+            "DELETE FROM blob_gc_retries
+             WHERE space_id {space_filter}
+               AND EXISTS (
+                   SELECT 1 FROM blob_retirements r
+                   WHERE r.space_id = blob_gc_retries.space_id
+                     AND r.retirement_id = blob_gc_retries.retirement_id
+                     AND {IS_R_PUB_GC}
+               )"
+        ),
+        format!(
+            "DELETE FROM blob_retirements
+             WHERE space_id {space_filter} AND {IS_PUB_GC}"
+        ),
+        format!(
+            "UPDATE blob_catalog
+             SET blob_state = 'retired'
+             WHERE space_id {space_filter}
+               AND admission_state = 'open'
+               AND blob_state = 'staging'
+               AND ref_count = 0
+               AND current_publication_id IS NULL"
+        ),
+    ]
+}
+
 /// Strip in-flight provisional upload discards (`pub_*`) and their `staging` /
 /// `retiring` publications across the restored Space set in one batched step
 /// before per-Space cursor rotation.
@@ -575,6 +647,12 @@ pub(super) async fn clear_provisional_uploads_tx(
              ) OR EXISTS(
                  SELECT 1 FROM blob_publications
                  WHERE state = 'staging'
+             ) OR EXISTS(
+                 SELECT 1 FROM blob_catalog
+                 WHERE admission_state = 'open'
+                   AND blob_state = 'staging'
+                   AND ref_count = 0
+                   AND current_publication_id IS NULL
              )",
         )
         .fetch_one(&mut **conn)
@@ -587,32 +665,9 @@ pub(super) async fn clear_provisional_uploads_tx(
 
     // Delete provisional publications (`staging` or `retiring` owned exclusively by a
     // `pub_*` discard) and their parts BEFORE deleting the `pub_*` retirement rows so
-    // the target subquery sees them and foreign keys stay satisfied.
-    const PUB_MATCH: &str = "(
-        p.state = 'staging'
-        OR (
-            p.state = 'retiring'
-            AND EXISTS (
-                SELECT 1
-                FROM blob_retirement_targets t
-                JOIN blob_retirements r
-                  ON r.space_id = t.space_id AND r.retirement_id = t.retirement_id
-                WHERE t.space_id = p.space_id
-                  AND t.publication_id = p.publication_id
-                  AND r.reason = 'gc'
-                  AND substr(r.retirement_id, 1, 4) = 'pub_'
-            )
-        )
-    )
-    AND NOT EXISTS (
-        SELECT 1
-        FROM blob_retirement_targets t2
-        JOIN blob_retirements r2
-          ON r2.space_id = t2.space_id AND r2.retirement_id = t2.retirement_id
-        WHERE t2.space_id = p.space_id
-          AND t2.publication_id = p.publication_id
-          AND NOT (r2.reason = 'gc' AND substr(r2.retirement_id, 1, 4) = 'pub_')
-    )";
+    // the target subqueries see them and foreign keys stay satisfied. Non-correlated
+    // `(space_id, publication_id) [NOT] IN (...)` subqueries evaluate the retirement
+    // target sets once per batch (all columns are NOT NULL primary-key columns).
 
     match tx {
         BackendConn::Postgres(conn) => {
@@ -620,55 +675,7 @@ pub(super) async fn clear_provisional_uploads_tx(
                 .iter()
                 .map(|cur| cur.scope.space_id.as_str())
                 .collect();
-            let queries = [
-                format!(
-                    "DELETE FROM blob_parts bp
-                     WHERE bp.space_id = ANY($1)
-                       AND EXISTS (
-                           SELECT 1 FROM blob_publications p
-                           WHERE p.space_id = bp.space_id
-                             AND p.publication_id = bp.publication_id
-                             AND {PUB_MATCH}
-                       )"
-                ),
-                format!(
-                    "DELETE FROM blob_publications p
-                     WHERE p.space_id = ANY($1)
-                       AND {PUB_MATCH}"
-                ),
-                "DELETE FROM blob_retirement_targets
-                 WHERE space_id = ANY($1)
-                   AND (space_id, retirement_id) IN (
-                       SELECT space_id, retirement_id FROM blob_retirements
-                       WHERE space_id = ANY($1)
-                         AND reason = 'gc'
-                         AND substr(retirement_id, 1, 4) = 'pub_'
-                   )"
-                .to_owned(),
-                "DELETE FROM blob_gc_retries
-                 WHERE space_id = ANY($1)
-                   AND (space_id, retirement_id) IN (
-                       SELECT space_id, retirement_id FROM blob_retirements
-                       WHERE space_id = ANY($1)
-                         AND reason = 'gc'
-                         AND substr(retirement_id, 1, 4) = 'pub_'
-                   )"
-                .to_owned(),
-                "DELETE FROM blob_retirements
-                 WHERE space_id = ANY($1)
-                   AND reason = 'gc'
-                   AND substr(retirement_id, 1, 4) = 'pub_'"
-                    .to_owned(),
-                "UPDATE blob_catalog
-                 SET blob_state = 'retired'
-                 WHERE space_id = ANY($1)
-                   AND admission_state = 'open'
-                   AND blob_state = 'staging'
-                   AND ref_count = 0
-                   AND current_publication_id IS NULL"
-                    .to_owned(),
-            ];
-            for sql in queries {
+            for sql in provisional_cleanup_queries("= ANY($1)") {
                 sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
                     .bind(&space_ids)
                     .execute(&mut **conn)
@@ -684,61 +691,7 @@ pub(super) async fn clear_provisional_uploads_tx(
                     .map(|i| format!("?{i}"))
                     .collect::<Vec<_>>()
                     .join(", ");
-                let queries = [
-                    format!(
-                        "DELETE FROM blob_parts
-                         WHERE space_id IN ({placeholders})
-                           AND EXISTS (
-                               SELECT 1 FROM blob_publications p
-                               WHERE p.space_id = blob_parts.space_id
-                                 AND p.publication_id = blob_parts.publication_id
-                                 AND {PUB_MATCH}
-                           )"
-                    ),
-                    format!(
-                        "DELETE FROM blob_publications AS p
-                         WHERE p.space_id IN ({placeholders})
-                           AND {PUB_MATCH}"
-                    ),
-                    format!(
-                        "DELETE FROM blob_retirement_targets
-                         WHERE space_id IN ({placeholders})
-                           AND EXISTS (
-                               SELECT 1 FROM blob_retirements r
-                               WHERE r.space_id = blob_retirement_targets.space_id
-                                 AND r.retirement_id = blob_retirement_targets.retirement_id
-                                 AND r.reason = 'gc'
-                                 AND substr(r.retirement_id, 1, 4) = 'pub_'
-                           )"
-                    ),
-                    format!(
-                        "DELETE FROM blob_gc_retries
-                         WHERE space_id IN ({placeholders})
-                           AND EXISTS (
-                               SELECT 1 FROM blob_retirements r
-                               WHERE r.space_id = blob_gc_retries.space_id
-                                 AND r.retirement_id = blob_gc_retries.retirement_id
-                                 AND r.reason = 'gc'
-                                 AND substr(r.retirement_id, 1, 4) = 'pub_'
-                           )"
-                    ),
-                    format!(
-                        "DELETE FROM blob_retirements
-                         WHERE space_id IN ({placeholders})
-                           AND reason = 'gc'
-                           AND substr(retirement_id, 1, 4) = 'pub_'"
-                    ),
-                    format!(
-                        "UPDATE blob_catalog
-                         SET blob_state = 'retired'
-                         WHERE space_id IN ({placeholders})
-                           AND admission_state = 'open'
-                           AND blob_state = 'staging'
-                           AND ref_count = 0
-                           AND current_publication_id IS NULL"
-                    ),
-                ];
-                for sql in queries {
+                for sql in provisional_cleanup_queries(&format!("IN ({placeholders})")) {
                     let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
                     for cur in chunk {
                         query = query.bind(cur.scope.space_id.as_str());
@@ -772,59 +725,18 @@ pub(super) async fn apply_restore_cursor_tx(
             HistoryIncarnationPolicy::MustBeEmptyOnRestore => {
                 // Verified hold-free by `prepare_restore_cursor_tx` prior to rotation.
             }
-            HistoryIncarnationPolicy::DeleteOnRestore => match tx {
-                BackendConn::Sqlite(conn) => {
-                    sqlx::query(sqlx::AssertSqlSafe(format!(
-                        "DELETE FROM {} WHERE space_id = ?",
-                        table.name
-                    )))
-                    .bind(sid)
-                    .execute(&mut **conn)
-                    .await
-                    .map_err(|err| {
-                        internal_not_committed("sqlite_restore_clear_receipts", err.to_string())
-                    })?;
-                    if table.name == "command_receipts" {
-                        sqlx::query(
-                            "DELETE FROM payload_owners
-                             WHERE space_id = ? AND payload_kind = 'command_receipt'",
-                        )
+            HistoryIncarnationPolicy::DeleteOnRestore => {
+                let delete_table = format!("DELETE FROM {} WHERE space_id = $1", table.name);
+                on_backend!(tx, |conn| {
+                    sqlx::query(sqlx::AssertSqlSafe(delete_table.as_str()))
                         .bind(sid)
                         .execute(&mut **conn)
                         .await
-                        .map_err(|err| {
-                            internal_not_committed(
-                                "sqlite_restore_clear_receipt_owners",
-                                err.to_string(),
-                            )
-                        })?;
-                        sqlx::query(
-                            "DELETE FROM change_payloads
-                             WHERE space_id = ? AND codec = 'receipt_detail_v1'",
-                        )
-                        .bind(sid)
-                        .execute(&mut **conn)
-                        .await
-                        .map_err(|err| {
-                            internal_not_committed(
-                                "sqlite_restore_clear_receipt_payloads",
-                                err.to_string(),
-                            )
-                        })?;
-                    }
-                }
-                BackendConn::Postgres(conn) => {
-                    sqlx::query(sqlx::AssertSqlSafe(format!(
-                        "DELETE FROM {} WHERE space_id = $1",
-                        table.name
-                    )))
-                    .bind(sid)
-                    .execute(&mut **conn)
-                    .await
-                    .map_err(|err| {
-                        internal_not_committed("pg_restore_clear_receipts", err.to_string())
-                    })?;
-                    if table.name == "command_receipts" {
+                        .map(|_| ())
+                })
+                .map_err(|err| internal_not_committed("restore_clear_receipts", err.to_string()))?;
+                if table.name == "command_receipts" {
+                    on_backend!(tx, |conn| {
                         sqlx::query(
                             "DELETE FROM payload_owners
                              WHERE space_id = $1 AND payload_kind = 'command_receipt'",
@@ -832,12 +744,12 @@ pub(super) async fn apply_restore_cursor_tx(
                         .bind(sid)
                         .execute(&mut **conn)
                         .await
-                        .map_err(|err| {
-                            internal_not_committed(
-                                "pg_restore_clear_receipt_owners",
-                                err.to_string(),
-                            )
-                        })?;
+                        .map(|_| ())
+                    })
+                    .map_err(|err| {
+                        internal_not_committed("restore_clear_receipt_owners", err.to_string())
+                    })?;
+                    on_backend!(tx, |conn| {
                         sqlx::query(
                             "DELETE FROM change_payloads
                              WHERE space_id = $1 AND codec = 'receipt_detail_v1'",
@@ -845,15 +757,13 @@ pub(super) async fn apply_restore_cursor_tx(
                         .bind(sid)
                         .execute(&mut **conn)
                         .await
-                        .map_err(|err| {
-                            internal_not_committed(
-                                "pg_restore_clear_receipt_payloads",
-                                err.to_string(),
-                            )
-                        })?;
-                    }
+                        .map(|_| ())
+                    })
+                    .map_err(|err| {
+                        internal_not_committed("restore_clear_receipt_payloads", err.to_string())
+                    })?;
                 }
-            },
+            }
             HistoryIncarnationPolicy::RebindOnRestore => {
                 let sql = format!(
                     "UPDATE {} SET history_incarnation = $1 WHERE space_id = $2",
@@ -910,25 +820,40 @@ pub(super) async fn load_restored_room_fences(
     scope: &HistoryScope,
     fences: &RoomFenceTable,
 ) -> Result<(), PortError> {
-    const LOAD_FENCES: &str = "SELECT note_id, lease_epoch, room_state FROM collab_sessions WHERE space_id = $1 AND room_state <> 'closed'";
-    let rows: Vec<(String, i64, String)> = on_backend!(tx, |conn| {
-        sqlx::query_as(LOAD_FENCES)
-            .bind(scope.space_id.as_str())
-            .fetch_all(&mut **conn)
-            .await
-    })
-    .map_err(|err| internal_not_committed("restore_load_room_fences", err.to_string()))?;
+    const PAGE_SIZE: i64 = 256;
+    const LOAD_FENCES: &str = "SELECT note_id, lease_epoch, room_state
+        FROM collab_sessions
+        WHERE space_id = $1 AND room_state <> 'closed' AND ($2 = '' OR note_id > $2)
+        ORDER BY note_id ASC
+        LIMIT $3";
+    let mut after = String::new();
+    loop {
+        let rows: Vec<(String, i64, String)> = on_backend!(tx, |conn| {
+            sqlx::query_as(LOAD_FENCES)
+                .bind(scope.space_id.as_str())
+                .bind(after.as_str())
+                .bind(PAGE_SIZE)
+                .fetch_all(&mut **conn)
+                .await
+        })
+        .map_err(|err| internal_not_committed("restore_load_room_fences", err.to_string()))?;
 
-    for (note, epoch, state) in rows {
-        let note = notarium_core::ids::NoteId::parse(&note)
-            .map_err(|_| internal_not_committed("corrupt_collab_note", "invalid NoteId"))?;
-        let epoch = LeaseEpoch::new(u64::try_from(epoch).map_err(|_| {
-            internal_not_committed("corrupt_collab_lease", "negative lease_epoch")
-        })?)?;
-        fences
-            .seed_persisted_room(scope, &note, epoch, state == "active")
-            .await?;
-        fences.set_room_fenced(&scope.space_id, &note, state == "fenced");
+        let count = rows.len() as i64;
+        for (note_raw, epoch, state) in rows {
+            let note = notarium_core::ids::NoteId::parse(&note_raw)
+                .map_err(|_| internal_not_committed("corrupt_collab_note", "invalid NoteId"))?;
+            let epoch = LeaseEpoch::new(u64::try_from(epoch).map_err(|_| {
+                internal_not_committed("corrupt_collab_lease", "negative lease_epoch")
+            })?)?;
+            fences
+                .seed_persisted_room(scope, &note, epoch, state == "active")
+                .await?;
+            fences.set_room_fenced(&scope.space_id, &note, state == "fenced");
+            after = note_raw;
+        }
+        if count < PAGE_SIZE {
+            break;
+        }
     }
     Ok(())
 }
@@ -1044,5 +969,128 @@ mod hold_sql_tests {
         drop(store);
         runtime.shutdown().await.unwrap();
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn clear_provisional_uploads_handles_standalone_staging_catalog_and_scales_linearly() {
+        use notarium_core::{
+            ids::{HistoryIncarnation, SpaceId, SpaceSeq},
+            model::HistoryScope,
+        };
+        use rusqlite::{Connection, StatementStatus};
+        use sqlx::Connection as _;
+
+        // 1. Standalone zero-ref staging `blob_catalog` row (no publications, no
+        //    `pub_*` retirement) must still trigger the probe and flip to `retired`.
+        let mut conn = sqlx::SqliteConnection::connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::raw_sql(crate::schema::SQLITE_BASELINE_DDL)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        let space = SpaceId::from_bytes([4; 16]);
+        let inc = HistoryIncarnation::from_bytes([5; 16]);
+        let digest = [9u8; 32];
+        sqlx::query(
+            "INSERT INTO spaces(space_id,history_incarnation,root_folder_id,slug,slug_fold,
+                space_kind,owner_id,lifecycle_state,active_epoch,last_seq,erasure_batch_seq,
+                settings_json,created_at_sec,created_at_nsec)
+             VALUES($1,$2,'f','s','s','shared','owner','active',1,0,0,'{}',0,0)",
+        )
+        .bind(space.as_str())
+        .bind(inc.as_bytes().as_slice())
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO blob_catalog(space_id,content_blake3,raw_size,compressed_size,ref_count,
+                current_publication_id,admission_state,blob_state,touched_at_ms,quarantined_at_ms)
+             VALUES($1,$2,10,10,0,NULL,'open','staging',100,NULL)",
+        )
+        .bind(space.as_str())
+        .bind(digest.as_slice())
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        let mut tx = conn.begin().await.unwrap();
+        let mut backend = BackendConn::Sqlite(&mut tx);
+        let cursor = ChangeCursor {
+            scope: HistoryScope {
+                space_id: space.clone(),
+                incarnation: inc,
+            },
+            after: SpaceSeq::ZERO,
+        };
+        clear_provisional_uploads_tx(&mut backend, &[cursor])
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let state: String = sqlx::query_scalar(
+            "SELECT blob_state FROM blob_catalog WHERE space_id = $1 AND content_blake3 = $2",
+        )
+        .bind(space.as_str())
+        .bind(digest.as_slice())
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        assert_eq!(state, "retired");
+
+        // 2. Non-correlated cleanup scales sub-quadratically on 1,000 provisional
+        //    `retiring` publications in one space while keeping protected purge rows.
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        db.execute_batch(crate::schema::SQLITE_BASELINE_DDL)
+            .unwrap();
+        db.execute_batch(
+            "INSERT INTO spaces VALUES('s',zeroblob(16),'f','s','s','shared','o','active',1,0,0,'{}',0,0);
+             WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<1000)
+             INSERT INTO blob_publications(space_id,publication_id,content_blake3,owner_epoch,codec,state,
+                 manifest_sealed,part_count,raw_size,compressed_size,created_at_ms,updated_at_ms)
+             SELECT 's','pub_'||i,zeroblob(32),1,'local_zstd_v1','retiring',0,1,10,10,1,1 FROM n;
+             WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<1000)
+             INSERT INTO blob_parts(space_id,publication_id,part_index,raw_size,compressed_size,
+                 part_blake3,physical_key,observed_version_id,upload_confirmed)
+             SELECT 's','pub_'||i,0,10,10,zeroblob(32),'k'||i,NULL,1 FROM n;
+             WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<1000)
+             INSERT INTO blob_retirements(space_id,retirement_id,history_incarnation,owner_epoch,
+                 reason,purge_id,status,created_at_ms,completed_at_ms)
+             SELECT 's','pub_'||i,zeroblob(16),1,'gc',NULL,'pending',1,NULL FROM n;
+             WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<1000)
+             INSERT INTO blob_retirement_targets(space_id,retirement_id,publication_id,part_index,
+                 content_blake3,codec,physical_key,marker_verified,data_version_ids_json,
+                 versions_deleted,target_completed)
+             SELECT 's','pub_'||i,'pub_'||i,0,zeroblob(32),'local_zstd_v1','k'||i,0,NULL,0,0 FROM n;
+             INSERT INTO blob_retirements(space_id,retirement_id,history_incarnation,owner_epoch,
+                 reason,purge_id,status,created_at_ms,completed_at_ms)
+             VALUES('s','purge_keep',zeroblob(16),1,'purge','p1','pending',1,NULL);
+             INSERT INTO blob_retirement_targets(space_id,retirement_id,publication_id,part_index,
+                 content_blake3,codec,physical_key,marker_verified,data_version_ids_json,
+                 versions_deleted,target_completed)
+             VALUES('s','purge_keep','pub_1',0,zeroblob(32),'local_zstd_v1','k1',0,NULL,0,0);",
+        )
+        .unwrap();
+        let mut total_vm_steps = 0_i32;
+        for sql in provisional_cleanup_queries("IN (?1)") {
+            let mut stmt = db.prepare(&sql).unwrap();
+            stmt.execute(["s"]).unwrap();
+            total_vm_steps += stmt.get_status(StatementStatus::VmStep);
+        }
+        assert!(
+            total_vm_steps < 2_000_000,
+            "provisional cleanup should avoid O(N^2) scans, took {total_vm_steps} VM steps"
+        );
+        let remaining_pubs: i64 = db
+            .query_row("SELECT COUNT(*) FROM blob_publications", [], |r| r.get(0))
+            .unwrap();
+        let remaining_parts: i64 = db
+            .query_row("SELECT COUNT(*) FROM blob_parts", [], |r| r.get(0))
+            .unwrap();
+        let remaining_rets: i64 = db
+            .query_row("SELECT COUNT(*) FROM blob_retirements", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(remaining_pubs, 1);
+        assert_eq!(remaining_parts, 1);
+        assert_eq!(remaining_rets, 1);
     }
 }

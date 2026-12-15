@@ -868,16 +868,19 @@ mod tests {
                 .unwrap();
             zip.finish().unwrap();
         }
-        let err = open_zip(
-            Cursor::new(bytes),
-            ZipLimits {
-                bytes: 1024 * 1024,
-                metadata_bytes: 1024 * 1024,
-                entries: 16,
-            },
-        )
-        .err()
-        .expect("nested EOCD inside archive comment must be rejected before zip::ZipArchive");
+        let limits = || ZipLimits {
+            bytes: 1024 * 1024,
+            metadata_bytes: 1024 * 1024,
+            entries: 16,
+        };
+        assert_eq!(
+            read_directory(&mut Cursor::new(&bytes), &limits()).err(),
+            Some(invalid_zip()),
+            "nested EOCD inside archive comment must be rejected directly by read_directory"
+        );
+        let err = open_zip(Cursor::new(bytes), limits())
+            .err()
+            .expect("nested EOCD inside archive comment must be rejected before zip::ZipArchive");
         assert_eq!(err, invalid_zip());
 
         // 2. Vector B: ZIP64 EOCD + Locator with non-sentinel EOCD32 fields
@@ -919,16 +922,14 @@ mod tests {
         // Original non-sentinel EOCD32.
         non_sentinel_zip64.extend_from_slice(&eocd32);
 
-        let err = open_zip(
-            Cursor::new(non_sentinel_zip64),
-            ZipLimits {
-                bytes: 1024 * 1024,
-                metadata_bytes: 1024 * 1024,
-                entries: 16,
-            },
-        )
-        .err()
-        .expect("ZIP64 footer without any EOCD32 sentinel must be rejected");
+        assert_eq!(
+            read_directory(&mut Cursor::new(&non_sentinel_zip64), &limits()).err(),
+            Some(invalid_zip()),
+            "non-sentinel ZIP64 footer must be rejected directly by read_directory"
+        );
+        let err = open_zip(Cursor::new(non_sentinel_zip64), limits())
+            .err()
+            .expect("ZIP64 footer without any EOCD32 sentinel must be rejected");
         assert_eq!(err, invalid_zip());
 
         // 3. Data-descriptor entry (`flags & 8 != 0`) with invalid trailer length
@@ -949,18 +950,41 @@ mod tests {
         let cd_off = le32(&dd_bytes, dd_bytes.len() - END_SIZE + 16) as usize;
         dd_bytes[6] |= 0x08;
         dd_bytes[cd_off + 8] |= 0x08;
-        let dir = read_directory(
-            &mut Cursor::new(&dd_bytes),
-            &ZipLimits {
-                bytes: 1024 * 1024,
-                metadata_bytes: 1024 * 1024,
-                entries: 16,
-            },
-        )
-        .unwrap();
+        let dir = read_directory(&mut Cursor::new(&dd_bytes), &limits()).unwrap();
+        // Wrap the reader to track the highest local-header byte read during read_layout
+        // (ignoring central-directory reads at `cd_off..`).
+        struct LocalEndTracker<'a> {
+            inner: Cursor<&'a [u8]>,
+            cd_start: u64,
+            max_local_end: u64,
+        }
+        impl Read for LocalEndTracker<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let start = self.inner.position();
+                let n = self.inner.read(buf)?;
+                if start < self.cd_start {
+                    self.max_local_end = self.max_local_end.max(start + n as u64);
+                }
+                Ok(n)
+            }
+        }
+        impl Seek for LocalEndTracker<'_> {
+            fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+                self.inner.seek(pos)
+            }
+        }
+        let mut tracker = LocalEndTracker {
+            inner: Cursor::new(&dd_bytes),
+            cd_start: cd_off as u64,
+            max_local_end: 0,
+        };
         assert_eq!(
-            read_layout(&mut Cursor::new(&dd_bytes), &dir, 1024 * 1024).err(),
+            read_layout(&mut tracker, &dir, 1024 * 1024).err(),
             Some(invalid_zip())
+        );
+        assert_eq!(
+            tracker.max_local_end, LOCAL_SIZE as u64,
+            "local_entry must reject invalid data-descriptor trailer before reading name/extra"
         );
     }
 }

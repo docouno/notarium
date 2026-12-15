@@ -800,7 +800,7 @@ async fn capture_spools(
 }
 
 struct CasInput {
-    scope: HistoryScope,
+    space: SpaceId,
     digest: ContentDigest,
     raw_size: u64,
     bytes: mpsc::Receiver<Bytes>,
@@ -814,23 +814,19 @@ async fn pack_cas(
     options: BackupOptions,
 ) -> Result<(Payload, Payload), PortError> {
     let spill_root = writer.work_root();
-    let scan_cancel = budget.cancellation.child();
-    let (references, ref_rx) = mpsc::channel(32);
-    let reader =
-        pair.scan_backup_references(options.clone(), spill_root, scan_cancel.clone(), references)?;
     let histories = &pair.canonical_spool.receipt().witness.histories;
     let pair_id = &pair.id;
     pack_cas_stream(
-        budget,
+        &budget.cancellation,
         writer,
-        options,
-        scan_cancel,
-        reader,
-        ref_rx,
-        |space| history_for(histories, &space).cloned(),
-        |scope, digest, raw| async move {
+        options.clone(),
+        |scan_cancel, references| {
+            pair.scan_backup_references(options, spill_root, scan_cancel, references)
+        },
+        |space, digest, raw| async move {
+            let scope = history_for(histories, &space)?;
             let streamed = canonical
-                .stream_held_blob(budget, pair_id, &scope, digest, &raw)
+                .stream_held_blob(budget, pair_id, scope, digest, &raw)
                 .await;
             if raw.is_closed() && matches!(streamed, Err(PortError::Cancelled(_))) {
                 // The packer stopped reading this blob. Collect its underlying error below.
@@ -843,25 +839,26 @@ async fn pack_cas(
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn pack_cas_stream<S, F, Fut>(
-    budget: &CallBudget,
+    cancellation: &Cancellation,
     writer: &ArchiveWriter,
     options: BackupOptions,
-    scan_cancel: Cancellation,
-    reader: BackupWorker<()>,
-    mut ref_rx: mpsc::Receiver<(SpaceId, ContentDigest, u64)>,
-    resolve_scope: S,
+    spawn_scanner: S,
     stream_blob: F,
 ) -> Result<(Payload, Payload), PortError>
 where
-    S: Fn(SpaceId) -> Result<HistoryScope, PortError>,
-    F: Fn(HistoryScope, ContentDigest, mpsc::Sender<Bytes>) -> Fut,
+    S: FnOnce(
+        Cancellation,
+        mpsc::Sender<(SpaceId, ContentDigest, u64)>,
+    ) -> Result<BackupWorker<()>, PortError>,
+    F: Fn(SpaceId, ContentDigest, mpsc::Sender<Bytes>) -> Fut,
     Fut: Future<Output = Result<bool, PortError>>,
 {
+    let scan_cancel = cancellation.child();
+    let write_cancel = cancellation.child();
     let (cas_tx, cas_rx) = mpsc::channel(2);
     let writer = writer.write({
-        let cancellation = budget.cancellation.clone();
+        let write_cancel = write_cancel.clone();
         let scan_cancel = scan_cancel.clone();
         move |files| {
             let result = write_cas(
@@ -869,7 +866,7 @@ where
                 &files.path("cas.data"),
                 cas_rx,
                 options,
-                &cancellation,
+                &write_cancel,
             );
             if result.is_err() {
                 // Stop scanning immediately even if the spool has no active CAS
@@ -879,14 +876,23 @@ where
             result
         }
     })?;
+    let (references, mut ref_rx) = mpsc::channel(32);
+    let reader = match spawn_scanner(scan_cancel.clone(), references) {
+        Ok(reader) => reader,
+        Err(err) => {
+            write_cancel.cancel();
+            drop(cas_tx);
+            let _ = writer.wait(cancellation).await;
+            return Err(err);
+        }
+    };
     let produce = async {
         while let Some((space, digest, raw_size)) = ref_rx.recv().await {
-            check_cancelled(&budget.cancellation)?;
-            let scope = resolve_scope(space)?;
+            check_cancelled(cancellation)?;
             let (raw, bytes) = mpsc::channel(2);
             if cas_tx
                 .send(CasInput {
-                    scope: scope.clone(),
+                    space: space.clone(),
                     digest,
                     raw_size,
                     bytes,
@@ -896,36 +902,35 @@ where
             {
                 return Ok(false);
             }
-            if !stream_blob(scope, digest, raw).await? {
+            let streamed = tokio::select! {
+                biased;
+                () = cas_tx.closed() => Ok(false),
+                res = stream_blob(space, digest, raw) => res,
+            }?;
+            if !streamed {
                 return Ok(false);
             }
         }
         Ok::<bool, PortError>(true)
     };
-    let produce = crate::maintenance::wait_for_io(&budget.cancellation, produce).await;
+    let produce = crate::maintenance::wait_for_io(cancellation, produce).await;
     drop(cas_tx);
     drop(ref_rx);
     if !matches!(produce, Ok(true)) {
         scan_cancel.cancel();
+        write_cancel.cancel();
     }
     // Both channels are closed. Even a failed pack must let the scanner
     // release its spool before reporting the original failure.
-    let packed = writer.wait(&budget.cancellation).await;
+    let packed = writer.wait(cancellation).await;
     if packed.is_err() {
         scan_cancel.cancel();
     }
-    let scanned = reader.wait(&budget.cancellation).await;
-    match (produce, packed) {
-        (Err(PortError::Cancelled(_)), Err(err)) if !matches!(err, PortError::Cancelled(_)) => {
-            Err(err)
-        }
-        (Err(err), _) => Err(err),
-        (_, Err(err)) => Err(err),
-        (Ok(_), Ok(packed)) => {
-            scanned?;
-            Ok(packed)
-        }
-    }
+    let scanned = reader.wait(cancellation).await;
+    produce?;
+    let packed = packed?;
+    scanned?;
+    Ok(packed)
 }
 
 pub(crate) async fn verify_live_cas(
@@ -1321,7 +1326,7 @@ fn write_cas(
     let mut previous = None;
     while let Some(mut item) = input.blocking_recv() {
         check_cancelled(cancellation)?;
-        let key = (item.scope.space_id.clone(), item.digest);
+        let key = (item.space.clone(), item.digest);
         if previous.as_ref().is_some_and(|previous| previous >= &key) {
             return Err(invalid(ValidationReason::InvalidState));
         }
@@ -1346,7 +1351,7 @@ fn write_cas(
         }
         let compressed = data.bytes() - offset;
         CasRecord {
-            space: item.scope.space_id,
+            space: item.space,
             digest: item.digest,
             offset,
             compressed,
@@ -2297,10 +2302,7 @@ mod phase_tests {
             .unwrap();
         drop(chunk_tx);
         tx.try_send(CasInput {
-            scope: HistoryScope {
-                space_id: notarium_core::ids::SpaceId::from_bytes([1; 16]),
-                incarnation: notarium_core::ids::HistoryIncarnation::from_bytes([2; 16]),
-            },
+            space: notarium_core::ids::SpaceId::from_bytes([1; 16]),
             digest,
             raw_size: incompressible.len() as u64,
             bytes: chunk_rx,
@@ -2315,7 +2317,7 @@ mod phase_tests {
             &dir.join("cas.index"),
             &dir.join("cas.data"),
             rx,
-            opts,
+            opts.clone(),
             &cancel,
         )
         .unwrap_err();
@@ -2329,10 +2331,7 @@ mod phase_tests {
         chunk_tx.try_send(Bytes::from_static(body)).unwrap();
         drop(chunk_tx);
         tx.try_send(CasInput {
-            scope: HistoryScope {
-                space_id: notarium_core::ids::SpaceId::from_bytes([1; 16]),
-                incarnation: notarium_core::ids::HistoryIncarnation::from_bytes([2; 16]),
-            },
+            space: notarium_core::ids::SpaceId::from_bytes([1; 16]),
             digest: body_digest,
             raw_size: body.len() as u64 + 1,
             bytes: chunk_rx,
@@ -2348,6 +2347,27 @@ mod phase_tests {
         )
         .unwrap_err();
         assert_eq!(raw_mismatch_err, invalid(ValidationReason::InvalidDigest));
+
+        // 1b-ii. `write_cas` rejects catalog raw_size exceeding remaining raw CAS budget before reading bytes.
+        let (tx, rx) = mpsc::channel(1);
+        let (_chunk_tx, chunk_rx) = mpsc::channel(1);
+        tx.try_send(CasInput {
+            space: notarium_core::ids::SpaceId::from_bytes([1; 16]),
+            digest: body_digest,
+            raw_size: crate::backup_format::raw_cas_limit(opts.max_archive_bytes) + 1,
+            bytes: chunk_rx,
+        })
+        .unwrap();
+        drop(tx);
+        let raw_budget_err = write_cas(
+            &dir.join("cas-raw-budget.index"),
+            &dir.join("cas-raw-budget.data"),
+            rx,
+            opts,
+            &cancel,
+        )
+        .unwrap_err();
+        assert_eq!(raw_budget_err, invalid(ValidationReason::BudgetExceeded));
 
         // 1c. Oversized spool sums fail fast before CAS packing.
         assert_eq!(
@@ -2760,35 +2780,27 @@ mod phase_tests {
                 .await
                 .unwrap();
 
-            let scan_cancel = ctx.budget.cancellation.child();
-            let scanner_cancel = scan_cancel.clone();
-            let (references, ref_rx) = mpsc::channel(32);
-            let reader = workers
-                .spawn(move || {
-                    let _hold_tx = references;
-                    let wait_deadline = Instant::now() + Duration::from_secs(5);
-                    while !scanner_cancel.is_cancelled() {
-                        if Instant::now() >= wait_deadline {
-                            return Err(invalid(ValidationReason::BudgetExceeded));
-                        }
-                        std::thread::sleep(Duration::from_millis(5));
-                    }
-                    observed.store(true, std::sync::atomic::Ordering::Release);
-                    check_cancelled(&scanner_cancel)
-                })
-                .unwrap();
-
             let res = tokio::time::timeout(
                 Duration::from_secs(2),
                 pack_cas_stream(
-                    &ctx.budget,
+                    &cancel,
                     &writer,
                     BackupOptions::default(),
-                    scan_cancel,
-                    reader,
-                    ref_rx,
-                    |_space| unreachable!("no CAS references are emitted"),
-                    |_scope, _digest, _tx| -> std::future::Ready<Result<bool, PortError>> {
+                    move |scan_cancel, references| {
+                        workers.spawn(move || {
+                            let _hold_tx = references;
+                            let wait_deadline = Instant::now() + Duration::from_secs(5);
+                            while !scan_cancel.is_cancelled() {
+                                if Instant::now() >= wait_deadline {
+                                    return Err(invalid(ValidationReason::BudgetExceeded));
+                                }
+                                std::thread::sleep(Duration::from_millis(5));
+                            }
+                            observed.store(true, std::sync::atomic::Ordering::Release);
+                            check_cancelled(&scan_cancel)
+                        })
+                    },
+                    |_space, _digest, _tx| -> std::future::Ready<Result<bool, PortError>> {
                         unreachable!("no CAS references are emitted")
                     },
                 ),
@@ -2806,6 +2818,97 @@ mod phase_tests {
             matches!(res, Err(PortError::Internal(_))),
             "expected original write_cas I/O error instead of Cancelled, got {res:?}"
         );
+        fs::remove_dir_all(target.parent().unwrap()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn pack_cas_stream_preserves_source_shutdown_cancel_and_aborts_on_writer_error() {
+        // 1. Source shutdown returning Cancelled before sending bytes on a non-empty
+        //    blob must surface Cancelled instead of synthetic InvalidDigest from write_cas.
+        let target = destination();
+        let path = target.clone();
+        let ctx = backup_context();
+        let space = SpaceId::from_bytes([7; 16]);
+        let space_for_shutdown = space.clone();
+        let digest = ContentDigest::from_bytes(*blake3::hash(b"non-empty-blob").as_bytes());
+        let shutdown_res = crate::maintenance::bounded(ctx, "backup", |ctx, deadline| async move {
+            let cancel = ctx.budget.cancellation.clone();
+            let workers = BackupWorkers::reserve().unwrap();
+            let writer = ArchiveWriter::open(&workers, &cancel, deadline, move |cancel| {
+                WorkDirectory::sibling(&path, &InstallationId::from_bytes([10; 16]), cancel)
+            })
+            .await
+            .unwrap();
+            let res = pack_cas_stream(
+                &cancel,
+                &writer,
+                BackupOptions::default(),
+                move |_scan_cancel, references| {
+                    workers.spawn(move || {
+                        references
+                            .blocking_send((space_for_shutdown, digest, 14))
+                            .map_err(|_| invalid(ValidationReason::InvalidState))
+                    })
+                },
+                |_space, _digest, _raw| async move {
+                    Err(codec::cancelled_not_committed(
+                        "canonical_shutdown",
+                        "runtime shutting down",
+                    ))
+                },
+            )
+            .await;
+            writer.finish(res, &cancel, WorkDirectory::publish).await
+        })
+        .await;
+        assert!(
+            matches!(shutdown_res, Err(PortError::Cancelled(_))),
+            "source shutdown cancellation must not be masked by write_cas InvalidDigest, got {shutdown_res:?}"
+        );
+        fs::remove_dir_all(target.parent().unwrap()).unwrap();
+
+        // 2. When write_cas rejects an oversized blob after enqueue, an active
+        //    stream_blob future is aborted immediately via cas_tx.closed() and
+        //    BudgetExceeded is preserved.
+        let target = destination();
+        let path = target.clone();
+        let ctx = backup_context();
+        let opts = BackupOptions {
+            max_archive_bytes: 4_096,
+            ..Default::default()
+        };
+        let oversized = crate::backup_format::raw_cas_limit(opts.max_archive_bytes) + 1;
+        let aborted_res = crate::maintenance::bounded(ctx, "backup", |ctx, deadline| async move {
+            let cancel = ctx.budget.cancellation.clone();
+            let workers = BackupWorkers::reserve().unwrap();
+            let writer = ArchiveWriter::open(&workers, &cancel, deadline, move |cancel| {
+                WorkDirectory::sibling(&path, &InstallationId::from_bytes([11; 16]), cancel)
+            })
+            .await
+            .unwrap();
+            let res = tokio::time::timeout(
+                Duration::from_secs(2),
+                pack_cas_stream(
+                    &cancel,
+                    &writer,
+                    opts,
+                    move |_scan_cancel, references| {
+                        workers.spawn(move || {
+                            let _ = references.blocking_send((space, digest, oversized));
+                            Ok(())
+                        })
+                    },
+                    |_space, _digest, _raw| async move {
+                        std::future::pending::<Result<bool, PortError>>().await
+                    },
+                ),
+            )
+            .await
+            .expect("writer failure must abort stalled stream_blob immediately");
+            writer.finish(res, &cancel, WorkDirectory::publish).await
+        })
+        .await;
+        assert_eq!(aborted_res, Err(invalid(ValidationReason::BudgetExceeded)));
         fs::remove_dir_all(target.parent().unwrap()).unwrap();
     }
 }

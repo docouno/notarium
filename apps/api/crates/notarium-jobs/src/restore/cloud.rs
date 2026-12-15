@@ -364,9 +364,9 @@ async fn open_gate(
                 AND octet_length(object_namespace)=32",
         ).bind(super::MAX_BACKUP_METADATA_JSON_BYTES as i32).fetch_optional(&mut *conn).await.map_err(pg_error)?
          .ok_or_else(|| invalid(ValidationReason::InvalidState))?;
-        // After the load committed, missing witnesses are installation damage.
-        // Never bootstrap replacement schemas or query a missing Spaces table.
-        if canonical_loaded && !complete {
+        // After the load committed, missing witnesses or a reserving phase are
+        // installation damage. Never re-reserve S3 or bootstrap replacement schemas.
+        if canonical_loaded && (!complete || phase == "reserving") {
             return Err(invalid(ValidationReason::InvalidState));
         }
         let histories: Vec<ChangeCursor> = serde_json::from_str(&histories)

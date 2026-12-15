@@ -406,6 +406,32 @@ pub(super) async fn exercise(
         .execute(&mut db)
         .await
         .unwrap();
+    // A contradictory journal (`canonical_loaded = true` with `phase = 'reserving'`)
+    // must be rejected as InvalidState before `bind_prefix` can mutate the phase.
+    sqlx::query("UPDATE notarium_restore.readiness SET phase='reserving' WHERE singleton=1")
+        .execute(&mut db)
+        .await
+        .unwrap();
+    let reserving_err = retry().await.unwrap_err();
+    assert!(
+        matches!(
+            &reserving_err,
+            PortError::Domain(DomainError::ValidationFailed { diagnostic })
+                if diagnostic.reason == ValidationReason::InvalidState
+        ),
+        "canonical_loaded=true with phase='reserving' must fail InvalidState, got {reserving_err:?}"
+    );
+    let unchanged_phase: String =
+        sqlx::query_scalar("SELECT phase FROM notarium_restore.readiness WHERE singleton=1")
+            .fetch_one(&mut db)
+            .await
+            .unwrap();
+    assert_eq!(unchanged_phase, "reserving");
+    sqlx::query("UPDATE notarium_restore.readiness SET phase='loading' WHERE singleton=1")
+        .execute(&mut db)
+        .await
+        .unwrap();
+
     // The rows remain readable, but crash recovery would clear an unlogged
     // table. Both publication and replay must reject it without rotating again.
     for phase in ["loading", "ready"] {
@@ -881,8 +907,20 @@ async fn reject_invalid_receipts(
             "ALTER TABLE v1_control._sqlx_migrations ALTER COLUMN checksum DROP NOT NULL",
             "ALTER TABLE v1_control._sqlx_migrations ALTER COLUMN checksum SET NOT NULL",
         ),
+        (
+            "ALTER TABLE v1_control.secret_keyring ALTER COLUMN created_at DROP NOT NULL",
+            "ALTER TABLE v1_control.secret_keyring ALTER COLUMN created_at SET NOT NULL",
+        ),
+        (
+            "DROP INDEX v1_canonical.uq_spaces_slug_fold; CREATE INDEX uq_spaces_slug_fold ON v1_canonical.spaces (slug_fold)",
+            "DROP INDEX v1_canonical.uq_spaces_slug_fold; CREATE UNIQUE INDEX uq_spaces_slug_fold ON v1_canonical.spaces (slug_fold)",
+        ),
+        (
+            "ALTER TABLE v1_canonical.projection_space_owners RENAME COLUMN process_id TO moved_process_id",
+            "ALTER TABLE v1_canonical.projection_space_owners RENAME COLUMN moved_process_id TO process_id",
+        ),
     ] {
-        sqlx::query(damage).execute(&mut *db).await.unwrap();
+        sqlx::raw_sql(damage).execute(&mut *db).await.unwrap();
         let tamper_err = run_fsck(
             authority(ServicePurpose::Fsck),
             FsckInput::Live {
@@ -902,7 +940,7 @@ async fn reject_invalid_receipts(
             ),
             "live fsck must reject `{damage}` with InvalidState, got {tamper_err:?}"
         );
-        sqlx::query(repair).execute(&mut *db).await.unwrap();
+        sqlx::raw_sql(repair).execute(&mut *db).await.unwrap();
     }
     run_fsck(
         authority(ServicePurpose::Fsck),

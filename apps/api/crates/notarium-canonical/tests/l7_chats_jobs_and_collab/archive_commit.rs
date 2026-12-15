@@ -1463,24 +1463,26 @@ async fn pinned_import_heartbeat_preserves_monotonic_progress() {
         assert_eq!(before.completed_units, 1);
         assert_eq!(before.total_units, Some(10));
 
-        // A heartbeat reporting higher progress (2/999) must renew the lease without
-        // overwriting durable monotonic progress on a pinned import job.
-        store
-            .heartbeat_job_lease(
-                &make_budget(),
-                &scope,
-                &job.id,
-                &claim.lease_owner,
-                claim.job.lease,
-                Duration::from_secs(30),
-                2,
-                Some(999),
-            )
-            .await
-            .unwrap();
-        let after = store.get_job(ctx(), job.id.clone()).await.unwrap();
-        assert_eq!(after.completed_units, 1);
-        assert_eq!(after.total_units, Some(10));
+        // Both a stale rollback heartbeat (0/999) and a higher-progress heartbeat
+        // (2/999) must renew the lease without overwriting durable progress (1/10).
+        for (completed, total) in [(0_u64, Some(999_u64)), (2_u64, Some(999_u64))] {
+            store
+                .heartbeat_job_lease(
+                    &make_budget(),
+                    &scope,
+                    &job.id,
+                    &claim.lease_owner,
+                    claim.job.lease,
+                    Duration::from_secs(30),
+                    completed,
+                    total,
+                )
+                .await
+                .unwrap();
+            let after = store.get_job(ctx(), job.id.clone()).await.unwrap();
+            assert_eq!(after.completed_units, 1);
+            assert_eq!(after.total_units, Some(10));
+        }
 
         runtime.shutdown().await.unwrap();
     }

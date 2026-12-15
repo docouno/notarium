@@ -1066,6 +1066,23 @@ pub(crate) fn checksum_tables(
     ContentDigest::from_bytes(*hasher.finalize().as_bytes())
 }
 
+/// Runtime-only PostgreSQL projection lease table. Excluded from
+/// `CANONICAL_TABLES` (and backup archives/manifest checksum), but verified
+/// structurally alongside canonical tables on PostgreSQL.
+pub const PROJECTION_SPACE_OWNERS_SPEC: TableSpec = TableSpec {
+    name: "projection_space_owners",
+    primary_key: &["space_id"],
+    columns: &[
+        col("space_id", Text, false),
+        col("history_incarnation", Bytes, false),
+        col("active_epoch", Int, false),
+        col("process_id", Text, false),
+        col("phase", Text, false),
+    ],
+    indexes: &[],
+    history_incarnation: HistoryIncarnationPolicy::None,
+};
+
 pub fn expected_table_names() -> BTreeSet<&'static str> {
     CANONICAL_TABLES.iter().map(|t| t.name).collect()
 }

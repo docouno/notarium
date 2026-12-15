@@ -1869,6 +1869,19 @@ fn pre_publication_error(
     cancellation: &notarium_core::ports::Cancellation,
     op: &'static str,
 ) -> PortError {
+    let not_committed = |failure: notarium_core::error::OperationalFailure| {
+        if failure.effect() == notarium_core::error::CommitEffect::NotCommitted {
+            return failure;
+        }
+        let retry = failure.retry();
+        notarium_core::error::OperationalFailure::new(
+            failure.diagnostic_ref(),
+            notarium_core::error::CommitEffect::NotCommitted,
+            retry,
+            retry != notarium_core::error::RetryAdvice::Never,
+        )
+        .expect("not-committed operational failure preserves retry advice")
+    };
     match err {
         PortError::Cancelled(_) | PortError::DeadlineExceeded(_) => {
             if cancellation.is_cancelled() {
@@ -1877,6 +1890,8 @@ fn pre_publication_error(
                 deadline.expired()
             }
         }
+        PortError::Unavailable(failure) => PortError::Unavailable(not_committed(failure)),
+        PortError::Internal(failure) => PortError::Internal(not_committed(failure)),
         other => other,
     }
 }
@@ -1923,6 +1938,65 @@ mod journal_tests {
         .await;
         fs::remove_file(path).unwrap();
         assert_eq!(result, Err(expected));
+    }
+
+    #[tokio::test]
+    async fn pre_publication_error_normalizes_unknown_operational_effects_to_not_committed() {
+        use notarium_core::{
+            error::{OperationalFailure, RetryAdvice},
+            ids::RequestId,
+            ports::ServiceAuthority,
+        };
+
+        let ctx = MaintenanceContext {
+            authority: ServiceAuthority::admit(ServicePurpose::Restore),
+            budget: CallBudget {
+                request: RequestId::from_bytes([2; 16]),
+                cancellation: Default::default(),
+                remaining: std::time::Duration::from_secs(30),
+            },
+        };
+        crate::maintenance::bounded(ctx, "restore", |ctx, deadline| async move {
+            let diag = ContentDigest::from_bytes([7; 32]);
+            let retry = RetryAdvice::After(std::time::Duration::from_millis(250));
+            let unavailable = PortError::Unavailable(
+                OperationalFailure::new(diag, CommitEffect::Unknown, retry, true).unwrap(),
+            );
+            let normalized = pre_publication_error(
+                unavailable,
+                deadline,
+                &ctx.budget.cancellation,
+                "cloud_restore",
+            );
+            assert!(matches!(
+                normalized,
+                PortError::Unavailable(failure)
+                    if failure.diagnostic_ref() == diag
+                        && failure.effect() == CommitEffect::NotCommitted
+                        && failure.retry() == retry
+            ));
+
+            let internal = PortError::Internal(
+                OperationalFailure::new(diag, CommitEffect::Unknown, RetryAdvice::Never, false)
+                    .unwrap(),
+            );
+            let normalized = pre_publication_error(
+                internal,
+                deadline,
+                &ctx.budget.cancellation,
+                "cloud_restore",
+            );
+            assert!(matches!(
+                normalized,
+                PortError::Internal(failure)
+                    if failure.diagnostic_ref() == diag
+                        && failure.effect() == CommitEffect::NotCommitted
+                        && failure.retry() == RetryAdvice::Never
+            ));
+            Ok::<(), PortError>(())
+        })
+        .await
+        .unwrap();
     }
 
     #[test]

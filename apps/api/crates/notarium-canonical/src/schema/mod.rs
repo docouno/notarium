@@ -14,8 +14,8 @@ use sqlx::{PgConnection, Row, SqliteConnection};
 use crate::{
     codec::{encode_timestamp_parts, internal_not_committed, now_utc_timestamp},
     schema::manifest::{
-        CANONICAL_SCHEMA_VERSION, CANONICAL_TABLES, LogicalColKind, expected_index_names,
-        expected_table_names, manifest_checksum,
+        CANONICAL_SCHEMA_VERSION, CANONICAL_TABLES, LogicalColKind, PROJECTION_SPACE_OWNERS_SPEC,
+        expected_index_names, expected_table_names, manifest_checksum,
     },
 };
 
@@ -701,7 +701,10 @@ pub async fn verify_postgres_catalog(
         return Err(DomainError::validation(ValidationReason::InvalidState).into());
     }
 
-    for spec in CANONICAL_TABLES {
+    for spec in CANONICAL_TABLES
+        .iter()
+        .chain(std::iter::once(&PROJECTION_SPACE_OWNERS_SPEC))
+    {
         let col_rows = sqlx::query(
             "SELECT column_name, data_type, is_nullable
              FROM information_schema.columns
@@ -757,25 +760,9 @@ pub async fn verify_postgres_catalog(
         }
     }
 
-    // Verify all explicit non-PK indexes match the semantic manifest (and last_seq is unindexed).
-    let idx_rows: Vec<String> = sqlx::query_scalar(
-        "SELECT ci.relname
-         FROM pg_index i
-         JOIN pg_class ct ON ct.oid = i.indrelid
-         JOIN pg_class ci ON ci.oid = i.indexrelid
-         JOIN pg_namespace n ON n.oid = ct.relnamespace
-         WHERE n.nspname = $1 AND NOT i.indisprimary",
-    )
-    .bind(schema_name)
-    .fetch_all(&mut *conn)
-    .await
-    .map_err(|err| internal_not_committed("pg_catalog_indexes", err.to_string()))?;
-
-    let observed_indexes: BTreeSet<&str> = idx_rows.iter().map(String::as_str).collect();
-    let expected_indexes = expected_index_names();
-    if observed_indexes != expected_indexes {
-        return Err(DomainError::validation(ValidationReason::InvalidState).into());
-    }
+    // Verify all explicit non-PK indexes match the PostgreSQL baseline DDL
+    // (table, uniqueness, validity, btree method, key/include columns, and predicate).
+    verify_postgres_indexes(conn, Some(schema_name)).await?;
 
     // Verify HOT-friendly fillfactor settings on spaces and note_heads.
     for (relname, expected_opt) in [("spaces", "fillfactor=70"), ("note_heads", "fillfactor=80")] {
@@ -946,6 +933,406 @@ pub async fn verify_postgres_catalog(
     }
 
     Ok(())
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ExpectedPgIndex {
+    table: String,
+    unique: bool,
+    normalized_def: String,
+}
+
+fn expected_postgres_indexes() -> &'static BTreeMap<String, ExpectedPgIndex> {
+    static EXPECTED: std::sync::LazyLock<BTreeMap<String, ExpectedPgIndex>> =
+        std::sync::LazyLock::new(|| {
+            let mut map = BTreeMap::new();
+            for stmt in split_sql_statements(POSTGRES_BASELINE_DDL) {
+                let (unique, rest) = if let Some(r) = stmt.strip_prefix("CREATE UNIQUE INDEX ") {
+                    (true, r)
+                } else if let Some(r) = stmt.strip_prefix("CREATE INDEX ") {
+                    (false, r)
+                } else {
+                    continue;
+                };
+                let rest = rest.strip_prefix("IF NOT EXISTS ").unwrap_or(rest).trim();
+                let mut words = rest.split_ascii_whitespace();
+                let name = words
+                    .next()
+                    .expect("baseline index must have a name")
+                    .to_owned();
+                let on_kw = words.next().expect("baseline index must have ON");
+                assert!(on_kw.eq_ignore_ascii_case("ON"));
+                let table_tok = words.next().expect("baseline index must have a table");
+                let table = table_tok
+                    .split_once('(')
+                    .map_or(table_tok, |(t, _)| t)
+                    .to_owned();
+                let normalized_def = normalize_pg_indexdef(&stmt, None);
+                let prev = map.insert(
+                    name,
+                    ExpectedPgIndex {
+                        table,
+                        unique,
+                        normalized_def,
+                    },
+                );
+                assert!(prev.is_none(), "duplicate baseline index definition");
+            }
+            map
+        });
+    &EXPECTED
+}
+
+/// Canonicalizes a PostgreSQL `CREATE [UNIQUE] INDEX` definition (from either
+/// `POSTGRES_BASELINE_DDL` or `pg_get_indexdef`) into a uniform token sequence
+/// preserving table, uniqueness, key/include columns, sort order, collations,
+/// expressions, and `WHERE` predicate precedence.
+fn normalize_pg_indexdef(raw: &str, quoted_schema: Option<&str>) -> String {
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    enum Tok {
+        Word(String),
+        Quote(String),
+        LParen,
+        RParen,
+        LBracket,
+        RBracket,
+        Comma,
+        Op(String),
+    }
+
+    // 1. Lex into SQL tokens while preserving string and quoted-identifier literals.
+    let mut tokens: Vec<Tok> = Vec::new();
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if b == b'\'' || b == b'"' {
+            let quote = b;
+            let start = i;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == quote {
+                    if bytes.get(i + 1) == Some(&quote) {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            let lit = raw[start..i].to_owned();
+            tokens.push(Tok::Quote(lit));
+            continue;
+        }
+        match b {
+            b'(' => {
+                tokens.push(Tok::LParen);
+                i += 1;
+            }
+            b')' => {
+                tokens.push(Tok::RParen);
+                i += 1;
+            }
+            b'[' => {
+                tokens.push(Tok::LBracket);
+                i += 1;
+            }
+            b']' => {
+                tokens.push(Tok::RBracket);
+                i += 1;
+            }
+            b',' => {
+                tokens.push(Tok::Comma);
+                i += 1;
+            }
+            b':' if bytes.get(i + 1) == Some(&b':') => {
+                // Skip PostgreSQL type casts (`::text`, `::character varying`, etc.).
+                i += 2;
+                while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                let rest = raw[i..].trim_start();
+                if rest.starts_with("varying")
+                    && !rest
+                        .as_bytes()
+                        .get(7)
+                        .is_some_and(u8::is_ascii_alphanumeric)
+                {
+                    i = raw.len() - rest.len() + 7;
+                }
+            }
+            b'<' | b'>' | b'=' | b'!' | b'|' | b'~' => {
+                let start = i;
+                i += 1;
+                if i < bytes.len() && matches!(bytes[i], b'=' | b'>' | b'|' | b'~') {
+                    i += 1;
+                }
+                let op = &raw[start..i];
+                if op == "~~" {
+                    tokens.push(Tok::Word("like".to_owned()));
+                } else {
+                    tokens.push(Tok::Op(op.to_owned()));
+                }
+            }
+            b'.' => {
+                tokens.push(Tok::Op(".".to_owned()));
+                i += 1;
+            }
+            _ => {
+                let start = i;
+                i += 1;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                tokens.push(Tok::Word(raw[start..i].to_ascii_lowercase()));
+            }
+        }
+    }
+
+    // 2. Strip DDL / pg_get_indexdef syntactic variations:
+    //    - `IF NOT EXISTS`
+    //    - `<quoted_schema>.` qualifier after `ON`
+    //    - `USING btree`
+    //    - default `ASC` sort direction
+    //    - `= ANY (ARRAY[...])` -> `IN (...)`
+    let schema_lower = quoted_schema.map(str::to_ascii_lowercase);
+    let mut cleaned: Vec<Tok> = Vec::with_capacity(tokens.len());
+    let mut k = 0;
+    while k < tokens.len() {
+        if matches!(
+            (&tokens[k], tokens.get(k + 1), tokens.get(k + 2)),
+            (Tok::Word(a), Some(Tok::Word(b)), Some(Tok::Word(c)))
+                if a == "if" && b == "not" && c == "exists"
+        ) {
+            k += 3;
+            continue;
+        }
+        if matches!(
+            (&tokens[k], tokens.get(k + 1)),
+            (Tok::Word(a), Some(Tok::Word(b))) if a == "using" && b == "btree"
+        ) {
+            k += 2;
+            continue;
+        }
+        if matches!(&tokens[k], Tok::Word(w) if w == "asc") {
+            k += 1;
+            continue;
+        }
+        if let Some(ref qs) = schema_lower
+            && matches!(cleaned.last(), Some(Tok::Word(w)) if w == "on")
+            && matches!(tokens.get(k + 1), Some(Tok::Op(op)) if op == ".")
+        {
+            let matches_schema = match &tokens[k] {
+                Tok::Word(w) => w == qs,
+                Tok::Quote(q) => q.eq_ignore_ascii_case(qs),
+                _ => false,
+            };
+            if matches_schema {
+                k += 2;
+                continue;
+            }
+        }
+        if matches!(
+            (
+                &tokens[k],
+                tokens.get(k + 1),
+                tokens.get(k + 2),
+                tokens.get(k + 3),
+                tokens.get(k + 4),
+            ),
+            (
+                Tok::Op(eq),
+                Some(Tok::Word(any_kw)),
+                Some(Tok::LParen),
+                Some(Tok::Word(arr_kw)),
+                Some(Tok::LBracket),
+            ) if eq == "=" && any_kw == "any" && arr_kw == "array"
+        ) {
+            cleaned.push(Tok::Word("in".to_owned()));
+            cleaned.push(Tok::LParen);
+            k += 5;
+            while k < tokens.len() && tokens[k] != Tok::RBracket {
+                cleaned.push(tokens[k].clone());
+                k += 1;
+            }
+            if k < tokens.len() && tokens[k] == Tok::RBracket {
+                k += 1;
+            }
+            if k < tokens.len() && tokens[k] == Tok::RParen {
+                k += 1;
+            }
+            cleaned.push(Tok::RParen);
+            continue;
+        }
+        cleaned.push(tokens[k].clone());
+        k += 1;
+    }
+
+    // 3. Unwrap redundant grouping parens added by PostgreSQL's decompiler
+    //    (e.g. `(a = 1)`, `((a || b) || c)`, `WHERE (...)`, `(substr(...) COLLATE "C")`)
+    //    while keeping parens for function calls, column lists, `IN (...)`, and
+    //    boolean precedence groups containing `AND`/`OR`.
+    fn strip_redundant_parens(toks: &[Tok]) -> Vec<Tok> {
+        let mut out: Vec<Tok> = Vec::with_capacity(toks.len());
+        let mut idx = 0;
+        while idx < toks.len() {
+            if toks[idx] != Tok::LParen {
+                out.push(toks[idx].clone());
+                idx += 1;
+                continue;
+            }
+            let mut depth = 1usize;
+            let mut end = idx + 1;
+            while end < toks.len() && depth > 0 {
+                match toks[end] {
+                    Tok::LParen => depth += 1,
+                    Tok::RParen => depth -= 1,
+                    _ => {}
+                }
+                end += 1;
+            }
+            let inner = strip_redundant_parens(&toks[idx + 1..end - 1]);
+            let prev_is_where = matches!(out.last(), Some(Tok::Word(w)) if w == "where");
+            let is_full_where_wrap = prev_is_where && end == toks.len();
+            let prev_is_call_or_list = matches!(
+                out.last(),
+                Some(Tok::Word(w))
+                    if !matches!(w.as_str(), "and" | "or" | "not" | "where" | "on")
+            );
+            let has_top_bool = {
+                let mut d = 0usize;
+                let mut found = false;
+                for t in &inner {
+                    match t {
+                        Tok::LParen => d += 1,
+                        Tok::RParen => d = d.saturating_sub(1),
+                        Tok::Word(w) if d == 0 && (w == "and" || w == "or") => {
+                            found = true;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                found
+            };
+            let keep =
+                (prev_is_call_or_list && !prev_is_where) || (has_top_bool && !is_full_where_wrap);
+            if keep {
+                out.push(Tok::LParen);
+                out.extend(inner);
+                out.push(Tok::RParen);
+            } else {
+                out.extend(inner);
+            }
+            idx = end;
+        }
+        out
+    }
+
+    let final_toks = strip_redundant_parens(&cleaned);
+    let mut rendered = String::new();
+    for tok in final_toks {
+        if !rendered.is_empty() {
+            rendered.push(' ');
+        }
+        match tok {
+            Tok::Word(w) | Tok::Quote(w) | Tok::Op(w) => rendered.push_str(&w),
+            Tok::LParen => rendered.push('('),
+            Tok::RParen => rendered.push(')'),
+            Tok::LBracket => rendered.push('['),
+            Tok::RBracket => rendered.push(']'),
+            Tok::Comma => rendered.push(','),
+        }
+    }
+    rendered
+}
+
+#[derive(sqlx::FromRow)]
+pub(crate) struct PgIndexRow {
+    table_name: String,
+    index_name: String,
+    is_unique: bool,
+    is_valid: bool,
+    is_ready: bool,
+    am_name: String,
+    index_def: String,
+    quoted_schema: String,
+}
+
+/// Fetch all explicit non-PK PostgreSQL indexes in one bounded `pg_catalog` query.
+pub(crate) async fn fetch_postgres_indexes(
+    conn: &mut PgConnection,
+    schema_name: Option<&str>,
+) -> Result<Vec<PgIndexRow>, sqlx::Error> {
+    let expected = expected_postgres_indexes();
+    sqlx::query_as(
+        "SELECT ct.relname::text AS table_name,
+                ci.relname::text AS index_name,
+                i.indisunique AS is_unique,
+                i.indisvalid AS is_valid,
+                i.indisready AS is_ready,
+                am.amname::text AS am_name,
+                pg_catalog.pg_get_indexdef(ci.oid) AS index_def,
+                pg_catalog.quote_ident(n.nspname) AS quoted_schema
+         FROM pg_catalog.pg_index i
+         JOIN pg_catalog.pg_class ct ON ct.oid = i.indrelid
+         JOIN pg_catalog.pg_class ci ON ci.oid = i.indexrelid
+         JOIN pg_catalog.pg_namespace n ON n.oid = ct.relnamespace
+         JOIN pg_catalog.pg_am am ON am.oid = ci.relam
+         WHERE n.nspname = COALESCE($1, current_schema())
+           AND NOT i.indisprimary
+         ORDER BY ci.relname
+         LIMIT $2",
+    )
+    .bind(schema_name)
+    .bind((expected.len() + 1) as i64)
+    .persistent(false)
+    .fetch_all(&mut *conn)
+    .await
+}
+
+/// Validate fetched PostgreSQL non-PK indexes against `POSTGRES_BASELINE_DDL`.
+pub(crate) fn check_postgres_indexes(rows: &[PgIndexRow]) -> Result<(), PortError> {
+    let expected = expected_postgres_indexes();
+    if rows.len() != expected.len() {
+        return Err(DomainError::validation(ValidationReason::InvalidState).into());
+    }
+    for row in rows {
+        let Some(exp) = expected.get(&row.index_name) else {
+            return Err(DomainError::validation(ValidationReason::InvalidState).into());
+        };
+        if row.table_name != exp.table
+            || row.is_unique != exp.unique
+            || !row.is_valid
+            || !row.is_ready
+            || row.am_name != "btree"
+            || normalize_pg_indexdef(&row.index_def, Some(&row.quoted_schema)) != exp.normalized_def
+        {
+            return Err(DomainError::validation(ValidationReason::InvalidState).into());
+        }
+    }
+    Ok(())
+}
+
+/// Verify all explicit non-PK PostgreSQL indexes in one bounded `pg_catalog`
+/// query so both `verify_postgres_catalog` and live backup spools enforce
+/// identical table binding, uniqueness, validity, key/include columns, and predicates.
+pub(crate) async fn verify_postgres_indexes(
+    conn: &mut PgConnection,
+    schema_name: Option<&str>,
+) -> Result<(), PortError> {
+    let rows = fetch_postgres_indexes(conn, schema_name)
+        .await
+        .map_err(|err| internal_not_committed("pg_catalog_indexes", err.to_string()))?;
+    check_postgres_indexes(&rows)
 }
 
 fn expected_postgres_trigger_functions() -> BTreeMap<&'static str, String> {

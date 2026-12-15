@@ -168,10 +168,11 @@ impl CanonicalStore {
                 let mut cursor = after.unwrap_or_else(|| ArchiveCleanupCursor::start(now));
                 // A clock rollback must not expose a live export to retirement.
                 let cutoff = cursor.through_ms.min(now);
-                const SQL: &str = "SELECT expires_at_ms,space_id,artifact_id,object_msgpack FROM archive_artifacts
+                const SQL: &str = "SELECT expires_at_ms,space_id,artifact_id,substr(object_msgpack,1,$7) FROM archive_artifacts
                     WHERE object_namespace=$2 AND expires_at_ms <= $1
                     AND (expires_at_ms,space_id,artifact_id)>($3,$4,$5)
                     ORDER BY expires_at_ms,space_id,artifact_id LIMIT 16 OFFSET $6";
+                let payload_cap = (MAX_MSGPACK_DECODE_BYTES + 1) as i32;
                 let rows = on_backend!(tx, |conn| {
                     let rows = sqlx::query(SQL)
                         .bind(cutoff)
@@ -180,6 +181,7 @@ impl CanonicalStore {
                         .bind(&cursor.space)
                         .bind(&cursor.artifact)
                         .bind(cursor.skipped)
+                        .bind(payload_cap)
                         .fetch_all(&mut **conn)
                         .await
                         .map_err(sql_error)?;
