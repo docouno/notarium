@@ -699,7 +699,7 @@ impl Worker<'_> {
 
     // Reverting a file in place or accepting a valid edit can resolve a
     // diagnostic without ever going through the publication cleanup path.
-    fn clear_disk_conflict(&mut self, relative: &Path) -> Result<bool, VaultError> {
+    pub(super) fn clear_disk_conflict(&mut self, relative: &Path) -> Result<bool, VaultError> {
         let resolved = self
             .conflicts
             .get(relative.to_string_lossy().as_ref())
@@ -977,7 +977,11 @@ impl Worker<'_> {
         {
             Ok(result) => {
                 self.unresolved_moves.remove(&old.note);
-                self.known.remove(&old.path.key);
+                if path.key != old.path.key {
+                    self.release_binding(&old.path.key);
+                } else {
+                    self.known.remove(&old.path.key);
+                }
                 if path.key == old.path.key
                     && self
                         .conflicts
@@ -1300,7 +1304,7 @@ impl Worker<'_> {
             .await
         {
             Ok(_) => {
-                self.known.remove(&old.path.key);
+                self.release_binding(&old.path.key);
                 self.clear_conflict(path)
             }
             Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
@@ -1410,12 +1414,28 @@ impl Worker<'_> {
                 io::Error::new(io::ErrorKind::InvalidData, "invalid Markdown filename")
             })?;
         let mut parent = None;
-        for component in relative.parent().unwrap_or(Path::new("")).components() {
+        let folders = relative.parent().unwrap_or(Path::new(""));
+        for (index, component) in folders.components().enumerate() {
             let name = component.as_os_str().to_str().ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidData, "invalid vault folder name")
             })?;
             match self.resolve_folder(parent, name).await {
                 Ok(folder) => parent = Some(folder),
+                Err(VaultError::Canonical(PortError::Domain(DomainError::PathConflict {
+                    ..
+                }))) => {
+                    // A sibling note can be awaiting Trash later in this
+                    // same batch. Retry only arrivals below the blocked name.
+                    let prefix: PathBuf = folders.components().take(index + 1).collect();
+                    let key = format!("{}.md", vault_path(&prefix)?.key);
+                    self.waiting_for_path
+                        .entry(key)
+                        .or_default()
+                        .arrivals
+                        .insert(relative.to_owned());
+                    self.conflict(relative, ConflictReason::NameCollision, None)?;
+                    return Ok(None);
+                }
                 Err(VaultError::Canonical(PortError::Domain(_)) | VaultError::Domain(_)) => {
                     self.conflict(relative, ConflictReason::NameCollision, None)?;
                     return Ok(None);

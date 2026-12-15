@@ -16,7 +16,7 @@ use crate::{
         Action, ArchivedCapture, ConflictReason, ConversionName, DesiredFile, Intent,
         PublishPurpose,
     },
-    paths::{digest, file_identity, file_stamp, note_path, same_file, vault_path, watcher_key},
+    paths::{digest, file_identity, file_stamp, note_path, same_file, vault_path},
     publication::{self, Placement, Removal},
 };
 
@@ -34,8 +34,10 @@ impl Worker<'_> {
                 actual.clone(),
             )
             .await?;
-        if let Some(expected) = expected {
-            self.known.remove(&expected.path.key);
+        if let Some(expected) = expected
+            && expected.path.key != actual.path.key
+        {
+            self.release_binding(&expected.path.key);
         }
         self.known.insert(actual.path.key.clone(), actual);
         Ok(())
@@ -112,12 +114,23 @@ impl Worker<'_> {
                 _ => return Ok(()),
             }
         }
-        self.release_former_targets(id, Some(&target))?;
-        if self.blocks_publication(&target, id)
-            || (!self.purge_paths.is_empty() && self.purge_paths.contains(&watcher_key(&target)))
-        {
-            self.waiting_for_path
-                .insert(watcher_key(&target), id.clone());
+        // A missing file does not free its SQL name. A rename, Trash or
+        // Purge can be visible in the feed before the old binding retires.
+        let key = vault_path(&target)?.key;
+        let occupied = self.known.get(&key).is_some_and(|old| &old.note != id);
+        let reserved = occupied || self.purge_paths.contains(&key);
+        // An unapplied plan for a successor must not hold up the purge
+        // that will allow it to publish. Keep uncertain stages for recovery.
+        self.release_former_targets(id, (!reserved).then_some(&target))?;
+        if reserved || self.blocks_publication(&target, id) {
+            self.waiting_for_path.entry(key).or_default().publication = Some(id.clone());
+            if occupied
+                && !self
+                    .conflicts
+                    .contains_key(target.to_string_lossy().as_ref())
+            {
+                self.conflict(&target, ConflictReason::NameCollision, None)?;
+            }
             return Ok(());
         }
         let Ok(bytes) = carrier::materialize(&current.carrier, current.class, id) else {
@@ -527,7 +540,7 @@ impl Worker<'_> {
         self.store
             .remove_vault_observation(self.config.context.clone(), &self.binding, old.clone())
             .await?;
-        self.known.remove(&old.path.key);
+        self.release_binding(&old.path.key);
         Ok(())
     }
 
@@ -636,7 +649,11 @@ impl Worker<'_> {
                 self.conflict(&relative, ConflictReason::ChangedWhilePublishing, None)?;
                 self.forget_observation(old).await
             }
-            Ok(None) => self.forget_observation(old).await,
+            Ok(None) => {
+                self.forget_observation(old).await?;
+                self.clear_disk_conflict(&relative)?;
+                Ok(())
+            }
             Err(error) if path_error(&error) => {
                 self.conflict(&relative, ConflictReason::UnsafePath, None)
             }
@@ -721,7 +738,7 @@ impl Worker<'_> {
             // SQL reserves this portable name through the entire purge cut.
             if handoff.new_note.is_none() {
                 self.purge_paths
-                    .insert(PathBuf::from(&handoff.observation.path.key));
+                    .insert(handoff.observation.path.key.clone());
             }
             self.attempted_handoffs
                 .insert(handoff.old_note.clone(), handoff.purge_seq);

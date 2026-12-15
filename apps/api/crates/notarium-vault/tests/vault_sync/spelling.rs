@@ -235,3 +235,87 @@ async fn offline_moves_to_unsupported_names_hold_trash_until_the_name_is_fixed()
         fixture.runtime.shutdown().await.unwrap();
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pending_replacement_binds_after_purge_of_a_blocked_rename_on_restart() {
+    use notarium_vault::ConflictReason;
+
+    let fixture = Fixture::open().await;
+    let ctx = context(&fixture.scope);
+    let original = fixture.create("inbox", 77).await;
+    let blocker = fixture.root.join("busy.md");
+    fs::create_dir(&blocker).unwrap();
+    let worker = fixture.start();
+    let mut status = worker.status();
+    ready(&mut status, |_| true).await;
+    assert_observed(&fixture, &original, "inbox.md").await;
+
+    // The canonical rename frees the slug while the old file still owns it on disk.
+    let renamed = fixture
+        .store
+        .rename_note(
+            ctx.clone(),
+            Mutation {
+                identity: identity(&fixture.scope, 78),
+                preconditions: Preconditions::default(),
+                input: RenameNote {
+                    plan: None,
+                    note: original.clone(),
+                    slug: "busy".into(),
+                    title: None,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let blocked = ready(&mut status, |state| state.cursor >= renamed.receipt.seq()).await;
+    let collision = |state: &VaultStatus, path: &str| {
+        state
+            .conflicts
+            .iter()
+            .any(|issue| issue.path == path && issue.reason == ConflictReason::NameCollision)
+    };
+    assert!(collision(&blocked, "busy.md"), "{blocked:?}");
+    let replacement = fixture.create("inbox", 79).await;
+    let pending = ready(&mut status, |state| state.cursor > blocked.cursor).await;
+    assert!(collision(&pending, "inbox.md"), "{pending:?}");
+    assert_observed(&fixture, &original, "inbox.md").await;
+    worker.shutdown().await.unwrap();
+
+    fs::remove_dir(&blocker).unwrap();
+    fixture
+        .store
+        .delete_note(
+            ctx.clone(),
+            Mutation {
+                identity: identity(&fixture.scope, 80),
+                preconditions: Preconditions::default(),
+                input: DeleteNote {
+                    note: original,
+                    disposition: DeleteDisposition::Purge,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
+    let handoffs = fixture.store.vault_handoffs(&ctx, &binding).await.unwrap();
+    assert_eq!(handoffs.len(), 1);
+    assert_eq!(handoffs[0].observation.path.relative, "inbox.md");
+
+    let worker = fixture.start();
+    let settled = ready(&mut worker.status(), |_| true).await;
+    assert!(settled.conflicts.is_empty(), "{settled:?}");
+    assert!(
+        fixture
+            .store
+            .vault_handoffs(&ctx, &binding)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_observed(&fixture, &replacement, "inbox.md").await;
+    assert!(!blocker.exists());
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}

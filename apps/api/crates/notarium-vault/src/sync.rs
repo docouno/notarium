@@ -37,7 +37,7 @@ use crate::{
         PendingMove, random_digest, read_record, write_record,
     },
     materials::{MaterialError, ReservedMaterials},
-    paths::{GIT_LOCK, file_identity, watcher_key},
+    paths::{GIT_LOCK, file_identity, vault_path},
     watch::{Dirty, VaultWatch},
 };
 
@@ -250,6 +250,14 @@ impl VaultSupervisor {
     }
 }
 
+// A canonical slug can name either a note or a folder. One publication
+// and several disk arrivals below that folder can await the same release.
+#[derive(Default)]
+struct PathWaiters {
+    publication: Option<NoteId>,
+    arrivals: HashSet<PathBuf>,
+}
+
 struct Worker<'a> {
     roots: &'a ValidatedRoots,
     vault: &'a VaultDir,
@@ -269,8 +277,8 @@ struct Worker<'a> {
     prior_displacements: HashSet<crate::filesystem::FileIdentity>,
     conflicts: HashMap<String, DiskConflict>,
     deferred: HashSet<NoteId>,
-    waiting_for_path: HashMap<PathBuf, NoteId>,
-    purge_paths: HashSet<PathBuf>,
+    waiting_for_path: HashMap<String, PathWaiters>,
+    purge_paths: HashSet<String>,
     deferred_disk: HashMap<NoteId, PathBuf>,
     pending_moves: HashMap<NoteId, PendingMove>,
     conversion_paths: HashSet<NoteId>,
@@ -418,11 +426,23 @@ impl<'a> Worker<'a> {
         Ok(())
     }
 
+    fn release_waiters(&mut self, key: &str) -> Option<NoteId> {
+        let waiting = self.waiting_for_path.remove(key)?;
+        self.retry_paths.extend(waiting.arrivals);
+        waiting.publication
+    }
+
+    fn release_binding(&mut self, key: &str) {
+        self.known.remove(key);
+        if let Some(note) = self.release_waiters(key) {
+            self.deferred.insert(note);
+        }
+    }
+
     fn clear_conflict(&mut self, path: &Path) -> Result<(), VaultError> {
-        // The feed may already have acknowledged the next owner while
-        // the old one was still retiring. Re-read its current placement.
         if !self.waiting_for_path.is_empty()
-            && let Some(note) = self.waiting_for_path.remove(&watcher_key(path))
+            && let Ok(path) = vault_path(path)
+            && let Some(note) = self.release_waiters(&path.key)
         {
             self.deferred.insert(note);
         }
@@ -558,6 +578,7 @@ impl<'a> Worker<'a> {
     ) -> Result<bool, VaultError> {
         // A lost writer reply may have moved or removed a binding in SQL.
         self.known.clear();
+        self.waiting_for_path.clear();
         let loss = self.watcher.loss();
         // A polling backend can miss brief namespace transitions between samples.
         self.inventory_incomplete = self.watcher.is_polling();
@@ -639,7 +660,7 @@ impl<'a> Worker<'a> {
             if !self.watcher.quiet_since(loss) || self.git_busy() {
                 return Ok(false);
             }
-            let key = PathBuf::from(&handoff.observation.path.key);
+            let key = handoff.observation.path.key.clone();
             match self
                 .store
                 .complete_vault_purge(
@@ -652,7 +673,7 @@ impl<'a> Worker<'a> {
             {
                 Ok(()) => {
                     self.purge_paths.remove(&key);
-                    if let Some(note) = self.waiting_for_path.remove(&key) {
+                    if let Some(note) = self.release_waiters(&key) {
                         released.push(note);
                     }
                 }

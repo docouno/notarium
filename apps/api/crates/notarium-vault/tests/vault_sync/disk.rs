@@ -435,6 +435,20 @@ async fn releasing_a_pending_withdrawal_publishes_the_new_owner_of_the_same_path
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn restart_after_purge_binds_the_new_owner_of_a_reused_path() {
+    restart_with_reused_path(DeleteDisposition::Purge, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restart_after_trash_binds_the_new_owner_when_the_old_file_is_missing() {
+    restart_with_reused_path(DeleteDisposition::Trash, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restart_after_trash_binds_the_new_owner_when_the_old_file_remains() {
+    restart_with_reused_path(DeleteDisposition::Trash, false).await;
+}
+
+async fn restart_with_reused_path(disposition: DeleteDisposition, missing: bool) {
     for slug in ["inbox", "Inbox"] {
         let fixture = Fixture::open().await;
         let ctx = context(&fixture.scope);
@@ -448,6 +462,9 @@ async fn restart_after_purge_binds_the_new_owner_of_a_reused_path() {
         worker.shutdown().await.unwrap();
 
         // Both commands commit before the worker can retire the old path.
+        if missing {
+            fs::remove_file(&path).unwrap();
+        }
         fixture
             .store
             .delete_note(
@@ -457,7 +474,7 @@ async fn restart_after_purge_binds_the_new_owner_of_a_reused_path() {
                     preconditions: Preconditions::default(),
                     input: DeleteNote {
                         note: original.clone(),
-                        disposition: DeleteDisposition::Purge,
+                        disposition,
                     },
                 },
             )
@@ -466,19 +483,21 @@ async fn restart_after_purge_binds_the_new_owner_of_a_reused_path() {
         let replacement = fixture.create(slug, 45).await;
         let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
         let handoffs = fixture.store.vault_handoffs(&ctx, &binding).await.unwrap();
-        assert_eq!(handoffs.len(), 1);
-        assert_eq!(handoffs[0].old_note, original);
-        assert!(handoffs[0].new_note.is_none());
+        if disposition == DeleteDisposition::Purge {
+            assert_eq!(handoffs.len(), 1);
+            assert_eq!(handoffs[0].old_note, original);
+            assert!(handoffs[0].new_note.is_none());
+        } else {
+            assert!(handoffs.is_empty());
+        }
 
         let relative = format!("{slug}.md");
         let target = fixture.root.join(&relative);
         let worker = fixture.start();
         let mut status = worker.status();
-        let seeded = ready(&mut status, |_| {
-            disk_id(&target).as_ref() == Some(&replacement)
-        })
-        .await;
+        let seeded = ready(&mut status, |_| true).await;
         assert!(seeded.conflicts.is_empty(), "{seeded:?}");
+        assert_eq!(disk_id(&target).as_ref(), Some(&replacement));
         assert_binding(&fixture, &replacement, &relative).await;
         assert!(
             fixture
@@ -490,7 +509,7 @@ async fn restart_after_purge_binds_the_new_owner_of_a_reused_path() {
         );
 
         let text = fs::read_to_string(&target).unwrap();
-        fs::write(&target, text.replace("Initial words.", "After purge.")).unwrap();
+        fs::write(&target, text.replace("Initial words.", "After reuse.")).unwrap();
         let edited = ready(&mut status, |state| state.cursor > seeded.cursor).await;
         assert!(edited.conflicts.is_empty(), "{edited:?}");
         let current = fixture
@@ -499,7 +518,7 @@ async fn restart_after_purge_binds_the_new_owner_of_a_reused_path() {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(current.carrier, "# Start\n\nAfter purge.\n");
+        assert_eq!(current.carrier, "# Start\n\nAfter reuse.\n");
         assert_binding(&fixture, &replacement, &relative).await;
         worker.shutdown().await.unwrap();
         fixture.runtime.shutdown().await.unwrap();
@@ -752,6 +771,58 @@ async fn reverting_invalid_bytes_in_place_clears_the_diagnostic_across_restart()
     let restarted = ready(&mut worker.status(), |_| true).await;
     assert!(restarted.conflicts.is_empty(), "{restarted:?}");
     assert_binding(&fixture, &note, "restore.md").await;
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn offline_deletion_releases_a_folder_name_for_a_move_and_an_import() {
+    let fixture = Fixture::open().await;
+    let sibling = fixture.create("taken", 46).await;
+    let source = fixture.create("source", 47).await;
+    let occupied = fixture.root.join("taken.md");
+    let original = fixture.root.join("source.md");
+    let worker = fixture.start();
+    let before = ready(&mut worker.status(), |_| {
+        disk_id(&occupied).as_ref() == Some(&sibling)
+            && disk_id(&original).as_ref() == Some(&source)
+    })
+    .await;
+    worker.shutdown().await.unwrap();
+
+    // Both destinations need the name released by Trash in this same inventory.
+    fs::remove_file(&occupied).unwrap();
+    fs::create_dir(fixture.root.join("taken")).unwrap();
+    let moved = fixture.root.join("taken/source.md");
+    let added = fixture.root.join("taken/new.md");
+    fs::rename(&original, &moved).unwrap();
+    fs::write(&added, "# New\n").unwrap();
+
+    let worker = fixture.start();
+    let mut status = worker.status();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        ready(&mut status, |state| {
+            state.cursor > before.cursor && state.conflicts.is_empty() && disk_id(&added).is_some()
+        }),
+    )
+    .await
+    .expect("the released name must be retried without another disk event");
+    assert!(!occupied.exists() && !original.exists());
+    assert!(
+        fixture
+            .store
+            .read_vault_note(&context(&fixture.scope), &sibling)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(disk_id(&moved).as_ref(), Some(&source));
+    assert_binding(&fixture, &source, "taken/source.md").await;
+    let imported = disk_id(&added).unwrap();
+    assert_ne!(imported, sibling);
+    assert_ne!(imported, source);
+    assert_binding(&fixture, &imported, "taken/new.md").await;
     worker.shutdown().await.unwrap();
     fixture.runtime.shutdown().await.unwrap();
 }
