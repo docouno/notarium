@@ -215,6 +215,20 @@ fn disk_id(path: &Path) -> Option<NoteId> {
         .asserted_id
 }
 
+#[cfg(unix)]
+fn block_native_watch(fixture: &Fixture) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let blocked = fixture.root.join("blocked");
+    fs::create_dir(&blocked).unwrap();
+    fs::set_permissions(&blocked, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read_dir(&blocked).is_ok() {
+        fs::set_permissions(&blocked, fs::Permissions::from_mode(0o700)).unwrap();
+        return None;
+    }
+    Some(blocked)
+}
+
 async fn ready(
     receiver: &mut watch::Receiver<VaultStatus>,
     predicate: impl Fn(&VaultStatus) -> bool,
@@ -2062,14 +2076,10 @@ async fn a_pending_purge_with_a_blocked_directory_allows_other_vault_paths() {
     let projected = fixture.root.join("projected.md");
     let incoming = fixture.root.join("independent.md");
     fs::write(&incoming, "# Independent offline note\n").unwrap();
-    let blocked = fixture.root.join("blocked");
-    fs::create_dir(&blocked).unwrap();
-    fs::set_permissions(&blocked, fs::Permissions::from_mode(0o000)).unwrap();
-    if fs::read_dir(&blocked).is_ok() {
-        fs::set_permissions(&blocked, fs::Permissions::from_mode(0o700)).unwrap();
+    let Some(blocked) = block_native_watch(&fixture) else {
         fixture.runtime.shutdown().await.unwrap();
         return;
-    }
+    };
     let worker = fixture.start();
     let mut status = worker.status();
     let observed = tokio::time::timeout(

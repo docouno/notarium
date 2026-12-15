@@ -1237,14 +1237,10 @@ async fn polling_detects_an_in_place_edit_with_unchanged_mtime() {
 
     // Install a fresh watcher after publication so its echo cannot trigger
     // the read of the edited file. Keep the sibling inaccessible throughout.
-    let blocked = fixture.root.join("blocked");
-    fs::create_dir(&blocked).unwrap();
-    fs::set_permissions(&blocked, fs::Permissions::from_mode(0o000)).unwrap();
-    if fs::read_dir(&blocked).is_ok() {
-        fs::set_permissions(&blocked, fs::Permissions::from_mode(0o700)).unwrap();
+    let Some(blocked) = block_native_watch(&fixture) else {
         fixture.runtime.shutdown().await.unwrap();
         return;
-    }
+    };
     let worker = fixture.start();
     let mut status = worker.status();
     let before = ready(&mut status, |_| true).await;
@@ -1277,5 +1273,62 @@ async fn polling_detects_an_in_place_edit_with_unchanged_mtime() {
         .unwrap();
     assert_eq!(current.carrier, "# Changed\n");
     assert_eq!(fs::read_to_string(&source).unwrap(), edited);
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn polling_imports_an_unbound_file_when_read_access_returns_with_unchanged_mtime() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::open().await;
+    let Some(blocked) = block_native_watch(&fixture) else {
+        fixture.runtime.shutdown().await.unwrap();
+        return;
+    };
+
+    let source = fixture.root.join("open/new.md");
+    fs::create_dir(fixture.root.join("open")).unwrap();
+    fs::write(&source, "# Incoming\n").unwrap();
+    fs::set_permissions(&source, fs::Permissions::from_mode(0o000)).unwrap();
+    let mtime = fs::metadata(&source).unwrap().modified().unwrap();
+    let worker = fixture.start();
+    let mut status = worker.status();
+    let before = ready(&mut status, |_| true).await;
+    assert_eq!(before.cursor, SpaceSeq::ZERO);
+    for path in ["blocked", "open/new.md"] {
+        assert!(before.conflicts.iter().any(|issue| {
+            issue.path == path && issue.reason == notarium_vault::ConflictReason::UnsafePath
+        }));
+    }
+
+    // Only the file permissions change. The sibling keeps native coverage
+    // unavailable, so a fresh inventory on watch restoration cannot help.
+    fs::set_permissions(&source, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(fs::metadata(&source).unwrap().modified().unwrap(), mtime);
+    let accepted = tokio::time::timeout(
+        Duration::from_secs(8),
+        ready(&mut status, |state| {
+            state.cursor > before.cursor && disk_id(&source).is_some()
+        }),
+    )
+    .await;
+    worker.shutdown().await.unwrap();
+    fs::set_permissions(&blocked, fs::Permissions::from_mode(0o700)).unwrap();
+    let after = accepted.expect("polling missed restored read access to an unbound file");
+    assert!(after.conflicts.iter().any(|issue| issue.path == "blocked"));
+    assert!(
+        !after
+            .conflicts
+            .iter()
+            .any(|issue| issue.path == "open/new.md")
+    );
+    let current = fixture
+        .store
+        .read_vault_note(&context(&fixture.scope), &disk_id(&source).unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(current.carrier, "# Incoming\n");
     fixture.runtime.shutdown().await.unwrap();
 }

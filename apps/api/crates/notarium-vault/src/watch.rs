@@ -8,7 +8,7 @@ use std::{
 };
 
 use notify::{
-    Config, Event, EventKind, PollWatcher, RecommendedWatcher, RecursiveMode, Watcher,
+    Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher,
     event::{ModifyKind, RenameMode},
 };
 use tokio::{sync::Notify, time::Instant};
@@ -86,15 +86,6 @@ struct State {
 }
 
 impl Inbox {
-    fn push_polled(&self, event: notify::Result<Event>) {
-        if matches!(&event, Err(error) if inaccessible_descendant(error, &self.root)) {
-            // The partial inventory diagnoses this path. Polling already
-            // excludes destructive decisions that require native coverage.
-            return;
-        }
-        self.push(event);
-    }
-
     fn push(&self, event: notify::Result<Event>) {
         let now = Instant::now();
         let mut state = self.state.lock().expect("vault watcher inbox");
@@ -287,13 +278,8 @@ pub(crate) enum Coverage {
 }
 
 enum WatchBackend {
-    Native {
-        _watcher: RecommendedWatcher,
-    },
-    Polling {
-        _watcher: PollWatcher,
-        next_retry: Instant,
-    },
+    Native { _watcher: RecommendedWatcher },
+    Polling { next_retry: Instant },
 }
 
 fn native_watch(inbox: &Arc<Inbox>) -> notify::Result<RecommendedWatcher> {
@@ -315,19 +301,10 @@ fn inaccessible_descendant(error: &notify::Error, root: &Path) -> bool {
             .all(|path| path != root && path.starts_with(root))
 }
 
-fn polling_watch(inbox: &Arc<Inbox>) -> notify::Result<WatchBackend> {
-    let sender = Arc::clone(inbox);
-    let mut watcher = PollWatcher::new(
-        move |event| sender.push_polled(event),
-        Config::default()
-            .with_follow_symlinks(false)
-            .with_poll_interval(POLL_FALLBACK),
-    )?;
-    watcher.watch(&inbox.root, RecursiveMode::Recursive)?;
-    Ok(WatchBackend::Polling {
-        _watcher: watcher,
+fn polling() -> WatchBackend {
+    WatchBackend::Polling {
         next_retry: Instant::now() + POLL_FALLBACK,
-    })
+    }
 }
 
 impl VaultWatch {
@@ -339,7 +316,7 @@ impl VaultWatch {
         });
         let backend = match native_watch(&inbox) {
             Ok(watcher) => WatchBackend::Native { _watcher: watcher },
-            Err(error) if inaccessible_descendant(&error, root) => polling_watch(&inbox)?,
+            Err(error) if inaccessible_descendant(&error, root) => polling(),
             Err(error) => return Err(error),
         };
         Ok(Self { inbox, backend })
@@ -351,15 +328,11 @@ impl VaultWatch {
 
     pub fn restore_native(&mut self, restore_coverage: bool) -> notify::Result<Coverage> {
         match &mut self.backend {
-            WatchBackend::Polling { next_retry, .. } => {
-                let now = Instant::now();
-                if now < *next_retry {
-                    return Ok(Coverage::Unchanged);
-                }
-                *next_retry = now + POLL_FALLBACK;
+            WatchBackend::Polling { next_retry } if Instant::now() < *next_retry => {
+                return Ok(Coverage::Unchanged);
             }
             WatchBackend::Native { .. } if !restore_coverage => return Ok(Coverage::Unchanged),
-            WatchBackend::Native { .. } => {}
+            _ => {}
         }
         match native_watch(&self.inbox) {
             Ok(watcher) => {
@@ -367,12 +340,17 @@ impl VaultWatch {
                 Ok(Coverage::Restored)
             }
             Err(error) if inaccessible_descendant(&error, &self.inbox.root) => {
-                if !self.is_polling() {
-                    self.backend = polling_watch(&self.inbox)?;
-                }
+                self.backend = polling();
                 Ok(Coverage::Poll)
             }
             Err(error) => Err(error),
+        }
+    }
+
+    pub fn finish_poll(&mut self) {
+        // A slow scan must not start another scan immediately.
+        if self.is_polling() {
+            self.backend = polling();
         }
     }
 
@@ -432,15 +410,20 @@ mod tests {
     }
 
     #[test]
-    fn known_inaccessible_polled_subtrees_do_not_invalidate_accessible_work() {
+    fn only_a_blocked_descendant_allows_polling() {
         use std::io;
 
         let inbox = inbox();
         let denied = || notify::Error::io(io::Error::from(io::ErrorKind::PermissionDenied));
-        inbox.push_polled(Err(denied().add_path("/vault/blocked".into())));
-        assert!(inbox.quiet_since(0));
-        inbox.push_polled(Err(denied().add_path("/vault".into())));
-        assert!(!inbox.quiet_since(0));
+        assert!(inaccessible_descendant(
+            &denied().add_path("/vault/blocked".into()),
+            &inbox.root
+        ));
+        assert!(!inaccessible_descendant(
+            &denied().add_path("/vault".into()),
+            &inbox.root
+        ));
+        assert!(!inaccessible_descendant(&denied(), &inbox.root));
     }
 
     #[test]

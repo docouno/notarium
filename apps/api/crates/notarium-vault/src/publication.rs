@@ -136,7 +136,7 @@ pub(crate) fn recover_published(
 }
 
 /// A newer canonical head alone carries no evidence about the namespace.
-/// Once staged, the old name and both slots must still match the operation.
+/// A replacement still in its exact stage cannot have displaced the target.
 pub(crate) fn is_unapplied(vault: &VaultDir, intent: &Intent) -> io::Result<bool> {
     let Action::Publish(action) = &intent.action else {
         return Err(invalid());
@@ -154,20 +154,24 @@ pub(crate) fn is_unapplied(vault: &VaultDir, intent: &Intent) -> io::Result<bool
     if action.staged.is_none() && vault.entry_kind(&stage)?.is_none() {
         return Ok(true);
     }
+    if let Some(expected) = &action.staged
+        && let Some(actual) = vault.read(&stage, MAX_NOTE_BYTES)?
+    {
+        if !same(expected, &actual.stamp) {
+            return Ok(false);
+        }
+        if action.purpose == PublishPurpose::Note && action.expected.is_some() {
+            return Ok(true);
+        }
+    }
     match (
         &action.expected,
         vault.read(&intent.target, MAX_NOTE_BYTES)?,
     ) {
-        (None, None) => {}
-        (Some(expected), Some(actual)) if same(expected, &actual.stamp) => {}
-        _ => return Ok(false),
+        (None, None) => Ok(true),
+        (Some(expected), Some(actual)) => Ok(same(expected, &actual.stamp)),
+        _ => Ok(false),
     }
-    if let Some(expected) = &action.staged
-        && let Some(actual) = vault.read(&stage, MAX_NOTE_BYTES)?
-    {
-        return Ok(same(expected, &actual.stamp));
-    }
-    Ok(true)
 }
 
 fn already_published(

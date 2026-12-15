@@ -403,31 +403,29 @@ impl CanonicalStore {
                 let classes = ctx.auth().readable_classes_for_project(sid, None);
                 let allowed =
                     |class| space.space.kind != SpaceKind::Instance && classes.contains(&class);
-                // Both inputs seek by primary key. Bound each before UNION so
-                // deduplication never has to sort the entire Space for a page.
+                // Every observation references a head. Walk that index once,
+                // even when a grant change hides all remaining active notes.
+                // A scalar primary-key probe keeps PostgreSQL from building
+                // a hash of the entire binding on every page.
                 let rows: Vec<String> = query!(
                     tx,
                     query_scalar,
-                    "WITH candidates AS (
-                       SELECT note_id FROM note_heads
-                       WHERE space_id = $1 AND note_id > $2 AND lifecycle_state = 'active'
-                         AND ((doc_class = 'user-doc' AND $3 = 1)
-                           OR (doc_class = 'encrypted-note' AND $4 = 1))
-                       ORDER BY note_id LIMIT $5
-                     ), previous AS (
-                       SELECT note_id FROM vault_observations
-                       WHERE space_id = $1 AND binding_generation = $6 AND note_id > $2
-                       ORDER BY note_id LIMIT $5
-                     )
-                     SELECT note_id FROM candidates UNION SELECT note_id FROM previous
-                     ORDER BY note_id LIMIT $5",
+                    "SELECT n.note_id FROM note_heads n
+                     WHERE n.space_id = $1 AND n.note_id > $2
+                       AND ((n.lifecycle_state = 'active'
+                             AND ((n.doc_class = 'user-doc' AND $3 = 1)
+                               OR (n.doc_class = 'encrypted-note' AND $4 = 1)))
+                         OR (SELECT 1 FROM vault_observations o
+                             WHERE o.space_id = n.space_id
+                               AND o.binding_generation = $5 AND o.note_id = n.note_id) IS NOT NULL)
+                     ORDER BY n.note_id LIMIT $6",
                     fetch_all,
                     sid.as_str(),
                     &after,
                     i32::from(allowed(DocClass::UserDoc)),
                     i32::from(allowed(DocClass::EncryptedNote)),
-                    limit,
-                    binding.generation.as_bytes().as_slice()
+                    binding.generation.as_bytes().as_slice(),
+                    limit
                 )?;
                 rows.into_iter()
                     .map(|id| NoteId::parse(&id).map_err(Into::into))

@@ -44,6 +44,18 @@ async fn space_schema_tracks_updates_when_the_carrier_event_is_filtered_out() {
     ready(&mut status, |_| true).await;
     let projection = fixture.root.join(FIELDS_SCHEMA_PATH);
     assert!(!projection.exists());
+    let (through, fields) = create_due_schema(&fixture).await;
+    ready(&mut status, |state| state.cursor >= through).await;
+    assert!(!fixture.root.join("fields.md").exists());
+    assert_eq!(
+        fs::read_to_string(projection).unwrap(),
+        schema_yaml(&fields)
+    );
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+async fn create_due_schema(fixture: &Fixture) -> (SpaceSeq, BTreeMap<String, FieldSchema>) {
     let fields = BTreeMap::from([(
         "due".into(),
         FieldSchema {
@@ -70,14 +82,7 @@ async fn space_schema_tracks_updates_when_the_carrier_event_is_filtered_out() {
         )
         .await
         .unwrap();
-    ready(&mut status, |state| state.cursor >= updated.receipt.seq()).await;
-    assert!(!fixture.root.join("fields.md").exists());
-    assert_eq!(
-        fs::read_to_string(projection).unwrap(),
-        schema_yaml(&fields)
-    );
-    worker.shutdown().await.unwrap();
-    fixture.runtime.shutdown().await.unwrap();
+    (updated.receipt.seq(), fields)
 }
 
 const SKILL: &str = "---\nclass: skill\nkind: skill\nname: audit\n---\n# Audit\n";
@@ -134,6 +139,107 @@ fn start_with_skills(fixture: &Fixture, owned_abilities: Vec<NoteId>) -> VaultSu
         },
     )
     .unwrap()
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn polling_reports_a_manual_schema_even_before_the_first_publication() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::open().await;
+    let Some(blocked) = block_native_watch(&fixture) else {
+        fixture.runtime.shutdown().await.unwrap();
+        return;
+    };
+    let worker = fixture.start();
+    let mut status = worker.status();
+    let before = ready(&mut status, |_| true).await;
+    let schema = fixture.root.join(FIELDS_SCHEMA_PATH);
+    fs::create_dir_all(schema.parent().unwrap()).unwrap();
+    fs::write(&schema, "manual: true\n").unwrap();
+    let reported = tokio::time::timeout(
+        Duration::from_secs(8),
+        ready(&mut status, |state| {
+            state.conflicts.iter().any(|issue| {
+                issue.path == FIELDS_SCHEMA_PATH
+                    && issue.reason == notarium_vault::ConflictReason::ReservedMaterial
+            })
+        }),
+    )
+    .await;
+    worker.shutdown().await.unwrap();
+    fs::set_permissions(&blocked, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(
+        reported.expect("missing schema conflict").cursor,
+        before.cursor
+    );
+    assert_eq!(fs::read_to_string(schema).unwrap(), "manual: true\n");
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn polling_reports_skill_and_schema_edits_with_unchanged_mtime() {
+    use notarium_vault::ConflictReason;
+    use std::{io::Write, os::unix::fs::PermissionsExt};
+
+    let fixture = Fixture::open().await;
+    let ability = create_skill(&fixture, None).await;
+    let (through, fields) = create_due_schema(&fixture).await;
+    let worker = start_with_skill(&fixture, &ability);
+    ready(&mut worker.status(), |state| state.cursor >= through).await;
+    worker.shutdown().await.unwrap();
+
+    // Start polling with both files already published so no creation echo
+    // can trigger a drift check. Keep the sibling inaccessible throughout.
+    let Some(blocked) = block_native_watch(&fixture) else {
+        fixture.runtime.shutdown().await.unwrap();
+        return;
+    };
+    let worker = start_with_skill(&fixture, &ability);
+    let mut status = worker.status();
+    let before = ready(&mut status, |_| true).await;
+    assert!(before.conflicts.iter().any(|issue| issue.path == "blocked"));
+    let schema = schema_yaml(&fields);
+    let edits = [
+        (".abilities/audit.md", SKILL.replace("# Audit", "# Other")),
+        (FIELDS_SCHEMA_PATH, schema.replace("date", "bool")),
+    ];
+    for (relative, edited) in &edits {
+        assert!(!before.conflicts.iter().any(|issue| issue.path == *relative));
+        let path = fixture.root.join(relative);
+        let original = fs::read_to_string(&path).unwrap();
+        assert_ne!(&original, edited);
+        assert_eq!(original.len(), edited.len());
+        let mut file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        let mtime = file.metadata().unwrap().modified().unwrap();
+        file.write_all(edited.as_bytes()).unwrap();
+        file.set_times(fs::FileTimes::new().set_modified(mtime))
+            .unwrap();
+        assert_eq!(file.metadata().unwrap().modified().unwrap(), mtime);
+    }
+
+    let observed = tokio::time::timeout(
+        Duration::from_secs(8),
+        ready(&mut status, |state| {
+            edits.iter().all(|(relative, _)| {
+                state.conflicts.iter().any(|issue| {
+                    issue.path == *relative && issue.reason == ConflictReason::ReservedMaterial
+                })
+            })
+        }),
+    )
+    .await;
+    let last = status.borrow().clone();
+    worker.shutdown().await.unwrap();
+    fs::set_permissions(&blocked, fs::Permissions::from_mode(0o700)).unwrap();
+    let observed = observed.unwrap_or_else(|_| panic!("missing reserved conflicts: {last:?}"));
+    assert_eq!(observed.cursor, before.cursor);
+    for (relative, edited) in edits {
+        let path = fixture.root.join(relative);
+        assert_eq!(fs::read_to_string(path).unwrap(), edited);
+    }
+    fixture.runtime.shutdown().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

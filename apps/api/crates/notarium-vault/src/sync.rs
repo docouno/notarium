@@ -573,15 +573,21 @@ impl<'a> Worker<'a> {
             .restore_native(self.inventory_incomplete && needs_seed)?;
         let restored = matches!(coverage, Coverage::Restored);
         if matches!(coverage, Coverage::Poll) && !needs_seed {
-            // PollWatcher discovers namespace changes, but a save can keep
-            // the old mtime. Recheck known Markdown through the vault root
-            // without opening Git internals or attachments in the watcher.
+            // A save or permission change can keep the old mtime. Poll
+            // through the same root and filters as startup, including new
+            // files and tracked destinations that may have disappeared.
+            dirty.paths.extend(self.inventory(Path::new(""))?);
+            dirty
+                .paths
+                .extend(self.reserved.tracked_paths().map(Path::to_owned));
+            dirty
+                .paths
+                .extend(self.pending.iter().map(|plan| plan.target.clone()));
             dirty.paths.extend(
                 self.known
                     .values()
                     .map(|old| PathBuf::from(&old.path.relative)),
             );
-            self.include_prior_conflicts(&mut dirty.paths, Path::new(""));
         }
         // Sample before loading handoffs. A later feed read can acknowledge
         // a purge that was not visible to that query. Its head must still
@@ -644,6 +650,9 @@ impl<'a> Worker<'a> {
             self.resume_deferred().await?;
             settled
         };
+        if matches!(coverage, Coverage::Poll) {
+            self.watcher.finish_poll();
+        }
         if settled {
             self.report(SyncPhase::Watching);
         }

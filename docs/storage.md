@@ -316,9 +316,10 @@ A definitive rejection ends the request, even if a conflicting name later
 becomes available.
 
 If an inaccessible subtree prevents native watch coverage, the synchronizer
-polls the namespace and rechecks known Markdown files through the vault root
-until it restores the native watch. This includes saves with unchanged file
-size and modification time. Inferred Trash and ordinary purge acknowledgement
+polls through the vault root until it restores the native watch. Each pass
+checks accessible Markdown files, pending destinations, published Skills
+and the field schema, even when size and modification time are unchanged.
+Inferred Trash and ordinary purge acknowledgement
 wait for a complete inventory with native notifications. Imports and
 publications at accessible paths continue.
 

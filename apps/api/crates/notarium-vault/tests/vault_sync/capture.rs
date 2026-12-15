@@ -967,8 +967,17 @@ async fn replay_before_stamp(kind: Install, convert: bool) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unstaged_replacement_releases_a_matching_file_for_the_next_edit() {
+    replay_matching_replacement(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn staged_replacement_releases_a_matching_file_for_the_next_edit() {
+    replay_matching_replacement(true).await;
+}
+
+async fn replay_matching_replacement(staged: bool) {
     let fixture = Fixture::open().await;
-    let (head, projected, record) = unstaged_replacement(&fixture, "# Original\n").await;
+    let (head, projected, record) = interrupted_replacement(&fixture, "# Original\n", staged).await;
     let file = fixture.root.join("inbox.md");
     fs::write(&file, &projected).unwrap();
     let worker = fixture.start();
@@ -997,17 +1006,27 @@ async fn unstaged_replacement_releases_a_matching_file_for_the_next_edit() {
     assert_eq!(current.carrier, "# Later edit\n");
     assert_eq!(disk_id(&file), Some(head.note));
     assert!(!record.exists());
+    assert_eq!(fs::read_dir(&fixture.root).unwrap().count(), 1);
     worker.shutdown().await.unwrap();
     fixture.runtime.shutdown().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unstaged_replacement_preserves_diverged_ciphertext_and_publishes_the_head() {
+    replay_diverged_replacement(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn staged_replacement_preserves_diverged_ciphertext_and_publishes_the_head() {
+    replay_diverged_replacement(true).await;
+}
+
+async fn replay_diverged_replacement(staged: bool) {
     const ARMOR: &str = include_str!("../../../notarium-syntax/tests/fixtures/age-v1.asc");
     const OTHER: &str = include_str!("../fixtures/offline-conflict.asc");
     let fixture = Fixture::open().await;
     let original = format!("---\nclass: encrypted-note\n---\n# Original\n\n```age\n{ARMOR}```\n");
-    let (head, projected, record) = unstaged_replacement(&fixture, &original).await;
+    let (head, projected, record) = interrupted_replacement(&fixture, &original, staged).await;
     let file = fixture.root.join("inbox.md");
     let external = fs::read_to_string(&file).unwrap().replace(ARMOR, OTHER);
     fs::write(&file, &external).unwrap();
@@ -1039,9 +1058,10 @@ async fn unstaged_replacement_preserves_diverged_ciphertext_and_publishes_the_he
     fixture.runtime.shutdown().await.unwrap();
 }
 
-async fn unstaged_replacement(
+async fn interrupted_replacement(
     fixture: &Fixture,
     original: &str,
+    staged: bool,
 ) -> (notarium_core::ports::NoteRevision, String, PathBuf) {
     use notarium_core::ports::{ExternalObservation, ExternalObservationResult, ObservedContent};
     use notarium_syntax::content_digest;
@@ -1089,9 +1109,13 @@ async fn unstaged_replacement(
         panic!("expected a new canonical revision");
     };
 
-    // Crash after the plan is durable, before creating the stage. An editor
-    // can still save the existing file while publication is interrupted.
+    // Crash before creating the stage or after recording its exact stamp.
+    // In both cases an editor can still save the original file before exchange.
     let operation = ContentDigest::from_bytes([115; 32]);
+    let stage = staged.then(|| {
+        let slot = VaultDir::operation_slot(target, &operation.to_hex()).unwrap();
+        vault.stage(target, &slot, projected.as_bytes()).unwrap()
+    });
     let record = fixture
         .roots
         .data_root()
@@ -1104,7 +1128,7 @@ async fn unstaged_replacement(
         "action": { "Publish": {
             "desired": { "note": note, "revision": committed.value.revision,
                 "carrier_digest": carrier_digest, "disk_digest": content_digest(&projected) },
-            "purpose": "Note", "expected": expected, "staged": null,
+            "purpose": "Note", "expected": expected, "staged": stage,
             "retire": null, "abandoned": false,
         }}
     });

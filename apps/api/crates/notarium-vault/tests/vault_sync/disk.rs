@@ -556,6 +556,12 @@ async fn lost_first_move_reply_preserves_the_next_headerless_rename() {
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn headerless_move_waits_for_a_valid_save_across_restart() {
+    check_headerless_move_after_invalid_save(&[0xff, 0xfe]).await;
+    check_headerless_move_after_invalid_save(full_header().as_bytes()).await;
+}
+
+#[cfg(target_os = "linux")]
+async fn check_headerless_move_after_invalid_save(invalid: &[u8]) {
     let fixture = Fixture::open().await;
     let note = fixture.create("source", 39).await;
     let target = fixture.root.join("edited.md");
@@ -563,7 +569,7 @@ async fn headerless_move_waits_for_a_valid_save_across_restart() {
     let mut status = worker.status();
     let before = ready(&mut status, |_| true).await;
     fs::rename(fixture.root.join("source.md"), &target).unwrap();
-    fs::write(&target, [0xff, 0xfe]).unwrap();
+    fs::write(&target, invalid).unwrap();
     let blocked = ready(&mut status, |state| {
         conflict_at(state, "edited.md", ConflictReason::InvalidCarrier)
     })
@@ -575,12 +581,20 @@ async fn headerless_move_waits_for_a_valid_save_across_restart() {
     let mut status = worker.status();
     let restarted = ready(&mut status, |_| true).await;
     assert_eq!(restarted.cursor, before.cursor);
+    assert_eq!(fs::read(&target).unwrap(), invalid);
     assert_binding(&fixture, &note, "source.md").await;
     fs::write(&target, "# Edited\n").unwrap();
     let settled = ready(&mut status, |_| disk_id(&target).is_some()).await;
     assert!(settled.conflicts.is_empty(), "{settled:?}");
     assert_eq!(disk_id(&target), Some(note.clone()));
     assert_binding(&fixture, &note, "edited.md").await;
+    let current = fixture
+        .store
+        .read_vault_note(&context(&fixture.scope), &note)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(current.carrier, "# Edited\n");
     worker.shutdown().await.unwrap();
     fixture.runtime.shutdown().await.unwrap();
 }
@@ -686,6 +700,71 @@ async fn unpatchable_encrypted_edit_stays_in_place_across_restart() {
         &format!("class: encrypted-note\nvalues: [0{}]\n", ",0".repeat(8186)),
     );
     repair_after_restart(&initial, &full, &fixed).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn encrypted_edit_after_a_blocked_identity_write_is_imported_on_restart() {
+    use std::os::unix::fs::PermissionsExt;
+
+    const FIRST: &str = include_str!("../../../notarium-syntax/tests/fixtures/age-v1.asc");
+    const SECOND: &str = include_str!("../fixtures/offline-conflict.asc");
+    let initial = format!("---\nclass: encrypted-note\n---\n```age\n{FIRST}```\n");
+    let edited = initial.replace(FIRST, SECOND);
+    let fixture = Fixture::open().await;
+    let ctx = context(&fixture.scope);
+    let directory = fixture.root.join("inbox");
+    let relative = "inbox/private.md";
+    let target = fixture.root.join(relative);
+    fs::create_dir(&directory).unwrap();
+    fs::write(&target, &initial).unwrap();
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o555)).unwrap();
+    let probe = directory.join(".permission-probe");
+    if fs::write(&probe, b"probe").is_ok() {
+        fs::remove_file(probe).unwrap();
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+        fixture.runtime.shutdown().await.unwrap();
+        return;
+    }
+
+    // Import succeeds, but the worker cannot stage the projected identity.
+    let worker = fixture.start();
+    let blocked = ready(&mut worker.status(), |_| true).await;
+    worker.shutdown().await.unwrap();
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(conflict_at(&blocked, relative, ConflictReason::UnsafePath));
+    assert_eq!(fs::read_to_string(&target).unwrap(), initial);
+    let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
+    let prior = fixture
+        .store
+        .vault_observation_at(&ctx, &binding, relative)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_binding(&fixture, &prior.note, relative).await;
+
+    // The disk edit still has the same canonical base as the failed publication.
+    fs::write(&target, &edited).unwrap();
+    let worker = fixture.start();
+    let restarted = ready(&mut worker.status(), |_| true).await;
+    assert!(restarted.conflicts.is_empty(), "{restarted:?}");
+    assert_eq!(restarted.cursor.get(), blocked.cursor.get() + 1);
+    assert_binding(&fixture, &prior.note, relative).await;
+    let current = fixture
+        .store
+        .read_vault_note(&ctx, &prior.note)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(current.note.revision, prior.revision);
+    assert_eq!(current.carrier, edited);
+    assert_eq!(
+        fs::read_to_string(&target).unwrap(),
+        carrier::materialize(&edited, DocClass::EncryptedNote, &prior.note).unwrap()
+    );
+    assert_eq!(fs::read_dir(&directory).unwrap().count(), 1);
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
 }
 
 async fn repair_after_restart(initial: &str, full: &str, fixed: &str) {

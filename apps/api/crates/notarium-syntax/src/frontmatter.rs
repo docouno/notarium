@@ -831,13 +831,26 @@ fn finish_mapping(
         }
     }
     insertions.extend(block_insertions);
+    let removing_identity = edits.len() == 1 && removed.contains(VAULT_IDENTITY_FIELD);
     if let Some(close) = concrete.flow_close {
         let remaining: Vec<_> = concrete
             .entries
             .iter()
             .filter(|e| !removed.contains(&e.key))
             .collect();
-        if !removed.is_empty() {
+        if removing_identity
+            && let Some(index) = concrete
+                .entries
+                .iter()
+                .position(|e| e.key == VAULT_IDENTITY_FIELD)
+        {
+            // The vault inserts a separator before its ID. Keep any later
+            // separators, even if an editor appended fields after the ID.
+            // Only a first entry needs to take its following comma instead.
+            if let Some(comma) = concrete.commas.get(index.saturating_sub(1)) {
+                result.push((*comma, String::new()));
+            }
+        } else if !removed.is_empty() {
             let mut commas = concrete.commas.iter().peekable();
             let mut keep_commas = BTreeSet::new();
             for pair in remaining.windows(2) {
@@ -932,7 +945,7 @@ fn finish_mapping(
     }
     // Validate the final text. Even a temporary blank line after a |+
     // scalar would count as user data and fail the semantic comparison.
-    if matches!(edits, [FieldEdit::Unset { key }] if key == VAULT_IDENTITY_FIELD) {
+    if removing_identity {
         remove_vault_spacing(source, &mut composed)?;
     }
     verify_mapping_splices(source, &composed, desired)?;
@@ -1173,9 +1186,6 @@ fn remove_vault_spacing(yaml: &str, edits: &mut Vec<(ByteSpan, String)>) -> Doma
     }
     let mut start = first.start();
     let mut end = last.end();
-    if yaml[start..end].starts_with(',') && yaml[start..end].ends_with(',') {
-        end -= 1;
-    }
     if let Some(indent) = leading(yaml, start)
         && let Some(line) = crate::lines::with_endings(&yaml[end..]).next()
         && crate::lines::strip_ending(line)
@@ -1276,6 +1286,24 @@ pub fn unset_field(source: &str, expected: DocClass, key: &str) -> DomainResult<
 #[cfg(test)]
 mod root_writeability_tests {
     use super::*;
+
+    #[test]
+    fn vault_identity_removal_preserves_appended_flow_fields_and_trailing_comma() {
+        let note = NoteId::from_bytes([6; 16]);
+        let class = DocClass::UserDoc;
+        let publish = |source: &str| {
+            let plan = patch_vault_identity(source, class, &note).unwrap();
+            patch::apply(source, &plan).unwrap()
+        };
+        let original = "---\n{status: draft,   }\n---\nBody\n";
+        let edited = publish(original).replace(",   }", ", who: ok,   }");
+        let expected = "---\n{status: draft, who: ok,   }\n---\nBody\n";
+        assert_eq!(strip_vault_identity(&edited, class).unwrap(), expected);
+        let restored = restore_vault_identity(&edited, original, class, &note).unwrap();
+        assert_eq!(restored, expected);
+        let republished = publish(&restored);
+        assert_eq!(strip_vault_identity(&republished, class).unwrap(), expected);
+    }
 
     #[test]
     fn empty_yaml_has_no_class_but_non_mapping_documents_remain_ambiguous() {

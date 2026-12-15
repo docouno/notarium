@@ -196,31 +196,23 @@ impl Worker<'_> {
                 Err(error) => return Err(error.into()),
             };
             if let Some(observed) = observed {
-                // A failed replacement can leave a plan without a staged
-                // file. Retire that plan only when the editor has changed
-                // its expected file. The next decision uses the live stamp.
+                // A save can invalidate a pending replacement. Only retire
+                // the preparation if the namespace proves it was not applied.
                 if old_path == target
                     && let Some(mut pending) = self.pending.iter().find(|intent| {
                         intent.target == target && matches!(&intent.action, Action::Publish(action)
                             if action.purpose == PublishPurpose::Note && action.desired.note == *id
-                                && action.staged.is_none()
                                 && action.expected.as_ref().is_some_and(|stamp| stamp != &observed.stamp))
                     }).cloned()
                     && !self.abandon_preparation(&mut pending)?
                 {
-                    return Ok(());
+                    return self.conflict(&target, ConflictReason::UnresolvedPublication, None);
                 }
                 // An editor can atomically replace a file with identical bytes.
                 if !same_file(&old.file, &observed.stamp) && observed.bytes != bytes.as_bytes() {
-                    // Validation rejected this disk edit against the same
-                    // revision. It is still repairable in place, including
-                    // for encrypted notes with a valid age payload.
-                    if old.revision == current.note.revision
-                        && self
-                            .conflicts
-                            .get(&old.path.relative)
-                            .is_some_and(|issue| issue.reason == ConflictReason::InvalidCarrier)
-                    {
+                    // A change against the same base belongs to disk
+                    // admission, including a save after a failed ID patch.
+                    if old.revision == current.note.revision {
                         return Ok(());
                     }
                     let Ok(source) = super::disk::markdown(&observed) else {
@@ -1519,6 +1511,12 @@ impl Worker<'_> {
                     if action.purpose != PublishPurpose::ConflictCopy
                         && self.recover_confirmed(&intent).await?
                     {
+                        continue;
+                    }
+                    // Admit any intervening editor save against the original
+                    // SQL base before the seed plans a new replacement.
+                    if action.purpose == PublishPurpose::Note && action.expected.is_some() {
+                        self.abandon_preparation(&mut intent)?;
                         continue;
                     }
                     // The seed checks same-revision destinations in materialize

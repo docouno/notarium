@@ -133,7 +133,7 @@ enum Outcome {
 impl Worker<'_> {
     // A folder event need not include its children. The journal is the
     // only source of former paths for blocked, unbound files.
-    pub(super) fn include_prior_conflicts(&self, paths: &mut HashSet<PathBuf>, directory: &Path) {
+    fn include_prior_conflicts(&self, paths: &mut HashSet<PathBuf>, directory: &Path) {
         if self.conflicts.is_empty() {
             return;
         }
@@ -924,6 +924,14 @@ impl Worker<'_> {
             self.prepare_edit(&candidate.relative, old, observed.stamp.clone(), text)
                 .await
         } else if let Some(old) = candidate.source {
+            // A paired rename can survive removal of the ID. Validate the
+            // projection before committing any destination folder or move.
+            if candidate.carrier.asserted_id.is_none()
+                && !carrier::can_materialize(text, candidate.carrier.class, &old.note)
+            {
+                self.conflict(&candidate.relative, ConflictReason::InvalidCarrier, None)?;
+                return Ok(None);
+            }
             self.move_observed(
                 candidate.path,
                 candidate.relative,

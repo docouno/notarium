@@ -487,6 +487,10 @@ impl ReservedMaterials {
         Ok(())
     }
 
+    pub(crate) fn tracked_paths(&self) -> impl Iterator<Item = &Path> {
+        self.records.keys().map(Target::path)
+    }
+
     fn targets_under(&self, path: &Path) -> impl Iterator<Item = &Target> {
         let key = watcher_key(path);
         self.paths
@@ -507,7 +511,9 @@ impl ReservedMaterials {
         let mut schema = false;
         let mut abilities = BTreeSet::new();
         let mut targets: Vec<_> = self.targets_under(path).cloned().collect();
-        if path == Target::Schema.path() && targets.is_empty() {
+        // A directory notification may be the only event for a manually
+        // created schema, even before its first canonical publication.
+        if targets.is_empty() && Target::Schema.path().starts_with(path) {
             targets.push(Target::Schema);
         }
         for target in targets {
