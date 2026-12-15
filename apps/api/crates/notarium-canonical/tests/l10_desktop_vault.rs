@@ -811,6 +811,38 @@ async fn long_vault_keys_preserve_exact_ownership_order_and_purge_on_both_dialec
                 .unwrap();
             assert_eq!(quarantined, blocked);
         }
+        // A retired generation still identifies its old files. Its path alone
+        // cannot veto an edit to a confirmed publication in a new binding.
+        let next = store
+            .bind_vault(
+                ctx.clone(),
+                binding.root_identity,
+                ContentDigest::from_bytes([3; 32]),
+                Some(binding.generation),
+            )
+            .await
+            .unwrap();
+        let mut fresh = second.clone();
+        fresh.path = first.path.clone();
+        fresh.file.identity = ContentDigest::from_bytes([4; 32]);
+        store
+            .put_vault_observation(ctx.clone(), &next, None, fresh.clone())
+            .await
+            .unwrap();
+        for (file, claim, blocked) in [
+            (&fresh.file, Some(&fresh.note), false),
+            (&first.file, Some(&fresh.note), true),
+            (&fresh.file, Some(&sibling.note), true),
+            (&fresh.file, None, true),
+        ] {
+            assert_eq!(
+                store
+                    .vault_candidate_is_quarantined(&ctx, &next, &fresh.path, file, claim)
+                    .await
+                    .unwrap(),
+                blocked
+            );
+        }
         runtime.shutdown().await.unwrap();
     }
     fixtures.drop_pg_schema(&schema).await;

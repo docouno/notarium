@@ -83,13 +83,22 @@ async fn space_schema_tracks_updates_when_the_carrier_event_is_filtered_out() {
 const SKILL: &str = "---\nclass: skill\nkind: skill\nname: audit\n---\n# Audit\n";
 
 async fn create_skill(fixture: &Fixture, project: Option<FolderId>) -> NoteId {
-    let ability = NoteId::from_bytes([70; 16]);
+    create_audit_skill(fixture, project, 70, SKILL).await
+}
+
+async fn create_audit_skill(
+    fixture: &Fixture,
+    project: Option<FolderId>,
+    tag: u8,
+    carrier: &str,
+) -> NoteId {
+    let ability = NoteId::from_bytes([tag; 16]);
     fixture
         .store
         .create_note_at(
             human_context(&fixture.scope, true),
             Mutation {
-                identity: identity(&fixture.scope, 70),
+                identity: identity(&fixture.scope, tag),
                 preconditions: Preconditions::default(),
                 input: CreateNoteAt {
                     note: ability.clone(),
@@ -99,7 +108,7 @@ async fn create_skill(fixture: &Fixture, project: Option<FolderId>) -> NoteId {
                     },
                     slug: "audit".into(),
                     class: DocClass::Skill,
-                    carrier: SKILL.into(),
+                    carrier: carrier.into(),
                     folder_page: false,
                 },
             },
@@ -149,6 +158,72 @@ async fn restoring_a_manually_edited_skill_finishes_its_pending_unbind() {
     .await;
     assert!(!path.exists());
     unbound.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_skill_can_reclaim_its_path_after_a_manual_edit_and_a_successor() {
+    let fixture = Fixture::open().await;
+    let relative = ".abilities/audit.md";
+    let path = fixture.root.join(relative);
+    let saved = fixture.root.parent().unwrap().join("saved.md");
+    let original = create_skill(&fixture, None).await;
+    let worker = start_with_skill(&fixture, &original);
+    ready(&mut worker.status(), |_| path.exists()).await;
+    worker.shutdown().await.unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), SKILL);
+
+    let transition = async |note: &NoteId, disposition, tag| {
+        fixture
+            .store
+            .delete_note(
+                human_context(&fixture.scope, true),
+                Mutation {
+                    identity: identity(&fixture.scope, tag),
+                    preconditions: Preconditions::default(),
+                    input: DeleteNote {
+                        note: note.clone(),
+                        disposition,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+    };
+    fs::write(&path, "manual edit").unwrap();
+    transition(&original, DeleteDisposition::Trash, 71).await;
+    let replacement = format!("{SKILL}Second owner.\n");
+    let successor = create_audit_skill(&fixture, None, 69, &replacement).await;
+    // The watcher visits the successor before the pending withdrawal.
+    assert!(successor < original);
+    let worker = start_with_skill(&fixture, &successor);
+    let mut status = worker.status();
+    let blocked = ready(&mut status, |_| true).await;
+    assert!(blocked.conflicts.iter().any(|issue| issue.path == relative));
+    assert_eq!(fs::read_to_string(&path).unwrap(), "manual edit");
+    fs::rename(&path, &saved).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        ready(&mut status, |_| {
+            fs::read_to_string(&path).is_ok_and(|text| text == replacement)
+        })
+        .await;
+        // Wait for a complete status report after the file became visible.
+        status.changed().await.unwrap();
+    })
+    .await
+    .expect("the successor must publish when the manual edit is moved away");
+    let reassigned = status.borrow().clone();
+    worker.shutdown().await.unwrap();
+
+    transition(&successor, DeleteDisposition::Trash, 72).await;
+    transition(&original, DeleteDisposition::Restore, 73).await;
+    let worker = start_with_skill(&fixture, &original);
+    let restored = ready(&mut worker.status(), |_| true).await;
+    assert!(restored.conflicts.is_empty(), "{restored:?}");
+    assert_eq!(fs::read_to_string(&path).unwrap(), SKILL);
+    assert_eq!(fs::read_to_string(&saved).unwrap(), "manual edit");
+    assert!(reassigned.conflicts.is_empty(), "{reassigned:?}");
+    worker.shutdown().await.unwrap();
     fixture.runtime.shutdown().await.unwrap();
 }
 

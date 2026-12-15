@@ -566,6 +566,29 @@ impl ReservedMaterials {
             record.flag(ReservedConflictKind::ExternalChange);
             return self.save(record);
         }
+        if expected.is_none()
+            && desired.is_some()
+            && let Target::Ability(owner, _) = target
+        {
+            // The path is confirmed empty. Retire the former owner's stale
+            // witness before installing the new file, regardless of ID order.
+            let former: Vec<_> = self
+                .targets_under(&path)
+                .filter(|other| matches!(other, Target::Ability(id, _) if id != owner))
+                .cloned()
+                .collect();
+            for other in former {
+                let mut prior = self.record(&other);
+                if prior.pending.is_none()
+                    && (other.path() == path
+                        || matches!(vault.entry_kind_exact(other.path()), Ok(None)))
+                {
+                    prior.current = None;
+                    prior.conflict = None;
+                    self.save(prior)?;
+                }
+            }
+        }
         if record.current.as_ref().map(|value| &value.version)
             == desired.as_ref().map(|item| &item.0)
         {

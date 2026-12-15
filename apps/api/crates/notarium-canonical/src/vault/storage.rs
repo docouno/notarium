@@ -931,7 +931,7 @@ pub(super) async fn guarded_candidate_tx(
     // Stale incarnations and bindings cannot authorize a filesystem mutation.
     // Their surviving witnesses still prohibit automatic import of a match.
     // A confirmed new owner can edit its exact path despite an old path match.
-    // The old file identity and all pending handoffs remain independent vetoes.
+    // Old file identities and current handoffs remain independent vetoes.
     let result: Option<i64> = query!(
         tx, query_scalar,
         "SELECT CAST(1 AS BIGINT) FROM vault_bindings b
@@ -942,7 +942,12 @@ pub(super) async fn guarded_candidate_tx(
              OR (b.root_identity = $2 AND (
                  EXISTS (SELECT 1 FROM vault_handoffs h
                          WHERE h.space_id = b.space_id AND h.binding_generation = b.binding_generation
-                           AND h.path_key = $3 AND h.path_key_blake3 = $10)
+                           AND h.path_key = $3 AND h.path_key_blake3 = $10
+                           AND (b.binding_generation = $7 OR NOT EXISTS (
+                               SELECT 1 FROM vault_observations live
+                               WHERE live.space_id = $1 AND live.binding_generation = $7
+                                 AND live.note_id = $8 AND live.rel_path = $9
+                                 AND live.path_key = $3)))
                  OR ($5 = 1 AND EXISTS (SELECT 1 FROM vault_handoffs h
                          WHERE h.space_id = b.space_id AND h.binding_generation = b.binding_generation
                            AND h.disk_digest = $6))

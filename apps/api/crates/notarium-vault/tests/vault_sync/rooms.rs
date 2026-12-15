@@ -203,6 +203,114 @@ async fn hold_git_lock(fixture: &Fixture, status: &mut watch::Receiver<VaultStat
 }
 
 #[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn releasing_a_folder_name_skips_removed_arrivals() {
+    use notarium_vault::ConflictReason;
+
+    let fixture = Fixture::open().await;
+    let owner = fixture.create("taken", 101).await;
+    let occupied = fixture.root.join("taken.md");
+    let folder = fixture.root.join("taken");
+    fs::create_dir(&folder).unwrap();
+    let worker = fixture.start();
+    let mut status = worker.status();
+    ready(&mut status, |_| disk_id(&occupied).as_ref() == Some(&owner)).await;
+
+    let removed: Vec<_> = (0..16).map(|i| folder.join(format!("{i}.md"))).collect();
+    let live = folder.join("live.md");
+    for path in removed.iter().chain([&live]) {
+        fs::write(path, "# Arrival\n").unwrap();
+    }
+    let blocked = ready(&mut status, |state| {
+        state.conflicts.len() == removed.len() + 1
+    })
+    .await;
+    assert!(
+        blocked
+            .conflicts
+            .iter()
+            .all(|issue| issue.reason == ConflictReason::NameCollision)
+    );
+    for path in &removed {
+        fs::remove_file(path).unwrap();
+    }
+    let before = ready(&mut status, |state| {
+        state.conflicts.len() == 1 && state.conflicts[0].path == "taken/live.md"
+    })
+    .await;
+    assert_eq!(disk_id(&live), None);
+
+    // The remaining import proves that the worker drained the waiting group.
+    fs::remove_file(occupied).unwrap();
+    let settled = ready(&mut status, |_| disk_id(&live).is_some()).await;
+    assert!(settled.conflicts.is_empty(), "{settled:?}");
+    let checks = settled.work.path_checks - before.work.path_checks;
+    assert!(checks < removed.len() as u64, "{checks} path checks");
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn checkout_recreating_a_renamed_directory_trashes_its_missing_child() {
+    let fixture = Fixture::open().await;
+    let source = fixture.root.join("before");
+    let moved = fixture.root.join("after");
+    fs::create_dir(&source).unwrap();
+    let path = source.join("doc.md");
+    fs::write(&path, "# Original\n").unwrap();
+    let worker = fixture.start();
+    let mut status = worker.status();
+    let before = ready(&mut status, |_| disk_id(&path).is_some()).await;
+    let note = disk_id(&path).unwrap();
+    // Drain the publication echo so no event names the original child.
+    for _ in 0..2 {
+        status.changed().await.unwrap();
+    }
+    let lock = hold_git_lock(&fixture, &mut status).await;
+    fs::rename(&source, &moved).unwrap();
+    fs::create_dir(&source).unwrap();
+    // Let the watcher follow the directory before deleting the child.
+    for _ in 0..2 {
+        status.changed().await.unwrap();
+    }
+    fs::remove_file(moved.join("doc.md")).unwrap();
+    for _ in 0..2 {
+        status.changed().await.unwrap();
+    }
+    assert_eq!(status.borrow().cursor, before.cursor);
+    fs::remove_file(lock).unwrap();
+
+    let settled = tokio::time::timeout(
+        Duration::from_secs(10),
+        ready(&mut status, |state| state.cursor > before.cursor),
+    )
+    .await
+    .expect("reusing the source directory must not hide a deleted child");
+    assert!(settled.conflicts.is_empty(), "{settled:?}");
+    let ctx = context(&fixture.scope);
+    let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
+    assert!(
+        fixture
+            .store
+            .read_vault_note(&ctx, &note)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        fixture
+            .store
+            .vault_observation_for(&ctx, &binding, &note)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
 async fn assert_target_owner(fixture: &Fixture, note: &NoteId) {
     let ctx = context(&fixture.scope);
     let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();

@@ -9,11 +9,18 @@ use notarium_core::{
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn restored_vault_accepts_edits_to_a_fresh_publication_at_the_old_path() {
     for offline in [false, true] {
-        rebind_after_removing_the_old_file(offline).await;
+        rebind_after_removing_the_old_file(offline, false).await;
     }
 }
 
-async fn rebind_after_removing_the_old_file(offline: bool) {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restored_vault_accepts_the_new_owner_of_a_name_held_by_a_prior_purge() {
+    for offline in [false, true] {
+        rebind_after_removing_the_old_file(offline, true).await;
+    }
+}
+
+async fn rebind_after_removing_the_old_file(offline: bool, purge: bool) {
     let mut fixture = Fixture::open().await;
     let note = fixture.create("again", 90).await;
     let path = fixture.root.join("again.md");
@@ -32,6 +39,31 @@ async fn rebind_after_removing_the_old_file(offline: bool) {
         .await
         .unwrap()
         .unwrap();
+    let note = if purge {
+        store
+            .delete_note(
+                original.clone(),
+                Mutation {
+                    identity: identity(&fixture.scope, 94),
+                    preconditions: Preconditions::default(),
+                    input: DeleteNote {
+                        note,
+                        disposition: DeleteDisposition::Purge,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        let next = fixture.create("again", 95).await;
+        assert_eq!(
+            store.vault_handoffs(&original, &old).await.unwrap().len(),
+            1
+        );
+        next
+    } else {
+        note
+    };
+    let cutoff = store.vault_head(&original).await.unwrap();
     fixture.scope.incarnation = HistoryIncarnation::from_bytes([91; 16]);
     store
         .restore_cursors(
@@ -41,7 +73,7 @@ async fn rebind_after_removing_the_old_file(offline: bool) {
             },
             vec![ChangeCursor {
                 scope: fixture.scope.clone(),
-                after: old.cursor,
+                after: cutoff,
             }],
         )
         .await

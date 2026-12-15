@@ -440,19 +440,31 @@ impl<'a> Worker<'a> {
     }
 
     fn clear_conflict(&mut self, path: &Path) -> Result<(), VaultError> {
+        let name = path.to_string_lossy();
+        let resolved = self.conflicts.remove(name.as_ref()).is_some();
         if !self.waiting_for_path.is_empty()
-            && let Ok(path) = vault_path(path)
-            && let Some(note) = self.release_waiters(&path.key)
+            && let Ok(portable) = vault_path(path)
         {
-            self.deferred.insert(note);
+            if let Some(note) = self.release_waiters(&portable.key) {
+                self.deferred.insert(note);
+            }
+            // A blocked arrival can be removed or moved before its parent
+            // name becomes available. Do not retain historical paths.
+            if resolved {
+                for (end, _) in portable.key.match_indices('/') {
+                    let key = format!("{}.md", &portable.key[..end]);
+                    if let Some(waiting) = self.waiting_for_path.get_mut(&key)
+                        && waiting.arrivals.remove(path)
+                        && waiting.arrivals.is_empty()
+                        && waiting.publication.is_none()
+                    {
+                        self.waiting_for_path.remove(&key);
+                    }
+                }
+            }
         }
-        if self
-            .conflicts
-            .remove(path.to_string_lossy().as_ref())
-            .is_some()
-        {
-            self.journal
-                .clear_conflict(path.to_string_lossy().as_ref())?;
+        if resolved {
+            self.journal.clear_conflict(name.as_ref())?;
         }
         Ok(())
     }

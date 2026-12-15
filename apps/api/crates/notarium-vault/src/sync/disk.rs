@@ -139,6 +139,7 @@ impl Worker<'_> {
                             | ConflictReason::InvalidCarrier
                             | ConflictReason::CanonicalDiverged
                             | ConflictReason::ClaimedPurgedIdentity
+                            | ConflictReason::ChangedWhilePublishing
                     )
                     && is_note(Path::new(&issue.path))
                 {
@@ -258,26 +259,27 @@ impl Worker<'_> {
                 PathUse::Notes => {
                     // A Markdown name is still allowed to be a directory.
                     match self.vault.entry_kind(&path) {
-                        Ok(Some(EntryKind::Directory)) => {
-                            // A blocking file can become a project directory
-                            // within one watcher window.
-                            if path.components().count() == 1 {
-                                abilities.extend(self.reserved.blocked_abilities(&path));
+                        Ok(kind @ (Some(EntryKind::Directory) | None)) => {
+                            // A checkout can recreate the source folder before
+                            // the watcher drains. Include its former children
+                            // even when the new directory is empty.
+                            if let Ok(prefix) = vault_path(&path) {
+                                self.add_previous_paths(&mut candidates, Some(&prefix.key))
+                                    .await?;
                             }
-                            candidates.extend(self.inventory(&path)?);
-                            continue;
-                        }
-                        Ok(None) => {
+                            if kind.is_some() {
+                                if path.components().count() == 1 {
+                                    abilities.extend(self.reserved.blocked_abilities(&path));
+                                }
+                                candidates.extend(self.inventory(&path)?);
+                                continue;
+                            }
                             // A removed project can hide all of its Skill files
                             // behind a single directory event.
                             if path.components().count() == 1 {
                                 let (_, retry) =
                                     self.reserved.observe_reserved(self.vault, &path)?;
                                 abilities.extend(retry);
-                            }
-                            if let Ok(prefix) = vault_path(&path) {
-                                self.add_previous_paths(&mut candidates, Some(&prefix.key))
-                                    .await?;
                             }
                         }
                         Ok(_) => {}
@@ -509,30 +511,32 @@ impl Worker<'_> {
                 }
                 result => result,
             };
-            let observed =
-                match read {
-                    Ok(Some(observed)) => observed,
-                    Ok(None) => {
-                        if let Some(binding) = binding
-                            && binding.path.relative == path.relative
-                        {
-                            missing.push(binding);
-                        } else if self.conflicts.get(&path.relative).is_some_and(|issue| {
-                            issue.reason == ConflictReason::ClaimedPurgedIdentity
-                        }) {
-                            self.clear_conflict(&relative)?;
-                        } else {
-                            self.clear_disk_conflict(&relative)?;
-                        }
-                        continue;
+            let observed = match read {
+                Ok(Some(observed)) => observed,
+                Ok(None) => {
+                    if let Some(binding) = binding
+                        && binding.path.relative == path.relative
+                    {
+                        missing.push(binding);
+                    } else if self.conflicts.get(&path.relative).is_some_and(|issue| {
+                        issue.reason == ConflictReason::ClaimedPurgedIdentity
+                            || (issue.reason == ConflictReason::ChangedWhilePublishing
+                                && issue.preserved_path.is_none()
+                                && !self.pending.iter().any(|intent| intent.target == relative))
+                    }) {
+                        self.clear_conflict(&relative)?;
+                    } else {
+                        self.clear_disk_conflict(&relative)?;
                     }
-                    Err(error) if path_error(&error) => {
-                        self.inventory_incomplete = true;
-                        self.conflict(&relative, ConflictReason::UnsafePath, None)?;
-                        continue;
-                    }
-                    Err(error) => return Err(error.into()),
-                };
+                    continue;
+                }
+                Err(error) if path_error(&error) => {
+                    self.inventory_incomplete = true;
+                    self.conflict(&relative, ConflictReason::UnsafePath, None)?;
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+            };
             let duplicate = spelling.insert(path.key.clone(), relative.clone());
             if let Some(previous) = &duplicate {
                 self.inventory_incomplete = true;

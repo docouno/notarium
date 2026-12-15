@@ -435,20 +435,33 @@ async fn releasing_a_pending_withdrawal_publishes_the_new_owner_of_the_same_path
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn restart_after_purge_binds_the_new_owner_of_a_reused_path() {
-    restart_with_reused_path(DeleteDisposition::Purge, false).await;
+    restart_with_reused_path(DeleteDisposition::Purge, PriorFile::Published).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn restart_after_trash_binds_the_new_owner_when_the_old_file_is_missing() {
-    restart_with_reused_path(DeleteDisposition::Trash, true).await;
+    restart_with_reused_path(DeleteDisposition::Trash, PriorFile::Missing).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn restart_after_trash_binds_the_new_owner_when_the_old_file_remains() {
-    restart_with_reused_path(DeleteDisposition::Trash, false).await;
+    restart_with_reused_path(DeleteDisposition::Trash, PriorFile::Published).await;
 }
 
-async fn restart_with_reused_path(disposition: DeleteDisposition, missing: bool) {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restart_after_trash_resumes_once_the_user_moves_their_edited_file_aside() {
+    for offline in [false, true] {
+        restart_with_reused_path(DeleteDisposition::Trash, PriorFile::Edited { offline }).await;
+    }
+}
+
+enum PriorFile {
+    Published,
+    Missing,
+    Edited { offline: bool },
+}
+
+async fn restart_with_reused_path(disposition: DeleteDisposition, prior: PriorFile) {
     for slug in ["inbox", "Inbox"] {
         let fixture = Fixture::open().await;
         let ctx = context(&fixture.scope);
@@ -462,8 +475,11 @@ async fn restart_with_reused_path(disposition: DeleteDisposition, missing: bool)
         worker.shutdown().await.unwrap();
 
         // Both commands commit before the worker can retire the old path.
-        if missing {
-            fs::remove_file(&path).unwrap();
+        let manual = "# My external changes\n";
+        match prior {
+            PriorFile::Missing => fs::remove_file(&path).unwrap(),
+            PriorFile::Edited { .. } => fs::write(&path, manual).unwrap(),
+            PriorFile::Published => {}
         }
         fixture
             .store
@@ -494,6 +510,35 @@ async fn restart_with_reused_path(disposition: DeleteDisposition, missing: bool)
         let relative = format!("{slug}.md");
         let target = fixture.root.join(&relative);
         let worker = fixture.start();
+        let worker = if let PriorFile::Edited { offline } = prior {
+            let blocked = ready(&mut worker.status(), |_| true).await;
+            assert!(
+                conflict_at(&blocked, "inbox.md", ConflictReason::ChangedWhilePublishing),
+                "{blocked:?}"
+            );
+            assert_eq!(fs::read_to_string(&path).unwrap(), manual);
+            let saved = fixture.root.with_file_name("manual.md");
+            let worker = if offline {
+                worker.shutdown().await.unwrap();
+                fs::rename(&path, &saved).unwrap();
+                fixture.start()
+            } else {
+                fs::rename(&path, &saved).unwrap();
+                worker
+            };
+            tokio::time::timeout(
+                Duration::from_secs(8),
+                ready(&mut worker.status(), |state| {
+                    state.conflicts.is_empty() && disk_id(&target).as_ref() == Some(&replacement)
+                }),
+            )
+            .await
+            .expect("freeing the edited file should allow its successor to publish");
+            assert_eq!(fs::read_to_string(&saved).unwrap(), manual);
+            worker
+        } else {
+            worker
+        };
         let mut status = worker.status();
         let seeded = ready(&mut status, |_| true).await;
         assert!(seeded.conflicts.is_empty(), "{seeded:?}");
