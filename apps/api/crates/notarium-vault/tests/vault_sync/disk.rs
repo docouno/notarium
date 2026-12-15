@@ -1053,6 +1053,15 @@ async fn freeing_an_occupied_path_publishes_the_superseding_revision() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn folder_rename_releases_a_blocked_publication_live_and_on_restart() {
+    check_blocked_publication_after_folder_rename("filed").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hiding_a_folder_releases_a_blocked_publication_live_and_on_restart() {
+    check_blocked_publication_after_folder_rename(".filed").await;
+}
+
+async fn check_blocked_publication_after_folder_rename(folder: &str) {
     for restart in [false, true] {
         let fixture = Fixture::open().await;
         let ctx = context(&fixture.scope);
@@ -1081,7 +1090,8 @@ async fn folder_rename_releases_a_blocked_publication_live_and_on_restart() {
             .unwrap();
         let relative = "inbox/first.md";
         let occupied = fixture.root.join(relative);
-        let filed = fixture.root.join("filed/first.md");
+        let destination = format!("{folder}/first.md");
+        let filed = fixture.root.join(&destination);
         fs::create_dir(fixture.root.join("inbox")).unwrap();
         fs::write(&occupied, "---\nclass: skill\n---\n# External\n").unwrap();
         let worker = fixture.start();
@@ -1115,22 +1125,38 @@ async fn folder_rename_releases_a_blocked_publication_live_and_on_restart() {
                     preconditions: Preconditions::default(),
                     input: RenameFolder {
                         folder: original.value.parent,
-                        name: "filed".into(),
+                        name: folder.into(),
                     },
                 },
             )
             .await
             .unwrap();
         let worker = worker.unwrap_or_else(|| fixture.start());
-        let settled = ready(&mut worker.status(), |_| {
-            disk_id(&filed).as_ref() == Some(&note) && disk_id(&occupied).is_some()
-        })
-        .await;
-        assert!(settled.conflicts.is_empty(), "{settled:?}");
+        let mut status = worker.status();
+        let settled = tokio::time::timeout(
+            Duration::from_secs(5),
+            ready(&mut status, |_| {
+                disk_id(&occupied).is_some()
+                    && (folder.starts_with('.') || disk_id(&filed).as_ref() == Some(&note))
+            }),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("the old path stayed blocked: {:?}", status.borrow()));
+        if folder.starts_with('.') {
+            assert!(!filed.exists());
+            assert_eq!(settled.conflicts.len(), 1, "{settled:?}");
+            assert!(
+                conflict_at(&settled, &destination, ConflictReason::UnsafePath),
+                "{settled:?}"
+            );
+        } else {
+            assert!(settled.conflicts.is_empty(), "{settled:?}");
+            assert_eq!(disk_id(&filed).as_ref(), Some(&note));
+            assert_binding(&fixture, &note, &destination).await;
+        }
         let independent = disk_id(&occupied).unwrap();
         assert_ne!(independent, note);
         assert_binding(&fixture, &independent, relative).await;
-        assert_binding(&fixture, &note, "filed/first.md").await;
         let current = fixture
             .store
             .read_vault_note(&ctx, &note)
@@ -1142,6 +1168,50 @@ async fn folder_rename_releases_a_blocked_publication_live_and_on_restart() {
         worker.shutdown().await.unwrap();
         fixture.runtime.shutdown().await.unwrap();
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reversing_offline_renames_clears_the_occupied_path_conflict() {
+    let fixture = Fixture::open().await;
+    let first = fixture.create("a", 71).await;
+    let second = fixture.create("b", 72).await;
+    let a = fixture.root.join("a.md");
+    let b = fixture.root.join("b.md");
+    let worker = fixture.start();
+    ready(&mut worker.status(), |_| true).await;
+    assert_binding(&fixture, &first, "a.md").await;
+    assert_binding(&fixture, &second, "b.md").await;
+    worker.shutdown().await.unwrap();
+
+    fixture.rename(&first, ".draft", 73).await;
+    let through = fixture.rename(&second, "a", 74).await;
+    let worker = fixture.start();
+    let mut status = worker.status();
+    let blocked = ready(&mut status, |state| state.cursor >= through).await;
+    assert!(
+        conflict_at(&blocked, "a.md", ConflictReason::NameCollision),
+        "{blocked:?}"
+    );
+    assert_eq!(disk_id(&a).as_ref(), Some(&first));
+    assert_eq!(disk_id(&b).as_ref(), Some(&second));
+
+    fixture.rename(&second, "b", 75).await;
+    let through = fixture.rename(&first, "a", 76).await;
+    let settled = tokio::time::timeout(
+        Duration::from_secs(5),
+        ready(&mut status, |state| {
+            state.cursor >= through && state.conflicts.is_empty()
+        }),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("the collision outlived the renames: {:?}", status.borrow()));
+    assert_eq!(settled.cursor, through);
+    assert_eq!(disk_id(&a).as_ref(), Some(&first));
+    assert_eq!(disk_id(&b).as_ref(), Some(&second));
+    assert_binding(&fixture, &first, "a.md").await;
+    assert_binding(&fixture, &second, "b.md").await;
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

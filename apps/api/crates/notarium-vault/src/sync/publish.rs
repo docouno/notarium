@@ -16,7 +16,7 @@ use crate::{
     carrier::{self, NoteCarrier},
     filesystem::{CaptureCleanup, CapturedFile, FileStamp, VaultDir, path_error},
     journal::{
-        Action, ArchivedCapture, ConflictReason, ConversionName, DesiredFile, Intent,
+        Action, ArchivedCapture, ConflictReason, ConversionName, DesiredFile, DiskConflict, Intent,
         PublishPurpose,
     },
     paths::{digest, file_identity, file_stamp, note_path, same_file, vault_path},
@@ -48,7 +48,19 @@ impl Worker<'_> {
 
     pub(super) async fn materialize(&mut self, id: &NoteId) -> Result<(), VaultError> {
         self.deferred.remove(id);
-        self.unpublished_names.remove(id);
+        if let Some(issue) = self.unpublished_names.remove(id)
+            && issue.reason == ConflictReason::NameCollision
+        {
+            let key = vault_path(Path::new(&issue.path))?.key;
+            if let Some(waiting) = self.waiting_for_path.get_mut(&key)
+                && waiting.publication.as_ref() == Some(id)
+            {
+                waiting.publication = None;
+                if waiting.arrivals.is_empty() {
+                    self.waiting_for_path.remove(&key);
+                }
+            }
+        }
         if self.conversion_paths.contains(id) {
             return Ok(());
         }
@@ -56,6 +68,13 @@ impl Worker<'_> {
             .store
             .vault_observation_for(&self.config.context, &self.binding, id)
             .await?;
+        // An accepted disk edit writes the SQL stamp before we publish.
+        // Restore the owner even when no new filesystem write is needed.
+        if let Some(old) = &previous
+            && self.known.get(&old.path.key) != Some(old)
+        {
+            self.known.insert(old.path.key.clone(), old.clone());
+        }
         let Some(current) = self.store.read_vault_note(&self.config.context, id).await? else {
             self.journal.clear_conversion_name(id)?;
             self.release_former_targets(id, None, None)?;
@@ -74,7 +93,15 @@ impl Worker<'_> {
                     .join(format!("{}.md", current.slug));
                 // This name exists only in canonical state. The seed or
                 // the next change of this note recomputes the diagnostic.
-                self.unpublished_names.insert(id.clone(), path);
+                self.release_former_targets(id, None, Some(&current.note.revision))?;
+                self.unpublished_names.insert(
+                    id.clone(),
+                    DiskConflict {
+                        path: path.to_string_lossy().into_owned(),
+                        reason: ConflictReason::UnsafePath,
+                        preserved_path: None,
+                    },
+                );
                 return Ok(());
             }
         };
@@ -142,12 +169,15 @@ impl Worker<'_> {
         if reserved || self.blocks_publication(&target, id) {
             self.check_renames |= occupied && previous.is_some();
             self.waiting_for_path.entry(key).or_default().publication = Some(id.clone());
-            if occupied
-                && !self
-                    .conflicts
-                    .contains_key(target.to_string_lossy().as_ref())
-            {
-                self.conflict(&target, ConflictReason::NameCollision, None)?;
+            if occupied {
+                self.unpublished_names.insert(
+                    id.clone(),
+                    DiskConflict {
+                        path: target.to_string_lossy().into_owned(),
+                        reason: ConflictReason::NameCollision,
+                        preserved_path: None,
+                    },
+                );
             }
             return Ok(());
         }
@@ -250,9 +280,7 @@ impl Worker<'_> {
                 || self.conversion_paths.contains(id)
                 || self.purge_paths.contains(key)
                 || self.pending.iter().any(|intent| intent.target == path)
-                || self.conflicts.get(&old.path.relative).is_some_and(|issue| {
-                    issue.reason != ConflictReason::NameCollision || issue.preserved_path.is_some()
-                })
+                || self.conflicts.contains_key(&old.path.relative)
                 || self.room_pinned(id).await?
             {
                 return Ok(());

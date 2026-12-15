@@ -121,6 +121,8 @@ pub struct VaultWork {
     pub hashed_files: u64,
     pub parsed_carriers: u64,
     pub folder_attempts: u64,
+    /// Handoff rows loaded by the regular worker poll.
+    pub polled_handoffs: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -276,7 +278,7 @@ struct Worker<'a> {
     captures: HashMap<ContentDigest, ArchivedCapture>,
     prior_displacements: HashSet<crate::filesystem::FileIdentity>,
     conflicts: BTreeMap<String, DiskConflict>,
-    unpublished_names: HashMap<NoteId, PathBuf>,
+    unpublished_names: HashMap<NoteId, DiskConflict>,
     deferred: HashSet<NoteId>,
     waiting_for_path: HashMap<String, PathWaiters>,
     check_renames: bool,
@@ -285,6 +287,7 @@ struct Worker<'a> {
     pending_moves: HashMap<NoteId, PendingMove>,
     conversion_paths: HashSet<NoteId>,
     attempted_handoffs: HashMap<NoteId, SpaceSeq>,
+    handoffs_through: Option<SpaceSeq>,
     work: VaultWork,
     inventory_incomplete: bool,
 }
@@ -377,6 +380,7 @@ impl<'a> Worker<'a> {
             pending_moves,
             conversion_paths: HashSet::new(),
             attempted_handoffs: HashMap::new(),
+            handoffs_through: None,
             work: VaultWork::default(),
             inventory_incomplete: false,
         })
@@ -391,11 +395,12 @@ impl<'a> Worker<'a> {
 
     fn report(&self, phase: SyncPhase) {
         let mut conflicts = self.conflicts.values().cloned().collect::<Vec<_>>();
-        conflicts.extend(self.unpublished_names.values().map(|path| DiskConflict {
-            path: path.to_string_lossy().into_owned(),
-            reason: ConflictReason::UnsafePath,
-            preserved_path: None,
-        }));
+        conflicts.extend(
+            self.unpublished_names
+                .values()
+                .filter(|issue| !self.conflicts.contains_key(&issue.path))
+                .cloned(),
+        );
         conflicts.extend(self.captures.values().map(|capture| DiskConflict {
             path: capture.target.to_string_lossy().into_owned(),
             reason: ConflictReason::CaptureUnverified,
@@ -562,17 +567,37 @@ impl<'a> Worker<'a> {
         let restored = self
             .watcher
             .restore_native(self.inventory_incomplete && needs_seed)?;
+        // Sample before loading handoffs. A later feed read can acknowledge
+        // a purge that was not visible to that query. Its head must still
+        // trigger a poll, even if the cursor has already caught up.
+        let ctx = &self.config.context;
+        let head = self.store.vault_head(ctx).await?;
+        let changed = self.handoffs_through != Some(head) || head != self.binding.cursor;
+        if !needs_seed
+            && !restored
+            && dirty.is_empty()
+            && self.retry_paths.is_empty()
+            && !changed
+            && self.store.vault_binding(ctx).await?.as_ref() == Some(&self.binding)
+        {
+            self.resume_disk_changes(dirty).await?;
+            if dirty.is_empty() {
+                self.resume_deferred().await?;
+                self.report(SyncPhase::Watching);
+                return Ok(false);
+            }
+        }
         let handoffs = self
             .store
             .vault_handoffs(&self.config.context, &self.binding)
             .await?;
+        self.handoffs_through = Some(head);
+        self.work.polled_handoffs += handoffs.len() as u64;
         let pending_purge = handoffs.iter().any(|handoff| handoff.new_note.is_none());
         let settled = if needs_seed || restored || (pending_purge && !self.inventory_incomplete) {
             self.report(SyncPhase::Reconciling);
             self.reconcile_all(handoffs, dirty).await?
         } else {
-            let changed = !handoffs.is_empty()
-                && self.store.vault_head(&self.config.context).await? != self.binding.cursor;
             let converted = self
                 .apply_handoffs(&handoffs, (!changed).then_some(dirty))
                 .await?;

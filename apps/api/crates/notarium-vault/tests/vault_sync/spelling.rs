@@ -288,11 +288,69 @@ async fn offline_canonical_rename_cycle_waits_for_a_room_and_recovers_a_withdraw
     canonical_rename_cycle(&["a", "b", "c"], Cycle::Captured).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_canonical_rename_cycle_follows_an_accepted_disk_edit() {
+    let fixture = Fixture::open().await;
+    let a = fixture.create("a", 70).await;
+    let b = fixture.create("b", 71).await;
+    let source = fixture.root.join("a.md");
+    let target = fixture.root.join("b.md");
+    let git = fixture.root.join(".git");
+    fs::create_dir(&git).unwrap();
+    let worker = fixture.start();
+    let mut status = worker.status();
+    let before = ready(&mut status, |_| true).await;
+    let edited = fs::read_to_string(&source)
+        .unwrap()
+        .replace("Initial words.", "External words.");
+    fs::write(&source, &edited).unwrap();
+    let accepted = ready(&mut status, |state| state.cursor > before.cursor).await;
+    let current = fixture
+        .store
+        .read_vault_note(&context(&fixture.scope), &a)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(current.carrier, "# Start\n\nExternal words.\n");
+
+    // Let the same worker see the whole cycle in a single feed read.
+    let lock = git.join("index.lock");
+    fs::write(&lock, "").unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(8),
+        status.wait_for(|state| state.phase == SyncPhase::WaitingForGit),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    fixture.rename(&a, "temporary", 80).await;
+    fixture.rename(&b, "a", 81).await;
+    let cursor = fixture.rename(&a, "b", 90).await;
+    fs::remove_file(lock).unwrap();
+    let settled = ready(&mut status, |state| state.cursor >= cursor).await;
+    assert!(settled.conflicts.is_empty(), "{settled:?}");
+    assert_eq!(
+        settled.work.enumerated_directories,
+        accepted.work.enumerated_directories
+    );
+    assert_observed(&fixture, &b, "a.md").await;
+    assert_observed(&fixture, &a, "b.md").await;
+    assert_eq!(fs::read_to_string(&target).unwrap(), edited);
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn offline_canonical_rename_cycle_ignores_an_unrelated_nonportable_path() {
+    canonical_rename_cycle(&["a", "b"], Cycle::NonportableSibling).await;
+}
+
 enum Cycle {
     Clean,
     Edited,
     Pinned,
     Captured,
+    NonportableSibling,
 }
 
 async fn canonical_rename_cycle(names: &[&str], scenario: Cycle) {
@@ -325,6 +383,10 @@ async fn canonical_rename_cycle(names: &[&str], scenario: Cycle) {
         Cycle::Captured => {
             captured = Some(capture_cases::capture_withdrawal(&fixture, Path::new("a.md")).await)
         }
+        Cycle::NonportableSibling => {
+            fs::create_dir(fixture.root.join("group")).unwrap();
+            fs::write(fixture.root.join("group/aux.md"), "# External\n").unwrap();
+        }
     }
     let worker = fixture.start();
     let mut status = worker.status();
@@ -349,12 +411,22 @@ async fn canonical_rename_cycle(names: &[&str], scenario: Cycle) {
     let settled = tokio::time::timeout(
         Duration::from_secs(8),
         ready(&mut status, |state| {
-            state.conflicts.is_empty() && disk_id(&source).as_ref() == Some(&notes[0])
+            state.conflicts.len() == usize::from(matches!(scenario, Cycle::NonportableSibling))
+                && disk_id(&source).as_ref() == Some(&notes[0])
         }),
     )
     .await
     .unwrap_or_else(|_| panic!("rename cycle did not settle: {:?}", status.borrow()));
     assert_eq!(settled.cursor, cursor);
+    if matches!(scenario, Cycle::NonportableSibling) {
+        assert_eq!(settled.conflicts[0].path, "group/aux.md");
+        assert_eq!(
+            settled.conflicts[0].reason,
+            notarium_vault::ConflictReason::UnsafePath
+        );
+        let sibling = fixture.root.join("group/aux.md");
+        assert_eq!(fs::read(sibling).unwrap(), b"# External\n");
+    }
     for (note, name) in notes.iter().zip(names) {
         assert_observed(&fixture, note, &format!("{name}.md")).await;
     }

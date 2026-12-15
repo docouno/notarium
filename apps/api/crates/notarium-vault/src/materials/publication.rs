@@ -356,6 +356,34 @@ impl ReservedMaterials {
                 );
                 return Ok(());
             };
+            // Project renames can exchange two occupied Skill paths while
+            // offline. Retire a former owner only after confirming that it
+            // moved. Normal withdrawal preserves unrecognized disk edits.
+            let former: Vec<_> = self
+                .targets_under(&path)
+                .filter_map(|target| match target {
+                    Target::Ability(id, prior)
+                        if id != note && self.records[target].current.is_some() =>
+                    {
+                        Some((id.clone(), prior.clone()))
+                    }
+                    _ => None,
+                })
+                .collect();
+            for (owner, prior_path) in former {
+                let previous = match store.read_vault_ability(ctx, &owner).await {
+                    Ok(value) => value,
+                    Err(error) if no_access(&error) => None,
+                    Err(error) => return Err(error.into()),
+                };
+                if previous.is_some_and(|prior| {
+                    ability_path(&prior.folders, &prior.slug)
+                        .is_ok_and(|prior| watcher_key(&prior) == watcher_key(&path))
+                }) {
+                    continue;
+                }
+                self.update(vault, Target::Ability(owner, prior_path), None)?;
+            }
             Some((path, value.note.revision, value.carrier.into_bytes()))
         } else {
             None

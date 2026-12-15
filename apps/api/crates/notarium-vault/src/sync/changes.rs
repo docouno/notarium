@@ -207,7 +207,7 @@ impl Worker<'_> {
                 self.materialize(&note).await?;
             }
         }
-        if self.check_renames && !self.inventory_incomplete && !self.git_busy() {
+        if self.check_renames && !self.git_busy() {
             self.check_renames = false;
             self.resolve_rename_cycles().await?;
         }

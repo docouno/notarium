@@ -119,12 +119,16 @@ async fn create_audit_skill(
 }
 
 fn start_with_skill(fixture: &Fixture, ability: &NoteId) -> VaultSupervisor {
+    start_with_skills(fixture, vec![ability.clone()])
+}
+
+fn start_with_skills(fixture: &Fixture, owned_abilities: Vec<NoteId>) -> VaultSupervisor {
     VaultSupervisor::start(
         fixture.roots.clone(),
         fixture.store.clone(),
         VaultConfig {
             context: context(&fixture.scope),
-            owned_abilities: vec![ability.clone()],
+            owned_abilities,
             live_collaboration: None,
             replace_binding: false,
         },
@@ -245,7 +249,11 @@ async fn reclaim_skill_path(publish_successor: bool) {
 }
 
 pub(super) async fn create_project(fixture: &Fixture) -> (FolderId, RevisionId) {
-    let project = FolderId::from_bytes([62; 16]);
+    create_named_project(fixture, 62, "project").await
+}
+
+async fn create_named_project(fixture: &Fixture, tag: u8, slug: &str) -> (FolderId, RevisionId) {
+    let project = FolderId::from_bytes([tag; 16]);
     let (_, revision, _) = fixture
         .store
         .create_folder(CreateFolderSpec {
@@ -253,16 +261,95 @@ pub(super) async fn create_project(fixture: &Fixture) -> (FolderId, RevisionId) 
             active_epoch: LeaseEpoch::new(1).unwrap(),
             folder_id: project.clone(),
             parent: None,
-            slug: "project".into(),
+            slug: slug.into(),
             display_name: "Project".into(),
             is_project: true,
-            project_slug: Some("project".into()),
+            project_slug: Some(slug.into()),
             actor: principal(),
             timestamp: None,
         })
         .await
         .unwrap();
     (project, revision)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn offline_project_swap_transfers_same_named_skills() {
+    project_swap(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn offline_project_swap_preserves_a_manual_skill_edit() {
+    project_swap(true).await;
+}
+
+async fn project_swap(manual_edit: bool) {
+    use notarium_core::ports::RenameProject;
+
+    let fixture = Fixture::open().await;
+    let (a, _) = create_named_project(&fixture, 62, "alpha").await;
+    let (b, _) = create_named_project(&fixture, 63, "beta").await;
+    let second = format!("{SKILL}Second project.\n");
+    let skills = vec![
+        create_skill(&fixture, Some(a.clone())).await,
+        create_audit_skill(&fixture, Some(b.clone()), 71, &second).await,
+    ];
+    let alpha = "alpha/.abilities/audit.md";
+    let first_path = fixture.root.join(alpha);
+    let second_path = fixture.root.join("beta/.abilities/audit.md");
+    let worker = start_with_skills(&fixture, skills.clone());
+    ready(&mut worker.status(), |_| true).await;
+    worker.shutdown().await.unwrap();
+    assert_eq!(fs::read_to_string(&first_path).unwrap(), SKILL);
+    assert_eq!(fs::read_to_string(&second_path).unwrap(), second);
+
+    let rename = async |folder, name: &str, tag| {
+        fixture
+            .store
+            .rename_project(
+                human_context(&fixture.scope, true),
+                Mutation {
+                    identity: identity(&fixture.scope, tag),
+                    preconditions: Preconditions::default(),
+                    input: RenameProject {
+                        folder,
+                        name: name.into(),
+                        display_name: None,
+                    },
+                },
+            )
+            .await
+            .unwrap()
+            .receipt
+            .seq()
+    };
+    rename(a.clone(), "temporary", 72).await;
+    rename(b, "alpha", 73).await;
+    let through = rename(a, "beta", 74).await;
+    if manual_edit {
+        fs::write(&first_path, "manual edit").unwrap();
+    }
+
+    let worker = start_with_skills(&fixture, skills);
+    let mut status = worker.status();
+    if manual_edit {
+        let blocked = ready(&mut status, |state| state.cursor >= through).await;
+        assert!(blocked.conflicts.iter().any(|issue| issue.path == alpha));
+        assert_eq!(fs::read_to_string(&first_path).unwrap(), "manual edit");
+        fs::write(&first_path, SKILL).unwrap();
+    }
+    tokio::time::timeout(
+        Duration::from_secs(8),
+        ready(&mut status, |state| {
+            state.cursor >= through && state.conflicts.is_empty()
+        }),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("project swap did not settle: {:?}", status.borrow()));
+    assert_eq!(fs::read_to_string(first_path).unwrap(), second);
+    assert_eq!(fs::read_to_string(second_path).unwrap(), SKILL);
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
 }
 
 #[cfg(target_os = "linux")]

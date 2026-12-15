@@ -2554,6 +2554,7 @@ async fn overlapping_conversion_and_purge_keep_both_handoffs() {
             .unwrap();
         assert_eq!(status.borrow().work.hashed_files, before.hashed_files);
         assert_eq!(status.borrow().work.path_checks, before.path_checks);
+        assert_eq!(status.borrow().work.polled_handoffs, before.polled_handoffs);
     }
     worker.shutdown().await.unwrap();
     fixture.runtime.shutdown().await.unwrap();
