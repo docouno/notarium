@@ -21,7 +21,7 @@ use super::{PAGE, VaultError, Worker};
 use crate::{
     carrier::{self, NoteCarrier},
     filesystem::{EntryKind, FileStamp, ObservedFile, path_error},
-    journal::{Action, ConflictReason, PublishPurpose},
+    journal::{Action, ConflictReason, PendingMove, PublishPurpose},
     paths::{PathUse, digest, file_identity, file_stamp, is_note, path_use, same_file, vault_path},
     publication::MAX_NOTE_BYTES,
     watch::Dirty,
@@ -82,6 +82,7 @@ fn index_handoffs(handoffs: &[VaultHandoff]) -> HashMap<Witness<'_>, Claims<'_>>
 pub(super) struct MoveClaims {
     previous: PathBuf,
     targets: HashSet<PathBuf>,
+    paired: Option<PendingMove>,
 }
 
 #[derive(Debug)]
@@ -318,15 +319,17 @@ impl Worker<'_> {
         });
     }
 
-    fn claim_move(&mut self, old: &VaultObservation, relative: &Path) {
-        self.unresolved_moves
+    fn claim_move(&mut self, old: &VaultObservation, relative: &Path) -> &mut MoveClaims {
+        let claims = self
+            .unresolved_moves
             .entry(old.note.clone())
             .or_insert_with(|| MoveClaims {
                 previous: PathBuf::from(&old.path.relative),
                 targets: HashSet::new(),
-            })
-            .targets
-            .insert(relative.to_owned());
+                paired: None,
+            });
+        claims.targets.insert(relative.to_owned());
+        claims
     }
 
     pub(super) async fn process_dirty(
@@ -385,11 +388,60 @@ impl Worker<'_> {
         if paths.is_empty() {
             return Ok(());
         }
+        // A move may wait on another claimant, a folder, a room or the
+        // result of an earlier writer command. Preserve the same evidence
+        // for every such wait, including a retry after a lost commit reply.
+        let result = self
+            .admit_paths(paths, renames, handoffs, allow_delete)
+            .await;
+        for claims in self.unresolved_moves.values() {
+            if let Some(record) = &claims.paired
+                && self.pending_moves.get(&record.note) != Some(record)
+            {
+                self.journal.save_move(record)?;
+                self.pending_moves
+                    .insert(record.note.clone(), record.clone());
+            }
+        }
+        if result.is_ok() && !self.inventory_incomplete {
+            let resolved = self
+                .pending_moves
+                .keys()
+                .filter(|note| {
+                    self.unresolved_moves
+                        .get(*note)
+                        .is_none_or(|claims| claims.paired.is_none())
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            for note in resolved {
+                self.journal.clear_move(&note)?;
+                self.pending_moves.remove(&note);
+            }
+        }
+        result
+    }
+
+    async fn admit_paths(
+        &mut self,
+        paths: HashSet<PathBuf>,
+        renames: Vec<(PathBuf, PathBuf)>,
+        handoffs: &[VaultHandoff],
+        allow_delete: bool,
+    ) -> Result<(), VaultError> {
         let index = index_handoffs(handoffs);
         let mut file_paths = paths.into_iter().collect::<Vec<_>>();
         let loss = self.watcher.loss();
         let mut pairs = RenameIndex::new();
-        for (index, (from, to)) in renames.into_iter().enumerate() {
+        let previous = self.pending_moves.values().filter_map(|record| {
+            let path = vault_path(&record.source).ok()?;
+            let old = self.known.get(&path.key)?;
+            (old.note == record.note
+                && old.path.relative == path.relative
+                && old.file.identity == record.identity)
+                .then(|| (record.source.clone(), record.target.clone()))
+        });
+        for (index, (from, to)) in previous.chain(renames).enumerate() {
             pairs.entry(to).or_default().push((index, from));
         }
         file_paths.sort_unstable();
@@ -485,27 +537,39 @@ impl Worker<'_> {
                 }
                 continue;
             }
-            let carrier = match self.inspect_disk(&observed) {
-                Ok(carrier) => carrier,
-                Err(_) => {
-                    if may_be_purged {
-                        self.inventory_incomplete = true;
-                    }
-                    self.conflict(&relative, ConflictReason::InvalidCarrier, None)?;
-                    continue;
-                }
-            };
+            let carrier = self.inspect_disk(&observed).ok();
             // A pending publication or handoff can block this destination
             // while the file still claims a missing source after restart.
+            // Even an incomplete save can prove a physical rename. Protect
+            // that source from inferred Trash until a valid carrier arrives.
             let source = if binding.is_none() {
-                self.move_source(&relative, &observed.stamp, &carrier, &pairs)
+                self.move_source(&relative, &observed.stamp, carrier.as_ref(), &pairs)
                     .await?
             } else {
                 None
             };
             if let Some(source) = &source {
-                self.claim_move(source, &relative);
+                let claims = self.claim_move(source, &relative);
+                // The header can disappear during a later editor save. Retain
+                // only the pair that also matches the bound physical file.
+                if source.file.identity == file_identity(&observed.stamp.identity)
+                    && paired_source(&relative, &pairs).as_ref() == Some(&claims.previous)
+                {
+                    claims.paired = Some(PendingMove {
+                        note: source.note.clone(),
+                        source: claims.previous.clone(),
+                        target: relative.clone(),
+                        identity: source.file.identity,
+                    });
+                }
             }
+            let Some(carrier) = carrier else {
+                if may_be_purged {
+                    self.inventory_incomplete = true;
+                }
+                self.conflict(&relative, ConflictReason::InvalidCarrier, None)?;
+                continue;
+            };
             if let Some(note) = &carrier.asserted_id {
                 if let Some(found) = index.get(&Witness::Note(note)) {
                     claims.include(*found);
@@ -556,7 +620,7 @@ impl Worker<'_> {
                 self.write_batch(std::mem::take(&mut batch)).await?;
                 batch_bytes = 0;
             }
-            if let Some(write) = self.prepare_candidate(candidate, &pairs).await? {
+            if let Some(write) = self.prepare_candidate(candidate).await? {
                 let size = write.byte_size();
                 if batch.len() >= usize::from(PAGE)
                     || (batch_bytes + size > MAX_BATCH_BYTES && !batch.is_empty())
@@ -666,10 +730,10 @@ impl Worker<'_> {
         &mut self,
         relative: &Path,
         stamp: &FileStamp,
-        carrier: &NoteCarrier,
+        carrier: Option<&NoteCarrier>,
         renames: &RenameIndex,
     ) -> Result<Option<VaultObservation>, VaultError> {
-        let proposed = if let Some(note) = &carrier.asserted_id {
+        let proposed = if let Some(note) = carrier.and_then(|c| c.asserted_id.as_ref()) {
             self.store
                 .vault_observation_for(&self.config.context, &self.binding, note)
                 .await?
@@ -697,14 +761,13 @@ impl Worker<'_> {
             .read_vault_note(&self.config.context, &old.note)
             .await?;
         Ok(current
-            .filter(|current| current.class == carrier.class)
+            .filter(|current| carrier.is_none_or(|c| current.class == c.class))
             .map(|_| old))
     }
 
     async fn prepare_candidate(
         &mut self,
         candidate: Candidate,
-        renames: &RenameIndex,
     ) -> Result<Option<Write>, VaultError> {
         let observed = match self.read_disk(&candidate.relative) {
             Ok(Some(observed)) => observed,
@@ -732,7 +795,6 @@ impl Worker<'_> {
                 old,
                 observed.stamp.clone(),
                 text,
-                renames,
             )
             .await?;
             Ok(None)
@@ -741,59 +803,18 @@ impl Worker<'_> {
         }
     }
 
-    // Keep rename evidence only for the same owner at the same source
-    // in the fresh inventory. move_source still checks the target inode.
-    pub(super) fn restore_room_renames(&mut self, renames: &mut Vec<(PathBuf, PathBuf)>) {
-        if self.deferred_disk.is_empty() {
-            return;
-        }
-        let fresh = std::mem::take(renames);
-        self.deferred_disk.retain(|note, (previous, paired)| {
-            let Ok(path) = vault_path(previous) else {
-                return false;
-            };
-            let Some(owner) = self.known.get(&path.key) else {
-                return false;
-            };
-            if owner.note != *note || owner.path.relative != path.relative {
-                return false;
-            }
-            if let Some(target) = paired {
-                renames.push((previous.clone(), target.clone()));
-            }
-            true
-        });
-        renames.extend(fresh);
-    }
-
     pub(super) async fn resume_disk_changes(
         &mut self,
         dirty: &mut Dirty,
     ) -> Result<(), VaultError> {
-        if self.deferred_disk.is_empty() {
-            return Ok(());
-        }
-        let fresh = std::mem::take(&mut dirty.renames);
         for note in self.deferred_disk.keys().cloned().collect::<Vec<_>>() {
             self.check_stop()?;
-            let released = !self.room_pinned(&note).await?;
-            let (previous, paired) = &self.deferred_disk[&note];
-            if released {
-                // Recheck the whole group of claims against the current files.
-                dirty.paths.insert(previous.clone());
-            }
-            // An ID-less move relied on a paired event. Preserve its evidence
-            // across the wait, still requiring a matching file identity.
-            if let Some(target) = paired
-                && !dirty.paths.is_empty()
+            if !self.room_pinned(&note).await?
+                && let Some(previous) = self.deferred_disk.remove(&note)
             {
-                dirty.renames.push((previous.clone(), target.clone()));
-            }
-            if released {
-                self.deferred_disk.remove(&note);
+                dirty.paths.insert(previous);
             }
         }
-        dirty.renames.extend(fresh);
         Ok(())
     }
 
@@ -828,7 +849,6 @@ impl Worker<'_> {
     async fn handle_room_rejection(
         &mut self,
         old: VaultObservation,
-        paired: Option<PathBuf>,
         error: PortError,
     ) -> Result<(), VaultError> {
         // Only a confirmed non-write may wait locally. An unknown outcome
@@ -839,7 +859,7 @@ impl Worker<'_> {
             && self.room_pinned(&old.note).await?
         {
             self.deferred_disk
-                .insert(old.note, (old.path.relative.into(), paired));
+                .insert(old.note, old.path.relative.into());
             return Ok(());
         }
         Err(error.into())
@@ -852,25 +872,15 @@ impl Worker<'_> {
         old: VaultObservation,
         stamp: FileStamp,
         source: &str,
-        renames: &RenameIndex,
     ) -> Result<(), VaultError> {
         if !self.old_name_left(&old, &relative)? || self.git_busy() {
             return self.conflict(&relative, ConflictReason::CanonicalDiverged, None);
         }
-        // A later save may remove the header even if this move carried an ID.
-        // Retain a pair only when it independently matches the bound inode.
-        let paired = || {
-            paired_source(&relative, renames).as_deref() == Some(Path::new(&old.path.relative))
-                && old.file.identity == file_identity(&stamp.identity)
-        };
         // A store without a registered room owner can still hold a
         // durable lease. Avoid moving the note underneath that room.
         if self.config.live_collaboration.is_none() && self.room_pinned(&old.note).await? {
-            let paired = paired();
-            self.deferred_disk.insert(
-                old.note,
-                (old.path.relative.into(), paired.then_some(relative)),
-            );
+            self.deferred_disk
+                .insert(old.note, old.path.relative.into());
             return Ok(());
         }
         if path.key == old.path.key {
@@ -952,11 +962,7 @@ impl Worker<'_> {
             Err(PortError::Domain(_)) => {
                 self.conflict(&relative, ConflictReason::CanonicalDiverged, None)
             }
-            Err(error) => {
-                let paired = paired();
-                self.handle_room_rejection(old, paired.then_some(relative), error)
-                    .await
-            }
+            Err(error) => self.handle_room_rejection(old, error).await,
         }
     }
 
@@ -1259,7 +1265,7 @@ impl Worker<'_> {
             Err(PortError::Domain(_)) => {
                 self.conflict(path, ConflictReason::CanonicalDiverged, None)
             }
-            Err(error) => self.handle_room_rejection(old, None, error).await,
+            Err(error) => self.handle_room_rejection(old, error).await,
         }
     }
 

@@ -266,9 +266,10 @@ An active collaboration room holds the published filename. The synchronizer
 checks the pin on startup. A blocked disk move or deletion waits for release
 without delaying other notes. For a file without an identity header, a
 sequence of paired rename events must lead back to the same file identity
-and the current database binding. When a folder's spelling changes on Linux,
-each confirmed file moves individually. The previous directory and unrelated
-files stay in place.
+and the current database binding. The private journal retains verified pairs
+across restarts while a room, a collision or a writer retry delays the move.
+When a folder's spelling changes on Linux, each confirmed file moves
+individually. The previous directory and unrelated files stay in place.
 
 An unreadable or nonportable Markdown name or folder makes the inventory
 incomplete. The worker continues syncing accessible files and waits for

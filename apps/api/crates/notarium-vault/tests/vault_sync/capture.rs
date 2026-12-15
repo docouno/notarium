@@ -401,6 +401,26 @@ async fn a_declined_conversion_stays_declined_but_a_lost_reply_is_recovered() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn restart_retires_the_source_of_a_confirmed_rename_once() {
+    replay_confirmed_publication(Install::Move).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_edit_after_the_first_publication_commit_is_not_blocked_by_its_intent() {
+    replay_confirmed_publication(Install::Create).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_edit_after_a_replacement_commit_also_retires_the_displaced_file() {
+    replay_confirmed_publication(Install::Replace).await;
+}
+
+enum Install {
+    Create,
+    Move,
+    Replace,
+}
+
+async fn replay_confirmed_publication(kind: Install) {
     use notarium_vault::filesystem::Withdrawal;
 
     let fixture = Fixture::open().await;
@@ -446,8 +466,14 @@ async fn restart_retires_the_source_of_a_confirmed_rename_once() {
         (false, true, false),
         (true, false, true),
     ] {
-        fs::write(fixture.root.join(source), &installed.bytes).unwrap();
-        let original = vault.read(source, 8192).unwrap().unwrap().stamp;
+        let original = if matches!(kind, Install::Move) {
+            fs::write(fixture.root.join(source), &installed.bytes).unwrap();
+            Some(vault.read(source, 8192).unwrap().unwrap().stamp)
+        } else if edited {
+            None
+        } else {
+            continue;
+        };
         let record = |id, path: &Path, action| {
             serde_json::to_vec(&serde_json::json!({
                 "scope": binding.scope,
@@ -458,19 +484,29 @@ async fn restart_retires_the_source_of_a_confirmed_rename_once() {
             }))
             .unwrap()
         };
+        let stage_slot = VaultDir::operation_slot(target, &publish.to_hex()).unwrap();
+        let expected = if matches!(kind, Install::Replace) {
+            Some(
+                vault
+                    .stage(target, &stage_slot, b"# Prior version")
+                    .unwrap(),
+            )
+        } else {
+            None
+        };
         if parent_pending {
             let action = serde_json::json!({"Publish": {
                 "desired": { "note": note, "revision": observed.revision,
                     "carrier_digest": observed.carrier_digest, "disk_digest": installed.stamp.digest },
-                "purpose": "Note", "expected": null, "staged": installed.stamp,
-                "retire": [source, original], "abandoned": false,
+                "purpose": "Note", "expected": expected, "staged": installed.stamp,
+                "retire": original.as_ref().map(|stamp| (source, stamp)), "abandoned": false,
             }});
             fs::write(&parent, record(publish, target, action)).unwrap();
         }
         let action = serde_json::json!({"Withdraw": {"expected": original}});
         if edited {
-            // The SQL stamp is durable, but a user saved the destination
-            // before the source withdrawal was even planned.
+            // A user saved the destination after the SQL stamp committed
+            // but before publication cleanup began.
             let text = fs::read_to_string(fixture.root.join(target)).unwrap();
             fs::write(
                 fixture.root.join(target),
@@ -482,7 +518,9 @@ async fn restart_retires_the_source_of_a_confirmed_rename_once() {
         }
         if moved {
             assert!(matches!(
-                vault.withdraw(source, &slot, &original).unwrap(),
+                vault
+                    .withdraw(source, &slot, original.as_ref().unwrap())
+                    .unwrap(),
                 Withdrawal::Captured(_)
             ));
         }
@@ -503,6 +541,7 @@ async fn restart_retires_the_source_of_a_confirmed_rename_once() {
             assert_eq!(recovered.cursor, state.cursor);
         }
         assert!(!parent.exists() && !child.exists());
+        assert!(!fixture.root.join(&stage_slot).exists());
         assert!(!fixture.root.join(source).exists() && !fixture.root.join(&slot).exists());
         if !edited {
             assert_eq!(

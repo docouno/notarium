@@ -11,7 +11,7 @@ use notarium_core::{
 use super::{ConversionPublication, VaultError, Worker};
 use crate::{
     carrier::{self, NoteCarrier},
-    filesystem::{CaptureCleanup, CapturedFile, FileStamp, path_error},
+    filesystem::{CaptureCleanup, CapturedFile, FileStamp, VaultDir, path_error},
     journal::{
         Action, ArchivedCapture, ConflictReason, ConversionName, DesiredFile, Intent,
         PublishPurpose,
@@ -1003,11 +1003,10 @@ impl Worker<'_> {
                     self.finish_publication(intent, captured)?;
                 }
                 Ok(None) if action.purpose != PublishPurpose::ConflictCopy => {
-                    // Once SQL confirms a no-replace move, a later edit to
-                    // the destination belongs to the new binding. Finish the
-                    // old name before the inventory can treat it as a copy.
-                    if action.retire.is_some()
-                        && action.expected.is_none()
+                    // A later edit belongs to the installed binding. Use
+                    // the committed stamp to finish cleanup before inventory
+                    // without writing the destination a second time.
+                    if action.purpose == PublishPurpose::Note
                         && let Some(stage) = &action.staged
                         && let Some(installed) = self
                             .store
@@ -1021,7 +1020,27 @@ impl Worker<'_> {
                         && intent.target == Path::new(&installed.path.relative)
                         && same_file(&installed.file, stage)
                     {
-                        self.finish_publication(intent, None)?;
+                        let slot = publication::slot(&intent)?;
+                        let displaced = VaultDir::displaced_slot(&slot)?;
+                        match publication::recover_installation(
+                            self.vault,
+                            stage.clone(),
+                            action.expected.as_ref(),
+                            [&slot, &displaced],
+                        ) {
+                            Ok(Placement::Applied { captured, .. }) => {
+                                self.finish_publication(intent, captured)?;
+                            }
+                            Ok(Placement::Conflict(path)) => self.conflict(
+                                &intent.target,
+                                ConflictReason::ChangedWhilePublishing,
+                                path,
+                            )?,
+                            Err(error) if path_error(&error) => {
+                                self.conflict(&intent.target, ConflictReason::UnsafePath, None)?;
+                            }
+                            Err(error) => return Err(error.into()),
+                        }
                         continue;
                     }
                     // The seed checks same-revision destinations in materialize

@@ -187,20 +187,10 @@ async fn open_session(fixture: &Fixture, note: &NoteId) -> CloseCollabSession {
 }
 
 #[cfg(target_os = "linux")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn full_inventory_keeps_a_rename_already_queued_while_waiting_for_git() {
-    let fixture = Fixture::open().await;
-    let note = fixture.create("source", 101).await;
-    let source = fixture.root.join("source.md");
-    let target = fixture.root.join("target.md");
+async fn hold_git_lock(fixture: &Fixture, status: &mut watch::Receiver<VaultStatus>) -> PathBuf {
     let git = fixture.root.join(".git");
     fs::create_dir(&git).unwrap();
     let lock = git.join("index.lock");
-    let worker = fixture.start();
-    let mut status = worker.status();
-    let before = ready(&mut status, |_| disk_id(&source) == Some(note.clone())).await;
-    let close = open_session(&fixture, &note).await;
-
     fs::write(&lock, "").unwrap();
     tokio::time::timeout(
         Duration::from_secs(10),
@@ -209,6 +199,51 @@ async fn full_inventory_keeps_a_rename_already_queued_while_waiting_for_git() {
     .await
     .unwrap()
     .unwrap();
+    lock
+}
+
+#[cfg(target_os = "linux")]
+async fn assert_target_owner(fixture: &Fixture, note: &NoteId) {
+    let ctx = context(&fixture.scope);
+    let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
+    let observation = fixture
+        .store
+        .vault_observation_for(&ctx, &binding, note)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(observation.path.relative, "target.md");
+    assert_eq!(
+        disk_id(&fixture.root.join("target.md")).as_ref(),
+        Some(note)
+    );
+    assert!(!fixture.root.join("source.md").exists());
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn full_inventory_keeps_a_rename_already_queued_while_waiting_for_git() {
+    pinned_queued_move(false).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pinned_headerless_move_survives_worker_restart() {
+    pinned_queued_move(true).await;
+}
+
+#[cfg(target_os = "linux")]
+async fn pinned_queued_move(restart: bool) {
+    let fixture = Fixture::open().await;
+    let note = fixture.create("source", 101).await;
+    let source = fixture.root.join("source.md");
+    let target = fixture.root.join("target.md");
+    let worker = fixture.start();
+    let mut status = worker.status();
+    let before = ready(&mut status, |_| disk_id(&source) == Some(note.clone())).await;
+    let close = open_session(&fixture, &note).await;
+
+    let lock = hold_git_lock(&fixture, &mut status).await;
     fs::rename(&source, &target).unwrap();
     fs::write(&target, "# Start\n\nInitial words.\n").unwrap();
     // Let the worker drain the watcher window into its Git backlog.
@@ -224,14 +259,70 @@ async fn full_inventory_keeps_a_rename_already_queued_while_waiting_for_git() {
     .await;
     assert!(held.conflicts.is_empty(), "{held:?}");
     assert_eq!(disk_id(&target), None);
+    let worker = if restart {
+        worker.shutdown().await.unwrap();
+        let reopened = fixture.start();
+        status = reopened.status();
+        let pinned = ready(&mut status, |_| true).await;
+        assert_eq!(pinned.cursor, held.cursor);
+        assert!(pinned.conflicts.is_empty(), "{pinned:?}");
+        assert_eq!(disk_id(&target), None);
+        reopened
+    } else {
+        worker
+    };
     fixture
         .store
         .close_collab_session(&context(&fixture.scope).budget, close)
         .await
         .unwrap();
-    ready(&mut status, |_| disk_id(&target).is_some()).await;
-    assert_eq!(disk_id(&target), Some(note));
-    assert!(!source.exists());
+    let settled = ready(&mut status, |_| disk_id(&target).is_some()).await;
+    assert!(settled.conflicts.is_empty(), "{settled:?}");
+    assert_target_owner(&fixture, &note).await;
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn paired_headerless_move_survives_a_competing_copy() {
+    use notarium_vault::ConflictReason;
+
+    let fixture = Fixture::open().await;
+    let note = fixture.create("source", 101).await;
+    let source = fixture.root.join("source.md");
+    let target = fixture.root.join("target.md");
+    let copy = fixture.root.join("copy.md");
+    let worker = fixture.start();
+    let mut status = worker.status();
+    let before = ready(&mut status, |_| disk_id(&source) == Some(note.clone())).await;
+
+    let lock = hold_git_lock(&fixture, &mut status).await;
+    fs::copy(&source, &copy).unwrap();
+    fs::rename(&source, &target).unwrap();
+    fs::write(&target, "# Start\n\nInitial words.\n").unwrap();
+    for _ in 0..3 {
+        status.changed().await.unwrap();
+    }
+    fs::remove_file(lock).unwrap();
+    let disputed = ready(&mut status, |state| {
+        ["copy.md", "target.md"].iter().all(|path| {
+            state
+                .conflicts
+                .iter()
+                .any(|issue| issue.path == *path && issue.reason == ConflictReason::NameCollision)
+        })
+    })
+    .await;
+    assert_eq!(disputed.cursor, before.cursor);
+    assert_eq!(disk_id(&target), None);
+    assert_eq!(disk_id(&copy).as_ref(), Some(&note));
+
+    // The second watcher window contains only the removal of the other claimant.
+    fs::remove_file(copy).unwrap();
+    let settled = ready(&mut status, |state| state.cursor > disputed.cursor).await;
+    assert!(settled.conflicts.is_empty(), "{settled:?}");
+    assert_target_owner(&fixture, &note).await;
     worker.shutdown().await.unwrap();
     fixture.runtime.shutdown().await.unwrap();
 }

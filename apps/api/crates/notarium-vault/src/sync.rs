@@ -34,7 +34,7 @@ use crate::{
     filesystem::{EntryKind, ValidatedRoots, VaultDir},
     journal::{
         ArchivedCapture, ConflictReason, DiskConflict, Intent, Journal, MAX_ENTRY_BYTES,
-        random_digest, read_record, write_record,
+        PendingMove, random_digest, read_record, write_record,
     },
     materials::{MaterialError, ReservedMaterials},
     paths::{GIT_LOCK, file_identity},
@@ -269,7 +269,8 @@ struct Worker<'a> {
     prior_displacements: HashSet<crate::filesystem::FileIdentity>,
     conflicts: HashMap<String, DiskConflict>,
     deferred: HashSet<NoteId>,
-    deferred_disk: HashMap<NoteId, (PathBuf, Option<PathBuf>)>,
+    deferred_disk: HashMap<NoteId, PathBuf>,
+    pending_moves: HashMap<NoteId, PendingMove>,
     conversion_paths: HashSet<NoteId>,
     attempted_handoffs: HashMap<NoteId, SpaceSeq>,
     work: VaultWork,
@@ -320,6 +321,11 @@ impl<'a> Worker<'a> {
         let reserved = ReservedMaterials::open(roots.private_dir(), &binding)?;
         let known = HashMap::new();
         let pending = journal.intents()?;
+        let pending_moves = journal
+            .pending_moves()?
+            .into_iter()
+            .map(|record| (record.note.clone(), record))
+            .collect();
         let prior_displacements = journal.prior_displacements(roots.private_dir())?;
         let captures = journal
             .captures()?
@@ -352,6 +358,7 @@ impl<'a> Worker<'a> {
             // Startup always seeds canonical heads and rechecks live room pins.
             deferred: HashSet::new(),
             deferred_disk: HashMap::new(),
+            pending_moves,
             conversion_paths: HashSet::new(),
             attempted_handoffs: HashMap::new(),
             work: VaultWork::default(),
@@ -568,8 +575,7 @@ impl<'a> Worker<'a> {
             return Ok(false);
         }
         paths.extend(self.expand(std::mem::take(&mut dirty.paths)).await?);
-        let mut renames = std::mem::take(dirty).renames;
-        self.restore_room_renames(&mut renames);
+        let renames = std::mem::take(dirty).renames;
         // A fresh inventory reconstructs the claimants from the disk and
         // the original bindings, which stay intact until a move commits.
         self.unresolved_moves.clear();
@@ -588,7 +594,6 @@ impl<'a> Worker<'a> {
         }
         self.include_move_claims(&mut tail.paths);
         self.add_previous_paths(&mut tail.paths, None).await?;
-        self.restore_room_renames(&mut tail.renames);
         let tail_paths = self.expand(tail.paths).await?;
         self.reconcile_disk(tail_paths, tail.renames, &handoffs, true)
             .await?;
@@ -596,13 +601,12 @@ impl<'a> Worker<'a> {
             return Ok(false);
         }
         self.resume_deferred().await?;
-        let mut unsettled = self.watcher.take();
+        let unsettled = self.watcher.take();
         if self.watcher.loss() != loss || self.git_busy() || unsettled.rescan {
             *dirty = unsettled;
             return Ok(false);
         }
         if !unsettled.is_empty() {
-            self.restore_room_renames(&mut unsettled.renames);
             self.process_dirty(unsettled, &handoffs).await?;
             if self.watcher.loss() != loss || self.git_busy() {
                 return Ok(false);

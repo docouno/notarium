@@ -23,6 +23,16 @@ use crate::{
 
 pub(crate) const MAX_ENTRY_BYTES: u64 = 32 * 1024;
 
+/// A paired rename awaiting admission. The current binding, source absence
+/// and target file identity must all be checked again before moving the note.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub(crate) struct PendingMove {
+    pub note: NoteId,
+    pub source: PathBuf,
+    pub target: PathBuf,
+    pub identity: ContentDigest,
+}
+
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) enum PublishPurpose {
     Note,
@@ -248,6 +258,29 @@ impl Journal {
 
     pub fn clear_conversion_name(&self, note: &NoteId) -> io::Result<()> {
         self.remove(&entry_name(note.as_str(), "conversion-name"))
+    }
+
+    pub fn pending_moves(&self) -> io::Result<Vec<PendingMove>> {
+        read_records::<PendingMove>(&self.dir, "move", MAX_ENTRY_BYTES)?
+            .into_iter()
+            .map(|(name, record)| {
+                if name != entry_name(record.note.as_str(), "move") {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "vault move name mismatch",
+                    ));
+                }
+                Ok(record)
+            })
+            .collect()
+    }
+
+    pub fn save_move(&self, record: &PendingMove) -> io::Result<()> {
+        self.write(&entry_name(record.note.as_str(), "move"), record)
+    }
+
+    pub fn clear_move(&self, note: &NoteId) -> io::Result<()> {
+        self.remove(&entry_name(note.as_str(), "move"))
     }
 
     pub fn save_mint(&self, prepared: &PendingMint) -> io::Result<()> {

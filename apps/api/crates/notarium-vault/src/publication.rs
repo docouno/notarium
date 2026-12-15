@@ -183,11 +183,25 @@ fn already_published(
     if !same(&current.stamp, staged) {
         return Ok(None);
     }
+    // A restart can see the new name before the namespace commit was
+    // flushed. Make the recovered name durable before recording its stamp.
+    vault.sync_parent(target)?;
+    recover_installation(vault, current.stamp, expected, capture_slots).map(Some)
+}
+
+/// Both a visible stage and its committed SQL observation prove the
+/// installation. Neither one proves what is now in the capture slots.
+pub(crate) fn recover_installation(
+    vault: &VaultDir,
+    stamp: FileStamp,
+    expected: Option<&FileStamp>,
+    capture_slots: [&Path; 2],
+) -> io::Result<Placement> {
     let mut captured = None;
     for path in capture_slots {
         if let Some(file) = vault.read(path, MAX_NOTE_BYTES)? {
             if captured.is_some() || !expected.is_some_and(|old| same(old, &file.stamp)) {
-                return Ok(Some(Placement::Conflict(Some(path.to_owned()))));
+                return Ok(Placement::Conflict(Some(path.to_owned())));
             }
             captured = Some(CapturedFile {
                 path: path.to_owned(),
@@ -195,7 +209,7 @@ fn already_published(
             });
         } else if let Some(recovered) = vault.recovered_capture(path)? {
             let Some(expected) = expected.filter(|_| captured.is_none()) else {
-                return Ok(Some(Placement::Conflict(Some(recovered))));
+                return Ok(Placement::Conflict(Some(recovered)));
             };
             captured = Some(CapturedFile {
                 path: path.to_owned(),
@@ -215,13 +229,7 @@ fn already_published(
             stamp: old.clone(),
         });
     }
-    // A restart can see the new name before the namespace commit was
-    // flushed. Make the recovered name durable before recording its stamp.
-    vault.sync_parent(target)?;
-    Ok(Some(Placement::Applied {
-        stamp: current.stamp,
-        captured,
-    }))
+    Ok(Placement::Applied { stamp, captured })
 }
 
 fn capture_if_changed(

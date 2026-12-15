@@ -190,6 +190,126 @@ async fn move_into_an_occupied_folder_name_is_a_local_recoverable_conflict() {
     fixture.runtime.shutdown().await.unwrap();
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lost_first_move_reply_preserves_the_next_headerless_rename() {
+    use std::sync::atomic::Ordering;
+
+    let fixture = Fixture::open().await;
+    let first = fixture.create("x", 35).await;
+    let second = fixture.create("y", 36).await;
+    let a = fixture.root.join("a.md");
+    let b = fixture.root.join("b.md");
+    let lock = fixture.root.join(".git/index.lock");
+    fs::create_dir(fixture.root.join(".git")).unwrap();
+    let worker = fixture.start();
+    let mut status = worker.status();
+    let before = ready(&mut status, |_| true).await;
+
+    fs::write(&lock, "").unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        status.wait_for(|state| state.phase == SyncPhase::WaitingForGit),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    // Both pairs enter the same backlog. The worker processes a.md first.
+    fs::rename(fixture.root.join("x.md"), &a).unwrap();
+    fs::rename(fixture.root.join("y.md"), &b).unwrap();
+    fs::write(&b, "# Start\n\nInitial words.\n").unwrap();
+    for _ in 0..3 {
+        status.changed().await.unwrap();
+    }
+    fixture
+        .store
+        .writer_faults()
+        .unwrap()
+        .drop_commit_response_once
+        .store(true, Ordering::SeqCst);
+    fs::remove_file(lock).unwrap();
+
+    let settled = ready(&mut status, |state| {
+        state.work.enumerated_directories > before.work.enumerated_directories
+            && disk_id(&b).is_some()
+    })
+    .await;
+    assert!(settled.conflicts.is_empty(), "{settled:?}");
+    assert_eq!(disk_id(&a), Some(first.clone()));
+    assert_eq!(disk_id(&b), Some(second.clone()));
+    assert_binding(&fixture, &first, "a.md").await;
+    assert_binding(&fixture, &second, "b.md").await;
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn headerless_move_waits_for_a_valid_save_across_restart() {
+    let fixture = Fixture::open().await;
+    let note = fixture.create("source", 39).await;
+    let target = fixture.root.join("edited.md");
+    let worker = fixture.start();
+    let mut status = worker.status();
+    let before = ready(&mut status, |_| true).await;
+    fs::rename(fixture.root.join("source.md"), &target).unwrap();
+    fs::write(&target, [0xff, 0xfe]).unwrap();
+    let blocked = ready(&mut status, |state| {
+        conflict_at(state, "edited.md", ConflictReason::InvalidCarrier)
+    })
+    .await;
+    assert_eq!(blocked.cursor, before.cursor);
+    worker.shutdown().await.unwrap();
+
+    let worker = fixture.start();
+    let mut status = worker.status();
+    let restarted = ready(&mut status, |_| true).await;
+    assert_eq!(restarted.cursor, before.cursor);
+    assert_binding(&fixture, &note, "source.md").await;
+    fs::write(&target, "# Edited\n").unwrap();
+    let settled = ready(&mut status, |_| disk_id(&target).is_some()).await;
+    assert!(settled.conflicts.is_empty(), "{settled:?}");
+    assert_eq!(disk_id(&target), Some(note.clone()));
+    assert_binding(&fixture, &note, "edited.md").await;
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn headerless_move_keeps_its_identity_through_a_folder_name_collision() {
+    let fixture = Fixture::open().await;
+    let note = fixture.create("source", 37).await;
+    let sibling = fixture.create("taken", 38).await;
+    fs::create_dir(fixture.root.join("taken")).unwrap();
+    let blocked = fixture.root.join("taken/source.md");
+    let free = fixture.root.join("free.md");
+    let worker = fixture.start();
+    let mut status = worker.status();
+    ready(&mut status, |_| true).await;
+
+    fs::rename(fixture.root.join("source.md"), &blocked).unwrap();
+    fs::write(&blocked, "# Start\n\nInitial words.\n").unwrap();
+    let collision = ready(&mut status, |state| {
+        conflict_at(state, "taken/source.md", ConflictReason::NameCollision)
+    })
+    .await;
+    assert_eq!(disk_id(&blocked), None);
+    assert_binding(&fixture, &note, "source.md").await;
+
+    fs::rename(blocked, &free).unwrap();
+    let settled = ready(&mut status, |state| {
+        state.cursor > collision.cursor && disk_id(&free).is_some()
+    })
+    .await;
+    assert!(settled.conflicts.is_empty(), "{settled:?}");
+    assert_eq!(disk_id(&free), Some(note.clone()));
+    assert_binding(&fixture, &note, "free.md").await;
+    assert_binding(&fixture, &sibling, "taken.md").await;
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unpatchable_imports_do_not_create_bindings_or_block_other_notes() {
     let fixture = Fixture::open().await;
