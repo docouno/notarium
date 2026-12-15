@@ -31,13 +31,13 @@ use tokio::{
 };
 
 use crate::{
-    filesystem::{EntryKind, ValidatedRoots, VaultDir, random_digest},
+    filesystem::{GitBusy, ValidatedRoots, VaultDir, random_digest},
     journal::{
         ArchivedCapture, ConflictReason, DiskConflict, Intent, Journal, MAX_ENTRY_BYTES,
         PendingMove, read_record, write_record,
     },
     materials::{MaterialError, ReservedMaterials},
-    paths::{GIT_LOCK, file_identity, vault_path},
+    paths::{file_identity, vault_path},
     watch::{Coverage, Dirty, VaultWatch},
 };
 
@@ -503,9 +503,7 @@ impl<'a> Worker<'a> {
     }
 
     fn git_busy(&self) -> bool {
-        self.vault
-            .entry_kind(Path::new(GIT_LOCK))
-            .is_ok_and(|kind| kind == Some(EntryKind::File))
+        self.vault.check_git().is_err()
     }
 
     async fn run(&mut self, mut controls: mpsc::Receiver<Control>) -> Result<(), VaultError> {
@@ -518,6 +516,14 @@ impl<'a> Worker<'a> {
             self.roots.verify_current()?;
             match self.sync_step(&mut dirty, reconcile).await {
                 Ok(again) => reconcile = again,
+                Err(
+                    VaultError::Filesystem(error) | VaultError::Materials(MaterialError::Io(error)),
+                ) if error.get_ref().is_some_and(|cause| cause.is::<GitBusy>()) => {
+                    // A checkout started during this pass. Replay the durable
+                    // intent and rebuild the interrupted cut after it ends.
+                    reconcile = true;
+                    self.report(SyncPhase::WaitingForGit);
+                }
                 Err(
                     VaultError::Canonical(error)
                     | VaultError::Materials(MaterialError::Canonical(error)),

@@ -39,6 +39,10 @@ pub(crate) fn create_owner_only_test_vault(parent: &Path, name: &OsStr) -> io::R
 
 pub type FsError = io::Error;
 
+#[derive(Debug, thiserror::Error)]
+#[error("Git is updating the vault")]
+pub(crate) struct GitBusy;
+
 /// A problem with one vault name can be reported without detaching the root.
 /// Callers validate the private root and its journal separately.
 pub(crate) fn path_error(error: &io::Error) -> bool {
@@ -150,6 +154,18 @@ pub struct VaultDir {
 }
 
 impl VaultDir {
+    // A pin or a storage read may have yielded since the worker checked the
+    // index. Recheck at the namespace operation for notes and reserved files.
+    pub(crate) fn check_git(&self) -> io::Result<()> {
+        if matches!(
+            self.entry_kind(Path::new(crate::paths::GIT_LOCK)),
+            Ok(Some(EntryKind::File))
+        ) {
+            return Err(io::Error::other(GitBusy));
+        }
+        Ok(())
+    }
+
     fn new(path: PathBuf, dir: Dir, recovery: recovery::RecoveryRoot) -> io::Result<Self> {
         let identity = platform::directory_identity(&dir)?;
         Ok(Self {
@@ -439,6 +455,7 @@ impl VaultDir {
                 }
                 self.check_new_name(&parent, target, mode)?;
                 before_namespace_change();
+                self.check_git()?;
                 match platform::rename_no_replace(&parent, stage_name, target_name) {
                     Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                         return Ok(Publication::Conflict);
@@ -457,6 +474,7 @@ impl VaultDir {
                 before_namespace_change();
                 let displaced = Self::displaced_slot(slot)?;
                 let displaced_name = displaced.file_name().expect("validated slot");
+                self.check_git()?;
                 let captured = platform::replace_existing(
                     &parent,
                     stage_name,
@@ -530,6 +548,7 @@ impl VaultDir {
             return Ok(Withdrawal::Conflict);
         }
         before_namespace_change();
+        self.check_git()?;
         platform::rename_no_replace(&parent, target_name, slot_name)?;
         sync_dir(&parent)?;
         let Some(stamp) = read_matching_stamp(&parent, slot_name, expected)? else {

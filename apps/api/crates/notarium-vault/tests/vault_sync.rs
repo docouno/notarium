@@ -3004,6 +3004,108 @@ async fn an_unresolved_withdrawal_keeps_its_purge_handoff() {
 
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn returning_the_missing_capture_releases_purge_and_resumes_independent_trash() {
+    use notarium_core::{
+        ports::{ChangeKind, ChangeRead, ChangeReadResult, EntityId, PageLimit},
+        receipt::ChangeCursor,
+    };
+
+    let fixture = Fixture::open().await;
+    let old = fixture.create("purged", 135).await;
+    let other = fixture.create("other", 136).await;
+    let target = Path::new("purged.md");
+    let other_path = fixture.root.join("other.md");
+    let worker = fixture.start();
+    ready(&mut worker.status(), |_| {
+        disk_id(&fixture.root.join(target)).as_ref() == Some(&old)
+            && disk_id(&other_path).as_ref() == Some(&other)
+    })
+    .await;
+    worker.shutdown().await.unwrap();
+
+    let ctx = context(&fixture.scope);
+    fixture
+        .store
+        .delete_note(
+            ctx.clone(),
+            Mutation {
+                identity: identity(&fixture.scope, 137),
+                preconditions: Preconditions::default(),
+                input: DeleteNote {
+                    note: old,
+                    disposition: DeleteDisposition::Purge,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let (record, slot, _) = capture_cases::capture_withdrawal(&fixture, target).await;
+    let capture = fixture.root.join(slot);
+    let saved = fixture.root.join(".saved");
+    fs::rename(&capture, &saved).unwrap();
+    let worker = fixture.start();
+    let mut status = worker.status();
+    let blocked = ready(&mut status, |_| true).await;
+    assert!(blocked.conflicts.iter().any(|issue| {
+        issue.path == "purged.md"
+            && issue.reason == notarium_vault::ConflictReason::CaptureUnverified
+            && issue.preserved_path.is_none()
+    }));
+    let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
+    let pending = fixture.store.vault_handoffs(&ctx, &binding).await.unwrap();
+    assert_eq!(pending.len(), 1);
+    assert!(record.with_extension("capture").exists());
+    wait_for_quiet(&mut status).await;
+
+    // Both names are hidden. The same inode returning to its journaled
+    // slot must wake recovery without a visible edit or a manual scan.
+    fs::rename(&saved, &capture).unwrap();
+    let recovered = tokio::time::timeout(
+        Duration::from_secs(8),
+        ready(&mut status, |state| state.conflicts.is_empty()),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("the returned capture was missed: {:?}", status.borrow()));
+    assert_eq!(recovered.cursor, blocked.cursor);
+    assert!(!record.with_extension("capture").exists() && !capture.exists());
+    assert!(
+        fixture
+            .store
+            .vault_handoffs(&ctx, &binding)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    fs::remove_file(other_path).unwrap();
+    let settled = tokio::time::timeout(
+        Duration::from_secs(8),
+        ready(&mut status, |state| state.cursor > recovered.cursor),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("independent Trash was blocked: {:?}", status.borrow()));
+    assert_eq!(settled.cursor.get(), recovered.cursor.get() + 1);
+    assert!(settled.conflicts.is_empty(), "{settled:?}");
+    let log = ChangeRead::Log {
+        after: ChangeCursor {
+            scope: fixture.scope.clone(),
+            after: recovered.cursor,
+        },
+        through: settled.cursor,
+        limit: PageLimit::new(1).unwrap(),
+    };
+    let ChangeReadResult::Log(page) = fixture.store.read_changes(ctx, log).await.unwrap() else {
+        panic!("expected the Trash event");
+    };
+    assert_eq!(page.changes.len(), 1);
+    assert_eq!(page.changes[0].kind, ChangeKind::Trash);
+    assert_eq!(page.changes[0].entity, EntityId::Note(other));
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_name_collision_does_not_hide_an_unclaimed_purge_inode() {
     let fixture = Fixture::open().await;
     let old = fixture.create("purged", 131).await;

@@ -14,6 +14,98 @@ enum RebindCase {
     ReturningOwner,
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rebind_preserves_a_conversion_withdrawal_before_capture_archival() {
+    let mut fixture = Fixture::open().await;
+    let old = fixture.create("inbox", 41).await;
+    let worker = fixture.start();
+    ready(&mut worker.status(), |_| true).await;
+    worker.shutdown().await.unwrap();
+
+    // The new copy was installed before SQL confirmed the move. Conversion
+    // takes over the old name and schedules withdrawal of the installed copy.
+    let ctx = context(&fixture.scope);
+    let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
+    let after = fixture.root.join("after.md");
+    fixture.rename(&old, "after", 43).await;
+    fs::copy(fixture.root.join("inbox.md"), &after).unwrap();
+    let expected = fixture
+        .roots
+        .vault()
+        .unwrap()
+        .read(Path::new("after.md"), 8192)
+        .unwrap()
+        .unwrap()
+        .stamp;
+    let request = local_conversion_request(&fixture, &old).await;
+    let successor = request.input.new_note.clone();
+    let committed = fixture
+        .store
+        .mint_and_purge(ctx.clone(), request)
+        .await
+        .unwrap();
+    let operation = ContentDigest::from_bytes([105; 32]);
+    let record = fixture
+        .roots
+        .data_root()
+        .root()
+        .join(format!("vault-notes-{}", binding.scope.space_id))
+        .join(binding.generation.to_hex())
+        .join(format!("{}.intent", operation.to_hex()));
+    fs::write(&record, serde_json::to_vec(&serde_json::json!({
+        "scope": binding.scope, "generation": binding.generation, "id": operation,
+        "target": "after.md", "action": { "Withdraw": { "expected": expected, "successor": successor } },
+    })).unwrap()).unwrap();
+
+    // Crash before a capture record exists. An open editor saved new bytes
+    // on that same inode without its header and moved it to another name.
+    let draft = fixture.root.join("draft.md");
+    fs::write(&after, "# Saved from an old window\n").unwrap();
+    fs::rename(&after, &draft).unwrap();
+    let cutoff = committed.receipt.seq();
+    fixture.scope.incarnation = HistoryIncarnation::from_bytes([91; 16]);
+    fixture
+        .store
+        .restore_cursors(
+            MaintenanceContext {
+                authority: ServiceAuthority::admit(ServicePurpose::Restore),
+                budget: ctx.budget,
+            },
+            vec![ChangeCursor {
+                scope: fixture.scope.clone(),
+                after: cutoff,
+            }],
+        )
+        .await
+        .unwrap();
+    let worker = VaultSupervisor::start(
+        fixture.roots.clone(),
+        fixture.store.clone(),
+        VaultConfig {
+            context: context(&fixture.scope),
+            owned_abilities: vec![],
+            live_collaboration: None,
+            replace_binding: true,
+        },
+    )
+    .unwrap();
+    let state = ready(&mut worker.status(), |_| true).await;
+    assert!(
+        state.conflicts.iter().any(|issue| issue.path == "draft.md"
+            && issue.reason == ConflictReason::ClaimedPurgedIdentity),
+        "{state:?}"
+    );
+    assert_eq!(state.cursor, cutoff);
+    assert_eq!(
+        fs::read_to_string(draft).unwrap(),
+        "# Saved from an old window\n"
+    );
+    assert!(record.exists());
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn restored_vault_accepts_edits_to_a_fresh_publication_at_the_old_path() {
     for offline in [false, true] {

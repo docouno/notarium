@@ -103,6 +103,21 @@ pub(crate) struct Intent {
     pub action: Action,
 }
 
+impl Intent {
+    pub(crate) fn conversion_source(&self) -> Option<&FileStamp> {
+        match &self.action {
+            Action::Publish(action) if action.purpose == PublishPurpose::Conversion => {
+                action.expected.as_ref()
+            }
+            Action::Withdraw {
+                expected,
+                successor: Some(_),
+            } => Some(expected),
+            _ => None,
+        }
+    }
+}
+
 // Persist only the fingerprints needed to repeat or diagnose publication.
 // Never serialize a Markdown body or any ciphertext into this journal.
 pub(crate) struct Journal {
@@ -161,10 +176,7 @@ impl Journal {
                 }
             }
             for (_, intent) in read_records::<Intent>(&dir, "intent", MAX_ENTRY_BYTES)? {
-                if let Action::Publish(action) = intent.action
-                    && action.purpose == PublishPurpose::Conversion
-                    && let Some(source) = action.expected
-                {
+                if let Some(source) = intent.conversion_source() {
                     identities.insert(source.identity);
                 }
             }

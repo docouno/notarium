@@ -9,12 +9,12 @@ use std::{
 
 use notify::{
     Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher,
-    event::{ModifyKind, RenameMode},
+    event::{CreateKind, ModifyKind, RemoveKind, RenameMode},
 };
 use tokio::{sync::Notify, time::Instant};
 
 use crate::{
-    filesystem::{path_error, validate_relative_path},
+    filesystem::{is_internal_name, path_error, validate_relative_path},
     paths::{GIT_LOCK, PathUse, path_use, watcher_use},
 };
 
@@ -108,7 +108,7 @@ impl Inbox {
             .collect::<Vec<_>>();
         let paths = relative
             .iter()
-            .filter(|path| !ignored(path))
+            .filter(|path| !ignored(path, event.kind))
             .collect::<Vec<_>>();
         if paths.is_empty() {
             return;
@@ -257,12 +257,34 @@ impl Window {
     }
 }
 
-/// Keep root invalidation and the Git coordination lock. Filter editor
-/// bookkeeping before it consumes a window or wakes status subscribers.
-fn ignored(path: &Path) -> bool {
-    !path.as_os_str().is_empty()
-        && path != Path::new(GIT_LOCK)
-        && watcher_use(path) == PathUse::Ignore
+fn ignored(path: &Path, event: EventKind) -> bool {
+    if path.as_os_str().is_empty() {
+        return false;
+    }
+    if path.starts_with(".git") {
+        return path != Path::new(GIT_LOCK);
+    }
+    match watcher_use(path) {
+        // A missing capture can return under its internal name.
+        PathUse::Ignore => !path.file_name().is_some_and(is_internal_name),
+        PathUse::Reserved => false,
+        PathUse::Notes
+            if path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("md")) =>
+        {
+            false
+        }
+        // An ordinary file can replace a directory, so keep namespace
+        // changes unless the name cannot have had any bound descendants.
+        PathUse::Notes => match event {
+            EventKind::Modify(ModifyKind::Data(_)) => true,
+            EventKind::Create(CreateKind::File) | EventKind::Remove(RemoveKind::File) => {
+                validate_relative_path(path).is_err()
+            }
+            _ => false,
+        },
+    }
 }
 
 pub(crate) struct VaultWatch {

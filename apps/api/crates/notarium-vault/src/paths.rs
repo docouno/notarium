@@ -34,10 +34,7 @@ pub(crate) fn watcher_key(path: &Path) -> PathBuf {
 /// a case-sensitive filesystem. Its removal needs to wake the worker.
 pub(crate) fn watcher_use(path: &Path) -> PathUse {
     let usage = path_use(path);
-    if usage == PathUse::Ignore
-        && !path.starts_with(".git")
-        && path_use(&watcher_key(path)) == PathUse::Reserved
-    {
+    if usage == PathUse::Ignore && path_use(&watcher_key(path)) == PathUse::Reserved {
         return PathUse::Reserved;
     }
     usage

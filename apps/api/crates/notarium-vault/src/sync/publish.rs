@@ -1197,9 +1197,9 @@ impl Worker<'_> {
                 .values()
                 .any(|capture| capture.expected.identity == stamp.identity)
             || self.pending.iter().any(|intent| {
-                matches!(&intent.action,
-                Action::Publish(action) if action.purpose == PublishPurpose::Conversion &&
-                    action.expected.as_ref().is_some_and(|old| old.identity == stamp.identity))
+                intent
+                    .conversion_source()
+                    .is_some_and(|old| old.identity == stamp.identity)
             })
         {
             self.conflict(path, ConflictReason::ClaimedPurgedIdentity, None)?;
@@ -1310,6 +1310,15 @@ impl Worker<'_> {
         target: &Path,
         successor: &NoteId,
     ) -> Result<ConversionPublication, VaultError> {
+        // An unconfirmed move can leave another installed plaintext copy.
+        // Keep the handoff until recovery has resolved that other name or
+        // transferred its cleanup to a withdrawal owned by this successor.
+        if self.pending.iter().any(|intent| {
+            intent.target != target && matches!(&intent.action, Action::Publish(action)
+                if action.purpose == PublishPurpose::Note && action.desired.note == handoff.old_note)
+        }) {
+            return Ok(ConversionPublication::Pending);
+        }
         let Some(current) = self
             .store
             .read_vault_note(&self.config.context, successor)

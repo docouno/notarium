@@ -499,6 +499,62 @@ impl LiveCollabInterceptor for PauseFirstPin {
 
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn canonical_rename_waits_for_git_when_checkout_starts_during_the_pin_check() {
+    let fixture = Fixture::open().await;
+    let note = fixture.create("source", 101).await;
+    let source = fixture.root.join("source.md");
+    let target = fixture.root.join("target.md");
+    let worker = fixture.start();
+    ready(&mut worker.status(), |_| {
+        disk_id(&source).as_ref() == Some(&note)
+    })
+    .await;
+    worker.shutdown().await.unwrap();
+
+    let through = fixture.rename(&note, "target", 102).await;
+    let git = fixture.root.join(".git");
+    fs::create_dir(&git).unwrap();
+    let lock = git.join("index.lock");
+    let pin = Arc::new(PauseFirstPin::default());
+    let worker = fixture.start_with_collaboration(Some(pin.clone()));
+    let mut status = worker.status();
+    // The seed has already read the renamed head and the old disk binding.
+    pin.wait().await;
+    fs::write(&lock, "").unwrap();
+    pin.resume_seed_after_events().await;
+    tokio::time::timeout(
+        Duration::from_secs(8),
+        status.wait_for(|state| state.phase == SyncPhase::WaitingForGit),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(disk_id(&source).as_ref(), Some(&note));
+    assert!(!target.exists());
+    let ctx = context(&fixture.scope);
+    let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
+    let held = fixture
+        .store
+        .vault_observation_for(&ctx, &binding, &note)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(held.path.relative, "source.md");
+
+    fs::remove_file(lock).unwrap();
+    let settled = ready(&mut status, |state| {
+        state.cursor >= through && target.exists() && !source.exists()
+    })
+    .await;
+    assert_eq!(settled.cursor, through);
+    assert!(settled.conflicts.is_empty(), "{settled:?}");
+    assert_target_owner(&fixture, &note).await;
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rename_cycle_resumes_after_a_room_opens_during_recheck() {
     rename_cycle_with_room(false).await;
 }

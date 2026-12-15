@@ -147,6 +147,7 @@ impl VaultDir {
     /// Capture the actual slot entry before inspecting or deleting it. A
     /// changed file or a still-open writer leaves the original inode intact.
     pub fn clean_capture(&self, slot: &Path, expected: &FileStamp) -> io::Result<CaptureCleanup> {
+        self.check_git()?;
         self.clean_capture_after_observation(slot, expected, || {})
     }
 

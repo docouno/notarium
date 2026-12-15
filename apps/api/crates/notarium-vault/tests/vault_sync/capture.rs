@@ -788,15 +788,22 @@ async fn conversion_before_the_sql_stamp_waits_for_the_moved_copy_writer() {
     replay_before_stamp(Install::Move, BeforeStamp::ConvertWithWriter).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn conversion_before_the_sql_stamp_waits_for_the_unreadable_moved_copy() {
+    replay_before_stamp(Install::Move, BeforeStamp::ConvertWithUnreadableCopy).await;
+}
+
 enum BeforeStamp {
     Trash,
     Convert,
     ConvertWithWriter,
+    ConvertWithUnreadableCopy,
 }
 
 async fn replay_before_stamp(kind: Install, change: BeforeStamp) {
     use notarium_core::ports::RenameNote;
     use notarium_core::ports::{ExternalObservation, ExternalObservationResult, ObservedContent};
+    use std::os::unix::fs::PermissionsExt;
 
     let fixture = Fixture::open().await;
     let ctx = context(&fixture.scope);
@@ -925,7 +932,7 @@ async fn replay_before_stamp(kind: Install, change: BeforeStamp) {
             .mint_and_purge(ctx.clone(), request.clone())
             .await
             .unwrap();
-        (successor, editor.map(|writer| (writer, request)))
+        (successor, Some(request))
     } else {
         fixture
             .store
@@ -945,13 +952,51 @@ async fn replay_before_stamp(kind: Install, change: BeforeStamp) {
         (fixture.create("inbox", 117).await, None)
     };
     let through = fixture.store.vault_head(&ctx).await.unwrap();
+    let moved = fixture.root.join(destination);
+    if matches!(change, BeforeStamp::ConvertWithUnreadableCopy) {
+        assert_eq!(fs::read(&moved).unwrap(), original.as_ref().unwrap().bytes);
+        fs::set_permissions(&moved, fs::Permissions::from_mode(0o000)).unwrap();
+        match fs::read(&moved) {
+            Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied),
+            Ok(_) => {
+                // Privileged runners may bypass the mode bits.
+                fs::set_permissions(&moved, fs::Permissions::from_mode(0o600)).unwrap();
+                fixture.runtime.shutdown().await.unwrap();
+                return;
+            }
+        }
+    }
     let mut worker = fixture.start();
     let mut status = worker.status();
     let state = tokio::time::timeout(Duration::from_secs(8), ready(&mut status, |_| true))
         .await
         .expect("recovery should settle with the successor in place");
     assert_eq!(state.cursor, through);
-    if let Some((writer, request)) = replay {
+    if matches!(change, BeforeStamp::ConvertWithUnreadableCopy) {
+        let request = replay.unwrap();
+        let pending = worker.mint_and_purge(request.clone()).await.unwrap();
+        assert_eq!(pending.committed.receipt.seq(), through);
+        assert_ne!(pending.publication, ConversionPublication::Complete);
+        wait_for_quiet(&mut status).await;
+        assert!(moved.exists());
+
+        // The permission change alone must resume cleanup before the next receipt replay.
+        fs::set_permissions(&moved, fs::Permissions::from_mode(0o600)).unwrap();
+        let settled = tokio::time::timeout(
+            Duration::from_secs(8),
+            ready(&mut status, |state| {
+                state.conflicts.is_empty()
+                    && !moved.exists()
+                    && disk_id(&fixture.root.join(target)).as_ref() == Some(&successor)
+            }),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("the moved copy was not retired: {:?}", status.borrow()));
+        assert_eq!(settled.cursor, through);
+        let complete = worker.mint_and_purge(request).await.unwrap();
+        assert_eq!(complete.committed.receipt.seq(), through);
+        assert_eq!(complete.publication, ConversionPublication::Complete);
+    } else if let (Some(writer), Some(request)) = (editor, replay) {
         let [issue] = state.conflicts.as_slice() else {
             panic!("expected only the original plaintext capture: {state:?}");
         };

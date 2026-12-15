@@ -59,6 +59,57 @@ async fn idle_worker_does_not_republish_unchanged_conflicts() {
     fixture.runtime.shutdown().await.unwrap();
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn saving_unrelated_assets_does_not_rescan_or_republish_conflicts() {
+    let fixture = Fixture::open().await;
+    let assets = fixture.root.join("assets");
+    fs::create_dir(&assets).unwrap();
+    // A new portable name could replace a directory. Only test an in-place save.
+    let canvas = assets.join("diagram.canvas");
+    fs::write(&canvas, "{}").unwrap();
+    let metadata = assets.join("aux.json");
+    for i in 0..300 {
+        fs::write(assets.join(format!("pending-{i}.md")), [0xff]).unwrap();
+    }
+
+    let worker = fixture.start();
+    let mut status = worker.status();
+    let initial = ready(&mut status, |_| true).await;
+    assert_eq!(initial.conflicts.len(), 300);
+    for (path, body) in [
+        (&metadata, "{}"),
+        (&metadata, r#"{"version":2}"#),
+        (&canvas, r#"{"nodes":[]}"#),
+    ] {
+        fs::write(path, body).unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(650), status.changed())
+                .await
+                .is_err(),
+            "unexpected status after writing {path:?} with {body}"
+        );
+    }
+
+    // The same directory must still deliver a real Markdown repair.
+    let repaired = assets.join("pending-0.md");
+    fs::write(&repaired, "# Repaired\n").unwrap();
+    let after = ready(&mut status, |state| {
+        state.cursor > initial.cursor
+            && state.conflicts.len() == 299
+            && disk_id(&repaired).is_some()
+    })
+    .await;
+    assert_eq!(
+        after.work.enumerated_directories,
+        initial.work.enumerated_directories
+    );
+    let imported = disk_id(&repaired).unwrap();
+    assert_binding(&fixture, &imported, "assets/pending-0.md").await;
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
 async fn assert_binding(fixture: &Fixture, id: &NoteId, path: &str) {
     let ctx = context(&fixture.scope);
     let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
