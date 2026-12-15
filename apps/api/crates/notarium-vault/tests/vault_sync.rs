@@ -434,6 +434,11 @@ async fn cold_folder_spelling_change_survives_a_simultaneous_file_rename() {
     offline_folder_rename("new.md").await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cold_folder_spelling_change_survives_a_move_to_a_subfolder() {
+    offline_folder_rename("sub/new.md").await;
+}
+
 async fn offline_folder_rename(filename: &str) {
     let fixture = Fixture::open().await;
     let old_folder = fixture.root.join("Folder");
@@ -459,6 +464,7 @@ async fn offline_folder_rename(filename: &str) {
     fs::rename(old_folder, &hop).unwrap();
     fs::rename(hop, &new_folder).unwrap();
     if filename != "note.md" {
+        fs::create_dir_all(new_folder.join(filename).parent().unwrap()).unwrap();
         fs::rename(new_folder.join("note.md"), new_folder.join(filename)).unwrap();
     }
     let worker = fixture.start();
@@ -470,8 +476,24 @@ async fn offline_folder_rename(filename: &str) {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(after.parent, before.parent);
-    assert_eq!(after.folders, ["folder"]);
+    if filename.contains('/') {
+        assert_eq!(after.folders, ["folder", "sub"]);
+        let parent = fixture
+            .store
+            .vault_folder_at(
+                &ctx,
+                &fixture.store.vault_binding(&ctx).await.unwrap().unwrap(),
+                None,
+                "folder",
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(parent.id, before.parent);
+    } else {
+        assert_eq!(after.parent, before.parent);
+        assert_eq!(after.folders, ["folder"]);
+    }
     assert_eq!(disk_id(&new_folder.join(filename)), Some(id));
     worker.shutdown().await.unwrap();
     fixture.runtime.shutdown().await.unwrap();

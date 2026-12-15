@@ -37,7 +37,7 @@ use crate::{
         PendingMove, random_digest, read_record, write_record,
     },
     materials::{MaterialError, ReservedMaterials},
-    paths::{GIT_LOCK, file_identity},
+    paths::{GIT_LOCK, file_identity, watcher_key},
     watch::{Dirty, VaultWatch},
 };
 
@@ -270,6 +270,7 @@ struct Worker<'a> {
     conflicts: HashMap<String, DiskConflict>,
     deferred: HashSet<NoteId>,
     waiting_for_path: HashMap<PathBuf, NoteId>,
+    purge_paths: HashSet<PathBuf>,
     deferred_disk: HashMap<NoteId, PathBuf>,
     pending_moves: HashMap<NoteId, PendingMove>,
     conversion_paths: HashSet<NoteId>,
@@ -359,6 +360,7 @@ impl<'a> Worker<'a> {
             // Startup always seeds canonical heads and rechecks live room pins.
             deferred: HashSet::new(),
             waiting_for_path: HashMap::new(),
+            purge_paths: HashSet::new(),
             deferred_disk: HashMap::new(),
             pending_moves,
             conversion_paths: HashSet::new(),
@@ -419,7 +421,9 @@ impl<'a> Worker<'a> {
     fn clear_conflict(&mut self, path: &Path) -> Result<(), VaultError> {
         // The feed may already have acknowledged the next owner while
         // the old one was still retiring. Re-read its current placement.
-        if let Some(note) = self.waiting_for_path.remove(path) {
+        if !self.waiting_for_path.is_empty()
+            && let Some(note) = self.waiting_for_path.remove(&watcher_key(path))
+        {
             self.deferred.insert(note);
         }
         if self
@@ -623,6 +627,7 @@ impl<'a> Worker<'a> {
         if self.inventory_incomplete {
             return Ok(true);
         }
+        let mut released = Vec::new();
         for handoff in handoffs
             .into_iter()
             .filter(|handoff| handoff.new_note.is_none())
@@ -634,6 +639,7 @@ impl<'a> Worker<'a> {
             if !self.watcher.quiet_since(loss) || self.git_busy() {
                 return Ok(false);
             }
+            let key = PathBuf::from(&handoff.observation.path.key);
             match self
                 .store
                 .complete_vault_purge(
@@ -644,7 +650,12 @@ impl<'a> Worker<'a> {
                 )
                 .await
             {
-                Ok(()) => {}
+                Ok(()) => {
+                    self.purge_paths.remove(&key);
+                    if let Some(note) = self.waiting_for_path.remove(&key) {
+                        released.push(note);
+                    }
+                }
                 Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
                     if diagnostic.reason == ValidationReason::CursorStale =>
                 {
@@ -652,6 +663,12 @@ impl<'a> Worker<'a> {
                 }
                 Err(error) => return Err(error.into()),
             }
+        }
+        // Publishing any successor creates watcher events. Finish the
+        // stable inventory cut for all purges before producing those events.
+        for note in released {
+            self.check_stop()?;
+            self.materialize(&note).await?;
         }
         Ok(true)
     }

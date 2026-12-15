@@ -931,22 +931,15 @@ impl Worker<'_> {
                 .insert(old.note, old.path.relative.into());
             return Ok(());
         }
-        // The same parent can change spelling even when the file itself
-        // gets a different slug in this watcher window.
-        if Path::new(&path.key).parent() == Path::new(&old.path.key).parent() {
-            match self
-                .reconcile_folder_spelling(Path::new(&old.path.relative), &relative)
-                .await
-            {
-                Ok(()) => {}
-                Err(VaultError::Canonical(PortError::Domain(_)) | VaultError::Domain(_)) => {
-                    return self.conflict(&relative, ConflictReason::NameCollision, None);
-                }
-                Err(VaultError::Filesystem(error)) if path_error(&error) => {
-                    return self.conflict(&relative, ConflictReason::UnsafePath, None);
-                }
-                Err(error) => return Err(error),
+        match self.reconcile_folder_spelling(&old.path, &path).await {
+            Ok(()) => {}
+            Err(VaultError::Canonical(PortError::Domain(_)) | VaultError::Domain(_)) => {
+                return self.conflict(&relative, ConflictReason::NameCollision, None);
             }
+            Err(VaultError::Filesystem(error)) if path_error(&error) => {
+                return self.conflict(&relative, ConflictReason::UnsafePath, None);
+            }
+            Err(error) => return Err(error),
         }
         let Some((parent, slug)) = self.destination(&relative).await? else {
             return Ok(());
@@ -1333,17 +1326,33 @@ impl Worker<'_> {
         Ok(matches!(entry, Ok(None)))
     }
 
-    async fn reconcile_folder_spelling(&self, old: &Path, new: &Path) -> Result<(), VaultError> {
-        let previous_parent = old.parent().unwrap_or(Path::new(""));
-        let new_parent = new.parent().unwrap_or(Path::new(""));
-        if previous_parent == new_parent {
+    async fn reconcile_folder_spelling(
+        &self,
+        old: &VaultPath,
+        new: &VaultPath,
+    ) -> Result<(), VaultError> {
+        // A shared ancestor can change spelling during a move to a different
+        // subfolder. Only compare directories up to the first divergent key.
+        let shared = old
+            .key
+            .split('/')
+            .zip(new.key.split('/'))
+            .take_while(|(a, b)| a == b)
+            .count();
+        let previous_parent = Path::new(&old.relative).parent().unwrap_or(Path::new(""));
+        let new_parent = Path::new(&new.relative).parent().unwrap_or(Path::new(""));
+        let common = previous_parent
+            .components()
+            .zip(new_parent.components())
+            .take(shared);
+        if common.clone().all(|(a, b)| a == b) {
             return Ok(());
         }
         let mut parent = None;
         let mut previous_prefix = PathBuf::new();
         let mut new_prefix = PathBuf::new();
         let invalid = || DomainError::validation(ValidationReason::InvalidPathComponent);
-        for (previous, new) in previous_parent.components().zip(new_parent.components()) {
+        for (previous, new) in common {
             let previous = previous.as_os_str().to_str().ok_or_else(invalid)?;
             let new = new.as_os_str().to_str().ok_or_else(invalid)?;
             previous_prefix.push(previous);

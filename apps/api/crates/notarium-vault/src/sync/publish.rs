@@ -16,7 +16,7 @@ use crate::{
         Action, ArchivedCapture, ConflictReason, ConversionName, DesiredFile, Intent,
         PublishPurpose,
     },
-    paths::{digest, file_identity, file_stamp, note_path, same_file, vault_path},
+    paths::{digest, file_identity, file_stamp, note_path, same_file, vault_path, watcher_key},
     publication::{self, Placement, Removal},
 };
 
@@ -113,8 +113,11 @@ impl Worker<'_> {
             }
         }
         self.release_former_targets(id, Some(&target))?;
-        if self.blocks_publication(&target, id) {
-            self.waiting_for_path.insert(target, id.clone());
+        if self.blocks_publication(&target, id)
+            || (!self.purge_paths.is_empty() && self.purge_paths.contains(&watcher_key(&target)))
+        {
+            self.waiting_for_path
+                .insert(watcher_key(&target), id.clone());
             return Ok(());
         }
         let Ok(bytes) = carrier::materialize(&current.carrier, current.class, id) else {
@@ -710,10 +713,16 @@ impl Worker<'_> {
         unchanged: Option<&crate::watch::Dirty>,
     ) -> Result<bool, VaultError> {
         self.conversion_paths.clear();
+        self.purge_paths.clear();
         let prior = std::mem::take(&mut self.attempted_handoffs);
         let mut converted = false;
         for handoff in handoffs {
             self.check_stop()?;
+            // SQL reserves this portable name through the entire purge cut.
+            if handoff.new_note.is_none() {
+                self.purge_paths
+                    .insert(PathBuf::from(&handoff.observation.path.key));
+            }
             self.attempted_handoffs
                 .insert(handoff.old_note.clone(), handoff.purge_seq);
             self.known.remove(&handoff.observation.path.key);

@@ -433,6 +433,79 @@ async fn releasing_a_pending_withdrawal_publishes_the_new_owner_of_the_same_path
     fixture.runtime.shutdown().await.unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restart_after_purge_binds_the_new_owner_of_a_reused_path() {
+    for slug in ["inbox", "Inbox"] {
+        let fixture = Fixture::open().await;
+        let ctx = context(&fixture.scope);
+        let original = fixture.create("inbox", 43).await;
+        let path = fixture.root.join("inbox.md");
+        let worker = fixture.start();
+        ready(&mut worker.status(), |_| {
+            disk_id(&path).as_ref() == Some(&original)
+        })
+        .await;
+        worker.shutdown().await.unwrap();
+
+        // Both commands commit before the worker can retire the old path.
+        fixture
+            .store
+            .delete_note(
+                ctx.clone(),
+                Mutation {
+                    identity: identity(&fixture.scope, 44),
+                    preconditions: Preconditions::default(),
+                    input: DeleteNote {
+                        note: original.clone(),
+                        disposition: DeleteDisposition::Purge,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        let replacement = fixture.create(slug, 45).await;
+        let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
+        let handoffs = fixture.store.vault_handoffs(&ctx, &binding).await.unwrap();
+        assert_eq!(handoffs.len(), 1);
+        assert_eq!(handoffs[0].old_note, original);
+        assert!(handoffs[0].new_note.is_none());
+
+        let relative = format!("{slug}.md");
+        let target = fixture.root.join(&relative);
+        let worker = fixture.start();
+        let mut status = worker.status();
+        let seeded = ready(&mut status, |_| {
+            disk_id(&target).as_ref() == Some(&replacement)
+        })
+        .await;
+        assert!(seeded.conflicts.is_empty(), "{seeded:?}");
+        assert_binding(&fixture, &replacement, &relative).await;
+        assert!(
+            fixture
+                .store
+                .vault_handoffs(&ctx, &binding)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        let text = fs::read_to_string(&target).unwrap();
+        fs::write(&target, text.replace("Initial words.", "After purge.")).unwrap();
+        let edited = ready(&mut status, |state| state.cursor > seeded.cursor).await;
+        assert!(edited.conflicts.is_empty(), "{edited:?}");
+        let current = fixture
+            .store
+            .read_vault_note(&ctx, &replacement)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(current.carrier, "# Start\n\nAfter purge.\n");
+        assert_binding(&fixture, &replacement, &relative).await;
+        worker.shutdown().await.unwrap();
+        fixture.runtime.shutdown().await.unwrap();
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn freeing_a_case_alias_retries_a_blocked_note() {
