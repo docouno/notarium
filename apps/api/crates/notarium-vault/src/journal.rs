@@ -60,7 +60,6 @@ pub(crate) struct ArchivedCapture {
     pub slot: PathBuf,
     pub expected: FileStamp,
     pub retained_at: PathBuf,
-    #[serde(default)]
     pub unlocated: bool,
     pub successor: Option<NoteId>,
 }
@@ -72,7 +71,6 @@ pub(crate) struct PublishAction {
     pub expected: Option<FileStamp>,
     pub staged: Option<FileStamp>,
     pub retire: Option<(PathBuf, FileStamp)>,
-    #[serde(default)]
     pub abandoned: bool,
 }
 
@@ -295,19 +293,6 @@ impl Journal {
                 }
             })
             .collect()
-    }
-
-    pub fn defer(&self, note: &NoteId) -> io::Result<()> {
-        self.write(&entry_name(note.as_str(), "deferred"), note)
-    }
-
-    pub fn clear_deferred(&self, note: &NoteId) -> io::Result<()> {
-        self.remove(&entry_name(note.as_str(), "deferred"))
-    }
-
-    pub fn deferred(&self) -> io::Result<Vec<NoteId>> {
-        read_records(&self.dir, "deferred", MAX_ENTRY_BYTES)
-            .map(|entries| entries.into_iter().map(|(_, note)| note).collect())
     }
 
     fn remove(&self, name: &str) -> io::Result<()> {

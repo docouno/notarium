@@ -1,7 +1,11 @@
 use std::path::{Component, Path, PathBuf};
 
 use notarium_canonical::vault::{VaultFileStamp, VaultPath};
-use notarium_core::{DomainError, DomainResult, error::ValidationReason, ids::ContentDigest};
+use notarium_core::{
+    DomainError, DomainResult,
+    error::ValidationReason,
+    ids::{ContentDigest, RevisionId},
+};
 use notarium_syntax::{
     ability::ABILITIES_FOLDER_SLUG,
     unicode::{PortableFilename, lookup_key},
@@ -46,12 +50,11 @@ pub(crate) fn path_use(path: &Path) -> PathUse {
 pub(crate) fn is_note(path: &Path) -> bool {
     path_use(path) == PathUse::Notes
         && path.extension().is_some_and(|ext| ext == "md")
-        && path.file_name().is_some_and(|name| {
-            !name
-                .as_encoded_bytes()
-                .windows(b".conflict-".len())
-                .any(|part| part == b".conflict-")
-        })
+        && !path
+            .file_stem()
+            .and_then(|name| name.to_str())
+            .and_then(|stem| stem.rsplit_once(".conflict-"))
+            .is_some_and(|(_, id)| RevisionId::parse_v1(id).is_ok())
 }
 
 pub(crate) fn note_path(folders: &[String], slug: &str) -> DomainResult<PathBuf> {

@@ -140,7 +140,7 @@ pub struct Conversion {
 pub enum ConversionPublication {
     /// The encrypted replacement has not been confirmed at the selected path.
     Pending,
-    /// The replacement is in place. The displaced inode is held for recovery.
+    /// The replacement is in place. Safe disposal of the displaced inode remains unconfirmed.
     CleanupPending,
     /// The replacement is in place and the displaced inode was safely retired.
     Complete,
@@ -262,6 +262,7 @@ struct Worker<'a> {
     status: watch::Sender<VaultStatus>,
     known: HashMap<String, VaultObservation>,
     missing_paths: HashSet<PathBuf>,
+    unresolved_moves: HashMap<NoteId, disk::MoveClaims>,
     pending: Vec<Intent>,
     captures: HashMap<ContentDigest, ArchivedCapture>,
     conflicts: HashMap<String, DiskConflict>,
@@ -325,7 +326,6 @@ impl<'a> Worker<'a> {
             .into_iter()
             .map(|issue| (issue.path.clone(), issue))
             .collect();
-        let deferred = journal.deferred()?.into_iter().collect();
         Ok(Self {
             roots,
             vault,
@@ -339,10 +339,12 @@ impl<'a> Worker<'a> {
             status,
             known,
             missing_paths: HashSet::new(),
+            unresolved_moves: HashMap::new(),
             pending,
             captures,
             conflicts,
-            deferred,
+            // Startup always seeds canonical heads and rechecks live room pins.
+            deferred: HashSet::new(),
             conversion_paths: HashSet::new(),
             work: VaultWork::default(),
             inventory_incomplete: false,
@@ -536,6 +538,9 @@ impl<'a> Worker<'a> {
             return Ok(false);
         }
         paths.extend(self.expand(unsettled.paths).await?);
+        // A fresh inventory reconstructs the claimants from the disk and
+        // the original bindings, which stay intact until a move commits.
+        self.unresolved_moves.clear();
         self.reconcile_disk(paths, unsettled.renames, &handoffs, false)
             .await?;
         if self.watcher.loss() != loss || self.git_busy() {
@@ -548,6 +553,7 @@ impl<'a> Worker<'a> {
         if tail.rescan {
             return Ok(false);
         }
+        self.include_move_claims(&mut tail.paths);
         self.add_previous_paths(&mut tail.paths, None).await?;
         let tail_paths = self.expand(tail.paths).await?;
         self.reconcile_disk(tail_paths, tail.renames, &handoffs, true)

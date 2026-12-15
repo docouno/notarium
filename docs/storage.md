@@ -250,6 +250,14 @@ transaction as the permanent purge fence. A restored history invalidates the
 authority of old path stamps. The binding keeps its original history until
 the desktop explicitly rebinds the directory.
 
+The vault reads individual Markdown files up to the canonical 64 MiB limit,
+including the projected identity header. Imports that cannot accommodate that
+header and notes with unwritable frontmatter produce a conflict on the affected
+path. Other notes keep syncing. When several files claim the identity of a
+missing note, the original binding stays in place until the move is unambiguous.
+An active collaboration room holds the published filename. The synchronizer
+checks the pin on startup and waits for release before applying a rename.
+
 Desktop publishes ordinary and encrypted notes as Markdown. The accepted
 field schema at `.notarium/fields/schema.yaml` and explicitly bound, readable
 Skill notes at `.abilities/<slug>.md` in a Space or project are one-way
@@ -269,8 +277,9 @@ recovery record and reports the capture without a confirmed location. On macOS,
 an atomic exchange publishes the replacement while the private archive
 retains the displaced inode. Ordinary replacements report retained captures in
 vault status. Conversions return
-`CleanupPending` while that inode remains. The archive writes no plaintext
-copy. `Complete` requires safe retirement of the displaced inode.
+`CleanupPending` while disposal is unconfirmed, including when a displaced
+file disappears during recovery. The archive writes no plaintext copy.
+`Complete` requires safe retirement of the displaced inode.
 
 If an inaccessible subtree prevents native watch coverage, the synchronizer
 can poll the accessible paths until it restores the native watch. Inferred

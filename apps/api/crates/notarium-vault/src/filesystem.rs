@@ -225,6 +225,10 @@ impl VaultDir {
         if kind == EntryKind::Special {
             return Ok(Some(kind));
         }
+        #[cfg(target_os = "macos")]
+        if kind == EntryKind::File {
+            check_file_before_open(&metadata)?;
+        }
         let mut options = OpenOptions::new();
         options
             .read(true)
@@ -655,13 +659,25 @@ fn reject_alias(parent: &Dir, name: &OsStr) -> io::Result<()> {
     Ok(())
 }
 
+fn check_file_before_open(metadata: &Metadata) -> io::Result<()> {
+    if entry_kind(metadata) != EntryKind::File {
+        return Err(invalid("expected a regular file"));
+    }
+    // Reject known aliases before opening them: even closing an unread
+    // hard link to a live database would release SQLite's POSIX locks.
+    // Recheck the opened handle in checked_file_metadata on every platform.
+    #[cfg(unix)]
+    if cap_fs_ext::MetadataExt::nlink(metadata) != 1 {
+        return Err(invalid("expected a single-link file"));
+    }
+    Ok(())
+}
+
 fn observe(parent: &Dir, name: &OsStr, max_bytes: usize) -> io::Result<Option<ObservedFile>> {
     let Some(before) = present(parent.symlink_metadata(name))? else {
         return Ok(None);
     };
-    if entry_kind(&before) != EntryKind::File {
-        return Err(invalid("vault entry is not a regular file"));
-    }
+    check_file_before_open(&before)?;
     let mut options = OpenOptions::new();
     options.read(true).nonblock(true).follow(FollowSymlinks::No);
     platform::set_read_options(&mut options);
@@ -753,11 +769,7 @@ fn private_file_entry(dir: &Dir, name: &OsStr) -> io::Result<Option<CapFile>> {
     let Some(metadata) = present(dir.symlink_metadata(name))? else {
         return Ok(None);
     };
-    if entry_kind(&metadata) != EntryKind::File {
-        return Err(invalid(
-            "private data paths require single-link regular files",
-        ));
-    }
+    check_file_before_open(&metadata)?;
     let mut options = OpenOptions::new();
     options.read(true).nonblock(true).follow(FollowSymlinks::No);
     platform::set_private_metadata_options(&mut options);

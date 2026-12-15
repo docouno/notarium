@@ -150,6 +150,12 @@ impl StorageLayout {
         Self::verify_files(&self.dir)
     }
 
+    #[cfg(target_os = "macos")]
+    fn verify_files(dir: &Dir) -> io::Result<()> {
+        platform::verify_storage_files(dir, STORAGE_FILES)
+    }
+
+    #[cfg(not(target_os = "macos"))]
     fn verify_files(dir: &Dir) -> io::Result<()> {
         for name in STORAGE_FILES.iter().copied().map(OsStr::new) {
             drop(private_file_entry(dir, name)?);

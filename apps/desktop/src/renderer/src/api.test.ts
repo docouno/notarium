@@ -15,6 +15,17 @@ it('uses the specific desktop greeting bridge', async () => {
   expect(requested).toBe('Ada');
 });
 
+it('reports an unavailable API without falling back to Compose IPC', async () => {
+  const bridge = {
+    getCapabilities: () => Promise.resolve({ apiEnabled: false }),
+    greet: vi.fn<DesktopBridge['greet']>(),
+  };
+  const fetcher = vi.fn<typeof fetch>();
+  await expect(greet('Ada', bridge, fetcher)).rejects.toThrow('desktop API is not available');
+  expect(bridge.greet).not.toHaveBeenCalled();
+  expect(fetcher).not.toHaveBeenCalled();
+});
+
 const sidecarEndpoint = 'http://127.0.0.1:43981';
 const scope = {
   spaceId: `sp_${'a'.repeat(32)}`,

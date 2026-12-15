@@ -14,7 +14,10 @@ export async function greet(
   bridge: DesktopBridge = window.desktop,
   fetcher: typeof fetch = fetch,
 ): Promise<Greeting> {
-  const { sidecarEndpoint } = await bridge.getCapabilities();
+  const { apiEnabled, sidecarEndpoint } = await bridge.getCapabilities();
+  if (!apiEnabled) {
+    throw new Error('The desktop API is not available.');
+  }
   if (sidecarEndpoint) {
     return requestGreeting(sidecarEndpoint, name, fetcher);
   }

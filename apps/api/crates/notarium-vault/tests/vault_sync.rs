@@ -32,6 +32,15 @@ use notarium_vault::{
 use tempfile::TempDir;
 use tokio::sync::watch;
 
+#[path = "vault_sync/capture.rs"]
+mod capture_cases;
+#[path = "vault_sync/disk.rs"]
+mod disk_cases;
+#[path = "vault_sync/materials.rs"]
+mod material_cases;
+#[path = "vault_sync/rebind.rs"]
+mod rebind_cases;
+
 struct Fixture {
     _temp: TempDir,
     root: PathBuf,
@@ -581,6 +590,7 @@ async fn restart_keeps_an_unlocated_shared_capture_and_continues_importing() {
             "slot": slot,
             "expected": stamp,
             "retained_at": fixture.root.join(&slot),
+            "unlocated": false,
             "successor": null,
         }),
     )
@@ -1008,7 +1018,7 @@ async fn live_room_keeps_the_filename_until_its_pin_is_released() {
                 Ok(if self.0.load(Ordering::Acquire) {
                     FilenamePin::Pinned {
                         note,
-                        filename: "pinned.md".into(),
+                        filename: "pinned".into(),
                         lease: LeaseEpoch::new(1).unwrap(),
                     }
                 } else {
@@ -1060,6 +1070,13 @@ async fn live_room_keeps_the_filename_until_its_pin_is_released() {
     ready(&mut status, |state| state.cursor >= committed.receipt.seq()).await;
     assert_eq!(disk_id(&old), Some(note.clone()));
     assert!(!new.exists());
+
+    // A held pin should only poll the room. Sample separate idle ticks.
+    let hashes = ready(&mut status, |_| true).await.work.hashed_files;
+    for _ in 0..3 {
+        status.changed().await.unwrap();
+    }
+    assert_eq!(status.borrow().work.hashed_files, hashes);
 
     room.0.store(false, Ordering::Release);
     ready(&mut status, |_| {
@@ -2215,4 +2232,85 @@ async fn a_foreign_asserted_id_does_not_hide_the_purged_inode() {
     );
     assert!(!reminted, "the same inode was imported at the second path");
     assert!(disk_id(&fresh).is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unpublishable_heads_and_invalid_utf8_are_local_conflicts_across_restart() {
+    use notarium_vault::ConflictReason;
+    let fixture = Fixture::open().await;
+    fixture.create("broken", 61).await;
+    let broken = fixture.root.join("broken.md");
+    let worker = fixture.start();
+    ready(&mut worker.status(), |_| broken.exists()).await;
+    worker.shutdown().await.unwrap();
+
+    fs::write(&broken, [0xff, 0x80]).unwrap();
+    fixture
+        .store
+        .create_note(
+            context(&fixture.scope),
+            Mutation {
+                identity: identity(&fixture.scope, 62),
+                preconditions: Preconditions::default(),
+                input: CreateNote {
+                    folder_page: false,
+                    note: NoteId::from_bytes([62; 16]),
+                    parent: None,
+                    slug: "opaque".into(),
+                    class: DocClass::UserDoc,
+                    carrier: "---\nstatus: draft\nstatus: sent\n---\nOpaque body\n".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    for tag in [63, 64] {
+        let worker = fixture.start();
+        let mut status = worker.status();
+        let settled = ready(&mut status, |_| true).await;
+        for path in ["broken.md", "opaque.md"] {
+            assert!(
+                settled
+                    .conflicts
+                    .iter()
+                    .any(|issue| issue.path == path
+                        && issue.reason == ConflictReason::InvalidCarrier),
+                "{settled:?}"
+            );
+        }
+        let slug = format!("healthy-{tag}");
+        let id = fixture.create(&slug, tag).await;
+        ready(&mut status, |_| {
+            disk_id(&fixture.root.join(format!("{slug}.md"))) == Some(id.clone())
+        })
+        .await;
+        assert_eq!(fs::read(&broken).unwrap(), [0xff, 0x80]);
+        assert!(!fixture.root.join("opaque.md").exists());
+        worker.shutdown().await.unwrap();
+    }
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_full_batch_sized_file_can_grow_an_identity_header_and_reopen() {
+    let fixture = Fixture::open().await;
+    let path = fixture.root.join("news.conflict-resolution.md");
+    let size = 8 * 1024 * 1024;
+    let mut source = String::from("# News\n\n");
+    source.extend(std::iter::repeat_n('x', size - source.len()));
+    fs::write(&path, &source).unwrap();
+    let worker = fixture.start();
+    let settled = ready(&mut worker.status(), |_| true).await;
+    assert!(settled.conflicts.is_empty(), "{settled:?}");
+    let id = disk_id(&path).unwrap();
+    assert!(fs::read_to_string(&path).unwrap().ends_with(&source));
+    assert!(fs::metadata(&path).unwrap().len() > size as u64);
+    worker.shutdown().await.unwrap();
+
+    let worker = fixture.start();
+    let settled = ready(&mut worker.status(), |_| true).await;
+    assert!(settled.conflicts.is_empty(), "{settled:?}");
+    assert_eq!(disk_id(&path), Some(id));
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
 }

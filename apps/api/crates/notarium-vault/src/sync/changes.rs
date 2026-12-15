@@ -4,7 +4,7 @@ use notarium_core::{
     DomainError,
     classes::DocClass,
     error::{PortError, ValidationReason},
-    ids::{FolderId, SpaceSeq},
+    ids::SpaceSeq,
     model::Lifecycle,
     ports::{ChangeKind, ChangeRead, ChangeReadResult, EntityId, PageLimit},
     receipt::ChangeCursor,
@@ -42,9 +42,8 @@ impl Worker<'_> {
                 Err(error) => return Err(error.into()),
             };
             let mut notes = BTreeSet::new();
-            let mut folders = BTreeSet::new();
+            let mut folders = Vec::new();
             let mut abilities = BTreeSet::new();
-            let mut recheck_abilities = false;
             let mut schema = false;
             for change in page.changes {
                 match change.entity {
@@ -66,14 +65,24 @@ impl Worker<'_> {
                                 | ChangeKind::Trash
                         ) =>
                     {
-                        folders.insert(folder);
-                        recheck_abilities = true;
+                        folders.push(folder);
                     }
                     _ => {}
                 }
             }
-            for folder in folders {
-                self.materialize_folder(&folder).await?;
+            if !folders.is_empty() {
+                self.check_stop()?;
+                for (note, class) in self
+                    .store
+                    .vault_note_ids_below_folders(&self.config.context, &folders)
+                    .await?
+                {
+                    if class == DocClass::Skill {
+                        abilities.insert(note);
+                    } else {
+                        notes.insert(note);
+                    }
+                }
             }
             for note in notes {
                 self.check_stop()?;
@@ -83,9 +92,6 @@ impl Worker<'_> {
                 self.reserved
                     .sync_schema(self.vault, &self.store, &self.config.context)
                     .await?;
-            }
-            if recheck_abilities {
-                abilities.extend(self.config.owned_abilities.iter().cloned());
             }
             for ability in abilities {
                 self.check_stop()?;
@@ -180,24 +186,6 @@ impl Worker<'_> {
         self.read_changes().await
     }
 
-    async fn materialize_folder(&mut self, folder: &FolderId) -> Result<(), VaultError> {
-        let mut after = None;
-        loop {
-            let notes = self
-                .store
-                .vault_note_ids_below_folder(&self.config.context, folder, after.as_ref(), PAGE)
-                .await?;
-            if notes.is_empty() {
-                return Ok(());
-            }
-            after = notes.last().cloned();
-            for note in notes {
-                self.check_stop()?;
-                self.materialize(&note).await?;
-            }
-        }
-    }
-
     async fn advance(&mut self, next: SpaceSeq) -> Result<(), VaultError> {
         if next > self.binding.cursor {
             self.store
@@ -215,8 +203,18 @@ impl Worker<'_> {
 
     pub(super) async fn resume_deferred(&mut self) -> Result<(), VaultError> {
         for note in self.deferred.clone() {
+            let Some(interceptor) = &self.config.live_collaboration else {
+                return Ok(());
+            };
             self.check_stop()?;
-            self.materialize(&note).await?;
+            if matches!(
+                interceptor
+                    .filename_pin(self.config.context.clone(), note.clone())
+                    .await?,
+                notarium_core::ports::FilenamePin::Unpinned
+            ) {
+                self.materialize(&note).await?;
+            }
         }
         Ok(())
     }

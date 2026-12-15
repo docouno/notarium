@@ -10,7 +10,7 @@ use crate::{
 };
 
 /// Constrain each file read independently of the event queue and SQL writer.
-pub(crate) const MAX_NOTE_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const MAX_NOTE_BYTES: usize = notarium_core::document::MAX_BLOB_BYTES;
 
 pub(crate) enum Placement {
     Applied {
@@ -198,6 +198,18 @@ fn already_published(
                 stamp: expected.clone(),
             });
         }
+    }
+    // A Unix exchange always leaves the displaced inode at the stage name.
+    // Finding only the new target proves publication, not disposal. Carry
+    // the old witness into cleanup so an absent slot stays in the journal.
+    #[cfg(unix)]
+    if captured.is_none()
+        && let Some(old) = expected
+    {
+        captured = Some(CapturedFile {
+            path: capture_slots[0].to_owned(),
+            stamp: old.clone(),
+        });
     }
     // A restart can see the new name before the namespace commit was
     // flushed. Make the recovered name durable before recording its stamp.

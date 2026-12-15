@@ -220,10 +220,46 @@ pub fn set_lock_options(options: &mut OpenOptions) {
 
 pub fn set_read_options(_options: &mut OpenOptions) {}
 
-pub fn set_metadata_options(_options: &mut OpenOptions) {}
+pub fn set_metadata_options(options: &mut OpenOptions) {
+    // Closing a second ordinary descriptor would release SQLite's POSIX
+    // locks for the entire process. O_PATH keeps the name and mount checks
+    // bound to the file without opening it for I/O.
+    #[cfg(target_os = "linux")]
+    options.nonblock(false).custom_flags(libc::O_PATH);
+    #[cfg(not(target_os = "linux"))]
+    let _ = options;
+}
 
 pub fn set_private_metadata_options(options: &mut OpenOptions) {
     set_metadata_options(options);
+}
+
+#[cfg(target_os = "macos")]
+pub fn verify_storage_files(dir: &Dir, names: &[&str]) -> io::Result<()> {
+    // Darwin has no O_PATH. Use no-follow stat and a single directory scan
+    // for exact spelling on case-insensitive volumes, without opening SQLite.
+    let volume = dir.dir_metadata()?.dev();
+    let mut existing = Vec::new();
+    for name in names.iter().copied().map(OsStr::new) {
+        let Some(info) = super::present(dir.symlink_metadata(name))? else {
+            continue;
+        };
+        if !info.is_file() || info.nlink() != 1 || info.dev() != volume {
+            return Err(invalid("invalid private storage file"));
+        }
+        existing.push(name);
+    }
+    for entry in dir.entries()? {
+        let actual = entry?.file_name();
+        existing.retain(|name| *name != actual);
+    }
+    for name in existing {
+        // A WAL or SHM may have disappeared during the scan.
+        if super::present(dir.symlink_metadata(name))?.is_some() {
+            return Err(conflict("private storage path aliases another filename"));
+        }
+    }
+    Ok(())
 }
 
 pub fn verify_private_file(_file: &File) -> io::Result<()> {
@@ -364,6 +400,12 @@ pub fn clean_slot(parent: &Dir, name: &OsStr, _expected: &FileStamp) -> io::Resu
 pub fn clean_slot(parent: &Dir, name: &OsStr, expected: &FileStamp) -> io::Result<bool> {
     // The caller has already relocated the inode into the verified private
     // recovery directory. The lease excludes users of the captured inode.
+    let Some(before) = super::present(parent.symlink_metadata(name))? else {
+        return Ok(true);
+    };
+    if !before.is_file() || before.nlink() != 1 || identity(&before) != expected.identity {
+        return Ok(false);
+    }
     let mut options = OpenOptions::new();
     options.read(true).nonblock(true).follow(FollowSymlinks::No);
     let mut file = match parent.open_with(name, &options) {

@@ -27,6 +27,13 @@ use crate::{
     watch::Dirty,
 };
 
+const MAX_BATCH_BYTES: u64 = 8 * 1024 * 1024;
+
+pub(super) struct MoveClaims {
+    previous: PathBuf,
+    targets: HashSet<PathBuf>,
+}
+
 #[derive(Debug)]
 struct Candidate {
     relative: PathBuf,
@@ -66,6 +73,23 @@ enum Outcome {
 impl Worker<'_> {
     pub(super) fn inventory(&mut self, prefix: &Path) -> Result<HashSet<PathBuf>, VaultError> {
         let mut paths = HashSet::new();
+        if prefix.as_os_str().is_empty() {
+            // An unbound candidate removed while offline has neither an
+            // observation nor a directory entry to clear its diagnostic.
+            for issue in self.conflicts.values() {
+                if issue.preserved_path.is_none()
+                    && matches!(
+                        issue.reason,
+                        ConflictReason::NameCollision
+                            | ConflictReason::InvalidCarrier
+                            | ConflictReason::CanonicalDiverged
+                    )
+                    && is_note(Path::new(&issue.path))
+                {
+                    paths.insert(PathBuf::from(&issue.path));
+                }
+            }
+        }
         let mut dirs = vec![prefix.to_owned()];
         while let Some(directory) = dirs.pop() {
             self.check_stop()?;
@@ -198,11 +222,41 @@ impl Worker<'_> {
         Ok(candidates)
     }
 
+    // Keep an ambiguous or rejected move out of inferred Trash. A change to
+    // any participant rechecks the whole group, including removed subtrees.
+    pub(super) fn include_move_claims(&mut self, paths: &mut HashSet<PathBuf>) {
+        if paths.is_empty() || self.unresolved_moves.is_empty() {
+            return;
+        }
+        self.unresolved_moves.retain(|_, claims| {
+            let touched = std::iter::once(&claims.previous)
+                .chain(&claims.targets)
+                .any(|path| path.ancestors().any(|parent| paths.contains(parent)));
+            if touched {
+                paths.insert(claims.previous.clone());
+                paths.extend(claims.targets.drain());
+            }
+            !touched
+        });
+    }
+
+    fn claim_move(&mut self, old: &VaultObservation, relative: &Path) {
+        self.unresolved_moves
+            .entry(old.note.clone())
+            .or_insert_with(|| MoveClaims {
+                previous: PathBuf::from(&old.path.relative),
+                targets: HashSet::new(),
+            })
+            .targets
+            .insert(relative.to_owned());
+    }
+
     pub(super) async fn process_dirty(
         &mut self,
         mut dirty: Dirty,
         handoffs: &[VaultHandoff],
     ) -> Result<(), VaultError> {
+        self.include_move_claims(&mut dirty.paths);
         dirty.paths.extend(self.missing_paths.drain());
         let publications: HashSet<_> = self
             .pending
@@ -215,7 +269,14 @@ impl Worker<'_> {
                     && self
                         .conflicts
                         .get(intent.target.to_string_lossy().as_ref())
-                        .is_some_and(|issue| issue.reason == ConflictReason::UnsafePath)
+                        .is_none_or(|issue| {
+                            matches!(
+                                issue.reason,
+                                ConflictReason::UnsafePath
+                                    | ConflictReason::NameCollision
+                                    | ConflictReason::InvalidCarrier
+                            )
+                        })
                     && dirty
                         .paths
                         .iter()
@@ -247,12 +308,10 @@ impl Worker<'_> {
         let loss = self.watcher.loss();
         let renames: HashMap<_, _> = renames.into_iter().map(|(from, to)| (to, from)).collect();
         file_paths.sort_unstable();
-        let mut claims = HashMap::<NoteId, usize>::new();
         let mut missing = Vec::new();
         let mut candidates = Vec::new();
         let mut spelling = HashMap::new();
         let mut collisions = HashSet::new();
-        let mut protected = HashSet::new();
         for relative in file_paths {
             self.check_stop()?;
             let Ok(path) = vault_path(&relative) else {
@@ -287,6 +346,8 @@ impl Worker<'_> {
                             issue.reason == ConflictReason::ClaimedPurgedIdentity
                         }) {
                             self.clear_conflict(&relative)?;
+                        } else {
+                            self.clear_disk_conflict(&relative)?;
                         }
                         continue;
                     }
@@ -310,7 +371,7 @@ impl Worker<'_> {
             };
             if let Some(old) = &renamed_alias {
                 // Seeing an ambiguous spelling must not trash the bound note.
-                protected.insert(old.note.clone());
+                self.claim_move(old, &relative);
             }
             let may_be_purged = handoffs.iter().any(|handoff| {
                 handoff.new_note.is_none()
@@ -323,12 +384,7 @@ impl Worker<'_> {
                 && same_file(&binding.file, &observed.stamp)
                 && !may_be_purged
             {
-                if self
-                    .conflicts
-                    .get(&path.relative)
-                    .is_some_and(|issue| issue.reason == ConflictReason::UnsafePath)
-                {
-                    self.clear_conflict(&relative)?;
+                if self.clear_disk_conflict(&relative)? {
                     self.materialize(&binding.note).await?;
                 }
                 continue;
@@ -370,7 +426,7 @@ impl Worker<'_> {
                 None
             };
             if let Some(source) = &source {
-                *claims.entry(source.note.clone()).or_default() += 1;
+                self.claim_move(source, &relative);
             }
             candidates.push(Candidate {
                 relative,
@@ -394,7 +450,7 @@ impl Worker<'_> {
             }
             if let Some(source) = &candidate.source {
                 moved.insert(source.note.clone());
-                if claims.get(&source.note).copied().unwrap_or_default() != 1 {
+                if self.unresolved_moves[&source.note].targets.len() != 1 {
                     self.conflict(&candidate.relative, ConflictReason::NameCollision, None)?;
                     continue;
                 }
@@ -405,7 +461,7 @@ impl Worker<'_> {
             if let Some(write) = self.prepare_candidate(candidate).await? {
                 let size = write.byte_size();
                 if batch.len() >= usize::from(PAGE)
-                    || (batch_bytes + size > MAX_NOTE_BYTES as u64 && !batch.is_empty())
+                    || (batch_bytes + size > MAX_BATCH_BYTES && !batch.is_empty())
                 {
                     self.write_batch(std::mem::take(&mut batch)).await?;
                     batch_bytes = 0;
@@ -417,7 +473,7 @@ impl Worker<'_> {
         self.write_batch(batch).await?;
         for old in missing {
             self.check_stop()?;
-            if moved.contains(&old.note) || protected.contains(&old.note) {
+            if moved.contains(&old.note) || self.unresolved_moves.contains_key(&old.note) {
                 continue;
             }
             if allow_delete
@@ -431,6 +487,29 @@ impl Worker<'_> {
             }
         }
         Ok(())
+    }
+
+    // Reverting a file in place or accepting a valid edit can resolve a
+    // diagnostic without ever going through the publication cleanup path.
+    fn clear_disk_conflict(&mut self, relative: &Path) -> Result<bool, VaultError> {
+        let resolved = self
+            .conflicts
+            .get(relative.to_string_lossy().as_ref())
+            .is_some_and(|issue| {
+                issue.preserved_path.is_none()
+                    && matches!(
+                        issue.reason,
+                        ConflictReason::UnsafePath
+                            | ConflictReason::InvalidCarrier
+                            | ConflictReason::NameCollision
+                            | ConflictReason::CanonicalDiverged
+                    )
+            })
+            && !self.pending.iter().any(|intent| intent.target == relative);
+        if resolved {
+            self.clear_conflict(relative)?;
+        }
+        Ok(resolved)
     }
 
     fn blocks_ordinary_input(&self, relative: &Path) -> bool {
@@ -582,7 +661,9 @@ impl Worker<'_> {
                 Err(error) => return Err(error),
             }
         }
-        let (parent, slug) = self.destination(&relative).await?;
+        let Some((parent, slug)) = self.destination(&relative).await? else {
+            return Ok(());
+        };
         if !self.old_name_left(&old, &relative)? || self.git_busy() {
             return self.conflict(&relative, ConflictReason::CanonicalDiverged, None);
         }
@@ -611,6 +692,7 @@ impl Worker<'_> {
             .await
         {
             Ok(result) => {
+                self.unresolved_moves.remove(&old.note);
                 self.known.remove(&old.path.key);
                 if path.key == old.path.key
                     && self
@@ -723,7 +805,10 @@ impl Worker<'_> {
             carrier_digest,
         };
         match self.confirm_observation(Some(old), actual).await {
-            Ok(()) => self.materialize(&note).await,
+            Ok(()) => {
+                self.clear_disk_conflict(relative)?;
+                self.materialize(&note).await
+            }
             Err(VaultError::Canonical(PortError::Domain(_))) => {
                 self.conflict(relative, ConflictReason::CanonicalDiverged, None)
             }
@@ -738,15 +823,20 @@ impl Worker<'_> {
     ) -> Result<Option<Write>, VaultError> {
         let identity = self.identity("create", &candidate.path, &candidate.stamp, None);
         let note = NoteId::from_bytes(derived_id(identity.hash, "notarium v1 vault note"));
-        let (parent, slug) = match self.destination(&candidate.relative).await {
-            Ok(destination) => destination,
-            Err(VaultError::Canonical(PortError::Domain(_))) | Err(VaultError::Domain(_)) => {
-                self.conflict(&candidate.relative, ConflictReason::NameCollision, None)?;
-                return Ok(None);
-            }
-            Err(error) => return Err(error),
+        // A readable header need not be safely patchable. Check both the
+        // canonical bytes and the size of the file with its new identity
+        // before creating any folders or granting the file a binding.
+        let class = candidate.carrier.class;
+        let Some(prepared) = carrier::for_import(source, class).ok().filter(|prepared| {
+            carrier::materialize(prepared, class, &note)
+                .is_ok_and(|bytes| bytes.len() <= MAX_NOTE_BYTES)
+        }) else {
+            self.conflict(&candidate.relative, ConflictReason::InvalidCarrier, None)?;
+            return Ok(None);
         };
-        let prepared = carrier::for_import(source, candidate.carrier.class)?;
+        let Some((parent, slug)) = self.destination(&candidate.relative).await? else {
+            return Ok(None);
+        };
         let request = Mutation {
             identity,
             preconditions: Preconditions::default(),
@@ -756,7 +846,7 @@ impl Worker<'_> {
                     note: note.clone(),
                     parent,
                     slug,
-                    class: candidate.carrier.class,
+                    class,
                     carrier: prepared,
                 },
                 claimed_note: candidate.carrier.asserted_id.clone(),
@@ -826,6 +916,7 @@ impl Worker<'_> {
                 // The canonical writer recorded the actual disk stamp with
                 // the committed revision, including when a live room merged it.
                 self.known.remove(&edit.old.path.key);
+                self.clear_disk_conflict(&edit.relative)?;
                 return self.materialize(&result.value.note).await;
             }
             Ok(ExternalObservationResult::NoChange { revision }) => revision,
@@ -870,6 +961,7 @@ impl Worker<'_> {
         match result {
             Ok(committed) => {
                 self.known.remove(&candidate.path.key);
+                self.clear_disk_conflict(&candidate.relative)?;
                 self.materialize(&committed.value.note).await
             }
             Err(PortError::Domain(error)) => {
@@ -1007,7 +1099,10 @@ impl Worker<'_> {
         Ok(())
     }
 
-    async fn destination(&self, relative: &Path) -> Result<(Option<FolderId>, String), VaultError> {
+    async fn destination(
+        &mut self,
+        relative: &Path,
+    ) -> Result<Option<(Option<FolderId>, String)>, VaultError> {
         let slug = relative
             .file_stem()
             .and_then(|stem| stem.to_str())
@@ -1019,9 +1114,16 @@ impl Worker<'_> {
             let name = component.as_os_str().to_str().ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidData, "invalid vault folder name")
             })?;
-            parent = Some(self.resolve_folder(parent, name).await?);
+            match self.resolve_folder(parent, name).await {
+                Ok(folder) => parent = Some(folder),
+                Err(VaultError::Canonical(PortError::Domain(_)) | VaultError::Domain(_)) => {
+                    self.conflict(relative, ConflictReason::NameCollision, None)?;
+                    return Ok(None);
+                }
+                Err(error) => return Err(error),
+            }
         }
-        Ok((parent, slug.to_owned()))
+        Ok(Some((parent, slug.to_owned())))
     }
 
     async fn resolve_folder(

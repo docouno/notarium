@@ -532,10 +532,10 @@ async fn guarded_purge_roundtrip(config: CanonicalConfig) {
     );
     assert_eq!(
         store
-            .vault_note_ids_below_folder(&ctx, &directory_id, None, 64)
+            .vault_note_ids_below_folders(&ctx, std::slice::from_ref(&directory_id))
             .await
             .unwrap(),
-        vec![original.clone()]
+        vec![(original.clone(), DocClass::UserDoc)]
     );
 
     let changed_body = "note body after external save";

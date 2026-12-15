@@ -42,6 +42,7 @@ impl Worker<'_> {
     }
 
     pub(super) async fn materialize(&mut self, id: &NoteId) -> Result<(), VaultError> {
+        self.deferred.remove(id);
         if self.conversion_paths.contains(id) {
             return Ok(());
         }
@@ -81,27 +82,28 @@ impl Worker<'_> {
                 .await?
             {
                 FilenamePin::Pinned { note, filename, .. } if note == *id => {
-                    let name = notarium_syntax::unicode::PortableFilename::parse(&filename)?;
-                    target = previous.as_ref().map_or_else(
-                        || preferred.with_file_name(name.as_str()),
-                        |old| PathBuf::from(&old.path.relative),
-                    );
-                    if target != preferred && self.deferred.insert(id.clone()) {
-                        self.journal.defer(id)?;
+                    target = if let Some(old) = &previous {
+                        PathBuf::from(&old.path.relative)
+                    } else {
+                        let Ok(pinned) = note_path(&current.folders, &filename) else {
+                            return self.conflict(&preferred, ConflictReason::UnsafePath, None);
+                        };
+                        pinned
+                    };
+                    if target != preferred {
+                        self.deferred.insert(id.clone());
                     }
                 }
-                FilenamePin::Unpinned => {
-                    if self.deferred.remove(id) {
-                        self.journal.clear_deferred(id)?;
-                    }
-                }
+                FilenamePin::Unpinned => {}
                 _ => return Ok(()),
             }
         }
         if self.blocks_publication(&target, id) {
             return Ok(());
         }
-        let bytes = carrier::materialize(&current.carrier, current.class, id)?;
+        let Ok(bytes) = carrier::materialize(&current.carrier, current.class, id) else {
+            return self.conflict(&target, ConflictReason::InvalidCarrier, None);
+        };
         let mut expected = None;
         let mut retire = None;
         if let Some(old) = &previous {
@@ -114,18 +116,14 @@ impl Worker<'_> {
                 Err(error) => return Err(error.into()),
             };
             if let Some(observed) = observed {
-                if !same_file(&old.file, &observed.stamp) {
-                    let canonical_bytes =
-                        carrier::materialize(&current.carrier, current.class, id)?;
-                    if observed.bytes == canonical_bytes.as_bytes() {
-                        // Equal bytes can come from editor safe-save and a
-                        // changed inode. Accept the new publication stamp.
-                    } else {
-                        let source = super::disk::markdown(&observed)?;
-                        return self
-                            .diverged(&old_path, old, &observed.stamp, source, &current)
-                            .await;
-                    }
+                // An editor can atomically replace a file with identical bytes.
+                if !same_file(&old.file, &observed.stamp) && observed.bytes != bytes.as_bytes() {
+                    let Ok(source) = super::disk::markdown(&observed) else {
+                        return self.conflict(&old_path, ConflictReason::InvalidCarrier, None);
+                    };
+                    return self
+                        .diverged(&old_path, old, &observed.stamp, source, &current)
+                        .await;
                 }
                 if old_path == target {
                     let actual = observation(&current, &target, &observed.stamp)?;
@@ -419,15 +417,8 @@ impl Worker<'_> {
         let shared = self.vault.path_for_watcher().join(&captured.path);
         let retained = match self.vault.clean_capture(&captured.path, &captured.stamp) {
             Ok(CaptureCleanup::Removed) => None,
-            Ok(CaptureCleanup::Absent)
-                if self
-                    .captures
-                    .get(&operation)
-                    .is_some_and(|record| !record.unlocated && record.retained_at != shared) =>
-            {
-                // A previous attempt verified the private recovery location.
-                None
-            }
+            // A previous location, even in private recovery, cannot prove
+            // that a missing inode was safely retired.
             Ok(CaptureCleanup::Absent) => Some((shared, true)),
             Ok(CaptureCleanup::Retained { path }) => {
                 let unlocated = path == shared
@@ -468,9 +459,17 @@ impl Worker<'_> {
         &mut self,
         successor: Option<&NoteId>,
     ) -> Result<(), VaultError> {
+        if self.captures.is_empty() {
+            return Ok(());
+        }
+        // A crash can leave both records. Let the publishing intent
+        // clean its witness once, after confirming the installed file.
+        let pending: std::collections::HashSet<_> =
+            self.pending.iter().map(|intent| intent.id).collect();
         let captures = self
             .captures
             .values()
+            .filter(|capture| !pending.contains(&capture.operation))
             .filter(|capture| successor.is_none_or(|note| capture.successor.as_ref() == Some(note)))
             .cloned()
             .collect::<Vec<_>>();
@@ -529,6 +528,10 @@ impl Worker<'_> {
         {
             return self.conflict(relative, ConflictReason::CanonicalDiverged, None);
         }
+        let Ok(bytes) = carrier::materialize(&current.carrier, current.class, &current.note.note)
+        else {
+            return self.conflict(relative, ConflictReason::InvalidCarrier, None);
+        };
         let slug = relative
             .file_stem()
             .and_then(|name| name.to_str())
@@ -562,7 +565,6 @@ impl Worker<'_> {
             self.journal.record_conflict_copy(&conflict, &copy)?;
             self.finish_publication(intent, captured)?;
         }
-        let bytes = carrier::materialize(&current.carrier, current.class, &current.note.note)?;
         self.place_note(
             relative.to_owned(),
             current,
@@ -786,7 +788,10 @@ impl Worker<'_> {
                 Err(error) => return Err(error.into()),
             }
         };
-        let bytes = carrier::materialize(&current.carrier, current.class, successor)?;
+        let Ok(bytes) = carrier::materialize(&current.carrier, current.class, successor) else {
+            self.conflict(target, ConflictReason::InvalidCarrier, None)?;
+            return Ok(ConversionPublication::Pending);
+        };
         let mut desired = desired(&current, bytes.as_bytes());
         desired.conversion_path = note_path(&current.folders, &current.slug).ok();
         let Some((intent, Placement::Applied { stamp, captured })) = self.place(

@@ -392,6 +392,9 @@ impl CanonicalStore {
                 let sid = binding.scope.space_id.as_str();
                 let generation = binding.generation.as_bytes().as_slice();
                 let rows: Vec<ObservationRow> = if let Some((lower, upper)) = descendants {
+                    // A note key cannot end in '/'. One exclusive lower bound
+                    // lets both backends seek straight to the requested page.
+                    let lower = lower.max(after);
                     query!(
                         tx,
                         query_as,
@@ -400,12 +403,11 @@ impl CanonicalStore {
                             observation_fields!(),
                             " FROM vault_observations
                         WHERE space_id = $1 AND binding_generation = $2 AND path_key > $3
-                           AND path_key >= $4 AND path_key < $5 ORDER BY path_key LIMIT $6"
+                           AND path_key < $4 ORDER BY path_key LIMIT $5"
                         ),
                         fetch_all,
                         sid,
                         generation,
-                        &after,
                         lower,
                         upper,
                         limit
@@ -887,6 +889,8 @@ pub(super) async fn guarded_candidate_tx(
 ) -> Result<(), PortError> {
     // Stale incarnations and bindings cannot authorize a filesystem mutation.
     // Their surviving witnesses still prohibit automatic import of a match.
+    // A confirmed new owner can edit its exact path despite an old path match.
+    // The old file identity and all pending handoffs remain independent vetoes.
     let result: Option<i64> = query!(
         tx, query_scalar,
         "SELECT CAST(1 AS BIGINT) FROM vault_bindings b
@@ -909,7 +913,12 @@ pub(super) async fn guarded_candidate_tx(
                  OR (b.root_identity = $2 AND (
                      EXISTS (SELECT 1 FROM vault_observations o
                              WHERE o.space_id = b.space_id AND o.binding_generation = b.binding_generation
-                               AND o.path_key = $3)
+                               AND o.path_key = $3
+                               AND NOT EXISTS (
+                                   SELECT 1 FROM vault_observations live
+                                   WHERE live.space_id = $1 AND live.binding_generation = $7
+                                     AND live.note_id = $8 AND live.rel_path = $9
+                                     AND live.path_key = $3))
                      OR ($5 = 1 AND EXISTS (SELECT 1 FROM vault_observations o
                              WHERE o.space_id = b.space_id AND o.binding_generation = b.binding_generation
                                AND o.disk_digest = $6))
@@ -919,7 +928,8 @@ pub(super) async fn guarded_candidate_tx(
          LIMIT 1",
         fetch_optional, binding.scope.space_id.as_str(), binding.root_identity.as_bytes().as_slice(),
         &path.key, file.identity.as_bytes().as_slice(), i32::from(claimed.is_none()),
-        file.digest.as_bytes().as_slice(), binding.generation.as_bytes().as_slice()
+        file.digest.as_bytes().as_slice(), binding.generation.as_bytes().as_slice(),
+        claimed.map(NoteId::as_str), &path.relative
     )?;
     if result.is_some() {
         return Err(path_conflict(binding, path));

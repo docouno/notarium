@@ -667,6 +667,42 @@ fn assert_retained(vault: &VaultDir, slot: &Path, expected: &FileStamp, bytes: &
     path
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn private_storage_checks_preserve_live_sqlite_record_locks() {
+    use rustix::fs::{FlockOperation, fcntl_lock};
+    use std::os::fd::AsRawFd;
+
+    let fixture = Fixture::new();
+    let roots = fixture.open();
+    let v1 = roots.data_root().root().join("v1");
+    for name in super::roots::STORAGE_FILES {
+        let file = File::create(v1.join(name)).unwrap();
+        // Like SQLite, use process-associated fcntl locks, not flock.
+        fcntl_lock(&file, FlockOperation::NonBlockingLockExclusive).unwrap();
+        let fdinfo = format!("/proc/self/fdinfo/{}", file.as_raw_fd());
+        let locked = || fs::read_to_string(&fdinfo).unwrap().contains("POSIX");
+        assert!(locked(), "missing initial lock on {name}");
+        roots.verify_current().unwrap();
+        assert!(locked(), "revalidation released the lock on {name}");
+        drop(fixture.open());
+        assert!(locked(), "root opening released the lock on {name}");
+        let alias = fixture.vault.join(NOTE);
+        fs::hard_link(v1.join(name), &alias).unwrap();
+        let vault = roots.vault().unwrap();
+        assert_eq!(
+            vault.entry_kind_exact(path()).unwrap(),
+            Some(EntryKind::File)
+        );
+        assert!(vault.read(path(), 64).is_err());
+        assert!(
+            locked(),
+            "checking a vault alias released the lock on {name}"
+        );
+        fs::remove_file(alias).unwrap();
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn private_storage_rejects_an_existing_v1_symlink() {

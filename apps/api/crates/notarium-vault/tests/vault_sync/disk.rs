@@ -1,0 +1,218 @@
+use super::*;
+use notarium_vault::ConflictReason;
+
+fn conflict_at(state: &VaultStatus, path: &str, reason: ConflictReason) -> bool {
+    state
+        .conflicts
+        .iter()
+        .any(|issue| issue.path == path && issue.reason == reason)
+}
+
+async fn assert_binding(fixture: &Fixture, id: &NoteId, path: &str) {
+    let ctx = context(&fixture.scope);
+    let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
+    let observed = fixture
+        .store
+        .vault_observation_for(&ctx, &binding, id)
+        .await
+        .unwrap()
+        .unwrap();
+    let current = fixture
+        .store
+        .read_vault_note(&ctx, id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(observed.path.relative, path);
+    assert_eq!(observed.revision, current.note.revision);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cold_ambiguous_move_keeps_the_source_until_one_claim_remains() {
+    let fixture = Fixture::open().await;
+    let note = fixture.create("original", 21).await;
+    let unrelated = fixture.create("unrelated", 22).await;
+    let original = fixture.root.join("original.md");
+    let other = fixture.root.join("unrelated.md");
+    let moved = fixture.root.join("moved.md");
+    let copy = fixture.root.join("copy.md");
+    let worker = fixture.start();
+    ready(&mut worker.status(), |_| {
+        original.exists() && other.exists()
+    })
+    .await;
+    worker.shutdown().await.unwrap();
+
+    fs::rename(&original, &moved).unwrap();
+    fs::copy(&moved, &copy).unwrap();
+    let worker = fixture.start();
+    let mut status = worker.status();
+    let blocked = ready(&mut status, |state| {
+        conflict_at(state, "moved.md", ConflictReason::NameCollision)
+            && conflict_at(state, "copy.md", ConflictReason::NameCollision)
+    })
+    .await;
+    assert_binding(&fixture, &note, "original.md").await;
+
+    // Only the disputed source is protected from inferred Trash.
+    fs::remove_file(other).unwrap();
+    let deleted = ready(&mut status, |state| state.cursor > blocked.cursor).await;
+    assert!(
+        fixture
+            .store
+            .read_vault_note(&context(&fixture.scope), &unrelated)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_binding(&fixture, &note, "original.md").await;
+
+    fs::remove_file(copy).unwrap();
+    let settled = ready(&mut status, |state| state.cursor > deleted.cursor).await;
+    assert!(settled.conflicts.is_empty(), "{settled:?}");
+    assert_binding(&fixture, &note, "moved.md").await;
+    assert_eq!(disk_id(&moved), Some(note));
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn move_into_an_occupied_folder_name_is_a_local_recoverable_conflict() {
+    let fixture = Fixture::open().await;
+    let note = fixture.create("source", 23).await;
+    let sibling = fixture.create("taken", 24).await;
+    let original = fixture.root.join("source.md");
+    let occupied = fixture.root.join("taken.md");
+    let worker = fixture.start();
+    ready(&mut worker.status(), |_| {
+        original.exists() && occupied.exists()
+    })
+    .await;
+    worker.shutdown().await.unwrap();
+
+    let blocked = fixture.root.join("taken/source.md");
+    fs::create_dir(fixture.root.join("taken")).unwrap();
+    fs::rename(original, &blocked).unwrap();
+    let worker = fixture.start();
+    let mut status = worker.status();
+    let collision = ready(&mut status, |state| {
+        conflict_at(state, "taken/source.md", ConflictReason::NameCollision)
+    })
+    .await;
+    assert_binding(&fixture, &note, "source.md").await;
+    assert_eq!(disk_id(&blocked), Some(note.clone()));
+    assert_eq!(disk_id(&occupied), Some(sibling));
+    worker.shutdown().await.unwrap();
+
+    fs::rename(blocked, fixture.root.join("free.md")).unwrap();
+    let worker = fixture.start();
+    let settled = ready(&mut worker.status(), |_| true).await;
+    assert!(settled.cursor > collision.cursor);
+    assert!(settled.conflicts.is_empty(), "{settled:?}");
+    assert_binding(&fixture, &note, "free.md").await;
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unpatchable_imports_do_not_create_bindings_or_block_other_notes() {
+    let fixture = Fixture::open().await;
+    let opaque = "---\nnull\n---\nbody\n";
+    // The mapping, key, sequence and 8189 values fit the 8192-node
+    // field budget, but a newly projected identity would exceed it.
+    let full = format!("---\nvalues: [0{}]\n---\nbody\n", ",0".repeat(8188));
+    assert!(carrier::for_import(&full, DocClass::UserDoc).is_ok());
+    assert!(carrier::materialize(&full, DocClass::UserDoc, &NoteId::from_bytes([25; 16])).is_err());
+    fs::write(fixture.root.join("opaque.md"), opaque).unwrap();
+    fs::write(fixture.root.join("full.md"), &full).unwrap();
+    let valid = fixture.root.join("valid.md");
+    fs::write(&valid, "# Valid\n").unwrap();
+    let worker = fixture.start();
+    let state = ready(&mut worker.status(), |_| disk_id(&valid).is_some()).await;
+    assert_eq!(state.cursor.get(), 1);
+    let ctx = context(&fixture.scope);
+    let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
+    for (name, bytes) in [("opaque.md", opaque), ("full.md", full.as_str())] {
+        assert!(
+            conflict_at(&state, name, ConflictReason::InvalidCarrier),
+            "{state:?}"
+        );
+        assert_eq!(fs::read_to_string(fixture.root.join(name)).unwrap(), bytes);
+        assert!(
+            fixture
+                .store
+                .vault_observation_at(&ctx, &binding, name)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn freeing_an_occupied_path_retries_publication_without_a_new_revision() {
+    let fixture = Fixture::open().await;
+    let note = fixture.create("busy", 26).await;
+    let target = fixture.root.join("busy.md");
+    let external = "---\nclass: skill\n---\n# External\n";
+    fs::write(&target, external).unwrap();
+    let worker = fixture.start();
+    let mut status = worker.status();
+    let blocked = ready(&mut status, |state| {
+        conflict_at(state, "busy.md", ConflictReason::NameCollision)
+    })
+    .await;
+    assert_eq!(fs::read_to_string(&target).unwrap(), external);
+    // A second invalid save still leaves the same pending publication.
+    fs::write(&target, "---\nclass: profile\n---\n# Changed\n").unwrap();
+    ready(&mut status, |state| {
+        state.work.parsed_carriers > blocked.work.parsed_carriers
+    })
+    .await;
+    fs::remove_file(&target).unwrap();
+    let settled = ready(&mut status, |state| {
+        state.conflicts.is_empty() && disk_id(&target) == Some(note.clone())
+    })
+    .await;
+    assert_eq!(settled.cursor, blocked.cursor);
+    assert_binding(&fixture, &note, "busy.md").await;
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reverting_invalid_bytes_in_place_clears_the_diagnostic_across_restart() {
+    let fixture = Fixture::open().await;
+    let note = fixture.create("restore", 27).await;
+    let path = fixture.root.join("restore.md");
+    let worker = fixture.start();
+    let before = ready(&mut worker.status(), |_| {
+        disk_id(&path) == Some(note.clone())
+    })
+    .await;
+    let original = fs::read(&path).unwrap();
+    worker.shutdown().await.unwrap();
+
+    fs::write(&path, [0xff, 0xfe]).unwrap();
+    let worker = fixture.start();
+    let mut status = worker.status();
+    let invalid = ready(&mut status, |_| true).await;
+    assert!(
+        conflict_at(&invalid, "restore.md", ConflictReason::InvalidCarrier),
+        "{invalid:?}"
+    );
+    assert_eq!(fs::read(&path).unwrap(), [0xff, 0xfe]);
+    fs::write(&path, original).unwrap();
+    let settled = ready(&mut status, |state| state.conflicts.is_empty()).await;
+    assert_eq!(settled.cursor, before.cursor);
+    worker.shutdown().await.unwrap();
+
+    let worker = fixture.start();
+    let restarted = ready(&mut worker.status(), |_| true).await;
+    assert!(restarted.conflicts.is_empty(), "{restarted:?}");
+    assert_binding(&fixture, &note, "restore.md").await;
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}

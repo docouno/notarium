@@ -2,7 +2,7 @@ use std::{sync::Arc, time::Duration};
 
 use notarium_core::{
     DomainError,
-    auth::PendingTaint,
+    auth::{PendingTaint, SpaceKind},
     classes::DocClass,
     error::{PortError, ValidationReason},
     ids::{ContentDigest, FolderId, NoteId},
@@ -18,7 +18,7 @@ use serde::Serialize;
 use super::{
     VaultBinding, VaultFileStamp, VaultImport, VaultNote, VaultObservation, VaultPath, VaultSchema,
     storage::{
-        active_binding_tx, check_actor, check_file, check_page, check_path, delete_observation_tx,
+        active_binding_tx, check_actor, check_file, check_path, delete_observation_tx,
         guarded_candidate_tx, observation_changed, observation_for_key_tx, observation_for_note_tx,
         path_conflict, require_binding_tx, upsert_observation_tx,
     },
@@ -33,7 +33,6 @@ use crate::{
         common::{
             CommandDeadline, FolderAncestryCache, NoteHeadRow, StoredCommittedNoteRevV1,
             load_current_space_schema_tx, load_folder_ancestry_tx, load_note_head_row_opt_tx,
-            optional_read,
         },
         notes,
     },
@@ -41,6 +40,42 @@ use crate::{
     sql_exec::BackendConn,
     writer::{CommandIdentitySpec, PreparedWriteIntent},
 };
+
+// A changed root may itself be in Trash. Descend through active children
+// only. UNION visits each folder once even for overlapping notifications.
+// Drive the two parent lookups from the recursive rows on each dialect.
+const SQLITE_SUBTREE_NOTES: &str = "WITH RECURSIVE subtree(folder_id) AS (
+    SELECT folder_id FROM folder_heads
+    WHERE space_id = $1 AND folder_id IN (SELECT value FROM json_each($2))
+    UNION
+    SELECT child.folder_id
+    FROM subtree s CROSS JOIN folder_heads child INDEXED BY idx_folder_heads_parent_lifecycle
+    WHERE child.space_id = $1 AND child.parent_folder_id = s.folder_id
+      AND child.lifecycle_state = 'active'
+)
+SELECT n.note_id, n.doc_class
+FROM subtree s CROSS JOIN note_heads n INDEXED BY idx_note_heads_parent_lifecycle
+WHERE n.space_id = $1 AND n.parent_folder_id = s.folder_id
+  AND n.lifecycle_state = 'active' AND n.doc_class IN ('user-doc', 'encrypted-note', 'skill')";
+
+const PG_SUBTREE_NOTES: &str = "WITH RECURSIVE subtree(folder_id) AS (
+    SELECT folder_id FROM folder_heads
+    WHERE space_id = $1 AND folder_id IN (SELECT jsonb_array_elements_text(CAST($2 AS jsonb)))
+    UNION
+    SELECT child.folder_id
+    FROM subtree s CROSS JOIN LATERAL (
+        SELECT folder_id FROM folder_heads
+        WHERE space_id = $1 AND parent_folder_id = s.folder_id
+          AND lifecycle_state = 'active' OFFSET 0
+    ) child
+)
+SELECT n.note_id, n.doc_class
+FROM subtree s CROSS JOIN LATERAL (
+    SELECT note_id, doc_class FROM note_heads
+    WHERE space_id = $1 AND parent_folder_id = s.folder_id
+      AND lifecycle_state = 'active' AND doc_class IN ('user-doc', 'encrypted-note', 'skill')
+    OFFSET 0
+) n";
 
 fn is_vault_note(class: DocClass) -> bool {
     matches!(class, DocClass::UserDoc | DocClass::EncryptedNote)
@@ -84,20 +119,22 @@ async fn load_active_note_tx(
         return Ok(None);
     }
     let mut cache = FolderAncestryCache::default();
-    let Some((facts, ancestry)) = optional_read(
-        cache
-            .build_resource_facts_tx(
-                tx,
-                &space.space,
-                &head.parent_folder_id,
-                head.doc_class,
-                Some(note.clone()),
-                true,
-            )
-            .await,
-    )?
-    else {
-        return Ok(None);
+    // A missing active ancestor withdraws a publication. An operational
+    // error must never look like the document has gone away.
+    let (facts, ancestry) = match cache
+        .build_resource_facts_tx(
+            tx,
+            &space.space,
+            &head.parent_folder_id,
+            head.doc_class,
+            Some(note.clone()),
+            true,
+        )
+        .await
+    {
+        Ok(value) => value,
+        Err(PortError::Domain(DomainError::ResourceNotFound)) => return Ok(None),
+        Err(error) => return Err(error),
     };
     let Ok(taint) = ctx.auth().check_read(&facts) else {
         return Ok(None);
@@ -367,74 +404,38 @@ impl CanonicalStore {
         ))
     }
 
-    /// Page the affected canonical subtree by note identity. Scope and current
-    /// visibility are checked before any note identity is returned.
-    pub async fn vault_note_ids_below_folder(
+    /// Discover affected identities in one snapshot. A trashed ancestor
+    /// makes a file eligible for withdrawal. Publication independently
+    /// rechecks active ancestry, current authority and revision.
+    pub async fn vault_note_ids_below_folders(
         &self,
         ctx: &SpaceContext,
-        folder: &FolderId,
-        after: Option<&NoteId>,
-        limit: u16,
-    ) -> Result<Vec<NoteId>, PortError> {
-        let limit = check_page(limit)?;
-        let after = after.map_or_else(String::new, |note| note.as_str().to_owned());
+        folders: &[FolderId],
+    ) -> Result<Vec<(NoteId, DocClass)>, PortError> {
+        let roots = serde_json::to_string(folders)
+            .map_err(|error| internal_not_committed("vault_folder_ids", error.to_string()))?;
         self.with_read_tx_budget(Some(&ctx.budget), |tx| {
             let ctx = ctx.clone();
-            let folder = folder.clone();
             Box::pin(async move {
                 let space = load_space_record(tx, &ctx.scope().space_id).await?;
+                // check_actor limits this read to an interactive, Space-wide
+                // human. Only class grants and the Instance rule remain.
                 check_actor(ctx.auth(), ctx.scope(), &space)?;
-                let mut cache = FolderAncestryCache::default();
-                let ancestry = cache
-                    .load_ancestry_tx(tx, &space.scope.space_id, &folder, true)
-                    .await?;
-                ctx.auth()
-                    .can_view_folder(&space.space, &folder, &ancestry.ancestors)?;
-                let mut after = after;
+                let sid = &space.scope.space_id;
+                let classes = ctx.auth().readable_classes_for_project(sid, None);
+                let sql = match tx {
+                    BackendConn::Sqlite(_) => SQLITE_SUBTREE_NOTES,
+                    BackendConn::Postgres(_) => PG_SUBTREE_NOTES,
+                };
+                let rows: Vec<(String, String)> =
+                    query!(tx, query_as, sql, fetch_all, sid.as_str(), &roots)?;
                 let mut visible = Vec::new();
-                while (visible.len() as i64) < limit {
-                    let rows: Vec<(String, String, String)> = query!(
-                        tx,
-                        query_as,
-                        "WITH RECURSIVE subtree(folder_id, depth) AS (
-                            SELECT folder_id, 0 FROM folder_heads
-                            WHERE space_id = $1 AND folder_id = $2 AND lifecycle_state = 'active'
-                            UNION ALL
-                            SELECT f.folder_id, s.depth + 1
-                            FROM subtree s CROSS JOIN folder_heads f
-                            WHERE f.space_id = $1 AND f.parent_folder_id = s.folder_id
-                              AND f.lifecycle_state = 'active' AND s.depth < 256
-                         )
-                         SELECT n.note_id, n.parent_folder_id, n.doc_class
-                         FROM subtree s CROSS JOIN note_heads n
-                         WHERE n.space_id = $1 AND n.parent_folder_id = s.folder_id
-                           AND n.note_id > $3 AND n.lifecycle_state = 'active'
-                           AND n.doc_class IN ('user-doc', 'encrypted-note')
-                         ORDER BY n.note_id LIMIT $4",
-                        fetch_all,
-                        space.scope.space_id.as_str(),
-                        folder.as_str(),
-                        &after,
-                        limit
-                    )?;
-                    let full_page = rows.len() as i64 == limit;
-                    for (note, parent, class) in rows {
-                        let parent = FolderId::parse(&parent)?;
-                        let class = crate::codec::doc_class_from_db(&class)?;
-                        let (facts, _) = cache
-                            .build_resource_facts_tx(tx, &space.space, &parent, class, None, true)
-                            .await?;
-                        let authorized = ctx.auth().can_view_resource(&facts).is_ok();
-                        if authorized {
-                            visible.push(NoteId::parse(&note)?);
-                            if visible.len() as i64 == limit {
-                                break;
-                            }
-                        }
-                        after = note;
-                    }
-                    if !full_page {
-                        break;
+                for (note, class) in rows {
+                    let class = crate::codec::doc_class_from_db(&class)?;
+                    if classes.contains(&class)
+                        && (space.space.kind != SpaceKind::Instance || class == DocClass::Skill)
+                    {
+                        visible.push((NoteId::parse(&note)?, class));
                     }
                 }
                 Ok(visible)
@@ -452,32 +453,21 @@ impl CanonicalStore {
             Box::pin(async move {
                 let space = load_space_record(tx, &ctx.scope().space_id).await?;
                 check_actor(ctx.auth(), ctx.scope(), &space)?;
-                if let Some(schema) =
-                    load_current_space_schema_tx(tx, &space.scope.space_id).await?
-                {
-                    if crate::domain::folders::is_note_live_readable_tx(
-                        tx,
-                        &space.space,
-                        ctx.auth(),
-                        &schema.schema_note_id,
-                    )
-                    .await?
-                    .is_none()
-                    {
-                        return Err(DomainError::ResourceNotFound.into());
-                    }
-                    return Ok(Some(VaultSchema {
-                        revision: schema.schema_revision,
-                        fingerprint: schema.descriptor_fingerprint,
-                        fields: schema.fields,
-                    }));
-                }
+                // The accepted descriptor belongs to the Space. Trashing
+                // its carrier leaves the descriptor in force until replaced
+                // or purged, as in space_schema_snapshot.
                 ctx.auth().can_view_folder(
                     &space.space,
                     &space.root_folder_id,
                     std::slice::from_ref(&space.root_folder_id),
                 )?;
-                Ok(None)
+                Ok(load_current_space_schema_tx(tx, &space.scope.space_id)
+                    .await?
+                    .map(|schema| VaultSchema {
+                        revision: schema.schema_revision,
+                        fingerprint: schema.descriptor_fingerprint,
+                        fields: schema.fields,
+                    }))
             })
         })
         .await

@@ -575,6 +575,7 @@ pub enum FilenamePin {
     Unpinned,
     Pinned {
         note: NoteId,
+        /// The room's canonical slug, without a filesystem extension.
         filename: String,
         lease: LeaseEpoch,
     },

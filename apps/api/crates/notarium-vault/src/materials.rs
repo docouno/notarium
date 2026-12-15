@@ -62,7 +62,15 @@ pub fn schema_yaml(fields: &BTreeMap<String, FieldSchema>) -> String {
             FieldType::List(scalar) => ("list", Some(scalar_name(scalar))),
             FieldType::Map => ("map", None),
         };
-        writeln!(yaml, "  {}:\n    type: {kind}", yaml_key(key)).unwrap();
+        let key = yaml_key(key);
+        // YAML limits an implicit key to 1024 characters of source,
+        // including quotes and escapes. Longer keys need an explicit '?'.
+        if key.chars().count() > 1024 {
+            writeln!(yaml, "  ? {key}\n  :").unwrap();
+        } else {
+            writeln!(yaml, "  {key}:").unwrap();
+        }
+        writeln!(yaml, "    type: {kind}").unwrap();
         if let Some(items) = items {
             writeln!(yaml, "    items: {items}").unwrap();
         }
@@ -81,6 +89,38 @@ fn no_access(error: &PortError) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_and_escaped_schema_keys_round_trip_through_yaml() {
+        use notarium_core::{classes::DocClass, value::YamlValue};
+        let keys = ["a".repeat(1024), "b".repeat(1025), "\"".repeat(513)];
+        let fields = keys
+            .iter()
+            .map(|key| {
+                (
+                    key.clone(),
+                    FieldSchema {
+                        kind: FieldType::Map,
+                        nullable: false,
+                    },
+                )
+            })
+            .collect();
+        let yaml = schema_yaml(&fields);
+        assert!(yaml.contains(&format!("  ? {}\n  :", keys[1])));
+        let parsed =
+            notarium_syntax::frontmatter::analyze(&format!("---\n{yaml}---\n"), DocClass::UserDoc)
+                .unwrap()
+                .fields
+                .unwrap();
+        let YamlValue::Mapping(decoded) = &parsed["fields"] else {
+            panic!("expected a schema mapping");
+        };
+        assert_eq!(decoded.len(), keys.len());
+        for key in keys {
+            assert!(decoded.contains_key(&key));
+        }
+    }
 
     #[test]
     fn exports_the_typed_descriptor_in_stable_order() {
