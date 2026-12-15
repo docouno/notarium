@@ -576,10 +576,12 @@ impl<'a> Worker<'a> {
             // A save or permission change can keep the old mtime. Poll
             // through the same root and filters as startup, including new
             // files and tracked destinations that may have disappeared.
+            // Conflict copies are deliberately outside the import inventory.
+            self.clear_missing_copies(None)?;
             dirty.paths.extend(self.inventory(Path::new(""))?);
             dirty
                 .paths
-                .extend(self.reserved.tracked_paths().map(Path::to_owned));
+                .extend(self.reserved.poll_paths().map(Path::to_owned));
             dirty
                 .paths
                 .extend(self.pending.iter().map(|plan| plan.target.clone()));

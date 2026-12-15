@@ -202,10 +202,9 @@ impl Worker<'_> {
                 if !unseen.is_empty() {
                     unseen.remove(path.to_string_lossy().as_ref());
                 }
+                // Reserved files are handled by the seed or by expand,
+                // where a resolved conflict can also resume publication.
                 match (path_use(&path), entry.kind) {
-                    (PathUse::Reserved, _) => {
-                        self.reserved.observe_reserved(self.vault, &path)?;
-                    }
                     (PathUse::Notes, EntryKind::Directory) => dirs.push(path),
                     (PathUse::Notes, _) if is_note(&path) => {
                         paths.insert(path);

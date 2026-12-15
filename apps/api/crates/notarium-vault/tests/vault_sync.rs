@@ -1026,6 +1026,12 @@ async fn removing_a_completed_ciphertext_copy_clears_its_diagnostic() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn polling_clears_the_diagnostic_when_only_the_ciphertext_copy_is_removed() {
+    reconcile_diverged_ciphertext(CopyName::PollRemoval).await;
+}
+
 fn stage_note(
     fixture: &Fixture,
     binding: &notarium_canonical::vault::VaultBinding,
@@ -1062,12 +1068,18 @@ fn stage_note(
 }
 
 enum CopyName {
-    RemoveCopy { replace_parent: bool },
+    #[cfg(target_os = "linux")]
+    PollRemoval,
+    RemoveCopy {
+        replace_parent: bool,
+    },
     DisputedStage,
     Free,
     FreedOffline,
     FreedLive,
-    Purged { reuse: bool },
+    Purged {
+        reuse: bool,
+    },
 }
 
 async fn reconcile_diverged_ciphertext(name: CopyName) {
@@ -1197,7 +1209,10 @@ async fn reconcile_diverged_ciphertext(name: CopyName) {
         fixture.runtime.shutdown().await.unwrap();
         return;
     }
-    if !matches!(name, CopyName::Free | CopyName::RemoveCopy { .. }) {
+    if matches!(
+        name,
+        CopyName::FreedOffline | CopyName::FreedLive | CopyName::Purged { .. }
+    ) {
         fs::write(&conflict, "Someone else's file").unwrap();
         let worker = fixture.start();
         let status = ready(&mut worker.status(), |_| true).await;
@@ -1264,6 +1279,16 @@ async fn reconcile_diverged_ciphertext(name: CopyName) {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    let blocked = if matches!(name, CopyName::PollRemoval) {
+        let Some(blocked) = block_native_watch(&fixture) else {
+            fixture.runtime.shutdown().await.unwrap();
+            return;
+        };
+        Some(blocked)
+    } else {
+        None
+    };
     let supervisor = fixture.start();
     let mut status = supervisor.status();
     if matches!(name, CopyName::FreedLive) {
@@ -1293,6 +1318,31 @@ async fn reconcile_diverged_ciphertext(name: CopyName) {
         fs::read_to_string(&main).unwrap(),
         carrier::materialize(&from_canonical, DocClass::EncryptedNote, &note).unwrap()
     );
+    #[cfg(target_os = "linux")]
+    if let Some(blocked) = blocked {
+        use std::os::unix::fs::PermissionsExt;
+        fs::remove_file(&conflict).unwrap();
+        let cleared = tokio::time::timeout(
+            Duration::from_secs(8),
+            ready(&mut status, |state| {
+                !state
+                    .conflicts
+                    .iter()
+                    .any(|issue| issue.path == "cipher.md")
+            }),
+        )
+        .await;
+        supervisor.shutdown().await.unwrap();
+        fs::set_permissions(blocked, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(
+            cleared.expect("stale copy diagnostic").cursor,
+            settled.cursor
+        );
+        assert!(!conflict.exists());
+        assert_eq!(disk_id(&main), Some(note));
+        fixture.runtime.shutdown().await.unwrap();
+        return;
+    }
     if let CopyName::RemoveCopy { replace_parent } = name {
         supervisor.shutdown().await.unwrap();
         fs::remove_file(&main).unwrap();

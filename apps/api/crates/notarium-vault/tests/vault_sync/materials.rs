@@ -167,13 +167,31 @@ async fn polling_reports_a_manual_schema_even_before_the_first_publication() {
         }),
     )
     .await;
-    worker.shutdown().await.unwrap();
-    fs::set_permissions(&blocked, fs::Permissions::from_mode(0o700)).unwrap();
     assert_eq!(
         reported.expect("missing schema conflict").cursor,
         before.cursor
     );
-    assert_eq!(fs::read_to_string(schema).unwrap(), "manual: true\n");
+    let (through, fields) = create_due_schema(&fixture).await;
+    ready(&mut status, |state| state.cursor >= through).await;
+    assert_eq!(fs::read_to_string(&schema).unwrap(), "manual: true\n");
+
+    // Releasing the name must resume publication without another commit.
+    fs::remove_file(&schema).unwrap();
+    let published = tokio::time::timeout(
+        Duration::from_secs(8),
+        ready(&mut status, |state| {
+            schema.is_file()
+                && !state
+                    .conflicts
+                    .iter()
+                    .any(|issue| issue.path == FIELDS_SCHEMA_PATH)
+        }),
+    )
+    .await;
+    worker.shutdown().await.unwrap();
+    fs::set_permissions(&blocked, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(published.expect("schema was not published").cursor, through);
+    assert_eq!(fs::read_to_string(&schema).unwrap(), schema_yaml(&fields));
     fixture.runtime.shutdown().await.unwrap();
 }
 

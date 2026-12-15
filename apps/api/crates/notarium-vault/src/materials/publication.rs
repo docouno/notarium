@@ -487,8 +487,13 @@ impl ReservedMaterials {
         Ok(())
     }
 
-    pub(crate) fn tracked_paths(&self) -> impl Iterator<Item = &Path> {
-        self.records.keys().map(Target::path)
+    pub(crate) fn poll_paths(&self) -> impl Iterator<Item = &Path> {
+        // The schema path is reserved even before its first publication.
+        self.records
+            .keys()
+            .chain([&Target::Schema])
+            .map(Target::path)
+            .chain(self.slots.keys().map(|(slot, _)| slot.as_path()))
     }
 
     fn targets_under(&self, path: &Path) -> impl Iterator<Item = &Target> {
