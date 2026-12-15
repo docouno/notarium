@@ -7,6 +7,57 @@ use notarium_vault::{
 };
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interrupted_withdrawal_after_capture_republishes_the_restored_child() {
+    use notarium_vault::filesystem::Withdrawal;
+
+    let fixture = Fixture::open().await;
+    let note = fixture.create("restored", 106).await;
+    let target = Path::new("restored.md");
+    let file = fixture.root.join(target);
+    let worker = fixture.start();
+    let before = ready(&mut worker.status(), |_| {
+        disk_id(&file).as_ref() == Some(&note)
+    })
+    .await;
+    worker.shutdown().await.unwrap();
+
+    // The parent was restored while offline. The child's own revision and
+    // SQL binding are unchanged, but withdrawal already captured the file.
+    let ctx = context(&fixture.scope);
+    let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
+    let vault = fixture.roots.vault().unwrap();
+    let original = vault.read(target, 8192).unwrap().unwrap();
+    let id = ContentDigest::from_bytes([107; 32]);
+    let slot = VaultDir::operation_slot(target, &id.to_hex()).unwrap();
+    let record = fixture
+        .roots
+        .data_root()
+        .root()
+        .join(format!("vault-notes-{}", binding.scope.space_id))
+        .join(binding.generation.to_hex())
+        .join(format!("{}.intent", id.to_hex()));
+    let intent = serde_json::json!({
+        "scope": binding.scope, "generation": binding.generation, "id": id, "target": target,
+        "action": { "Withdraw": { "expected": original.stamp } },
+    });
+    fs::write(&record, serde_json::to_vec(&intent).unwrap()).unwrap();
+    assert!(matches!(
+        vault.withdraw(target, &slot, &original.stamp).unwrap(),
+        Withdrawal::Captured(_)
+    ));
+
+    let worker = fixture.start();
+    let after = ready(&mut worker.status(), |_| true).await;
+    assert_eq!(after.cursor, before.cursor);
+    assert!(after.conflicts.is_empty(), "{after:?}");
+    assert!(!record.exists() && !fixture.root.join(slot).exists());
+    assert_eq!(fs::read(&file).unwrap(), original.bytes);
+    assert_eq!(disk_id(&file), Some(note));
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn replay_keeps_missing_plaintext_pending_across_the_handoff_commit() {
     replay_with_displaced_plaintext(Replay::Missing).await;
 }

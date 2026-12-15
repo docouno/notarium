@@ -222,6 +222,102 @@ async fn assert_target_owner(fixture: &Fixture, note: &NoteId) {
 
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_second_git_lock_retries_the_remaining_moves_without_another_save() {
+    struct RelockOnMove {
+        first: NoteId,
+        lock: PathBuf,
+        once: std::sync::Once,
+    }
+
+    impl LiveCollabInterceptor for RelockOnMove {
+        fn filename_pin(&self, _ctx: SpaceContext, note: NoteId) -> PortFuture<'_, FilenamePin> {
+            Box::pin(async move {
+                if note == self.first {
+                    self.once.call_once(|| {
+                        fs::File::create_new(&self.lock).unwrap();
+                    });
+                }
+                Ok(FilenamePin::Unpinned)
+            })
+        }
+
+        fn intercept(&self, _request: InterceptedMutation) -> PortFuture<'_, InterceptionResult> {
+            panic!("no carrier edit expected")
+        }
+
+        fn reserve_rollback(
+            &self,
+            _ctx: SpaceContext,
+            _note: NoteId,
+            _identity: CommandIdentity,
+        ) -> PortFuture<'_, RollbackReservation> {
+            panic!("no rollback expected")
+        }
+    }
+
+    let fixture = Fixture::open().await;
+    let first = fixture.create("x", 101).await;
+    let second = fixture.create("y", 102).await;
+    let worker = fixture.start();
+    let mut status = worker.status();
+    let before = ready(&mut status, |_| true).await;
+    let lock = hold_git_lock(&fixture, &mut status).await;
+    // Both moves enter one window. The writer checks the pin for a.md
+    // after the worker has admitted the batch and before it moves b.md.
+    fixture
+        .store
+        .register_collab_interceptor(Arc::new(RelockOnMove {
+            first: first.clone(),
+            lock: lock.clone(),
+            once: std::sync::Once::new(),
+        }))
+        .unwrap();
+    let a = fixture.root.join("a.md");
+    let b = fixture.root.join("b.md");
+    fs::rename(fixture.root.join("x.md"), &a).unwrap();
+    fs::rename(fixture.root.join("y.md"), &b).unwrap();
+    fs::write(&b, "# Start\n\nInitial words.\n").unwrap();
+    for _ in 0..3 {
+        status.changed().await.unwrap();
+    }
+    fs::remove_file(&lock).unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        status.wait_for(|state| {
+            state.phase == SyncPhase::WaitingForGit
+                && state.work.parsed_carriers >= before.work.parsed_carriers + 2
+        }),
+    )
+    .await
+    .expect("the second checkout must interrupt the batch")
+    .unwrap();
+    assert!(lock.exists());
+    assert_eq!(disk_id(&b), None);
+    fs::remove_file(lock).unwrap();
+
+    // A separate import proves the worker consumed events after unlocking.
+    let marker = fixture.root.join("marker.md");
+    fs::write(&marker, "# Marker\n").unwrap();
+    let settled = ready(&mut status, |_| disk_id(&marker).is_some()).await;
+    assert!(settled.conflicts.is_empty(), "{settled:?}");
+    let ctx = context(&fixture.scope);
+    let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
+    for (note, path) in [(first, "a.md"), (second, "b.md")] {
+        let observed = fixture
+            .store
+            .vault_observation_for(&ctx, &binding, &note)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(observed.path.relative, path);
+        assert_eq!(disk_id(&fixture.root.join(path)), Some(note));
+    }
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn full_inventory_keeps_a_rename_already_queued_while_waiting_for_git() {
     pinned_queued_move(false).await;
 }

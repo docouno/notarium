@@ -304,6 +304,22 @@ async fn removing_a_skill_filename_alias_retries_it_without_a_full_inventory() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn folder_trash_and_restore_reconcile_only_affected_notes_and_bound_skills() {
+    folder_lifecycle(false, false).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interrupted_withdrawal_cannot_trash_a_restored_folder_child() {
+    folder_lifecycle(true, true).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interrupted_withdrawal_retries_when_the_directory_becomes_writable() {
+    folder_lifecycle(true, false).await;
+}
+
+async fn folder_lifecycle(blocked: bool, restart: bool) {
     let fixture = Fixture::open().await;
     let ctx = context(&fixture.scope);
     let epoch = LeaseEpoch::new(1).unwrap();
@@ -371,6 +387,20 @@ async fn folder_trash_and_restore_reconcile_only_affected_notes_and_bound_skills
     let projection = fixture.root.join("project/.abilities/audit.md");
     let mut status = worker.status();
     ready(&mut status, |_| document.exists() && projection.exists()).await;
+    #[cfg(target_os = "linux")]
+    if blocked {
+        use std::os::unix::fs::PermissionsExt;
+        let parent = document.parent().unwrap();
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o555)).unwrap();
+        let probe = parent.join(".permission-probe");
+        if fs::write(&probe, b"probe").is_ok() {
+            fs::remove_file(probe).unwrap();
+            fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).unwrap();
+            worker.shutdown().await.unwrap();
+            fixture.runtime.shutdown().await.unwrap();
+            return;
+        }
+    }
     let (trashed, through) = fixture
         .store
         .set_folder_lifecycle(
@@ -384,8 +414,43 @@ async fn folder_trash_and_restore_reconcile_only_affected_notes_and_bound_skills
         )
         .await
         .unwrap();
-    ready(&mut status, |state| state.cursor >= through).await;
-    assert!(!document.exists() && !projection.exists());
+    let retired = ready(&mut status, |state| state.cursor >= through).await;
+    assert!(!projection.exists());
+    assert_eq!(document.exists(), blocked);
+    if blocked {
+        assert!(
+            retired
+                .conflicts
+                .iter()
+                .any(|issue| issue.path == "project/child/audit.md"
+                    && issue.reason == notarium_vault::ConflictReason::UnsafePath),
+            "{retired:?}"
+        );
+    }
+    let worker = if restart {
+        worker.shutdown().await.unwrap();
+        None
+    } else {
+        Some(worker)
+    };
+    #[cfg(target_os = "linux")]
+    if blocked {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(
+            document.parent().unwrap(),
+            fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        if !restart {
+            let marker = fixture.root.join("marker.md");
+            fs::write(&marker, "# Marker\n").unwrap();
+            let settled = ready(&mut status, |_| disk_id(&marker).is_some()).await;
+            assert!(
+                !document.exists() && settled.conflicts.is_empty(),
+                "{settled:?}"
+            );
+        }
+    }
     let affected = fixture
         .store
         .vault_note_ids_below_folders(&ctx, &[project.clone(), child, project.clone()])
@@ -393,7 +458,7 @@ async fn folder_trash_and_restore_reconcile_only_affected_notes_and_bound_skills
         .unwrap();
     assert_eq!(affected.len(), 2);
     assert!(affected.contains(&(note.clone(), DocClass::UserDoc)));
-    assert!(affected.contains(&(ability, DocClass::Skill)));
+    assert!(affected.contains(&(ability.clone(), DocClass::Skill)));
 
     let (_, through) = fixture
         .store
@@ -408,7 +473,10 @@ async fn folder_trash_and_restore_reconcile_only_affected_notes_and_bound_skills
         )
         .await
         .unwrap();
-    ready(&mut status, |state| state.cursor >= through).await;
+    let worker = worker.unwrap_or_else(|| start_with_skill(&fixture, &ability));
+    let restored = ready(&mut worker.status(), |state| state.cursor >= through).await;
+    assert_eq!(restored.cursor, through, "{restored:?}");
+    assert!(restored.conflicts.is_empty(), "{restored:?}");
     assert_eq!(disk_id(&document), Some(note));
     assert_eq!(fs::read_to_string(projection).unwrap(), SKILL);
     assert!(!fixture.root.join(".abilities/audit.md").exists());

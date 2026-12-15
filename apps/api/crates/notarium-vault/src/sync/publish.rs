@@ -79,6 +79,17 @@ impl Worker<'_> {
         };
         if let Some(old) = &previous {
             let published = Path::new(&old.path.relative);
+            // Restore can arrive before an inaccessible folder becomes writable.
+            if let Some(intent) = self
+                .pending
+                .iter()
+                .find(|intent| {
+                    intent.target == published && matches!(intent.action, Action::Withdraw { .. })
+                })
+                .cloned()
+            {
+                self.cancel_unapplied_withdrawal(&intent)?;
+            }
             if target != published && self.room_pinned(id).await? {
                 target = published.to_owned();
                 self.deferred.insert(id.clone());
@@ -169,7 +180,7 @@ impl Worker<'_> {
             if self.abandon_preparation(&mut intent)? {
                 // A notification or the startup inventory may already have
                 // seen the independent file while the old name was reserved.
-                self.missing_paths.insert(intent.target);
+                self.retry_paths.insert(intent.target);
             }
         }
         Ok(())
@@ -405,12 +416,12 @@ impl Worker<'_> {
         Ok(intent)
     }
 
-    fn finish_withdrawal(&mut self, intent: &Intent) -> Result<bool, VaultError> {
+    fn take_withdrawal(&mut self, intent: &Intent) -> Result<Option<CapturedFile>, VaultError> {
         let result = match publication::remove(self.vault, intent) {
             Ok(result) => result,
             Err(error) if path_error(&error) => {
                 self.conflict(&intent.target, ConflictReason::UnsafePath, None)?;
-                return Ok(false);
+                return Ok(None);
             }
             Err(error) => return Err(error.into()),
         };
@@ -422,14 +433,98 @@ impl Worker<'_> {
                     ConflictReason::ChangedWhilePublishing,
                     preserved,
                 )?;
-                return Ok(false);
+                return Ok(None);
             }
         };
+        Ok(Some(captured))
+    }
+
+    fn finish_withdrawal(&mut self, intent: &Intent) -> Result<bool, VaultError> {
+        let Some(captured) = self.take_withdrawal(intent)? else {
+            return Ok(false);
+        };
+        self.complete_withdrawal(intent, captured)?;
+        Ok(true)
+    }
+
+    fn complete_withdrawal(
+        &mut self,
+        intent: &Intent,
+        captured: CapturedFile,
+    ) -> Result<(), VaultError> {
         self.clean_captured(intent.id, &intent.target, captured, None)?;
+        self.clear_withdrawal(intent)
+    }
+
+    fn clear_withdrawal(&mut self, intent: &Intent) -> Result<(), VaultError> {
         self.journal.finish(intent)?;
         self.pending.retain(|saved| saved.id != intent.id);
-        self.clear_conflict(&intent.target)?;
-        Ok(true)
+        self.clear_conflict(&intent.target)
+    }
+
+    // Only an active owner at this exact path can cancel an unexecuted
+    // withdrawal. A captured file still requires normal recovery.
+    fn cancel_unapplied_withdrawal(&mut self, intent: &Intent) -> Result<bool, VaultError> {
+        let slot = publication::slot(intent)?;
+        if matches!(self.vault.entry_kind_exact(&intent.target), Ok(Some(_)))
+            && matches!(self.vault.entry_kind(&slot), Ok(None))
+            && matches!(self.vault.recovered_capture(&slot), Ok(None))
+        {
+            self.clear_withdrawal(intent)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    pub(super) async fn recover_withdrawal(&mut self, intent: &Intent) -> Result<(), VaultError> {
+        let Action::Withdraw { expected } = &intent.action else {
+            return Ok(());
+        };
+        let path = vault_path(&intent.target)?;
+        let owner = self
+            .store
+            .vault_observation_at(&self.config.context, &self.binding, &path.key)
+            .await?;
+        let Some(old) = owner.filter(|old| old.path.relative == path.relative) else {
+            // Previous names of moves and purged notes have no active binding.
+            self.finish_withdrawal(intent)?;
+            return Ok(());
+        };
+        if !same_file(&old.file, expected) {
+            return self.conflict(&intent.target, ConflictReason::ChangedWhilePublishing, None);
+        }
+        if self
+            .store
+            .read_vault_note(&self.config.context, &old.note)
+            .await?
+            .is_some()
+            && self.cancel_unapplied_withdrawal(intent)?
+        {
+            return Ok(());
+        }
+        self.withdraw_bound(intent, old).await
+    }
+
+    async fn withdraw_bound(
+        &mut self,
+        intent: &Intent,
+        old: VaultObservation,
+    ) -> Result<(), VaultError> {
+        if let Some(captured) = self.take_withdrawal(intent)? {
+            // Keep the durable intent and the captured file until SQL no
+            // longer attributes our own removal to a missing user file.
+            self.forget_observation(old).await?;
+            self.complete_withdrawal(intent, captured)?;
+        }
+        Ok(())
+    }
+
+    async fn forget_observation(&mut self, old: VaultObservation) -> Result<(), VaultError> {
+        self.store
+            .remove_vault_observation(self.config.context.clone(), &self.binding, old.clone())
+            .await?;
+        self.known.remove(&old.path.key);
+        Ok(())
     }
 
     fn finish_capture(
@@ -528,28 +623,21 @@ impl Worker<'_> {
 
     async fn retire_observation(&mut self, old: VaultObservation) -> Result<(), VaultError> {
         let relative = PathBuf::from(&old.path.relative);
-        let can_forget = match self.read_disk(&relative) {
+        match self.read_disk(&relative) {
             Ok(Some(file)) if same_file(&old.file, &file.stamp) => {
-                self.withdraw(&relative, &file.stamp)?
+                let intent = self.plan_withdrawal(&relative, &file.stamp)?;
+                self.withdraw_bound(&intent, old).await
             }
             Ok(Some(_)) => {
                 self.conflict(&relative, ConflictReason::ChangedWhilePublishing, None)?;
-                true
+                self.forget_observation(old).await
             }
-            Ok(None) => true,
+            Ok(None) => self.forget_observation(old).await,
             Err(error) if path_error(&error) => {
-                self.conflict(&relative, ConflictReason::UnsafePath, None)?;
-                false
+                self.conflict(&relative, ConflictReason::UnsafePath, None)
             }
-            Err(error) => return Err(error.into()),
-        };
-        if can_forget {
-            self.store
-                .remove_vault_observation(self.config.context.clone(), &self.binding, old.clone())
-                .await?;
-            self.known.remove(&old.path.key);
+            Err(error) => Err(error.into()),
         }
-        Ok(())
     }
 
     pub(super) async fn diverged(
@@ -1106,7 +1194,7 @@ impl Worker<'_> {
             .collect::<Vec<_>>();
         for intent in withdrawals {
             self.check_stop()?;
-            self.finish_withdrawal(&intent)?;
+            self.recover_withdrawal(&intent).await?;
         }
         Ok(())
     }

@@ -344,8 +344,8 @@ impl Worker<'_> {
         mut dirty: Dirty,
         handoffs: &[VaultHandoff],
     ) -> Result<(), VaultError> {
+        dirty.paths.extend(self.retry_paths.drain());
         self.include_move_claims(&mut dirty.paths);
-        dirty.paths.extend(self.missing_paths.drain());
         if dirty.paths.is_empty() {
             return Ok(());
         }
@@ -355,16 +355,24 @@ impl Worker<'_> {
         }
         let mut publications = HashSet::new();
         let mut conversions = Vec::new();
+        let mut withdrawals = Vec::new();
+        let mut retirements = HashSet::new();
         for intent in &self.pending {
-            let Action::Publish(action) = &intent.action else {
-                continue;
-            };
+            if let Action::Publish(action) = &intent.action
+                && let Some((source, _)) = &action.retire
+            {
+                retirements.insert(source);
+            }
             if !watcher_key(&intent.target)
                 .ancestors()
                 .any(|parent| touched.contains(parent))
             {
                 continue;
             }
+            let Action::Publish(action) = &intent.action else {
+                withdrawals.push(intent.clone());
+                continue;
+            };
             let note = &action.desired.note;
             if action.purpose == PublishPurpose::Conversion
                 && !action.abandoned
@@ -389,9 +397,15 @@ impl Worker<'_> {
                 publications.insert(note.clone());
             }
         }
+        // A pending rename must finish the new name before releasing the old one.
+        withdrawals.retain(|intent| !retirements.contains(&intent.target));
         for intent in conversions {
             self.check_stop()?;
             self.recover_confirmed(&intent).await?;
+        }
+        for intent in withdrawals {
+            self.check_stop()?;
+            self.recover_withdrawal(&intent).await?;
         }
         for note in publications {
             self.check_stop()?;
@@ -677,7 +691,7 @@ impl Worker<'_> {
             } else if !self.inventory_incomplete {
                 // Incomplete coverage requires a new inventory, which already
                 // includes all SQL paths. Polling them cannot prove absence.
-                self.missing_paths.insert(PathBuf::from(old.path.relative));
+                self.retry_paths.insert(PathBuf::from(old.path.relative));
             }
         }
         Ok(())
@@ -903,7 +917,11 @@ impl Worker<'_> {
         stamp: FileStamp,
         source: &str,
     ) -> Result<(), VaultError> {
-        if !self.old_name_left(&old, &relative)? || self.git_busy() {
+        if self.git_busy() {
+            self.retry_paths.insert(relative);
+            return Ok(());
+        }
+        if !self.old_name_left(&old, &relative)? {
             return self.conflict(&relative, ConflictReason::CanonicalDiverged, None);
         }
         // A store without a registered room owner can still hold a
@@ -931,7 +949,11 @@ impl Worker<'_> {
         let Some((parent, slug)) = self.destination(&relative).await? else {
             return Ok(());
         };
-        if !self.old_name_left(&old, &relative)? || self.git_busy() {
+        if self.git_busy() {
+            self.retry_paths.insert(relative);
+            return Ok(());
+        }
+        if !self.old_name_left(&old, &relative)? {
             return self.conflict(&relative, ConflictReason::CanonicalDiverged, None);
         }
         let identity = self.identity("move", &path, &stamp, Some(&old.revision));
@@ -1246,7 +1268,7 @@ impl Worker<'_> {
     async fn delete_missing(&mut self, old: VaultObservation, loss: u64) -> Result<(), VaultError> {
         let path = Path::new(&old.path.relative);
         if self.git_busy() || !self.watcher.quiet_since(loss) {
-            self.missing_paths.insert(path.to_owned());
+            self.retry_paths.insert(path.to_owned());
             return Ok(());
         }
         if self.blocks_ordinary_input(path) || !matches!(self.vault.entry_kind(path), Ok(None)) {
@@ -1268,7 +1290,7 @@ impl Worker<'_> {
             },
         };
         if !self.watcher.quiet_since(loss) {
-            self.missing_paths.insert(path.to_owned());
+            self.retry_paths.insert(path.to_owned());
             return Ok(());
         }
         match self
@@ -1289,7 +1311,7 @@ impl Worker<'_> {
             Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
                 if diagnostic.reason == ValidationReason::CursorStale =>
             {
-                self.missing_paths.insert(path.to_owned());
+                self.retry_paths.insert(path.to_owned());
                 Ok(())
             }
             Err(PortError::Domain(_)) => {
