@@ -1029,6 +1029,9 @@ impl Worker<'_> {
             self.journal.record_conflict_copy(&conflict, &copy)?;
             self.finish_publication(intent, captured)?;
         }
+        // Record the durable copy before replacing the divergent input.
+        // A restart after that replacement can no longer infer the conflict.
+        self.conflict(target, ConflictReason::CiphertextConflict, Some(conflict))?;
         // A moved input still owns its bytes until the copy and the
         // canonical publication are durable. Retire only that exact file.
         let (expected, retire) = if target == relative {
@@ -1046,11 +1049,9 @@ impl Worker<'_> {
                 retire,
             )
             .await?
+            && target != relative
         {
-            if target != relative {
-                self.unresolved_moves.remove(&old.note);
-            }
-            self.conflict(target, ConflictReason::CiphertextConflict, Some(conflict))?;
+            self.unresolved_moves.remove(&old.note);
         }
         Ok(())
     }

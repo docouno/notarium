@@ -209,7 +209,7 @@ impl Journal {
     }
 
     pub fn conflict(&self, issue: &DiskConflict) -> io::Result<()> {
-        self.write(&entry_name(&issue.path, "conflict"), issue)
+        self.write(&entry_name(issue.key(), "conflict"), issue)
     }
 
     pub fn clear_conflict(&self, path: &str) -> io::Result<()> {
@@ -458,6 +458,19 @@ pub struct DiskConflict {
     pub path: String,
     pub reason: ConflictReason,
     pub preserved_path: Option<PathBuf>,
+}
+
+impl DiskConflict {
+    // A completed copy outlives later saves of the original. Each copy
+    // remains independently actionable until its own name disappears.
+    pub(crate) fn key(&self) -> &str {
+        if self.reason == ConflictReason::CiphertextConflict
+            && let Some(copy) = self.preserved_path.as_deref().and_then(Path::to_str)
+        {
+            return copy;
+        }
+        &self.path
+    }
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]

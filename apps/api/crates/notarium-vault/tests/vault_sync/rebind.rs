@@ -11,6 +11,7 @@ enum RebindCase {
     Restored,
     Purged,
     TemporaryHeaderLoss,
+    ReturningOwner,
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -46,6 +47,12 @@ async fn restored_vault_accepts_a_move_back_to_the_previous_name() {
     for case in [RebindCase::Restored, RebindCase::Purged] {
         rebind_after_removing_the_old_file(false, case, &["away", "again"]).await;
     }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn returning_owner_replaces_a_quarantined_file_at_the_previous_name() {
+    rebind_after_removing_the_old_file(false, RebindCase::ReturningOwner, &["away", "again"]).await;
 }
 
 async fn next_change(status: &mut watch::Receiver<VaultStatus>, cursor: SpaceSeq) -> SpaceSeq {
@@ -146,7 +153,8 @@ async fn rebind_after_removing_the_old_file(offline: bool, case: RebindCase, mov
         Some(worker)
     };
     // Keep the old inode allocated outside the watched root during restore.
-    fs::rename(&path, fixture.root.with_file_name("previous.md")).unwrap();
+    let saved = fixture.root.with_file_name("previous.md");
+    fs::rename(&path, &saved).unwrap();
     let worker = live.unwrap_or_else(|| fixture.start());
     let mut status = worker.status();
     let seeded = ready(&mut status, |_| disk_id(&path) == Some(note.clone())).await;
@@ -216,7 +224,25 @@ async fn rebind_after_removing_the_old_file(offline: bool, case: RebindCase, mov
     for &slug in moves {
         let name = format!("{slug}.md");
         let target = fixture.root.join(&name);
+        let replacing =
+            matches!(case, RebindCase::ReturningOwner) && name == previous.path.relative;
+        if replacing {
+            fs::rename(&saved, &target).unwrap();
+            let blocked =
+                tokio::time::timeout(Duration::from_secs(6), ready(&mut status, quarantined))
+                    .await
+                    .expect("the old inode must remain quarantined while the owner is away");
+            assert_eq!(blocked.cursor, cursor);
+        }
         fs::rename(&path, &target).unwrap();
+        if replacing {
+            tokio::time::timeout(
+                Duration::from_secs(6),
+                ready(&mut status, |state| state.conflicts.is_empty()),
+            )
+            .await
+            .expect("the returning owner must clear the old inode's quarantine");
+        }
         cursor = next_change(&mut status, cursor).await;
         let moved = store
             .vault_observation_for(&ctx, &active, &note)

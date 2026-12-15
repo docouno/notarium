@@ -27,6 +27,48 @@ async fn assert_binding(fixture: &Fixture, id: &NoteId, path: &str) {
     assert_eq!(observed.revision, current.note.revision);
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn offline_extension_case_change_keeps_the_original_note_editable() {
+    let fixture = Fixture::open().await;
+    let note = fixture.create("a", 20).await;
+    let original = fixture.root.join("a.md");
+    let worker = fixture.start();
+    ready(&mut worker.status(), |_| {
+        disk_id(&original).as_ref() == Some(&note)
+    })
+    .await;
+    worker.shutdown().await.unwrap();
+
+    fs::rename(&original, fixture.root.join("a.MD")).unwrap();
+    let worker = fixture.start();
+    let mut status = worker.status();
+    let seeded = ready(&mut status, |_| true).await;
+    assert!(seeded.conflicts.is_empty(), "{seeded:?}");
+    let only_name = || {
+        assert_eq!(fs::read_dir(&fixture.root).unwrap().count(), 1);
+        if original.exists() { "a.md" } else { "a.MD" }
+    };
+    let name = only_name();
+    assert_binding(&fixture, &note, name).await;
+    let path = fixture.root.join(name);
+    assert_eq!(disk_id(&path).as_ref(), Some(&note));
+    let text = fs::read_to_string(&path).unwrap();
+    fs::write(&path, text.replace("Initial words.", "After rename.")).unwrap();
+    let edited = ready(&mut status, |state| state.cursor > seeded.cursor).await;
+    assert!(edited.conflicts.is_empty(), "{edited:?}");
+    assert_binding(&fixture, &note, only_name()).await;
+    let current = fixture
+        .store
+        .read_vault_note(&context(&fixture.scope), &note)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(current.carrier, "# Start\n\nAfter rename.\n");
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cold_ambiguous_move_keeps_the_source_until_one_claim_remains() {
     let fixture = Fixture::open().await;

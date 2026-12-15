@@ -7,9 +7,7 @@ use notarium_core::{
 };
 use notarium_vault::materials::{FIELDS_SCHEMA_PATH, schema_yaml};
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn space_schema_tracks_updates_when_the_carrier_event_is_filtered_out() {
-    let fixture = Fixture::open().await;
+fn filtered_worker(fixture: &Fixture) -> VaultSupervisor {
     let reader = SpaceContext::new(
         EngineAuthContext::for_human(VerifiedHuman::attest(
             principal(),
@@ -29,7 +27,7 @@ async fn space_schema_tracks_updates_when_the_carrier_event_is_filtered_out() {
         context(&fixture.scope).budget,
     )
     .unwrap();
-    let worker = VaultSupervisor::start(
+    VaultSupervisor::start(
         fixture.roots.clone(),
         fixture.store.clone(),
         VaultConfig {
@@ -39,7 +37,45 @@ async fn space_schema_tracks_updates_when_the_carrier_event_is_filtered_out() {
             replace_binding: false,
         },
     )
-    .unwrap();
+    .unwrap()
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn filtered_feed_does_not_rescan_a_blocked_schema_directory() {
+    use std::time::UNIX_EPOCH;
+    let fixture = Fixture::open().await;
+    let blocker = fixture.root.join(".NOTARIUM");
+    fs::create_dir(&blocker).unwrap();
+    let (through, fields) = create_due_schema(&fixture).await;
+    let worker = filtered_worker(&fixture);
+    let mut status = worker.status();
+    let blocked = ready(&mut status, |state| state.cursor >= through).await;
+    assert!(!blocked.conflicts.is_empty());
+    let root = fs::File::open(&fixture.root).unwrap();
+    root.set_times(fs::FileTimes::new().set_accessed(UNIX_EPOCH))
+        .unwrap();
+    fixture.create("ordinary", 73).await;
+    ready(&mut status, |state| state.cursor > blocked.cursor).await;
+    assert_eq!(root.metadata().unwrap().accessed().unwrap(), UNIX_EPOCH);
+    fs::remove_dir(blocker).unwrap();
+    let projection = fixture.root.join(FIELDS_SCHEMA_PATH);
+    ready(&mut status, |state| {
+        state.conflicts.is_empty() && projection.is_file()
+    })
+    .await;
+    assert_eq!(
+        fs::read_to_string(projection).unwrap(),
+        schema_yaml(&fields)
+    );
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn space_schema_tracks_updates_when_the_carrier_event_is_filtered_out() {
+    let fixture = Fixture::open().await;
+    let worker = filtered_worker(&fixture);
     let mut status = worker.status();
     ready(&mut status, |_| true).await;
     let projection = fixture.root.join(FIELDS_SCHEMA_PATH);

@@ -345,6 +345,22 @@ impl Worker<'_> {
         if paths.is_empty() || self.unresolved_moves.is_empty() {
             return;
         }
+        // A moved ciphertext can be waiting solely on its copy's name,
+        // which is deliberately excluded from normal Markdown import.
+        if !self.pending.is_empty() {
+            let changed: HashSet<_> = paths.iter().map(|path| watcher_key(path)).collect();
+            for intent in &self.pending {
+                if let Action::Publish(action) = &intent.action
+                    && action.purpose == PublishPurpose::ConflictCopy
+                    && let Some(claims) = self.unresolved_moves.get(&action.desired.note)
+                    && watcher_key(&intent.target)
+                        .ancestors()
+                        .any(|parent| changed.contains(parent))
+                {
+                    paths.insert(claims.previous.clone());
+                }
+            }
+        }
         self.unresolved_moves.retain(|_, claims| {
             let touched = std::iter::once(&claims.previous)
                 .chain(&claims.targets)
@@ -386,11 +402,11 @@ impl Worker<'_> {
                     Ok(None)
                 )
             {
-                resolved.push(PathBuf::from(&issue.path));
+                resolved.push(copy.clone());
             }
         }
-        for source in resolved {
-            self.clear_conflict(&source)?;
+        for copy in resolved {
+            self.clear_conflict(&copy)?;
         }
         Ok(())
     }
@@ -705,13 +721,14 @@ impl Worker<'_> {
             // A transient save can omit the ID at a reused path. Only the
             // active owner can resume after all prior witnesses were checked.
             if quarantined
-                && let Some(old) = &binding
+                && let Some(old) = binding.as_ref().or(source.as_ref())
                 && carrier.asserted_id.as_ref() == Some(&old.note)
+                && (binding.is_some() || same_file(&old.file, &observed.stamp))
             {
                 self.clear_conflict(&relative)?;
                 // Restoring the published bytes is not a competing edit
                 // if the canonical head advanced during quarantine.
-                if same_file(&old.file, &observed.stamp) {
+                if binding.is_some() && same_file(&old.file, &observed.stamp) {
                     self.materialize(&old.note).await?;
                     continue;
                 }
@@ -1059,9 +1076,8 @@ impl Worker<'_> {
         if !self.old_name_left(&old, &relative)? {
             return self.conflict(&relative, ConflictReason::CanonicalDiverged, None);
         }
-        // A store without a registered room owner can still hold a
-        // durable lease. Avoid moving the note underneath that room.
-        if self.config.live_collaboration.is_none() && self.room_pinned(&old.note).await? {
+        // The vault and the writer can receive their room pins independently.
+        if self.room_pinned(&old.note).await? {
             self.deferred_disk
                 .insert(old.note, old.path.relative.into());
             return Ok(());

@@ -81,6 +81,117 @@ async fn pinned_disk_move_waits_for_release_without_stalling_the_feed() {
     pinned_move(false).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vault_move_rechecks_the_active_lease_in_the_writer() {
+    use notarium_canonical::vault::VaultPath;
+    use notarium_core::{error::PortError, ports::MoveNote};
+    let fixture = Fixture::open().await;
+    let note = fixture.create("source", 101).await;
+    let ctx = context(&fixture.scope);
+    let worker = fixture.start();
+    ready(&mut worker.status(), |_| {
+        fixture.root.join("source.md").exists()
+    })
+    .await;
+    worker.shutdown().await.unwrap();
+    let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
+    let original = fixture
+        .store
+        .vault_observation_for(&ctx, &binding, &note)
+        .await
+        .unwrap()
+        .unwrap();
+    // The room opens after the worker inspected the file.
+    let close = open_session(&fixture, &note).await;
+    let result = fixture
+        .store
+        .move_vault_note(
+            ctx.clone(),
+            &binding,
+            original.clone(),
+            VaultPath {
+                relative: "target.md".into(),
+                key: "target.md".into(),
+            },
+            Mutation {
+                identity: identity(&fixture.scope, 102),
+                preconditions: Preconditions::default(),
+                input: MoveNote {
+                    note: note.clone(),
+                    parent: None,
+                    slug: "target".into(),
+                },
+            },
+        )
+        .await;
+    assert!(
+        matches!(result, Err(PortError::Unavailable(_))),
+        "{result:?}"
+    );
+    assert_eq!(
+        fixture
+            .store
+            .vault_observation_for(&ctx, &binding, &note)
+            .await
+            .unwrap(),
+        Some(original)
+    );
+    fixture
+        .store
+        .close_collab_session(&ctx.budget, close)
+        .await
+        .unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vault_only_filename_pin_defers_an_external_rename_until_release() {
+    let fixture = Fixture::open().await;
+    let note = fixture.create("source", 101).await;
+    let source = fixture.root.join("source.md");
+    let room = Arc::new(RoomPin {
+        note: note.clone(),
+        held: AtomicBool::new(true),
+    });
+    // Only the vault knows about this pin. The writer cannot defer the move.
+    let worker = fixture.start_with_collaboration(Some(room.clone()));
+    let mut status = worker.status();
+    let before = ready(&mut status, |_| disk_id(&source) == Some(note.clone())).await;
+    let ctx = context(&fixture.scope);
+    let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
+    let original = fixture
+        .store
+        .vault_observation_for(&ctx, &binding, &note)
+        .await
+        .unwrap()
+        .unwrap();
+
+    fs::rename(&source, fixture.root.join("target.md")).unwrap();
+    let held = ready(&mut status, |state| {
+        state.work.parsed_carriers > before.work.parsed_carriers
+    })
+    .await;
+    assert_eq!(held.cursor, before.cursor);
+    let cursor = assert_unblocked(&fixture, &mut status, &note).await;
+    let current = fixture
+        .store
+        .read_vault_note(&ctx, &note)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(current.note.revision, original.revision);
+    assert_eq!(current.slug, "source");
+
+    room.held.store(false, Ordering::Release);
+    let settled = ready(&mut status, |state| state.cursor > cursor).await;
+    assert_eq!(settled.cursor.get(), cursor.get() + 1);
+    assert!(settled.conflicts.is_empty(), "{settled:?}");
+    assert_target_owner(&fixture, &note).await;
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pinned_move_retains_the_paired_rename_when_the_header_is_removed() {

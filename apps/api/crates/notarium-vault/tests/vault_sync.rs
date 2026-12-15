@@ -1007,6 +1007,22 @@ async fn offline_move_of_diverged_ciphertext_preserves_both_versions_across_rest
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn freeing_only_the_ciphertext_copy_name_resumes_an_offline_move() {
+    reconcile_diverged_ciphertext(CopyName::MovedBlocked { alias: false }).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn freeing_a_case_alias_of_the_ciphertext_copy_resumes_an_offline_move() {
+    reconcile_diverged_ciphertext(CopyName::MovedBlocked { alias: true }).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ciphertext_copy_stays_visible_across_a_new_canonical_revision_and_restart() {
+    reconcile_diverged_ciphertext(CopyName::NewRevision).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reverting_to_the_canonical_ciphertext_clears_a_blocked_copy() {
     reconcile_diverged_ciphertext(CopyName::Reverted).await;
 }
@@ -1086,6 +1102,10 @@ enum CopyName {
     DisputedStage,
     Free,
     MovedOffline,
+    MovedBlocked {
+        alias: bool,
+    },
+    NewRevision,
     Reverted,
     FreedOffline,
     FreedLive,
@@ -1095,7 +1115,9 @@ enum CopyName {
 }
 
 async fn reconcile_diverged_ciphertext(name: CopyName) {
+    use notarium_core::ids::RevisionId;
     use notarium_core::ports::{ExternalObservation, ExternalObservationResult, ObservedContent};
+    use notarium_vault::ConflictReason;
     const FIRST_ARMOR: &str = include_str!("../../notarium-syntax/tests/fixtures/age-v1.asc");
     const OTHER_ARMOR: &str = include_str!("fixtures/offline-conflict.asc");
     fn encrypted(title: &str, armor: &str) -> String {
@@ -1152,45 +1174,83 @@ async fn reconcile_diverged_ciphertext(name: CopyName) {
     .unwrap();
     fs::write(&main, &from_disk).unwrap();
     let from_canonical = encrypted("Canonical edition", FIRST_ARMOR);
-    let result = fixture
-        .store
-        .accept_external_observation(
-            context(&fixture.scope),
-            Mutation {
-                identity: identity(&fixture.scope, 73),
-                preconditions: Preconditions {
-                    revision: Some(initial.value.revision.clone()),
-                    ..Default::default()
+    let advance = async |base_revision: RevisionId, source: &str, tag| {
+        let result = fixture
+            .store
+            .accept_external_observation(
+                context(&fixture.scope),
+                Mutation {
+                    identity: identity(&fixture.scope, tag),
+                    preconditions: Preconditions {
+                        revision: Some(base_revision.clone()),
+                        ..Default::default()
+                    },
+                    input: ExternalObservation {
+                        note: note.clone(),
+                        observed_digest: notarium_syntax::content_digest(source),
+                        base_revision,
+                        disk_identity: ContentDigest::from_bytes([tag; 32]),
+                        content: ObservedContent::Carrier(source.into()),
+                    },
                 },
-                input: ExternalObservation {
-                    note: note.clone(),
-                    observed_digest: ContentDigest::from_bytes(
-                        *blake3::hash(from_canonical.as_bytes()).as_bytes(),
-                    ),
-                    base_revision: initial.value.revision,
-                    disk_identity: ContentDigest::from_bytes([73; 32]),
-                    content: ObservedContent::Carrier(from_canonical.clone()),
-                },
-            },
-        )
-        .await
-        .unwrap();
-    let ExternalObservationResult::Committed(committed) = result else {
-        panic!("expected a separate canonical revision: {result:?}");
+            )
+            .await
+            .unwrap();
+        let ExternalObservationResult::Committed(committed) = result else {
+            panic!("expected a separate canonical revision: {result:?}");
+        };
+        committed
     };
+    let committed = advance(initial.value.revision, &from_canonical, 73).await;
     let conflict = directory.join(
         carrier::conflict_filename("cipher", &committed.value.revision)
             .unwrap()
             .as_str(),
     );
     let projected = carrier::materialize(&from_canonical, DocClass::EncryptedNote, &note).unwrap();
-    if matches!(name, CopyName::MovedOffline) {
+    if matches!(name, CopyName::MovedOffline | CopyName::MovedBlocked { .. }) {
         let moved = directory.join("moved.md");
         fs::rename(&main, &moved).unwrap();
-        for _ in 0..2 {
+        let blocked = !matches!(name, CopyName::MovedOffline);
+        let blocker = if matches!(name, CopyName::MovedBlocked { alias: true }) {
+            conflict.with_extension("MD")
+        } else {
+            conflict.clone()
+        };
+        if blocked {
+            fs::write(&blocker, "Someone else's file").unwrap();
+        }
+        for launch in 0..2 {
             let worker = fixture.start();
-            let settled = ready(&mut worker.status(), |_| true).await;
+            let mut status = worker.status();
+            let mut settled = ready(&mut status, |_| true).await;
+            if blocked && launch == 0 {
+                assert!(settled.conflicts.iter().any(|issue| {
+                    issue.reason == ConflictReason::NameCollision
+                        && issue.preserved_path.as_deref() == conflict.strip_prefix(&directory).ok()
+                }));
+                assert_eq!(fs::read_to_string(&moved).unwrap(), from_disk);
+                assert_eq!(fs::read_to_string(&blocker).unwrap(), "Someone else's file");
+                assert!(!main.exists());
+                fs::remove_file(&blocker).unwrap();
+                settled = tokio::time::timeout(
+                    Duration::from_secs(8),
+                    ready(&mut status, |state| {
+                        state
+                            .conflicts
+                            .iter()
+                            .any(|issue| issue.reason == ConflictReason::CiphertextConflict)
+                    }),
+                )
+                .await
+                .expect("freeing only the copy name should resume the moved save");
+            }
             assert_eq!(settled.cursor, committed.receipt.seq());
+            assert_eq!(settled.conflicts.len(), 1, "{settled:?}");
+            assert_eq!(
+                settled.conflicts[0].reason,
+                ConflictReason::CiphertextConflict
+            );
             assert_eq!(fs::read_to_string(&main).unwrap(), projected);
             assert_eq!(fs::read_to_string(&conflict).unwrap(), from_disk);
             assert!(!moved.exists());
@@ -1203,7 +1263,6 @@ async fn reconcile_diverged_ciphertext(name: CopyName) {
     if matches!(name, CopyName::DisputedStage) {
         // The operation has an exact staged stamp, but the slot now holds
         // a third version. Keep its location visible through the retry.
-        use notarium_vault::ConflictReason;
         let ctx = context(&fixture.scope);
         let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
         let head = fixture
@@ -1352,11 +1411,49 @@ async fn reconcile_diverged_ciphertext(name: CopyName) {
         settled
             .conflicts
             .iter()
-            .any(|issue| issue.reason == notarium_vault::ConflictReason::CiphertextConflict),
+            .any(|issue| issue.reason == ConflictReason::CiphertextConflict),
         "{settled:?}"
     );
     assert_eq!(fs::read_to_string(&conflict).unwrap(), from_disk);
     assert_eq!(fs::read_to_string(&main).unwrap(), projected);
+    if matches!(name, CopyName::NewRevision) {
+        let next = encrypted("Later canonical edition", FIRST_ARMOR);
+        let updated = advance(committed.value.revision, &next, 74).await;
+        let expected = carrier::materialize(&next, DocClass::EncryptedNote, &note).unwrap();
+        let check_copy = |state: &VaultStatus| {
+            let [issue] = state.conflicts.as_slice() else {
+                panic!("expected the original ciphertext conflict: {state:?}");
+            };
+            assert_eq!(issue.reason, ConflictReason::CiphertextConflict);
+            assert_eq!(issue.path, "cipher.md");
+            assert_eq!(
+                issue.preserved_path.as_deref(),
+                conflict.strip_prefix(&directory).ok()
+            );
+            assert_eq!(state.cursor, updated.receipt.seq());
+            assert_eq!(fs::read_to_string(&main).unwrap(), expected);
+            assert_eq!(fs::read_to_string(&conflict).unwrap(), from_disk);
+            assert_eq!(fs::read_dir(&directory).unwrap().count(), 2);
+        };
+        check_copy(&ready(&mut status, |state| state.cursor == updated.receipt.seq()).await);
+        supervisor.shutdown().await.unwrap();
+        let worker = fixture.start();
+        let mut status = worker.status();
+        check_copy(&ready(&mut status, |_| true).await);
+        fs::remove_file(&conflict).unwrap();
+        let cleared = tokio::time::timeout(
+            Duration::from_secs(8),
+            ready(&mut status, |state| state.conflicts.is_empty()),
+        )
+        .await
+        .expect("removing the original copy should clear its diagnostic");
+        assert_eq!(cleared.cursor, updated.receipt.seq());
+        assert_eq!(fs::read_to_string(&main).unwrap(), expected);
+        assert!(!conflict.exists());
+        worker.shutdown().await.unwrap();
+        fixture.runtime.shutdown().await.unwrap();
+        return;
+    }
     #[cfg(target_os = "linux")]
     if let Some(blocked) = blocked {
         use std::os::unix::fs::PermissionsExt;

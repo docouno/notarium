@@ -353,7 +353,7 @@ impl<'a> Worker<'a> {
         let conflicts = journal
             .conflicts()?
             .into_iter()
-            .map(|issue| (issue.path.clone(), issue))
+            .map(|issue| (issue.key().to_owned(), issue))
             .collect();
         Ok(Self {
             roots,
@@ -443,13 +443,13 @@ impl<'a> Worker<'a> {
             return Ok(());
         }
         let issue = DiskConflict {
-            path: path.clone(),
+            path,
             reason,
             preserved_path,
         };
-        if self.conflicts.get(&path) != Some(&issue) {
+        if self.conflicts.get(issue.key()) != Some(&issue) {
             self.journal.conflict(&issue)?;
-            self.conflicts.insert(path, issue);
+            self.conflicts.insert(issue.key().to_owned(), issue);
         }
         Ok(())
     }

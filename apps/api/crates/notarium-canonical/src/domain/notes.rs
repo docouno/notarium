@@ -2917,7 +2917,13 @@ pub(crate) async fn move_note_with_vault(
             })
             .await?;
         space.scope.check(ctx.scope())?;
-        (space, MovePin::Checked)
+        // A room may have opened since the vault inspected the disk move.
+        let pin = if vault.is_some() {
+            MovePin::RequireInactive(store.inner.room_fences.clone())
+        } else {
+            MovePin::Checked
+        };
+        (space, pin)
     };
 
     let mut intent = build_move_note_intent(
@@ -3041,7 +3047,7 @@ pub(crate) async fn move_note_to_impl(
 // A move can follow the creation or restoration of the same note in this batch.
 enum MovePin {
     Checked,
-    NoActiveSource(Arc<super::RoomFenceTable>),
+    RequireInactive(Arc<super::RoomFenceTable>),
     UnpinnedAt {
         fences: Arc<super::RoomFenceTable>,
         observed_active_lease: Option<LeaseEpoch>,
@@ -3076,7 +3082,7 @@ async fn lock_move_pin_tx(
 ) -> Result<Option<tokio::sync::OwnedMutexGuard<notarium_core::ports::RoomFenceState>>, PortError> {
     let (fences, expected_lease, expected_slug) = match pin {
         MovePin::Checked => return Ok(None),
-        MovePin::NoActiveSource(fences) => {
+        MovePin::RequireInactive(fences) => {
             if is_note_room_active_tx(tx, &fences, scope, &head.note_id).await? {
                 return Err(move_pin_changed());
             }
@@ -3154,7 +3160,7 @@ async fn prepare_batch_move_pin(
     {
         Ok(_) => prepare_unpinned_move(store, interceptor.as_ref(), ctx, &input.note).await,
         Err(PortError::Domain(DomainError::ResourceNotFound)) => {
-            Ok(MovePin::NoActiveSource(store.inner.room_fences.clone()))
+            Ok(MovePin::RequireInactive(store.inner.room_fences.clone()))
         }
         Err(error) => Err(error),
     }

@@ -56,7 +56,9 @@ pub(crate) fn path_use(path: &Path) -> PathUse {
 
 pub(crate) fn is_note(path: &Path) -> bool {
     path_use(path) == PathUse::Notes
-        && path.extension().is_some_and(|ext| ext == "md")
+        && path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
         && !path
             .file_stem()
             .and_then(|name| name.to_str())
