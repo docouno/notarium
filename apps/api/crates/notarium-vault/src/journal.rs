@@ -20,7 +20,7 @@ use crate::{
     sync::PendingMint,
 };
 
-const MAX_ENTRY_BYTES: u64 = 32 * 1024;
+pub(crate) const MAX_ENTRY_BYTES: u64 = 32 * 1024;
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) enum PublishPurpose {
@@ -314,11 +314,24 @@ impl Journal {
     }
 
     fn write<T: Serialize>(&self, name: &str, record: &T) -> io::Result<()> {
-        write_record(&self.dir, name, record)
+        write_record(&self.dir, name, record, MAX_ENTRY_BYTES)
     }
 }
 
-pub(crate) fn write_record(dir: &Dir, name: &str, record: &impl Serialize) -> io::Result<()> {
+pub(crate) fn write_record(
+    dir: &Dir,
+    name: &str,
+    record: &impl Serialize,
+    limit: u64,
+) -> io::Result<()> {
+    // Never replace a recoverable record with one that cannot be reopened.
+    let bytes = serde_json::to_vec(record)?;
+    if bytes.len() as u64 > limit {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "vault journal entry exceeds its read limit",
+        ));
+    }
     let temporary = format!(".{}.tmp", random_digest()?.to_hex());
     let mut settings = OpenOptions::new();
     settings
@@ -327,7 +340,7 @@ pub(crate) fn write_record(dir: &Dir, name: &str, record: &impl Serialize) -> io
         .follow(FollowSymlinks::No);
     let mut file = dir.open_with(&temporary, &settings)?;
     let result = (|| {
-        serde_json::to_writer(&mut file, record)?;
+        file.write_all(&bytes)?;
         file.flush()?;
         file.sync_all()?;
         drop(file);
@@ -399,4 +412,21 @@ pub enum ConflictReason {
     ClaimedPurgedIdentity,
     UnresolvedPublication,
     ReservedMaterial,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_record_that_cannot_be_read_back_never_replaces_the_last_valid_record() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = Dir::open_ambient_dir(temp.path(), cap_std::ambient_authority()).unwrap();
+        write_record(&dir, "state", &"ab", 4).unwrap();
+        assert_eq!(
+            write_record(&dir, "state", &"abc", 4).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(read_record::<String>(&dir, "state", 4).unwrap(), "ab");
+    }
 }

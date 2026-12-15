@@ -8,7 +8,7 @@ use notarium_canonical::vault::VaultHandoff;
 use notarium_core::{
     DomainError,
     classes::DocClass,
-    error::{PortError, ValidationReason},
+    error::{CommitEffect, PortError, ValidationReason},
     ids::{CommandKey, ContentDigest, LeaseEpoch, LineageEpoch, NoteId, PrincipalId, RevisionId},
     model::HistoryScope,
     ports::{Committed, MintAndPurge, MintAndPurgeResult, Mutation, NoteWritePort, Preconditions},
@@ -95,6 +95,9 @@ impl Worker<'_> {
     ) -> Result<Conversion, VaultError> {
         self.check_stop()?;
         self.binding.scope.check(&request.identity.scope)?;
+        if let Some(slug) = &request.input.new_slug {
+            notarium_syntax::unicode::PortableFilename::note_slug(slug)?;
+        }
         // Only edit_note accepts a schema precondition. Do not stage a
         // conversion that could be replayed without the caller's condition.
         if request.preconditions.schema_revision.is_some() {
@@ -186,6 +189,26 @@ impl Worker<'_> {
     }
 
     async fn commit_prepared(
+        &mut self,
+        prepared: &PendingMint,
+        request: Mutation<MintAndPurge>,
+    ) -> Result<Committed<MintAndPurgeResult>, VaultError> {
+        let result = self.submit_mint(prepared, request).await;
+        if let Err(error) = &result {
+            // Only a lost reply needs command replay. A rejected request
+            // must not take effect after the user resolves a name collision.
+            let uncertain = matches!(error, VaultError::Canonical(
+                PortError::Unavailable(failure) | PortError::DeadlineExceeded(failure)
+                | PortError::Cancelled(failure) | PortError::Internal(failure)
+            ) if failure.effect() == CommitEffect::Unknown);
+            if !uncertain {
+                self.retire_preparation(prepared)?;
+            }
+        }
+        result
+    }
+
+    async fn submit_mint(
         &mut self,
         prepared: &PendingMint,
         request: Mutation<MintAndPurge>,
@@ -324,14 +347,9 @@ impl Worker<'_> {
                     self.finish_committed_mint(&committed).await;
                     self.retire_preparation(&prepared)?;
                 }
-                Err(
-                    VaultError::ConversionConflict | VaultError::Canonical(PortError::Domain(_)),
-                ) => {
-                    self.conflict(
-                        &prepared.target,
-                        ConflictReason::UnresolvedPublication,
-                        Some(slot),
-                    )?;
+                Err(VaultError::ConversionConflict) => {}
+                Err(VaultError::Canonical(PortError::Domain(_))) => {
+                    self.conflict(&prepared.target, ConflictReason::CanonicalDiverged, None)?;
                 }
                 Err(VaultError::Filesystem(error)) if path_error(&error) => {
                     self.conflict(&prepared.target, ConflictReason::UnsafePath, None)?;

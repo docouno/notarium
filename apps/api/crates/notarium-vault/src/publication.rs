@@ -60,11 +60,16 @@ pub(crate) fn place(
         expected,
         staged,
         abandoned,
-        ..
+        retire,
     } = action.as_mut();
     if *abandoned || digest(bytes) != desired.disk_digest {
         return Err(invalid());
     }
+    let mode = match (&*purpose, retire.as_ref()) {
+        (PublishPurpose::Conversion, _) => PublishMode::Conversion,
+        (PublishPurpose::Note, Some((source, stamp))) => PublishMode::Retiring(source, stamp),
+        _ => PublishMode::Regular,
+    };
     let displaced = VaultDir::displaced_slot(&slot)?;
     let Some(stage) = staged else {
         if vault.entry_kind(&slot)?.is_some() || vault.entry_kind(&displaced)?.is_some() {
@@ -78,9 +83,7 @@ pub(crate) fn place(
         if expected.is_none() && vault.entry_kind(target)?.is_some() {
             return Ok(Placement::Conflict(None));
         }
-        if let Some(dir) = target.parent() {
-            vault.create_dir_all(dir)?;
-        }
+        vault.prepare_parent(target, mode)?;
         let stamp = vault.stage(target, &slot, bytes)?;
         *staged = Some(stamp);
         journal.save(intent)?;
@@ -91,10 +94,6 @@ pub(crate) fn place(
     {
         return Ok(applied);
     }
-    let mode = match purpose {
-        PublishPurpose::Conversion => PublishMode::Conversion,
-        _ => PublishMode::Regular,
-    };
     match vault.publish(target, &slot, expected.as_ref(), stage, mode)? {
         Publication::Applied {
             published,
@@ -137,19 +136,11 @@ pub(crate) fn recover_published(
 }
 
 /// A newer canonical head alone carries no evidence about the namespace.
-/// The old name and both slots must still describe an unapplied operation.
+/// Once staged, the old name and both slots must still match the operation.
 pub(crate) fn is_unapplied(vault: &VaultDir, intent: &Intent) -> io::Result<bool> {
     let Action::Publish(action) = &intent.action else {
         return Err(invalid());
     };
-    match (
-        &action.expected,
-        vault.read(&intent.target, MAX_NOTE_BYTES)?,
-    ) {
-        (None, None) => {}
-        (Some(expected), Some(actual)) if same(expected, &actual.stamp) => {}
-        _ => return Ok(false),
-    }
     let stage = slot(intent)?;
     let displaced = VaultDir::displaced_slot(&stage)?;
     if vault.entry_kind(&displaced)?.is_some()
@@ -157,6 +148,19 @@ pub(crate) fn is_unapplied(vault: &VaultDir, intent: &Intent) -> io::Result<bool
         || vault.recovered_capture(&stage)?.is_some()
     {
         return Ok(false);
+    }
+    // Publication requires a durable stage stamp before any rename. An
+    // occupied target alone cannot prevent retiring an empty preparation.
+    if action.staged.is_none() && vault.entry_kind(&stage)?.is_none() {
+        return Ok(true);
+    }
+    match (
+        &action.expected,
+        vault.read(&intent.target, MAX_NOTE_BYTES)?,
+    ) {
+        (None, None) => {}
+        (Some(expected), Some(actual)) if same(expected, &actual.stamp) => {}
+        _ => return Ok(false),
     }
     if let Some(expected) = &action.staged
         && let Some(actual) = vault.read(&stage, MAX_NOTE_BYTES)?
@@ -236,7 +240,7 @@ fn capture_if_changed(
 }
 
 pub(crate) enum Removal {
-    Withdrawn(Option<CapturedFile>),
+    Withdrawn(CapturedFile),
     Conflict(Option<PathBuf>),
 }
 
@@ -246,25 +250,30 @@ pub(crate) fn remove(vault: &VaultDir, intent: &Intent) -> io::Result<Removal> {
     };
     let slot = slot(intent)?;
     if vault.recovered_capture(&slot)?.is_some() {
-        return Ok(Removal::Withdrawn(Some(CapturedFile {
+        return Ok(Removal::Withdrawn(CapturedFile {
             path: slot,
             stamp: expected.clone(),
-        })));
+        }));
     }
     if let Some(capture) = vault.read(&slot, MAX_NOTE_BYTES)? {
         vault.sync_parent(&slot)?;
         return Ok(if same(&capture.stamp, expected) {
-            Removal::Withdrawn(Some(CapturedFile {
+            Removal::Withdrawn(CapturedFile {
                 path: slot,
                 stamp: capture.stamp,
-            }))
+            })
         } else {
             Removal::Conflict(Some(slot))
         });
     }
     match vault.withdraw(&intent.target, &slot, expected)? {
-        Withdrawal::Captured(file) => Ok(Removal::Withdrawn(Some(file))),
-        Withdrawal::Missing => Ok(Removal::Withdrawn(None)),
+        Withdrawal::Captured(file) => Ok(Removal::Withdrawn(file)),
+        // A crash after the rename can leave both names absent when a
+        // directory moved. Cleanup must retain the unlocated witness.
+        Withdrawal::Missing => Ok(Removal::Withdrawn(CapturedFile {
+            path: slot,
+            stamp: expected.clone(),
+        })),
         Withdrawal::Conflict => Ok(Removal::Conflict(first_present(vault, [&slot])?)),
     }
 }

@@ -51,4 +51,5 @@ windows-sys = { workspace = true, features = [
 ] }
 
 [dev-dependencies]
+notarium-canonical = { workspace = true, features = ["test-support"] }
 tempfile = { workspace = true }

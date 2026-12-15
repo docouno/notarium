@@ -7,6 +7,141 @@ use notarium_core::{
 use notarium_vault::materials::{FIELDS_SCHEMA_PATH, schema_yaml};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn space_schema_tracks_updates_when_the_carrier_event_is_filtered_out() {
+    let fixture = Fixture::open().await;
+    let reader = SpaceContext::new(
+        EngineAuthContext::for_human(VerifiedHuman::attest(
+            principal(),
+            GrantId::from_bytes([15; 16]),
+            BTreeMap::from([(
+                fixture.scope.space_id.clone(),
+                SpaceGrant {
+                    role: SpaceRole::Editor,
+                    read_classes: [DocClass::EncryptedNote].into(),
+                    write_classes: [DocClass::EncryptedNote].into(),
+                    project_root: None,
+                },
+            )]),
+            false,
+        )),
+        fixture.scope.clone(),
+        context(&fixture.scope).budget,
+    )
+    .unwrap();
+    let worker = VaultSupervisor::start(
+        fixture.roots.clone(),
+        fixture.store.clone(),
+        VaultConfig {
+            context: reader,
+            owned_abilities: vec![],
+            live_collaboration: None,
+            replace_binding: false,
+        },
+    )
+    .unwrap();
+    let mut status = worker.status();
+    ready(&mut status, |_| true).await;
+    let projection = fixture.root.join(FIELDS_SCHEMA_PATH);
+    assert!(!projection.exists());
+    let fields = BTreeMap::from([(
+        "due".into(),
+        FieldSchema {
+            kind: FieldType::Scalar(ScalarType::Date),
+            nullable: false,
+        },
+    )]);
+    let updated = fixture
+        .store
+        .update_space_schema(
+            context(&fixture.scope),
+            Mutation {
+                identity: identity(&fixture.scope, 69),
+                preconditions: Preconditions::default(),
+                input: UpdateSpaceSchema {
+                    schema_note: NoteId::from_bytes([69; 16]),
+                    parent: None,
+                    slug: "fields".into(),
+                    carrier: "# Fields\n".into(),
+                    schema: fields.clone(),
+                    expected_schema_revision: None,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    ready(&mut status, |state| state.cursor >= updated.receipt.seq()).await;
+    assert!(!fixture.root.join("fields.md").exists());
+    assert_eq!(
+        fs::read_to_string(projection).unwrap(),
+        schema_yaml(&fields)
+    );
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restoring_a_manually_edited_skill_finishes_its_pending_unbind() {
+    let fixture = Fixture::open().await;
+    let ability = NoteId::from_bytes([70; 16]);
+    let source = "---\nclass: skill\nkind: skill\nname: audit\n---\n# Audit\n";
+    fixture
+        .store
+        .create_note_at(
+            human_context(&fixture.scope, true),
+            Mutation {
+                identity: identity(&fixture.scope, 70),
+                preconditions: Preconditions::default(),
+                input: CreateNoteAt {
+                    note: ability.clone(),
+                    destination: NoteDestination::EnsureSuffix {
+                        base: None,
+                        suffix: ".abilities".into(),
+                    },
+                    slug: "audit".into(),
+                    class: DocClass::Skill,
+                    carrier: source.into(),
+                    folder_page: false,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let worker = VaultSupervisor::start(
+        fixture.roots.clone(),
+        fixture.store.clone(),
+        VaultConfig {
+            context: context(&fixture.scope),
+            owned_abilities: vec![ability],
+            live_collaboration: None,
+            replace_binding: false,
+        },
+    )
+    .unwrap();
+    let relative = ".abilities/audit.md";
+    let path = fixture.root.join(relative);
+    ready(&mut worker.status(), |_| path.exists()).await;
+    worker.shutdown().await.unwrap();
+
+    fs::write(&path, "manual edit").unwrap();
+    let unbound = fixture.start();
+    let mut status = unbound.status();
+    ready(&mut status, |state| {
+        state.conflicts.iter().any(|issue| issue.path == relative)
+    })
+    .await;
+    assert_eq!(fs::read_to_string(&path).unwrap(), "manual edit");
+    // Restore the exact witnessed bytes without replacing the inode.
+    fs::write(&path, source).unwrap();
+    ready(&mut status, |state| {
+        !state.conflicts.iter().any(|issue| issue.path == relative)
+    })
+    .await;
+    assert!(!path.exists());
+    unbound.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn folder_trash_and_restore_reconcile_only_affected_notes_and_bound_skills() {
     let fixture = Fixture::open().await;
     let ctx = context(&fixture.scope);

@@ -387,7 +387,7 @@ impl Worker<'_> {
                 return Ok(false);
             }
         };
-        self.finish_capture(intent, captured, None)?;
+        self.clean_captured(intent.id, &intent.target, captured, None)?;
         self.journal.finish(intent)?;
         self.pending.retain(|saved| saved.id != intent.id);
         self.clear_conflict(&intent.target)?;
@@ -610,6 +610,16 @@ impl Worker<'_> {
     ) -> Result<bool, VaultError> {
         let locator = vault_path(path)?;
         let identity = file_identity(&stamp.identity);
+        // The SQL handoff can already be complete while a displaced inode
+        // remains in recovery. A renamed file can also lose its ID header.
+        if self
+            .captures
+            .values()
+            .any(|capture| capture.expected.identity == stamp.identity)
+        {
+            self.conflict(path, ConflictReason::ClaimedPurgedIdentity, None)?;
+            return Ok(true);
+        }
         let mut matching = handoffs
             .iter()
             .filter(|handoff| {

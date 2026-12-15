@@ -101,8 +101,10 @@ pub struct VaultEntry {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum PublishMode {
+pub enum PublishMode<'a> {
     Regular,
+    /// The journal retains this witness until the old file can be withdrawn.
+    Retiring(&'a Path, &'a FileStamp),
     /// The existing file may contain plaintext. Its bytes must never be copied.
     Conversion,
 }
@@ -171,7 +173,7 @@ impl VaultDir {
     }
 
     pub fn open_dir(&self, path: &Path) -> io::Result<Dir> {
-        self.open_or_create_dir(path, false)
+        self.open_or_create_dir(path, false, None)
     }
 
     /// Makes observed namespace state durable before replay acknowledges it.
@@ -181,21 +183,67 @@ impl VaultDir {
     }
 
     pub fn create_dir_all(&self, path: &Path) -> io::Result<()> {
-        self.open_or_create_dir(path, true).map(drop)
+        self.open_or_create_dir(path, true, None).map(drop)
+    }
+
+    pub(crate) fn prepare_parent(&self, target: &Path, mode: PublishMode<'_>) -> io::Result<()> {
+        let (parent, _) = split_target(target)?;
+        let source = self.spelling_source(target, mode)?;
+        self.open_or_create_dir(parent, true, source).map(drop)
+    }
+
+    fn spelling_source<'a>(
+        &self,
+        target: &Path,
+        mode: PublishMode<'a>,
+    ) -> io::Result<Option<&'a Path>> {
+        let PublishMode::Retiring(source, expected) = mode else {
+            return Ok(None);
+        };
+        let (parent, name) = split_target(source)?;
+        if source == target
+            || !source
+                .iter()
+                .map(logical_name)
+                .eq(target.iter().map(logical_name))
+        {
+            return Ok(None);
+        }
+        if !matches_stamp(&self.open_dir(parent)?, name, expected)? {
+            return Err(conflict(
+                "the original spelling no longer identifies the confirmed file",
+            ));
+        }
+        Ok(Some(source))
     }
 
     pub fn list(&self, path: &Path) -> io::Result<Vec<VaultEntry>> {
+        self.list_with_metadata(path, |dir, name| dir.symlink_metadata(name))
+    }
+
+    fn list_with_metadata(
+        &self,
+        path: &Path,
+        mut metadata: impl FnMut(&Dir, &str) -> io::Result<Metadata>,
+    ) -> io::Result<Vec<VaultEntry>> {
         let dir = self.open_dir(path)?;
         let mut entries = Vec::new();
         for entry in dir.entries()? {
-            let entry = entry?;
+            let Some(entry) = present(entry)? else {
+                continue;
+            };
             let Ok(name) = entry.file_name().into_string() else {
                 continue;
             };
             if PortableFilename::parse(&name).is_err() {
                 continue;
             }
-            let kind = entry_kind(&dir.symlink_metadata(&name)?);
+            // A temporary sibling may disappear between readdir and stat.
+            // NotFound for one name must not hide a move elsewhere in this directory.
+            let Some(info) = present(metadata(&dir, &name))? else {
+                continue;
+            };
+            let kind = entry_kind(&info);
             entries.push(VaultEntry { name, kind });
         }
         Ok(entries)
@@ -335,7 +383,7 @@ impl VaultDir {
         slot: &Path,
         expected: Option<&FileStamp>,
         staged: &FileStamp,
-        mode: PublishMode,
+        mode: PublishMode<'_>,
     ) -> io::Result<Publication> {
         self.publish_after_check(target, slot, expected, staged, mode, || {})
     }
@@ -346,7 +394,7 @@ impl VaultDir {
         slot: &Path,
         expected: Option<&FileStamp>,
         staged: &FileStamp,
-        mode: PublishMode,
+        mode: PublishMode<'_>,
         before_namespace_change: impl FnOnce(),
     ) -> io::Result<Publication> {
         let (parent, target_name, stage_name) = self.publication_names(target, slot)?;
@@ -358,7 +406,18 @@ impl VaultDir {
                 if present(parent.symlink_metadata(target_name))?.is_some() {
                     return Ok(Publication::Conflict);
                 }
-                reject_alias(&parent, target_name)?;
+                let source = self.spelling_source(target, mode)?;
+                let former = match source {
+                    Some(path) if path.parent() == target.parent() => path.file_name(),
+                    Some(_) => {
+                        // Replay can encounter a newly arrived directory alias
+                        // after the stage file was written.
+                        self.open_or_create_dir(split_target(target)?.0, false, source)?;
+                        None
+                    }
+                    None => None,
+                };
+                reject_alias(&parent, target_name, former)?;
                 before_namespace_change();
                 match platform::rename_no_replace(&parent, stage_name, target_name) {
                     Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
@@ -472,14 +531,32 @@ impl VaultDir {
         }))
     }
 
-    fn open_or_create_dir(&self, path: &Path, create: bool) -> io::Result<Dir> {
+    fn open_or_create_dir(
+        &self,
+        path: &Path,
+        create: bool,
+        source: Option<&Path>,
+    ) -> io::Result<Dir> {
         validate_relative_path(path)?;
         let mut dir = self.dir.try_clone()?;
+        let mut former = source.map(Path::iter);
         for name in path.components() {
             let name = relative_component(name)?;
+            // Only the first differing component shares a parent with its
+            // old spelling. Never rename a directory or take its other files.
+            let alias = former
+                .as_mut()
+                .and_then(Iterator::next)
+                .filter(|old| *old != name);
+            if alias.is_some() {
+                reject_alias(&dir, name, alias)?;
+                former = None;
+            }
             let next = match open_child_dir(&dir, name) {
                 Err(error) if create && error.kind() == io::ErrorKind::NotFound => {
-                    reject_alias(&dir, name)?;
+                    if alias.is_none() {
+                        reject_alias(&dir, name, None)?;
+                    }
                     match dir.create_dir(name) {
                         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
                         result => result?,
@@ -644,11 +721,12 @@ fn logical_name(name: &OsStr) -> String {
     lookup_key(name.to_str().expect("validated UTF-8 name"))
 }
 
-fn reject_alias(parent: &Dir, name: &OsStr) -> io::Result<()> {
+fn reject_alias(parent: &Dir, name: &OsStr, former: Option<&OsStr>) -> io::Result<()> {
     let key = logical_name(name);
     for entry in parent.entries()? {
         let actual = entry?.file_name();
         if actual != name
+            && Some(actual.as_os_str()) != former
             && actual
                 .to_str()
                 .is_some_and(|actual| lookup_key(actual) == key)

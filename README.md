@@ -96,8 +96,8 @@ docker run --rm -p 127.0.0.1:3000:3000 notarium:local
 
 The contract comes from actual `notarium-http` declarations; a test detects drift
 in `packages/api-contract/openapi.v1.json`. Desktop packaging builds Rust first
-and includes the executable sidecar outside `app.asar`. The vault and loopback
-components run together in a test composition with canonical storage.
+and includes the executable sidecar outside `app.asar`. Separate integration
+tests run vault synchronization and the loopback sidecar against canonical storage.
 The sidecar and migrator expose `--help` and reject normal startup until their application
 lifecycles are available. The sidecar also runs the internal SQLite verification
 process for archive operations. The server image runs as UID 1000 without a

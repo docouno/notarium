@@ -32,8 +32,10 @@ use crate::{
 };
 
 const RECORD_EXTENSION: &str = "material";
-// Journal entries contain file stamps and conflict locations, never Markdown.
-const MAX_RECORD_BYTES: u64 = 1024 * 1024;
+const SLOT_EXTENSION: &str = "material-slot";
+// Both record shapes hold a fixed number of stamps and short relative
+// paths (at most three portable components), independent of edit count.
+const MAX_RECORD_BYTES: u64 = 32 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub enum MaterialError {
@@ -144,32 +146,45 @@ struct Record {
     target: Target,
     current: Option<Published>,
     pending: Option<Pending>,
-    conflicts: Vec<ReservedConflict>,
+    conflict: Option<ReservedConflict>,
 }
 
 impl Record {
-    fn conflict(&mut self, path: PathBuf, kind: ReservedConflictKind) {
-        self.clear(&path);
-        self.conflicts.push(ReservedConflict {
-            path,
+    fn flag(&mut self, kind: ReservedConflictKind) {
+        self.conflict = Some(ReservedConflict {
+            path: self.target.path().to_owned(),
             kind,
             preserved_path: None,
         });
     }
+}
 
-    fn retained(&mut self, path: PathBuf, preserved_path: Option<PathBuf>) {
-        let recovery = ReservedConflict {
-            path,
-            kind: ReservedConflictKind::RetainedCapture,
-            preserved_path,
-        };
-        if !self.conflicts.contains(&recovery) {
-            self.conflicts.push(recovery);
-        }
+// An editor can recreate a shared slot after the original inode was
+// parked. Each location has its own durable entry. Resolve absolute
+// locations again under the verified roots before reporting them.
+#[derive(Serialize, Deserialize)]
+struct SlotRecord {
+    scope: HistoryScope,
+    generation: ContentDigest,
+    root_identity: ContentDigest,
+    path: PathBuf,
+    private: bool,
+    kind: ReservedConflictKind,
+}
+
+impl SlotRecord {
+    fn name(&self) -> String {
+        let key = digest(self.path.as_os_str().as_encoded_bytes()).to_hex();
+        let location = if self.private { "private" } else { "shared" };
+        format!("{location}-{key}.{SLOT_EXTENSION}")
     }
 
-    fn clear(&mut self, path: &Path) {
-        self.conflicts.retain(|entry| entry.path != path);
+    fn conflict(&self, preserved_path: Option<PathBuf>) -> ReservedConflict {
+        ReservedConflict {
+            path: self.path.clone(),
+            kind: self.kind,
+            preserved_path,
+        }
     }
 }
 
@@ -177,6 +192,7 @@ pub struct ReservedMaterials {
     state_dir: Dir,
     binding: VaultBinding,
     records: BTreeMap<Target, Record>,
+    slots: BTreeMap<(PathBuf, bool), ReservedConflict>,
     // Target order supports note renames. Path order limits watcher probes
     // to the observed file or subtree, including blocked publications.
     paths: BTreeSet<(PathBuf, Target)>,
@@ -206,8 +222,22 @@ impl ReservedMaterials {
             }
             records.insert(record.target.clone(), record);
         }
+        let mut slots = BTreeMap::new();
+        for (name, entry) in
+            read_records::<SlotRecord>(&state_dir, SLOT_EXTENSION, MAX_RECORD_BYTES)?
+        {
+            if entry.name() != name
+                || entry.generation != binding.generation
+                || entry.scope != binding.scope
+                || entry.root_identity != binding.root_identity
+            {
+                return Err(invalid_record().into());
+            }
+            slots.insert((entry.path.clone(), entry.private), entry.conflict(None));
+        }
         Ok(Self {
             state_dir,
+            slots,
             binding: binding.clone(),
             paths: records
                 .keys()
@@ -221,12 +251,14 @@ impl ReservedMaterials {
     pub fn conflicts(&self) -> impl Iterator<Item = &ReservedConflict> {
         self.records
             .values()
-            .flat_map(|record| record.conflicts.iter())
+            .filter_map(|record| record.conflict.as_ref())
+            .chain(self.slots.values())
             .chain(self.invalid_paths.values())
     }
 
     pub fn recover(&mut self, vault: &VaultDir) -> Result<(), MaterialError> {
         self.check_root(vault)?;
+        self.locate_slots(vault, Path::new(""))?;
         let targets: Vec<_> = self.records.keys().cloned().collect();
         for target in targets {
             let record = self.record(&target);
@@ -246,11 +278,35 @@ impl ReservedMaterials {
         ctx: &SpaceContext,
     ) -> Result<(), MaterialError> {
         ctx.check_current(&self.binding.scope)?;
+        self.observe_reserved(vault, Target::Schema.path())?;
+        self.refresh_schema(vault, store, ctx).await
+    }
+
+    /// The watcher and inventory separately check for drift on disk.
+    /// A canonical range with the same descriptor needs no YAML or file I/O.
+    pub(crate) async fn refresh_schema(
+        &mut self,
+        vault: &VaultDir,
+        store: &CanonicalStore,
+        ctx: &SpaceContext,
+    ) -> Result<(), MaterialError> {
+        self.check_root(vault)?;
+        ctx.check_current(&self.binding.scope)?;
         let schema = match store.read_vault_schema(ctx).await {
             Ok(schema) => schema,
             Err(error) if no_access(&error) => None,
             Err(error) => return Err(error.into()),
         };
+        let record = self.records.get(&Target::Schema);
+        let current = record.and_then(|record| record.current.as_ref());
+        let next = schema
+            .as_ref()
+            .map(|schema| Version::Schema(schema.fingerprint));
+        if record.is_none_or(|record| record.pending.is_none())
+            && current.map(|file| &file.version) == next.as_ref()
+        {
+            return Ok(());
+        }
         self.update(
             vault,
             Target::Schema,
@@ -335,6 +391,14 @@ impl ReservedMaterials {
         Ok(())
     }
 
+    pub(crate) fn withdraw_ability(
+        &mut self,
+        vault: &VaultDir,
+        note: &NoteId,
+    ) -> Result<(), MaterialError> {
+        self.update_ability(vault, note, None)
+    }
+
     pub fn retain_abilities(
         &mut self,
         vault: &VaultDir,
@@ -364,6 +428,7 @@ impl ReservedMaterials {
         path: &Path,
     ) -> Result<(bool, BTreeSet<NoteId>), MaterialError> {
         self.check_root(vault)?;
+        self.locate_slots(vault, path)?;
         let mut schema = false;
         let mut abilities = BTreeSet::new();
         let mut targets: Vec<_> = self
@@ -378,13 +443,18 @@ impl ReservedMaterials {
         for target in targets {
             let target_path = target.path().to_owned();
             let mut record = self.record(&target);
-            if record.conflicts.iter().any(|issue| {
-                issue.path == target_path && issue.kind == ReservedConflictKind::ExternalChange
-            }) {
+            if record
+                .conflict
+                .as_ref()
+                .is_some_and(|issue| issue.kind == ReservedConflictKind::ExternalChange)
+            {
                 match &target {
                     Target::Schema => schema = true,
                     Target::Ability(id, _) => {
+                        // Keep the conflict until the caller has either
+                        // rechecked the binding or withdrawn the old file.
                         abilities.insert(id.clone());
+                        continue;
                     }
                 }
             }
@@ -398,20 +468,11 @@ impl ReservedMaterials {
                     }
                 };
                 if matched {
-                    if record
-                        .conflicts
-                        .iter()
-                        .any(|conflict| conflict.path == target_path)
-                    {
-                        record.clear(&target_path);
+                    if record.conflict.take().is_some() {
                         self.save(record)?;
                     }
-                } else if !record
-                    .conflicts
-                    .iter()
-                    .any(|conflict| conflict.path == target_path)
-                {
-                    record.conflict(target_path, ReservedConflictKind::ExternalChange);
+                } else if record.conflict.is_none() {
+                    record.flag(ReservedConflictKind::ExternalChange);
                     self.save(record)?;
                 }
             }
@@ -443,23 +504,20 @@ impl ReservedMaterials {
         let path = target.path().to_owned();
         let expected = record.current.as_ref().map(|published| &published.stamp);
         if desired.is_none() && vault.entry_kind(&path)?.is_none() {
-            if record.current.take().is_some()
-                || record.conflicts.iter().any(|issue| issue.path == path)
-            {
-                record.clear(&path);
+            if record.current.take().is_some() || record.conflict.is_some() {
+                record.conflict = None;
                 self.save(record)?;
             }
             return Ok(());
         }
         if !artifact_matches(vault, &path, expected)? {
-            record.conflict(path, ReservedConflictKind::ExternalChange);
+            record.flag(ReservedConflictKind::ExternalChange);
             return self.save(record);
         }
         if record.current.as_ref().map(|value| &value.version)
             == desired.as_ref().map(|item| &item.0)
         {
-            if record.conflicts.iter().any(|item| item.path == path) {
-                record.clear(&path);
+            if record.conflict.take().is_some() {
                 self.save(record)?;
             }
             return Ok(());
@@ -492,7 +550,7 @@ impl ReservedMaterials {
                 // A crash before persisting the created identity leaves no
                 // authority to touch a partially staged or replaced entry.
                 if vault.entry_kind(&slot)?.is_some() {
-                    record.conflict(slot, ReservedConflictKind::IncompleteStage);
+                    self.archive_slot(vault, slot, ReservedConflictKind::IncompleteStage, None)?;
                 }
                 record.pending = None;
             }
@@ -502,7 +560,12 @@ impl ReservedMaterials {
             }
             Some(Pending::Cleanup { slot, displaced }) => {
                 for (source, preserved) in retire(vault, &slot, &displaced)? {
-                    record.retained(source, preserved);
+                    self.archive_slot(
+                        vault,
+                        source,
+                        ReservedConflictKind::RetainedCapture,
+                        preserved,
+                    )?;
                 }
                 record.pending = None;
             }
@@ -563,7 +626,7 @@ impl ReservedMaterials {
                 displaced: old.clone(),
             });
             record.current = next;
-            record.clear(&path);
+            record.conflict = None;
         } else {
             // I/O failure with unchanged preconditions is retryable. A namespace
             // mismatch may have captured external data and must preserve it.
@@ -575,12 +638,17 @@ impl ReservedMaterials {
                 return Err(error.into());
             }
             if stage_present {
-                record.conflict(slot.to_path_buf(), ReservedConflictKind::DisplacedChange);
+                self.archive_slot(
+                    vault,
+                    slot.to_path_buf(),
+                    ReservedConflictKind::DisplacedChange,
+                    None,
+                )?;
             }
             if backup_present {
-                record.conflict(backup, ReservedConflictKind::DisplacedChange);
+                self.archive_slot(vault, backup, ReservedConflictKind::DisplacedChange, None)?;
             }
-            record.conflict(path, ReservedConflictKind::PublicationUncertain);
+            record.flag(ReservedConflictKind::PublicationUncertain);
             record.pending = None;
         }
         self.save(record.clone())
@@ -594,12 +662,12 @@ impl ReservedMaterials {
             target: target.clone(),
             current: None,
             pending: None,
-            conflicts: Vec::new(),
+            conflict: None,
         })
     }
 
     fn save(&mut self, record: Record) -> Result<(), MaterialError> {
-        if record.current.is_none() && record.pending.is_none() && record.conflicts.is_empty() {
+        if record.current.is_none() && record.pending.is_none() && record.conflict.is_none() {
             if self.records.contains_key(&record.target) {
                 self.state_dir
                     .remove_file(record.target.name())
@@ -611,11 +679,62 @@ impl ReservedMaterials {
             }
             return Ok(());
         }
-        write_record(&self.state_dir, &record.target.name(), &record)
-            .map_err(MaterialError::Journal)?;
+        write_record(
+            &self.state_dir,
+            &record.target.name(),
+            &record,
+            MAX_RECORD_BYTES,
+        )
+        .map_err(MaterialError::Journal)?;
         self.paths
             .insert((record.target.path().to_owned(), record.target.clone()));
         self.records.insert(record.target.clone(), record);
+        Ok(())
+    }
+
+    // Write the independent recovery record before clearing the pending
+    // publication. Replay of the same slot and location is idempotent.
+    fn archive_slot(
+        &mut self,
+        vault: &VaultDir,
+        path: PathBuf,
+        kind: ReservedConflictKind,
+        preserved_path: Option<PathBuf>,
+    ) -> Result<(), MaterialError> {
+        let private = preserved_path
+            .as_deref()
+            .is_some_and(|location| location != vault.path_for_watcher().join(&path));
+        let entry = SlotRecord {
+            scope: self.binding.scope.clone(),
+            generation: self.binding.generation,
+            root_identity: self.binding.root_identity,
+            path,
+            private,
+            kind,
+        };
+        write_record(&self.state_dir, &entry.name(), &entry, MAX_RECORD_BYTES)
+            .map_err(MaterialError::Journal)?;
+        self.slots.insert(
+            (entry.path.clone(), private),
+            entry.conflict(preserved_path),
+        );
+        Ok(())
+    }
+
+    fn locate_slots(&mut self, vault: &VaultDir, prefix: &Path) -> Result<(), MaterialError> {
+        for ((slot, private), issue) in self.slots.range_mut((prefix.to_owned(), false)..) {
+            if !slot.starts_with(prefix) {
+                break;
+            }
+            if issue.kind != ReservedConflictKind::RetainedCapture {
+                continue;
+            }
+            issue.preserved_path = if *private {
+                vault.recovered_capture(slot)?
+            } else {
+                shared_slot_present(vault, slot)?.then(|| vault.path_for_watcher().join(slot))
+            };
+        }
         Ok(())
     }
 
@@ -627,10 +746,7 @@ impl ReservedMaterials {
         match error {
             MaterialError::Io(error) if path_error(&error) => {
                 let mut record = self.record(target);
-                record.conflict(
-                    target.path().to_owned(),
-                    ReservedConflictKind::ExternalChange,
-                );
+                record.flag(ReservedConflictKind::ExternalChange);
                 self.save(record)
             }
             error => Err(error),
@@ -899,6 +1015,104 @@ mod tests {
         let mut state = ReservedMaterials::open(roots.private_dir(), &binding).unwrap();
         state.recover(vault).unwrap();
         assert!(vault.read(path, 100).unwrap().is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn retained_skill_captures_outgrow_one_record_and_reopen_independently() {
+        let (_directory, roots, binding) = fixture();
+        let vault = roots.vault().unwrap();
+        let mut state = ReservedMaterials::open(roots.private_dir(), &binding).unwrap();
+        let path = ability_path(&["p".repeat(252), ".abilities".into()], "audit").unwrap();
+        let absolute = vault.path_for_watcher().join(&path);
+        let note = NoteId::from_bytes([1; 16]);
+        let desired = |version| {
+            Some((
+                path.clone(),
+                RevisionId::from_bytes([version; 16]),
+                vec![version],
+            ))
+        };
+        state.update_ability(vault, &note, desired(1)).unwrap();
+        for version in 2..=97 {
+            let editor = fs::OpenOptions::new().write(true).open(&absolute).unwrap();
+            state
+                .update_ability(vault, &note, desired(version))
+                .unwrap();
+            drop(editor);
+        }
+        let locations = state.conflicts().cloned().collect::<Vec<_>>();
+        assert_eq!(locations.len(), 96);
+        assert!(serde_json::to_vec(&locations).unwrap().len() as u64 > MAX_RECORD_BYTES);
+        drop(state);
+        let mut state = ReservedMaterials::open(roots.private_dir(), &binding).unwrap();
+        state.recover(vault).unwrap();
+        assert_eq!(state.conflicts().cloned().collect::<Vec<_>>(), locations);
+        state.update_ability(vault, &note, desired(98)).unwrap();
+        assert_eq!(fs::read(absolute).unwrap(), [98]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn recovery_checks_shared_and_private_locations_of_the_same_slot() {
+        let (_directory, roots, binding) = fixture();
+        let vault = roots.vault().unwrap();
+        let mut state = ReservedMaterials::open(roots.private_dir(), &binding).unwrap();
+        let path = Path::new(FIELDS_SCHEMA_PATH);
+        vault.create_dir_all(path.parent().unwrap()).unwrap();
+        let slot = VaultDir::operation_slot(path, &random_digest().unwrap().to_hex()).unwrap();
+        let shared = vault.path_for_watcher().join(&slot);
+        let displaced = vault.stage(path, &slot, b"private").unwrap();
+        let mut record = state.record(&Target::Schema);
+        record.pending = Some(Pending::Cleanup {
+            slot: slot.clone(),
+            displaced: displaced.clone(),
+        });
+        state.save(record).unwrap();
+
+        // Simulate a crash after relocation, with a second file at the
+        // shared name when replay starts.
+        let editor = fs::OpenOptions::new().write(true).open(&shared).unwrap();
+        let CaptureCleanup::Retained { path: private } =
+            vault.clean_capture(&slot, &displaced).unwrap()
+        else {
+            panic!("expected a retained capture");
+        };
+        drop(editor);
+        fs::write(&shared, b"shared").unwrap();
+        state.recover(vault).unwrap();
+        assert_eq!(state.conflicts().count(), 2);
+        assert!(
+            state
+                .conflicts()
+                .any(|issue| issue.preserved_path.as_ref() == Some(&shared))
+        );
+        drop(state);
+
+        let moved = shared.with_file_name("moved");
+        fs::rename(&shared, &moved).unwrap();
+        let mut state = ReservedMaterials::open(roots.private_dir(), &binding).unwrap();
+        state.recover(vault).unwrap();
+        assert_eq!(state.conflicts().count(), 2);
+        assert!(
+            state
+                .conflicts()
+                .any(|issue| issue.path == slot && issue.preserved_path.is_none())
+        );
+        assert!(
+            state
+                .conflicts()
+                .any(|issue| issue.preserved_path.as_ref() == Some(&private))
+        );
+        assert_eq!(fs::read(&private).unwrap(), b"private");
+        assert_eq!(fs::read(&moved).unwrap(), b"shared");
+        fs::rename(moved, &shared).unwrap();
+        state.observe_reserved(vault, &slot).unwrap();
+        assert!(
+            state
+                .conflicts()
+                .any(|issue| issue.preserved_path.as_ref() == Some(&shared))
+        );
     }
 
     #[cfg(target_os = "linux")]

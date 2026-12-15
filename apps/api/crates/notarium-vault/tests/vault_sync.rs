@@ -40,6 +40,10 @@ mod disk_cases;
 mod material_cases;
 #[path = "vault_sync/rebind.rs"]
 mod rebind_cases;
+#[path = "vault_sync/rooms.rs"]
+mod room_cases;
+#[path = "vault_sync/spelling.rs"]
+mod spelling_cases;
 
 struct Fixture {
     _temp: TempDir,
@@ -1941,6 +1945,30 @@ async fn an_unresolved_withdrawal_keeps_its_purge_handoff() {
             .len(),
         1
     );
+    worker.shutdown().await.unwrap();
+
+    let missing = fixture.root.join("retained.bak");
+    fs::rename(&capture, &missing).unwrap();
+    let worker = fixture.start();
+    let status = ready(&mut worker.status(), |_| true).await;
+    assert!(
+        status.conflicts.iter().any(|issue| {
+            issue.path == "purged.md"
+                && issue.reason == notarium_vault::ConflictReason::CaptureUnverified
+                && issue.preserved_path.is_none()
+        }),
+        "{status:?}"
+    );
+    assert_eq!(
+        fixture
+            .store
+            .vault_handoffs(&ctx, &binding)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(missing.exists());
     worker.shutdown().await.unwrap();
     fixture.runtime.shutdown().await.unwrap();
 }

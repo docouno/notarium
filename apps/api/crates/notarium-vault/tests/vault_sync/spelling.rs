@@ -1,0 +1,110 @@
+#![cfg(target_os = "linux")]
+
+use super::*;
+use notarium_core::ports::RenameNote;
+
+async fn assert_observed(fixture: &Fixture, note: &NoteId, relative: &str) {
+    let ctx = context(&fixture.scope);
+    let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
+    let observed = fixture
+        .store
+        .vault_observation_for(&ctx, &binding, note)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(observed.path.relative, relative);
+    assert_eq!(disk_id(&fixture.root.join(relative)).as_ref(), Some(note));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn canonical_case_rename_retires_only_the_confirmed_spelling() {
+    let fixture = Fixture::open().await;
+    let note = fixture.create("alpha", 71).await;
+    let worker = fixture.start();
+    let mut status = worker.status();
+    let old = fixture.root.join("alpha.md");
+    ready(&mut status, |_| disk_id(&old).as_ref() == Some(&note)).await;
+    let committed = fixture
+        .store
+        .rename_note(
+            context(&fixture.scope),
+            Mutation {
+                identity: identity(&fixture.scope, 72),
+                preconditions: Preconditions::default(),
+                input: RenameNote {
+                    plan: None,
+                    note: note.clone(),
+                    slug: "Alpha".into(),
+                    title: None,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let state = ready(&mut status, |state| state.cursor >= committed.receipt.seq()).await;
+    assert!(state.conflicts.is_empty(), "{state:?}");
+    assert!(!old.exists());
+    assert_observed(&fixture, &note, "Alpha.md").await;
+    worker.shutdown().await.unwrap();
+
+    let worker = fixture.start();
+    let state = ready(&mut worker.status(), |_| true).await;
+    assert!(state.conflicts.is_empty(), "{state:?}");
+    assert!(!old.exists());
+    assert_observed(&fixture, &note, "Alpha.md").await;
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn canonical_folder_case_rename_publishes_notes_individually() {
+    let fixture = Fixture::open().await;
+    let original = fixture.root.join("inbox");
+    let first = original.join("one.md");
+    let second = original.join("two.md");
+    let foreign = original.join("external.txt");
+    fs::create_dir(&original).unwrap();
+    fs::write(&first, "# One\n").unwrap();
+    fs::write(&second, "# Two\n").unwrap();
+    fs::write(&foreign, b"external").unwrap();
+    let worker = fixture.start();
+    let mut status = worker.status();
+    ready(&mut status, |_| {
+        disk_id(&first).is_some() && disk_id(&second).is_some()
+    })
+    .await;
+    let one = disk_id(&first).unwrap();
+    let two = disk_id(&second).unwrap();
+    let ctx = context(&fixture.scope);
+    let folder = fixture
+        .store
+        .read_vault_note(&ctx, &one)
+        .await
+        .unwrap()
+        .unwrap()
+        .parent;
+    let committed = fixture
+        .store
+        .rename_folder(
+            ctx,
+            Mutation {
+                identity: identity(&fixture.scope, 73),
+                preconditions: Preconditions::default(),
+                input: RenameFolder {
+                    folder,
+                    name: "Inbox".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let state = ready(&mut status, |state| state.cursor >= committed.receipt.seq()).await;
+    assert!(state.conflicts.is_empty(), "{state:?}");
+    assert!(!first.exists() && !second.exists());
+    assert_observed(&fixture, &one, "Inbox/one.md").await;
+    assert_observed(&fixture, &two, "Inbox/two.md").await;
+    assert_eq!(fs::read(&foreign).unwrap(), b"external");
+    assert!(!fixture.root.join("Inbox/external.txt").exists());
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}

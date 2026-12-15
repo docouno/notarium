@@ -131,7 +131,7 @@ impl Worker<'_> {
     }
 
     pub(super) async fn add_previous_paths(
-        &self,
+        &mut self,
         into: &mut HashSet<PathBuf>,
         prefix: Option<&str>,
     ) -> Result<(), VaultError> {
@@ -153,7 +153,8 @@ impl Worker<'_> {
             }
             after = page.last().map(|item| item.path.key.clone());
             for observation in page {
-                into.insert(PathBuf::from(observation.path.relative));
+                into.insert(PathBuf::from(&observation.path.relative));
+                self.known.insert(observation.path.key.clone(), observation);
             }
         }
     }
@@ -170,7 +171,7 @@ impl Worker<'_> {
                     let (schema, abilities) = self.reserved.observe_reserved(self.vault, &path)?;
                     if schema {
                         self.reserved
-                            .sync_schema(self.vault, &self.store, &self.config.context)
+                            .refresh_schema(self.vault, &self.store, &self.config.context)
                             .await?;
                     }
                     for ability in abilities {
@@ -184,6 +185,8 @@ impl Worker<'_> {
                                     &ability,
                                 )
                                 .await?;
+                        } else {
+                            self.reserved.withdraw_ability(self.vault, &ability)?;
                         }
                     }
                 }
@@ -192,6 +195,7 @@ impl Worker<'_> {
                     match self.vault.entry_kind(&path) {
                         Ok(Some(EntryKind::Directory)) => {
                             candidates.extend(self.inventory(&path)?);
+                            continue;
                         }
                         Ok(None) => {
                             // A removed project can hide all of its Skill files
@@ -399,27 +403,9 @@ impl Worker<'_> {
                     continue;
                 }
             };
-            if self
-                .filter_handoffs(&relative, &observed.stamp, &carrier, handoffs)
-                .await?
-            {
-                continue;
-            }
-            if self.blocks_ordinary_input(&relative) {
-                continue;
-            }
-            let source = if let Some(old) = renamed_alias {
-                if let Some(source) = self
-                    .move_source(&relative, &observed.stamp, &carrier, &renames)
-                    .await?
-                    && source.note == old.note
-                {
-                    Some(source)
-                } else {
-                    self.conflict(&relative, ConflictReason::NameCollision, None)?;
-                    continue;
-                }
-            } else if binding.is_none() {
+            // A pending publication or handoff can block this destination
+            // while the file still claims a missing source after restart.
+            let source = if binding.is_none() {
                 self.move_source(&relative, &observed.stamp, &carrier, &renames)
                     .await?
             } else {
@@ -427,6 +413,19 @@ impl Worker<'_> {
             };
             if let Some(source) = &source {
                 self.claim_move(source, &relative);
+            }
+            if self
+                .filter_handoffs(&relative, &observed.stamp, &carrier, handoffs)
+                .await?
+                || self.blocks_ordinary_input(&relative)
+            {
+                continue;
+            }
+            if let Some(old) = renamed_alias
+                && source.as_ref().is_none_or(|source| source.note != old.note)
+            {
+                self.conflict(&relative, ConflictReason::NameCollision, None)?;
+                continue;
             }
             candidates.push(Candidate {
                 relative,
@@ -627,12 +626,90 @@ impl Worker<'_> {
                 old,
                 observed.stamp.clone(),
                 text,
+                candidate.carrier.asserted_id.is_none(),
             )
             .await?;
             Ok(None)
         } else {
             self.prepare_import(candidate, text).await
         }
+    }
+
+    pub(super) async fn resume_disk_changes(
+        &mut self,
+        dirty: &mut Dirty,
+    ) -> Result<(), VaultError> {
+        if self.deferred_disk.is_empty() {
+            return Ok(());
+        }
+        let fresh = std::mem::take(&mut dirty.renames);
+        for note in self.deferred_disk.keys().cloned().collect::<Vec<_>>() {
+            self.check_stop()?;
+            let released = !self.disk_room_pinned(&note).await?;
+            let (previous, paired) = &self.deferred_disk[&note];
+            if released {
+                // Recheck the whole group of claims against the current files.
+                dirty.paths.insert(previous.clone());
+            }
+            // An ID-less move relied on a paired event. Preserve its evidence
+            // across the wait, still requiring a matching file identity.
+            if let Some(target) = paired
+                && !dirty.paths.is_empty()
+            {
+                dirty.renames.push((previous.clone(), target.clone()));
+            }
+            if released {
+                self.deferred_disk.remove(&note);
+            }
+        }
+        dirty.renames.extend(fresh);
+        Ok(())
+    }
+
+    async fn disk_room_pinned(&self, note: &NoteId) -> Result<bool, VaultError> {
+        let ctx = &self.config.context;
+        if let Some(interceptor) = &self.config.live_collaboration
+            && matches!(
+                interceptor.filename_pin(ctx.clone(), note.clone()).await?,
+                notarium_core::ports::FilenamePin::Pinned { .. }
+            )
+        {
+            return Ok(true);
+        }
+        let fences = self.store.room_fences();
+        if fences.is_room_fenced(&ctx.scope().space_id, note) {
+            return Ok(true);
+        }
+        if self.store.is_local_sqlite()
+            && matches!(fences.is_room_active(ctx.scope(), note).await, Ok(false))
+        {
+            return Ok(false);
+        }
+        Ok(self
+            .store
+            .read_active_room_pin_info(Some(&ctx.budget), ctx.scope(), note)
+            .await?
+            .is_some())
+    }
+
+    async fn handle_room_rejection(
+        &mut self,
+        old: VaultObservation,
+        paired: Option<PathBuf>,
+        error: PortError,
+    ) -> Result<(), VaultError> {
+        // Only a confirmed non-write may wait locally. An unknown outcome
+        // still needs a fresh inventory of the writer's durable bindings.
+        if matches!(&error, PortError::Unavailable(failure)
+            if failure.effect() == super::CommitEffect::NotCommitted
+                && failure.retry() != super::RetryAdvice::Never)
+            && self.disk_room_pinned(&old.note).await?
+        {
+            self.deferred_disk
+                .insert(old.note, (old.path.relative.into(), paired));
+            return Ok(());
+        }
+        Err(error.into())
     }
 
     async fn move_observed(
@@ -642,9 +719,19 @@ impl Worker<'_> {
         old: VaultObservation,
         stamp: FileStamp,
         source: &str,
+        paired: bool,
     ) -> Result<(), VaultError> {
         if !self.old_name_left(&old, &relative)? || self.git_busy() {
             return self.conflict(&relative, ConflictReason::CanonicalDiverged, None);
+        }
+        // A store without a registered room owner can still hold a
+        // durable lease. Avoid moving the note underneath that room.
+        if self.config.live_collaboration.is_none() && self.disk_room_pinned(&old.note).await? {
+            self.deferred_disk.insert(
+                old.note,
+                (old.path.relative.into(), paired.then_some(relative)),
+            );
+            return Ok(());
         }
         if path.key == old.path.key {
             match self
@@ -725,7 +812,10 @@ impl Worker<'_> {
             Err(PortError::Domain(_)) => {
                 self.conflict(&relative, ConflictReason::CanonicalDiverged, None)
             }
-            Err(error) => Err(error.into()),
+            Err(error) => {
+                self.handle_room_rejection(old, paired.then_some(relative), error)
+                    .await
+            }
         }
     }
 
@@ -1028,7 +1118,7 @@ impl Worker<'_> {
             Err(PortError::Domain(_)) => {
                 self.conflict(path, ConflictReason::CanonicalDiverged, None)
             }
-            Err(error) => Err(error.into()),
+            Err(error) => self.handle_room_rejection(old, None, error).await,
         }
     }
 

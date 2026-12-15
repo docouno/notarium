@@ -22,6 +22,11 @@ impl Worker<'_> {
         if after.after == through {
             return Ok(true);
         }
+        // A Space descriptor can change even when class filtering hides
+        // its UserDoc event. Check once before acknowledging this range.
+        self.reserved
+            .refresh_schema(self.vault, &self.store, &self.config.context)
+            .await?;
         loop {
             self.check_stop()?;
             let result = self
@@ -44,11 +49,9 @@ impl Worker<'_> {
             let mut notes = BTreeSet::new();
             let mut folders = Vec::new();
             let mut abilities = BTreeSet::new();
-            let mut schema = false;
             for change in page.changes {
                 match change.entity {
                     EntityId::Note(note) => {
-                        schema = true;
                         if change.class.is_none_or(|class| class == DocClass::Skill) {
                             abilities.insert(note.clone());
                         }
@@ -87,11 +90,6 @@ impl Worker<'_> {
             for note in notes {
                 self.check_stop()?;
                 self.materialize(&note).await?;
-            }
-            if schema {
-                self.reserved
-                    .sync_schema(self.vault, &self.store, &self.config.context)
-                    .await?;
             }
             for ability in abilities {
                 self.check_stop()?;

@@ -127,8 +127,10 @@ The Electron supervisor holds the launch capability in main and delivers it
 over stdin. It consumes one readiness frame and grants the renderer access
 to the bound endpoint in a dedicated Chromium session.
 
-The components can run together in a test composition with canonical SQLite
-and CAS. The production binary still needs application composition and a
+The sidecar process tests run the loopback listener with canonical SQLite
+and CAS. They measure shutdown without a running vault watcher. Separate
+integration tests drive the watcher against the same storage implementation.
+The production binary still needs application composition and a
 production WebSocket ticket issuer. Compose desktop uses its separately
 configured API connection.
 

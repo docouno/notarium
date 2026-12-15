@@ -127,6 +127,25 @@ async fn replay_keeps_missing_plaintext_pending_across_the_handoff_commit() {
         assert_eq!(replay.committed.receipt.seq(), committed.receipt.seq());
         assert_eq!(fs::read_to_string(&target).unwrap(), bytes);
         assert_eq!(fs::read(&moved).unwrap(), plaintext.bytes);
+        if after_commit {
+            let draft = fixture.root.join("draft.md");
+            let mut status = worker.status();
+            fs::write(&moved, "# Saved from an old editor window\n").unwrap();
+            fs::rename(&moved, &draft).unwrap();
+            let blocked = ready(&mut status, |state| {
+                state.conflicts.iter().any(|issue| issue.path == "draft.md")
+                    || disk_id(&draft).is_some()
+            })
+            .await;
+            assert!(disk_id(&draft).is_none());
+            assert_eq!(blocked.cursor, state.cursor);
+            fs::rename(&draft, &moved).unwrap();
+            fs::write(&moved, &plaintext.bytes).unwrap();
+            ready(&mut status, |state| {
+                !state.conflicts.iter().any(|issue| issue.path == "draft.md")
+            })
+            .await;
+        }
         worker.shutdown().await.unwrap();
     }
 
@@ -141,6 +160,105 @@ async fn replay_keeps_missing_plaintext_pending_across_the_handoff_commit() {
     assert_eq!(replay.publication, ConversionPublication::Complete);
     assert!(!record.exists() && !archived.exists() && !fixture.root.join(&slot).exists());
     assert_eq!(fs::read_to_string(target).unwrap(), bytes);
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_declined_conversion_stays_declined_but_a_lost_reply_is_recovered() {
+    use notarium_core::{DomainError, error::PortError, ports::RenameNote};
+    use notarium_vault::sync::VaultError;
+    use std::sync::atomic::Ordering;
+    const ARMOR: &str = include_str!("../../../notarium-syntax/tests/fixtures/age-v1.asc");
+    let fixture = Fixture::open().await;
+    let old = fixture.create("checked-name", 41).await;
+    let other = fixture.create("busy", 40).await;
+    let supervisor = fixture.start();
+    let mut state = supervisor.status();
+    let target = fixture.root.join("checked-name.md");
+    ready(&mut state, |_| disk_id(&target) == Some(old.clone())).await;
+    let ctx = context(&fixture.scope);
+    let before = fixture
+        .store
+        .read_vault_note(&ctx, &old)
+        .await
+        .unwrap()
+        .unwrap();
+    let new = NoteId::from_bytes([42; 16]);
+    let mut request = Mutation {
+        identity: identity(&fixture.scope, 42),
+        preconditions: Preconditions {
+            revision: Some(before.note.revision.clone()),
+            ..Default::default()
+        },
+        input: MintAndPurge {
+            old_note: old.clone(),
+            expected_revision: before.note.revision,
+            new_note: new.clone(),
+            new_slug: Some("busy".into()),
+            encrypted_carrier: format!(
+                "---\nclass: encrypted-note\n---\n\x60\x60\x60age\n{ARMOR}\x60\x60\x60\n"
+            ),
+        },
+    };
+    let mut oversized = request.clone();
+    oversized.identity = identity(&fixture.scope, 104);
+    oversized.input.new_slug = Some("x".repeat(32 * 1024));
+    assert!(supervisor.mint_and_purge(oversized).await.is_err());
+    assert!(matches!(
+        supervisor.mint_and_purge(request.clone()).await,
+        Err(VaultError::Canonical(PortError::Domain(
+            DomainError::PathConflict { .. }
+        )))
+    ));
+    assert_eq!(fs::read_dir(&fixture.root).unwrap().count(), 2);
+    supervisor.shutdown().await.unwrap();
+
+    let renamed = fixture
+        .store
+        .rename_note(
+            ctx.clone(),
+            Mutation {
+                identity: identity(&fixture.scope, 105),
+                preconditions: Preconditions::default(),
+                input: RenameNote {
+                    note: other,
+                    slug: "free".into(),
+                    plan: None,
+                    title: None,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let worker = fixture.start();
+    let state = ready(&mut worker.status(), |_| true).await;
+    assert_eq!(state.cursor, renamed.receipt.seq());
+    assert_eq!(disk_id(&target), Some(old));
+    assert!(
+        fixture
+            .store
+            .read_vault_note(&ctx, &new)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    request.identity = identity(&fixture.scope, 106);
+    fixture
+        .store
+        .writer_faults()
+        .unwrap()
+        .drop_commit_response_once
+        .store(true, Ordering::SeqCst);
+    assert!(worker.mint_and_purge(request.clone()).await.is_err());
+    worker.shutdown().await.unwrap();
+    let worker = fixture.start();
+    let state = ready(&mut worker.status(), |_| true).await;
+    assert_eq!(disk_id(&target), Some(new));
+    let replay = worker.mint_and_purge(request).await.unwrap();
+    assert_eq!(state.cursor, replay.committed.receipt.seq());
+    assert_eq!(replay.publication, ConversionPublication::Complete);
     worker.shutdown().await.unwrap();
     fixture.runtime.shutdown().await.unwrap();
 }

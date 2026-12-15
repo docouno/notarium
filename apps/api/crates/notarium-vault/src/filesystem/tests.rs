@@ -181,6 +181,38 @@ fn insecure_data_root_and_vault_links_are_rejected() {
 }
 
 #[test]
+fn a_disappearing_entry_does_not_hide_its_siblings_from_inventory() {
+    let fixture = Fixture::new();
+    fixture.write("a.md", b"before");
+    fixture.write("temp.txt", b"transient");
+    fixture.write("neighbor.md", b"unrelated");
+    fs::rename(fixture.vault.join("a.md"), fixture.vault.join("b.md")).unwrap();
+    let roots = fixture.open();
+    let vault = roots.vault().unwrap();
+    let entries = vault
+        .list_with_metadata(Path::new(""), |dir, name| {
+            if name == "temp.txt" {
+                dir.remove_file(name)?;
+            }
+            dir.symlink_metadata(name)
+        })
+        .unwrap();
+    assert!(!fixture.vault.join("temp.txt").exists());
+    let mut names: Vec<_> = entries.into_iter().map(|entry| entry.name).collect();
+    names.sort();
+    assert_eq!(names, ["b.md", "neighbor.md"]);
+    assert_eq!(
+        vault
+            .list_with_metadata(Path::new(""), |_, _| Err(
+                io::ErrorKind::PermissionDenied.into()
+            ))
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::PermissionDenied
+    );
+}
+
+#[test]
 fn exact_entry_checks_the_leaf_and_every_parent_spelling() {
     let fixture = Fixture::new();
     let roots = fixture.open();
@@ -288,6 +320,65 @@ fn no_replace_protects_concurrent_create_and_portable_name_collisions() {
     assert_eq!(
         vault.read(Path::new("Note.md"), 32).unwrap().unwrap().bytes,
         b"neighbor"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn spelling_change_requires_the_exact_source_and_rejects_other_aliases() {
+    let fixture = Fixture::new();
+    let roots = fixture.open();
+    let vault = roots.vault().unwrap();
+    fixture.write(NOTE, b"original");
+    let expected = vault.read(path(), 32).unwrap().unwrap().stamp;
+    let mode = PublishMode::Retiring(path(), &expected);
+    let target = Path::new("Note.md");
+    let slot = slot();
+    let staged = vault.stage(target, &slot, b"canonical").unwrap();
+
+    fixture.write("NOTE.md", b"unrelated");
+    assert!(vault.publish(target, &slot, None, &staged, mode).is_err());
+    assert_eq!(
+        fs::read(fixture.vault.join("NOTE.md")).unwrap(),
+        b"unrelated"
+    );
+    fs::remove_file(fixture.vault.join("NOTE.md")).unwrap();
+    fixture.write("Note.md", b"occupied");
+    assert!(matches!(
+        vault.publish(target, &slot, None, &staged, mode),
+        Ok(Publication::Conflict)
+    ));
+    assert_eq!(fs::read(fixture.vault.join(target)).unwrap(), b"occupied");
+    fs::remove_file(fixture.vault.join(target)).unwrap();
+    fixture.edit_by_replacing(NOTE, b"new edit");
+    assert!(vault.publish(target, &slot, None, &staged, mode).is_err());
+    assert!(!fixture.vault.join(target).exists());
+    assert_eq!(fs::read(fixture.vault.join(NOTE)).unwrap(), b"new edit");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn spelling_change_rechecks_folder_aliases_after_staging() {
+    let fixture = Fixture::new();
+    let roots = fixture.open();
+    let vault = roots.vault().unwrap();
+    let old = Path::new("inbox/note.md");
+    let target = Path::new("Inbox/note.md");
+    fs::create_dir(fixture.vault.join("inbox")).unwrap();
+    fixture.write("inbox/note.md", b"original");
+    let expected = vault.read(old, 32).unwrap().unwrap().stamp;
+    let mode = PublishMode::Retiring(old, &expected);
+    vault.prepare_parent(target, mode).unwrap();
+    let slot = VaultDir::operation_slot(target, OPERATION).unwrap();
+    let staged = vault.stage(target, &slot, b"canonical").unwrap();
+    fs::create_dir(fixture.vault.join("INBOX")).unwrap();
+    fixture.write("INBOX/user.txt", b"unrelated");
+    assert!(vault.publish(target, &slot, None, &staged, mode).is_err());
+    assert!(!fixture.vault.join(target).exists());
+    assert_eq!(fs::read(fixture.vault.join(old)).unwrap(), b"original");
+    assert_eq!(
+        fs::read(fixture.vault.join("INBOX/user.txt")).unwrap(),
+        b"unrelated"
     );
 }
 

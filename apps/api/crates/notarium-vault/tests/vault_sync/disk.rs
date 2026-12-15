@@ -77,6 +77,82 @@ async fn cold_ambiguous_move_keeps_the_source_until_one_claim_remains() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pending_publication_keeps_an_offline_move_claim_across_restart() {
+    let fixture = Fixture::open().await;
+    let source = fixture.create("source", 28).await;
+    let original = fixture.root.join("source.md");
+    let worker = fixture.start();
+    ready(&mut worker.status(), |_| {
+        disk_id(&original) == Some(source.clone())
+    })
+    .await;
+    worker.shutdown().await.unwrap();
+
+    let owner = fixture.create("busy", 29).await;
+    let busy = fixture.root.join("busy.md");
+    fs::rename(&original, &busy).unwrap();
+    // The first seed records a publication intent for the occupied name.
+    let worker = fixture.start();
+    let blocked = ready(&mut worker.status(), |_| true).await;
+    assert!(conflict_at(
+        &blocked,
+        "busy.md",
+        ConflictReason::NameCollision
+    ));
+    assert_binding(&fixture, &source, "source.md").await;
+    worker.shutdown().await.unwrap();
+
+    let worker = fixture.start();
+    let mut status = worker.status();
+    let restarted = ready(&mut status, |_| true).await;
+    assert_eq!(restarted.cursor, blocked.cursor);
+    assert_eq!(disk_id(&busy), Some(source.clone()));
+    assert_binding(&fixture, &source, "source.md").await;
+
+    let free = fixture.root.join("free.md");
+    fs::rename(&busy, &free).unwrap();
+    ready(&mut status, |state| {
+        state.cursor > restarted.cursor && disk_id(&busy) == Some(owner.clone())
+    })
+    .await;
+    assert_eq!(disk_id(&free), Some(source.clone()));
+    assert_binding(&fixture, &source, "free.md").await;
+    assert_binding(&fixture, &owner, "busy.md").await;
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn markdown_named_directory_does_not_block_independent_trash() {
+    let fixture = Fixture::open().await;
+    let note = fixture.create("unrelated", 30).await;
+    let path = fixture.root.join("unrelated.md");
+    let worker = fixture.start();
+    let mut status = worker.status();
+    let initial = ready(&mut status, |_| path.exists()).await;
+    let directory = fixture.root.join("Guide.md");
+    fs::create_dir(&directory).unwrap();
+    let scanned = ready(&mut status, |state| {
+        state.work.enumerated_directories > initial.work.enumerated_directories
+    })
+    .await;
+    assert!(scanned.conflicts.is_empty(), "{scanned:?}");
+    fs::remove_file(path).unwrap();
+    ready(&mut status, |state| state.cursor > scanned.cursor).await;
+    assert!(
+        fixture
+            .store
+            .read_vault_note(&context(&fixture.scope), &note)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(directory.is_dir());
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn move_into_an_occupied_folder_name_is_a_local_recoverable_conflict() {
     let fixture = Fixture::open().await;
     let note = fixture.create("source", 23).await;
@@ -177,6 +253,72 @@ async fn freeing_an_occupied_path_retries_publication_without_a_new_revision() {
     })
     .await;
     assert_eq!(settled.cursor, blocked.cursor);
+    assert_binding(&fixture, &note, "busy.md").await;
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn freeing_an_occupied_path_publishes_the_superseding_revision() {
+    use notarium_core::ports::{ExternalObservation, ExternalObservationResult, ObservedContent};
+
+    let fixture = Fixture::open().await;
+    let note = fixture.create("busy", 31).await;
+    let target = fixture.root.join("busy.md");
+    let external = "---\nclass: skill\n---\n# External\n";
+    fs::write(&target, external).unwrap();
+    let worker = fixture.start();
+    let mut status = worker.status();
+    ready(&mut status, |state| {
+        conflict_at(state, "busy.md", ConflictReason::NameCollision)
+    })
+    .await;
+
+    let ctx = context(&fixture.scope);
+    let current = fixture
+        .store
+        .read_vault_note(&ctx, &note)
+        .await
+        .unwrap()
+        .unwrap();
+    let body = "# Updated while occupied\n";
+    let result = fixture
+        .store
+        .accept_external_observation(
+            ctx,
+            Mutation {
+                identity: identity(&fixture.scope, 32),
+                preconditions: Preconditions::default(),
+                input: ExternalObservation {
+                    note: note.clone(),
+                    base_revision: current.note.revision,
+                    observed_digest: ContentDigest::from_bytes(
+                        *blake3::hash(body.as_bytes()).as_bytes(),
+                    ),
+                    disk_identity: ContentDigest::from_bytes([32; 32]),
+                    content: ObservedContent::Carrier(body.into()),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let ExternalObservationResult::Committed(updated) = result else {
+        panic!("expected the newer canonical revision");
+    };
+    let blocked = ready(&mut status, |state| state.cursor >= updated.receipt.seq()).await;
+    assert!(conflict_at(
+        &blocked,
+        "busy.md",
+        ConflictReason::NameCollision
+    ));
+    assert_eq!(fs::read_to_string(&target).unwrap(), external);
+    fs::remove_file(&target).unwrap();
+    let settled = ready(&mut status, |state| {
+        state.conflicts.is_empty() && disk_id(&target) == Some(note.clone())
+    })
+    .await;
+    assert_eq!(settled.cursor, blocked.cursor);
+    assert!(fs::read_to_string(&target).unwrap().ends_with(body));
     assert_binding(&fixture, &note, "busy.md").await;
     worker.shutdown().await.unwrap();
     fixture.runtime.shutdown().await.unwrap();

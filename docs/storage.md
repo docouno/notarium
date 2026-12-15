@@ -256,7 +256,10 @@ header and notes with unwritable frontmatter produce a conflict on the affected
 path. Other notes keep syncing. When several files claim the identity of a
 missing note, the original binding stays in place until the move is unambiguous.
 An active collaboration room holds the published filename. The synchronizer
-checks the pin on startup and waits for release before applying a rename.
+checks the pin on startup. A blocked disk move or deletion waits for release
+without delaying other notes. When only a folder's spelling changes on Linux,
+each confirmed file moves individually. The previous directory and unrelated
+files stay in place.
 
 Desktop publishes ordinary and encrypted notes as Markdown. The accepted
 field schema at `.notarium/fields/schema.yaml` and explicitly bound, readable
@@ -280,6 +283,9 @@ vault status. Conversions return
 `CleanupPending` while disposal is unconfirmed, including when a displaced
 file disappears during recovery. The archive writes no plaintext copy.
 `Complete` requires safe retirement of the displaced inode.
+The journal preserves a request with an unknown commit outcome for replay.
+A definitive rejection ends the request, even if a conflicting name later
+becomes available.
 
 If an inaccessible subtree prevents native watch coverage, the synchronizer
 can poll the accessible paths until it restores the native watch. Inferred

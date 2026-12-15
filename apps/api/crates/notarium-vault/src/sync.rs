@@ -33,8 +33,8 @@ use tokio::{
 use crate::{
     filesystem::{EntryKind, ValidatedRoots, VaultDir},
     journal::{
-        ArchivedCapture, ConflictReason, DiskConflict, Intent, Journal, random_digest, read_record,
-        write_record,
+        ArchivedCapture, ConflictReason, DiskConflict, Intent, Journal, MAX_ENTRY_BYTES,
+        random_digest, read_record, write_record,
     },
     materials::{MaterialError, ReservedMaterials},
     paths::{GIT_LOCK, file_identity},
@@ -63,7 +63,7 @@ pub struct SavedVault {
 
 pub fn saved_vault(roots: &ValidatedRoots) -> Result<Option<SavedVault>, VaultError> {
     roots.verify_current()?;
-    match read_record(roots.private_dir(), SELECTION, 32 * 1024) {
+    match read_record(roots.private_dir(), SELECTION, MAX_ENTRY_BYTES) {
         Ok(selection) => Ok(Some(selection)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.into()),
@@ -267,6 +267,7 @@ struct Worker<'a> {
     captures: HashMap<ContentDigest, ArchivedCapture>,
     conflicts: HashMap<String, DiskConflict>,
     deferred: HashSet<NoteId>,
+    deferred_disk: HashMap<NoteId, (PathBuf, Option<PathBuf>)>,
     conversion_paths: HashSet<NoteId>,
     work: VaultWork,
     inventory_incomplete: bool,
@@ -311,7 +312,7 @@ impl<'a> Worker<'a> {
             root_identity,
         };
         if saved_vault(roots)?.as_ref() != Some(&selection) {
-            write_record(roots.private_dir(), SELECTION, &selection)?;
+            write_record(roots.private_dir(), SELECTION, &selection, MAX_ENTRY_BYTES)?;
         }
         let reserved = ReservedMaterials::open(roots.private_dir(), &binding)?;
         let known = HashMap::new();
@@ -345,6 +346,7 @@ impl<'a> Worker<'a> {
             conflicts,
             // Startup always seeds canonical heads and rechecks live room pins.
             deferred: HashSet::new(),
+            deferred_disk: HashMap::new(),
             conversion_paths: HashSet::new(),
             work: VaultWork::default(),
             inventory_incomplete: false,
@@ -501,6 +503,7 @@ impl<'a> Worker<'a> {
             } else {
                 handoffs
             };
+            self.resume_disk_changes(dirty).await?;
             self.process_dirty(std::mem::take(dirty), &handoffs).await?;
             let settled = self.read_changes().await?;
             self.resume_deferred().await?;
@@ -513,6 +516,10 @@ impl<'a> Worker<'a> {
     }
 
     async fn reconcile_all(&mut self, mut handoffs: Vec<VaultHandoff>) -> Result<bool, VaultError> {
+        // A lost writer reply may have moved or removed a binding in SQL.
+        // Rebuild path ownership and pending room work from the new cut.
+        self.known.clear();
+        self.deferred_disk.clear();
         let loss = self.watcher.loss();
         // A polling backend can miss brief namespace transitions between samples.
         self.inventory_incomplete = self.watcher.is_polling();
