@@ -525,6 +525,32 @@ impl CanonicalStore {
         .await
     }
 
+    /// New withdrawals and changes of successor share the purge fence's
+    /// transaction and sequence. Probe its index before loading pending rows.
+    pub async fn vault_purged_since(
+        &self,
+        ctx: &SpaceContext,
+        binding: &VaultBinding,
+        after: SpaceSeq,
+    ) -> Result<bool, PortError> {
+        self.read_vault_state(ctx, binding, move |tx, binding| {
+            Box::pin(async move {
+                let found: Option<i64> = query!(
+                    tx,
+                    query_scalar,
+                    "SELECT purge_seq FROM revision_purge_fences
+                     WHERE space_id = $1 AND history_incarnation = $2 AND purge_seq > $3 LIMIT 1",
+                    fetch_optional,
+                    binding.scope.space_id.as_str(),
+                    binding.scope.incarnation.as_bytes().as_slice(),
+                    after.get() as i64
+                )?;
+                Ok(found.is_some())
+            })
+        })
+        .await
+    }
+
     pub async fn vault_handoffs(
         &self,
         ctx: &SpaceContext,

@@ -637,6 +637,18 @@ async fn guarded_purge_roundtrip(config: CanonicalConfig) {
     };
     assert_eq!(handoff.observation, edited_stamp);
     assert_eq!(handoff.purge_seq, released.receipt.seq());
+    assert!(
+        store
+            .vault_purged_since(&ctx, &binding, saved_binding.cursor)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .vault_purged_since(&ctx, &binding, handoff.purge_seq)
+            .await
+            .unwrap()
+    );
     assert!(handoff.new_note.is_none());
     assert!(
         store
@@ -911,6 +923,12 @@ async fn postgres_mint_purge_handoff_keeps_path_and_completes_with_authenticated
         panic!("expected a single conversion");
     };
     assert_eq!(handoff.new_note.as_ref(), Some(&converted.value.new_note));
+    assert!(
+        store
+            .vault_purged_since(&ctx, &binding, SpaceSeq::ZERO)
+            .await
+            .unwrap()
+    );
     assert_eq!(handoff.observation, stamp_before);
 
     let stamp_after = VaultObservation {

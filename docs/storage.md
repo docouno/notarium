@@ -279,6 +279,9 @@ An unreadable or nonportable Markdown name or folder makes the inventory
 incomplete. The worker continues syncing accessible files and waits for
 complete coverage before inferring deletions. A blocked conversion retries
 when the affected path or canonical state changes, or on reconciliation.
+The worker reuses the pending file evidence between polls. A new purge fence,
+a change to the affected path or successor, and a full reconciliation refresh
+that evidence. The writer validates each admission against current SQL state.
 
 Desktop publishes ordinary and encrypted notes as Markdown. The accepted
 field schema at `.notarium/fields/schema.yaml` and explicitly bound, readable
@@ -287,7 +290,9 @@ outputs. Manual edits to these files remain on disk and surface as conflicts.
 They cannot modify the schema or authorize a Skill write.
 
 The materializer publishes new files exclusively and uses an atomic namespace
-operation for replacements. The chosen Markdown vault and private data root
+operation for replacements. Each new name requires a fresh check for case and
+Unicode aliases in its parent directory. These checks are separate from the
+worker's inventory counter. The chosen Markdown vault and private data root
 remain separate. A displaced file with uncertain ownership or stability stays
 available for recovery without holding the live path open. On Linux and macOS,
 the adapter parks it in private recovery when the roots support an atomic

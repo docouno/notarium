@@ -295,6 +295,37 @@ fn equal_size_identity_and_mtime_still_compare_file_bytes() {
 }
 
 #[test]
+fn fresh_sibling_checks_detect_late_ascii_and_unicode_aliases() {
+    let fixture = Fixture::new();
+    let roots = fixture.open();
+    let dir = roots.vault().unwrap().open_dir(Path::new("")).unwrap();
+    let mut elapsed = Duration::ZERO;
+    for i in 0..300 {
+        let name = format!("doc-{i}.md");
+        let start = std::time::Instant::now();
+        reject_alias(&dir, OsStr::new(&name), None).unwrap();
+        elapsed += start.elapsed();
+        fixture.write(&name, b"");
+    }
+    eprintln!("300 sibling checks in a growing directory: {elapsed:?}");
+    for (spelling, alias) in [
+        ("DOC-299.md", "doc-299.md"),
+        ("kite.md", "KITE.md"),
+        ("straße.md", "STRASSE.md"),
+    ] {
+        if !fixture.vault.join(alias).exists() {
+            fixture.write(alias, b"");
+        }
+        assert_eq!(
+            reject_alias(&dir, OsStr::new(spelling), None)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::AlreadyExists
+        );
+    }
+}
+
+#[test]
 fn no_replace_protects_concurrent_create_and_portable_name_collisions() {
     let fixture = Fixture::new();
     let roots = fixture.open();

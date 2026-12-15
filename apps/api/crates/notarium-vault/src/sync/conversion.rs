@@ -237,6 +237,8 @@ impl Worker<'_> {
         &mut self,
         committed: &Committed<MintAndPurgeResult>,
     ) -> ConversionPublication {
+        // Replaying a receipt can retire a handoff without advancing the feed.
+        self.handoffs_through = None;
         let result = async {
             let successor = &committed.value.new_note.note;
             self.recover_captures(Some(successor))?;

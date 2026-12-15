@@ -322,8 +322,37 @@ impl Worker<'_> {
         // The withdrawal journal retains the captured file through SQL
         // confirmation. After a crash the seed republishes any unbound head.
         let (old, stamp) = first.expect("nonempty rename cycle");
+        // A room may have opened while we checked the other owners.
+        // Hold the local room fences only across the first namespace
+        // change. Never wait for a busy room or perform SQL under them.
+        if self.room_pinned(&old.note).await? {
+            self.deferred.insert(old.note);
+            return Ok(());
+        }
+        let mut guards = Vec::with_capacity(cycle.len());
+        let fences = self.store.room_fences();
+        for (id, _) in cycle {
+            let lock = fences.get_or_init(&self.binding.scope, id);
+            match lock.try_lock_owned() {
+                Ok(guard)
+                    if !guard.is_active()
+                        && !fences.is_room_fenced(&self.binding.scope.space_id, id) =>
+                {
+                    guards.push(guard)
+                }
+                _ => {
+                    self.deferred.insert(id.clone());
+                    return Ok(());
+                }
+            }
+        }
         let intent = self.plan_withdrawal(Path::new(&old.path.relative), &stamp)?;
-        self.withdraw_bound(&intent, old).await?;
+        let Some(captured) = self.take_withdrawal(&intent)? else {
+            return Ok(());
+        };
+        drop(guards);
+        self.forget_observation(old).await?;
+        self.complete_withdrawal(&intent, captured)?;
         for (owner, _) in cycle[1..].iter().chain(&cycle[..1]) {
             self.check_stop()?;
             if !self.deferred.contains(owner) {
@@ -1002,18 +1031,18 @@ impl Worker<'_> {
                 self.purge_paths
                     .insert(handoff.observation.path.key.clone());
             }
-            self.attempted_handoffs
-                .insert(handoff.old_note.clone(), handoff.purge_seq);
             self.known.remove(&handoff.observation.path.key);
             let path = Path::new(&handoff.observation.path.relative);
+            self.attempted_handoffs
+                .insert(path.to_owned(), handoff.purge_seq);
             // A blocked handoff needs new evidence, not another read of the
             // same file and CAS object on each idle poll.
-            if prior.get(&handoff.old_note) == Some(&handoff.purge_seq)
+            if prior.get(path) == Some(&handoff.purge_seq)
                 && changes.is_some_and(|dirty| !path.ancestors().any(|p| dirty.paths.contains(p)))
             {
                 if let Some(new_note) = &handoff.new_note {
                     self.conversion_sources
-                        .insert(new_note.note.clone(), handoff.old_note.clone());
+                        .insert(new_note.note.clone(), path.to_owned());
                 }
                 continue;
             }
@@ -1022,8 +1051,9 @@ impl Worker<'_> {
                     == ConversionPublication::Pending
                 {
                     self.conversion_sources
-                        .insert(new_note.note.clone(), handoff.old_note.clone());
+                        .insert(new_note.note.clone(), path.to_owned());
                 } else {
+                    self.attempted_handoffs.remove(path);
                     converted = true;
                 }
             } else {
@@ -1038,7 +1068,7 @@ impl Worker<'_> {
         path: &Path,
         stamp: &FileStamp,
         carrier: &NoteCarrier,
-        claims: super::disk::Claims<'_>,
+        claims: super::disk::Claims,
     ) -> Result<bool, VaultError> {
         let locator = vault_path(path)?;
         // The SQL handoff can already be complete while a displaced inode

@@ -2,6 +2,7 @@ use std::{
     collections::{HashMap, HashSet},
     io,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use notarium_canonical::vault::{VaultHandoff, VaultImport, VaultObservation, VaultPath};
@@ -35,51 +36,56 @@ const MAX_BATCH_BYTES: u64 = 8 * 1024 * 1024;
 // A stable disk pass can cover thousands of retired notes. Collapse
 // repeated evidence (including identical bodies) to one bounded lookup.
 #[derive(Eq, Hash, PartialEq)]
-enum Witness<'a> {
-    Path(&'a str),
+enum Witness {
+    Path(String),
     Identity(ContentDigest),
     Digest(ContentDigest),
-    Note(&'a NoteId),
+    Note(NoteId),
 }
 
-#[derive(Default, Clone, Copy)]
-pub(super) struct Claims<'a> {
-    pub first: Option<&'a VaultHandoff>,
+#[derive(Default)]
+pub(super) struct Claims {
+    pub first: Option<Arc<VaultHandoff>>,
     pub ambiguous: bool,
     pub purge: bool,
 }
 
-impl<'a> Claims<'a> {
-    fn include(&mut self, other: Self) {
+impl Claims {
+    fn include(&mut self, other: &Self) {
         self.purge |= other.purge;
         self.ambiguous |= other.ambiguous;
-        if let Some(item) = other.first {
-            self.ambiguous |= self.first.get_or_insert(item).old_note != item.old_note;
+        if let Some(item) = &other.first {
+            self.ambiguous |=
+                self.first.get_or_insert_with(|| item.clone()).old_note != item.old_note;
         }
     }
 }
 
-fn index_handoffs(handoffs: &[VaultHandoff]) -> HashMap<Witness<'_>, Claims<'_>> {
+#[derive(Default)]
+pub(super) struct HandoffIndex(HashMap<Witness, Claims>);
+
+pub(super) fn index_handoffs(handoffs: &[VaultHandoff]) -> HandoffIndex {
     let mut index = HashMap::new();
     for handoff in handoffs {
         let old = &handoff.observation;
+        let claims = Claims {
+            first: Some(Arc::new(handoff.clone())),
+            ambiguous: false,
+            purge: handoff.new_note.is_none(),
+        };
         for key in [
-            Witness::Path(&old.path.key),
+            Witness::Path(old.path.key.clone()),
             Witness::Identity(old.file.identity),
             Witness::Digest(old.file.digest),
-            Witness::Note(&handoff.old_note),
+            Witness::Note(handoff.old_note.clone()),
         ] {
             index
                 .entry(key)
                 .or_insert_with(Claims::default)
-                .include(Claims {
-                    first: Some(handoff),
-                    ambiguous: false,
-                    purge: handoff.new_note.is_none(),
-                });
+                .include(&claims);
         }
     }
-    index
+    HandoffIndex(index)
 }
 
 pub(super) struct MoveClaims {
@@ -389,11 +395,7 @@ impl Worker<'_> {
         Ok(())
     }
 
-    pub(super) async fn process_dirty(
-        &mut self,
-        mut dirty: Dirty,
-        handoffs: &[VaultHandoff],
-    ) -> Result<(), VaultError> {
+    pub(super) async fn process_dirty(&mut self, mut dirty: Dirty) -> Result<(), VaultError> {
         dirty.paths.extend(self.retry_paths.drain());
         self.include_move_claims(&mut dirty.paths);
         if dirty.paths.is_empty() {
@@ -465,15 +467,13 @@ impl Worker<'_> {
             self.materialize(&note).await?;
         }
         let paths = self.expand(dirty.paths).await?;
-        self.reconcile_disk(paths, dirty.renames, handoffs, true)
-            .await
+        self.reconcile_disk(paths, dirty.renames, true).await
     }
 
     pub(super) async fn reconcile_disk(
         &mut self,
         paths: HashSet<PathBuf>,
         renames: Vec<(PathBuf, PathBuf)>,
-        handoffs: &[VaultHandoff],
         allow_delete: bool,
     ) -> Result<(), VaultError> {
         if paths.is_empty() {
@@ -482,9 +482,7 @@ impl Worker<'_> {
         // A move may wait on another claimant, a folder, a room or the
         // result of an earlier writer command. Preserve the same evidence
         // for every such wait, including a retry after a lost commit reply.
-        let result = self
-            .admit_paths(paths, renames, handoffs, allow_delete)
-            .await;
+        let result = self.admit_paths(paths, renames, allow_delete).await;
         for claims in self.unresolved_moves.values() {
             if let Some(record) = &claims.paired
                 && self.pending_moves.get(&record.note) != Some(record)
@@ -517,10 +515,8 @@ impl Worker<'_> {
         &mut self,
         paths: HashSet<PathBuf>,
         renames: Vec<(PathBuf, PathBuf)>,
-        handoffs: &[VaultHandoff],
         allow_delete: bool,
     ) -> Result<(), VaultError> {
-        let index = index_handoffs(handoffs);
         let mut file_paths = paths.into_iter().collect::<Vec<_>>();
         let loss = self.watcher.loss();
         let mut pairs = RenameIndex::new();
@@ -609,20 +605,20 @@ impl Worker<'_> {
             }
             let mut claims = Claims::default();
             let mut by_digest = Claims::default();
+            let index = &self.handoff_index.0;
             if !index.is_empty() {
                 let stamp = &observed.stamp;
                 for key in [
-                    Witness::Path(&path.key),
+                    Witness::Path(path.key.clone()),
                     Witness::Identity(file_identity(&stamp.identity)),
                 ] {
                     if let Some(found) = index.get(&key) {
-                        claims.include(*found);
+                        claims.include(found);
                     }
                 }
-                by_digest = index
-                    .get(&Witness::Digest(stamp.digest))
-                    .copied()
-                    .unwrap_or_default();
+                if let Some(found) = index.get(&Witness::Digest(stamp.digest)) {
+                    by_digest.include(found);
+                }
             }
             let may_be_purged = claims.purge || by_digest.purge;
             if let Some(binding) = &binding
@@ -674,11 +670,11 @@ impl Worker<'_> {
                 continue;
             };
             if let Some(note) = &carrier.asserted_id {
-                if let Some(found) = index.get(&Witness::Note(note)) {
-                    claims.include(*found);
+                if let Some(found) = self.handoff_index.0.get(&Witness::Note(note.clone())) {
+                    claims.include(found);
                 }
             } else {
-                claims.include(by_digest);
+                claims.include(&by_digest);
             }
             if self
                 .filter_handoffs(&relative, &observed.stamp, &carrier, claims)
@@ -1098,6 +1094,9 @@ impl Worker<'_> {
                 }
                 Ok(())
             }
+            Err(PortError::Domain(DomainError::PathConflict { .. })) => {
+                self.wait_for_name(path.key, &relative)
+            }
             Err(PortError::Domain(_)) => {
                 self.conflict(&relative, ConflictReason::CanonicalDiverged, None)
             }
@@ -1330,6 +1329,15 @@ impl Worker<'_> {
         .await
     }
 
+    fn wait_for_name(&mut self, key: String, relative: &Path) -> Result<(), VaultError> {
+        self.waiting_for_path
+            .entry(key)
+            .or_default()
+            .arrivals
+            .insert(relative.to_owned());
+        self.conflict(relative, ConflictReason::NameCollision, None)
+    }
+
     async fn finish_import(
         &mut self,
         (candidate, result): (Candidate, Result<Committed<NoteRevision>, PortError>),
@@ -1339,6 +1347,9 @@ impl Worker<'_> {
                 self.known.remove(&candidate.path.key);
                 self.clear_disk_conflict(&candidate.relative)?;
                 self.materialize(&committed.value.note).await
+            }
+            Err(PortError::Domain(DomainError::PathConflict { .. })) => {
+                self.wait_for_name(candidate.path.key, &candidate.relative)
             }
             Err(PortError::Domain(error)) => {
                 let reason = if matches!(error, DomainError::ResourceNotFound) {
@@ -1521,12 +1532,7 @@ impl Worker<'_> {
                     // same batch. Retry only arrivals below the blocked name.
                     let prefix: PathBuf = folders.components().take(index + 1).collect();
                     let key = format!("{}.md", vault_path(&prefix)?.key);
-                    self.waiting_for_path
-                        .entry(key)
-                        .or_default()
-                        .arrivals
-                        .insert(relative.to_owned());
-                    self.conflict(relative, ConflictReason::NameCollision, None)?;
+                    self.wait_for_name(key, relative)?;
                     return Ok(None);
                 }
                 Err(VaultError::Canonical(PortError::Domain(_)) | VaultError::Domain(_)) => {

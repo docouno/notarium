@@ -2655,8 +2655,29 @@ const OPAQUE: &str = "---\nstatus: draft\nstatus: sent\n---\nOpaque body\n";
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn releasing_an_unpublishable_name_unblocks_the_waiting_folder_import() {
+    retry_blocked_arrival("opaque/new.md", false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn releasing_an_unpublishable_name_unblocks_the_waiting_note_import() {
+    retry_blocked_arrival("opaque.md", false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn releasing_an_unpublishable_name_unblocks_the_waiting_move() {
+    retry_blocked_arrival("opaque.md", true).await;
+}
+
+async fn retry_blocked_arrival(relative: &str, moving: bool) {
+    use notarium_vault::ConflictReason;
     let fixture = Fixture::open().await;
     let opaque = fixture.create_with_carrier("opaque", 62, OPAQUE).await;
+    let body = "# Independent\n";
+    let source = if moving {
+        Some(fixture.create_with_carrier("source", 61, body).await)
+    } else {
+        None
+    };
     let worker = fixture.start();
     let mut status = worker.status();
     ready(&mut status, |state| {
@@ -2666,14 +2687,18 @@ async fn releasing_an_unpublishable_name_unblocks_the_waiting_folder_import() {
             .any(|issue| issue.path == "opaque.md")
     })
     .await;
-    let path = fixture.root.join("opaque/new.md");
-    fs::create_dir(path.parent().unwrap()).unwrap();
-    fs::write(&path, "# Independent\n").unwrap();
+    let path = fixture.root.join(relative);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    if moving {
+        fs::rename(fixture.root.join("source.md"), &path).unwrap();
+    } else {
+        fs::write(&path, body).unwrap();
+    }
     ready(&mut status, |state| {
         state
             .conflicts
             .iter()
-            .any(|issue| issue.path == "opaque/new.md")
+            .any(|issue| issue.path == relative && issue.reason == ConflictReason::NameCollision)
     })
     .await;
     fixture
@@ -2698,13 +2723,17 @@ async fn releasing_an_unpublishable_name_unblocks_the_waiting_folder_import() {
         }),
     )
     .await
-    .unwrap_or_else(|_| panic!("folder import stayed blocked: {:?}", status.borrow()));
+    .unwrap_or_else(|_| {
+        panic!(
+            "arrival at {relative} stayed blocked: {:?}",
+            status.borrow()
+        )
+    });
     assert_ne!(disk_id(&path), Some(opaque));
-    assert!(
-        fs::read_to_string(path)
-            .unwrap()
-            .ends_with("# Independent\n")
-    );
+    if let Some(source) = source {
+        assert_eq!(disk_id(&path), Some(source));
+    }
+    assert!(fs::read_to_string(path).unwrap().ends_with(body));
     worker.shutdown().await.unwrap();
     fixture.runtime.shutdown().await.unwrap();
 }

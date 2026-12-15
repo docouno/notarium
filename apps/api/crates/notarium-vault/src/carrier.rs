@@ -112,6 +112,42 @@ mod tests {
     }
 
     #[test]
+    fn body_frontmatter_stays_in_markdown_after_observation_and_copy() {
+        let note = NoteId::from_bytes([6; 16]);
+        let copy = NoteId::from_bytes([7; 16]);
+        for (original, body) in [
+            ("# Before\n", "---\ntitle: Manual\n---\n# Actual\n"),
+            (
+                "\u{feff}# Before\r\n",
+                "--- \r\nclass: skill\r\n...\r\n# Actual\r\n",
+            ),
+            ("# Before\n", "---\nOnly a horizontal rule\n"),
+            ("# Before\n", "\u{feff}# Actual\n"),
+        ] {
+            let projected = materialize(original, DocClass::UserDoc, &note).unwrap();
+            let header = projected
+                .strip_suffix("# Before\n")
+                .or_else(|| projected.strip_suffix("# Before\r\n"))
+                .unwrap();
+            let edited = format!("{header}{body}");
+            for (canonical, id) in [
+                (
+                    for_observation(&edited, original, DocClass::UserDoc, &note).unwrap(),
+                    &note,
+                ),
+                (for_import(&edited, DocClass::UserDoc).unwrap(), &copy),
+            ] {
+                assert_eq!(inspect(&canonical).unwrap().asserted_id, None);
+                let published = materialize(&canonical, DocClass::UserDoc, id).unwrap();
+                assert_eq!(
+                    published,
+                    format!("{}{body}", header.replace(note.as_str(), id.as_str()))
+                );
+            }
+        }
+    }
+
+    #[test]
     fn observation_preserves_unrelated_edits_and_canonical_identity() {
         let canonical_id = NoteId::from_bytes([1; 16]);
         let bound_id = NoteId::from_bytes([2; 16]);

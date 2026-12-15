@@ -649,12 +649,14 @@ pub fn restore_vault_identity(
 ) -> DomainResult<String> {
     let class = vault_class(class)?;
     let canonical_header = analyze(canonical, class)?;
+    if canonical_header.carrier.header.is_none() {
+        return strip_vault_identity(source, class);
+    }
     let observed_header = analyze(source, class)?;
     if canonical_header.fields.as_ref().is_some_and(|fields| {
         fields.get(VAULT_IDENTITY_FIELD) != Some(&YamlValue::String(note.as_str().into()))
     }) {
-        // Reuse the exact canonical header when the editor kept the projected
-        // header, including a header that exists only to carry the disk ID.
+        // Reuse the exact canonical header when the editor kept its projection.
         let plan = patch_vault_identity(canonical, class, note)?;
         let projected = patch::apply(canonical, &plan)?;
         let projected_header = Carrier::scan(&projected)?;
@@ -677,7 +679,7 @@ pub fn restore_vault_identity(
         source,
         class,
         canonical_fields.get(VAULT_IDENTITY_FIELD),
-        canonical_header.carrier.header.is_none(),
+        false,
     )
 }
 
@@ -705,15 +707,20 @@ fn rewrite_vault_identity(
     if plan.edits.is_empty() {
         return Ok(source.to_owned());
     }
-    let changed = patch::apply(source, &plan)?;
+    let mut changed = patch::apply(source, &plan)?;
     if drop_empty_header {
         let carrier = Carrier::scan(&changed)?;
         if let Some(yaml) = carrier.yaml
             && yaml.slice(&changed)?.trim().is_empty()
         {
-            let mut headerless = changed[..carrier.bom_end].to_owned();
-            headerless.push_str(carrier.body.slice(&changed)?);
-            return Ok(headerless);
+            // Keep the delimiters if dropping them would turn a Markdown
+            // rule into YAML or consume a leading body character as a BOM.
+            let body = carrier.body.slice(&changed)?;
+            if Carrier::scan(body).is_ok_and(|parsed| parsed.body.start() == 0) {
+                changed.replace_range(carrier.bom_end..carrier.body.start(), "");
+            } else {
+                changed.replace_range(yaml.start()..yaml.end(), "");
+            }
         }
     }
     Ok(changed)

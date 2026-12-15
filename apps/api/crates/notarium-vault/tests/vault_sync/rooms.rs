@@ -391,16 +391,37 @@ impl LiveCollabInterceptor for PauseFirstPin {
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rename_cycle_resumes_after_a_room_opens_during_recheck() {
+    rename_cycle_with_room(false).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rename_cycle_resumes_after_a_room_opens_while_checking_the_next_owner() {
+    rename_cycle_with_room(true).await;
+}
+
+#[cfg(target_os = "linux")]
+async fn rename_cycle_with_room(wait_for_next_owner: bool) {
+    use std::{
+        collections::HashSet,
+        sync::{Mutex, OnceLock},
+    };
+
     struct PauseRecheck {
-        note: NoteId,
-        seen: AtomicBool,
+        seeded: Mutex<HashSet<NoteId>>,
+        first_owner: OnceLock<NoteId>,
+        wait_for_next_owner: bool,
         pause: PauseFirstPin,
     }
 
     impl LiveCollabInterceptor for PauseRecheck {
         fn filename_pin(&self, ctx: SpaceContext, note: NoteId) -> PortFuture<'_, FilenamePin> {
-            if note == self.note && self.seen.swap(true, Ordering::AcqRel) {
-                return self.pause.filename_pin(ctx, note);
+            // Seed checks each note once. The cycle can start at either owner.
+            if !self.seeded.lock().unwrap().insert(note.clone()) {
+                let first = self.first_owner.get_or_init(|| note.clone());
+                if !self.wait_for_next_owner || first != &note {
+                    return self.pause.filename_pin(ctx, note);
+                }
             }
             Box::pin(async { Ok(FilenamePin::Unpinned) })
         }
@@ -432,18 +453,21 @@ async fn rename_cycle_resumes_after_a_room_opens_during_recheck() {
     fixture.rename(&second, "a", 104).await;
     let through = fixture.rename(&first, "b", 105).await;
     let gate = Arc::new(PauseRecheck {
-        note: first.clone(),
-        seen: AtomicBool::new(false),
+        seeded: Mutex::default(),
+        first_owner: OnceLock::new(),
+        wait_for_next_owner,
         pause: PauseFirstPin::default(),
     });
     let worker = fixture.start_with_collaboration(Some(gate.clone()));
     let mut status = worker.status();
-    // Both names already have waiters. Open the room before the worker
-    // rechecks the durable lease for the first note in the cycle.
+    // Pin the owner selected for withdrawal either during its lease check
+    // or after that check has passed, while its peer is being checked.
     gate.pause.wait().await;
-    let close = open_session(&fixture, &first).await;
+    let close = open_session(&fixture, gate.first_owner.get().unwrap()).await;
     gate.pause.resume.notify_one();
     let held = ready(&mut status, |state| state.cursor >= through).await;
+    assert_eq!(disk_id(&a).as_ref(), Some(&first));
+    assert_eq!(disk_id(&b).as_ref(), Some(&second));
     assert!(!held.conflicts.is_empty(), "{held:?}");
     for _ in 0..3 {
         status.changed().await.unwrap();

@@ -116,6 +116,8 @@ pub enum SyncPhase {
 
 #[derive(Clone, Debug, Default)]
 pub struct VaultWork {
+    /// Inventory walks only. Exclusive publication checks current siblings
+    /// separately to catch case and Unicode aliases created since staging.
     pub enumerated_directories: u64,
     pub path_checks: u64,
     pub hashed_files: u64,
@@ -285,9 +287,10 @@ struct Worker<'a> {
     purge_paths: HashSet<String>,
     deferred_disk: HashMap<NoteId, PathBuf>,
     pending_moves: HashMap<NoteId, PendingMove>,
-    conversion_sources: HashMap<NoteId, NoteId>,
-    attempted_handoffs: HashMap<NoteId, SpaceSeq>,
+    conversion_sources: HashMap<NoteId, PathBuf>,
+    attempted_handoffs: BTreeMap<PathBuf, SpaceSeq>,
     handoffs_through: Option<SpaceSeq>,
+    handoff_index: disk::HandoffIndex,
     work: VaultWork,
     inventory_incomplete: bool,
 }
@@ -379,8 +382,9 @@ impl<'a> Worker<'a> {
             deferred_disk: HashMap::new(),
             pending_moves,
             conversion_sources: HashMap::new(),
-            attempted_handoffs: HashMap::new(),
+            attempted_handoffs: BTreeMap::new(),
             handoffs_through: None,
+            handoff_index: disk::HandoffIndex::default(),
             work: VaultWork::default(),
             inventory_incomplete: false,
         })
@@ -572,49 +576,59 @@ impl<'a> Worker<'a> {
         // trigger a poll, even if the cursor has already caught up.
         let ctx = &self.config.context;
         let head = self.store.vault_head(ctx).await?;
-        let changed = self.handoffs_through != Some(head) || head != self.binding.cursor;
-        if !needs_seed
-            && !restored
-            && dirty.is_empty()
-            && self.retry_paths.is_empty()
-            && !changed
-            && self.store.vault_binding(ctx).await?.as_ref() == Some(&self.binding)
-        {
-            self.resume_disk_changes(dirty).await?;
-            if dirty.is_empty() {
-                self.resume_deferred().await?;
-                self.report(SyncPhase::Watching);
-                return Ok(false);
-            }
-        }
-        let handoffs = self
-            .store
-            .vault_handoffs(&self.config.context, &self.binding)
-            .await?;
+        // A directory notification covers its descendants. PathBuf ordering
+        // groups them together, so a single lower bound finds the first.
+        let touched = dirty.paths.iter().any(|path| {
+            self.attempted_handoffs
+                .range::<PathBuf, _>(path..)
+                .next()
+                .is_some_and(|(target, _)| target.starts_with(path))
+        });
+        let refresh = needs_seed
+            || restored
+            || touched
+            || match self.handoffs_through {
+                None => true,
+                Some(after) if after != head => {
+                    self.store
+                        .vault_purged_since(ctx, &self.binding, after)
+                        .await?
+                }
+                Some(_) => self.store.vault_binding(ctx).await?.as_ref() != Some(&self.binding),
+            };
+        let mut handoffs = if refresh {
+            let rows = self.store.vault_handoffs(ctx, &self.binding).await?;
+            self.work.polled_handoffs += rows.len() as u64;
+            rows
+        } else {
+            Vec::new()
+        };
         self.handoffs_through = Some(head);
-        self.work.polled_handoffs += handoffs.len() as u64;
         let pending_purge = handoffs.iter().any(|handoff| handoff.new_note.is_none());
         let settled = if needs_seed || restored || (pending_purge && !self.inventory_incomplete) {
             self.report(SyncPhase::Reconciling);
             self.reconcile_all(handoffs, dirty).await?
         } else {
-            let converted = self.apply_handoffs(&handoffs, Some(dirty)).await?;
-            let handoffs = if converted {
-                self.store
-                    .vault_handoffs(&self.config.context, &self.binding)
-                    .await?
-            } else {
-                handoffs
-            };
+            if refresh {
+                if self.apply_handoffs(&handoffs, Some(dirty)).await? {
+                    handoffs = self
+                        .store
+                        .vault_handoffs(&self.config.context, &self.binding)
+                        .await?;
+                }
+                self.handoff_index = disk::index_handoffs(&handoffs);
+            }
             let complete = !self.inventory_incomplete;
             self.resume_disk_changes(dirty).await?;
-            self.process_dirty(std::mem::take(dirty), &handoffs).await?;
+            let idle =
+                dirty.is_empty() && self.retry_paths.is_empty() && head == self.binding.cursor;
+            self.process_dirty(std::mem::take(dirty)).await?;
             // Rebuild coverage once on the transition, without
             // polling persistently inaccessible paths on subsequent ticks.
             if complete && self.inventory_incomplete {
                 return Ok(true);
             }
-            let settled = self.read_changes().await?;
+            let settled = idle || self.read_changes().await?;
             self.resume_deferred().await?;
             settled
         };
@@ -654,6 +668,7 @@ impl<'a> Worker<'a> {
             .store
             .vault_handoffs(&self.config.context, &self.binding)
             .await?;
+        self.handoff_index = disk::index_handoffs(&handoffs);
         let mut paths = self.inventory(Path::new(""))?;
         self.add_previous_paths(&mut paths, None).await?;
         dirty.merge(self.watcher.take());
@@ -665,8 +680,7 @@ impl<'a> Worker<'a> {
         // A fresh inventory reconstructs the claimants from the disk and
         // the original bindings, which stay intact until a move commits.
         self.unresolved_moves.clear();
-        self.reconcile_disk(paths, renames, &handoffs, false)
-            .await?;
+        self.reconcile_disk(paths, renames, false).await?;
         if self.watcher.loss() != loss || self.git_busy() {
             return Ok(false);
         }
@@ -681,8 +695,7 @@ impl<'a> Worker<'a> {
         self.include_move_claims(&mut tail.paths);
         self.add_previous_paths(&mut tail.paths, None).await?;
         let tail_paths = self.expand(tail.paths).await?;
-        self.reconcile_disk(tail_paths, tail.renames, &handoffs, true)
-            .await?;
+        self.reconcile_disk(tail_paths, tail.renames, true).await?;
         if !self.seed().await? {
             return Ok(false);
         }
@@ -693,7 +706,7 @@ impl<'a> Worker<'a> {
             return Ok(false);
         }
         if !unsettled.is_empty() {
-            self.process_dirty(unsettled, &handoffs).await?;
+            self.process_dirty(unsettled).await?;
             if self.watcher.loss() != loss || self.git_busy() {
                 return Ok(false);
             }
@@ -726,6 +739,7 @@ impl<'a> Worker<'a> {
                 .await
             {
                 Ok(()) => {
+                    self.handoffs_through = None;
                     self.purge_paths.remove(&key);
                     if let Some(note) = self.release_waiters(&key) {
                         released.push(note);

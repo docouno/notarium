@@ -727,9 +727,15 @@ fn reject_alias(parent: &Dir, name: &OsStr, former: Option<&OsStr>) -> io::Resul
         let actual = entry?.file_name();
         if actual != name
             && Some(actual.as_os_str()) != former
-            && actual
-                .to_str()
-                .is_some_and(|actual| lookup_key(actual) == key)
+            && actual.to_str().is_some_and(|actual| {
+                // The target key is already normalized. ASCII neighbors
+                // only need a case fold, even for a non-ASCII target.
+                if actual.is_ascii() {
+                    actual.eq_ignore_ascii_case(&key)
+                } else {
+                    lookup_key(actual) == key
+                }
+            })
         {
             return Err(conflict("case or Unicode filename collision"));
         }

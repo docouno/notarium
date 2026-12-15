@@ -444,12 +444,19 @@ async fn independent_disk_edit_does_not_rehash_blocked_purges_on_the_next_tick()
     assert_binding(&fixture, &independent, "independent.md").await;
     let edit_hashes = accepted.work.hashed_files - before.work.hashed_files;
     let total_hashes = after.work.hashed_files - before.work.hashed_files;
+    let edit_rows = accepted.work.polled_handoffs - before.work.polled_handoffs;
+    let total_rows = after.work.polled_handoffs - before.work.polled_handoffs;
     eprintln!(
-        "independent edit with {PURGES} blocked purges: edit={edit_hashes}, after poll={total_hashes}"
+        "independent edit with {PURGES} blocked purges: edit={edit_hashes}, after poll={total_hashes}, \
+         handoff rows on edit={edit_rows}, after poll={total_rows}"
     );
     assert!(
         total_hashes < u64::from(PURGES),
         "one edit hashed {edit_hashes} files and reached {total_hashes} after the next poll"
+    );
+    assert_eq!(
+        total_rows, 0,
+        "one edit reloaded {edit_rows} handoff rows and reached {total_rows} after the next poll"
     );
     worker.shutdown().await.unwrap();
     fixture.runtime.shutdown().await.unwrap();
