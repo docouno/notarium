@@ -114,7 +114,7 @@ pub enum SyncPhase {
     Failed,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct VaultWork {
     /// Inventory walks only. Exclusive publication checks current siblings
     /// separately to catch case and Unicode aliases created since staging.
@@ -649,7 +649,18 @@ impl<'a> Worker<'a> {
                 return Ok(true);
             }
             let settled = idle || self.read_changes().await?;
-            self.resume_deferred().await?;
+            let resumed = self.resume_deferred().await?;
+            // Polling a held pin alone does not change the snapshot. Avoid
+            // walking every reserved material and copying all conflicts.
+            if idle && !refresh && !resumed && matches!(coverage, Coverage::Unchanged) {
+                let last = self.status.borrow();
+                if last.phase == SyncPhase::Watching
+                    && last.work == self.work
+                    && last.cursor == self.binding.cursor
+                {
+                    return Ok(false);
+                }
+            }
             settled
         };
         if matches!(coverage, Coverage::Poll) {

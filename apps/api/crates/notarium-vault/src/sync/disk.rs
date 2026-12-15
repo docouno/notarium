@@ -90,7 +90,7 @@ pub(super) fn index_handoffs(handoffs: &[VaultHandoff]) -> HandoffIndex {
 }
 
 pub(super) struct MoveClaims {
-    previous: PathBuf,
+    pub(super) previous: PathBuf,
     targets: HashSet<PathBuf>,
     paired: Option<PendingMove>,
 }

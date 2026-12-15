@@ -49,9 +49,7 @@ async fn assert_unblocked(
     note: &NoteId,
 ) -> SpaceSeq {
     let held = ready(status, |_| true).await;
-    for _ in 0..3 {
-        status.changed().await.unwrap();
-    }
+    wait_for_quiet(status).await;
     assert_eq!(status.borrow().work.hashed_files, held.work.hashed_files);
     let sibling = fixture.create("sibling", 102).await;
     let path = fixture.root.join("sibling.md");
@@ -580,9 +578,7 @@ async fn rename_cycle_with_room(wait_for_next_owner: bool) {
     assert_eq!(disk_id(&a).as_ref(), Some(&first));
     assert_eq!(disk_id(&b).as_ref(), Some(&second));
     assert!(!held.conflicts.is_empty(), "{held:?}");
-    for _ in 0..3 {
-        status.changed().await.unwrap();
-    }
+    wait_for_quiet(&mut status).await;
     assert_eq!(status.borrow().work.path_checks, held.work.path_checks);
     assert_eq!(status.borrow().work.hashed_files, held.work.hashed_files);
     assert_eq!(disk_id(&a).as_ref(), Some(&first));
@@ -771,9 +767,7 @@ async fn checkout_reusing_directory_name(replacement: Option<&str>, remove_child
     let before = ready(&mut status, |_| disk_id(&path).is_some()).await;
     let note = disk_id(&path).unwrap();
     // Drain the publication echo so no event names the original child.
-    for _ in 0..2 {
-        status.changed().await.unwrap();
-    }
+    wait_for_quiet(&mut status).await;
     let lock = hold_git_lock(&fixture, &mut status).await;
     fs::rename(&source, &moved).unwrap();
     if let Some(contents) = replacement {

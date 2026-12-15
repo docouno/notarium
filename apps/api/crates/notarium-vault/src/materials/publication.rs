@@ -200,7 +200,8 @@ pub struct ReservedMaterials {
     records: BTreeMap<Target, Record>,
     // Retry an unchanged blocked publication on a disk event or inventory,
     // never on an unrelated change to a note in the Space.
-    blocked_schema: Option<ContentDigest>,
+    // Some(None) is a blocked withdrawal after the descriptor was removed.
+    blocked_schema: Option<Option<ContentDigest>>,
     slots: BTreeMap<(PathBuf, bool), ReservedConflict>,
     // Target order supports note renames. Path order limits watcher probes
     // to the observed file or subtree, including blocked publications.
@@ -310,7 +311,7 @@ impl ReservedMaterials {
         let record = self.records.get(&Target::Schema);
         let current = record.and_then(|record| record.current.as_ref());
         let fingerprint = schema.as_ref().map(|schema| schema.fingerprint);
-        if self.blocked_schema.is_some() && self.blocked_schema == fingerprint {
+        if self.blocked_schema == Some(fingerprint) {
             return Ok(());
         }
         self.blocked_schema = None;
@@ -335,7 +336,7 @@ impl ReservedMaterials {
             .get(&Target::Schema)
             .is_some_and(Record::external_change)
         {
-            self.blocked_schema = fingerprint;
+            self.blocked_schema = Some(fingerprint);
         }
         Ok(())
     }

@@ -165,18 +165,21 @@ impl Worker<'_> {
         Ok(())
     }
 
-    pub(super) async fn resume_deferred(&mut self) -> Result<(), VaultError> {
+    pub(super) async fn resume_deferred(&mut self) -> Result<bool, VaultError> {
+        let mut attempted = false;
         for note in self.deferred.clone() {
             self.check_stop()?;
             if !self.room_pinned(&note).await? {
+                attempted = true;
                 self.materialize(&note).await?;
             }
         }
         if self.check_renames && !self.git_busy() {
+            attempted = true;
             self.check_renames = false;
             self.resolve_rename_cycles().await?;
         }
-        Ok(())
+        Ok(attempted)
     }
 }
 

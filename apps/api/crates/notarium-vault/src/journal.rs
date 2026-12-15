@@ -461,11 +461,13 @@ pub struct DiskConflict {
 }
 
 impl DiskConflict {
-    // A completed copy outlives later saves of the original. Each copy
-    // remains independently actionable until its own name disappears.
+    // Both the wait for a copy and the completed copy belong to its own
+    // name. The input can move during the wait or change after publication.
     pub(crate) fn key(&self) -> &str {
-        if self.reason == ConflictReason::CiphertextConflict
-            && let Some(copy) = self.preserved_path.as_deref().and_then(Path::to_str)
+        if matches!(
+            self.reason,
+            ConflictReason::CiphertextConflict | ConflictReason::NameCollision
+        ) && let Some(copy) = self.preserved_path.as_deref().and_then(Path::to_str)
         {
             return copy;
         }

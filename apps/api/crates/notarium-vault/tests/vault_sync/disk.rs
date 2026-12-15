@@ -8,6 +8,29 @@ fn conflict_at(state: &VaultStatus, path: &str, reason: ConflictReason) -> bool 
         .any(|issue| issue.path == path && issue.reason == reason)
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn idle_worker_does_not_republish_unchanged_conflicts() {
+    let fixture = Fixture::open().await;
+    for i in 0..300 {
+        fs::write(fixture.root.join(format!("pending-{i}.md")), [0xff]).unwrap();
+    }
+    let worker = fixture.start();
+    let mut status = worker.status();
+    let settled = ready(&mut status, |_| true).await;
+    assert_eq!(settled.conflicts.len(), 300);
+    // Sample at least two full polling intervals with no events or writes.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(650), status.changed())
+            .await
+            .is_err()
+    );
+    // An actual repair still wakes the subscriber.
+    fs::remove_file(fixture.root.join("pending-0.md")).unwrap();
+    ready(&mut status, |state| state.conflicts.len() == 299).await;
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
 async fn assert_binding(fixture: &Fixture, id: &NoteId, path: &str) {
     let ctx = context(&fixture.scope);
     let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
@@ -476,7 +499,7 @@ async fn independent_disk_edit_does_not_rehash_blocked_purges_on_the_next_tick()
     let (accepted, after) = tokio::time::timeout(Duration::from_secs(5), async {
         let accepted = ready(&mut status, |state| state.cursor > before.cursor).await;
         // The next poll sees the new canonical head even after the feed caught up.
-        status.changed().await.unwrap();
+        wait_for_quiet(&mut status).await;
         (accepted, status.borrow().clone())
     })
     .await

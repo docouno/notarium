@@ -91,6 +91,70 @@ async fn space_schema_tracks_updates_when_the_carrier_event_is_filtered_out() {
     fixture.runtime.shutdown().await.unwrap();
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn filtered_feed_does_not_reread_a_manually_edited_schema_after_purge() {
+    use notarium_vault::ConflictReason;
+    use std::time::UNIX_EPOCH;
+
+    let fixture = Fixture::open().await;
+    let (mut through, fields) = create_due_schema(&fixture).await;
+    let worker = filtered_worker(&fixture);
+    let mut status = worker.status();
+    ready(&mut status, |state| state.cursor >= through).await;
+    let projection = fixture.root.join(FIELDS_SCHEMA_PATH);
+    let manual = schema_yaml(&fields).replace("date", "bool");
+    fs::write(&projection, &manual).unwrap();
+    let conflicted = |state: &VaultStatus| {
+        state.conflicts.iter().any(|issue| {
+            issue.path == FIELDS_SCHEMA_PATH && issue.reason == ConflictReason::ReservedMaterial
+        })
+    };
+    ready(&mut status, conflicted).await;
+    for (tag, disposition) in [
+        (70, DeleteDisposition::Trash),
+        (71, DeleteDisposition::Purge),
+    ] {
+        through = fixture
+            .store
+            .delete_note(
+                context(&fixture.scope),
+                Mutation {
+                    identity: identity(&fixture.scope, tag),
+                    preconditions: Preconditions::default(),
+                    input: DeleteNote {
+                        note: NoteId::from_bytes([69; 16]),
+                        disposition,
+                    },
+                },
+            )
+            .await
+            .unwrap()
+            .receipt
+            .seq();
+        let settled = ready(&mut status, |state| state.cursor >= through).await;
+        assert!(conflicted(&settled), "{settled:?}");
+    }
+
+    // Let the watcher drain the earlier file events before measuring SQL-only work.
+    wait_for_quiet(&mut status).await;
+    let before = status.borrow().cursor;
+    let file = fs::File::open(&projection).unwrap();
+    file.set_times(fs::FileTimes::new().set_accessed(UNIX_EPOCH))
+        .unwrap();
+    fixture.create("ordinary", 73).await;
+    let settled = ready(&mut status, |state| state.cursor > before).await;
+    assert!(conflicted(&settled), "{settled:?}");
+    assert_eq!(file.metadata().unwrap().accessed().unwrap(), UNIX_EPOCH);
+    assert_eq!(fs::read_to_string(&projection).unwrap(), manual);
+
+    fs::remove_file(&projection).unwrap();
+    ready(&mut status, |state| !conflicted(state)).await;
+    assert!(!projection.exists());
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
 async fn create_due_schema(fixture: &Fixture) -> (SpaceSeq, BTreeMap<String, FieldSchema>) {
     let fields = BTreeMap::from([(
         "due".into(),
@@ -377,12 +441,11 @@ async fn reclaim_skill_path(publish_successor: bool) {
     if publish_successor {
         fs::rename(&path, &saved).unwrap();
         tokio::time::timeout(Duration::from_secs(10), async {
-            ready(&mut status, |_| {
-                fs::read_to_string(&path).is_ok_and(|text| text == replacement)
+            ready(&mut status, |state| {
+                state.conflicts.is_empty()
+                    && fs::read_to_string(&path).is_ok_and(|text| text == replacement)
             })
             .await;
-            // Wait for a complete status report after the file became visible.
-            status.changed().await.unwrap();
         })
         .await
         .expect("the successor must publish when the manual edit is moved away");
@@ -538,9 +601,7 @@ async fn assert_missing_project_skill(replace_with_file: bool) {
     let before = ready(&mut status, |_| path.exists()).await;
     assert!(before.conflicts.is_empty(), "{before:?}");
     // Drain the publication echo before moving the entire project.
-    for _ in 0..2 {
-        status.changed().await.unwrap();
-    }
+    wait_for_quiet(&mut status).await;
     let git = fixture.root.join(".git");
     fs::create_dir(&git).unwrap();
     let lock = git.join("index.lock");

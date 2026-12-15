@@ -606,6 +606,14 @@ impl Worker<'_> {
         if let Some(saved) = self.pending.iter_mut().find(|saved| saved.id == intent.id) {
             *saved = intent.clone();
         }
+        // A copy's caller also knows which input is waiting on this
+        // name. Record one diagnostic there for exact and case aliases.
+        if purpose == PublishPurpose::ConflictCopy
+            && (matches!(result, Ok(Placement::Conflict(None)))
+                || matches!(&result, Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists))
+        {
+            return Ok(Some((intent, Placement::Conflict(None))));
+        }
         match result {
             Ok(Placement::Conflict(preserved)) => {
                 let reason = if preserved.is_some() {
@@ -678,19 +686,12 @@ impl Worker<'_> {
                 Err(error) => return Err(error.into()),
             }
         }
-        // A blocked copy records a diagnostic at both the copy and
-        // the original name. Neither refers to a completed publication.
+        // A newer head may free the move without a filesystem event.
+        // Retry the whole group before forgetting its old copy name.
         if action.purpose == PublishPurpose::ConflictCopy
-            && let Some(source) = self
-                .conflicts
-                .values()
-                .find(|issue| {
-                    issue.reason == ConflictReason::NameCollision
-                        && issue.preserved_path.as_ref() == Some(&intent.target)
-                })
-                .map(|issue| PathBuf::from(&issue.path))
+            && let Some(claims) = self.unresolved_moves.get(&action.desired.note)
         {
-            self.clear_conflict(&source)?;
+            self.retry_paths.insert(claims.previous.clone());
         }
         self.journal.finish(intent)?;
         self.pending.retain(|saved| saved.id != intent.id);
@@ -1015,19 +1016,23 @@ impl Worker<'_> {
             false
         };
         if !copy_exists {
-            let Some((intent, Placement::Applied { captured, .. })) = self.place(
+            match self.place(
                 conflict.clone(),
                 None,
                 copy.clone(),
                 PublishPurpose::ConflictCopy,
                 None,
                 source.as_bytes(),
-            )?
-            else {
-                return self.conflict(relative, ConflictReason::NameCollision, Some(conflict));
-            };
-            self.journal.record_conflict_copy(&conflict, &copy)?;
-            self.finish_publication(intent, captured)?;
+            )? {
+                Some((intent, Placement::Applied { captured, .. })) => {
+                    self.journal.record_conflict_copy(&conflict, &copy)?;
+                    self.finish_publication(intent, captured)?;
+                }
+                Some((_, Placement::Conflict(_))) => {
+                    return self.conflict(relative, ConflictReason::NameCollision, Some(conflict));
+                }
+                None => return Ok(()),
+            }
         }
         // Record the durable copy before replacing the divergent input.
         // A restart after that replacement can no longer infer the conflict.

@@ -229,6 +229,20 @@ fn block_native_watch(fixture: &Fixture) -> Option<PathBuf> {
     Some(blocked)
 }
 
+// Allow two complete 250 ms worker polls after the last watcher echo.
+async fn wait_for_quiet(status: &mut watch::Receiver<VaultStatus>) {
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while let Ok(changed) =
+            tokio::time::timeout(Duration::from_millis(650), status.changed()).await
+        {
+            changed.unwrap();
+        }
+    })
+    .await
+    .expect("the idle worker kept reporting changes");
+    assert_eq!(status.borrow().phase, SyncPhase::Watching);
+}
+
 async fn ready(
     receiver: &mut watch::Receiver<VaultStatus>,
     predicate: impl Fn(&VaultStatus) -> bool,
@@ -1018,6 +1032,16 @@ async fn freeing_a_case_alias_of_the_ciphertext_copy_resumes_an_offline_move() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_canonical_revision_retries_a_blocked_ciphertext_move() {
+    reconcile_diverged_ciphertext(CopyName::MovedNewRevision).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn returning_ciphertext_offline_clears_the_previous_move_conflict() {
+    reconcile_diverged_ciphertext(CopyName::MovedBack).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ciphertext_copy_stays_visible_across_a_new_canonical_revision_and_restart() {
     reconcile_diverged_ciphertext(CopyName::NewRevision).await;
 }
@@ -1105,6 +1129,8 @@ enum CopyName {
     MovedBlocked {
         alias: bool,
     },
+    MovedNewRevision,
+    MovedBack,
     NewRevision,
     Reverted,
     FreedOffline,
@@ -1202,15 +1228,23 @@ async fn reconcile_diverged_ciphertext(name: CopyName) {
         committed
     };
     let committed = advance(initial.value.revision, &from_canonical, 73).await;
-    let conflict = directory.join(
+    let mut conflict = directory.join(
         carrier::conflict_filename("cipher", &committed.value.revision)
             .unwrap()
             .as_str(),
     );
-    let projected = carrier::materialize(&from_canonical, DocClass::EncryptedNote, &note).unwrap();
-    if matches!(name, CopyName::MovedOffline | CopyName::MovedBlocked { .. }) {
+    let mut projected =
+        carrier::materialize(&from_canonical, DocClass::EncryptedNote, &note).unwrap();
+    if matches!(
+        name,
+        CopyName::MovedOffline
+            | CopyName::MovedBlocked { .. }
+            | CopyName::MovedNewRevision
+            | CopyName::MovedBack
+    ) {
         let moved = directory.join("moved.md");
         fs::rename(&main, &moved).unwrap();
+        let mut seq = committed.receipt.seq();
         let blocked = !matches!(name, CopyName::MovedOffline);
         let blocker = if matches!(name, CopyName::MovedBlocked { alias: true }) {
             conflict.with_extension("MD")
@@ -1232,29 +1266,72 @@ async fn reconcile_diverged_ciphertext(name: CopyName) {
                 assert_eq!(fs::read_to_string(&moved).unwrap(), from_disk);
                 assert_eq!(fs::read_to_string(&blocker).unwrap(), "Someone else's file");
                 assert!(!main.exists());
-                fs::remove_file(&blocker).unwrap();
+                if matches!(name, CopyName::MovedBack) {
+                    worker.shutdown().await.unwrap();
+                    fs::rename(&moved, &main).unwrap();
+                    fs::remove_file(&blocker).unwrap();
+                    continue;
+                }
+                if matches!(name, CopyName::MovedNewRevision) {
+                    // Only the canonical feed changes. The first copy name stays occupied.
+                    let next = encrypted("Later canonical edition", FIRST_ARMOR);
+                    let updated = advance(committed.value.revision.clone(), &next, 74).await;
+                    seq = updated.receipt.seq();
+                    projected =
+                        carrier::materialize(&next, DocClass::EncryptedNote, &note).unwrap();
+                    conflict = directory.join(
+                        carrier::conflict_filename("cipher", &updated.value.revision)
+                            .unwrap()
+                            .as_str(),
+                    );
+                    assert_ne!(conflict, blocker);
+                } else {
+                    fs::remove_file(&blocker).unwrap();
+                }
                 settled = tokio::time::timeout(
                     Duration::from_secs(8),
                     ready(&mut status, |state| {
-                        state
-                            .conflicts
-                            .iter()
-                            .any(|issue| issue.reason == ConflictReason::CiphertextConflict)
+                        state.cursor == seq
+                            && conflict.exists()
+                            && state
+                                .conflicts
+                                .iter()
+                                .any(|issue| issue.reason == ConflictReason::CiphertextConflict)
                     }),
                 )
                 .await
-                .expect("freeing only the copy name should resume the moved save");
+                .expect("the available copy name should resume the moved save");
             }
-            assert_eq!(settled.cursor, committed.receipt.seq());
+            assert_eq!(settled.cursor, seq);
             assert_eq!(settled.conflicts.len(), 1, "{settled:?}");
+            let issue = &settled.conflicts[0];
+            assert_eq!(issue.reason, ConflictReason::CiphertextConflict);
+            assert_eq!(issue.path, "cipher.md");
             assert_eq!(
-                settled.conflicts[0].reason,
-                ConflictReason::CiphertextConflict
+                issue.preserved_path.as_deref(),
+                conflict.strip_prefix(&directory).ok()
             );
             assert_eq!(fs::read_to_string(&main).unwrap(), projected);
             assert_eq!(fs::read_to_string(&conflict).unwrap(), from_disk);
             assert!(!moved.exists());
-            assert_eq!(fs::read_dir(&directory).unwrap().count(), 2);
+            if matches!(name, CopyName::MovedNewRevision) {
+                assert_eq!(fs::read_to_string(&blocker).unwrap(), "Someone else's file");
+                assert_eq!(fs::read_dir(&directory).unwrap().count(), 3);
+            } else {
+                assert_eq!(fs::read_dir(&directory).unwrap().count(), 2);
+            }
+            if matches!(name, CopyName::MovedBack) {
+                fs::remove_file(&conflict).unwrap();
+                let cleared = tokio::time::timeout(
+                    Duration::from_secs(8),
+                    ready(&mut status, |state| state.conflicts.is_empty()),
+                )
+                .await
+                .expect("removing the copy should leave no conflict at either name");
+                assert_eq!(cleared.cursor, seq);
+                assert_eq!(fs::read_to_string(&main).unwrap(), projected);
+                assert!(!moved.exists() && !conflict.exists());
+            }
             worker.shutdown().await.unwrap();
         }
         fixture.runtime.shutdown().await.unwrap();
@@ -1612,9 +1689,7 @@ async fn live_room_keeps_the_filename_until_its_pin_is_released() {
 
     // A held pin should only poll the room. Sample separate idle ticks.
     let hashes = ready(&mut status, |_| true).await.work.hashed_files;
-    for _ in 0..3 {
-        status.changed().await.unwrap();
-    }
+    wait_for_quiet(&mut status).await;
     assert_eq!(status.borrow().work.hashed_files, hashes);
 
     room.0.store(false, Ordering::Release);
@@ -2890,15 +2965,8 @@ async fn overlapping_conversion_and_purge_keep_both_handoffs() {
     assert_eq!(fs::read_to_string(&conversion_path).unwrap(), edited);
     let mut status = worker.status();
     let before = status.borrow_and_update().work.clone();
-    for _ in 0..3 {
-        tokio::time::timeout(Duration::from_secs(5), status.changed())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(status.borrow().work.hashed_files, before.hashed_files);
-        assert_eq!(status.borrow().work.path_checks, before.path_checks);
-        assert_eq!(status.borrow().work.polled_handoffs, before.polled_handoffs);
-    }
+    wait_for_quiet(&mut status).await;
+    assert_eq!(status.borrow().work, before);
     worker.shutdown().await.unwrap();
     fixture.runtime.shutdown().await.unwrap();
 }
