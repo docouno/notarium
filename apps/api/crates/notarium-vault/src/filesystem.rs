@@ -192,10 +192,31 @@ impl VaultDir {
         self.open_or_create_dir(path, true, None).map(drop)
     }
 
-    pub(crate) fn prepare_parent(&self, target: &Path, mode: PublishMode<'_>) -> io::Result<()> {
+    pub(crate) fn prepare_parent(&self, target: &Path, mode: PublishMode<'_>) -> io::Result<Dir> {
         let (parent, _) = split_target(target)?;
         let source = self.spelling_source(target, mode)?;
-        self.open_or_create_dir(parent, true, source).map(drop)
+        self.open_or_create_dir(parent, true, source)
+    }
+
+    pub(crate) fn check_new_name(
+        &self,
+        parent: &Dir,
+        target: &Path,
+        mode: PublishMode<'_>,
+    ) -> io::Result<()> {
+        let (directory, name) = split_target(target)?;
+        let source = self.spelling_source(target, mode)?;
+        let former = match source {
+            Some(path) if path.parent() == target.parent() => path.file_name(),
+            Some(_) => {
+                // Replay can encounter a newly arrived directory alias
+                // after the stage file was written.
+                self.open_or_create_dir(directory, false, source)?;
+                None
+            }
+            None => None,
+        };
+        reject_alias(parent, name, former)
     }
 
     pub(crate) fn spelling_source<'a>(
@@ -416,18 +437,7 @@ impl VaultDir {
                 if present(parent.symlink_metadata(target_name))?.is_some() {
                     return Ok(Publication::Conflict);
                 }
-                let source = self.spelling_source(target, mode)?;
-                let former = match source {
-                    Some(path) if path.parent() == target.parent() => path.file_name(),
-                    Some(_) => {
-                        // Replay can encounter a newly arrived directory alias
-                        // after the stage file was written.
-                        self.open_or_create_dir(split_target(target)?.0, false, source)?;
-                        None
-                    }
-                    None => None,
-                };
-                reject_alias(&parent, target_name, former)?;
+                self.check_new_name(&parent, target, mode)?;
                 before_namespace_change();
                 match platform::rename_no_replace(&parent, stage_name, target_name) {
                     Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {

@@ -308,7 +308,7 @@ impl ReservedMaterials {
         let next = schema
             .as_ref()
             .map(|schema| Version::Schema(schema.fingerprint));
-        if record.is_none_or(|record| record.pending.is_none())
+        if record.is_none_or(|record| record.pending.is_none() && record.conflict.is_none())
             && current.map(|file| &file.version) == next.as_ref()
         {
             return Ok(());
@@ -530,12 +530,12 @@ impl ReservedMaterials {
                 match &target {
                     Target::Schema => schema = true,
                     Target::Ability(id, _) => {
-                        // Keep the conflict until the caller has either
-                        // rechecked the binding or withdrawn the old file.
                         abilities.insert(id.clone());
-                        continue;
                     }
                 }
+                // Only the update can tell a free name from a blocked
+                // spelling. Keep the durable conflict until it has done so.
+                continue;
             }
             if record.pending.is_none() {
                 let expected = record.current.as_ref().map(|item| &item.stamp);
@@ -546,11 +546,7 @@ impl ReservedMaterials {
                         continue;
                     }
                 };
-                if matched {
-                    if record.conflict.take().is_some() {
-                        self.save(record)?;
-                    }
-                } else if record.conflict.is_none() {
+                if !matched {
                     record.flag(ReservedConflictKind::ExternalChange);
                     self.save(record)?;
                 }
@@ -586,7 +582,9 @@ impl ReservedMaterials {
         // A cancelled projection that never published has no file to
         // withdraw. The occupied path can belong to a different Skill.
         if desired.is_none()
-            && ((expected.is_none() && record.external_change())
+            && ((matches!(target, Target::Ability(..))
+                && expected.is_none()
+                && record.external_change())
                 || vault.entry_kind(&path)?.is_none())
         {
             if record.current.take().is_some() || record.conflict.is_some() {
@@ -632,7 +630,12 @@ impl ReservedMaterials {
         }
         let slot = VaultDir::operation_slot(&path, &random_digest()?.to_hex())?;
         let next = if let Some((version, material)) = desired {
-            vault.prepare_parent(&path, mode)?;
+            let parent = vault.prepare_parent(&path, mode)?;
+            if expected.is_none() {
+                // A persistent alias must not produce a new stage on each
+                // poll. Publication still repeats this check before rename.
+                vault.check_new_name(&parent, &path, mode)?;
+            }
             record.pending = Some(Pending::Staging { slot: slot.clone() });
             self.save(record.clone())?;
             let stamp = vault.stage(&path, &slot, &material)?;
@@ -1022,35 +1025,83 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn polling_an_unchanged_schema_conflict_does_not_replace_the_journal_record() {
+        check_blocked_publication(Target::Schema, FIELDS_SCHEMA_PATH);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn polling_a_schema_directory_alias_keeps_the_conflict_until_release() {
+        check_blocked_publication(Target::Schema, ".NOTARIUM");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn polling_a_schema_filename_alias_does_not_stage_a_replacement() {
+        check_blocked_publication(Target::Schema, ".notarium/fields/Schema.yaml");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn polling_a_skill_filename_alias_does_not_stage_a_replacement() {
+        let target = Target::Ability(NoteId::from_bytes([1; 16]), ".abilities/audit.md".into());
+        check_blocked_publication(target, ".abilities/Audit.md");
+    }
+
+    #[cfg(unix)]
+    fn check_blocked_publication(target: Target, blocker: &str) {
         use std::os::unix::fs::MetadataExt;
+        use std::time::UNIX_EPOCH;
 
         let (_directory, roots, binding) = fixture();
         let vault = roots.vault().unwrap();
         let mut state = ReservedMaterials::open(roots.private_dir(), &binding).unwrap();
-        let path = Target::Schema.path();
-        let absolute = vault.path_for_watcher().join(path);
-        fs::create_dir_all(absolute.parent().unwrap()).unwrap();
-        fs::write(&absolute, b"manual").unwrap();
-        let desired = Some((Version::Schema(digest(b"approved")), b"approved".to_vec()));
-        state
-            .update(vault, Target::Schema, desired.clone())
-            .unwrap();
-        let open = |state: &ReservedMaterials| {
-            state
-                .state_dir
-                .open(Target::Schema.name())
-                .unwrap()
-                .into_std()
+        let root = vault.path_for_watcher();
+        let occupied = root.join(blocker);
+        let manual = if blocker == ".NOTARIUM" {
+            occupied.join("manual")
+        } else {
+            occupied.clone()
         };
+        fs::create_dir_all(manual.parent().unwrap()).unwrap();
+        fs::write(&manual, b"manual").unwrap();
+        // Even a stage created and removed in the same pass changes the directory mtime.
+        let parent = fs::File::open(occupied.parent().unwrap()).unwrap();
+        parent.set_modified(UNIX_EPOCH).unwrap();
+        let (version, retry) = match &target {
+            Target::Schema => (
+                Version::Schema(digest(b"approved")),
+                (true, BTreeSet::new()),
+            ),
+            Target::Ability(id, _) => (
+                Version::Ability(RevisionId::from_bytes([2; 16])),
+                (false, BTreeSet::from([id.clone()])),
+            ),
+        };
+        let desired = Some((version, b"approved".to_vec()));
+        let name = target.name();
+        let open = |state: &ReservedMaterials| state.state_dir.open(&name).unwrap().into_std();
+        state
+            .update(vault, target.clone(), desired.clone())
+            .unwrap();
         let original = open(&state);
-        state.observe_reserved(vault, path).unwrap();
-        state.update(vault, Target::Schema, desired).unwrap();
+        state.observe_reserved(vault, target.path()).unwrap();
+        state
+            .update(vault, target.clone(), desired.clone())
+            .unwrap();
+        assert_eq!(parent.metadata().unwrap().modified().unwrap(), UNIX_EPOCH);
         assert_eq!(
             original.metadata().unwrap().ino(),
             open(&state).metadata().unwrap().ino()
         );
-        assert!(state.record(&Target::Schema).external_change());
-        assert_eq!(fs::read(absolute).unwrap(), b"manual");
+        assert!(state.record(&target).external_change());
+        assert_eq!(fs::read(manual).unwrap(), b"manual");
+
+        fs::rename(occupied, root.join("aside")).unwrap();
+        assert_eq!(state.observe_reserved(vault, target.path()).unwrap(), retry);
+        let published = root.join(target.path());
+        state.update(vault, target, desired).unwrap();
+        assert_eq!(fs::read(published).unwrap(), b"approved");
+        assert!(state.conflicts().next().is_none());
     }
 
     #[test]

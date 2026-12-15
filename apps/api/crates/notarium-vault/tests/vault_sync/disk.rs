@@ -553,6 +553,59 @@ async fn lost_first_move_reply_preserves_the_next_headerless_rename() {
     fixture.runtime.shutdown().await.unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn offline_encrypted_move_waits_for_complete_armor() {
+    use std::io::Write;
+
+    const ARMOR: &str = include_str!("../../../notarium-syntax/tests/fixtures/age-v1.asc");
+    let fixture = Fixture::open().await;
+    let source = fixture.root.join("source.md");
+    let target = fixture.root.join("moved.md");
+    let initial = format!("---\nclass: encrypted-note\n---\n```age\n{ARMOR}```\n");
+    fs::write(&source, &initial).unwrap();
+    let worker = fixture.start();
+    let before = ready(&mut worker.status(), |_| disk_id(&source).is_some()).await;
+    let note = disk_id(&source).unwrap();
+    worker.shutdown().await.unwrap();
+
+    fs::rename(&source, &target).unwrap();
+    let full = fs::read_to_string(&target).unwrap();
+    let (partial, suffix) = full.split_at(full.find("-----END AGE ENCRYPTED FILE-----").unwrap());
+    fs::write(&target, partial).unwrap();
+    let worker = fixture.start();
+    let mut status = worker.status();
+    let blocked = ready(&mut status, |_| true).await;
+    assert!(conflict_at(
+        &blocked,
+        "moved.md",
+        ConflictReason::InvalidCarrier
+    ));
+    assert_eq!(blocked.cursor, before.cursor);
+    assert_eq!(fs::read_to_string(&target).unwrap(), partial);
+    assert_binding(&fixture, &note, "source.md").await;
+
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&target)
+        .unwrap()
+        .write_all(suffix.as_bytes())
+        .unwrap();
+    let settled = tokio::time::timeout(
+        Duration::from_secs(8),
+        ready(&mut status, |state| state.cursor > before.cursor),
+    )
+    .await
+    .expect("completing the armor must resume the offline move");
+    assert!(settled.conflicts.is_empty(), "{settled:?}");
+    assert_eq!(settled.cursor.get(), before.cursor.get() + 1);
+    assert_binding(&fixture, &note, "moved.md").await;
+    assert_eq!(disk_id(&target), Some(note));
+    assert_eq!(fs::read_to_string(&target).unwrap(), full);
+    assert!(!source.exists());
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn headerless_move_waits_for_a_valid_save_across_restart() {

@@ -1002,6 +1002,16 @@ async fn diverged_ciphertext_keeps_both_complete_carriers() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn offline_move_of_diverged_ciphertext_preserves_both_versions_across_restart() {
+    reconcile_diverged_ciphertext(CopyName::MovedOffline).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reverting_to_the_canonical_ciphertext_clears_a_blocked_copy() {
+    reconcile_diverged_ciphertext(CopyName::Reverted).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_blocked_ciphertext_copy_retries_the_latest_external_save() {
     reconcile_diverged_ciphertext(CopyName::FreedOffline).await;
     reconcile_diverged_ciphertext(CopyName::FreedLive).await;
@@ -1075,6 +1085,8 @@ enum CopyName {
     },
     DisputedStage,
     Free,
+    MovedOffline,
+    Reverted,
     FreedOffline,
     FreedLive,
     Purged {
@@ -1171,6 +1183,23 @@ async fn reconcile_diverged_ciphertext(name: CopyName) {
             .unwrap()
             .as_str(),
     );
+    let projected = carrier::materialize(&from_canonical, DocClass::EncryptedNote, &note).unwrap();
+    if matches!(name, CopyName::MovedOffline) {
+        let moved = directory.join("moved.md");
+        fs::rename(&main, &moved).unwrap();
+        for _ in 0..2 {
+            let worker = fixture.start();
+            let settled = ready(&mut worker.status(), |_| true).await;
+            assert_eq!(settled.cursor, committed.receipt.seq());
+            assert_eq!(fs::read_to_string(&main).unwrap(), projected);
+            assert_eq!(fs::read_to_string(&conflict).unwrap(), from_disk);
+            assert!(!moved.exists());
+            assert_eq!(fs::read_dir(&directory).unwrap().count(), 2);
+            worker.shutdown().await.unwrap();
+        }
+        fixture.runtime.shutdown().await.unwrap();
+        return;
+    }
     if matches!(name, CopyName::DisputedStage) {
         // The operation has an exact staged stamp, but the slot now holds
         // a third version. Keep its location visible through the retry.
@@ -1211,7 +1240,7 @@ async fn reconcile_diverged_ciphertext(name: CopyName) {
     }
     if matches!(
         name,
-        CopyName::FreedOffline | CopyName::FreedLive | CopyName::Purged { .. }
+        CopyName::FreedOffline | CopyName::FreedLive | CopyName::Reverted | CopyName::Purged { .. }
     ) {
         fs::write(&conflict, "Someone else's file").unwrap();
         let worker = fixture.start();
@@ -1228,6 +1257,19 @@ async fn reconcile_diverged_ciphertext(name: CopyName) {
             "Someone else's file"
         );
         assert_eq!(fs::read_to_string(&main).unwrap(), from_disk);
+        if matches!(name, CopyName::Reverted) {
+            fs::write(&main, &projected).unwrap();
+            fs::remove_file(&conflict).unwrap();
+            let worker = fixture.start();
+            let settled = ready(&mut worker.status(), |_| true).await;
+            assert!(settled.conflicts.is_empty(), "{settled:?}");
+            assert_eq!(settled.cursor, committed.receipt.seq());
+            assert_eq!(fs::read_to_string(&main).unwrap(), projected);
+            assert!(!conflict.exists());
+            worker.shutdown().await.unwrap();
+            fixture.runtime.shutdown().await.unwrap();
+            return;
+        }
         if let CopyName::Purged { reuse } = name {
             fs::remove_file(&main).unwrap();
             fs::remove_file(&conflict).unwrap();
@@ -1314,10 +1356,7 @@ async fn reconcile_diverged_ciphertext(name: CopyName) {
         "{settled:?}"
     );
     assert_eq!(fs::read_to_string(&conflict).unwrap(), from_disk);
-    assert_eq!(
-        fs::read_to_string(&main).unwrap(),
-        carrier::materialize(&from_canonical, DocClass::EncryptedNote, &note).unwrap()
-    );
+    assert_eq!(fs::read_to_string(&main).unwrap(), projected);
     #[cfg(target_os = "linux")]
     if let Some(blocked) = blocked {
         use std::os::unix::fs::PermissionsExt;

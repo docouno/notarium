@@ -8,6 +8,7 @@ use std::{
 use notarium_canonical::vault::{VaultHandoff, VaultImport, VaultObservation, VaultPath};
 use notarium_core::{
     DomainError,
+    classes::DocClass,
     error::{PortError, ValidationReason},
     ids::{CommandKey, ContentDigest, FolderId, NoteId, RevisionId},
     ports::{
@@ -641,8 +642,23 @@ impl Worker<'_> {
             // Even an incomplete save can prove a physical rename. Protect
             // that source from inferred Trash until a valid carrier arrives.
             let source = if binding.is_none() {
-                self.move_source(&relative, &observed.stamp, carrier.as_ref(), &pairs)
-                    .await?
+                // Incomplete armor can still carry a valid move claim.
+                // This hint protects the absent source only. Admission
+                // below still requires the fully validated carrier.
+                let hint = if carrier.is_none() {
+                    markdown(&observed)
+                        .ok()
+                        .and_then(|text| carrier::inspect_header(text).ok())
+                } else {
+                    None
+                };
+                self.move_source(
+                    &relative,
+                    &observed.stamp,
+                    carrier.as_ref().or(hint.as_ref()),
+                    &pairs,
+                )
+                .await?
             } else {
                 None
             };
@@ -1124,6 +1140,28 @@ impl Worker<'_> {
             }
             Err(PortError::Domain(DomainError::PathConflict { .. })) => {
                 self.wait_for_name(path.key, &relative)
+            }
+            Err(PortError::Domain(DomainError::RevisionConflict { .. })) => {
+                // A stale move cannot rename the newer head. If the editor
+                // also changed the ciphertext, preserve both versions just
+                // as for a save at the original name.
+                if !same_file(&old.file, &stamp)
+                    && let Some(current) = self
+                        .store
+                        .read_vault_note(&self.config.context, &old.note)
+                        .await?
+                    && current.class == DocClass::EncryptedNote
+                    && let Ok(normalized) =
+                        carrier::for_observation(source, &current.carrier, current.class, &old.note)
+                {
+                    let external = digest(normalized.as_bytes());
+                    if external != old.carrier_digest && external != current.carrier_digest {
+                        return self
+                            .diverged(&relative, &old, &stamp, source, &current)
+                            .await;
+                    }
+                }
+                self.conflict(&relative, ConflictReason::CanonicalDiverged, None)
             }
             Err(PortError::Domain(_)) => {
                 self.conflict(&relative, ConflictReason::CanonicalDiverged, None)

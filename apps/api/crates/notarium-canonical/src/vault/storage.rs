@@ -1010,7 +1010,8 @@ pub(super) async fn guarded_candidate_tx(
 ) -> Result<(), PortError> {
     // Stale incarnations and bindings cannot authorize a filesystem mutation.
     // Their surviving witnesses still prohibit automatic import of a match.
-    // A confirmed new owner can edit its exact path despite an old path match.
+    // A confirmed owner can edit its exact path or move its witnessed file
+    // back to a name from an older generation. An ID alone proves neither.
     // Old file identities and current handoffs remain independent vetoes.
     let result: Option<i64> = query!(
         tx, query_scalar,
@@ -1026,8 +1027,9 @@ pub(super) async fn guarded_candidate_tx(
                            AND (b.binding_generation = $7 OR NOT EXISTS (
                                SELECT 1 FROM vault_observations live
                                WHERE live.space_id = $1 AND live.binding_generation = $7
-                                 AND live.note_id = $8 AND live.rel_path = $9
-                                 AND live.path_key = $3)))
+                                 AND live.note_id = $8
+                                 AND ((live.rel_path = $9 AND live.path_key = $3)
+                                   OR (live.disk_identity = $4 AND live.disk_digest = $6)))))
                  OR ($5 = 1 AND EXISTS (SELECT 1 FROM vault_handoffs h
                          WHERE h.space_id = b.space_id AND h.binding_generation = b.binding_generation
                            AND h.disk_digest = $6))
@@ -1044,8 +1046,9 @@ pub(super) async fn guarded_candidate_tx(
                                AND NOT EXISTS (
                                    SELECT 1 FROM vault_observations live
                                    WHERE live.space_id = $1 AND live.binding_generation = $7
-                                     AND live.note_id = $8 AND live.rel_path = $9
-                                     AND live.path_key = $3))
+                                     AND live.note_id = $8
+                                     AND ((live.rel_path = $9 AND live.path_key = $3)
+                                       OR (live.disk_identity = $4 AND live.disk_digest = $6))))
                      OR ($5 = 1 AND EXISTS (SELECT 1 FROM vault_observations o
                              WHERE o.space_id = b.space_id AND o.binding_generation = b.binding_generation
                                AND o.disk_digest = $6))

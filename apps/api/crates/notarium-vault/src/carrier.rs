@@ -15,10 +15,15 @@ pub struct NoteCarrier {
 }
 
 pub fn inspect(source: &str) -> DomainResult<NoteCarrier> {
-    let (class, asserted_id) = frontmatter::read_vault_identity(source)?;
-    if class == DocClass::EncryptedNote {
+    let header = inspect_header(source)?;
+    if header.class == DocClass::EncryptedNote {
         encrypted::validate(source)?;
     }
+    Ok(header)
+}
+
+pub(crate) fn inspect_header(source: &str) -> DomainResult<NoteCarrier> {
+    let (class, asserted_id) = frontmatter::read_vault_identity(source)?;
     Ok(NoteCarrier { class, asserted_id })
 }
 

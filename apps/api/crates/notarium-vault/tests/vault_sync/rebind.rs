@@ -16,26 +16,55 @@ enum RebindCase {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn restored_vault_accepts_edits_to_a_fresh_publication_at_the_old_path() {
     for offline in [false, true] {
-        rebind_after_removing_the_old_file(offline, RebindCase::Restored).await;
+        rebind_after_removing_the_old_file(offline, RebindCase::Restored, &[]).await;
     }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn restored_vault_accepts_the_new_owner_of_a_name_held_by_a_prior_purge() {
     for offline in [false, true] {
-        rebind_after_removing_the_old_file(offline, RebindCase::Purged).await;
+        rebind_after_removing_the_old_file(offline, RebindCase::Purged, &[]).await;
     }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn restoring_the_active_file_after_removing_its_id_resumes_edits() {
-    rebind_after_removing_the_old_file(false, RebindCase::TemporaryHeaderLoss).await;
+    rebind_after_removing_the_old_file(false, RebindCase::TemporaryHeaderLoss, &[]).await;
 }
 
-async fn rebind_after_removing_the_old_file(offline: bool, case: RebindCase) {
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restored_vault_accepts_a_case_only_rename_of_the_new_publication() {
+    for case in [RebindCase::Restored, RebindCase::Purged] {
+        rebind_after_removing_the_old_file(false, case, &["Again"]).await;
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restored_vault_accepts_a_move_back_to_the_previous_name() {
+    for case in [RebindCase::Restored, RebindCase::Purged] {
+        rebind_after_removing_the_old_file(false, case, &["away", "again"]).await;
+    }
+}
+
+async fn next_change(status: &mut watch::Receiver<VaultStatus>, cursor: SpaceSeq) -> SpaceSeq {
+    let updated = tokio::time::timeout(
+        Duration::from_secs(6),
+        ready(status, |state| {
+            state.cursor > cursor || !state.conflicts.is_empty()
+        }),
+    )
+    .await
+    .expect("the next change must reach the active note");
+    assert!(updated.conflicts.is_empty(), "{updated:?}");
+    updated.cursor
+}
+
+async fn rebind_after_removing_the_old_file(offline: bool, case: RebindCase, moves: &[&str]) {
     let mut fixture = Fixture::open().await;
     let note = fixture.create("again", 90).await;
-    let path = fixture.root.join("again.md");
+    let mut path = fixture.root.join("again.md");
     let worker = fixture.start();
     ready(&mut worker.status(), |_| {
         disk_id(&path) == Some(note.clone())
@@ -183,16 +212,28 @@ async fn rebind_after_removing_the_old_file(offline: bool, case: RebindCase) {
         assert_eq!(restored.file.identity, fresh.file.identity);
         assert_eq!(restored.file.digest, fresh.file.digest);
     }
+    let mut cursor = seeded.cursor;
+    for &slug in moves {
+        let name = format!("{slug}.md");
+        let target = fixture.root.join(&name);
+        fs::rename(&path, &target).unwrap();
+        cursor = next_change(&mut status, cursor).await;
+        let moved = store
+            .vault_observation_for(&ctx, &active, &note)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(moved.path.relative, name);
+        assert_eq!(moved.file.identity, fresh.file.identity);
+        let current = store.read_vault_note(&ctx, &note).await.unwrap().unwrap();
+        assert_eq!(current.slug, slug);
+        assert_eq!(current.note.revision, moved.revision);
+        assert!(!path.exists());
+        assert_eq!(fs::read_to_string(&target).unwrap(), text);
+        path = target;
+    }
     fs::write(&path, text.replace("Initial words.", "After restore.")).unwrap();
-    let edited = tokio::time::timeout(
-        Duration::from_secs(6),
-        ready(&mut status, |state| {
-            state.cursor > seeded.cursor || !state.conflicts.is_empty()
-        }),
-    )
-    .await
-    .expect("the next edit must reach the active note");
-    assert!(edited.conflicts.is_empty(), "{edited:?}");
+    next_change(&mut status, cursor).await;
     let current = store.read_vault_note(&ctx, &note).await.unwrap().unwrap();
     assert_ne!(current.note.revision, fresh.revision);
     assert_eq!(current.carrier, "# Start\n\nAfter restore.\n");

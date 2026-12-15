@@ -233,6 +233,9 @@ impl Worker<'_> {
                 }
                 if old_path == target {
                     if observed.bytes == bytes.as_bytes() {
+                        // The editor may have undone the divergent save
+                        // while a foreign file occupied the copy name.
+                        self.release_former_targets(id, Some(&target), None)?;
                         let actual = observation(&current, &target, &observed.stamp)?;
                         if &actual == old {
                             return Ok(());
@@ -992,12 +995,13 @@ impl Worker<'_> {
         else {
             return self.conflict(relative, ConflictReason::InvalidCarrier, None);
         };
-        let slug = relative
+        let target = Path::new(&old.path.relative);
+        let slug = target
             .file_stem()
             .and_then(|name| name.to_str())
             .unwrap_or("note");
         let filename = carrier::conflict_filename(slug, &current.note.revision)?;
-        let conflict = relative.with_file_name(filename.as_str());
+        let conflict = target.with_file_name(filename.as_str());
         let copy = desired(current, source.as_bytes());
         let copy_exists = if self.journal.has_conflict_copy(&conflict, &copy)? {
             match self.read_disk(&conflict) {
@@ -1025,18 +1029,28 @@ impl Worker<'_> {
             self.journal.record_conflict_copy(&conflict, &copy)?;
             self.finish_publication(intent, captured)?;
         }
+        // A moved input still owns its bytes until the copy and the
+        // canonical publication are durable. Retire only that exact file.
+        let (expected, retire) = if target == relative {
+            (Some(stamp.clone()), None)
+        } else {
+            (None, Some((relative.to_owned(), stamp.clone())))
+        };
         if self
             .place_note(
-                relative.to_owned(),
+                target.to_owned(),
                 current,
                 bytes,
                 Some(old.clone()),
-                Some(stamp.clone()),
-                None,
+                expected,
+                retire,
             )
             .await?
         {
-            self.conflict(relative, ConflictReason::CiphertextConflict, Some(conflict))?;
+            if target != relative {
+                self.unresolved_moves.remove(&old.note);
+            }
+            self.conflict(target, ConflictReason::CiphertextConflict, Some(conflict))?;
         }
         Ok(())
     }
