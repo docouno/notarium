@@ -500,7 +500,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn verify_sqlite_recovers_promptly_when_archive_input_panics() {
-        use std::time::Instant;
+        use std::sync::mpsc;
 
         use notarium_core::{
             ids::{ContentDigest, InstallationId},
@@ -509,9 +509,10 @@ mod tests {
 
         use crate::backup_format::Payload;
 
-        struct PanickingRead;
+        struct PanickingRead(Arc<AtomicBool>);
         impl Read for PanickingRead {
             fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+                self.0.store(true, Ordering::Release);
                 panic!("simulated user ArchiveInput panic");
             }
         }
@@ -549,21 +550,45 @@ mod tests {
             index: empty,
             cas: empty,
         };
-        let control: ArchiveRange = RangeSource::with_length(Box::new(PanickingRead), 4096);
-        let canonical: ArchiveRange = RangeSource::with_length(Box::new(PanickingRead), 4096);
+        let reached = Arc::new(AtomicBool::new(false));
+        let control: ArchiveRange =
+            RangeSource::with_length(Box::new(PanickingRead(reached.clone())), 4096);
+        let canonical: ArchiveRange =
+            RangeSource::with_length(Box::new(PanickingRead(reached.clone())), 4096);
         let cancel = Cancellation::default();
-        let started = Instant::now();
-        let err = verify_sqlite(&verifier, &manifest, control, canonical, None, &cancel)
-            .err()
-            .expect("panicking ArchiveInput must map to Internal error");
+        let worker_cancel = cancel.clone();
+        let (done_tx, done_rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let res = verify_sqlite(
+                &verifier,
+                &manifest,
+                control,
+                canonical,
+                None,
+                &worker_cancel,
+            );
+            let _ = done_tx.send(res);
+        });
+        let err = match done_rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(result) => result
+                .err()
+                .expect("panicking ArchiveInput must map to Internal error"),
+            Err(_) => {
+                cancel.cancel();
+                let _ = handle.join();
+                panic!("verify_sqlite hung past 5s instead of killing child and stopping watchdog");
+            }
+        };
+        handle.join().unwrap();
         assert!(
-            matches!(err, PortError::Internal(_)),
-            "expected Internal error on ArchiveInput panic, got {err:?}"
+            reached.load(Ordering::Acquire),
+            "test must exercise the actual PanickingRead panic inside pump"
         );
-        assert!(
-            started.elapsed() < Duration::from_secs(5),
-            "verifier must kill child and stop watchdog immediately instead of hanging (elapsed={:?})",
-            started.elapsed()
+        let expected_err =
+            codec::internal_not_committed("sqlite_verifier_pump_panic", "verifier source panicked");
+        assert_eq!(
+            err, expected_err,
+            "expected exact sqlite_verifier_pump_panic Internal error, got {err:?}"
         );
     }
 }

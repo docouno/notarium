@@ -557,6 +557,202 @@ pub(super) async fn validate_restore_cursor_tx(
     Ok(space_rec.active_epoch.checked_next()?)
 }
 
+/// Strip in-flight provisional upload discards (`pub_*`) and their `staging` /
+/// `retiring` publications across the restored Space set in one batched step
+/// before per-Space cursor rotation.
+pub(super) async fn clear_provisional_uploads_tx(
+    tx: &mut BackendConn<'_>,
+    restored: &[ChangeCursor],
+) -> Result<(), PortError> {
+    if restored.is_empty() {
+        return Ok(());
+    }
+    let has_provisional: bool = on_backend!(tx, |conn| {
+        sqlx::query_scalar(
+            "SELECT EXISTS(
+                 SELECT 1 FROM blob_retirements
+                 WHERE reason = 'gc' AND substr(retirement_id, 1, 4) = 'pub_'
+             ) OR EXISTS(
+                 SELECT 1 FROM blob_publications
+                 WHERE state = 'staging'
+             )",
+        )
+        .fetch_one(&mut **conn)
+        .await
+    })
+    .map_err(|err| internal_not_committed("restore_probe_provisional_pub", err.to_string()))?;
+    if !has_provisional {
+        return Ok(());
+    }
+
+    // Delete provisional publications (`staging` or `retiring` owned exclusively by a
+    // `pub_*` discard) and their parts BEFORE deleting the `pub_*` retirement rows so
+    // the target subquery sees them and foreign keys stay satisfied.
+    const PUB_MATCH: &str = "(
+        p.state = 'staging'
+        OR (
+            p.state = 'retiring'
+            AND EXISTS (
+                SELECT 1
+                FROM blob_retirement_targets t
+                JOIN blob_retirements r
+                  ON r.space_id = t.space_id AND r.retirement_id = t.retirement_id
+                WHERE t.space_id = p.space_id
+                  AND t.publication_id = p.publication_id
+                  AND r.reason = 'gc'
+                  AND substr(r.retirement_id, 1, 4) = 'pub_'
+            )
+        )
+    )
+    AND NOT EXISTS (
+        SELECT 1
+        FROM blob_retirement_targets t2
+        JOIN blob_retirements r2
+          ON r2.space_id = t2.space_id AND r2.retirement_id = t2.retirement_id
+        WHERE t2.space_id = p.space_id
+          AND t2.publication_id = p.publication_id
+          AND NOT (r2.reason = 'gc' AND substr(r2.retirement_id, 1, 4) = 'pub_')
+    )";
+
+    match tx {
+        BackendConn::Postgres(conn) => {
+            let space_ids: Vec<&str> = restored
+                .iter()
+                .map(|cur| cur.scope.space_id.as_str())
+                .collect();
+            let queries = [
+                format!(
+                    "DELETE FROM blob_parts bp
+                     WHERE bp.space_id = ANY($1)
+                       AND EXISTS (
+                           SELECT 1 FROM blob_publications p
+                           WHERE p.space_id = bp.space_id
+                             AND p.publication_id = bp.publication_id
+                             AND {PUB_MATCH}
+                       )"
+                ),
+                format!(
+                    "DELETE FROM blob_publications p
+                     WHERE p.space_id = ANY($1)
+                       AND {PUB_MATCH}"
+                ),
+                "DELETE FROM blob_retirement_targets
+                 WHERE space_id = ANY($1)
+                   AND (space_id, retirement_id) IN (
+                       SELECT space_id, retirement_id FROM blob_retirements
+                       WHERE space_id = ANY($1)
+                         AND reason = 'gc'
+                         AND substr(retirement_id, 1, 4) = 'pub_'
+                   )"
+                .to_owned(),
+                "DELETE FROM blob_gc_retries
+                 WHERE space_id = ANY($1)
+                   AND (space_id, retirement_id) IN (
+                       SELECT space_id, retirement_id FROM blob_retirements
+                       WHERE space_id = ANY($1)
+                         AND reason = 'gc'
+                         AND substr(retirement_id, 1, 4) = 'pub_'
+                   )"
+                .to_owned(),
+                "DELETE FROM blob_retirements
+                 WHERE space_id = ANY($1)
+                   AND reason = 'gc'
+                   AND substr(retirement_id, 1, 4) = 'pub_'"
+                    .to_owned(),
+                "UPDATE blob_catalog
+                 SET blob_state = 'retired'
+                 WHERE space_id = ANY($1)
+                   AND admission_state = 'open'
+                   AND blob_state = 'staging'
+                   AND ref_count = 0
+                   AND current_publication_id IS NULL"
+                    .to_owned(),
+            ];
+            for sql in queries {
+                sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+                    .bind(&space_ids)
+                    .execute(&mut **conn)
+                    .await
+                    .map_err(|err| {
+                        internal_not_committed("restore_clear_provisional_pub", err.to_string())
+                    })?;
+            }
+        }
+        BackendConn::Sqlite(conn) => {
+            for chunk in restored.chunks(500) {
+                let placeholders = (1..=chunk.len())
+                    .map(|i| format!("?{i}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let queries = [
+                    format!(
+                        "DELETE FROM blob_parts
+                         WHERE space_id IN ({placeholders})
+                           AND EXISTS (
+                               SELECT 1 FROM blob_publications p
+                               WHERE p.space_id = blob_parts.space_id
+                                 AND p.publication_id = blob_parts.publication_id
+                                 AND {PUB_MATCH}
+                           )"
+                    ),
+                    format!(
+                        "DELETE FROM blob_publications AS p
+                         WHERE p.space_id IN ({placeholders})
+                           AND {PUB_MATCH}"
+                    ),
+                    format!(
+                        "DELETE FROM blob_retirement_targets
+                         WHERE space_id IN ({placeholders})
+                           AND EXISTS (
+                               SELECT 1 FROM blob_retirements r
+                               WHERE r.space_id = blob_retirement_targets.space_id
+                                 AND r.retirement_id = blob_retirement_targets.retirement_id
+                                 AND r.reason = 'gc'
+                                 AND substr(r.retirement_id, 1, 4) = 'pub_'
+                           )"
+                    ),
+                    format!(
+                        "DELETE FROM blob_gc_retries
+                         WHERE space_id IN ({placeholders})
+                           AND EXISTS (
+                               SELECT 1 FROM blob_retirements r
+                               WHERE r.space_id = blob_gc_retries.space_id
+                                 AND r.retirement_id = blob_gc_retries.retirement_id
+                                 AND r.reason = 'gc'
+                                 AND substr(r.retirement_id, 1, 4) = 'pub_'
+                           )"
+                    ),
+                    format!(
+                        "DELETE FROM blob_retirements
+                         WHERE space_id IN ({placeholders})
+                           AND reason = 'gc'
+                           AND substr(retirement_id, 1, 4) = 'pub_'"
+                    ),
+                    format!(
+                        "UPDATE blob_catalog
+                         SET blob_state = 'retired'
+                         WHERE space_id IN ({placeholders})
+                           AND admission_state = 'open'
+                           AND blob_state = 'staging'
+                           AND ref_count = 0
+                           AND current_publication_id IS NULL"
+                    ),
+                ];
+                for sql in queries {
+                    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
+                    for cur in chunk {
+                        query = query.bind(cur.scope.space_id.as_str());
+                    }
+                    query.execute(&mut **conn).await.map_err(|err| {
+                        internal_not_committed("restore_clear_provisional_pub", err.to_string())
+                    })?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(super) async fn apply_restore_cursor_tx(
     tx: &mut BackendConn<'_>,
     target: &ChangeCursor,
@@ -659,43 +855,6 @@ pub(super) async fn apply_restore_cursor_tx(
                 }
             },
             HistoryIncarnationPolicy::RebindOnRestore => {
-                if table.name == "blob_retirements" {
-                    // Provisional upload discards (`pub_*`) and their staging
-                    // publications belong strictly to an in-flight source upload.
-                    // Never replay them against object storage during restore.
-                    for clear in [
-                        "DELETE FROM blob_retirement_targets
-                         WHERE space_id = $1 AND retirement_id IN (
-                             SELECT retirement_id FROM blob_retirements
-                             WHERE space_id = $1 AND reason = 'gc' AND substr(retirement_id, 1, 4) = 'pub_'
-                         )",
-                        "DELETE FROM blob_gc_retries
-                         WHERE space_id = $1 AND retirement_id IN (
-                             SELECT retirement_id FROM blob_retirements
-                             WHERE space_id = $1 AND reason = 'gc' AND substr(retirement_id, 1, 4) = 'pub_'
-                         )",
-                        "DELETE FROM blob_retirements
-                         WHERE space_id = $1 AND reason = 'gc' AND substr(retirement_id, 1, 4) = 'pub_'",
-                        "DELETE FROM blob_parts
-                         WHERE space_id = $1 AND publication_id IN (
-                             SELECT publication_id FROM blob_publications
-                             WHERE space_id = $1 AND state = 'staging'
-                         )",
-                        "DELETE FROM blob_publications
-                         WHERE space_id = $1 AND state = 'staging'",
-                        "UPDATE blob_catalog
-                         SET blob_state = 'retired'
-                         WHERE space_id = $1 AND admission_state = 'open' AND blob_state = 'staging'
-                           AND ref_count = 0 AND current_publication_id IS NULL",
-                    ] {
-                        on_backend!(tx, |conn| {
-                            sqlx::query(clear).bind(sid).execute(&mut **conn).await.map(|_| ())
-                        })
-                        .map_err(|err| {
-                            internal_not_committed("restore_clear_provisional_pub", err.to_string())
-                        })?;
-                    }
-                }
                 let sql = format!(
                     "UPDATE {} SET history_incarnation = $1 WHERE space_id = $2",
                     table.name

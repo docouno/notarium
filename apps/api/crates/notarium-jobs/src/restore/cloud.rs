@@ -356,25 +356,6 @@ async fn open_gate(
         if !consistent {
             return Err(invalid(ValidationReason::InvalidState));
         }
-        if !complete {
-            let orphan_ledger: bool = sqlx::query_scalar(
-                "SELECT to_regclass('v1_control._sqlx_migrations') IS NOT NULL
-                    AND to_regclass('v1_control.v1_storage_epoch') IS NULL",
-            )
-            .fetch_one(&mut *conn)
-            .await
-            .map_err(pg_error)?;
-            if orphan_ledger {
-                let has_rows: bool =
-                    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM v1_control._sqlx_migrations)")
-                        .fetch_one(&mut *conn)
-                        .await
-                        .map_err(pg_error)?;
-                if has_rows {
-                    return Err(invalid(ValidationReason::InvalidState));
-                }
-            }
-        }
         type GateRow = (String, Vec<u8>, Vec<u8>, String, bool, String, Vec<u8>);
         let (install, saved, target, histories, canonical_loaded, phase, namespace_owner): GateRow = sqlx::query_as(
              "SELECT installation_id,archive_digest,object_namespace,histories,canonical_loaded,phase,namespace_owner
@@ -398,6 +379,29 @@ async fn open_gate(
             || (phase == "ready" && !canonical_loaded)
         {
             return Err(invalid(ValidationReason::InvalidAuthority));
+        }
+        if !canonical_loaded {
+            let (has_ledger, has_epoch): (bool, bool) = sqlx::query_as(
+                "SELECT to_regclass('v1_control._sqlx_migrations') IS NOT NULL,
+                        to_regclass('v1_control.v1_storage_epoch') IS NOT NULL",
+            )
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(pg_error)?;
+            if has_epoch {
+                if !postgres_migrations_applied(conn).await? {
+                    return Err(invalid(ValidationReason::InvalidState));
+                }
+            } else if has_ledger {
+                let has_rows: bool =
+                    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM v1_control._sqlx_migrations)")
+                        .fetch_one(&mut *conn)
+                        .await
+                        .map_err(pg_error)?;
+                if has_rows {
+                    return Err(invalid(ValidationReason::InvalidState));
+                }
+            }
         }
         bind_prefix(conn, s3, prefix, &namespace_owner, phase == "reserving").await?;
         return Ok(Gate {

@@ -2896,7 +2896,11 @@ async fn check_ready_cloud_witnesses(
     .execute(&mut *db)
     .await
     .unwrap();
-    assert!(retry().await.is_err());
+    assert!(matches!(
+        retry().await,
+        Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+            if diagnostic.reason == ValidationReason::InvalidState
+    ));
     sqlx::query(
         "ALTER INDEX v1_canonical.displaced_index RENAME TO idx_folder_heads_parent_lifecycle",
     )

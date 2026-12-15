@@ -642,7 +642,7 @@ pub(super) async fn stream_postgres_spool_v1(
         .await?;
         // Verify UTF-8 server encoding, table durability (`relkind='r' AND relpersistence='p'`),
         // and exact physical column names, types (`integer` vs `bigint`), and nullability in a
-        // single pg_catalog round-trip outside the write pause.
+        // single bounded pg_catalog round-trip outside the write pause.
         let encoding: String = run_pg_query_bounded(
             started,
             budget,
@@ -658,70 +658,86 @@ pub(super) async fn stream_postgres_spool_v1(
                 format!("expected UTF8 server_encoding, got {encoding}"),
             ));
         }
-        type CatalogColRow = (
-            String,
-            bool,
-            Option<String>,
-            Option<String>,
-            Option<bool>,
-        );
-        let catalog_rows: Vec<CatalogColRow> = run_pg_query_bounded(
-            started,
-            budget,
-            cancellation,
-            sqlx::query_as(
-                "SELECT c.relname::text,
-                        (c.relkind = 'r' AND c.relpersistence = 'p') AS permanent,
-                        a.attname::text,
-                        a.atttypid::regtype::text,
-                        a.attnotnull
-                 FROM pg_catalog.pg_class c
-                 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-                 LEFT JOIN pg_catalog.pg_attribute a
-                   ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
-                 WHERE n.nspname = current_schema()
-                   AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
-                 ORDER BY c.relname, a.attnum",
-            )
-            .persistent(false)
-            .fetch_all(&mut *conn),
-        )
-        .await?;
-        let mut observed_cols: std::collections::BTreeMap<&str, Vec<(&str, &str, bool)>> =
-            std::collections::BTreeMap::new();
-        for (relname, permanent, col_name, col_type, not_null) in &catalog_rows {
-            if !*permanent {
-                return Err(DomainError::validation(ValidationReason::InvalidState).into());
-            }
-            let cols = observed_cols.entry(relname.as_str()).or_default();
-            if let (Some(name), Some(ty), Some(nn)) = (col_name, col_type, not_null) {
-                cols.push((name.as_str(), ty.as_str(), *nn));
-            }
-        }
-        let mut expected_tables = crate::schema::manifest::expected_table_names();
-        expected_tables.insert("projection_space_owners");
-        if observed_cols.len() != expected_tables.len()
-            || !observed_cols
-                .keys()
-                .all(|name| expected_tables.contains(name))
         {
-            return Err(DomainError::validation(ValidationReason::InvalidState).into());
-        }
-        for spec in CANONICAL_TABLES {
-            let Some(cols) = observed_cols.get(spec.name) else {
-                return Err(DomainError::validation(ValidationReason::InvalidState).into());
-            };
-            if cols.len() != spec.columns.len() {
+            const PROJECTION_SPACE_OWNERS_COLUMNS: usize = 5;
+            let expected_col_rows: usize = CANONICAL_TABLES
+                .iter()
+                .map(|table| table.columns.len())
+                .sum::<usize>()
+                + PROJECTION_SPACE_OWNERS_COLUMNS;
+            type CatalogColRow = (
+                String,
+                bool,
+                Option<String>,
+                Option<String>,
+                Option<bool>,
+            );
+            let catalog_rows: Vec<CatalogColRow> = run_pg_query_bounded(
+                started,
+                budget,
+                cancellation,
+                sqlx::query_as(
+                    "SELECT c.relname::text,
+                            (c.relkind = 'r' AND c.relpersistence = 'p') AS permanent,
+                            a.attname::text,
+                            a.atttypid::regtype::text,
+                            a.attnotnull
+                     FROM pg_catalog.pg_class c
+                     JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                     LEFT JOIN pg_catalog.pg_attribute a
+                       ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+                     WHERE n.nspname = current_schema()
+                       AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
+                     ORDER BY c.relname, a.attnum
+                     LIMIT $1",
+                )
+                .bind((expected_col_rows + 1) as i64)
+                .persistent(false)
+                .fetch_all(&mut *conn),
+            )
+            .await?;
+            if catalog_rows.len() > expected_col_rows {
                 return Err(DomainError::validation(ValidationReason::InvalidState).into());
             }
-            for ((name, ty, not_null), col_spec) in cols.iter().zip(spec.columns.iter()) {
-                if *name != col_spec.name
-                    || *ty != crate::schema::manifest::expected_pg_column_type(spec.name, col_spec)
-                    || *not_null != !col_spec.nullable
-                {
+            let mut observed_cols: std::collections::BTreeMap<&str, Vec<(&str, &str, bool)>> =
+                std::collections::BTreeMap::new();
+            for (relname, permanent, col_name, col_type, not_null) in &catalog_rows {
+                if !*permanent {
                     return Err(DomainError::validation(ValidationReason::InvalidState).into());
                 }
+                let cols = observed_cols.entry(relname.as_str()).or_default();
+                if let (Some(name), Some(ty), Some(nn)) = (col_name, col_type, not_null) {
+                    cols.push((name.as_str(), ty.as_str(), *nn));
+                }
             }
+            let mut expected_tables = crate::schema::manifest::expected_table_names();
+            expected_tables.insert("projection_space_owners");
+            if observed_cols.len() != expected_tables.len()
+                || !observed_cols
+                    .keys()
+                    .all(|name| expected_tables.contains(name))
+            {
+                return Err(DomainError::validation(ValidationReason::InvalidState).into());
+            }
+            for spec in CANONICAL_TABLES {
+                let Some(cols) = observed_cols.get(spec.name) else {
+                    return Err(DomainError::validation(ValidationReason::InvalidState).into());
+                };
+                if cols.len() != spec.columns.len() {
+                    return Err(DomainError::validation(ValidationReason::InvalidState).into());
+                }
+                for ((name, ty, not_null), col_spec) in cols.iter().zip(spec.columns.iter()) {
+                    if *name != col_spec.name
+                        || *ty
+                            != crate::schema::manifest::expected_pg_column_type(spec.name, col_spec)
+                        || *not_null != !col_spec.nullable
+                    {
+                        return Err(DomainError::validation(ValidationReason::InvalidState).into());
+                    }
+                }
+            }
+            // Drop catalog buffers before encoding the backup witness so peak
+            // working memory stays inside the 8 MiB spool budget.
         }
 
         // Header: magic + schema_version + manifest_checksum + witness_msgpack + table_count

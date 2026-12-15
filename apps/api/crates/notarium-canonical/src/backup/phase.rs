@@ -662,6 +662,7 @@ mod tests {
 
         struct StallingControl {
             cancel: Cancellation,
+            entered: Arc<AtomicBool>,
             aborted: Arc<AtomicBool>,
         }
 
@@ -672,7 +673,9 @@ mod tests {
 
             fn pause_writes(&mut self) -> PortFuture<'_, Box<dyn PausedBackup>> {
                 let cancel = self.cancel.clone();
+                let entered = self.entered.clone();
                 Box::pin(async move {
+                    entered.store(true, Ordering::Release);
                     cancel.cancelled().await;
                     Err(crate::codec::cancelled_not_committed(
                         "stalling_control",
@@ -718,32 +721,42 @@ mod tests {
             .unwrap();
         let hold = prepared.acquire_hold().await.unwrap();
 
+        let entered = Arc::new(AtomicBool::new(false));
         let aborted = Arc::new(AtomicBool::new(false));
         let control = Box::new(StallingControl {
             cancel: cancel.clone(),
+            entered: entered.clone(),
             aborted: aborted.clone(),
         });
-        let started = Instant::now();
-        let err = prepared
-            .capture_paired(
+        let timeout_cancel = cancel.clone();
+        let err = match tokio::time::timeout(
+            Duration::from_secs(2),
+            prepared.capture_paired(
                 control,
                 CallBudget {
                     request: RequestId::from_bytes([4; 16]),
                     remaining: Duration::from_millis(60),
                     cancellation: cancel,
                 },
-            )
-            .await
-            .err()
-            .expect("stalling pause_writes must fail on remaining budget");
+            ),
+        )
+        .await
+        {
+            Ok(result) => result
+                .err()
+                .expect("stalling pause_writes must fail on remaining budget"),
+            Err(_) => {
+                timeout_cancel.cancel();
+                panic!("capture_paired hung past deadline without cancelling pause_writes");
+            }
+        };
+        assert!(
+            entered.load(Ordering::Acquire),
+            "expected capture_paired to enter control.pause_writes()"
+        );
         assert!(
             matches!(err, PortError::DeadlineExceeded(_)),
             "expected DeadlineExceeded, got {err:?}"
-        );
-        assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "capture_paired must abort promptly when remaining budget expires (elapsed={:?})",
-            started.elapsed()
         );
         assert!(
             aborted.load(Ordering::Acquire),

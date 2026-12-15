@@ -123,8 +123,19 @@ pub async fn postgres_migrations_applied(conn: &mut sqlx::PgConnection) -> Resul
     use futures_util::TryStreamExt;
 
     let ledger: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_class
-         WHERE oid=to_regclass('v1_control._sqlx_migrations') AND relkind='r' AND relpersistence='p')",
+        "SELECT (
+             SELECT count(*) = 3
+             FROM pg_catalog.pg_class c
+             JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid
+             WHERE c.oid = to_regclass('v1_control._sqlx_migrations')
+               AND c.relkind = 'r' AND c.relpersistence = 'p'
+               AND a.attnotnull AND NOT a.attisdropped
+               AND (
+                   (a.attname = 'version' AND a.atttypid = 'int8'::regtype)
+                   OR (a.attname = 'success' AND a.atttypid = 'bool'::regtype)
+                   OR (a.attname = 'checksum' AND a.atttypid = 'bytea'::regtype)
+               )
+         )",
     )
     .fetch_one(&mut *conn)
     .await

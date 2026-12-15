@@ -254,7 +254,7 @@ impl Pair {
         options: BackupOptions,
         spill_root: PathBuf,
         cancellation: Cancellation,
-        references: mpsc::Sender<(SpaceId, ContentDigest)>,
+        references: mpsc::Sender<(SpaceId, ContentDigest, u64)>,
     ) -> Result<BackupWorker<()>, PortError> {
         let spool = self.canonical_spool.clone();
         let identities = self.identities.clone();
@@ -376,6 +376,20 @@ async fn run_backup_inner(
         .await
 }
 
+fn check_spool_archive_budget(
+    control_bytes: u64,
+    canonical_bytes: u64,
+    max_archive_bytes: u64,
+) -> Result<(), PortError> {
+    let minimum_bytes = control_bytes
+        .checked_add(canonical_bytes)
+        .and_then(|bytes| bytes.checked_add(CAS_INDEX_MAGIC.len() as u64 + 8));
+    if minimum_bytes.is_none_or(|bytes| bytes > max_archive_bytes) {
+        return Err(invalid(ValidationReason::BudgetExceeded));
+    }
+    Ok(())
+}
+
 async fn write_archive(
     canonical: &CanonicalStore,
     budget: &CallBudget,
@@ -385,6 +399,13 @@ async fn write_archive(
     deadline: MaintenanceDeadline,
 ) -> Result<Payload, PortError> {
     deadline.check(&budget.cancellation)?;
+    // Both database spools are stored uncompressed plus the mandatory 16-byte
+    // CAS index header. Fail fast before scanning/packing CAS if already over budget.
+    check_spool_archive_budget(
+        pair.control_spool.receipt().bytes,
+        pair.canonical_spool.receipt().bytes,
+        options.max_archive_bytes,
+    )?;
     let cas = pack_cas(canonical, budget, pair, writer, options.clone()).await?;
     let manifest = Manifest {
         version: 1,
@@ -781,6 +802,7 @@ async fn capture_spools(
 struct CasInput {
     scope: HistoryScope,
     digest: ContentDigest,
+    raw_size: u64,
     bytes: mpsc::Receiver<Bytes>,
 }
 
@@ -792,34 +814,81 @@ async fn pack_cas(
     options: BackupOptions,
 ) -> Result<(Payload, Payload), PortError> {
     let spill_root = writer.work_root();
+    let scan_cancel = budget.cancellation.child();
+    let (references, ref_rx) = mpsc::channel(32);
+    let reader =
+        pair.scan_backup_references(options.clone(), spill_root, scan_cancel.clone(), references)?;
+    let histories = &pair.canonical_spool.receipt().witness.histories;
+    let pair_id = &pair.id;
+    pack_cas_stream(
+        budget,
+        writer,
+        options,
+        scan_cancel,
+        reader,
+        ref_rx,
+        |space| history_for(histories, &space).cloned(),
+        |scope, digest, raw| async move {
+            let streamed = canonical
+                .stream_held_blob(budget, pair_id, &scope, digest, &raw)
+                .await;
+            if raw.is_closed() && matches!(streamed, Err(PortError::Cancelled(_))) {
+                // The packer stopped reading this blob. Collect its underlying error below.
+                return Ok(false);
+            }
+            streamed?;
+            Ok(true)
+        },
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn pack_cas_stream<S, F, Fut>(
+    budget: &CallBudget,
+    writer: &ArchiveWriter,
+    options: BackupOptions,
+    scan_cancel: Cancellation,
+    reader: BackupWorker<()>,
+    mut ref_rx: mpsc::Receiver<(SpaceId, ContentDigest, u64)>,
+    resolve_scope: S,
+    stream_blob: F,
+) -> Result<(Payload, Payload), PortError>
+where
+    S: Fn(SpaceId) -> Result<HistoryScope, PortError>,
+    F: Fn(HistoryScope, ContentDigest, mpsc::Sender<Bytes>) -> Fut,
+    Fut: Future<Output = Result<bool, PortError>>,
+{
     let (cas_tx, cas_rx) = mpsc::channel(2);
     let writer = writer.write({
         let cancellation = budget.cancellation.clone();
-        let options = options.clone();
+        let scan_cancel = scan_cancel.clone();
         move |files| {
-            write_cas(
+            let result = write_cas(
                 &files.path("cas.index"),
                 &files.path("cas.data"),
                 cas_rx,
                 options,
                 &cancellation,
-            )
+            );
+            if result.is_err() {
+                // Stop scanning immediately even if the spool has no active CAS
+                // references yet (so produce never observes a closed cas_tx).
+                scan_cancel.cancel();
+            }
+            result
         }
     })?;
-    let (references, mut ref_rx) = mpsc::channel(32);
-    let scan_cancel = budget.cancellation.child();
-    let reader =
-        pair.scan_backup_references(options, spill_root, scan_cancel.clone(), references)?;
-    let histories = &pair.canonical_spool.receipt().witness.histories;
     let produce = async {
-        while let Some((space, digest)) = ref_rx.recv().await {
+        while let Some((space, digest, raw_size)) = ref_rx.recv().await {
             check_cancelled(&budget.cancellation)?;
-            let scope = history_for(histories, &space)?;
+            let scope = resolve_scope(space)?;
             let (raw, bytes) = mpsc::channel(2);
             if cas_tx
                 .send(CasInput {
                     scope: scope.clone(),
                     digest,
+                    raw_size,
                     bytes,
                 })
                 .await
@@ -827,14 +896,9 @@ async fn pack_cas(
             {
                 return Ok(false);
             }
-            let streamed = canonical
-                .stream_held_blob(budget, &pair.id, scope, digest, &raw)
-                .await;
-            if raw.is_closed() && matches!(streamed, Err(PortError::Cancelled(_))) {
-                // The packer stopped reading this blob. Collect its underlying error below.
+            if !stream_blob(scope, digest, raw).await? {
                 return Ok(false);
             }
-            streamed?;
         }
         Ok::<bool, PortError>(true)
     };
@@ -851,10 +915,17 @@ async fn pack_cas(
         scan_cancel.cancel();
     }
     let scanned = reader.wait(&budget.cancellation).await;
-    produce?;
-    let packed = packed?;
-    scanned?;
-    Ok(packed)
+    match (produce, packed) {
+        (Err(PortError::Cancelled(_)), Err(err)) if !matches!(err, PortError::Cancelled(_)) => {
+            Err(err)
+        }
+        (Err(err), _) => Err(err),
+        (_, Err(err)) => Err(err),
+        (Ok(_), Ok(packed)) => {
+            scanned?;
+            Ok(packed)
+        }
+    }
 }
 
 pub(crate) async fn verify_live_cas(
@@ -930,7 +1001,7 @@ fn scan_backup_cas_references(
     mut identities: crate::db_integrity::SpaceIdentities,
     options: BackupOptions,
     spill_root: &Path,
-    output: mpsc::Sender<(SpaceId, ContentDigest)>,
+    output: mpsc::Sender<(SpaceId, ContentDigest, u64)>,
     cancellation: &Cancellation,
 ) -> Result<(), PortError> {
     check_cancelled(cancellation)?;
@@ -938,18 +1009,6 @@ fn scan_backup_cas_references(
     let receipt = spool.receipt();
     let bytes = receipt.bytes;
     let mut expected = receipt.witness.histories.iter().enumerate();
-    let mut nonzero_pg_cuts: std::collections::BTreeMap<&str, ([u8; 16], i64)> = receipt
-        .witness
-        .histories
-        .iter()
-        .filter(|cut| cut.after.get() > 0)
-        .map(|cut| {
-            (
-                cut.scope.space_id.as_str(),
-                (*cut.scope.incarnation.as_bytes(), cut.after.get() as i64),
-            )
-        })
-        .collect();
     let mut check_cut = |cut: ChangeCursor, _epoch: i64, identity| {
         let Some((index, cursor)) = expected.next() else {
             return Err(invalid(ValidationReason::InvalidState));
@@ -959,7 +1018,7 @@ fn scan_backup_cas_references(
         }
         identities.observe(index, identity)
     };
-    let push = |space: &str, digest: &[u8]| -> Result<(), PortError> {
+    let push = |space: &str, digest: &[u8], raw_size: i64| -> Result<(), PortError> {
         check_cancelled(cancellation)?;
         let space = SpaceId::parse(space)?;
         let digest = ContentDigest::from_bytes(
@@ -967,8 +1026,10 @@ fn scan_backup_cas_references(
                 .try_into()
                 .map_err(|_| invalid(ValidationReason::InvalidDigest))?,
         );
+        let raw_size =
+            u64::try_from(raw_size).map_err(|_| invalid(ValidationReason::InvalidState))?;
         output
-            .blocking_send((space, digest))
+            .blocking_send((space, digest, raw_size))
             .map_err(|_| invalid(ValidationReason::InvalidState))
     };
     match receipt.kind {
@@ -982,7 +1043,7 @@ fn scan_backup_cas_references(
                 crate::fsck::verify_sqlite_cas_refs(db, cancellation)?;
                 let mut query = db
                     .prepare(
-                        "SELECT space_id,content_blake3 FROM blob_catalog WHERE ref_count>0
+                        "SELECT space_id,content_blake3,raw_size FROM blob_catalog WHERE ref_count>0
                          ORDER BY space_id,content_blake3",
                     )
                     .map_err(sql_error)?;
@@ -990,7 +1051,8 @@ fn scan_backup_cas_references(
                 while let Some(row) = rows.next().map_err(sql_error)? {
                     let space: String = row.get(0).map_err(sql_error)?;
                     let digest: Vec<u8> = row.get(1).map_err(sql_error)?;
-                    push(&space, &digest)?;
+                    let raw_size: i64 = row.get(2).map_err(sql_error)?;
+                    push(&space, &digest, raw_size)?;
                 }
                 Ok(())
             },
@@ -1005,7 +1067,6 @@ fn scan_backup_cas_references(
                 &options,
                 spill_root,
                 MAX_BACKUP_BLOB_REF_KEYS,
-                &mut nonzero_pg_cuts,
                 &mut check_cut,
                 &mut push,
                 cancellation,
@@ -1026,15 +1087,25 @@ fn scan_pg_backup_spool<R: Read>(
     options: &BackupOptions,
     spill_root: &Path,
     max_keys: usize,
-    nonzero_pg_cuts: &mut std::collections::BTreeMap<&str, ([u8; 16], i64)>,
     check_cut: &mut impl FnMut(
         ChangeCursor,
         i64,
         crate::db_integrity::SpaceIdentity,
     ) -> Result<(), PortError>,
-    push: &mut impl FnMut(&str, &[u8]) -> Result<(), PortError>,
+    push: &mut impl FnMut(&str, &[u8], i64) -> Result<(), PortError>,
     cancellation: &Cancellation,
 ) -> Result<(), PortError> {
+    let mut nonzero_pg_cuts: std::collections::BTreeMap<&str, ([u8; 16], i64)> = witness
+        .histories
+        .iter()
+        .filter(|cut| cut.after.get() > 0)
+        .map(|cut| {
+            (
+                cut.scope.space_id.as_str(),
+                (*cut.scope.incarnation.as_bytes(), cut.after.get() as i64),
+            )
+        })
+        .collect();
     let mut schema_version = 0_u32;
     let mut pg_blob_refs = PgBlobRefTracker::new(max_keys, spill_root);
     scan_postgres_spool_v1_with_checkpoints(
@@ -1061,6 +1132,7 @@ fn scan_pg_backup_spool<R: Read>(
                     if refs > 0 {
                         let space = r.text(const { col("blob_catalog", "space_id") })?;
                         let digest = r.bytes(const { col("blob_catalog", "content_blake3") })?;
+                        let raw_size = r.int(const { col("blob_catalog", "raw_size") })?;
                         let publication = r
                             .text(const { col("blob_catalog", "current_publication_id") })
                             .map_err(|_| invalid(ValidationReason::InvalidState))?;
@@ -1082,7 +1154,7 @@ fn scan_pg_backup_spool<R: Read>(
                             refs,
                             cancellation,
                         )?;
-                        push(space, digest)?;
+                        push(space, digest, raw_size)?;
                     }
                 }
                 "blob_references" => {
@@ -1256,6 +1328,9 @@ fn write_cas(
         if entries >= options.max_index_records {
             return Err(invalid(ValidationReason::BudgetExceeded));
         }
+        if item.raw_size > raw_left {
+            return Err(invalid(ValidationReason::BudgetExceeded));
+        }
         let offset = data.bytes();
         let (raw, hash) = compress_blob(
             &mut data,
@@ -1266,7 +1341,7 @@ fn write_cas(
             cancellation,
         )?;
         raw_left -= raw;
-        if hash != item.digest {
+        if hash != item.digest || raw != item.raw_size {
             return Err(invalid(ValidationReason::InvalidDigest));
         }
         let compressed = data.bytes() - offset;
@@ -2227,6 +2302,7 @@ mod phase_tests {
                 incarnation: notarium_core::ids::HistoryIncarnation::from_bytes([2; 16]),
             },
             digest,
+            raw_size: incompressible.len() as u64,
             bytes: chunk_rx,
         })
         .unwrap();
@@ -2244,6 +2320,45 @@ mod phase_tests {
         )
         .unwrap_err();
         assert_eq!(cas_err, invalid(ValidationReason::BudgetExceeded));
+
+        // 1b. `write_cas` rejects catalog raw_size mismatch against actual streamed bytes.
+        let body = b"exact payload bytes";
+        let body_digest = ContentDigest::from_bytes(*blake3::hash(body).as_bytes());
+        let (tx, rx) = mpsc::channel(1);
+        let (chunk_tx, chunk_rx) = mpsc::channel(1);
+        chunk_tx.try_send(Bytes::from_static(body)).unwrap();
+        drop(chunk_tx);
+        tx.try_send(CasInput {
+            scope: HistoryScope {
+                space_id: notarium_core::ids::SpaceId::from_bytes([1; 16]),
+                incarnation: notarium_core::ids::HistoryIncarnation::from_bytes([2; 16]),
+            },
+            digest: body_digest,
+            raw_size: body.len() as u64 + 1,
+            bytes: chunk_rx,
+        })
+        .unwrap();
+        drop(tx);
+        let raw_mismatch_err = write_cas(
+            &dir.join("cas-mismatch.index"),
+            &dir.join("cas-mismatch.data"),
+            rx,
+            BackupOptions::default(),
+            &cancel,
+        )
+        .unwrap_err();
+        assert_eq!(raw_mismatch_err, invalid(ValidationReason::InvalidDigest));
+
+        // 1c. Oversized spool sums fail fast before CAS packing.
+        assert_eq!(
+            check_spool_archive_budget(2048, 2048, 4096).unwrap_err(),
+            invalid(ValidationReason::BudgetExceeded)
+        );
+        assert_eq!(
+            check_spool_archive_budget(u64::MAX, 1, u64::MAX).unwrap_err(),
+            invalid(ValidationReason::BudgetExceeded)
+        );
+        check_spool_archive_budget(2040, 2040, 4096).unwrap();
 
         // 2. `copy_hash` writing into a `LimitedFile`-backed `ZipWriter` maps
         // `ErrorKind::FileTooLarge` to `ValidationReason::BudgetExceeded`.
@@ -2345,35 +2460,41 @@ mod phase_tests {
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
 
         // Mismatched publication_id with matching (space, digest, ref_count) fails in both modes.
-        for max_keys in [16, 3] {
-            let mut mismatched = PgBlobRefTracker::new(max_keys, &dir);
-            for (i, digest) in keys[..8].iter().enumerate() {
-                mismatched
-                    .observe_catalog(space, digest, &format!("pub_{i}"), 1, &cancel)
-                    .unwrap();
-            }
-            for (i, digest) in keys[..8].iter().enumerate() {
-                let pub_id = if i == 0 {
-                    "pub_stale".to_string()
-                } else {
-                    format!("pub_{i}")
-                };
-                if mismatched
-                    .observe_reference(space, digest, &pub_id)
-                    .is_err()
-                {
-                    // In-memory mode rejects immediately on unknown (space, digest, pub_id).
-                    assert!(max_keys >= 8);
-                    break;
-                }
-            }
-            if max_keys < 8 {
-                assert_eq!(
-                    mismatched.finish(&cancel).unwrap_err(),
-                    invalid(ValidationReason::InvalidArchive)
-                );
-            }
+        let mut mismatched_mem = PgBlobRefTracker::new(16, &dir);
+        for (i, digest) in keys[..8].iter().enumerate() {
+            mismatched_mem
+                .observe_catalog(space, digest, &format!("pub_{i}"), 1, &cancel)
+                .unwrap();
         }
+        assert_eq!(
+            mismatched_mem
+                .observe_reference(space, &keys[0], "pub_stale")
+                .unwrap_err(),
+            invalid(ValidationReason::InvalidArchive),
+            "in-memory mode must reject mismatched publication_id immediately"
+        );
+
+        let mut mismatched_spill = PgBlobRefTracker::new(3, &dir);
+        for (i, digest) in keys[..8].iter().enumerate() {
+            mismatched_spill
+                .observe_catalog(space, digest, &format!("pub_{i}"), 1, &cancel)
+                .unwrap();
+        }
+        for (i, digest) in keys[..8].iter().enumerate() {
+            let pub_id = if i == 0 {
+                "pub_stale".to_string()
+            } else {
+                format!("pub_{i}")
+            };
+            mismatched_spill
+                .observe_reference(space, digest, &pub_id)
+                .unwrap();
+        }
+        assert_eq!(
+            mismatched_spill.finish(&cancel).unwrap_err(),
+            invalid(ValidationReason::InvalidArchive),
+            "spilled mode must reject mismatched publication_id on verify"
+        );
 
         // Missing reference in spilled mode fails with InvalidArchive.
         let mut missing = PgBlobRefTracker::new(3, &dir);
@@ -2567,7 +2688,6 @@ mod phase_tests {
             inner: std::io::Cursor::new(valid_spool.as_slice()),
             read: 0,
         };
-        let mut cuts = std::collections::BTreeMap::new();
         let mut emitted = Vec::new();
         scan_pg_backup_spool(
             &mut reader,
@@ -2576,10 +2696,9 @@ mod phase_tests {
             &options,
             &dir,
             3,
-            &mut cuts,
             &mut |_, _, _| Ok(()),
-            &mut |sp, dg| {
-                emitted.push((sp.to_string(), dg.to_vec()));
+            &mut |sp, dg, raw_size| {
+                emitted.push((sp.to_string(), dg.to_vec(), raw_size));
                 Ok(())
             },
             &cancel,
@@ -2591,6 +2710,7 @@ mod phase_tests {
             "spilled PG backup scan must read the spool exactly once"
         );
         assert_eq!(emitted.len(), blobs.len());
+        assert!(emitted.iter().all(|(_, _, raw)| *raw == 16));
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
 
         // 2. Tampered blob_references.publication_id is rejected even in spilled mode.
@@ -2606,9 +2726,8 @@ mod phase_tests {
             &options,
             &dir,
             3,
-            &mut cuts,
             &mut |_, _, _| Ok(()),
-            &mut |_, _| Ok(()),
+            &mut |_, _, _| Ok(()),
             &cancel,
         )
         .unwrap_err();
@@ -2616,5 +2735,77 @@ mod phase_tests {
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn early_cas_writer_failure_cancels_zero_ref_scanner_immediately() {
+        let target = destination();
+        let path = target.clone();
+        let ctx = backup_context();
+        let scanner_observed_cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let observed = scanner_observed_cancel.clone();
+        let res = crate::maintenance::bounded(ctx, "backup", |ctx, deadline| async move {
+            let cancel = ctx.budget.cancellation.clone();
+            let workers = BackupWorkers::reserve().unwrap();
+            let writer = ArchiveWriter::open(&workers, &cancel, deadline, move |cancel| {
+                WorkDirectory::sibling(&path, &InstallationId::from_bytes([9; 16]), cancel)
+            })
+            .await
+            .unwrap();
+            // Pre-create cas.index so write_cas fails immediately on open before any CAS reference.
+            writer
+                .write(|files| fs::write(files.path("cas.index"), b"collision").map_err(io_error))
+                .unwrap()
+                .wait(&cancel)
+                .await
+                .unwrap();
+
+            let scan_cancel = ctx.budget.cancellation.child();
+            let scanner_cancel = scan_cancel.clone();
+            let (references, ref_rx) = mpsc::channel(32);
+            let reader = workers
+                .spawn(move || {
+                    let _hold_tx = references;
+                    let wait_deadline = Instant::now() + Duration::from_secs(5);
+                    while !scanner_cancel.is_cancelled() {
+                        if Instant::now() >= wait_deadline {
+                            return Err(invalid(ValidationReason::BudgetExceeded));
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    observed.store(true, std::sync::atomic::Ordering::Release);
+                    check_cancelled(&scanner_cancel)
+                })
+                .unwrap();
+
+            let res = tokio::time::timeout(
+                Duration::from_secs(2),
+                pack_cas_stream(
+                    &ctx.budget,
+                    &writer,
+                    BackupOptions::default(),
+                    scan_cancel,
+                    reader,
+                    ref_rx,
+                    |_space| unreachable!("no CAS references are emitted"),
+                    |_scope, _digest, _tx| -> std::future::Ready<Result<bool, PortError>> {
+                        unreachable!("no CAS references are emitted")
+                    },
+                ),
+            )
+            .await
+            .expect("early write_cas error must cancel blocked scanner promptly");
+            writer.finish(res, &cancel, WorkDirectory::publish).await
+        })
+        .await;
+        assert!(
+            scanner_observed_cancel.load(std::sync::atomic::Ordering::Acquire),
+            "scanner must observe scan_cancel after early write_cas failure"
+        );
+        assert!(
+            matches!(res, Err(PortError::Internal(_))),
+            "expected original write_cas I/O error instead of Cancelled, got {res:?}"
+        );
+        fs::remove_dir_all(target.parent().unwrap()).unwrap();
     }
 }

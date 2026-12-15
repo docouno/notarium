@@ -462,7 +462,8 @@ async fn write_zip_error_is_not_masked_by_producer_cancellation() {
     ));
     drop(scratch);
     drop(scratch2);
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(work);
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[cfg(test)]
@@ -599,7 +600,8 @@ async fn cancelled_or_over_budget_export_writes_no_zip_eocd() {
     drop(scratch_budget);
     drop(scratch_finish);
     drop(scratch_slice);
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(work);
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 fn reconcile_monitored_export<T>(

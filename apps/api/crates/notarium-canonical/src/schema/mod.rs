@@ -695,10 +695,7 @@ pub async fn verify_postgres_catalog(
     let mut expected_tables = expected_table_names();
     expected_tables.insert("projection_space_owners");
     if observed_tables != expected_tables {
-        return Err(internal_not_committed(
-            "pg_table_mismatch",
-            format!("expected {expected_tables:?}, observed {observed_tables:?}"),
-        ));
+        return Err(DomainError::validation(ValidationReason::InvalidState).into());
     }
     if tables.iter().any(|(_, permanent)| !permanent) {
         return Err(DomainError::validation(ValidationReason::InvalidState).into());
@@ -718,15 +715,7 @@ pub async fn verify_postgres_catalog(
         .map_err(|err| internal_not_committed("pg_table_columns", err.to_string()))?;
 
         if col_rows.len() != spec.columns.len() {
-            return Err(internal_not_committed(
-                "pg_column_count_mismatch",
-                format!(
-                    "table {} expected {} columns, found {}",
-                    spec.name,
-                    spec.columns.len(),
-                    col_rows.len()
-                ),
-            ));
+            return Err(DomainError::validation(ValidationReason::InvalidState).into());
         }
 
         for (col_row, col_spec) in col_rows.iter().zip(spec.columns.iter()) {
@@ -734,33 +723,15 @@ pub async fn verify_postgres_catalog(
             let data_type: String = col_row.get("data_type");
             let is_nullable_raw: String = col_row.get("is_nullable");
             if name != col_spec.name {
-                return Err(internal_not_committed(
-                    "pg_column_name_mismatch",
-                    format!(
-                        "table {}: expected {}, found {name}",
-                        spec.name, col_spec.name
-                    ),
-                ));
+                return Err(DomainError::validation(ValidationReason::InvalidState).into());
             }
             let type_ok = data_type == manifest::expected_pg_column_type(spec.name, col_spec);
             if !type_ok {
-                return Err(internal_not_committed(
-                    "pg_column_type_mismatch",
-                    format!(
-                        "table {}.{}: unexpected PG type {data_type}",
-                        spec.name, name
-                    ),
-                ));
+                return Err(DomainError::validation(ValidationReason::InvalidState).into());
             }
             let is_nullable = is_nullable_raw == "YES";
             if is_nullable != col_spec.nullable {
-                return Err(internal_not_committed(
-                    "pg_column_nullability_mismatch",
-                    format!(
-                        "table {}.{}: expected nullable={}, found {is_nullable}",
-                        spec.name, name, col_spec.nullable
-                    ),
-                ));
+                return Err(DomainError::validation(ValidationReason::InvalidState).into());
             }
         }
 
@@ -782,13 +753,7 @@ pub async fn verify_postgres_catalog(
 
         let observed_pk: Vec<&str> = pk_cols.iter().map(String::as_str).collect();
         if observed_pk.as_slice() != spec.primary_key {
-            return Err(internal_not_committed(
-                "pg_pk_mismatch",
-                format!(
-                    "table {}: expected PK {:?}, found {observed_pk:?}",
-                    spec.name, spec.primary_key
-                ),
-            ));
+            return Err(DomainError::validation(ValidationReason::InvalidState).into());
         }
     }
 
@@ -809,21 +774,11 @@ pub async fn verify_postgres_catalog(
     let observed_indexes: BTreeSet<&str> = idx_rows.iter().map(String::as_str).collect();
     let expected_indexes = expected_index_names();
     if observed_indexes != expected_indexes {
-        return Err(internal_not_committed(
-            "pg_index_mismatch",
-            format!("expected {expected_indexes:?}, observed {observed_indexes:?}"),
-        ));
+        return Err(DomainError::validation(ValidationReason::InvalidState).into());
     }
 
     // Verify HOT-friendly fillfactor settings on spaces and note_heads.
-    for (relname, expected_opt, err_code) in [
-        ("spaces", "fillfactor=70", "pg_spaces_fillfactor_mismatch"),
-        (
-            "note_heads",
-            "fillfactor=80",
-            "pg_note_heads_fillfactor_mismatch",
-        ),
-    ] {
+    for (relname, expected_opt) in [("spaces", "fillfactor=70"), ("note_heads", "fillfactor=80")] {
         let reloptions: Option<Vec<String>> = sqlx::query_scalar(
             "SELECT c.reloptions
              FROM pg_class c
@@ -841,10 +796,7 @@ pub async fn verify_postgres_catalog(
             .iter()
             .any(|opt| opt == expected_opt);
         if !has_expected {
-            return Err(internal_not_committed(
-                err_code,
-                format!("{relname} table is missing {expected_opt}"),
-            ));
+            return Err(DomainError::validation(ValidationReason::InvalidState).into());
         }
     }
 
@@ -954,14 +906,7 @@ pub async fn verify_postgres_catalog(
     .await
     .map_err(|err| internal_not_committed("pg_catalog_triggers", err.to_string()))?;
     if trigger_rows.len() != EXPECTED_PG_TRIGGERS.len() {
-        return Err(internal_not_committed(
-            "pg_trigger_mismatch",
-            format!(
-                "expected {} triggers, observed {}",
-                EXPECTED_PG_TRIGGERS.len(),
-                trigger_rows.len()
-            ),
-        ));
+        return Err(DomainError::validation(ValidationReason::InvalidState).into());
     }
     for (row, (exp_t, exp_tg, exp_fn, exp_events, exp_when)) in
         trigger_rows.iter().zip(EXPECTED_PG_TRIGGERS.iter())
@@ -996,13 +941,7 @@ pub async fn verify_postgres_catalog(
             || !body_matches
             || !def_matches
         {
-            return Err(internal_not_committed(
-                "pg_trigger_mismatch",
-                format!(
-                    "trigger {}.{} does not match canonical baseline DDL: {}",
-                    row.relname, row.tgname, row.tgdef
-                ),
-            ));
+            return Err(DomainError::validation(ValidationReason::InvalidState).into());
         }
     }
 

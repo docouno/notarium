@@ -255,6 +255,33 @@ pub(super) async fn exercise(
     .await
     .unwrap();
 
+    // When `v1_storage_epoch` already exists during `canonical_loaded=false`,
+    // clearing `_sqlx_migrations` must fail with InvalidState before ControlStore
+    // re-runs migrations.
+    sqlx::raw_sql(
+        "CREATE TEMP TABLE saved_sqlx_migrations AS SELECT * FROM v1_control._sqlx_migrations;
+         DELETE FROM v1_control._sqlx_migrations;",
+    )
+    .execute(&mut db)
+    .await
+    .unwrap();
+    let empty_ledger_err = retry().await.unwrap_err();
+    assert!(
+        matches!(
+            &empty_ledger_err,
+            PortError::Domain(DomainError::ValidationFailed { diagnostic })
+                if diagnostic.reason == ValidationReason::InvalidState
+        ),
+        "cleared _sqlx_migrations with existing v1_storage_epoch must fail InvalidState, got {empty_ledger_err:?}"
+    );
+    sqlx::raw_sql(
+        "INSERT INTO v1_control._sqlx_migrations SELECT * FROM saved_sqlx_migrations;
+         DROP TABLE saved_sqlx_migrations;",
+    )
+    .execute(&mut db)
+    .await
+    .unwrap();
+
     // Only Control committed. Move one table aside without changing the epoch.
     sqlx::query("ALTER TABLE v1_control.oidc_transactions RENAME TO saved_oidc_transactions")
         .execute(&mut db)
@@ -849,6 +876,10 @@ async fn reject_invalid_receipts(
         (
             "ALTER TABLE v1_control._sqlx_migrations SET UNLOGGED",
             "ALTER TABLE v1_control._sqlx_migrations SET LOGGED",
+        ),
+        (
+            "ALTER TABLE v1_control._sqlx_migrations ALTER COLUMN checksum DROP NOT NULL",
+            "ALTER TABLE v1_control._sqlx_migrations ALTER COLUMN checksum SET NOT NULL",
         ),
     ] {
         sqlx::query(damage).execute(&mut *db).await.unwrap();

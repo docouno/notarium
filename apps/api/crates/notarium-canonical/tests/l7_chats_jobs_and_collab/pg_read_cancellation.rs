@@ -669,11 +669,38 @@ async fn pg_handoff_export_chunk_cancels_promptly_under_revocation_fence() {
     call_budget.remaining = Duration::from_secs(30);
     let cancel = call_budget.cancellation.clone();
     let mut handoff = Box::pin(store.handoff_export_chunk(&call_budget, permit, move || Ok(())));
+    let privacy_scope_key = format!("{schema}:{}", scope.space_id);
     let blocked_pid = tokio::select! {
         res = &mut handoff => panic!("handoff must block on revocation fence: {res:?}"),
         pid = tokio::time::timeout(
             Duration::from_secs(5),
-            waiting_reader_pid(&mut observer, blocker_pid, None),
+            async {
+                loop {
+                    if let Some(pid) = sqlx::query_scalar::<_, i32>(
+                        "WITH kp AS (SELECT hashtextextended($2, 7311231) AS privacy_key)
+                         SELECT a.pid
+                         FROM pg_stat_activity a
+                         CROSS JOIN kp
+                         WHERE $1 = ANY(pg_blocking_pids(a.pid))
+                           AND EXISTS (
+                               SELECT 1 FROM pg_locks l
+                               WHERE l.pid = a.pid AND l.locktype = 'advisory'
+                                 AND l.objsubid = 1 AND l.mode = 'ShareLock' AND l.granted
+                                 AND l.classid = ((kp.privacy_key >> 32) & x'ffffffff'::bigint)::oid
+                                 AND l.objid = (kp.privacy_key & x'ffffffff'::bigint)::oid
+                           )",
+                    )
+                    .bind(blocker_pid)
+                    .bind(&privacy_scope_key)
+                    .fetch_optional(&mut observer)
+                    .await
+                    .unwrap()
+                    {
+                        return pid;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            },
         ) => pid.unwrap(),
     };
 
@@ -702,7 +729,8 @@ async fn pg_handoff_export_chunk_cancels_promptly_under_revocation_fence() {
     // reject before delivering any chunk bytes.
     struct TerminateCanonicalOnRevalidate {
         conn: tokio::sync::Mutex<sqlx::PgConnection>,
-        terminated: Arc<AtomicBool>,
+        privacy_scope_key: String,
+        terminated_pid: Arc<std::sync::atomic::AtomicI32>,
     }
     impl RevocationLease for TerminateCanonicalOnRevalidate {
         fn check(&self) -> Result<(), PortError> {
@@ -713,35 +741,55 @@ async fn pg_handoff_export_chunk_cancels_promptly_under_revocation_fence() {
         fn revalidate_archive(&self) -> PortFuture<'_, ()> {
             Box::pin(async move {
                 let mut conn = self.conn.lock().await;
-                let classid = (ARCHIVE_REVOCATION_FENCE >> 32) as i32;
-                let objid = (ARCHIVE_REVOCATION_FENCE & 0xffff_ffff) as u32 as i32;
-                let killed: Vec<bool> = sqlx::query_scalar(
-                    "SELECT pg_terminate_backend(pid) FROM pg_locks
-                     WHERE locktype = 'advisory' AND objsubid = 1 AND mode = 'ShareLock'
-                       AND granted AND classid = $1::oid AND objid = $2::oid
-                       AND pid <> pg_backend_pid()",
+                let pids: Vec<i32> = sqlx::query_scalar(
+                    "WITH keys AS (
+                         SELECT hashtextextended($1, 7311231) AS privacy_key,
+                                $2::bigint AS fence_key
+                     )
+                     SELECT l1.pid
+                     FROM pg_locks l1
+                     JOIN pg_locks l2 ON l2.pid = l1.pid
+                     CROSS JOIN keys k
+                     WHERE l1.locktype = 'advisory' AND l1.objsubid = 1 AND l1.mode = 'ShareLock'
+                       AND l1.granted
+                       AND l1.classid = ((k.fence_key >> 32) & x'ffffffff'::bigint)::oid
+                       AND l1.objid = (k.fence_key & x'ffffffff'::bigint)::oid
+                       AND l2.locktype = 'advisory' AND l2.objsubid = 1 AND l2.mode = 'ShareLock'
+                       AND l2.granted
+                       AND l2.classid = ((k.privacy_key >> 32) & x'ffffffff'::bigint)::oid
+                       AND l2.objid = (k.privacy_key & x'ffffffff'::bigint)::oid
+                       AND l1.pid <> pg_backend_pid()",
                 )
-                .bind(classid)
-                .bind(objid)
+                .bind(&self.privacy_scope_key)
+                .bind(ARCHIVE_REVOCATION_FENCE)
                 .fetch_all(&mut *conn)
                 .await
                 .unwrap();
-                assert!(
-                    killed.iter().any(|&ok| ok),
-                    "expected to terminate the PG backend holding the export handoff shared lock"
+                assert_eq!(
+                    pids.len(),
+                    1,
+                    "expected exactly one PG backend holding this schema+space export handoff locks, got {pids:?}"
                 );
-                self.terminated.store(true, Ordering::Release);
+                let target_pid = pids[0];
+                let ok: bool = sqlx::query_scalar("SELECT pg_terminate_backend($1)")
+                    .bind(target_pid)
+                    .fetch_one(&mut *conn)
+                    .await
+                    .unwrap();
+                assert!(ok, "expected pg_terminate_backend({target_pid}) to succeed");
+                self.terminated_pid.store(target_pid, Ordering::Release);
                 Ok(())
             })
         }
     }
-    let terminated = Arc::new(AtomicBool::new(false));
+    let terminated_pid = Arc::new(std::sync::atomic::AtomicI32::new(0));
     let drop_readers = RegisteredArchiveReaders {
         caller: ctx(),
         origin: None,
         lease: Arc::new(TerminateCanonicalOnRevalidate {
             conn: tokio::sync::Mutex::new(fixtures.open_raw_pg().await),
-            terminated: terminated.clone(),
+            privacy_scope_key,
+            terminated_pid: terminated_pid.clone(),
         }),
     };
     let permit2 = store
@@ -757,7 +805,9 @@ async fn pg_handoff_export_chunk_cancels_promptly_under_revocation_fence() {
         })
         .await
         .unwrap_err();
-    assert!(terminated.load(Ordering::Acquire));
+    let killed_pid = terminated_pid.load(Ordering::Acquire);
+    assert!(killed_pid > 0);
+    assert_session_closed(&mut observer, killed_pid).await;
     assert!(
         !delivered.load(Ordering::Acquire),
         "handoff must not deliver bytes after Canonical PG connection drops during revalidate_archive; err={drop_err:?}"

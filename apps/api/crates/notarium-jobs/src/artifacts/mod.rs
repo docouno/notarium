@@ -779,6 +779,8 @@ mod tests {
             "large chunk should reuse the cached segment buffer zero-copy"
         );
 
-        let _ = fs::remove_dir_all(&root_path);
+        drop(source);
+        drop(storage);
+        fs::remove_dir_all(&root_path).unwrap();
     }
 }

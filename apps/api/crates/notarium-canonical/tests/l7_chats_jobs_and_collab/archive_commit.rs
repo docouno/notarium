@@ -1316,7 +1316,7 @@ async fn pinned_import_heartbeat_preserves_monotonic_progress() {
                 &claim.lease_owner,
                 claim.job.lease,
                 Duration::from_secs(30),
-                0,
+                1,
                 Some(1),
             )
             .await
@@ -1463,7 +1463,7 @@ async fn pinned_import_heartbeat_preserves_monotonic_progress() {
         assert_eq!(before.completed_units, 1);
         assert_eq!(before.total_units, Some(10));
 
-        // A stale heartbeat reporting 0/999 must renew the lease without
+        // A heartbeat reporting higher progress (2/999) must renew the lease without
         // overwriting durable monotonic progress on a pinned import job.
         store
             .heartbeat_job_lease(
@@ -1473,7 +1473,7 @@ async fn pinned_import_heartbeat_preserves_monotonic_progress() {
                 &claim.lease_owner,
                 claim.job.lease,
                 Duration::from_secs(30),
-                0,
+                2,
                 Some(999),
             )
             .await

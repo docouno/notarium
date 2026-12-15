@@ -98,6 +98,11 @@ fn read_directory(
         .map(|(pos, _)| pos)
         .ok_or_else(invalid_zip)?;
     let end = &tail[end_pos..];
+    // Reject any nested EOCD signature inside the archive comment so `zip`
+    // cannot select a forged trailing EOCD before the verified footer.
+    if (1..=end.len() - END_SIZE).any(|pos| le32(end, pos) == END) {
+        return Err(invalid_zip());
+    }
     if le16(end, 4) != 0 || le16(end, 6) != 0 || le16(end, 8) != le16(end, 10) {
         return Err(invalid_zip());
     }
@@ -130,6 +135,7 @@ fn read_directory(
             || le32(&end64, 16) != 0
             || le32(&end64, 20) != 0
             || le64(&end64, 24) != entries
+            || (count32 != u16::MAX && size32 != u32::MAX && start32 != u32::MAX)
             || (count32 != u16::MAX && entries != u64::from(count32))
             || (size32 != u32::MAX && size != u64::from(size32))
             || (start32 != u32::MAX && start != u64::from(start32))
@@ -289,7 +295,10 @@ fn local_entry(
         (entry.name.len() + extra_len) as u64,
         metadata_stop,
     )?;
-    if entry.flags & 8 == 0 && offset != metadata_stop {
+    let trailer = metadata_stop - offset;
+    if (entry.flags & 8 == 0 && trailer != 0)
+        || (entry.flags & 8 != 0 && !matches!(trailer, 12 | 16 | 20 | 24))
+    {
         return Err(invalid_zip());
     }
     let mut name = vec![0; entry.name.len()];
@@ -816,6 +825,142 @@ mod tests {
             source.max_single_read <= CENTRAL_SIZE,
             "local_entry must reject oversized extra_len before reading/allocating extra (max_read={})",
             source.max_single_read
+        );
+    }
+
+    #[test]
+    fn rejects_nested_eocd_in_comment_and_non_sentinel_zip64_before_zip_open() {
+        // 1. Vector A: forged ZIP64 Locator + EOCD hidden inside archive comment
+        //    with 1 trailing byte so `zip` crate's trailing-tolerant EOCD finder
+        //    would pick it before the real footer if `read_directory` allowed it.
+        let mut forged_comment = Vec::new();
+        // Fake ZIP64 Locator (20 bytes) pointing at a bogus offset inside the payload.
+        forged_comment.extend_from_slice(&LOCATOR.to_le_bytes());
+        forged_comment.extend_from_slice(&0u32.to_le_bytes());
+        forged_comment.extend_from_slice(&34u64.to_le_bytes());
+        forged_comment.extend_from_slice(&1u32.to_le_bytes());
+        // Fake Zip32 EOCD (22 bytes) with ZIP64 sentinels and comment_len = 0.
+        forged_comment.extend_from_slice(&END.to_le_bytes());
+        forged_comment.extend_from_slice(&0u16.to_le_bytes());
+        forged_comment.extend_from_slice(&0u16.to_le_bytes());
+        forged_comment.extend_from_slice(&u16::MAX.to_le_bytes());
+        forged_comment.extend_from_slice(&u16::MAX.to_le_bytes());
+        forged_comment.extend_from_slice(&u32::MAX.to_le_bytes());
+        forged_comment.extend_from_slice(&u32::MAX.to_le_bytes());
+        forged_comment.extend_from_slice(&0u16.to_le_bytes());
+        // Trailing byte so our exact-EOF matcher skips the fake EOCD.
+        forged_comment.push(b'X');
+
+        let mut bytes = Vec::new();
+        {
+            let mut zip = ZipWriter::new(Cursor::new(&mut bytes));
+            zip.start_file(
+                "a.md",
+                SimpleFileOptions::default().compression_method(CompressionMethod::Stored),
+            )
+            .unwrap();
+            // Fake ZIP64 EOCD inside payload claiming a huge 1 GiB extensible data sector.
+            let mut payload = vec![0u8; 64];
+            payload[0..4].copy_from_slice(&END64.to_le_bytes());
+            payload[4..12].copy_from_slice(&(1024_u64 * 1024 * 1024).to_le_bytes());
+            zip.write_all(&payload).unwrap();
+            zip.set_raw_comment(forged_comment.into_boxed_slice())
+                .unwrap();
+            zip.finish().unwrap();
+        }
+        let err = open_zip(
+            Cursor::new(bytes),
+            ZipLimits {
+                bytes: 1024 * 1024,
+                metadata_bytes: 1024 * 1024,
+                entries: 16,
+            },
+        )
+        .err()
+        .expect("nested EOCD inside archive comment must be rejected before zip::ZipArchive");
+        assert_eq!(err, invalid_zip());
+
+        // 2. Vector B: ZIP64 EOCD + Locator with non-sentinel EOCD32 fields
+        //    (count32 < u16::MAX, size32 < u32::MAX, start32 < u32::MAX) must be
+        //    rejected so `zip`'s `may_be_zip64()` cannot disagree and backtrack.
+        let mut classic = Vec::new();
+        {
+            let mut zip = ZipWriter::new(Cursor::new(&mut classic));
+            zip.start_file(
+                "a.md",
+                SimpleFileOptions::default().compression_method(CompressionMethod::Stored),
+            )
+            .unwrap();
+            zip.write_all(b"hello").unwrap();
+            zip.finish().unwrap();
+        }
+        let eocd_at = classic.len() - END_SIZE;
+        let cd_size = u64::from(le32(&classic, eocd_at + 12));
+        let cd_start = u64::from(le32(&classic, eocd_at + 16));
+        let eocd32 = classic[eocd_at..].to_vec();
+        let mut non_sentinel_zip64 = classic[..eocd_at].to_vec();
+        let zip64_eocd_at = non_sentinel_zip64.len() as u64;
+        // 56-byte ZIP64 EOCD matching the 1-entry archive.
+        non_sentinel_zip64.extend_from_slice(&END64.to_le_bytes());
+        non_sentinel_zip64.extend_from_slice(&44u64.to_le_bytes());
+        non_sentinel_zip64.extend_from_slice(&45u16.to_le_bytes());
+        non_sentinel_zip64.extend_from_slice(&45u16.to_le_bytes());
+        non_sentinel_zip64.extend_from_slice(&0u32.to_le_bytes());
+        non_sentinel_zip64.extend_from_slice(&0u32.to_le_bytes());
+        non_sentinel_zip64.extend_from_slice(&1u64.to_le_bytes());
+        non_sentinel_zip64.extend_from_slice(&1u64.to_le_bytes());
+        non_sentinel_zip64.extend_from_slice(&cd_size.to_le_bytes());
+        non_sentinel_zip64.extend_from_slice(&cd_start.to_le_bytes());
+        // 20-byte ZIP64 Locator pointing to zip64_eocd_at.
+        non_sentinel_zip64.extend_from_slice(&LOCATOR.to_le_bytes());
+        non_sentinel_zip64.extend_from_slice(&0u32.to_le_bytes());
+        non_sentinel_zip64.extend_from_slice(&zip64_eocd_at.to_le_bytes());
+        non_sentinel_zip64.extend_from_slice(&1u32.to_le_bytes());
+        // Original non-sentinel EOCD32.
+        non_sentinel_zip64.extend_from_slice(&eocd32);
+
+        let err = open_zip(
+            Cursor::new(non_sentinel_zip64),
+            ZipLimits {
+                bytes: 1024 * 1024,
+                metadata_bytes: 1024 * 1024,
+                entries: 16,
+            },
+        )
+        .err()
+        .expect("ZIP64 footer without any EOCD32 sentinel must be rejected");
+        assert_eq!(err, invalid_zip());
+
+        // 3. Data-descriptor entry (`flags & 8 != 0`) with invalid trailer length
+        //    must be rejected before allocating/reading local name and extra.
+        let mut dd_bytes = Vec::new();
+        {
+            let mut zip = ZipWriter::new(Cursor::new(&mut dd_bytes));
+            zip.start_file(
+                "a.md",
+                SimpleFileOptions::default().compression_method(CompressionMethod::Stored),
+            )
+            .unwrap();
+            zip.write_all(&[b'y'; 2000]).unwrap();
+            zip.finish().unwrap();
+        }
+        // Flip bit 3 (data descriptor flag) in both local header and central directory
+        // without adding a 12/16/20/24-byte descriptor, so trailer == 0 (invalid).
+        let cd_off = le32(&dd_bytes, dd_bytes.len() - END_SIZE + 16) as usize;
+        dd_bytes[6] |= 0x08;
+        dd_bytes[cd_off + 8] |= 0x08;
+        let dir = read_directory(
+            &mut Cursor::new(&dd_bytes),
+            &ZipLimits {
+                bytes: 1024 * 1024,
+                metadata_bytes: 1024 * 1024,
+                entries: 16,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            read_layout(&mut Cursor::new(&dd_bytes), &dir, 1024 * 1024).err(),
+            Some(invalid_zip())
         );
     }
 }

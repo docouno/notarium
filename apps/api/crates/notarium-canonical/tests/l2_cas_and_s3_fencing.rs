@@ -1331,8 +1331,25 @@ async fn local_gc_quarantine_survives_restart_and_reacquisition() {
     hold_b.release().await.unwrap();
     prepared_b.abort().await.unwrap();
     assert_eq!(sweep(store.clone()).await.retirements, 1);
+    // Wait for both physical unlink and catalog retirement finalization so
+    // the setup UPDATE deterministically mutates the retired catalog row.
     tokio::time::timeout(std::time::Duration::from_secs(3), async {
-        while path.exists() {
+        loop {
+            let finalized: bool = observer
+                .query_row(
+                    "SELECT EXISTS (
+                         SELECT 1 FROM blob_catalog
+                         WHERE space_id = ?1 AND content_blake3 = ?2
+                           AND admission_state = 'open' AND blob_state = 'retired'
+                           AND current_publication_id IS NULL
+                     )",
+                    rusqlite::params![scope.space_id.as_str(), digest.as_bytes().as_slice()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            if !path.exists() && finalized {
+                break;
+            }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
     })
@@ -1342,12 +1359,16 @@ async fn local_gc_quarantine_survives_restart_and_reacquisition() {
     // Simulate a retired catalog row whose historical compressed_size differs
     // from fresh bulk Zstd (e.g. after streaming restore), then re-publish the
     // same digest and verify blob_catalog.compressed_size tracks the new file.
-    observer
+    let updated = observer
         .execute(
-            "UPDATE blob_catalog SET compressed_size = 999999 WHERE space_id = ?1 AND content_blake3 = ?2 AND current_publication_id IS NULL",
+            "UPDATE blob_catalog SET compressed_size = 999999
+             WHERE space_id = ?1 AND content_blake3 = ?2
+               AND admission_state = 'open' AND blob_state = 'retired'
+               AND current_publication_id IS NULL",
             rusqlite::params![scope.space_id.as_str(), digest.as_bytes().as_slice()],
         )
         .unwrap();
+    assert_eq!(updated, 1, "expected retired catalog row to be updated");
     bind(store.clone()).await;
     let (catalog_compressed, pub_compressed): (i64, i64) = observer
         .query_row(
