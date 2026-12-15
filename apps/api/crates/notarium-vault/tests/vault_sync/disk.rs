@@ -62,28 +62,39 @@ async fn idle_worker_does_not_republish_unchanged_conflicts() {
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn saving_unrelated_assets_does_not_rescan_or_republish_conflicts() {
-    check_unrelated_asset_saves(None).await;
+    check_unrelated_asset_saves(None, false).await;
 }
 
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn atomic_save_of_aux_json_does_not_rescan_or_republish_conflicts() {
-    check_unrelated_asset_saves(Some("aux.json")).await;
+    check_unrelated_asset_saves(Some("aux.json"), false).await;
 }
 
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn atomic_save_of_diagram_canvas_does_not_rescan_or_republish_conflicts() {
-    check_unrelated_asset_saves(Some("diagram.canvas")).await;
+    check_unrelated_asset_saves(Some("diagram.canvas"), false).await;
 }
 
 #[cfg(target_os = "linux")]
-async fn check_unrelated_asset_saves(atomic_target: Option<&str>) {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn atomic_save_of_a_root_asset_does_not_republish_conflicts() {
+    check_unrelated_asset_saves(Some("diagram.canvas"), true).await;
+}
+
+#[cfg(target_os = "linux")]
+async fn check_unrelated_asset_saves(atomic_target: Option<&str>, at_root: bool) {
     let fixture = Fixture::open().await;
     let assets = fixture.root.join("assets");
     fs::create_dir(&assets).unwrap();
     // Replace an existing asset. A newly occupied name could have been a directory.
-    fs::write(assets.join(atomic_target.unwrap_or("diagram.canvas")), "{}").unwrap();
+    let directory = if at_root { &fixture.root } else { &assets };
+    fs::write(
+        directory.join(atomic_target.unwrap_or("diagram.canvas")),
+        "{}",
+    )
+    .unwrap();
     for i in 0..300 {
         fs::write(assets.join(format!("pending-{i}.md")), [0xff]).unwrap();
     }
@@ -101,9 +112,9 @@ async fn check_unrelated_asset_saves(atomic_target: Option<&str>) {
         ],
     };
     for &(name, body) in writes {
-        let path = assets.join(name);
+        let path = directory.join(name);
         if atomic_target.is_some() {
-            let temporary = assets.join(".tmp");
+            let temporary = directory.join(".tmp");
             fs::write(&temporary, body).unwrap();
             fs::rename(&temporary, &path).unwrap();
         } else {
@@ -262,6 +273,8 @@ async fn pending_publication_keeps_an_offline_move_claim_across_restart() {
     let owner = fixture.create("busy", 29).await;
     let busy = fixture.root.join("busy.md");
     fs::rename(&original, &busy).unwrap();
+    #[cfg(target_os = "linux")]
+    fs::write(fixture.root.join("diagram.canvas"), "{}").unwrap();
     // The first seed records a publication intent for the occupied name.
     let worker = fixture.start();
     let blocked = ready(&mut worker.status(), |_| true).await;
@@ -279,6 +292,19 @@ async fn pending_publication_keeps_an_offline_move_claim_across_restart() {
     assert_eq!(restarted.cursor, blocked.cursor);
     assert_eq!(disk_id(&busy), Some(source.clone()));
     assert_binding(&fixture, &source, "source.md").await;
+
+    // Saving an unrelated asset must not republish the blocked move.
+    #[cfg(target_os = "linux")]
+    {
+        let temporary = fixture.root.join(".tmp");
+        fs::write(&temporary, r#"{"updated":true}"#).unwrap();
+        fs::rename(&temporary, fixture.root.join("diagram.canvas")).unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(650), status.changed())
+                .await
+                .is_err()
+        );
+    }
 
     let free = fixture.root.join("free.md");
     fs::rename(&busy, &free).unwrap();

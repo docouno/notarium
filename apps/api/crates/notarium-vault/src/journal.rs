@@ -64,6 +64,23 @@ pub(crate) struct ConversionName {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) enum CaptureOwner {
+    Note(NoteId),
+    Conversion(NoteId),
+    Temporary,
+}
+
+impl CaptureOwner {
+    pub fn belongs_to(&self, old: &NoteId, successor: &NoteId) -> bool {
+        match self {
+            Self::Note(note) => note == old,
+            Self::Conversion(note) => note == successor,
+            Self::Temporary => false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct ArchivedCapture {
     pub operation: ContentDigest,
     pub target: PathBuf,
@@ -71,7 +88,7 @@ pub(crate) struct ArchivedCapture {
     pub expected: FileStamp,
     pub retained_at: PathBuf,
     pub unlocated: bool,
-    pub successor: Option<NoteId>,
+    pub owner: CaptureOwner,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -87,10 +104,7 @@ pub(crate) struct PublishAction {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) enum Action {
     Publish(Box<PublishAction>),
-    Withdraw {
-        expected: FileStamp,
-        successor: Option<NoteId>,
-    },
+    Withdraw { expected: FileStamp, note: NoteId },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -103,17 +117,29 @@ pub(crate) struct Intent {
 }
 
 impl Intent {
-    pub(crate) fn conversion_source(&self) -> Option<&FileStamp> {
-        match &self.action {
+    /// An exchange or a move can leave either copy in the vault. Keep the
+    /// original owner until disposal, even if conversion has not started yet.
+    /// A conversion source is already fenced and needs no owner lookup.
+    pub(crate) fn witnesses(&self) -> impl Iterator<Item = (&FileStamp, Option<&NoteId>)> {
+        let (stamps, owner) = match &self.action {
+            Action::Publish(action) if action.purpose == PublishPurpose::Note => (
+                [
+                    action.staged.as_ref(),
+                    action.expected.as_ref(),
+                    action.retire.as_ref().map(|(_, stamp)| stamp),
+                ],
+                Some(&action.desired.note),
+            ),
             Action::Publish(action) if action.purpose == PublishPurpose::Conversion => {
-                action.expected.as_ref()
+                ([action.expected.as_ref(), None, None], None)
             }
-            Action::Withdraw {
-                expected,
-                successor: Some(_),
-            } => Some(expected),
-            _ => None,
-        }
+            Action::Withdraw { expected, note } => ([Some(expected), None, None], Some(note)),
+            _ => ([None; 3], None),
+        };
+        stamps
+            .into_iter()
+            .flatten()
+            .map(move |stamp| (stamp, owner))
     }
 }
 
@@ -175,19 +201,19 @@ impl Journal {
             }
             let dir = space.open_dir_nofollow(name)?;
             for (_, capture) in read_records::<ArchivedCapture>(&dir, "capture", MAX_ENTRY_BYTES)? {
-                if capture.successor.is_some() {
-                    identities.push((capture.expected.identity, None));
-                }
+                let owner = match capture.owner {
+                    CaptureOwner::Conversion(_) => None,
+                    CaptureOwner::Note(note) => Some(note),
+                    CaptureOwner::Temporary => continue,
+                };
+                identities.push((capture.expected.identity, owner));
             }
             for (_, intent) in read_records::<Intent>(&dir, "intent", MAX_ENTRY_BYTES)? {
-                if let Some(source) = intent.conversion_source() {
-                    identities.push((source.identity, None));
-                } else if let Action::Publish(action) = intent.action
-                    && action.purpose == PublishPurpose::Note
-                    && let Some(stage) = action.staged
-                {
-                    identities.push((stage.identity, Some(action.desired.note)));
-                }
+                identities.extend(
+                    intent
+                        .witnesses()
+                        .map(|(stamp, owner)| (stamp.identity, owner.cloned())),
+                );
             }
         }
         Ok(identities)

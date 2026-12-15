@@ -27,9 +27,82 @@ async fn rebind_preserves_the_installed_copy_before_conversion_recovery() {
 }
 
 #[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rebind_preserves_the_source_of_a_confirmed_move_after_conversion() {
+    rebind_confirmed_move(false).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rebind_preserves_the_move_source_when_only_the_withdrawal_survives() {
+    rebind_confirmed_move(true).await;
+}
+
+#[cfg(target_os = "linux")]
+async fn rebind_confirmed_move(withdrawal: bool) {
+    let fixture = Fixture::open().await;
+    let old = fixture.create("inbox", 41).await;
+    let worker = fixture.start();
+    ready(&mut worker.status(), |_| true).await;
+    let through = fixture.rename(&old, "after", 43).await;
+    ready(&mut worker.status(), |state| state.cursor == through).await;
+    worker.shutdown().await.unwrap();
+
+    // Reconstruct the crash cut after SQL recorded the destination but
+    // before the source was withdrawn. Only the child survives the second cut.
+    let ctx = context(&fixture.scope);
+    let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
+    let observed = fixture
+        .store
+        .vault_observation_for(&ctx, &binding, &old)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(observed.path.relative, "after.md");
+    let vault = fixture.roots.vault().unwrap();
+    let target = Path::new("after.md");
+    let source = Path::new("inbox.md");
+    let installed = vault.read(target, 8192).unwrap().unwrap();
+    let inbox = fixture.root.join(source);
+    fs::write(&inbox, &installed.bytes).unwrap();
+    let previous = vault.read(source, 8192).unwrap().unwrap().stamp;
+    assert_ne!(previous.identity, installed.stamp.identity);
+    let (path, action) = if withdrawal {
+        let action = serde_json::json!({"Withdraw": {"expected": previous, "note": old}});
+        (source, action)
+    } else {
+        let action = serde_json::json!({"Publish": {
+            "desired": { "note": old, "revision": observed.revision,
+                "carrier_digest": observed.carrier_digest, "disk_digest": installed.stamp.digest },
+            "purpose": "Note", "expected": null, "staged": installed.stamp,
+            "retire": [source, previous], "abandoned": false,
+        }});
+        (target, action)
+    };
+    let id = ContentDigest::from_bytes([115; 32]);
+    let record = fixture
+        .roots
+        .data_root()
+        .root()
+        .join(format!("vault-notes-{}", binding.scope.space_id))
+        .join(binding.generation.to_hex())
+        .join(format!("{}.intent", id.to_hex()));
+    let intent = serde_json::json!({
+        "scope": binding.scope, "generation": binding.generation, "id": id, "target": path,
+        "action": action,
+    });
+    fs::write(&record, serde_json::to_vec(&intent).unwrap()).unwrap();
+
+    // Another client converts the note while the vault is still offline.
+    let request = local_conversion_request(&fixture, &old).await;
+    let committed = fixture.store.mint_and_purge(ctx, request).await.unwrap();
+    check_rebound_draft(fixture, &inbox, &record, committed.receipt.seq()).await;
+}
+
+#[cfg(target_os = "linux")]
 async fn rebind_conversion_move(withdrawal: bool) {
     use notarium_vault::filesystem::{Publication, PublishMode};
-    let mut fixture = Fixture::open().await;
+    let fixture = Fixture::open().await;
     let old = fixture.create("inbox", 41).await;
     let worker = fixture.start();
     ready(&mut worker.status(), |_| true).await;
@@ -72,7 +145,6 @@ async fn rebind_conversion_move(withdrawal: bool) {
         panic!("the pending move must have installed a second copy");
     };
     let request = local_conversion_request(&fixture, &old).await;
-    let successor = request.input.new_note.clone();
     let committed = fixture
         .store
         .mint_and_purge(ctx.clone(), request)
@@ -81,17 +153,21 @@ async fn rebind_conversion_move(withdrawal: bool) {
     if withdrawal {
         let mut intent: serde_json::Value =
             serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
-        intent["action"] =
-            serde_json::json!({"Withdraw": { "expected": published, "successor": successor }});
+        intent["action"] = serde_json::json!({"Withdraw": { "expected": published, "note": old }});
         fs::write(&record, serde_json::to_vec(&intent).unwrap()).unwrap();
     }
 
+    check_rebound_draft(fixture, &after, &record, committed.receipt.seq()).await;
+}
+
+#[cfg(target_os = "linux")]
+async fn check_rebound_draft(mut fixture: Fixture, stale: &Path, record: &Path, cutoff: SpaceSeq) {
     // Crash before a capture record exists. An open editor saved new bytes
     // on that same inode without its header and moved it to another name.
     let draft = fixture.root.join("draft.md");
-    fs::write(&after, "# Saved from an old window\n").unwrap();
-    fs::rename(&after, &draft).unwrap();
-    let cutoff = committed.receipt.seq();
+    fs::write(stale, "# Saved from an old window\n").unwrap();
+    fs::rename(stale, &draft).unwrap();
+    let ctx = context(&fixture.scope);
     fixture.scope.incarnation = HistoryIncarnation::from_bytes([91; 16]);
     fixture
         .store

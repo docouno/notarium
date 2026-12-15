@@ -689,7 +689,7 @@ async fn restart_keeps_an_unlocated_shared_capture_and_continues_importing() {
             "expected": stamp,
             "retained_at": fixture.root.join(&slot),
             "unlocated": false,
-            "successor": null,
+            "owner": "Temporary",
         }),
     )
     .unwrap();
@@ -2938,7 +2938,7 @@ async fn an_unresolved_withdrawal_keeps_its_purge_handoff() {
             "generation": binding.generation,
             "id": operation,
             "target": target,
-            "action": { "Withdraw": { "expected": expected, "successor": null } },
+            "action": { "Withdraw": { "expected": expected, "note": old } },
         }),
     )
     .unwrap();

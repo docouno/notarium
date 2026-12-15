@@ -20,7 +20,7 @@ use super::{Conversion, ConversionPublication, VaultError, Worker, disk::markdow
 use crate::{
     carrier,
     filesystem::{CapturedFile, FileStamp, VaultDir, path_error, random_digest},
-    journal::{Action, ConflictReason, PublishPurpose},
+    journal::{Action, CaptureOwner, ConflictReason, PublishPurpose},
     paths::{digest, same_file},
 };
 
@@ -254,7 +254,8 @@ impl Worker<'_> {
         }
         let result = async {
             let successor = &committed.value.new_note.note;
-            self.recover_captures(Some(successor))?;
+            let old = &committed.value.old_note;
+            self.recover_captures(Some((old, successor)))?;
             let handoffs = self
                 .store
                 .vault_handoffs(&self.config.context, &self.binding)
@@ -282,7 +283,7 @@ impl Worker<'_> {
                 || !self.encrypted_destination(Path::new(&observation.path.relative), successor)?
             {
                 ConversionPublication::Pending
-            } else if self.has_pending_cleanup(successor) {
+            } else if self.has_pending_cleanup(old, successor) {
                 ConversionPublication::CleanupPending
             } else {
                 ConversionPublication::Complete
@@ -398,7 +399,7 @@ impl Worker<'_> {
                     path: slot,
                     stamp: stamp.clone(),
                 },
-                None,
+                CaptureOwner::Temporary,
             )?;
         } else {
             match self.vault.entry_kind(&slot) {

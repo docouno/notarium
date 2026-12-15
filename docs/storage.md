@@ -249,9 +249,12 @@ filesystem mutation. A purge records its pending filesystem work in the same
 transaction as the permanent purge fence. A restored history invalidates the
 authority of old path stamps. The binding keeps its original history until
 the desktop explicitly rebinds the directory.
-The private journal groups binding generations by Space. On rebind, file
-identities from unresolved conversions still prevent automatic reimport of
-displaced plaintext. Only the current generation can resume file operations.
+The private journal groups binding generations by Space. It tracks the
+original owner and both file identities through a move or replacement,
+including any pending withdrawal. If a file matches an unresolved operation,
+the worker checks the owner's current purge fence before importing it. This
+also protects displaced plaintext after a rebind or a save that removes the
+identity header. Only the current generation can resume file operations.
 
 SQLite indexes the complete portable path key. PostgreSQL uses a bounded
 prefix and a BLAKE3 digest to keep long keys within the B-tree entry limit.

@@ -278,7 +278,7 @@ struct Worker<'a> {
     unresolved_moves: HashMap<NoteId, disk::MoveClaims>,
     pending: Vec<Intent>,
     captures: HashMap<ContentDigest, ArchivedCapture>,
-    prior_displacements: HashSet<crate::filesystem::FileIdentity>,
+    prior_displacements: HashMap<crate::filesystem::FileIdentity, Vec<Option<NoteId>>>,
     conflicts: BTreeMap<String, DiskConflict>,
     unpublished_names: HashMap<NoteId, DiskConflict>,
     deferred: HashSet<NoteId>,
@@ -344,16 +344,12 @@ impl<'a> Worker<'a> {
             .into_iter()
             .map(|record| (record.note.clone(), record))
             .collect();
-        let mut prior_displacements = HashSet::new();
+        let mut prior_displacements = HashMap::new();
         for (identity, owner) in journal.prior_displacements(roots.private_dir())? {
-            if let Some(note) = owner
-                && !store
-                    .vault_is_purge_fenced(&config.context, &binding, &note)
-                    .await?
-            {
-                continue;
-            }
-            prior_displacements.insert(identity);
+            prior_displacements
+                .entry(identity)
+                .or_insert_with(Vec::new)
+                .push(owner);
         }
         let captures = journal
             .captures()?

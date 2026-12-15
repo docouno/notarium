@@ -512,6 +512,15 @@ impl ReservedMaterials {
             .chain(self.slots.keys().map(|(slot, _)| slot.as_path()))
     }
 
+    pub(crate) fn tracks_subtree(&self, path: &Path) -> bool {
+        self.targets_under(path).next().is_some()
+            || self
+                .slots
+                .range((path.to_owned(), false)..)
+                .next()
+                .is_some_and(|((slot, _), _)| slot.starts_with(path))
+    }
+
     fn targets_under(&self, path: &Path) -> impl Iterator<Item = &Target> {
         let key = watcher_key(path);
         self.paths

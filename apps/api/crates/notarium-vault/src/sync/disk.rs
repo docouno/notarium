@@ -419,16 +419,7 @@ impl Worker<'_> {
         // tracked subtree. Only treat an empty expansion as idle when no
         // project, material, pending operation or diagnostic was affected.
         let issues = self.conflicts.len();
-        let assets = !self.inventory_incomplete
-            && self.pending.is_empty()
-            && self.unresolved_moves.is_empty()
-            && dirty.paths.iter().all(|path| {
-                path.components().count() > 1
-                    && path_use(path) == PathUse::Notes
-                    && !path
-                        .extension()
-                        .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
-            });
+        let mut retrying = false;
         self.clear_missing_copies(Some(&dirty.paths))?;
         let mut touched = HashSet::new();
         if !self.pending.is_empty() {
@@ -450,6 +441,7 @@ impl Worker<'_> {
             {
                 continue;
             }
+            retrying = true;
             let Action::Publish(action) = &intent.action else {
                 withdrawals.push(intent.clone());
                 continue;
@@ -502,6 +494,15 @@ impl Worker<'_> {
         // Keep ownership visible while retrying a publication. Only disk
         // admission may replace the old group with the new set of claims.
         self.include_move_claims(&mut dirty.paths);
+        let assets = !retrying
+            && !self.inventory_incomplete
+            && dirty.paths.iter().all(|path| {
+                path_use(path) == PathUse::Notes
+                    && !path
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+                    && (path.components().count() > 1 || !self.reserved.tracks_subtree(path))
+            });
         let paths = self.expand(dirty.paths).await?;
         let active = !assets || !paths.is_empty() || issues != self.conflicts.len();
         self.reconcile_disk(paths, dirty.renames, true).await?;

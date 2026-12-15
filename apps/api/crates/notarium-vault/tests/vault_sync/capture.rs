@@ -27,7 +27,7 @@ pub(super) async fn capture_withdrawal(
         .join(format!("{}.intent", id.to_hex()));
     let intent = serde_json::json!({
         "scope": binding.scope, "generation": binding.generation, "id": id, "target": target,
-        "action": { "Withdraw": { "expected": original.stamp, "successor": null } },
+        "action": { "Withdraw": { "expected": original.stamp, "note": disk_id(&fixture.root.join(target)).unwrap() } },
     });
     fs::write(&record, serde_json::to_vec(&intent).unwrap()).unwrap();
     assert!(matches!(
@@ -798,7 +798,18 @@ async fn conversion_before_the_sql_stamp_waits_for_the_renamed_copy_to_return() 
     replay_before_stamp(Install::Move, BeforeStamp::ConvertWithRenamedCopy).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_displaced_replacement_cannot_be_imported_while_conversion_is_pending() {
+    replay_before_stamp(Install::Replace, BeforeStamp::ConvertWithEditedCopy).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_displaced_move_cannot_be_imported_while_its_destination_is_occupied() {
+    replay_before_stamp(Install::Move, BeforeStamp::ConvertWithEditedCopy).await;
+}
+
 enum BeforeStamp {
+    ConvertWithEditedCopy,
     Trash,
     Convert,
     ConvertWithWriter,
@@ -960,7 +971,14 @@ async fn replay_before_stamp(kind: Install, change: BeforeStamp) {
     let through = fixture.store.vault_head(&ctx).await.unwrap();
     let moved = fixture.root.join(destination);
     let draft = fixture.root.join("draft.md");
-    if matches!(change, BeforeStamp::ConvertWithRenamedCopy) {
+    let edited = "# Unsaved changes in an older editor window\n";
+    if matches!(change, BeforeStamp::ConvertWithEditedCopy) {
+        fs::write(&moved, edited).unwrap();
+        fs::rename(&moved, &draft).unwrap();
+        if matches!(kind, Install::Move) {
+            fs::write(&moved, "# Already occupied\n").unwrap();
+        }
+    } else if matches!(change, BeforeStamp::ConvertWithRenamedCopy) {
         // The installed plaintext left its destination before the first recovery.
         fs::rename(&moved, &draft).unwrap();
     } else if matches!(change, BeforeStamp::ConvertWithUnreadableCopy) {
@@ -981,6 +999,20 @@ async fn replay_before_stamp(kind: Install, change: BeforeStamp) {
     let state = tokio::time::timeout(Duration::from_secs(8), ready(&mut status, |_| true))
         .await
         .expect("recovery should settle with the successor in place");
+    if matches!(change, BeforeStamp::ConvertWithEditedCopy) {
+        assert!(
+            state.conflicts.iter().any(|issue| issue.path == "draft.md"
+                && issue.reason == ConflictReason::ClaimedPurgedIdentity),
+            "{state:?}"
+        );
+        assert_eq!(fs::read_to_string(&draft).unwrap(), edited);
+        assert_eq!(state.cursor, through);
+        assert_eq!(fixture.store.vault_head(&ctx).await.unwrap(), through);
+        assert!(record.exists());
+        worker.shutdown().await.unwrap();
+        fixture.runtime.shutdown().await.unwrap();
+        return;
+    }
     assert_eq!(state.cursor, through);
     if matches!(change, BeforeStamp::ConvertWithRenamedCopy) {
         let request = replay.unwrap();
@@ -1372,7 +1404,7 @@ async fn replay_confirmed_publication(kind: Install) {
             }});
             fs::write(&parent, record(publish, target, action)).unwrap();
         }
-        let action = serde_json::json!({"Withdraw": {"expected": original, "successor": null}});
+        let action = serde_json::json!({"Withdraw": {"expected": original, "note": note}});
         if edited {
             // A user saved the destination after the SQL stamp committed
             // but before publication cleanup began.
