@@ -560,20 +560,28 @@ pub(super) async fn attach_archive_source_tx(
     const ATTACH: &str = "UPDATE archive_uploads SET source_deadline_ms=$5
         WHERE space_id=$1 AND artifact_id=$2 AND history_incarnation=$3 AND source_owner=$4
           AND object_kind='input' AND state='pinned' AND source_deadline_ms>$6
-        RETURNING source_object";
-    on_backend!(tx, |conn| {
-        sqlx::query_scalar::<_, Vec<u8>>(ATTACH)
+        RETURNING CASE WHEN length(source_object) <= $7 THEN source_object END";
+    let encoded: Option<Option<Vec<u8>>> = on_backend!(tx, |conn| {
+        sqlx::query_scalar::<_, Option<Vec<u8>>>(ATTACH)
             .bind(scope.space_id.as_str())
             .bind(id.as_str())
             .bind(scope.incarnation.as_bytes().as_slice())
             .bind(owner.as_str())
             .bind(now + SOURCE_TTL_MS)
             .bind(now)
+            .bind(MAX_MSGPACK_DECODE_BYTES as i32)
             .fetch_optional(&mut **conn)
             .await
     })
-    .map_err(sql_error)?
-    .ok_or_else(|| DomainError::ResourceNotFound.into())
+    .map_err(sql_error)?;
+    match encoded {
+        None => Err(DomainError::ResourceNotFound.into()),
+        Some(None) => Err(internal_not_committed(
+            "msgpack_size_limit",
+            "archive upload source object exceeds msgpack decode cap",
+        )),
+        Some(Some(bytes)) => Ok(bytes),
+    }
 }
 
 pub(super) async fn consume_archive_upload_tx(

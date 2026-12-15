@@ -34,6 +34,8 @@ pub const MAX_GC_RETIREMENTS: usize = 4;
 pub struct GcCursor {
     touched: i64,
     digest: ContentDigest,
+    max_touched: i64,
+    max_digest: ContentDigest,
 }
 
 #[derive(Debug)]
@@ -171,19 +173,37 @@ impl CanonicalStore {
     }
 }
 
+macro_rules! zero_ref_upper {
+    ($index:literal) => {
+        concat!(
+            "SELECT touched_at_ms, content_blake3
+               FROM blob_catalog ",
+            $index,
+            " WHERE space_id=$1
+                AND ref_count=0 AND admission_state='open' AND blob_state='active'
+              ORDER BY touched_at_ms DESC, content_blake3 DESC LIMIT 1",
+        )
+    };
+}
+
 macro_rules! zero_ref_page {
     ($index:literal) => {
         concat!(
             "SELECT touched_at_ms, content_blake3, current_publication_id, quarantined_at_ms
                FROM blob_catalog ",
             $index,
-            " WHERE space_id=$1 AND (touched_at_ms,content_blake3)>($2,$3)
-              AND ref_count=0 AND admission_state='open' AND blob_state='active'
-             ORDER BY touched_at_ms,content_blake3 LIMIT $4",
+            " WHERE space_id=$1
+                AND (touched_at_ms,content_blake3)>($2,$3)
+                AND (touched_at_ms,content_blake3)<=($4,$5)
+                AND ref_count=0 AND admission_state='open' AND blob_state='active'
+              ORDER BY touched_at_ms,content_blake3 LIMIT $6",
         )
     };
 }
 
+pub(super) const SQLITE_ZERO_REF_UPPER: &str =
+    zero_ref_upper!("INDEXED BY idx_blob_catalog_zero_ref");
+const PG_ZERO_REF_UPPER: &str = zero_ref_upper!("");
 pub(super) const SQLITE_ZERO_REF_PAGE: &str =
     zero_ref_page!("INDEXED BY idx_blob_catalog_zero_ref");
 const PG_ZERO_REF_PAGE: &str = zero_ref_page!("");
@@ -193,6 +213,32 @@ async fn candidates(
     space: &SpaceId,
     after: Option<&GcCursor>,
 ) -> Result<(Vec<Candidate>, Option<GcCursor>), PortError> {
+    // Pin the Space's upper zero-ref key on the first page so continuous new
+    // zero-ref writes cannot starve other Spaces or maintenance cleanup.
+    let (max_touched, max_digest) = match after {
+        Some(cursor) => (cursor.max_touched, cursor.max_digest),
+        None => {
+            let upper: Option<(i64, Vec<u8>)> = on_backend_sql!(
+                tx,
+                sqlite: SQLITE_ZERO_REF_UPPER,
+                postgres: PG_ZERO_REF_UPPER,
+                |conn, sql| {
+                    sqlx::query_as(sql)
+                        .bind(space.as_str())
+                        .fetch_optional(&mut **conn)
+                        .await
+                }
+            )
+            .map_err(gc_sql)?;
+            let Some((max_touched, max_digest)) = upper else {
+                return Ok((Vec::new(), None));
+            };
+            let max_digest = ContentDigest::from_bytes(max_digest.try_into().map_err(|_| {
+                internal_not_committed("gc_catalog_digest", "invalid content digest")
+            })?);
+            (max_touched, max_digest)
+        }
+    };
     let touched = after.map_or(i64::MIN, |cursor| cursor.touched);
     let digest = after.map_or(&[][..], |cursor| cursor.digest.as_bytes().as_slice());
     type Row = (i64, Vec<u8>, Option<String>, Option<i64>);
@@ -205,6 +251,8 @@ async fn candidates(
                 .bind(space.as_str())
                 .bind(touched)
                 .bind(digest)
+                .bind(max_touched)
+                .bind(max_digest.as_bytes().as_slice())
                 .bind(PAGE)
                 .fetch_all(&mut **conn)
                 .await
@@ -226,8 +274,15 @@ async fn candidates(
             ContentDigest::from_bytes(digest.try_into().map_err(|_| {
                 internal_not_committed("gc_catalog_digest", "invalid content digest")
             })?);
-        let cursor = GcCursor { touched, digest };
-        if index + 1 == PAGE as usize {
+        let cursor = GcCursor {
+            touched,
+            digest,
+            max_touched,
+            max_digest,
+        };
+        if index + 1 == PAGE as usize
+            && (touched, digest.as_bytes()) < (max_touched, max_digest.as_bytes())
+        {
             next = Some(cursor.clone());
         }
         if stamp.is_none_or(|stamp| now.is_some_and(|now| is_quarantine_mature(stamp, now))) {

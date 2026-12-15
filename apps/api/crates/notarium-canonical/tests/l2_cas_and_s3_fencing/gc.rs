@@ -614,7 +614,14 @@ async fn s3_discard_and_digest_purge_reuse_the_same_part_marker_across_delete_fa
             reason: RetirementReason::Gc,
         }),
     ));
-    assert!(matches!(purge().await, Err(PortError::Internal(_))));
+    let expected_diag = notarium_canonical::codec::diagnostic_digest(
+        "s3_invalid_terminal_marker",
+        "terminal marker does not identify the registered S3 part",
+    );
+    assert!(matches!(
+        purge().await,
+        Err(PortError::Internal(ref failure)) if failure.diagnostic_ref() == expected_diag
+    ));
     assert_eq!(
         audit.blocked_deletes.lock().unwrap().take(),
         Some(vec![data[0].version_id.clone(); 6])
@@ -1167,6 +1174,18 @@ async fn young_quarantine_skips_the_writer_but_advances_the_page() {
         .unwrap();
     assert_eq!(first.inspected, 0);
     assert!(first.next.is_some());
+    // Newly arriving zero-ref candidates above the first page's upper bound must
+    // not keep this Space's sweep looping past the original snapshot boundary.
+    store
+        .execute_diagnostic_write_sql_for_test(
+            "WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<128)
+             INSERT INTO blob_catalog (space_id, content_blake3, raw_size, compressed_size,
+                ref_count, current_publication_id, admission_state, blob_state, touched_at_ms, quarantined_at_ms)
+             SELECT space_id, randomblob(32), 1, 1, 0, printf('pub_new_%032x', n), 'open', 'active', 9999999999999,
+                CAST(unixepoch('subsec')*1000 AS INTEGER) FROM spaces CROSS JOIN seq",
+        )
+        .await
+        .unwrap();
     let second = store
         .sweep_blob_gc(&budget, &scope, epoch, first.next)
         .await

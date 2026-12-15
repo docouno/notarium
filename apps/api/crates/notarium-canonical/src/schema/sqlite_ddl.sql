@@ -888,11 +888,12 @@ CREATE TABLE IF NOT EXISTS archive_artifacts (
     job_id TEXT NOT NULL,
     privacy_generation INTEGER NOT NULL CHECK (privacy_generation >= 0),
     expires_at_ms INTEGER NOT NULL,
-    object_msgpack BLOB NOT NULL,
+    object_msgpack BLOB NOT NULL
+        CHECK (typeof(object_msgpack) = 'blob' AND length(object_msgpack) <= 4194304),
     object_namespace BLOB NOT NULL CHECK (length(object_namespace) = 32),
     PRIMARY KEY (space_id, artifact_id),
     FOREIGN KEY (space_id, job_id) REFERENCES content_jobs (space_id, job_id)
-) WITHOUT ROWID;
+);
 
 CREATE INDEX IF NOT EXISTS idx_archive_artifacts_expiry
     ON archive_artifacts (object_namespace, expires_at_ms, space_id, artifact_id);
@@ -901,7 +902,8 @@ CREATE TABLE IF NOT EXISTS archive_import_sources (
     space_id TEXT NOT NULL,
     job_id TEXT NOT NULL,
     artifact_id TEXT NOT NULL,
-    object_msgpack BLOB NOT NULL,
+    object_msgpack BLOB NOT NULL
+        CHECK (typeof(object_msgpack) = 'blob' AND length(object_msgpack) <= 4194304),
     PRIMARY KEY (space_id, job_id),
     FOREIGN KEY (space_id, job_id) REFERENCES content_jobs (space_id, job_id)
 );
@@ -923,7 +925,8 @@ CREATE TABLE IF NOT EXISTS archive_uploads (
     put_until_ms INTEGER CHECK (put_until_ms >= 0),
     source_deadline_ms INTEGER,
     source_owner TEXT,
-    source_object BLOB,
+    source_object BLOB
+        CHECK (source_object IS NULL OR (typeof(source_object) = 'blob' AND length(source_object) <= 4194304)),
     PRIMARY KEY (space_id, artifact_id),
     CHECK ((object_kind = 'input' AND job_id IS NULL AND lease_epoch IS NULL AND source_deadline_ms IS NOT NULL
           AND source_owner IS NOT NULL AND (state <> 'pinned' OR source_object IS NOT NULL))

@@ -887,7 +887,7 @@ CREATE TABLE IF NOT EXISTS archive_artifacts (
     job_id TEXT NOT NULL,
     privacy_generation BIGINT NOT NULL CHECK (privacy_generation >= 0),
     expires_at_ms BIGINT NOT NULL,
-    object_msgpack BYTEA NOT NULL,
+    object_msgpack BYTEA NOT NULL CHECK (octet_length(object_msgpack) <= 4194304),
     object_namespace BYTEA NOT NULL CHECK (length(object_namespace) = 32),
     PRIMARY KEY (space_id, artifact_id),
     FOREIGN KEY (space_id, job_id) REFERENCES content_jobs (space_id, job_id)
@@ -900,7 +900,7 @@ CREATE TABLE IF NOT EXISTS archive_import_sources (
     space_id TEXT NOT NULL,
     job_id TEXT NOT NULL,
     artifact_id TEXT NOT NULL,
-    object_msgpack BYTEA NOT NULL,
+    object_msgpack BYTEA NOT NULL CHECK (octet_length(object_msgpack) <= 4194304),
     PRIMARY KEY (space_id, job_id),
     FOREIGN KEY (space_id, job_id) REFERENCES content_jobs (space_id, job_id)
 );
@@ -922,7 +922,7 @@ CREATE TABLE IF NOT EXISTS archive_uploads (
     put_until_ms BIGINT CHECK (put_until_ms >= 0),
     source_deadline_ms BIGINT,
     source_owner TEXT,
-    source_object BYTEA,
+    source_object BYTEA CHECK (source_object IS NULL OR octet_length(source_object) <= 4194304),
     PRIMARY KEY (space_id, artifact_id),
     CHECK ((object_kind = 'input' AND job_id IS NULL AND lease_epoch IS NULL AND source_deadline_ms IS NOT NULL
           AND source_owner IS NOT NULL AND (state <> 'pinned' OR source_object IS NOT NULL))

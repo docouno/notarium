@@ -5687,8 +5687,8 @@ async fn sqlite_retirement_retries_interrupted_reads_but_stops_on_schema_errors(
 
 #[cfg(test)]
 mod zero_ref_tests {
-    use super::gc::SQLITE_ZERO_REF_PAGE;
-    use rusqlite::{Connection, StatementStatus, params};
+    use super::gc::{SQLITE_ZERO_REF_PAGE, SQLITE_ZERO_REF_UPPER};
+    use rusqlite::{Connection, OptionalExtension, StatementStatus, params};
 
     #[test]
     fn zero_ref_pages_skip_live_catalog_and_page_tied_timestamps() {
@@ -5704,13 +5704,32 @@ mod zero_ref_tests {
             let digest = *blake3::hash(&n.to_be_bytes()).as_bytes();
             insert.execute(params![digest.as_slice(), 1, 0]).unwrap();
         }
-        let mut page = db.prepare(SQLITE_ZERO_REF_PAGE).unwrap();
+        let mut upper = db.prepare(SQLITE_ZERO_REF_UPPER).unwrap();
         assert!(
-            page.query(params!["s", i64::MIN, &[] as &[u8], 128])
-                .unwrap()
-                .next()
+            upper
+                .query_row(params!["s"], |r| Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, Vec<u8>>(1)?
+                )))
+                .optional()
                 .unwrap()
                 .is_none()
+        );
+        assert!(upper.get_status(StatementStatus::VmStep) < 100);
+        let mut page = db.prepare(SQLITE_ZERO_REF_PAGE).unwrap();
+        assert!(
+            page.query(params![
+                "s",
+                i64::MIN,
+                &[] as &[u8],
+                i64::MAX,
+                &[0xffu8; 32] as &[u8],
+                128
+            ])
+            .unwrap()
+            .next()
+            .unwrap()
+            .is_none()
         );
         assert!(page.get_status(StatementStatus::VmStep) < 100);
         let mut expected = Vec::new();
@@ -5722,13 +5741,17 @@ mod zero_ref_tests {
             expected.push(digest.to_vec());
         }
         expected.sort();
+        let (max_touched, max_digest): (i64, Vec<u8>) = upper
+            .query_row(params!["s"], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
         let mut seen = Vec::new();
         let mut after = (i64::MIN, Vec::new());
         loop {
             let rows: Vec<(i64, Vec<u8>)> = page
-                .query_map(params!["s", after.0, &after.1, 128], |r| {
-                    Ok((r.get(0)?, r.get(1)?))
-                })
+                .query_map(
+                    params!["s", after.0, &after.1, max_touched, &max_digest, 128],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
                 .unwrap()
                 .collect::<Result<_, _>>()
                 .unwrap();

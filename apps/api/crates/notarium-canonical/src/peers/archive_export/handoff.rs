@@ -820,18 +820,25 @@ impl CanonicalStore {
         space: &SpaceId,
         artifact: &ArtifactId,
     ) -> Result<(StoredExport, ExportBinding), PortError> {
-        const SQL: &str = "SELECT job_id, privacy_generation, expires_at_ms, object_msgpack
-        FROM archive_artifacts WHERE space_id=$1 AND artifact_id=$2 AND length(object_msgpack)<=$3";
-        let row: Option<(String, i64, i64, Vec<u8>)> = on_backend!(tx, |conn| {
+        const SQL: &str = "SELECT job_id, privacy_generation, expires_at_ms,
+                CASE WHEN length(object_msgpack) <= $3 THEN object_msgpack END
+        FROM archive_artifacts WHERE space_id=$1 AND artifact_id=$2";
+        let row: Option<(String, i64, i64, Option<Vec<u8>>)> = on_backend!(tx, |conn| {
             sqlx::query_as(SQL)
                 .bind(space.as_str())
                 .bind(artifact.as_str())
-                .bind(MAX_MSGPACK_DECODE_BYTES as i64)
+                .bind(MAX_MSGPACK_DECODE_BYTES as i32)
                 .fetch_optional(&mut **conn)
                 .await
         })
         .map_err(sql_error)?;
         let (job, generation, expires_at_ms, bytes) = row.ok_or(DomainError::ResourceNotFound)?;
+        let bytes = bytes.ok_or_else(|| {
+            internal_not_committed(
+                "msgpack_size_limit",
+                "stored export artifact descriptor exceeds msgpack decode cap",
+            )
+        })?;
         #[cfg(feature = "test-support")]
         self.inner
             .export_descriptor_bytes_read
@@ -983,7 +990,7 @@ const PG_SELECTED_CLASSES: &str = selected_classes!(
 );
 
 // The (Space, artifact) key is insert-only. Match its complete expiry index key
-// at handoff to avoid the overflow pages of the WITHOUT ROWID table's payload.
+// at handoff to avoid loading the table row's object_msgpack payload.
 macro_rules! check_publication {
     ($artifact:literal, $job:literal) => {
         concat!(
@@ -1198,5 +1205,83 @@ mod tests {
         )
         .unwrap();
         assert!(!active(999));
+    }
+
+    #[test]
+    fn archive_descriptor_tables_enforce_blob_type_and_msgpack_cap_with_rowid() {
+        use super::MAX_MSGPACK_DECODE_BYTES;
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(crate::schema::SQLITE_BASELINE_DDL)
+            .unwrap();
+        db.execute_batch(
+            "INSERT INTO spaces VALUES('space',zeroblob(16),'root','space','space','personal','owner','active',1,0,0,'{}',0,0);
+             INSERT INTO content_jobs(space_id,job_id,job_kind,payload_msgpack,delegation_msgpack,state,lease_epoch,artifacts_json,created_seq,updated_seq)
+               VALUES('space','job','export',zeroblob(32),zeroblob(32),'succeeded',1,'[]',1,2);"
+        ).unwrap();
+        // `archive_artifacts` uses a rowid table (not WITHOUT ROWID) so SQLite can
+        // check `length(object_msgpack)` without loading oversized overflow pages.
+        let is_rowid: i64 = db
+            .query_row(
+                "SELECT count(*) FROM pragma_table_list('archive_artifacts') WHERE wr = 0",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(is_rowid, 1);
+        // Exact 4 MiB BLOBs are accepted; 4 MiB + 1 BLOBs and TEXT values are rejected.
+        db.execute(
+            "INSERT INTO archive_artifacts VALUES('space','ok','job',0,1000,zeroblob(?1),zeroblob(32))",
+            params![MAX_MSGPACK_DECODE_BYTES as i64],
+        )
+        .unwrap();
+        assert!(
+            db.execute(
+                "INSERT INTO archive_artifacts VALUES('space','big','job',0,1000,zeroblob(?1),zeroblob(32))",
+                params![MAX_MSGPACK_DECODE_BYTES as i64 + 1],
+            )
+            .is_err()
+        );
+        assert!(
+            db.execute(
+                "INSERT INTO archive_artifacts VALUES('space','txt','job',0,1000,'not-a-blob',zeroblob(32))",
+                [],
+            )
+            .is_err()
+        );
+        db.execute(
+            "INSERT INTO archive_import_sources VALUES('space','job','ok',zeroblob(?1))",
+            params![MAX_MSGPACK_DECODE_BYTES as i64],
+        )
+        .unwrap();
+        assert!(
+            db.execute(
+                "UPDATE archive_import_sources SET object_msgpack=zeroblob(?1) WHERE space_id='space' AND job_id='job'",
+                params![MAX_MSGPACK_DECODE_BYTES as i64 + 1],
+            )
+            .is_err()
+        );
+        assert!(
+            db.execute(
+                "UPDATE archive_import_sources SET object_msgpack='txt' WHERE space_id='space' AND job_id='job'",
+                [],
+            )
+            .is_err()
+        );
+        assert!(
+            db.execute(
+                "INSERT INTO archive_uploads(space_id,artifact_id,history_incarnation,object_kind,object_bytes,state,created_at_ms,object_namespace,source_deadline_ms,source_owner,source_object)
+                 VALUES('space','up1',zeroblob(16),'input',1,'pinned',0,zeroblob(32),100,'owner',zeroblob(?1))",
+                params![MAX_MSGPACK_DECODE_BYTES as i64 + 1],
+            )
+            .is_err()
+        );
+        assert!(
+            db.execute(
+                "INSERT INTO archive_uploads(space_id,artifact_id,history_incarnation,object_kind,object_bytes,state,created_at_ms,object_namespace,source_deadline_ms,source_owner,source_object)
+                 VALUES('space','up2',zeroblob(16),'input',1,'pinned',0,zeroblob(32),100,'owner','txt')",
+                [],
+            )
+            .is_err()
+        );
     }
 }

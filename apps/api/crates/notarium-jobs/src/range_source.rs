@@ -5,9 +5,16 @@ use std::{
 
 use notarium_core::ports::Cancellation;
 
+struct SharedRange<R> {
+    reader: Mutex<R>,
+    // Kept separate from `reader` so callers inspecting `source_error()` on an
+    // async worker thread never block on a stalled blocking `Read`.
+    source_error: Mutex<Option<io::ErrorKind>>,
+}
+
 /// Any number of independently seekable, bounded views over one opened source.
 pub(crate) struct RangeSource<R> {
-    inner: Arc<Mutex<(R, Option<io::ErrorKind>)>>,
+    inner: Arc<SharedRange<R>>,
     start: u64,
     length: u64,
     position: u64,
@@ -24,7 +31,10 @@ impl<R: Seek> RangeSource<R> {
 impl<R> RangeSource<R> {
     pub(crate) fn with_length(inner: R, length: u64) -> Self {
         Self {
-            inner: Arc::new(Mutex::new((inner, None))),
+            inner: Arc::new(SharedRange {
+                reader: Mutex::new(inner),
+                source_error: Mutex::new(None),
+            }),
             start: 0,
             length,
             position: 0,
@@ -66,7 +76,7 @@ impl<R> RangeSource<R> {
 
     /// Only faults on the underlying reader, never view bounds or decoder errors.
     pub(crate) fn source_error(&self) -> Option<io::ErrorKind> {
-        self.inner.lock().ok().and_then(|guard| guard.1)
+        self.inner.source_error.lock().ok().and_then(|guard| *guard)
     }
 
     pub(crate) fn len(&self) -> u64 {
@@ -94,27 +104,31 @@ impl<R: Read + Seek> Read for RangeSource<R> {
         if len == 0 {
             return Ok(0);
         }
-        let mut guard = self
+        let mut reader = self
             .inner
+            .reader
             .lock()
             .map_err(|_| io::Error::other("archive source closed"))?;
         self.check_cancellation()?;
-        let read = match guard.0.seek(SeekFrom::Start(self.start + self.position)) {
+        let read = match reader.seek(SeekFrom::Start(self.start + self.position)) {
             Ok(_) => {
                 self.check_cancellation()?;
-                guard.0.read(&mut bytes[..len])
+                reader.read(&mut bytes[..len])
             }
             Err(error) => Err(error),
         };
         // read_exact can recover from Interrupted. A physical EOF inside a
         // known range is distinct from reaching the end of the view above.
-        if matches!(guard.1, None | Some(io::ErrorKind::Interrupted)) {
-            guard.1 = match &read {
+        if let Ok(mut source_error) = self.inner.source_error.lock()
+            && matches!(*source_error, None | Some(io::ErrorKind::Interrupted))
+        {
+            *source_error = match &read {
                 Ok(0) => Some(io::ErrorKind::UnexpectedEof),
                 Ok(_) => None,
                 Err(error) => Some(error.kind()),
             };
         }
+        drop(reader);
         let found = read?;
         self.position += found as u64;
         Ok(found)
@@ -178,6 +192,57 @@ mod tests {
         assert_eq!(
             payload.read_exact(&mut [0; 4]).unwrap_err().kind(),
             io::ErrorKind::Other
+        );
+    }
+
+    #[test]
+    fn source_error_does_not_block_on_active_read() {
+        use std::sync::mpsc;
+
+        struct BlockingRead {
+            entered: Option<mpsc::Sender<()>>,
+            release: mpsc::Receiver<()>,
+        }
+
+        impl Read for BlockingRead {
+            fn read(&mut self, _output: &mut [u8]) -> io::Result<usize> {
+                if let Some(tx) = self.entered.take() {
+                    let _ = tx.send(());
+                }
+                let _ = self.release.recv();
+                Err(io::Error::new(io::ErrorKind::PermissionDenied, "blocked"))
+            }
+        }
+
+        impl Seek for BlockingRead {
+            fn seek(&mut self, _pos: SeekFrom) -> io::Result<u64> {
+                Ok(0)
+            }
+        }
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let archive = RangeSource::with_length(
+            BlockingRead {
+                entered: Some(entered_tx),
+                release: release_rx,
+            },
+            16,
+        );
+        let mut view = archive.view(0, 4).unwrap();
+        let reader_thread = std::thread::spawn(move || view.read(&mut [0; 4]));
+        entered_rx.recv().unwrap();
+        // Inspecting `source_error()` while `reader_thread` holds the reader lock
+        // must return immediately without blocking.
+        assert_eq!(archive.source_error(), None);
+        release_tx.send(()).unwrap();
+        assert_eq!(
+            reader_thread.join().unwrap().unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            archive.source_error(),
+            Some(io::ErrorKind::PermissionDenied)
         );
     }
 }

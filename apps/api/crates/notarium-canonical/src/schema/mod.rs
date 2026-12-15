@@ -1486,6 +1486,13 @@ mod tests {
             ),
             *root_exp
         );
+        // Verify cast preservation independently of extra parentheses around the column.
+        let bare_cast = normalize_pg_indexdef(
+            "CREATE UNIQUE INDEX uq_folder_heads_root ON v1_canonical.folder_heads USING btree (space_id) WHERE (is_root::smallint = 1)",
+            Some("v1_canonical"),
+        );
+        assert_ne!(bare_cast, *root_exp);
+        assert!(bare_cast.contains(":: smallint"), "got {bare_cast}");
         let pub_exp = &expected["uq_blob_publications_active_digest"].normalized_def;
         assert_eq!(
             normalize_pg_indexdef(

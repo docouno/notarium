@@ -157,8 +157,8 @@ pub(super) async fn put_segment(
     )
     .await;
     check_cancelled(cancellation)?;
-    let version = match result {
-        Ok(response) if matches!(response.status, 200 | 201) => response.version_id(),
+    let response = match result {
+        Ok(response) if matches!(response.status, 200 | 201) => response,
         put => {
             // A lost or non-2xx response can hide a committed PUT. Absence at
             // the origin preserves a retryable remote failure rather than
@@ -175,22 +175,21 @@ pub(super) async fn put_segment(
             if verified.body.len() != len || digest(&verified.body) != expected {
                 return Err(invalid(ValidationReason::InvalidDigest));
             }
-            verified.version_id()
+            verified
         }
     };
-    check_put_version(store, version)
+    check_put_version(store, &response)
 }
 
 fn check_put_version(
     store: &S3BlobStore,
-    version: Option<String>,
+    response: &S3RawResponse,
 ) -> Result<Option<String>, PortError> {
-    let enabled = store.bucket_mode() == S3BucketMode::Enabled;
-    if version.is_some() != enabled
-        || version
-            .as_deref()
-            .is_some_and(|id| id.is_empty() || id == "null")
-    {
+    if store.bucket_mode() == S3BucketMode::NeverVersioned && response.has_versioning_headers() {
+        return Err(invalid(ValidationReason::InvalidAuthority));
+    }
+    let version = response.version_id();
+    if version.is_some() != (store.bucket_mode() == S3BucketMode::Enabled) {
         return Err(invalid(ValidationReason::InvalidAuthority));
     }
     Ok(version)
@@ -696,5 +695,40 @@ mod tests {
         assert!(transport.exchanges.lock().unwrap().is_empty());
         drop(storage);
         fs::remove_dir_all(root.root()).unwrap();
+
+        // 3. NeverVersioned PUT and reconciliation GET reject `x-amz-version-id: null`.
+        let (remote, transport) = scripted_store(
+            S3BucketModePolicy::DetectFromBucket,
+            None,
+            NEVER_VERSIONED,
+            [NEVER_VERSIONED],
+            [
+                (Method::PUT, None, response(200, Some("null"), b"")),
+                (Method::PUT, None, response(412, None, b"")),
+                (Method::GET, None, response(200, Some("null"), b"seg")),
+            ],
+        )
+        .await;
+        let err = put_segment(
+            &remote,
+            "k/seg",
+            Bytes::from_static(b"seg"),
+            digest(b"seg"),
+            &cancel,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, invalid(ValidationReason::InvalidAuthority));
+        let err = put_segment(
+            &remote,
+            "k/seg",
+            Bytes::from_static(b"seg"),
+            digest(b"seg"),
+            &cancel,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, invalid(ValidationReason::InvalidAuthority));
+        assert!(transport.exchanges.lock().unwrap().is_empty());
     }
 }

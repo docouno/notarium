@@ -182,10 +182,12 @@ impl S3Transport for AuditingFaultS3Transport {
                             body: Bytes::new(),
                         });
                     }
-                    Some((_, VersionReadFault::MisplacedMarker(marker))) => {
+                    Some((vid, VersionReadFault::MisplacedMarker(marker))) => {
+                        let mut headers = std::collections::BTreeMap::new();
+                        headers.insert("x-amz-version-id".to_owned(), vid);
                         return Ok(S3RawResponse {
                             status: 200,
-                            headers: Default::default(),
+                            headers,
                             body: marker.encode()?.into(),
                         });
                     }
