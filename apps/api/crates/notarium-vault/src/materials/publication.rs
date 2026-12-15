@@ -117,13 +117,13 @@ enum Version {
     Ability(RevisionId),
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 struct Published {
     version: Version,
     stamp: FileStamp,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 enum Pending {
     Staging {
         slot: PathBuf,
@@ -138,7 +138,7 @@ enum Pending {
     },
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 struct Record {
     scope: HistoryScope,
     generation: ContentDigest,
@@ -524,7 +524,9 @@ impl ReservedMaterials {
         for target in targets {
             let target_path = target.path().to_owned();
             let mut record = self.record(&target);
-            if record.external_change() {
+            // A manual save may have won the name either before staging
+            // or during publication. Both cases need a fresh authority check.
+            if record.conflict.is_some() {
                 match &target {
                     Target::Schema => schema = true,
                     Target::Ability(id, _) => {
@@ -787,6 +789,10 @@ impl ReservedMaterials {
     }
 
     fn save(&mut self, record: Record) -> Result<(), MaterialError> {
+        // Rechecking a blocked publication must not sync an identical journal.
+        if self.records.get(&record.target) == Some(&record) {
+            return Ok(());
+        }
         if record.current.is_none() && record.pending.is_none() && record.conflict.is_none() {
             if self.records.contains_key(&record.target) {
                 self.state_dir
@@ -1011,6 +1017,40 @@ mod tests {
             cursor: SpaceSeq::ZERO,
         };
         (directory, roots, binding)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn polling_an_unchanged_schema_conflict_does_not_replace_the_journal_record() {
+        use std::os::unix::fs::MetadataExt;
+
+        let (_directory, roots, binding) = fixture();
+        let vault = roots.vault().unwrap();
+        let mut state = ReservedMaterials::open(roots.private_dir(), &binding).unwrap();
+        let path = Target::Schema.path();
+        let absolute = vault.path_for_watcher().join(path);
+        fs::create_dir_all(absolute.parent().unwrap()).unwrap();
+        fs::write(&absolute, b"manual").unwrap();
+        let desired = Some((Version::Schema(digest(b"approved")), b"approved".to_vec()));
+        state
+            .update(vault, Target::Schema, desired.clone())
+            .unwrap();
+        let open = |state: &ReservedMaterials| {
+            state
+                .state_dir
+                .open(Target::Schema.name())
+                .unwrap()
+                .into_std()
+        };
+        let original = open(&state);
+        state.observe_reserved(vault, path).unwrap();
+        state.update(vault, Target::Schema, desired).unwrap();
+        assert_eq!(
+            original.metadata().unwrap().ino(),
+            open(&state).metadata().unwrap().ino()
+        );
+        assert!(state.record(&Target::Schema).external_change());
+        assert_eq!(fs::read(absolute).unwrap(), b"manual");
     }
 
     #[test]
@@ -1350,5 +1390,46 @@ mod tests {
         state.update(vault, target, schema(b"third")).unwrap();
         assert_eq!(vault.read(&path, 8).unwrap().unwrap().bytes, b"third");
         assert_eq!(fs::read(&retained).unwrap(), b"saved");
+    }
+
+    #[test]
+    fn releasing_a_name_claimed_after_staging_retries_the_schema_or_skill() {
+        let (_directory, roots, binding) = fixture();
+        let vault = roots.vault().unwrap();
+        let mut state = ReservedMaterials::open(roots.private_dir(), &binding).unwrap();
+        let note = NoteId::from_bytes([1; 16]);
+        let retries = [
+            (Target::Schema, Version::Schema(digest(b"approved"))),
+            (
+                Target::Ability(note.clone(), ".abilities/audit.md".into()),
+                Version::Ability(RevisionId::from_bytes([2; 16])),
+            ),
+        ]
+        .map(|(target, version)| {
+            let path = target.path();
+            let absolute = vault.path_for_watcher().join(path);
+            vault.create_dir_all(path.parent().unwrap()).unwrap();
+            let slot = VaultDir::operation_slot(path, &random_digest().unwrap().to_hex()).unwrap();
+            let stamp = vault.stage(path, &slot, b"approved").unwrap();
+            let mut record = state.record(&target);
+            record.pending = Some(Pending::Ready {
+                slot: slot.clone(),
+                next: Some(Published { version, stamp }),
+            });
+            state.save(record.clone()).unwrap();
+
+            fs::write(&absolute, b"manual").unwrap();
+            state
+                .recover_record(vault, record, Some(PublishMode::Regular))
+                .unwrap();
+            assert_eq!(fs::read(&absolute).unwrap(), b"manual");
+            fs::remove_file(absolute).unwrap();
+            let retry = state.observe_reserved(vault, path).unwrap();
+            assert_eq!(vault.read(&slot, 8).unwrap().unwrap().bytes, b"approved");
+            assert!(state.conflicts().any(|issue| issue.path == slot));
+            retry
+        });
+        let expected = [(true, BTreeSet::new()), (false, BTreeSet::from([note]))];
+        assert_eq!(retries, expected);
     }
 }

@@ -620,10 +620,15 @@ impl Worker<'_> {
                 }
             }
             let may_be_purged = claims.purge || by_digest.purge;
+            let quarantined = self
+                .conflicts
+                .get(&path.relative)
+                .is_some_and(|issue| issue.reason == ConflictReason::ClaimedPurgedIdentity);
             if let Some(binding) = &binding
                 && duplicate.is_none()
                 && same_file(&binding.file, &observed.stamp)
                 && !may_be_purged
+                && !quarantined
             {
                 if self.clear_disk_conflict(&relative)? {
                     self.materialize(&binding.note).await?;
@@ -678,8 +683,24 @@ impl Worker<'_> {
             if self
                 .filter_handoffs(&relative, &observed.stamp, &carrier, claims)
                 .await?
-                || self.blocks_ordinary_input(&relative)
             {
+                continue;
+            }
+            // A transient save can omit the ID at a reused path. Only the
+            // active owner can resume after all prior witnesses were checked.
+            if quarantined
+                && let Some(old) = &binding
+                && carrier.asserted_id.as_ref() == Some(&old.note)
+            {
+                self.clear_conflict(&relative)?;
+                // Restoring the published bytes is not a competing edit
+                // if the canonical head advanced during quarantine.
+                if same_file(&old.file, &observed.stamp) {
+                    self.materialize(&old.note).await?;
+                    continue;
+                }
+            }
+            if self.blocks_ordinary_input(&relative) {
                 continue;
             }
             if let Some(old) = renamed_alias

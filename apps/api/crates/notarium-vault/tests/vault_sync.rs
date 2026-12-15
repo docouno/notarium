@@ -1722,23 +1722,15 @@ async fn conversion_replay_stays_pending_when_plaintext_returns_before_restart()
 }
 
 #[cfg(target_os = "linux")]
-async fn replay_local_conversion(restore_plaintext: bool) {
+async fn local_conversion_request(fixture: &Fixture, old: &NoteId) -> Mutation<MintAndPurge> {
     const ARMOR: &str = include_str!("../../notarium-syntax/tests/fixtures/age-v1.asc");
-    let fixture = Fixture::open().await;
-    let old = fixture.create("checked-name", 41).await;
-    let supervisor = fixture.start();
-    let mut state = supervisor.status();
-    let target = fixture.root.join("checked-name.md");
-    ready(&mut state, |_| disk_id(&target) == Some(old.clone())).await;
-    let ctx = context(&fixture.scope);
     let before = fixture
         .store
-        .read_vault_note(&ctx, &old)
+        .read_vault_note(&context(&fixture.scope), old)
         .await
         .unwrap()
         .unwrap();
-    let new = NoteId::from_bytes([42; 16]);
-    let request = Mutation {
+    Mutation {
         identity: identity(&fixture.scope, 42),
         preconditions: Preconditions {
             revision: Some(before.note.revision.clone()),
@@ -1747,13 +1739,25 @@ async fn replay_local_conversion(restore_plaintext: bool) {
         input: MintAndPurge {
             old_note: old.clone(),
             expected_revision: before.note.revision,
-            new_note: new.clone(),
+            new_note: NoteId::from_bytes([42; 16]),
             new_slug: Some("new-slug".into()),
             encrypted_carrier: format!(
                 "---\nclass: encrypted-note\n---\n\x60\x60\x60age\n{ARMOR}\x60\x60\x60\n"
             ),
         },
-    };
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn replay_local_conversion(restore_plaintext: bool) {
+    let fixture = Fixture::open().await;
+    let old = fixture.create("checked-name", 41).await;
+    let supervisor = fixture.start();
+    let mut state = supervisor.status();
+    let target = fixture.root.join("checked-name.md");
+    ready(&mut state, |_| disk_id(&target) == Some(old.clone())).await;
+    let request = local_conversion_request(&fixture, &old).await;
+    let new = request.input.new_note.clone();
     let mut invalid = request.clone();
     invalid.preconditions.schema_revision = Some(None);
     assert!(supervisor.mint_and_purge(invalid).await.is_err());
@@ -1806,6 +1810,85 @@ async fn replay_local_conversion(restore_plaintext: bool) {
     assert!(!fixture.root.join("new-slug.md").exists());
     assert_eq!(fs::read_dir(&fixture.root).unwrap().count(), 1);
     supervisor.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn moving_a_converted_note_to_its_canonical_slug_survives_restart() {
+    tokio::time::timeout(Duration::from_secs(8), move_converted_note(false))
+        .await
+        .expect("converted note move did not settle");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn moving_a_converted_note_to_its_canonical_slug_survives_a_lost_reply() {
+    tokio::time::timeout(Duration::from_secs(8), move_converted_note(true))
+        .await
+        .expect("converted note move did not recover");
+}
+
+#[cfg(target_os = "linux")]
+async fn move_converted_note(lose_reply: bool) {
+    let fixture = Fixture::open().await;
+    let old = fixture.create("checked-name", 41).await;
+    let source = fixture.root.join("checked-name.md");
+    let target = fixture.root.join("new-slug.md");
+    let worker = fixture.start();
+    let mut status = worker.status();
+    ready(&mut status, |_| disk_id(&source) == Some(old.clone())).await;
+    let request = local_conversion_request(&fixture, &old).await;
+    let successor = request.input.new_note.clone();
+    let converted = worker.mint_and_purge(request).await.unwrap();
+    assert_eq!(converted.publication, ConversionPublication::Complete);
+    let before = ready(&mut status, |state| {
+        state.cursor >= converted.committed.receipt.seq()
+    })
+    .await;
+    assert_eq!(disk_id(&source), Some(successor.clone()));
+    assert!(!target.exists());
+    let ciphertext = fs::read(&source).unwrap();
+
+    // The slug already matches the destination. Only the confirmed disk
+    // binding distinguishes an explicit move from the original handoff.
+    if lose_reply {
+        fixture
+            .store
+            .writer_faults()
+            .unwrap()
+            .drop_commit_response_once
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    fs::rename(&source, &target).unwrap();
+    let moved = ready(&mut status, |state| {
+        let rescanned = state.work.enumerated_directories > before.work.enumerated_directories;
+        state.cursor > before.cursor && (!lose_reply || rescanned)
+    })
+    .await;
+    let check_move = |state: &VaultStatus| {
+        assert!(state.conflicts.is_empty(), "{state:?}");
+        assert!(!source.exists());
+        assert_eq!(disk_id(&target), Some(successor.clone()));
+        assert_eq!(fs::read(&target).unwrap(), ciphertext);
+    };
+    check_move(&moved);
+    worker.shutdown().await.unwrap();
+
+    let worker = fixture.start();
+    let restarted = ready(&mut worker.status(), |_| true).await;
+    assert_eq!(restarted.cursor, moved.cursor);
+    check_move(&restarted);
+    let ctx = context(&fixture.scope);
+    let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
+    let published = fixture
+        .store
+        .vault_observation_for(&ctx, &binding, &successor)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(published.path.relative, "new-slug.md");
+    worker.shutdown().await.unwrap();
     fixture.runtime.shutdown().await.unwrap();
 }
 

@@ -5,22 +5,34 @@ use notarium_core::{
     ports::{BackupParticipantPort, MaintenanceContext, ServiceAuthority, ServicePurpose},
     receipt::ChangeCursor,
 };
+use notarium_vault::ConflictReason;
+
+enum RebindCase {
+    Restored,
+    Purged,
+    TemporaryHeaderLoss,
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn restored_vault_accepts_edits_to_a_fresh_publication_at_the_old_path() {
     for offline in [false, true] {
-        rebind_after_removing_the_old_file(offline, false).await;
+        rebind_after_removing_the_old_file(offline, RebindCase::Restored).await;
     }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn restored_vault_accepts_the_new_owner_of_a_name_held_by_a_prior_purge() {
     for offline in [false, true] {
-        rebind_after_removing_the_old_file(offline, true).await;
+        rebind_after_removing_the_old_file(offline, RebindCase::Purged).await;
     }
 }
 
-async fn rebind_after_removing_the_old_file(offline: bool, purge: bool) {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restoring_the_active_file_after_removing_its_id_resumes_edits() {
+    rebind_after_removing_the_old_file(false, RebindCase::TemporaryHeaderLoss).await;
+}
+
+async fn rebind_after_removing_the_old_file(offline: bool, case: RebindCase) {
     let mut fixture = Fixture::open().await;
     let note = fixture.create("again", 90).await;
     let path = fixture.root.join("again.md");
@@ -39,7 +51,7 @@ async fn rebind_after_removing_the_old_file(offline: bool, purge: bool) {
         .await
         .unwrap()
         .unwrap();
-    let note = if purge {
+    let note = if matches!(case, RebindCase::Purged) {
         store
             .delete_note(
                 original.clone(),
@@ -91,15 +103,13 @@ async fn rebind_after_removing_the_old_file(offline: bool, purge: bool) {
         },
     )
     .unwrap();
+    let quarantined = |state: &VaultStatus| {
+        state.conflicts.iter().any(|issue| {
+            issue.path == "again.md" && issue.reason == ConflictReason::ClaimedPurgedIdentity
+        })
+    };
     let blocked = ready(&mut worker.status(), |_| true).await;
-    assert!(
-        blocked
-            .conflicts
-            .iter()
-            .any(|issue| issue.path == "again.md"
-                && issue.reason == notarium_vault::ConflictReason::ClaimedPurgedIdentity),
-        "{blocked:?}"
-    );
+    assert!(quarantined(&blocked), "{blocked:?}");
     let live = if offline {
         worker.shutdown().await.unwrap();
         None
@@ -144,13 +154,47 @@ async fn rebind_after_removing_the_old_file(offline: bool, purge: bool) {
     }
 
     let text = fs::read_to_string(&path).unwrap();
+    if matches!(case, RebindCase::TemporaryHeaderLoss) {
+        assert!(seeded.conflicts.is_empty(), "{seeded:?}");
+        let body = carrier::for_import(&text, DocClass::UserDoc).unwrap();
+        fs::write(&path, &body).unwrap();
+        let blocked = tokio::time::timeout(Duration::from_secs(6), ready(&mut status, quarantined))
+            .await
+            .expect("a missing identity at the previous generation's path must be quarantined");
+        assert_eq!(blocked.cursor, seeded.cursor);
+        assert_eq!(fs::read_to_string(&path).unwrap(), body);
+
+        // Undo the temporary save in place, keeping the active publication's inode.
+        fs::write(&path, &text).unwrap();
+        let restored = tokio::time::timeout(
+            Duration::from_secs(6),
+            ready(&mut status, |state| state.conflicts.is_empty()),
+        )
+        .await
+        .expect("the exact active publication must clear the quarantine");
+        assert_eq!(restored.cursor, seeded.cursor);
+        assert_eq!(fs::read_to_string(&path).unwrap(), text);
+        let restored = store
+            .vault_observation_for(&ctx, &active, &note)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(restored.revision, fresh.revision);
+        assert_eq!(restored.file.identity, fresh.file.identity);
+        assert_eq!(restored.file.digest, fresh.file.digest);
+    }
     fs::write(&path, text.replace("Initial words.", "After restore.")).unwrap();
-    let edited = ready(&mut status, |state| {
-        state.cursor > seeded.cursor || !state.conflicts.is_empty()
-    })
-    .await;
+    let edited = tokio::time::timeout(
+        Duration::from_secs(6),
+        ready(&mut status, |state| {
+            state.cursor > seeded.cursor || !state.conflicts.is_empty()
+        }),
+    )
+    .await
+    .expect("the next edit must reach the active note");
     assert!(edited.conflicts.is_empty(), "{edited:?}");
     let current = store.read_vault_note(&ctx, &note).await.unwrap().unwrap();
+    assert_ne!(current.note.revision, fresh.revision);
     assert_eq!(current.carrier, "# Start\n\nAfter restore.\n");
     assert_eq!(disk_id(&path), Some(note));
     worker.shutdown().await.unwrap();

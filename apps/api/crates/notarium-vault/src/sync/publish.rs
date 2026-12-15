@@ -111,7 +111,16 @@ impl Worker<'_> {
             }
         };
         let mut target = match self.journal.conversion_name(id)? {
-            Some(name) if name.canonical == preferred => name.published,
+            // A disk move to the canonical slug changes only the binding.
+            // Trust its committed path even when the writer reply was lost.
+            Some(name)
+                if name.canonical == preferred
+                    && previous
+                        .as_ref()
+                        .is_some_and(|old| Path::new(&old.path.relative) == name.published) =>
+            {
+                name.published
+            }
             Some(_) => {
                 self.journal.clear_conversion_name(id)?;
                 preferred.clone()
