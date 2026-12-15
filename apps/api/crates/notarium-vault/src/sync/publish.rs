@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     path::{Path, PathBuf},
 };
 
@@ -1180,7 +1180,10 @@ impl Worker<'_> {
         Ok(converted)
     }
 
-    async fn displaced_by_purge(&self, stamp: &FileStamp) -> Result<bool, VaultError> {
+    async fn displaced_owners(
+        &self,
+        stamp: &FileStamp,
+    ) -> Result<Option<BTreeSet<NoteId>>, VaultError> {
         // Another client can convert the owner after this worker opened
         // the vault. Consult SQL only for a matching physical file.
         let prior = self
@@ -1195,18 +1198,21 @@ impl Worker<'_> {
             .flat_map(Intent::witnesses)
             .filter(|(candidate, _)| candidate.identity == stamp.identity)
             .map(|(_, owner)| owner);
+        let mut owners = BTreeSet::new();
         for owner in prior.chain(active) {
-            if let Some(note) = owner
-                && !self
+            let Some(note) = owner else {
+                return Ok(None);
+            };
+            if owners.insert(note.clone())
+                && self
                     .store
                     .vault_is_purge_fenced(&self.config.context, &self.binding, note)
                     .await?
             {
-                continue;
+                return Ok(None);
             }
-            return Ok(true);
         }
-        Ok(false)
+        Ok(Some(owners))
     }
 
     pub(super) async fn filter_handoffs(
@@ -1215,7 +1221,7 @@ impl Worker<'_> {
         stamp: &FileStamp,
         carrier: &NoteCarrier,
         claims: super::disk::Claims,
-    ) -> Result<bool, VaultError> {
+    ) -> Result<Option<BTreeSet<NoteId>>, VaultError> {
         let locator = vault_path(path)?;
         // The SQL handoff can already be complete while a displaced inode
         // remains in recovery. A renamed file can also lose its ID header.
@@ -1223,18 +1229,21 @@ impl Worker<'_> {
             .captures
             .values()
             .any(|capture| capture.expected.identity == stamp.identity)
-            || self.displaced_by_purge(stamp).await?
         {
             self.conflict(path, ConflictReason::ClaimedPurgedIdentity, None)?;
-            return Ok(true);
+            return Ok(None);
         }
+        let Some(owners) = self.displaced_owners(stamp).await? else {
+            self.conflict(path, ConflictReason::ClaimedPurgedIdentity, None)?;
+            return Ok(None);
+        };
         if let Some(handoff) = claims.first {
             if claims.ambiguous {
                 // Path and inode can point to different interrupted
                 // operations. Neither one alone authorizes withdrawal.
                 self.inventory_incomplete |= claims.purge;
                 self.conflict(path, ConflictReason::ClaimedPurgedIdentity, None)?;
-                return Ok(true);
+                return Ok(None);
             }
             if handoff.new_note.is_none()
                 && carrier
@@ -1252,7 +1261,7 @@ impl Worker<'_> {
                 }
                 self.conflict(path, ConflictReason::ClaimedPurgedIdentity, None)?;
             }
-            return Ok(true);
+            return Ok(None);
         }
         if self
             .store
@@ -1266,9 +1275,9 @@ impl Worker<'_> {
             .await?
         {
             self.conflict(path, ConflictReason::ClaimedPurgedIdentity, None)?;
-            return Ok(true);
+            return Ok(None);
         }
-        Ok(false)
+        Ok(Some(owners))
     }
 
     fn withdraw_handoff(&mut self, path: &Path, handoff: &VaultHandoff) -> Result<(), VaultError> {

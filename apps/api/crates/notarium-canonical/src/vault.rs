@@ -1,7 +1,7 @@
 //! Canonical state for a Desktop vault binding. File contents and operations
 //! are confined to the vault adapter.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use notarium_core::{
     classes::DocClass,
@@ -87,6 +87,8 @@ pub struct VaultHandoff {
 pub struct VaultImport {
     pub create: CreateNote,
     pub claimed_note: Option<NoteId>,
+    /// Journal witnesses are independent of the editable identity header.
+    pub displaced_owners: BTreeSet<NoteId>,
     pub path: VaultPath,
     pub file: VaultFileStamp,
 }

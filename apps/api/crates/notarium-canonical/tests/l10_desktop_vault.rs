@@ -123,6 +123,7 @@ fn candidate(serial: u8, claimed_note: Option<NoteId>, slug: &str, body: &str) -
             carrier: body.into(),
         },
         claimed_note,
+        displaced_owners: Default::default(),
         path: path(&format!("{slug}.md")),
         file: stamp(body, serial),
     }
@@ -705,6 +706,16 @@ async fn guarded_purge_roundtrip(config: CanonicalConfig) {
     assert!(matches!(
         store
             .import_vault_note(ctx.clone(), &binding, delayed)
+            .await,
+        Err(PortError::Domain(DomainError::ResourceNotFound))
+    ));
+    let mut displaced = candidate(34, Some(sample_note_id(35)), "draft", "external edit");
+    displaced
+        .displaced_owners
+        .extend([sample_note_id(36), original]);
+    assert!(matches!(
+        store
+            .import_vault_note(ctx.clone(), &binding, mutation(&ctx, displaced))
             .await,
         Err(PortError::Domain(DomainError::ResourceNotFound))
     ));

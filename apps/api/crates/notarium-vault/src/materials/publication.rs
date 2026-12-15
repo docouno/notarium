@@ -513,7 +513,8 @@ impl ReservedMaterials {
     }
 
     pub(crate) fn tracks_subtree(&self, path: &Path) -> bool {
-        self.targets_under(path).next().is_some()
+        Target::Schema.path().starts_with(path)
+            || self.targets_under(path).next().is_some()
             || self
                 .slots
                 .range((path.to_owned(), false)..)

@@ -451,14 +451,23 @@ async fn assert_later_trash(
 }
 
 #[derive(Default)]
-struct PauseFirstPin {
+pub(super) struct PauseFirstPin {
+    only: Option<NoteId>,
     paused: AtomicBool,
     entered: Notify,
     resume: Notify,
 }
 
 impl PauseFirstPin {
-    async fn wait(&self) {
+    #[cfg(target_os = "linux")]
+    pub(super) fn for_note(note: NoteId) -> Self {
+        Self {
+            only: Some(note),
+            ..Self::default()
+        }
+    }
+
+    pub(super) async fn wait(&self) {
         tokio::time::timeout(Duration::from_secs(8), self.entered.notified())
             .await
             .expect("the worker must check the filename before publishing");
@@ -470,12 +479,18 @@ impl PauseFirstPin {
         tokio::time::sleep(Duration::from_millis(200)).await;
         self.resume.notify_one();
     }
+
+    pub(super) fn release(&self) {
+        self.resume.notify_one();
+    }
 }
 
 impl LiveCollabInterceptor for PauseFirstPin {
-    fn filename_pin(&self, _ctx: SpaceContext, _note: NoteId) -> PortFuture<'_, FilenamePin> {
+    fn filename_pin(&self, _ctx: SpaceContext, note: NoteId) -> PortFuture<'_, FilenamePin> {
         Box::pin(async move {
-            if !self.paused.swap(true, Ordering::AcqRel) {
+            if self.only.as_ref().is_none_or(|id| id == &note)
+                && !self.paused.swap(true, Ordering::AcqRel)
+            {
                 self.entered.notify_one();
                 self.resume.notified().await;
             }
@@ -629,7 +644,7 @@ async fn rename_cycle_with_room(wait_for_next_owner: bool) {
     // or after that check has passed, while its peer is being checked.
     gate.pause.wait().await;
     let close = open_session(&fixture, gate.first_owner.get().unwrap()).await;
-    gate.pause.resume.notify_one();
+    gate.pause.release();
     let held = ready(&mut status, |state| state.cursor >= through).await;
     assert_eq!(disk_id(&a).as_ref(), Some(&first));
     assert_eq!(disk_id(&b).as_ref(), Some(&second));
@@ -768,7 +783,7 @@ async fn live_trash_during_publication_releases_the_name_for_its_successor() {
         .unwrap();
     let successor = fixture.create("inbox", 117).await;
     let through = fixture.store.vault_head(&ctx).await.unwrap();
-    pin.resume.notify_one();
+    pin.release();
 
     let settled = tokio::time::timeout(
         Duration::from_secs(8),

@@ -571,9 +571,9 @@ impl<'a> Worker<'a> {
         dirty.paths.retain(|path| {
             if path_use(path) == PathUse::Notes && validate_relative_path(path).is_err() {
                 #[cfg(unix)]
-                if !self.inventory_incomplete
-                    && !crate::paths::is_note(path)
+                if !crate::paths::is_note(path)
                     && self.vault.is_regular_entry(path)
+                    && !self.conflicts.contains_key(path.to_string_lossy().as_ref())
                 {
                     return false;
                 }

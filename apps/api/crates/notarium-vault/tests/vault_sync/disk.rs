@@ -84,6 +84,56 @@ async fn atomic_save_of_a_root_asset_does_not_republish_conflicts() {
 }
 
 #[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn incomplete_inventory_ignores_unrelated_assets_and_reserved_editor_files() {
+    let fixture = Fixture::open().await;
+    for folder in ["group", "assets", ".abilities", ".notarium/fields"] {
+        fs::create_dir_all(fixture.root.join(folder)).unwrap();
+    }
+    let unsafe_name = fixture.root.join("group/aux.md");
+    fs::write(&unsafe_name, "# Reserved name\n").unwrap();
+    for i in 0..300 {
+        fs::write(fixture.root.join(format!("pending-{i}.md")), [0xff]).unwrap();
+    }
+    let worker = fixture.start();
+    let mut status = worker.status();
+    let initial = ready(&mut status, |_| true).await;
+    assert_eq!(initial.conflicts.len(), 301);
+    assert!(conflict_at(
+        &initial,
+        "group/aux.md",
+        ConflictReason::UnsafePath
+    ));
+
+    for name in [
+        "diagram.canvas",
+        "assets/aux.json",
+        ".abilities/.audit.md.swp",
+        ".notarium/fields/.schema.yaml.swp",
+    ] {
+        let target = fixture.root.join(name);
+        let temporary = target.with_file_name(".tmp");
+        fs::write(&temporary, "{}").unwrap();
+        fs::rename(&temporary, &target).unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(650), status.changed())
+                .await
+                .is_err(),
+            "unexpected status after writing {name}"
+        );
+    }
+    // Replacing the actual blocked entry must restore coverage.
+    let fixed = fixture.root.join("group/fixed.md");
+    fs::rename(unsafe_name, &fixed).unwrap();
+    ready(&mut status, |state| {
+        state.conflicts.len() == 300 && disk_id(&fixed).is_some()
+    })
+    .await;
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
 async fn check_unrelated_asset_saves(atomic_target: Option<&str>, at_root: bool) {
     let fixture = Fixture::open().await;
     let assets = fixture.root.join("assets");

@@ -808,7 +808,13 @@ async fn a_displaced_move_cannot_be_imported_while_its_destination_is_occupied()
     replay_before_stamp(Install::Move, BeforeStamp::ConvertWithEditedCopy).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn displaced_owner_is_rechecked_when_conversion_follows_disk_admission() {
+    replay_before_stamp(Install::Move, BeforeStamp::ConvertDuringImport).await;
+}
+
 enum BeforeStamp {
+    ConvertDuringImport,
     ConvertWithEditedCopy,
     Trash,
     Convert,
@@ -828,6 +834,12 @@ async fn replay_before_stamp(kind: Install, change: BeforeStamp) {
     let vault = fixture.roots.vault().unwrap();
     let old = if !matches!(kind, Install::Create) {
         Some(fixture.create("inbox", 113).await)
+    } else {
+        None
+    };
+    let gate = if matches!(change, BeforeStamp::ConvertDuringImport) {
+        let neighbor = fixture.create("neighbor", 119).await;
+        Some(Arc::new(room_cases::PauseFirstPin::for_note(neighbor)))
     } else {
         None
     };
@@ -928,6 +940,45 @@ async fn replay_before_stamp(kind: Install, change: BeforeStamp) {
     }
 
     // Crash after the rename, before SQL acknowledges the installed inode.
+    let moved = fixture.root.join(destination);
+    let draft = fixture.root.join("draft.md");
+    let edited = "# Unsaved changes in an older editor window\n";
+    if let Some(gate) = gate {
+        fs::write(&moved, edited).unwrap();
+        fs::rename(&moved, &draft).unwrap();
+        fs::write(&moved, "# Already occupied\n").unwrap();
+        // All candidates have been checked before the first move. Its
+        // name sorts before draft.md, so the import is still outstanding.
+        fs::rename(fixture.root.join("neighbor.md"), fixture.root.join("a.md")).unwrap();
+        let request = local_conversion_request(&fixture, &note).await;
+        let worker = fixture.start_with_collaboration(Some(gate.clone()));
+        gate.wait().await;
+        fixture
+            .store
+            .mint_and_purge(ctx.clone(), request)
+            .await
+            .unwrap();
+        gate.release();
+        let state = ready(&mut worker.status(), |_| true).await;
+        assert!(
+            fixture
+                .store
+                .vault_observation_at(&ctx, &binding, "draft.md")
+                .await
+                .unwrap()
+                .is_none(),
+            "{state:?}"
+        );
+        assert!(
+            state.conflicts.iter().any(|issue| issue.path == "draft.md"
+                && issue.reason == ConflictReason::ClaimedPurgedIdentity),
+            "{state:?}"
+        );
+        assert_eq!(fs::read_to_string(&draft).unwrap(), edited);
+        worker.shutdown().await.unwrap();
+        fixture.runtime.shutdown().await.unwrap();
+        return;
+    }
     let convert = !matches!(change, BeforeStamp::Trash);
     let (successor, replay) = if convert {
         const ARMOR: &str = include_str!("../../../notarium-syntax/tests/fixtures/age-v1.asc");
@@ -969,9 +1020,6 @@ async fn replay_before_stamp(kind: Install, change: BeforeStamp) {
         (fixture.create("inbox", 117).await, None)
     };
     let through = fixture.store.vault_head(&ctx).await.unwrap();
-    let moved = fixture.root.join(destination);
-    let draft = fixture.root.join("draft.md");
-    let edited = "# Unsaved changes in an older editor window\n";
     if matches!(change, BeforeStamp::ConvertWithEditedCopy) {
         fs::write(&moved, edited).unwrap();
         fs::rename(&moved, &draft).unwrap();

@@ -1,4 +1,4 @@
-use std::{sync::Arc, time::Duration};
+use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
 use notarium_core::{
     DomainError,
@@ -492,6 +492,7 @@ impl CanonicalStore {
             change: VaultChange::Import {
                 note: request.input.create.note.clone(),
                 claimed: request.input.claimed_note,
+                displaced_owners: request.input.displaced_owners,
                 destination: Destination {
                     key_digest: path_digest(&request.input.path.key),
                     parent: request.input.create.parent.clone(),
@@ -657,6 +658,7 @@ enum VaultChange {
     Import {
         note: NoteId,
         claimed: Option<NoteId>,
+        displaced_owners: BTreeSet<NoteId>,
         destination: Destination,
         path: VaultPath,
         file: VaultFileStamp,
@@ -838,11 +840,14 @@ impl VaultWrite {
             VaultChange::Import {
                 note,
                 claimed,
+                displaced_owners,
                 destination,
                 path,
                 file,
             } => {
-                for note in std::iter::once(note).chain(claimed.as_ref()) {
+                // Conversion can commit between disk admission and this write,
+                // even if the displaced file no longer carries its original ID.
+                for note in std::iter::once(note).chain(claimed).chain(displaced_owners) {
                     if is_note_purge_fenced_tx(tx, &space.scope.space_id, note.as_str()).await? {
                         return Err(DomainError::ResourceNotFound.into());
                     }

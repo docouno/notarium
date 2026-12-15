@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     io,
     path::{Path, PathBuf},
     sync::Arc,
@@ -101,6 +101,7 @@ struct Candidate {
     path: VaultPath,
     stamp: FileStamp,
     carrier: NoteCarrier,
+    displaced_owners: BTreeSet<NoteId>,
     binding: Option<VaultObservation>,
     source: Option<VaultObservation>,
 }
@@ -495,13 +496,15 @@ impl Worker<'_> {
         // admission may replace the old group with the new set of claims.
         self.include_move_claims(&mut dirty.paths);
         let assets = !retrying
-            && !self.inventory_incomplete
-            && dirty.paths.iter().all(|path| {
-                path_use(path) == PathUse::Notes
-                    && !path
+            && dirty.paths.iter().all(|path| match watcher_use(path) {
+                PathUse::Notes => {
+                    !path
                         .extension()
                         .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
-                    && (path.components().count() > 1 || !self.reserved.tracks_subtree(path))
+                        && (path.components().count() > 1 || !self.reserved.tracks_subtree(path))
+                }
+                PathUse::Reserved => !self.reserved.tracks_subtree(path),
+                PathUse::Ignore => false,
             });
         let paths = self.expand(dirty.paths).await?;
         let active = !assets || !paths.is_empty() || issues != self.conflicts.len();
@@ -739,10 +742,18 @@ impl Worker<'_> {
             } else {
                 claims.include(&by_digest);
             }
-            if self
+            let Some(displaced_owners) = self
                 .filter_handoffs(&relative, &observed.stamp, &carrier, claims)
                 .await?
+            else {
+                continue;
+            };
+            if let Some(old) = binding.as_ref().or(source.as_ref())
+                && displaced_owners.iter().any(|owner| owner != &old.note)
             {
+                // A file still owned by another publication cannot supply
+                // an edit to this binding, even after its header was removed.
+                self.conflict(&relative, ConflictReason::NameCollision, None)?;
                 continue;
             }
             // A transient save can omit the ID at a reused path. Only the
@@ -784,6 +795,7 @@ impl Worker<'_> {
                 path,
                 stamp: observed.stamp,
                 carrier,
+                displaced_owners,
                 binding,
                 source,
             });
@@ -1359,7 +1371,7 @@ impl Worker<'_> {
 
     async fn prepare_import(
         &mut self,
-        candidate: Candidate,
+        mut candidate: Candidate,
         source: &str,
     ) -> Result<Option<Write>, VaultError> {
         let identity = self.identity("create", &candidate.path, &candidate.stamp, None);
@@ -1391,6 +1403,7 @@ impl Worker<'_> {
                     carrier: prepared,
                 },
                 claimed_note: candidate.carrier.asserted_id.clone(),
+                displaced_owners: std::mem::take(&mut candidate.displaced_owners),
                 path: candidate.path.clone(),
                 file: file_stamp(&candidate.stamp),
             },
