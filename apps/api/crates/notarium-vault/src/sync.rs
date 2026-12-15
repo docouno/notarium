@@ -414,6 +414,16 @@ impl<'a> Worker<'a> {
         preserved_path: Option<PathBuf>,
     ) -> Result<(), VaultError> {
         let path = path.to_string_lossy().into_owned();
+        // An inventory can also classify this path as quarantined. Keep
+        // the actionable location until publication resolves the dispute.
+        if preserved_path.is_none()
+            && self.conflicts.get(&path).is_some_and(|prior| {
+                prior.reason == ConflictReason::ChangedWhilePublishing
+                    && prior.preserved_path.is_some()
+            })
+        {
+            return Ok(());
+        }
         let issue = DiskConflict {
             path: path.clone(),
             reason,
@@ -605,6 +615,7 @@ impl<'a> Worker<'a> {
             .vault_handoffs(&self.config.context, &self.binding)
             .await?;
         self.recover_publications(&handoffs).await?;
+        self.clear_missing_copies(None)?;
         self.reserved.recover(self.vault)?;
         self.apply_handoffs(&handoffs, None).await?;
         handoffs = self

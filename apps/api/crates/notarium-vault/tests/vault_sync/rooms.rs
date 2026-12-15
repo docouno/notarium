@@ -509,6 +509,23 @@ async fn live_trash_during_publication_releases_the_name_for_its_successor() {
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn checkout_recreating_a_renamed_directory_trashes_its_missing_child() {
+    checkout_reusing_directory_name(None, true).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn checkout_replacing_a_directory_with_a_file_trashes_its_missing_child() {
+    checkout_reusing_directory_name(Some("external"), true).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn checkout_replacing_a_directory_with_a_file_preserves_the_moved_child_id() {
+    checkout_reusing_directory_name(Some("external"), false).await;
+}
+
+#[cfg(target_os = "linux")]
+async fn checkout_reusing_directory_name(replacement: Option<&str>, remove_child: bool) {
     let fixture = Fixture::open().await;
     let source = fixture.root.join("before");
     let moved = fixture.root.join("after");
@@ -525,12 +542,19 @@ async fn checkout_recreating_a_renamed_directory_trashes_its_missing_child() {
     }
     let lock = hold_git_lock(&fixture, &mut status).await;
     fs::rename(&source, &moved).unwrap();
-    fs::create_dir(&source).unwrap();
-    // Let the watcher follow the directory before deleting the child.
-    for _ in 0..2 {
-        status.changed().await.unwrap();
+    if let Some(contents) = replacement {
+        fs::write(&source, contents).unwrap();
+    } else {
+        fs::create_dir(&source).unwrap();
     }
-    fs::remove_file(moved.join("doc.md")).unwrap();
+    let target = moved.join("doc.md");
+    if remove_child {
+        // Let the watcher follow the directory before deleting the child.
+        for _ in 0..2 {
+            status.changed().await.unwrap();
+        }
+        fs::remove_file(&target).unwrap();
+    }
     for _ in 0..2 {
         status.changed().await.unwrap();
     }
@@ -542,26 +566,40 @@ async fn checkout_recreating_a_renamed_directory_trashes_its_missing_child() {
         ready(&mut status, |state| state.cursor > before.cursor),
     )
     .await
-    .expect("reusing the source directory must not hide a deleted child");
+    .unwrap_or_else(|_| {
+        panic!(
+            "the old directory's child was skipped: {:?}",
+            status.borrow()
+        )
+    });
     assert!(settled.conflicts.is_empty(), "{settled:?}");
+    if let Some(contents) = replacement {
+        assert_eq!(fs::read_to_string(&source).unwrap(), contents);
+    }
     let ctx = context(&fixture.scope);
     let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
-    assert!(
-        fixture
-            .store
-            .read_vault_note(&ctx, &note)
-            .await
-            .unwrap()
-            .is_none()
-    );
-    assert!(
-        fixture
-            .store
-            .vault_observation_for(&ctx, &binding, &note)
-            .await
-            .unwrap()
-            .is_none()
-    );
+    let current = fixture.store.read_vault_note(&ctx, &note).await.unwrap();
+    let observation = fixture
+        .store
+        .vault_observation_for(&ctx, &binding, &note)
+        .await
+        .unwrap();
+    if remove_child {
+        assert!(!target.exists());
+        assert!(current.is_none());
+        assert!(observation.is_none());
+        assert!(
+            !fixture
+                .store
+                .vault_is_purge_fenced(&ctx, &binding, &note)
+                .await
+                .unwrap()
+        );
+    } else {
+        assert_eq!(current.unwrap().folders, ["after"]);
+        assert_eq!(observation.unwrap().path.relative, "after/doc.md");
+        assert_eq!(disk_id(&target), Some(note));
+    }
     worker.shutdown().await.unwrap();
     fixture.runtime.shutdown().await.unwrap();
 }

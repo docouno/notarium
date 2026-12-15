@@ -278,17 +278,20 @@ impl Worker<'_> {
                         abilities.extend(retry);
                     }
                     // A Markdown name is still allowed to be a directory.
-                    match self.vault.entry_kind(&path) {
-                        Ok(kind @ (Some(EntryKind::Directory) | None)) => {
+                    match self.note_entry(&path) {
+                        Ok(kind @ (Some(EntryKind::Directory | EntryKind::File) | None)) => {
                             // A checkout can recreate the source folder before
                             // the watcher drains. Include its former children
-                            // even when the new directory is empty.
+                            // even if the replacement is a regular file.
                             self.include_prior_conflicts(&mut candidates, &path);
-                            if let Ok(prefix) = vault_path(&path) {
+                            if let Ok(prefix) = vault_path(&path)
+                                && (kind != Some(EntryKind::File)
+                                    || !self.known.contains_key(&prefix.key))
+                            {
                                 self.add_previous_paths(&mut candidates, Some(&prefix.key))
                                     .await?;
                             }
-                            if kind.is_some() {
+                            if kind == Some(EntryKind::Directory) {
                                 candidates.extend(self.inventory(&path)?);
                                 continue;
                             }
@@ -352,6 +355,28 @@ impl Worker<'_> {
         claims
     }
 
+    // Completed conflict copies are excluded from note import. Retire
+    // their diagnostics only when the exact copy has actually gone away.
+    pub(super) fn clear_missing_copies(
+        &mut self,
+        changed: Option<&HashSet<PathBuf>>,
+    ) -> Result<(), VaultError> {
+        let mut resolved = Vec::new();
+        for issue in self.conflicts.values() {
+            if issue.reason == ConflictReason::CiphertextConflict
+                && let Some(copy) = &issue.preserved_path
+                && changed.is_none_or(|paths| copy.ancestors().any(|parent| paths.contains(parent)))
+                && matches!(self.vault.entry_kind_exact(copy), Ok(None))
+            {
+                resolved.push(PathBuf::from(&issue.path));
+            }
+        }
+        for source in resolved {
+            self.clear_conflict(&source)?;
+        }
+        Ok(())
+    }
+
     pub(super) async fn process_dirty(
         &mut self,
         mut dirty: Dirty,
@@ -362,6 +387,7 @@ impl Worker<'_> {
         if dirty.paths.is_empty() {
             return Ok(());
         }
+        self.clear_missing_copies(Some(&dirty.paths))?;
         let mut touched = HashSet::new();
         if !self.pending.is_empty() {
             touched.extend(dirty.paths.iter().map(|path| watcher_key(path)));
@@ -761,9 +787,30 @@ impl Worker<'_> {
         Ok(carrier::inspect(text)?)
     }
 
+    // A checkout can replace a directory with a regular file. Only a
+    // no-follow observation of that file proves the old child is absent.
+    // Recovery slots and reserved materials keep their stricter semantics.
+    fn note_probe<T>(&self, path: &Path, result: io::Result<Option<T>>) -> io::Result<Option<T>> {
+        match result {
+            Err(error)
+                if error.kind() == io::ErrorKind::NotADirectory
+                    && path.ancestors().skip(1).any(|parent| {
+                        matches!(self.vault.entry_kind(parent), Ok(Some(EntryKind::File)))
+                    }) =>
+            {
+                Ok(None)
+            }
+            other => other,
+        }
+    }
+
+    fn note_entry(&self, path: &Path) -> io::Result<Option<EntryKind>> {
+        self.note_probe(path, self.vault.entry_kind(path))
+    }
+
     pub(super) fn read_disk(&mut self, relative: &Path) -> io::Result<Option<ObservedFile>> {
         self.work.path_checks += 1;
-        let result = self.vault.read(relative, MAX_NOTE_BYTES)?;
+        let result = self.note_probe(relative, self.vault.read(relative, MAX_NOTE_BYTES))?;
         if result.is_some() {
             self.work.hashed_files += 1;
         }
@@ -1287,7 +1334,7 @@ impl Worker<'_> {
             self.retry_paths.insert(path.to_owned());
             return Ok(());
         }
-        if self.blocks_ordinary_input(path) || !matches!(self.vault.entry_kind(path), Ok(None)) {
+        if self.blocks_ordinary_input(path) || !matches!(self.note_entry(path), Ok(None)) {
             return Ok(());
         }
         let identity = self.command(
@@ -1342,7 +1389,7 @@ impl Worker<'_> {
         let entry = if previous != new && old.path.key == vault_path(new)?.key {
             self.vault.entry_kind_exact(previous)
         } else {
-            self.vault.entry_kind(previous)
+            self.note_entry(previous)
         };
         Ok(matches!(entry, Ok(None)))
     }

@@ -940,12 +940,18 @@ async fn a_disputed_ciphertext_slot_stays_visible_after_the_conflict_copy() {
     reconcile_diverged_ciphertext(CopyName::DisputedStage).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn removing_a_completed_ciphertext_copy_clears_its_diagnostic() {
+    reconcile_diverged_ciphertext(CopyName::RemoveCopy).await;
+}
+
 fn stage_note(
     fixture: &Fixture,
     binding: &notarium_canonical::vault::VaultBinding,
     target: &Path,
     head: &notarium_canonical::vault::VaultNote,
     expected: Option<&notarium_vault::filesystem::FileStamp>,
+    retire: Option<(&Path, &notarium_vault::filesystem::FileStamp)>,
 ) -> (PathBuf, PathBuf, notarium_vault::filesystem::FileStamp) {
     use notarium_vault::filesystem::VaultDir;
     let vault = fixture.roots.vault().unwrap();
@@ -967,7 +973,7 @@ fn stage_note(
             "desired": { "note": note, "revision": head.note.revision,
                 "carrier_digest": head.carrier_digest, "disk_digest": staged.digest },
             "purpose": "Note", "expected": expected, "staged": staged,
-            "retire": null, "abandoned": false,
+            "retire": retire, "abandoned": false,
         }}
     });
     fs::write(&record, serde_json::to_vec(&intent).unwrap()).unwrap();
@@ -975,6 +981,7 @@ fn stage_note(
 }
 
 enum CopyName {
+    RemoveCopy,
     DisputedStage,
     Free,
     FreedOffline,
@@ -1073,7 +1080,7 @@ async fn reconcile_diverged_ciphertext(name: CopyName) {
         let target = Path::new("cipher.md");
         let vault = fixture.roots.vault().unwrap();
         let expected = vault.read(target, 8192).unwrap().unwrap().stamp;
-        let (_, slot, _) = stage_note(&fixture, &binding, target, &head, Some(&expected));
+        let (_, slot, _) = stage_note(&fixture, &binding, target, &head, Some(&expected), None);
         let latest = encrypted("Late save", OTHER_ARMOR);
         fs::write(fixture.root.join(&slot), &latest).unwrap();
         let worker = fixture.start();
@@ -1096,7 +1103,7 @@ async fn reconcile_diverged_ciphertext(name: CopyName) {
         fixture.runtime.shutdown().await.unwrap();
         return;
     }
-    if !matches!(name, CopyName::Free) {
+    if !matches!(name, CopyName::Free | CopyName::RemoveCopy) {
         fs::write(&conflict, "Someone else's file").unwrap();
         let worker = fixture.start();
         let status = ready(&mut worker.status(), |_| true).await;
@@ -1192,6 +1199,43 @@ async fn reconcile_diverged_ciphertext(name: CopyName) {
         fs::read_to_string(&main).unwrap(),
         carrier::materialize(&from_canonical, DocClass::EncryptedNote, &note).unwrap()
     );
+    if matches!(name, CopyName::RemoveCopy) {
+        supervisor.shutdown().await.unwrap();
+        fs::remove_file(&main).unwrap();
+        fs::remove_file(&conflict).unwrap();
+        let ctx = context(&fixture.scope);
+        fixture
+            .store
+            .delete_note(
+                ctx.clone(),
+                Mutation {
+                    identity: identity(&fixture.scope, 74),
+                    preconditions: Preconditions::default(),
+                    input: DeleteNote {
+                        note,
+                        disposition: DeleteDisposition::Purge,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        let worker = fixture.start();
+        let state = ready(&mut worker.status(), |_| true).await;
+        assert!(state.conflicts.is_empty(), "{state:?}");
+        let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
+        assert!(
+            fixture
+                .store
+                .vault_handoffs(&ctx, &binding)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!main.exists() && !conflict.exists());
+        worker.shutdown().await.unwrap();
+        fixture.runtime.shutdown().await.unwrap();
+        return;
+    }
     let invalid = fixture.root.join("invalid.md");
     let before = fixture
         .store

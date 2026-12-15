@@ -81,7 +81,13 @@ async fn restore_cannot_import_a_previous_generations_displaced_plaintext() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_edited_displaced_file_stays_locatable_during_conversion_replay() {
+    replay_with_displaced_plaintext(Replay::EditDisplaced).await;
+}
+
 enum Replay {
+    EditDisplaced,
     PendingNoteIntent,
     Missing,
     EditCiphertext { offline: bool },
@@ -213,6 +219,27 @@ async fn replay_with_displaced_plaintext(scenario: Replay) {
             ..
         }
     ));
+    if let Replay::EditDisplaced = scenario {
+        // A late save reached the previous inode after the exchange.
+        let saved = fixture.root.join(&slot);
+        fs::write(&saved, "# Late save\n").unwrap();
+        for _ in 0..2 {
+            let worker = fixture.start();
+            let state = ready(&mut worker.status(), |_| true).await;
+            assert!(
+                state.conflicts.iter().any(|issue| issue.path == "before.md"
+                    && issue.reason == ConflictReason::ChangedWhilePublishing
+                    && issue.preserved_path.as_ref() == Some(&slot)),
+                "{state:?}"
+            );
+            assert_eq!(fs::read_to_string(&saved).unwrap(), "# Late save\n");
+            assert_eq!(fs::read_to_string(&target).unwrap(), bytes);
+            assert!(record.exists());
+            worker.shutdown().await.unwrap();
+        }
+        fixture.runtime.shutdown().await.unwrap();
+        return;
+    }
     let moved = fixture.root.join("old.bak");
     fs::rename(fixture.root.join(&slot), &moved).unwrap();
 
@@ -726,22 +753,33 @@ async fn purging_an_unpublished_conversion_releases_the_old_path() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn trash_before_publication_stamp_releases_a_new_file_for_its_successor() {
-    replay_trashed_installation(false).await;
+    replay_before_stamp(Install::Create, false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn trash_before_publication_stamp_releases_a_replaced_file_for_its_successor() {
-    replay_trashed_installation(true).await;
+    replay_before_stamp(Install::Replace, false).await;
 }
 
-async fn replay_trashed_installation(replace: bool) {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn converting_before_the_sql_stamp_replaces_the_installed_revision() {
+    replay_before_stamp(Install::Replace, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn converting_before_the_sql_stamp_keeps_the_bound_source_of_a_move() {
+    replay_before_stamp(Install::Move, true).await;
+}
+
+async fn replay_before_stamp(kind: Install, convert: bool) {
+    use notarium_core::ports::RenameNote;
     use notarium_core::ports::{ExternalObservation, ExternalObservationResult, ObservedContent};
 
     let fixture = Fixture::open().await;
     let ctx = context(&fixture.scope);
     let target = Path::new("inbox.md");
     let vault = fixture.roots.vault().unwrap();
-    let old = if replace {
+    let old = if !matches!(kind, Install::Create) {
         Some(fixture.create("inbox", 113).await)
     } else {
         None
@@ -750,16 +788,35 @@ async fn replay_trashed_installation(replace: bool) {
     ready(&mut worker.status(), |_| true).await;
     worker.shutdown().await.unwrap();
     let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
-    let expected = vault.read(target, 8192).unwrap().map(|file| file.stamp);
-    assert_eq!(expected.is_some(), replace);
-    let note = if let Some(note) = old {
+    let previous = vault.read(target, 8192).unwrap().map(|file| file.stamp);
+    assert_eq!(previous.is_some(), old.is_some());
+    let note = if let (Install::Move, Some(note)) = (&kind, &old) {
+        fixture
+            .store
+            .rename_note(
+                ctx.clone(),
+                Mutation {
+                    identity: identity(&fixture.scope, 114),
+                    preconditions: Preconditions::default(),
+                    input: RenameNote {
+                        note: note.clone(),
+                        slug: "after".into(),
+                        plan: None,
+                        title: None,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        note.clone()
+    } else if let Some(note) = old {
         let prior = fixture
             .store
             .vault_observation_for(&ctx, &binding, &note)
             .await
             .unwrap()
             .unwrap();
-        let body = "# Updated before Trash\n";
+        let body = "# Updated before confirmation\n";
         let result = fixture
             .store
             .accept_external_observation(
@@ -789,34 +846,70 @@ async fn replay_trashed_installation(replace: bool) {
         .await
         .unwrap()
         .unwrap();
-    let (record, slot, staged) = stage_note(&fixture, &binding, target, &head, expected.as_ref());
-    let mode = PublishMode::Regular;
+    let (destination, expected, retire, mode) = match kind {
+        Install::Move => {
+            let prior = previous.as_ref().unwrap();
+            (
+                Path::new("after.md"),
+                None,
+                Some((target, prior)),
+                PublishMode::Retiring(target, prior),
+            )
+        }
+        _ => (target, previous.as_ref(), None, PublishMode::Regular),
+    };
+    let (record, slot, staged) =
+        stage_note(&fixture, &binding, destination, &head, expected, retire);
     let installed = vault
-        .publish(target, &slot, expected.as_ref(), &staged, mode)
+        .publish(destination, &slot, expected, &staged, mode)
         .unwrap();
     let Publication::Applied { displaced, .. } = installed else {
         panic!("expected installation before the simulated crash");
     };
-    assert_eq!(displaced.is_some(), replace);
+    assert_eq!(displaced.is_some(), expected.is_some());
 
     // Crash after the rename, before SQL acknowledges the installed inode.
-    // The writer retires this note and admits a new owner while the worker is down.
-    fixture
-        .store
-        .delete_note(
-            ctx.clone(),
-            Mutation {
-                identity: identity(&fixture.scope, 116),
-                preconditions: Preconditions::default(),
-                input: DeleteNote {
-                    note,
-                    disposition: DeleteDisposition::Trash,
+    let successor = if convert {
+        const ARMOR: &str = include_str!("../../../notarium-syntax/tests/fixtures/age-v1.asc");
+        let successor = NoteId::from_bytes([118; 16]);
+        let cipher = format!("---\nclass: encrypted-note\n---\n```age\n{ARMOR}```\n");
+        fixture
+            .store
+            .mint_and_purge(
+                ctx.clone(),
+                Mutation {
+                    identity: identity(&fixture.scope, 118),
+                    preconditions: Preconditions::default(),
+                    input: MintAndPurge {
+                        old_note: note,
+                        expected_revision: head.note.revision,
+                        new_note: successor.clone(),
+                        new_slug: None,
+                        encrypted_carrier: cipher,
+                    },
                 },
-            },
-        )
-        .await
-        .unwrap();
-    let successor = fixture.create("inbox", 117).await;
+            )
+            .await
+            .unwrap();
+        successor
+    } else {
+        fixture
+            .store
+            .delete_note(
+                ctx.clone(),
+                Mutation {
+                    identity: identity(&fixture.scope, 116),
+                    preconditions: Preconditions::default(),
+                    input: DeleteNote {
+                        note,
+                        disposition: DeleteDisposition::Trash,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        fixture.create("inbox", 117).await
+    };
     let through = fixture.store.vault_head(&ctx).await.unwrap();
     let worker = fixture.start();
     let mut status = worker.status();
@@ -835,6 +928,30 @@ async fn replay_trashed_installation(replace: bool) {
     assert_eq!(current.note, successor);
     let published = vault.read(target, 8192).unwrap().unwrap();
     assert_eq!(current.file.digest, published.stamp.digest);
+    if convert {
+        assert!(
+            fixture
+                .store
+                .vault_handoffs(&ctx, &binding)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let head = fixture
+            .store
+            .read_vault_note(&ctx, &successor)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(head.class, DocClass::EncryptedNote);
+        assert_eq!(
+            published.bytes,
+            carrier::materialize(&head.carrier, head.class, &successor)
+                .unwrap()
+                .as_bytes()
+        );
+        assert!(!fixture.root.join("after.md").exists());
+    }
     assert!(!record.exists() && !fixture.root.join(&slot).exists());
     assert!(vault.recovered_capture(&slot).unwrap().is_none());
     worker.shutdown().await.unwrap();
