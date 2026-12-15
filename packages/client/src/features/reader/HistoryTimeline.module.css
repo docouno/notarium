@@ -1,0 +1,123 @@
+.emptyWrap {
+  padding: var(--space-12) var(--space-4);
+}
+
+.timeline {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8);
+  margin-inline: calc(-1 * var(--space-8));
+}
+
+.countRow {
+  padding-inline: var(--space-8);
+}
+
+.items {
+  margin-inline: var(--space-4);
+}
+
+.item {
+  grid-template-columns: minmax(0, 1fr) auto;
+  font-weight: normal;
+  line-height: var(--text-size-body-s-lh);
+}
+
+.item:is(:hover, :active, [aria-pressed='true']) :is(.who, .when, .noChange) {
+  color: var(--neutral-hover-fg);
+}
+
+.version {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-8);
+  min-inline-size: 0;
+}
+
+.versionTag {
+  color: var(--fg-primary);
+  font-size: var(--text-size-body-xs);
+  line-height: var(--text-size-body-xs-lh);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  flex: none;
+}
+
+.kind {
+  font-size: var(--text-size-caption-m);
+  line-height: var(--text-size-caption-m-lh);
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  color: var(--fg-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.kind[data-kind='write'] {
+  color: var(--accent-soft-fg);
+}
+
+.kind[data-kind='restore'] {
+  color: var(--status-info-soft-fg);
+}
+
+.kind[data-kind='delete'] {
+  color: var(--status-danger-soft-fg);
+}
+
+.kind[data-kind='external'] {
+  color: var(--status-warning-soft-fg);
+}
+
+.who {
+  display: flex;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 0 var(--space-8);
+  color: var(--fg-muted);
+  font-size: var(--text-size-caption-l);
+  line-height: var(--text-size-caption-l-lh);
+  text-align: end;
+  max-inline-size: 90px;
+  overflow-wrap: anywhere;
+}
+
+.who > bdi {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.when {
+  color: var(--fg-subtle);
+  font-size: var(--text-size-caption-m);
+  line-height: var(--text-size-caption-m-lh);
+}
+
+.stats {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-4);
+  font-family: var(--font-family-mono);
+  font-size: var(--text-size-caption-m);
+  line-height: var(--text-size-caption-m-lh);
+  font-variant-numeric: tabular-nums;
+}
+
+.added {
+  color: var(--status-success-soft-fg);
+}
+
+.removed {
+  color: var(--status-danger-soft-fg);
+}
+
+.noChange {
+  color: var(--fg-subtle);
+  text-align: end;
+  font-family: var(--font-family-mono);
+  font-size: var(--text-size-caption-m);
+}

@@ -1,0 +1,22 @@
+.highlight {
+  padding: 0 2px;
+  border-radius: var(--radius-xs);
+  background: var(--accent-soft-bg);
+  color: var(--accent-soft-fg);
+}
+
+.resultMeta {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-8);
+}
+
+.resultMeta > span {
+  flex: none;
+}
+
+.resultMeta > bdi {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

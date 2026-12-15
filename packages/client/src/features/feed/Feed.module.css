@@ -1,0 +1,370 @@
+.page {
+  inline-size: 100%;
+  max-inline-size: 980px;
+  margin-inline: auto;
+  padding: var(--space-24) var(--space-24) var(--space-64);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-16);
+  container-type: inline-size;
+}
+
+.compactPopoverBody {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-12);
+}
+
+.compactRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-12);
+}
+
+.sectionTitle {
+  font-size: var(--text-size-caption-l);
+  font-weight: 600;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--fg-muted);
+  margin: var(--space-12) 0 var(--space-4);
+}
+
+/* ── Grid view (1 / 3 / 5 columns + mobile single-column fallback) ── */
+.gridGroup {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8);
+}
+
+.grid {
+  display: grid;
+  gap: var(--space-12);
+}
+
+.gridCols1 {
+  grid-template-columns: 1fr;
+  align-items: start;
+}
+
+.gridCols3 {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-auto-flow: row dense;
+  grid-auto-rows: calc(100cqw / 3 * 0.78);
+}
+
+.gridCols5 {
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  align-items: start;
+}
+
+.gridMobile {
+  grid-template-columns: 1fr;
+  align-items: start;
+}
+
+@container (max-width: 680px) {
+  .gridCols3,
+  .gridCols5 {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .gridCols3 {
+    grid-auto-rows: calc(100cqw / 2 * 0.72);
+  }
+}
+
+@container (max-width: 400px) {
+  .gridCols3,
+  .gridCols5 {
+    grid-template-columns: 1fr;
+  }
+
+  .gridCols3 {
+    grid-auto-flow: row;
+    grid-auto-rows: auto;
+    align-items: start;
+  }
+}
+
+.cardLink {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8);
+  min-inline-size: 0;
+  text-decoration: none;
+  overflow: hidden;
+}
+
+.gridCols3 .cardLink {
+  block-size: 100%;
+}
+
+.gridCols3 .cardWithCover {
+  grid-row: span 2;
+}
+
+@container (max-width: 400px) {
+  .gridCols3 .cardLink {
+    block-size: auto;
+  }
+
+  .gridCols3 .cardWithCover {
+    grid-row: auto;
+  }
+}
+
+.cardCover {
+  inline-size: calc(100% + 2 * var(--surface-m-padding));
+  margin: calc(-1 * var(--surface-m-padding)) calc(-1 * var(--surface-m-padding)) 0;
+  flex: none;
+  border-block-end: 1px solid var(--border-subtle);
+}
+
+.gridCols1 .cardCover {
+  block-size: 200px;
+}
+
+.gridCols3 .cardCover {
+  aspect-ratio: 16 / 8;
+}
+
+.gridMobile .cardCover {
+  aspect-ratio: 16 / 9;
+}
+
+.cardBody {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  min-inline-size: 0;
+  min-block-size: 0;
+}
+
+.cardTitle {
+  color: var(--fg-primary);
+  font-size: var(--text-size-body-m);
+  font-weight: 600;
+  line-height: var(--text-size-body-m-lh);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.cardSnippet {
+  color: var(--fg-muted);
+  font-size: var(--text-size-body-s);
+  line-height: var(--text-size-body-s-lh);
+  display: -webkit-box;
+  -webkit-line-clamp: var(--feed-lines, 6);
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  transition: color 120ms ease;
+}
+
+.cardMetaRow {
+  margin-block-start: auto;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-4);
+  padding-block-start: var(--space-4);
+}
+
+.dateChip {
+  font-size: var(--text-size-caption-m);
+  line-height: var(--text-size-caption-m-lh);
+  color: var(--fg-muted);
+  font-variant-numeric: tabular-nums;
+  padding: 1px var(--space-8);
+  border-radius: var(--radius-full);
+  background: var(--bg-surface-subtle);
+  white-space: nowrap;
+}
+
+/* Poster tiles (5-column small density) */
+.gridCols5 .cardLink {
+  position: relative;
+  aspect-ratio: 1 / 1;
+  padding: var(--space-8);
+  gap: var(--space-8);
+}
+
+.gridCols5 .cardCover {
+  position: absolute;
+  inset: 0;
+  inline-size: 100%;
+  block-size: 100%;
+  margin: 0;
+  border-block-end: 0;
+  opacity: 0.78;
+}
+
+.gridCols5 .cardBody {
+  position: relative;
+  z-index: 1;
+  margin-block-end: auto;
+}
+
+.gridCols5 .cardTitle {
+  font-size: var(--text-size-body-s);
+  line-height: 1.3;
+  -webkit-line-clamp: 3;
+  inline-size: fit-content;
+  max-inline-size: 100%;
+  padding: var(--space-4) var(--space-8);
+  border-radius: var(--radius-xs);
+  background: color-mix(in srgb, var(--bg-canvas) 90%, transparent);
+}
+
+.gridCols5 .cardSnippet,
+.gridCols5 .cardMetaChip {
+  display: none;
+}
+
+.gridCols5 .cardMetaRow {
+  position: relative;
+  z-index: 1;
+  justify-content: flex-end;
+  padding-block-start: 0;
+}
+
+/* ── Timeline view (List layout with vertical spine) ── */
+.timeline {
+  --tl-gutter: 148px;
+  display: flex;
+  flex-direction: column;
+}
+
+.timelineGroup {
+  display: flex;
+  flex-direction: column;
+}
+
+.timelineGroupHeading {
+  margin: var(--space-24) 0 var(--space-12);
+}
+
+.timelineGroup:first-child .timelineGroupHeading {
+  margin-block-start: var(--space-4);
+}
+
+.timelineGroupLabel {
+  margin: 0;
+  display: block;
+  inline-size: calc(var(--tl-gutter) * 2);
+  max-inline-size: 100%;
+  text-align: center;
+  font-size: var(--text-size-body-s);
+  font-weight: 600;
+  color: var(--fg-primary);
+}
+
+.timelineRow {
+  display: grid;
+  grid-template-columns: var(--tl-gutter) minmax(0, 1fr);
+  text-decoration: none;
+  color: var(--fg-secondary);
+}
+
+.timelineRow:focus-visible {
+  outline: 2px solid var(--focus-ring-color);
+  outline-offset: 2px;
+  border-radius: var(--surface-s-radius);
+}
+
+.timelineGutter {
+  padding: var(--space-8) var(--space-16) var(--space-16) 0;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: var(--space-12);
+  text-align: end;
+}
+
+.timelineDate {
+  font-size: var(--text-size-caption-l);
+  line-height: var(--text-size-body-m-lh);
+  color: var(--fg-muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  margin-inline-end: calc(-1 * var(--space-16));
+  padding: var(--space-4) var(--space-12) 0 var(--space-8);
+  transition: color 120ms ease;
+}
+
+.timelineThumb {
+  inline-size: 100%;
+  max-inline-size: 132px;
+  aspect-ratio: 16 / 10;
+  border-radius: var(--surface-s-radius);
+  border: 1px solid var(--border-subtle);
+}
+
+.timelineSmall .timelineThumb {
+  display: none;
+}
+
+.timelineMain {
+  min-inline-size: 0;
+  padding: var(--space-8) 0 var(--space-16) var(--space-16);
+  border-inline-start: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8);
+}
+
+.timelineHead {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-12);
+  flex-wrap: wrap;
+}
+
+.timelineTitle {
+  color: var(--fg-secondary);
+  font-size: var(--text-size-body-m);
+  font-weight: 600;
+  line-height: var(--text-size-body-m-lh);
+  margin-inline-start: calc(-1 * var(--space-16));
+  padding: var(--space-4) var(--space-8) 0 var(--space-16);
+  transition: color 120ms ease;
+}
+
+.timelineBadges {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-4);
+  padding-block-start: var(--space-4);
+}
+
+.timelineRowWithRule .timelineDate,
+.timelineRowWithRule .timelineTitle {
+  box-shadow: inset 0 1px 0 var(--border-subtle);
+}
+
+.timelineRow:hover .timelineTitle,
+.timelineRow:hover .timelineDate {
+  color: var(--fg-primary);
+}
+
+.timelineRow:hover .cardSnippet {
+  color: var(--fg-secondary);
+}
+
+.emptyWrap {
+  padding-block: var(--space-32);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .timelineTitle,
+  .timelineDate,
+  .cardSnippet {
+    transition: none;
+  }
+}

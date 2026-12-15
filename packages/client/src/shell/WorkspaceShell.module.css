@@ -1,0 +1,32 @@
+.shell {
+  block-size: 100dvh;
+}
+
+.headerBreadcrumbSlot {
+  flex: 1 1 0;
+  min-inline-size: 0;
+}
+
+.headerActions {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-8);
+  flex-shrink: 0;
+}
+
+.editorHeaderActions {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-8);
+  flex-shrink: 0;
+}
+
+.favoriteActive {
+  color: var(--status-warning-signal);
+}
+
+@media (max-width: 640px) {
+  .editorHeaderActions {
+    gap: var(--space-4);
+  }
+}

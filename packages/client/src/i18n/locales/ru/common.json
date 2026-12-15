@@ -1,0 +1,44 @@
+{
+  "actions": {
+    "cancel": "Отмена",
+    "save": "Сохранить",
+    "discard": "Сбросить",
+    "remove": "Удалить",
+    "edit": "Изменить",
+    "configure": "Настроить",
+    "open": "Открыть",
+    "copy": "Копировать",
+    "close": "Закрыть",
+    "new": "Создать",
+    "clear": "Очистить",
+    "resetAll": "Сбросить все"
+  },
+  "fields": {
+    "optional": "Необязательно",
+    "auto": "Авто"
+  },
+  "status": {
+    "never": "Никогда",
+    "noExpiry": "Бессрочно",
+    "enabled": "Включено",
+    "configured": "Настроено",
+    "notSet": "Не задано",
+    "admin": "Админ"
+  },
+  "roles": {
+    "owner": "Владелец",
+    "ownerYou": "Владелец (вы)",
+    "editor": "Редактор",
+    "reader": "Читатель"
+  },
+  "time": {
+    "justNow": "только что",
+    "yesterday": "вчера",
+    "utcSuffix": "UTC"
+  },
+  "units": {
+    "bytes": "{{value}} Б",
+    "kilobytes": "{{value}} КБ",
+    "megabytes": "{{value}} МБ"
+  }
+}
