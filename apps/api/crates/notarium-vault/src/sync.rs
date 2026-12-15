@@ -269,6 +269,7 @@ struct Worker<'a> {
     prior_displacements: HashSet<crate::filesystem::FileIdentity>,
     conflicts: HashMap<String, DiskConflict>,
     deferred: HashSet<NoteId>,
+    waiting_for_path: HashMap<PathBuf, NoteId>,
     deferred_disk: HashMap<NoteId, PathBuf>,
     pending_moves: HashMap<NoteId, PendingMove>,
     conversion_paths: HashSet<NoteId>,
@@ -357,6 +358,7 @@ impl<'a> Worker<'a> {
             conflicts,
             // Startup always seeds canonical heads and rechecks live room pins.
             deferred: HashSet::new(),
+            waiting_for_path: HashMap::new(),
             deferred_disk: HashMap::new(),
             pending_moves,
             conversion_paths: HashSet::new(),
@@ -415,6 +417,11 @@ impl<'a> Worker<'a> {
     }
 
     fn clear_conflict(&mut self, path: &Path) -> Result<(), VaultError> {
+        // The feed may already have acknowledged the next owner while
+        // the old one was still retiring. Re-read its current placement.
+        if let Some(note) = self.waiting_for_path.remove(path) {
+            self.deferred.insert(note);
+        }
         if self
             .conflicts
             .remove(path.to_string_lossy().as_ref())

@@ -319,11 +319,8 @@ async fn interrupted_withdrawal_retries_when_the_directory_becomes_writable() {
     folder_lifecycle(true, false).await;
 }
 
-async fn folder_lifecycle(blocked: bool, restart: bool) {
-    let fixture = Fixture::open().await;
-    let ctx = context(&fixture.scope);
-    let epoch = LeaseEpoch::new(1).unwrap();
-    let (project, revision) = create_project(&fixture).await;
+async fn project_with_materials(fixture: &Fixture) -> (FolderId, RevisionId, NoteId, NoteId) {
+    let (project, revision) = create_project(fixture).await;
     let note = NoteId::from_bytes([63; 16]);
     let ability = NoteId::from_bytes([64; 16]);
     for (tag, id, parent, suffix, class, source) in [
@@ -375,6 +372,98 @@ async fn folder_lifecycle(blocked: bool, restart: bool) {
             .await
             .unwrap();
     }
+    (project, revision, note, ability)
+}
+
+#[cfg(target_os = "linux")]
+fn block_withdrawal(parent: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+
+    fs::set_permissions(parent, fs::Permissions::from_mode(0o555)).unwrap();
+    let probe = parent.join(".permission-probe");
+    if fs::write(&probe, b"probe").is_ok() {
+        fs::remove_file(probe).unwrap();
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).unwrap();
+        return false;
+    }
+    true
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reversing_a_project_rename_retries_a_child_after_blocked_withdrawal() {
+    use notarium_core::ports::RenameProject;
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::open().await;
+    let (project, _, note, ability) = project_with_materials(&fixture).await;
+    let worker = start_with_skill(&fixture, &ability);
+    let mut status = worker.status();
+    let relative = "project/child/audit.md";
+    let document = fixture.root.join(relative);
+    let projection = fixture.root.join("project/.abilities/audit.md");
+    let filed = fixture.root.join("filed/child/audit.md");
+    ready(&mut status, |_| document.exists() && projection.exists()).await;
+    let parent = document.parent().unwrap();
+    if !block_withdrawal(parent) {
+        worker.shutdown().await.unwrap();
+        fixture.runtime.shutdown().await.unwrap();
+        return;
+    }
+
+    for (tag, name) in [(72, "filed"), (73, "project")] {
+        let renamed = fixture
+            .store
+            .rename_project(
+                human_context(&fixture.scope, true),
+                Mutation {
+                    identity: identity(&fixture.scope, tag),
+                    preconditions: Preconditions::default(),
+                    input: RenameProject {
+                        folder: project.clone(),
+                        name: name.into(),
+                        display_name: None,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        let observed = ready(&mut status, |state| state.cursor >= renamed.receipt.seq()).await;
+        if name == "filed" {
+            assert_eq!(disk_id(&filed).as_ref(), Some(&note));
+            let blocked = observed.conflicts.iter().any(|issue| {
+                issue.path == relative && issue.reason == notarium_vault::ConflictReason::UnsafePath
+            });
+            assert!(blocked, "{observed:?}");
+        }
+    }
+    assert_eq!(fs::read_to_string(projection).unwrap(), SKILL);
+    fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).unwrap();
+    // Let an independent import prove the worker processed the permission change.
+    let marker = fixture.root.join("marker.md");
+    fs::write(&marker, "# Marker\n").unwrap();
+    let settled = ready(&mut status, |_| disk_id(&marker).is_some()).await;
+    assert_eq!(disk_id(&document).as_ref(), Some(&note), "{settled:?}");
+    assert!(!filed.exists(), "{settled:?}");
+    assert!(settled.conflicts.is_empty(), "{settled:?}");
+    let ctx = context(&fixture.scope);
+    let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
+    let observed = fixture
+        .store
+        .vault_observation_for(&ctx, &binding, &note)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(observed.path.relative, relative);
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+async fn folder_lifecycle(blocked: bool, restart: bool) {
+    let fixture = Fixture::open().await;
+    let ctx = context(&fixture.scope);
+    let epoch = LeaseEpoch::new(1).unwrap();
+    let (project, revision, note, ability) = project_with_materials(&fixture).await;
     let child = fixture
         .store
         .read_vault_note(&ctx, &note)
@@ -388,18 +477,10 @@ async fn folder_lifecycle(blocked: bool, restart: bool) {
     let mut status = worker.status();
     ready(&mut status, |_| document.exists() && projection.exists()).await;
     #[cfg(target_os = "linux")]
-    if blocked {
-        use std::os::unix::fs::PermissionsExt;
-        let parent = document.parent().unwrap();
-        fs::set_permissions(parent, fs::Permissions::from_mode(0o555)).unwrap();
-        let probe = parent.join(".permission-probe");
-        if fs::write(&probe, b"probe").is_ok() {
-            fs::remove_file(probe).unwrap();
-            fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).unwrap();
-            worker.shutdown().await.unwrap();
-            fixture.runtime.shutdown().await.unwrap();
-            return;
-        }
+    if blocked && !block_withdrawal(document.parent().unwrap()) {
+        worker.shutdown().await.unwrap();
+        fixture.runtime.shutdown().await.unwrap();
+        return;
     }
     let (trashed, through) = fixture
         .store

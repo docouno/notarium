@@ -426,6 +426,15 @@ async fn copy_and_move_use_disk_identity_and_offline_purge_never_remints() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cold_case_only_folder_rename_keeps_the_folder_and_note_ids() {
+    offline_folder_rename("note.md").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cold_folder_spelling_change_survives_a_simultaneous_file_rename() {
+    offline_folder_rename("new.md").await;
+}
+
+async fn offline_folder_rename(filename: &str) {
     let fixture = Fixture::open().await;
     let old_folder = fixture.root.join("Folder");
     fs::create_dir(&old_folder).unwrap();
@@ -449,6 +458,9 @@ async fn cold_case_only_folder_rename_keeps_the_folder_and_note_ids() {
     let new_folder = fixture.root.join("folder");
     fs::rename(old_folder, &hop).unwrap();
     fs::rename(hop, &new_folder).unwrap();
+    if filename != "note.md" {
+        fs::rename(new_folder.join("note.md"), new_folder.join(filename)).unwrap();
+    }
     let worker = fixture.start();
     let mut status = worker.status();
     ready(&mut status, |state| state.cursor > cutoff).await;
@@ -460,7 +472,7 @@ async fn cold_case_only_folder_rename_keeps_the_folder_and_note_ids() {
         .unwrap();
     assert_eq!(after.parent, before.parent);
     assert_eq!(after.folders, ["folder"]);
-    assert_eq!(disk_id(&new_folder.join("note.md")), Some(id));
+    assert_eq!(disk_id(&new_folder.join(filename)), Some(id));
     worker.shutdown().await.unwrap();
     fixture.runtime.shutdown().await.unwrap();
 }

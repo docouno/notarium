@@ -349,6 +349,92 @@ async fn unpatchable_imports_do_not_create_bindings_or_block_other_notes() {
 
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn releasing_a_pending_withdrawal_publishes_the_new_owner_of_the_same_path() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::open().await;
+    let ctx = context(&fixture.scope);
+    let directory = fixture.root.join("inbox");
+    let relative = "inbox/a.md";
+    let target = fixture.root.join(relative);
+    fs::create_dir(&directory).unwrap();
+    fs::write(&target, "# Original\n").unwrap();
+    let worker = fixture.start();
+    let mut status = worker.status();
+    ready(&mut status, |_| disk_id(&target).is_some()).await;
+    let original = disk_id(&target).unwrap();
+    let current = fixture
+        .store
+        .read_vault_note(&ctx, &original)
+        .await
+        .unwrap()
+        .unwrap();
+
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o555)).unwrap();
+    let probe = directory.join(".permission-probe");
+    if fs::write(&probe, b"probe").is_ok() {
+        fs::remove_file(probe).unwrap();
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+        worker.shutdown().await.unwrap();
+        fixture.runtime.shutdown().await.unwrap();
+        return;
+    }
+    let trashed = fixture
+        .store
+        .delete_note(
+            ctx.clone(),
+            Mutation {
+                identity: identity(&fixture.scope, 41),
+                preconditions: Preconditions::default(),
+                input: DeleteNote {
+                    note: original.clone(),
+                    disposition: DeleteDisposition::Trash,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let blocked = ready(&mut status, |state| state.cursor >= trashed.receipt.seq()).await;
+    assert!(conflict_at(&blocked, relative, ConflictReason::UnsafePath));
+
+    let replacement = NoteId::from_bytes([42; 16]);
+    let created = fixture
+        .store
+        .create_note(
+            ctx,
+            Mutation {
+                identity: identity(&fixture.scope, 42),
+                preconditions: Preconditions::default(),
+                input: CreateNote {
+                    folder_page: false,
+                    note: replacement.clone(),
+                    parent: Some(current.parent),
+                    slug: current.slug,
+                    class: DocClass::UserDoc,
+                    carrier: "# Replacement\n".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    ready(&mut status, |state| state.cursor >= created.receipt.seq()).await;
+    assert_eq!(disk_id(&target), Some(original));
+
+    // The marker proves the watcher processed the permission change even
+    // if it forgot the new owner when it retired the previous publication.
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+    let marker = fixture.root.join("marker.md");
+    fs::write(&marker, "# Marker\n").unwrap();
+    let settled = ready(&mut status, |_| disk_id(&marker).is_some()).await;
+    assert_eq!(disk_id(&target), Some(replacement.clone()), "{settled:?}");
+    assert!(settled.conflicts.is_empty(), "{settled:?}");
+    assert_binding(&fixture, &replacement, relative).await;
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn freeing_a_case_alias_retries_a_blocked_note() {
     let fixture = Fixture::open().await;
     let note = fixture.create("busy", 40).await;

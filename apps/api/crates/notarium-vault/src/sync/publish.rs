@@ -114,6 +114,7 @@ impl Worker<'_> {
         }
         self.release_former_targets(id, Some(&target))?;
         if self.blocks_publication(&target, id) {
+            self.waiting_for_path.insert(target, id.clone());
             return Ok(());
         }
         let Ok(bytes) = carrier::materialize(&current.carrier, current.class, id) else {

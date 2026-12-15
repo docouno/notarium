@@ -931,7 +931,9 @@ impl Worker<'_> {
                 .insert(old.note, old.path.relative.into());
             return Ok(());
         }
-        if path.key == old.path.key {
+        // The same parent can change spelling even when the file itself
+        // gets a different slug in this watcher window.
+        if Path::new(&path.key).parent() == Path::new(&old.path.key).parent() {
             match self
                 .reconcile_folder_spelling(Path::new(&old.path.relative), &relative)
                 .await
