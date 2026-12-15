@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use notarium_canonical::{CloseCollabSession, OpenCollabSession};
 use notarium_core::ports::{
     FilenamePin, InterceptedMutation, InterceptionResult, LiveCollabInterceptor, PortFuture,
-    RollbackReservation,
+    RenameNote, RollbackReservation,
 };
 
 use super::*;
@@ -119,6 +119,19 @@ async fn pinned_move(remove_header: bool) {
         assert_eq!(disk_id(&target), None);
     }
     let cursor = assert_unblocked(&fixture, &mut status, &note).await;
+    if remove_header {
+        // A fresh inventory can recover ownership from SQL, but only the
+        // earlier watcher pair ties this headerless file to that owner.
+        let directories = status.borrow().work.enumerated_directories;
+        worker.reconcile().await.unwrap();
+        let held = ready(&mut status, |state| {
+            state.work.enumerated_directories > directories
+        })
+        .await;
+        assert_eq!(held.cursor, cursor);
+        assert!(held.conflicts.is_empty(), "{held:?}");
+        assert_eq!(disk_id(&target), None);
+    }
     room.held.store(false, Ordering::Release);
     let settled = ready(&mut status, |state| state.cursor > cursor).await;
     assert!(settled.conflicts.is_empty(), "{settled:?}");
@@ -135,19 +148,11 @@ async fn pinned_move(remove_header: bool) {
     fixture.runtime.shutdown().await.unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn active_session_defers_only_its_missing_file_even_without_an_interceptor() {
-    let fixture = Fixture::open().await;
-    let note = fixture.create("source", 101).await;
-    let source = fixture.root.join("source.md");
-    let worker = fixture.start();
-    ready(&mut worker.status(), |_| source.exists()).await;
-    worker.shutdown().await.unwrap();
-
+async fn open_session(fixture: &Fixture, note: &NoteId) -> CloseCollabSession {
     let ctx = context(&fixture.scope);
     let current = fixture
         .store
-        .read_vault_note(&ctx, &note)
+        .read_vault_note(&ctx, note)
         .await
         .unwrap()
         .unwrap();
@@ -168,26 +173,37 @@ async fn active_session_defers_only_its_missing_file_even_without_an_interceptor
         )
         .await
         .unwrap();
+    CloseCollabSession {
+        scope: fixture.scope.clone(),
+        note: note.clone(),
+        owner_id: room.owner_id,
+        expected_lease: room.lease_epoch,
+        expected_lineage: room.lineage_epoch,
+        final_yrs_snapshot: None,
+        compacted_through_update_seq: None,
+        carrier_settlement: None,
+        unchanged_carrier_digest: None,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn active_session_defers_only_its_missing_file_even_without_an_interceptor() {
+    let fixture = Fixture::open().await;
+    let note = fixture.create("source", 101).await;
+    let source = fixture.root.join("source.md");
+    let worker = fixture.start();
+    ready(&mut worker.status(), |_| source.exists()).await;
+    worker.shutdown().await.unwrap();
+
+    let ctx = context(&fixture.scope);
+    let close = open_session(&fixture, &note).await;
     fs::remove_file(&source).unwrap();
     let worker = fixture.start();
     let mut status = worker.status();
     let cursor = assert_unblocked(&fixture, &mut status, &note).await;
     fixture
         .store
-        .close_collab_session(
-            &ctx.budget,
-            CloseCollabSession {
-                scope: fixture.scope.clone(),
-                note: note.clone(),
-                owner_id: room.owner_id,
-                expected_lease: room.lease_epoch,
-                expected_lineage: room.lineage_epoch,
-                final_yrs_snapshot: None,
-                compacted_through_update_seq: None,
-                carrier_settlement: None,
-                unchanged_carrier_digest: None,
-            },
-        )
+        .close_collab_session(&ctx.budget, close)
         .await
         .unwrap();
     ready(&mut status, |state| state.cursor > cursor).await;
@@ -200,6 +216,59 @@ async fn active_session_defers_only_its_missing_file_even_without_an_interceptor
             .is_none()
     );
     assert!(!source.exists());
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn active_session_pins_the_published_name_across_restart_without_an_interceptor() {
+    let fixture = Fixture::open().await;
+    let note = fixture.create("source", 101).await;
+    let source = fixture.root.join("source.md");
+    let target = fixture.root.join("target.md");
+    let worker = fixture.start();
+    let mut status = worker.status();
+    ready(&mut status, |_| disk_id(&source) == Some(note.clone())).await;
+
+    let ctx = context(&fixture.scope);
+    let close = open_session(&fixture, &note).await;
+    let renamed = fixture
+        .store
+        .rename_note(
+            ctx.clone(),
+            Mutation {
+                identity: identity(&fixture.scope, 103),
+                preconditions: Preconditions::default(),
+                input: RenameNote {
+                    note: note.clone(),
+                    slug: "target".into(),
+                    title: None,
+                    plan: None,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    ready(&mut status, |state| state.cursor >= renamed.receipt.seq()).await;
+    assert_eq!(disk_id(&source), Some(note.clone()));
+    assert!(!target.exists());
+    worker.shutdown().await.unwrap();
+
+    let worker = fixture.start();
+    let mut status = worker.status();
+    assert_unblocked(&fixture, &mut status, &note).await;
+    assert_eq!(disk_id(&source), Some(note.clone()));
+    assert!(!target.exists());
+    fixture
+        .store
+        .close_collab_session(&ctx.budget, close)
+        .await
+        .unwrap();
+    let released = ready(&mut status, |_| {
+        disk_id(&target) == Some(note.clone()) && !source.exists()
+    })
+    .await;
+    assert!(released.conflicts.is_empty(), "{released:?}");
     worker.shutdown().await.unwrap();
     fixture.runtime.shutdown().await.unwrap();
 }

@@ -120,6 +120,7 @@ pub struct VaultWork {
     pub path_checks: u64,
     pub hashed_files: u64,
     pub parsed_carriers: u64,
+    pub folder_attempts: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -269,6 +270,7 @@ struct Worker<'a> {
     deferred: HashSet<NoteId>,
     deferred_disk: HashMap<NoteId, (PathBuf, Option<PathBuf>)>,
     conversion_paths: HashSet<NoteId>,
+    attempted_handoffs: HashMap<NoteId, SpaceSeq>,
     work: VaultWork,
     inventory_incomplete: bool,
 }
@@ -348,6 +350,7 @@ impl<'a> Worker<'a> {
             deferred: HashSet::new(),
             deferred_disk: HashMap::new(),
             conversion_paths: HashSet::new(),
+            attempted_handoffs: HashMap::new(),
             work: VaultWork::default(),
             inventory_incomplete: false,
         })
@@ -483,7 +486,17 @@ impl<'a> Worker<'a> {
         let restore_coverage =
             self.inventory_incomplete && (reconcile || dirty.rescan || retry_blocked_subtree);
         let restored = self.watcher.restore_native(restore_coverage)?;
-        let needs_seed = reconcile || dirty.rescan || retry_blocked_subtree || restored;
+        // An unbound file from an old history may have blocked the very
+        // first publication. No SQL observation exists to tell us its owner.
+        let revisit_quarantine = !dirty.paths.is_empty()
+            && self.conflicts.values().any(|issue| {
+                issue.reason == ConflictReason::ClaimedPurgedIdentity
+                    && Path::new(&issue.path)
+                        .ancestors()
+                        .any(|p| dirty.paths.contains(p))
+            });
+        let needs_seed =
+            reconcile || dirty.rescan || retry_blocked_subtree || restored || revisit_quarantine;
         let handoffs = self
             .store
             .vault_handoffs(&self.config.context, &self.binding)
@@ -494,9 +507,12 @@ impl<'a> Worker<'a> {
             *dirty = Dirty::default();
             self.reconcile_all(handoffs).await?
         } else {
-            let had_conversion = handoffs.iter().any(|handoff| handoff.new_note.is_some());
-            self.apply_handoffs(&handoffs).await?;
-            let handoffs = if had_conversion {
+            let changed = !handoffs.is_empty()
+                && self.store.vault_head(&self.config.context).await? != self.binding.cursor;
+            let converted = self
+                .apply_handoffs(&handoffs, (!changed).then_some(dirty))
+                .await?;
+            let handoffs = if converted {
                 self.store
                     .vault_handoffs(&self.config.context, &self.binding)
                     .await?
@@ -517,14 +533,12 @@ impl<'a> Worker<'a> {
 
     async fn reconcile_all(&mut self, mut handoffs: Vec<VaultHandoff>) -> Result<bool, VaultError> {
         // A lost writer reply may have moved or removed a binding in SQL.
-        // Rebuild path ownership and pending room work from the new cut.
         self.known.clear();
-        self.deferred_disk.clear();
         let loss = self.watcher.loss();
         // A polling backend can miss brief namespace transitions between samples.
         self.inventory_incomplete = self.watcher.is_polling();
-        // Events received before the inventory are covered by the inventory.
-        let _before_inventory = self.watcher.take();
+        // The inventory covers paths but cannot reconstruct a paired rename.
+        let mut renames = self.watcher.take().renames;
         self.recover_captures(None)?;
         self.recover_preparations(&handoffs).await?;
         handoffs = self
@@ -533,7 +547,7 @@ impl<'a> Worker<'a> {
             .await?;
         self.recover_publications(&handoffs).await?;
         self.reserved.recover(self.vault)?;
-        self.apply_handoffs(&handoffs).await?;
+        self.apply_handoffs(&handoffs, None).await?;
         handoffs = self
             .store
             .vault_handoffs(&self.config.context, &self.binding)
@@ -545,10 +559,12 @@ impl<'a> Worker<'a> {
             return Ok(false);
         }
         paths.extend(self.expand(unsettled.paths).await?);
+        renames.extend(unsettled.renames);
+        self.restore_room_renames(&mut renames);
         // A fresh inventory reconstructs the claimants from the disk and
         // the original bindings, which stay intact until a move commits.
         self.unresolved_moves.clear();
-        self.reconcile_disk(paths, unsettled.renames, &handoffs, false)
+        self.reconcile_disk(paths, renames, &handoffs, false)
             .await?;
         if self.watcher.loss() != loss || self.git_busy() {
             return Ok(false);
@@ -562,6 +578,7 @@ impl<'a> Worker<'a> {
         }
         self.include_move_claims(&mut tail.paths);
         self.add_previous_paths(&mut tail.paths, None).await?;
+        self.restore_room_renames(&mut tail.renames);
         let tail_paths = self.expand(tail.paths).await?;
         self.reconcile_disk(tail_paths, tail.renames, &handoffs, true)
             .await?;
@@ -569,11 +586,12 @@ impl<'a> Worker<'a> {
             return Ok(false);
         }
         self.resume_deferred().await?;
-        let unsettled = self.watcher.take();
+        let mut unsettled = self.watcher.take();
         if self.watcher.loss() != loss || self.git_busy() || unsettled.rescan {
             return Ok(false);
         }
         if !unsettled.is_empty() {
+            self.restore_room_renames(&mut unsettled.renames);
             self.process_dirty(unsettled, &handoffs).await?;
             if self.watcher.loss() != loss || self.git_busy() {
                 return Ok(false);

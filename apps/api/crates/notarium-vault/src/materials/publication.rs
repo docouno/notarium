@@ -263,7 +263,7 @@ impl ReservedMaterials {
         for target in targets {
             let record = self.record(&target);
             if record.pending.is_some()
-                && let Err(error) = self.recover_record(vault, record, false)
+                && let Err(error) = self.recover_record(vault, record, None)
             {
                 self.flag_path_error(&target, error)?;
             }
@@ -378,15 +378,40 @@ impl ReservedMaterials {
             })
             .cloned()
             .collect();
+        if let Some((path, revision, bytes)) = desired {
+            // Keep the old spelling as a witness until the new name is
+            // confirmed. Never move an entire project or a manual edit.
+            let source = stale.iter().find_map(|target| {
+                let prior = &self.records[target];
+                if prior.pending.is_some() || prior.conflict.is_some() {
+                    return None;
+                }
+                Some((target.path(), prior.current.as_ref()?.stamp.clone()))
+            });
+            let mode = source
+                .as_ref()
+                .map_or(PublishMode::Regular, |(path, stamp)| {
+                    PublishMode::Retiring(path, stamp)
+                });
+            let target = Target::Ability(note.clone(), path);
+            if let Err(error) = self.update_record(
+                vault,
+                &target,
+                Some((Version::Ability(revision), bytes)),
+                mode,
+            ) {
+                self.flag_path_error(&target, error)?;
+            }
+            if self
+                .records
+                .get(&target)
+                .is_none_or(|record| record.conflict.is_some() || record.pending.is_some())
+            {
+                return Ok(());
+            }
+        }
         for target in stale {
             self.update(vault, target, None)?;
-        }
-        if let Some((path, revision, bytes)) = desired {
-            self.update(
-                vault,
-                Target::Ability(note.clone(), path),
-                Some((Version::Ability(revision), bytes)),
-            )?;
         }
         Ok(())
     }
@@ -487,7 +512,7 @@ impl ReservedMaterials {
         desired: Option<(Version, Vec<u8>)>,
     ) -> Result<(), MaterialError> {
         self.check_root(vault)?;
-        match self.update_record(vault, &target, desired) {
+        match self.update_record(vault, &target, desired, PublishMode::Regular) {
             Ok(()) => Ok(()),
             Err(error) => self.flag_path_error(&target, error),
         }
@@ -498,9 +523,10 @@ impl ReservedMaterials {
         vault: &VaultDir,
         target: &Target,
         desired: Option<(Version, Vec<u8>)>,
+        mode: PublishMode<'_>,
     ) -> Result<(), MaterialError> {
         let record = self.record(target);
-        let mut record = self.recover_record(vault, record, false)?;
+        let mut record = self.recover_record(vault, record, None)?;
         let path = target.path().to_owned();
         let expected = record.current.as_ref().map(|published| &published.stamp);
         if desired.is_none() && vault.entry_kind(&path)?.is_none() {
@@ -524,7 +550,7 @@ impl ReservedMaterials {
         }
         let slot = VaultDir::operation_slot(&path, &random_digest()?.to_hex())?;
         let next = if let Some((version, material)) = desired {
-            vault.create_dir_all(path.parent().expect("material path is nested"))?;
+            vault.prepare_parent(&path, mode)?;
             record.pending = Some(Pending::Staging { slot: slot.clone() });
             self.save(record.clone())?;
             let stamp = vault.stage(&path, &slot, &material)?;
@@ -534,7 +560,7 @@ impl ReservedMaterials {
         };
         record.pending = Some(Pending::Ready { slot, next });
         self.save(record.clone())?;
-        self.recover_record(vault, record, true)?;
+        self.recover_record(vault, record, Some(mode))?;
         Ok(())
     }
 
@@ -542,7 +568,7 @@ impl ReservedMaterials {
         &mut self,
         vault: &VaultDir,
         mut record: Record,
-        may_publish: bool,
+        mode: Option<PublishMode<'_>>,
     ) -> Result<Record, MaterialError> {
         match record.pending.clone() {
             None => return Ok(record),
@@ -555,8 +581,8 @@ impl ReservedMaterials {
                 record.pending = None;
             }
             Some(Pending::Ready { slot, next }) => {
-                self.publish_ready(vault, &mut record, &slot, next, may_publish)?;
-                return self.recover_record(vault, record, false);
+                self.publish_ready(vault, &mut record, &slot, next, mode)?;
+                return self.recover_record(vault, record, None);
             }
             Some(Pending::Cleanup { slot, displaced }) => {
                 for (source, preserved) in retire(vault, &slot, &displaced)? {
@@ -580,7 +606,7 @@ impl ReservedMaterials {
         record: &mut Record,
         slot: &Path,
         next: Option<Published>,
-        may_publish: bool,
+        mode: Option<PublishMode<'_>>,
     ) -> Result<(), MaterialError> {
         let path = record.target.path().to_owned();
         let backup = VaultDir::displaced_slot(slot)?;
@@ -590,7 +616,7 @@ impl ReservedMaterials {
         let before = artifact_matches(vault, &path, expected)?
             && artifact_matches(vault, slot, desired)?
             && vault.entry_kind(&backup)?.is_none();
-        if before && !may_publish {
+        if before && mode.is_none() {
             // Startup may settle an applied swap. An unpublished stage has
             // no current authorization; the caller will re-read the tip.
             record.pending = next.map(|value| Pending::Cleanup {
@@ -599,8 +625,8 @@ impl ReservedMaterials {
             });
             return self.save(record.clone());
         }
-        let syscall = if before {
-            publish(vault, &path, slot, expected, desired)
+        let syscall = if let Some(mode) = mode.filter(|_| before) {
+            publish(vault, &path, slot, expected, desired, mode)
         } else {
             Ok(())
         };
@@ -647,6 +673,20 @@ impl ReservedMaterials {
             }
             if backup_present {
                 self.archive_slot(vault, backup, ReservedConflictKind::DisplacedChange, None)?;
+            }
+            if expected.is_some()
+                && !stage_present
+                && !backup_present
+                && !artifact_matches(vault, &path, expected)?
+            {
+                // A missing shared slot does not prove that the displaced
+                // object was retired. Keep this evidence after unbinding.
+                self.archive_slot(
+                    vault,
+                    slot.to_path_buf(),
+                    ReservedConflictKind::RetainedCapture,
+                    None,
+                )?;
             }
             record.flag(ReservedConflictKind::PublicationUncertain);
             record.pending = None;
@@ -810,10 +850,11 @@ fn publish(
     slot: &Path,
     expected: Option<&FileStamp>,
     desired: Option<&FileStamp>,
+    mode: PublishMode<'_>,
 ) -> io::Result<()> {
     match (expected, desired) {
         (_, Some(staged)) => {
-            vault.publish(path, slot, expected, staged, PublishMode::Regular)?;
+            vault.publish(path, slot, expected, staged, mode)?;
         }
         (Some(old), None) => {
             vault.withdraw(path, slot, old)?;
@@ -990,6 +1031,88 @@ mod tests {
         state.retain_abilities(vault, &[]).unwrap();
         assert!(vault.read(&moved, 100).unwrap().is_none());
         assert_eq!(vault.read(&next, 100).unwrap().unwrap().bytes, b"manual");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn skill_rename_can_change_both_project_and_file_spelling() {
+        let (_directory, roots, binding) = fixture();
+        let vault = roots.vault().unwrap();
+        let mut state = ReservedMaterials::open(roots.private_dir(), &binding).unwrap();
+        let note = NoteId::from_bytes([1; 16]);
+        let mut old = None;
+        for path in [
+            "project/.abilities/audit.md",
+            "Project/.abilities/audit.md",
+            "Project/.abilities/Audit.md",
+        ] {
+            let path = PathBuf::from(path);
+            state
+                .update_ability(
+                    vault,
+                    &note,
+                    Some((
+                        path.clone(),
+                        RevisionId::from_bytes([2; 16]),
+                        b"canonical".to_vec(),
+                    )),
+                )
+                .unwrap();
+            assert!(state.conflicts().next().is_none());
+            assert_eq!(vault.read(&path, 100).unwrap().unwrap().bytes, b"canonical");
+            if let Some(previous) = old.replace(path) {
+                assert!(vault.read(&previous, 100).unwrap().is_none());
+            }
+            state = ReservedMaterials::open(roots.private_dir(), &binding).unwrap();
+            state.recover(vault).unwrap();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unbinding_preserves_an_unlocated_skill_withdrawal() {
+        let (_directory, roots, binding) = fixture();
+        let vault = roots.vault().unwrap();
+        let mut state = ReservedMaterials::open(roots.private_dir(), &binding).unwrap();
+        let target = Target::Ability(NoteId::from_bytes([1; 16]), ".abilities/test.md".into());
+        state
+            .update(
+                vault,
+                target.clone(),
+                Some((
+                    Version::Ability(RevisionId::from_bytes([2; 16])),
+                    b"approved".to_vec(),
+                )),
+            )
+            .unwrap();
+        let path = target.path();
+        let slot = VaultDir::operation_slot(path, &random_digest().unwrap().to_hex()).unwrap();
+        let mut record = state.record(&target);
+        let stamp = record.current.as_ref().unwrap().stamp.clone();
+        record.pending = Some(Pending::Ready {
+            slot: slot.clone(),
+            next: None,
+        });
+        state.save(record).unwrap();
+        vault.withdraw(path, &slot, &stamp).unwrap();
+        let root = vault.path_for_watcher();
+        fs::rename(root.join(".abilities"), root.join("moved")).unwrap();
+        for _ in 0..2 {
+            state = ReservedMaterials::open(roots.private_dir(), &binding).unwrap();
+            state.recover(vault).unwrap();
+            state.retain_abilities(vault, &[]).unwrap();
+            assert!(state.conflicts().any(|issue| issue.path == slot
+                && issue.kind == ReservedConflictKind::RetainedCapture
+                && issue.preserved_path.is_none()));
+        }
+        fs::rename(root.join("moved"), root.join(".abilities")).unwrap();
+        state.recover(vault).unwrap();
+        assert!(
+            state
+                .conflicts()
+                .any(|issue| issue.preserved_path == Some(root.join(&slot)))
+        );
+        assert_eq!(fs::read(root.join(&slot)).unwrap(), b"approved");
     }
 
     #[test]

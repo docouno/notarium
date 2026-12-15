@@ -200,7 +200,7 @@ fn a_disappearing_entry_does_not_hide_its_siblings_from_inventory() {
     assert!(!fixture.vault.join("temp.txt").exists());
     let mut names: Vec<_> = entries.into_iter().map(|entry| entry.name).collect();
     names.sort();
-    assert_eq!(names, ["b.md", "neighbor.md"]);
+    assert_eq!(names, ["b.md", "neighbor.md"].map(OsString::from));
     assert_eq!(
         vault
             .list_with_metadata(Path::new(""), |_, _| Err(
@@ -363,7 +363,7 @@ fn spelling_change_rechecks_folder_aliases_after_staging() {
     let roots = fixture.open();
     let vault = roots.vault().unwrap();
     let old = Path::new("inbox/note.md");
-    let target = Path::new("Inbox/note.md");
+    let target = Path::new("Inbox/revised.md");
     fs::create_dir(fixture.vault.join("inbox")).unwrap();
     fixture.write("inbox/note.md", b"original");
     let expected = vault.read(old, 32).unwrap().unwrap().stamp;

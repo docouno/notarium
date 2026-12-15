@@ -708,6 +708,115 @@ async fn guarded_purge_roundtrip(config: CanonicalConfig) {
 }
 
 #[tokio::test]
+async fn long_vault_keys_preserve_exact_ownership_order_and_purge_on_both_dialects() {
+    // All keys share an incompressible prefix larger than a PostgreSQL B-tree item.
+    let mut common = String::new();
+    for index in 0u16..56 {
+        common.push_str(&blake3::hash(&index.to_be_bytes()).to_hex());
+        common.push('/');
+    }
+    let folder = format!("{common}inbox");
+    let fixtures = StorageTestFixtures::load_required();
+    let schema = fixtures.fresh_pg_schema();
+    let root = TempDataRoot::new("vault-long-paths");
+    let id = sample_installation_id(31);
+    for config in [
+        CanonicalConfig::local_default(id.clone(), root.data_root()),
+        fixtures.open_pg_s3_config(id, &schema).await,
+    ] {
+        let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
+        let ctx = seed_space(&store).await;
+        let binding = store
+            .bind_vault(
+                ctx.clone(),
+                ContentDigest::from_bytes([1; 32]),
+                ContentDigest::from_bytes([2; 32]),
+                None,
+            )
+            .await
+            .unwrap();
+        let mut observations = Vec::new();
+        for (serial, suffix) in [(31, "/a.md"), (32, "/b.md"), (33, "-other/c.md")] {
+            let input = candidate(serial, None, &format!("note-{serial}"), "body");
+            let created = store
+                .create_note(ctx.clone(), mutation(&ctx, input.create))
+                .await
+                .unwrap();
+            let stamp = VaultObservation {
+                note: created.value.note,
+                revision: created.value.revision,
+                path: path(&format!("{folder}{suffix}")),
+                carrier_digest: input.file.digest,
+                file: input.file,
+            };
+            store
+                .put_vault_observation(ctx.clone(), &binding, None, stamp.clone())
+                .await
+                .unwrap();
+            observations.push(stamp);
+        }
+        let [first, second, sibling] = observations.as_slice() else {
+            unreachable!()
+        };
+        assert_eq!(
+            store
+                .vault_observation_at(&ctx, &binding, &second.path.key)
+                .await
+                .unwrap()
+                .as_ref(),
+            Some(second)
+        );
+        let page = store
+            .vault_observations(&ctx, &binding, Some(&folder), None, 1)
+            .await
+            .unwrap();
+        assert_eq!(page.as_slice(), std::slice::from_ref(first));
+        let next = store
+            .vault_observations(&ctx, &binding, Some(&folder), Some(&page[0].path.key), 64)
+            .await
+            .unwrap();
+        assert_eq!(next.as_slice(), std::slice::from_ref(second));
+        let all = store
+            .vault_observations(&ctx, &binding, None, None, 64)
+            .await
+            .unwrap();
+        assert_eq!(all, [sibling.clone(), first.clone(), second.clone()]);
+
+        store
+            .delete_note(
+                ctx.clone(),
+                mutation(
+                    &ctx,
+                    DeleteNote {
+                        note: first.note.clone(),
+                        disposition: DeleteDisposition::Purge,
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+        let handoffs = store.vault_handoffs(&ctx, &binding).await.unwrap();
+        assert_eq!(handoffs.len(), 1);
+        assert_eq!(&handoffs[0].observation, first);
+        for (path, blocked) in [(&first.path, true), (&second.path, false)] {
+            let quarantined = store
+                .vault_candidate_is_quarantined(
+                    &ctx,
+                    &binding,
+                    path,
+                    &second.file,
+                    Some(&second.note),
+                )
+                .await
+                .unwrap();
+            assert_eq!(quarantined, blocked);
+        }
+        runtime.shutdown().await.unwrap();
+    }
+    fixtures.drop_pg_schema(&schema).await;
+}
+
+#[tokio::test]
 async fn postgres_mint_purge_handoff_keeps_path_and_completes_with_authenticated_successor() {
     let fixtures = StorageTestFixtures::load_required();
     let schema = fixtures.fresh_pg_schema();

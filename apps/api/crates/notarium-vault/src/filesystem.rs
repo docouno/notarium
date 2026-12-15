@@ -1,6 +1,6 @@
 //! Capability-scoped access to a private data root and an optional Markdown vault.
 use std::{
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     fs::{File, TryLockError},
     io::{self, Read, Write},
     path::{Component, Path, PathBuf},
@@ -96,7 +96,7 @@ pub enum EntryKind {
 
 #[derive(Debug)]
 pub struct VaultEntry {
-    pub name: String,
+    pub name: OsString,
     pub kind: EntryKind,
 }
 
@@ -201,12 +201,19 @@ impl VaultDir {
             return Ok(None);
         };
         let (parent, name) = split_target(source)?;
-        if source == target
-            || !source
+        let (target_parent, target_name) = split_target(target)?;
+        // Only siblings can alias. After a directory spelling changes,
+        // the rest of the path may move or take a new filename as well.
+        let alias = if parent == target_parent {
+            name != target_name && logical_name(name) == logical_name(target_name)
+        } else {
+            parent
                 .iter()
-                .map(logical_name)
-                .eq(target.iter().map(logical_name))
-        {
+                .zip(target_parent)
+                .find(|(old, new)| old != new)
+                .is_some_and(|(old, new)| logical_name(old) == logical_name(new))
+        };
+        if !alias {
             return Ok(None);
         }
         if !matches_stamp(&self.open_dir(parent)?, name, expected)? {
@@ -224,7 +231,7 @@ impl VaultDir {
     fn list_with_metadata(
         &self,
         path: &Path,
-        mut metadata: impl FnMut(&Dir, &str) -> io::Result<Metadata>,
+        mut metadata: impl FnMut(&Dir, &OsStr) -> io::Result<Metadata>,
     ) -> io::Result<Vec<VaultEntry>> {
         let dir = self.open_dir(path)?;
         let mut entries = Vec::new();
@@ -232,12 +239,9 @@ impl VaultDir {
             let Some(entry) = present(entry)? else {
                 continue;
             };
-            let Ok(name) = entry.file_name().into_string() else {
-                continue;
-            };
-            if PortableFilename::parse(&name).is_err() {
-                continue;
-            }
+            // Keep the native name until the caller can classify it. A
+            // nonportable Markdown name or subtree can hide a moved note.
+            let name = entry.file_name();
             // A temporary sibling may disappear between readdir and stat.
             // NotFound for one name must not hide a move elsewhere in this directory.
             let Some(info) = present(metadata(&dir, &name))? else {

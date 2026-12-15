@@ -250,6 +250,10 @@ transaction as the permanent purge fence. A restored history invalidates the
 authority of old path stamps. The binding keeps its original history until
 the desktop explicitly rebinds the directory.
 
+SQLite indexes the complete portable path key. PostgreSQL uses a bounded
+prefix and a BLAKE3 digest to keep long keys within the B-tree entry limit.
+Both backends compare the complete key for ownership and page ordering.
+
 The vault reads individual Markdown files up to the canonical 64 MiB limit,
 including the projected identity header. Imports that cannot accommodate that
 header and notes with unwritable frontmatter produce a conflict on the affected
@@ -260,6 +264,11 @@ checks the pin on startup. A blocked disk move or deletion waits for release
 without delaying other notes. When only a folder's spelling changes on Linux,
 each confirmed file moves individually. The previous directory and unrelated
 files stay in place.
+
+An unreadable or nonportable Markdown name or folder makes the inventory
+incomplete. The worker continues syncing accessible files and waits for
+complete coverage before inferring deletions. A blocked conversion retries
+when the affected path or canonical state changes, or on reconciliation.
 
 Desktop publishes ordinary and encrypted notes as Markdown. The accepted
 field schema at `.notarium/fields/schema.yaml` and explicitly bound, readable

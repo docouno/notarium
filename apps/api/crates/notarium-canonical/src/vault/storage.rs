@@ -137,6 +137,10 @@ pub(super) fn check_actor(
     Ok(())
 }
 
+pub(super) fn path_digest(key: &str) -> ContentDigest {
+    ContentDigest::from_bytes(*blake3::hash(key.as_bytes()).as_bytes())
+}
+
 pub(super) fn check_path(path: &VaultPath) -> Result<(), PortError> {
     let invalid = || DomainError::validation(ValidationReason::InvalidPathComponent);
     if path.relative.len() > MAX_RELATIVE_PATH_BYTES || path.key.len() > MAX_RELATIVE_PATH_BYTES {
@@ -357,7 +361,9 @@ impl CanonicalStore {
     ) -> Result<Option<VaultObservation>, PortError> {
         let key = key.to_owned();
         self.read_vault_state(ctx, binding, move |tx, binding| {
-            Box::pin(async move { observation_for_key_tx(tx, &binding, &key).await })
+            Box::pin(
+                async move { observation_for_key_tx(tx, &binding, &key, path_digest(&key)).await },
+            )
         })
         .await
     }
@@ -391,44 +397,55 @@ impl CanonicalStore {
             Box::pin(async move {
                 let sid = binding.scope.space_id.as_str();
                 let generation = binding.generation.as_bytes().as_slice();
+                // PostgreSQL seeks by a bounded prefix. Keep equal prefixes
+                // in the range and break ties with the complete binary key.
+                // SQLite can seek and stream directly from its full-key index.
+                let postgres = matches!(tx, BackendConn::Postgres(_));
                 let rows: Vec<ObservationRow> = if let Some((lower, upper)) = descendants {
-                    // A note key cannot end in '/'. One exclusive lower bound
-                    // lets both backends seek straight to the requested page.
                     let lower = lower.max(after);
-                    query!(
-                        tx,
-                        query_as,
+                    let sql = if postgres {
                         concat!(
                             "SELECT ",
                             observation_fields!(),
                             " FROM vault_observations
-                        WHERE space_id = $1 AND binding_generation = $2 AND path_key > $3
-                           AND path_key < $4 ORDER BY path_key LIMIT $5"
-                        ),
-                        fetch_all,
-                        sid,
-                        generation,
-                        lower,
-                        upper,
-                        limit
+                             WHERE space_id = $1 AND binding_generation = $2
+                               AND path_key > $3 AND path_key < $4
+                               AND substr(path_key, 1, 512) >= substr($3, 1, 512)
+                               AND substr(path_key, 1, 512) <= substr($4, 1, 512)
+                             ORDER BY substr(path_key, 1, 512), path_key LIMIT $5"
+                        )
+                    } else {
+                        concat!(
+                            "SELECT ",
+                            observation_fields!(),
+                            " FROM vault_observations
+                             WHERE space_id = $1 AND binding_generation = $2
+                               AND path_key > $3 AND path_key < $4 ORDER BY path_key LIMIT $5"
+                        )
+                    };
+                    query!(
+                        tx, query_as, sql, fetch_all, sid, generation, lower, upper, limit
                     )?
                 } else {
-                    query!(
-                        tx,
-                        query_as,
+                    let sql = if postgres {
                         concat!(
                             "SELECT ",
                             observation_fields!(),
                             " FROM vault_observations
-                        WHERE space_id = $1 AND binding_generation = $2 AND path_key > $3
-                        ORDER BY path_key LIMIT $4"
-                        ),
-                        fetch_all,
-                        sid,
-                        generation,
-                        &after,
-                        limit
-                    )?
+                             WHERE space_id = $1 AND binding_generation = $2 AND path_key > $3
+                               AND substr(path_key, 1, 512) >= substr($3, 1, 512)
+                             ORDER BY substr(path_key, 1, 512), path_key LIMIT $4"
+                        )
+                    } else {
+                        concat!(
+                            "SELECT ",
+                            observation_fields!(),
+                            " FROM vault_observations
+                             WHERE space_id = $1 AND binding_generation = $2 AND path_key > $3
+                             ORDER BY path_key LIMIT $4"
+                        )
+                    };
+                    query!(tx, query_as, sql, fetch_all, sid, generation, &after, limit)?
                 };
                 rows.into_iter().map(VaultObservation::try_from).collect()
             })
@@ -458,25 +475,28 @@ impl CanonicalStore {
                 if current.as_ref() != expected.as_ref() {
                     return Err(observation_changed());
                 }
+                let digest = path_digest(&observation.path.key);
                 let pending: Option<i64> = query!(
                     tx,
                     query_scalar,
                     "SELECT CAST(1 AS BIGINT) FROM vault_handoffs
-                     WHERE space_id = $1 AND binding_generation = $2 AND path_key = $3
+                     WHERE space_id = $1 AND binding_generation = $2
+                       AND path_key = $3 AND path_key_blake3 = $4
                      UNION ALL
                      SELECT CAST(1 AS BIGINT) FROM vault_handoffs
-                     WHERE space_id = $1 AND binding_generation = $2 AND successor_note_id = $4
+                     WHERE space_id = $1 AND binding_generation = $2 AND successor_note_id = $5
                      LIMIT 1",
                     fetch_optional,
                     binding.scope.space_id.as_str(),
                     binding.generation.as_bytes().as_slice(),
                     &observation.path.key,
+                    digest.as_bytes().as_slice(),
                     observation.note.as_str()
                 )?;
                 if pending.is_some() {
                     return Err(observation_changed());
                 }
-                upsert_observation_tx(tx, &binding, &observation).await
+                upsert_indexed_observation_tx(tx, &binding, &observation, digest).await
             })
         })
         .await
@@ -545,7 +565,10 @@ impl CanonicalStore {
         let claimed = claimed.cloned();
         self.read_vault_state(ctx, binding, move |tx, binding| {
             Box::pin(async move {
-                match guarded_candidate_tx(tx, &binding, &path, &file, claimed.as_ref()).await {
+                let digest = path_digest(&path.key);
+                match guarded_candidate_tx(tx, &binding, &path, digest, &file, claimed.as_ref())
+                    .await
+                {
                     Ok(()) => Ok(false),
                     Err(PortError::Domain(DomainError::PathConflict { .. })) => Ok(true),
                     Err(error) => Err(error),
@@ -754,6 +777,7 @@ pub(super) async fn observation_for_key_tx(
     tx: &mut BackendConn<'_>,
     binding: &VaultBinding,
     key: &str,
+    digest: ContentDigest,
 ) -> Result<Option<VaultObservation>, PortError> {
     let row: Option<ObservationRow> = query!(
         tx,
@@ -762,12 +786,15 @@ pub(super) async fn observation_for_key_tx(
             "SELECT ",
             observation_fields!(),
             " FROM vault_observations
-                 WHERE space_id = $1 AND binding_generation = $2 AND path_key = $3"
+                 WHERE space_id = $1 AND binding_generation = $2 AND path_key = $3
+                   AND substr(path_key, 1, 512) = substr($3, 1, 512)
+                   AND path_key_blake3 = $4"
         ),
         fetch_optional,
         binding.scope.space_id.as_str(),
         binding.generation.as_bytes().as_slice(),
-        key
+        key,
+        digest.as_bytes().as_slice()
     )?;
     row.map(VaultObservation::try_from).transpose()
 }
@@ -777,7 +804,17 @@ pub(crate) async fn upsert_observation_tx(
     binding: &VaultBinding,
     observation: &VaultObservation,
 ) -> Result<(), PortError> {
-    if observation_for_key_tx(tx, binding, &observation.path.key)
+    let digest = path_digest(&observation.path.key);
+    upsert_indexed_observation_tx(tx, binding, observation, digest).await
+}
+
+pub(super) async fn upsert_indexed_observation_tx(
+    tx: &mut BackendConn<'_>,
+    binding: &VaultBinding,
+    observation: &VaultObservation,
+    digest: ContentDigest,
+) -> Result<(), PortError> {
+    if observation_for_key_tx(tx, binding, &observation.path.key, digest)
         .await?
         .is_some_and(|existing| existing.note != observation.note)
     {
@@ -787,10 +824,12 @@ pub(crate) async fn upsert_observation_tx(
         tx,
         "INSERT INTO vault_observations (
              space_id, binding_generation, note_id, rel_path, path_key, disk_identity,
-             byte_size, mtime_seconds, mtime_nanos, disk_digest, observed_revision, carrier_digest
-         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+             byte_size, mtime_seconds, mtime_nanos, disk_digest, observed_revision, carrier_digest,
+             path_key_blake3
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
          ON CONFLICT (space_id, binding_generation, note_id) DO UPDATE SET
             rel_path = excluded.rel_path, path_key = excluded.path_key,
+            path_key_blake3 = excluded.path_key_blake3,
             disk_identity = excluded.disk_identity, byte_size = excluded.byte_size,
             mtime_seconds = excluded.mtime_seconds, mtime_nanos = excluded.mtime_nanos,
             disk_digest = excluded.disk_digest, observed_revision = excluded.observed_revision,
@@ -806,7 +845,8 @@ pub(crate) async fn upsert_observation_tx(
         observation.file.mtime_nanos as i32,
         observation.file.digest.as_bytes().as_slice(),
         observation.revision.as_str(),
-        observation.carrier_digest.as_bytes().as_slice()
+        observation.carrier_digest.as_bytes().as_slice(),
+        digest.as_bytes().as_slice()
     )?;
     Ok(())
 }
@@ -863,10 +903,10 @@ pub(crate) async fn handoff_purged_note_tx(
     execute!(
         tx,
         "INSERT INTO vault_handoffs (
-            space_id, binding_generation, note_id, rel_path, path_key, disk_identity, byte_size,
+            space_id, binding_generation, note_id, rel_path, path_key, path_key_blake3, disk_identity, byte_size,
             mtime_seconds, mtime_nanos, disk_digest, observed_revision, carrier_digest,
             successor_note_id, successor_revision, purge_seq
-         ) SELECT space_id, binding_generation, note_id, rel_path, path_key, disk_identity, byte_size,
+         ) SELECT space_id, binding_generation, note_id, rel_path, path_key, path_key_blake3, disk_identity, byte_size,
             mtime_seconds, mtime_nanos, disk_digest, observed_revision, carrier_digest, $3, $4, $5
          FROM vault_observations WHERE space_id = $1 AND note_id = $2",
         sid, note.as_str(), new_note, new_revision, seq.get() as i64
@@ -884,6 +924,7 @@ pub(super) async fn guarded_candidate_tx(
     tx: &mut BackendConn<'_>,
     binding: &VaultBinding,
     path: &VaultPath,
+    digest: ContentDigest,
     file: &VaultFileStamp,
     claimed: Option<&NoteId>,
 ) -> Result<(), PortError> {
@@ -901,7 +942,7 @@ pub(super) async fn guarded_candidate_tx(
              OR (b.root_identity = $2 AND (
                  EXISTS (SELECT 1 FROM vault_handoffs h
                          WHERE h.space_id = b.space_id AND h.binding_generation = b.binding_generation
-                           AND h.path_key = $3)
+                           AND h.path_key = $3 AND h.path_key_blake3 = $10)
                  OR ($5 = 1 AND EXISTS (SELECT 1 FROM vault_handoffs h
                          WHERE h.space_id = b.space_id AND h.binding_generation = b.binding_generation
                            AND h.disk_digest = $6))
@@ -913,7 +954,8 @@ pub(super) async fn guarded_candidate_tx(
                  OR (b.root_identity = $2 AND (
                      EXISTS (SELECT 1 FROM vault_observations o
                              WHERE o.space_id = b.space_id AND o.binding_generation = b.binding_generation
-                               AND o.path_key = $3
+                               AND o.path_key = $3 AND o.path_key_blake3 = $10
+                               AND substr(o.path_key, 1, 512) = substr($3, 1, 512)
                                AND NOT EXISTS (
                                    SELECT 1 FROM vault_observations live
                                    WHERE live.space_id = $1 AND live.binding_generation = $7
@@ -929,7 +971,7 @@ pub(super) async fn guarded_candidate_tx(
         fetch_optional, binding.scope.space_id.as_str(), binding.root_identity.as_bytes().as_slice(),
         &path.key, file.identity.as_bytes().as_slice(), i32::from(claimed.is_none()),
         file.digest.as_bytes().as_slice(), binding.generation.as_bytes().as_slice(),
-        claimed.map(NoteId::as_str), &path.relative
+        claimed.map(NoteId::as_str), &path.relative, digest.as_bytes().as_slice()
     )?;
     if result.is_some() {
         return Err(path_conflict(binding, path));

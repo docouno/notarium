@@ -8,6 +8,12 @@ use notarium_core::{
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn restored_vault_accepts_edits_to_a_fresh_publication_at_the_old_path() {
+    for offline in [false, true] {
+        rebind_after_removing_the_old_file(offline).await;
+    }
+}
+
+async fn rebind_after_removing_the_old_file(offline: bool) {
     let mut fixture = Fixture::open().await;
     let note = fixture.create("again", 90).await;
     let path = fixture.root.join("again.md");
@@ -26,8 +32,6 @@ async fn restored_vault_accepts_edits_to_a_fresh_publication_at_the_old_path() {
         .await
         .unwrap()
         .unwrap();
-    // Keep the old inode allocated outside the watched root during restore.
-    fs::rename(&path, fixture.root.with_file_name("previous.md")).unwrap();
     fixture.scope.incarnation = HistoryIncarnation::from_bytes([91; 16]);
     store
         .restore_cursors(
@@ -55,6 +59,24 @@ async fn restored_vault_accepts_edits_to_a_fresh_publication_at_the_old_path() {
         },
     )
     .unwrap();
+    let blocked = ready(&mut worker.status(), |_| true).await;
+    assert!(
+        blocked
+            .conflicts
+            .iter()
+            .any(|issue| issue.path == "again.md"
+                && issue.reason == notarium_vault::ConflictReason::ClaimedPurgedIdentity),
+        "{blocked:?}"
+    );
+    let live = if offline {
+        worker.shutdown().await.unwrap();
+        None
+    } else {
+        Some(worker)
+    };
+    // Keep the old inode allocated outside the watched root during restore.
+    fs::rename(&path, fixture.root.with_file_name("previous.md")).unwrap();
+    let worker = live.unwrap_or_else(|| fixture.start());
     let mut status = worker.status();
     let seeded = ready(&mut status, |_| disk_id(&path) == Some(note.clone())).await;
     let active = store.vault_binding(&ctx).await.unwrap().unwrap();

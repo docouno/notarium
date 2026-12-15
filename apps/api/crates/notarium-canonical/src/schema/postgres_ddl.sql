@@ -1054,6 +1054,7 @@ CREATE TABLE IF NOT EXISTS vault_observations (
     note_id TEXT NOT NULL,
     rel_path TEXT NOT NULL,
     path_key TEXT COLLATE "C" NOT NULL,
+    path_key_blake3 BYTEA NOT NULL CHECK (octet_length(path_key_blake3) = 32),
     disk_identity BYTEA NOT NULL CHECK (octet_length(disk_identity) = 32),
     byte_size BIGINT NOT NULL CHECK (byte_size >= 0),
     mtime_seconds BIGINT NOT NULL,
@@ -1066,8 +1067,10 @@ CREATE TABLE IF NOT EXISTS vault_observations (
     FOREIGN KEY (space_id, note_id) REFERENCES note_heads (space_id, note_id)
 );
 
+-- The B-tree entry must fit on a page even for incompressible paths.
+-- Seek by a bounded prefix, then compare the complete key in the table.
 CREATE UNIQUE INDEX IF NOT EXISTS uq_vault_observations_path
-    ON vault_observations (space_id, binding_generation, path_key);
+    ON vault_observations (space_id, binding_generation, substr(path_key, 1, 512), path_key_blake3);
 
 CREATE INDEX IF NOT EXISTS idx_vault_observations_note
     ON vault_observations (space_id, note_id);
@@ -1084,6 +1087,7 @@ CREATE TABLE IF NOT EXISTS vault_handoffs (
     note_id TEXT NOT NULL,
     rel_path TEXT NOT NULL,
     path_key TEXT COLLATE "C" NOT NULL,
+    path_key_blake3 BYTEA NOT NULL CHECK (octet_length(path_key_blake3) = 32),
     disk_identity BYTEA NOT NULL CHECK (octet_length(disk_identity) = 32),
     byte_size BIGINT NOT NULL CHECK (byte_size >= 0),
     mtime_seconds BIGINT NOT NULL,
@@ -1103,7 +1107,7 @@ CREATE INDEX IF NOT EXISTS idx_vault_handoffs_successor
     ON vault_handoffs (space_id, successor_note_id);
 
 CREATE INDEX IF NOT EXISTS idx_vault_handoffs_path
-    ON vault_handoffs (space_id, binding_generation, path_key);
+    ON vault_handoffs (space_id, binding_generation, path_key_blake3);
 
 CREATE INDEX IF NOT EXISTS idx_vault_handoffs_identity
     ON vault_handoffs (space_id, binding_generation, disk_identity);

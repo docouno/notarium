@@ -325,6 +325,99 @@ async fn freeing_an_occupied_path_publishes_the_superseding_revision() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn folder_rename_releases_a_blocked_publication_live_and_on_restart() {
+    for restart in [false, true] {
+        let fixture = Fixture::open().await;
+        let ctx = context(&fixture.scope);
+        let note = NoteId::from_bytes([33; 16]);
+        let original = fixture
+            .store
+            .create_note_at(
+                ctx.clone(),
+                Mutation {
+                    identity: identity(&fixture.scope, 33),
+                    preconditions: Preconditions::default(),
+                    input: CreateNoteAt {
+                        note: note.clone(),
+                        destination: NoteDestination::EnsureSuffix {
+                            base: None,
+                            suffix: "inbox".into(),
+                        },
+                        slug: "first".into(),
+                        class: DocClass::UserDoc,
+                        carrier: "# Original\n".into(),
+                        folder_page: false,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        let relative = "inbox/first.md";
+        let occupied = fixture.root.join(relative);
+        let filed = fixture.root.join("filed/first.md");
+        fs::create_dir(fixture.root.join("inbox")).unwrap();
+        fs::write(&occupied, "---\nclass: skill\n---\n# External\n").unwrap();
+        let worker = fixture.start();
+        let mut status = worker.status();
+        let blocked = ready(&mut status, |state| {
+            conflict_at(state, relative, ConflictReason::NameCollision)
+        })
+        .await;
+
+        // Consume the edit while the original publication still owns its
+        // pending name. No later disk event will request a second import.
+        let body = "# Independent\n";
+        fs::write(&occupied, body).unwrap();
+        ready(&mut status, |state| {
+            state.work.parsed_carriers > blocked.work.parsed_carriers
+        })
+        .await;
+        assert_eq!(disk_id(&occupied), None);
+        let worker = if restart {
+            worker.shutdown().await.unwrap();
+            None
+        } else {
+            Some(worker)
+        };
+        fixture
+            .store
+            .rename_folder(
+                ctx.clone(),
+                Mutation {
+                    identity: identity(&fixture.scope, 34),
+                    preconditions: Preconditions::default(),
+                    input: RenameFolder {
+                        folder: original.value.parent,
+                        name: "filed".into(),
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        let worker = worker.unwrap_or_else(|| fixture.start());
+        let settled = ready(&mut worker.status(), |_| {
+            disk_id(&filed).as_ref() == Some(&note) && disk_id(&occupied).is_some()
+        })
+        .await;
+        assert!(settled.conflicts.is_empty(), "{settled:?}");
+        let independent = disk_id(&occupied).unwrap();
+        assert_ne!(independent, note);
+        assert_binding(&fixture, &independent, relative).await;
+        assert_binding(&fixture, &note, "filed/first.md").await;
+        let current = fixture
+            .store
+            .read_vault_note(&ctx, &note)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(current.note.revision, original.value.revision);
+        assert!(fs::read_to_string(&occupied).unwrap().ends_with(body));
+        worker.shutdown().await.unwrap();
+        fixture.runtime.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reverting_invalid_bytes_in_place_clears_the_diagnostic_across_restart() {
     let fixture = Fixture::open().await;
     let note = fixture.create("restore", 27).await;

@@ -20,7 +20,7 @@ use super::{
     storage::{
         active_binding_tx, check_actor, check_file, check_path, delete_observation_tx,
         guarded_candidate_tx, observation_changed, observation_for_key_tx, observation_for_note_tx,
-        path_conflict, require_binding_tx, upsert_observation_tx,
+        path_conflict, path_digest, require_binding_tx, upsert_indexed_observation_tx,
     },
 };
 use crate::{
@@ -493,6 +493,7 @@ impl CanonicalStore {
                 note: request.input.create.note.clone(),
                 claimed: request.input.claimed_note,
                 destination: Destination {
+                    key_digest: path_digest(&request.input.path.key),
                     parent: request.input.create.parent.clone(),
                     slug: request.input.create.slug.clone(),
                 },
@@ -525,6 +526,7 @@ impl CanonicalStore {
         let target = request.input.note.clone();
         set_expected_revision(&mut request, &expected, &target)?;
         let destination = Destination {
+            key_digest: path_digest(&new_path.key),
             parent: request.input.parent.clone(),
             slug: request.input.slug.clone(),
         };
@@ -674,6 +676,7 @@ enum VaultChange {
 
 #[derive(Clone, Serialize)]
 struct Destination {
+    key_digest: ContentDigest,
     parent: Option<FolderId>,
     slug: String,
 }
@@ -844,14 +847,22 @@ impl VaultWrite {
                         return Err(DomainError::ResourceNotFound.into());
                     }
                 }
-                if observation_for_key_tx(tx, &self.binding, &path.key)
+                if observation_for_key_tx(tx, &self.binding, &path.key, destination.key_digest)
                     .await?
                     .is_some()
                 {
                     return Err(path_conflict(&self.binding, path));
                 }
                 destination.require_path(tx, &space, path).await?;
-                guarded_candidate_tx(tx, &self.binding, path, file, claimed.as_ref()).await?;
+                guarded_candidate_tx(
+                    tx,
+                    &self.binding,
+                    path,
+                    destination.key_digest,
+                    file,
+                    claimed.as_ref(),
+                )
+                .await?;
             }
             VaultChange::Move { expected, .. }
             | VaultChange::Trash { expected }
@@ -878,6 +889,7 @@ impl VaultWrite {
                         tx,
                         &self.binding,
                         path,
+                        destination.key_digest,
                         &expected.file,
                         Some(&expected.note),
                     )
@@ -896,7 +908,11 @@ impl VaultWrite {
     ) -> Result<(), PortError> {
         match self.change {
             VaultChange::Import {
-                note, path, file, ..
+                note,
+                path,
+                file,
+                destination,
+                ..
             } => {
                 let carrier_digest = create_digest.ok_or_else(|| {
                     internal_not_committed(
@@ -912,15 +928,19 @@ impl VaultWrite {
                     file,
                     carrier_digest,
                 };
-                upsert_observation_tx(tx, &self.binding, &observed).await?;
+                upsert_indexed_observation_tx(tx, &self.binding, &observed, destination.key_digest)
+                    .await?;
             }
             VaultChange::Move {
-                mut expected, path, ..
+                mut expected,
+                path,
+                destination,
             } => {
                 let stored: StoredCommittedNoteRevV1 = decode_note_result(response)?;
                 expected.path = path;
                 expected.revision = stored.value.revision;
-                upsert_observation_tx(tx, &self.binding, &expected).await?;
+                upsert_indexed_observation_tx(tx, &self.binding, &expected, destination.key_digest)
+                    .await?;
             }
             VaultChange::Trash { expected } => {
                 delete_observation_tx(tx, &self.binding, &expected.note).await?;

@@ -149,6 +149,37 @@ async fn replay_keeps_missing_plaintext_pending_across_the_handoff_commit() {
         worker.shutdown().await.unwrap();
     }
 
+    // Lose the installed name between the SQL handoff and capture archival.
+    // The intent is now the only witness to an ID-less save of the old inode.
+    fs::write(&record, &encoded).unwrap();
+    fs::remove_file(&archived).unwrap();
+    let hidden = fixture.root.join("cipher.bak");
+    fs::rename(&target, &hidden).unwrap();
+    let draft = fixture.root.join("draft.md");
+    fs::write(&moved, "# Saved from an old editor window\n").unwrap();
+    fs::rename(&moved, &draft).unwrap();
+    let worker = fixture.start();
+    let state = ready(&mut worker.status(), |_| true).await;
+    assert!(
+        state.conflicts.iter().any(|issue| issue.path == "draft.md"
+            && issue.reason == ConflictReason::ClaimedPurgedIdentity),
+        "{state:?}"
+    );
+    assert_eq!(state.cursor, committed.receipt.seq());
+    assert_eq!(
+        fs::read_to_string(&draft).unwrap(),
+        "# Saved from an old editor window\n"
+    );
+    let replay = worker.mint_and_purge(request.clone()).await.unwrap();
+    assert_eq!(replay.publication, ConversionPublication::Pending);
+    worker.shutdown().await.unwrap();
+    fs::rename(&draft, &moved).unwrap();
+    fs::write(&moved, &plaintext.bytes).unwrap();
+    fs::rename(&hidden, &target).unwrap();
+    let worker = fixture.start();
+    ready(&mut worker.status(), |_| archived.exists()).await;
+    worker.shutdown().await.unwrap();
+
     // Both journal entries can survive a crash between archiving the
     // capture and retiring the intent. Clean the returned inode just once.
     fs::write(&record, &encoded).unwrap();
@@ -260,5 +291,91 @@ async fn a_declined_conversion_stays_declined_but_a_lost_reply_is_recovered() {
     assert_eq!(state.cursor, replay.committed.receipt.seq());
     assert_eq!(replay.publication, ConversionPublication::Complete);
     worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restart_retires_the_source_of_a_confirmed_rename_once() {
+    use notarium_vault::filesystem::Withdrawal;
+
+    let fixture = Fixture::open().await;
+    let note = fixture.create("after", 110).await;
+    let source = Path::new("before.md");
+    let target = Path::new("after.md");
+    let worker = fixture.start();
+    let state = ready(&mut worker.status(), |_| {
+        disk_id(&fixture.root.join(target)).as_ref() == Some(&note)
+    })
+    .await;
+    worker.shutdown().await.unwrap();
+
+    // The destination is installed and its observation has committed in SQL.
+    // Reconstruct the two durable intents at the handoff to source cleanup.
+    let ctx = context(&fixture.scope);
+    let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
+    let observed = fixture
+        .store
+        .vault_observation_for(&ctx, &binding, &note)
+        .await
+        .unwrap()
+        .unwrap();
+    let vault = fixture.roots.vault().unwrap();
+    let installed = vault.read(target, 8192).unwrap().unwrap();
+    let journal = fixture
+        .roots
+        .data_root()
+        .root()
+        .join(format!("vault-notes-{}", binding.generation.to_hex()));
+    let publish = ContentDigest::from_bytes([111; 32]);
+    let withdraw = ContentDigest::from_bytes([112; 32]);
+    let parent = journal.join(format!("{}.intent", publish.to_hex()));
+    let child = journal.join(format!("{}.intent", withdraw.to_hex()));
+    let slot = VaultDir::operation_slot(source, &withdraw.to_hex()).unwrap();
+
+    // Crash before retiring the publication, after retiring it, or after
+    // moving the source into the withdrawal slot.
+    for (parent_pending, moved) in [(true, false), (false, false), (false, true)] {
+        fs::write(fixture.root.join(source), &installed.bytes).unwrap();
+        let original = vault.read(source, 8192).unwrap().unwrap().stamp;
+        let record = |id, path: &Path, action| {
+            serde_json::to_vec(&serde_json::json!({
+                "scope": binding.scope,
+                "generation": binding.generation,
+                "id": id,
+                "target": path,
+                "action": action,
+            }))
+            .unwrap()
+        };
+        if parent_pending {
+            let action = serde_json::json!({"Publish": {
+                "desired": { "note": note, "revision": observed.revision,
+                    "carrier_digest": observed.carrier_digest, "disk_digest": installed.stamp.digest },
+                "purpose": "Note", "expected": null, "staged": installed.stamp,
+                "retire": [source, original], "abandoned": false,
+            }});
+            fs::write(&parent, record(publish, target, action)).unwrap();
+        }
+        let action = serde_json::json!({"Withdraw": {"expected": original}});
+        fs::write(&child, record(withdraw, source, action)).unwrap();
+        if moved {
+            assert!(matches!(
+                vault.withdraw(source, &slot, &original).unwrap(),
+                Withdrawal::Captured(_)
+            ));
+        }
+
+        let worker = fixture.start();
+        let recovered = ready(&mut worker.status(), |_| true).await;
+        assert!(recovered.conflicts.is_empty(), "{recovered:?}");
+        assert_eq!(recovered.cursor, state.cursor);
+        assert!(!parent.exists() && !child.exists());
+        assert!(!fixture.root.join(source).exists() && !fixture.root.join(&slot).exists());
+        assert_eq!(
+            fs::read(fixture.root.join(target)).unwrap(),
+            installed.bytes
+        );
+        worker.shutdown().await.unwrap();
+    }
     fixture.runtime.shutdown().await.unwrap();
 }

@@ -201,16 +201,8 @@ impl Worker<'_> {
 
     pub(super) async fn resume_deferred(&mut self) -> Result<(), VaultError> {
         for note in self.deferred.clone() {
-            let Some(interceptor) = &self.config.live_collaboration else {
-                return Ok(());
-            };
             self.check_stop()?;
-            if matches!(
-                interceptor
-                    .filename_pin(self.config.context.clone(), note.clone())
-                    .await?,
-                notarium_core::ports::FilenamePin::Unpinned
-            ) {
+            if !self.room_pinned(&note).await? {
                 self.materialize(&note).await?;
             }
         }

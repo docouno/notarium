@@ -1461,8 +1461,10 @@ async fn checkout_sized_batch_does_not_scan_unrelated_subtrees() {
         .unwrap();
     assert_eq!(last_note.folders, vec!["after"]);
     assert!(last_note.carrier.contains("# After"));
+    let folder_attempts = after.work.folder_attempts - before.work.folder_attempts;
+    assert_eq!(folder_attempts, 1, "{after:?}");
     eprintln!(
-        "checkout work delta: files={NOTES}, checked={}, hashed={}, parsed={}, directories={}",
+        "checkout work delta: files={NOTES}, checked={}, hashed={}, parsed={}, directories={}, folder_attempts={folder_attempts}",
         after.work.path_checks - before.work.path_checks,
         after.work.hashed_files - before.work.hashed_files,
         after.work.parsed_carriers - before.work.parsed_carriers,
@@ -2172,6 +2174,16 @@ async fn overlapping_conversion_and_purge_keep_both_handoffs() {
             .any(|handoff| handoff.old_note == converted && handoff.new_note.is_some())
     );
     assert_eq!(fs::read_to_string(&conversion_path).unwrap(), edited);
+    let mut status = worker.status();
+    let before = status.borrow_and_update().work.clone();
+    for _ in 0..3 {
+        tokio::time::timeout(Duration::from_secs(5), status.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(status.borrow().work.hashed_files, before.hashed_files);
+        assert_eq!(status.borrow().work.path_checks, before.path_checks);
+    }
     worker.shutdown().await.unwrap();
     fixture.runtime.shutdown().await.unwrap();
 }

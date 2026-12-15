@@ -29,6 +29,56 @@ use crate::{
 
 const MAX_BATCH_BYTES: u64 = 8 * 1024 * 1024;
 
+// A stable disk pass can cover thousands of retired notes. Collapse
+// repeated evidence (including identical bodies) to one bounded lookup.
+#[derive(Eq, Hash, PartialEq)]
+enum Witness<'a> {
+    Path(&'a str),
+    Identity(ContentDigest),
+    Digest(ContentDigest),
+    Note(&'a NoteId),
+}
+
+#[derive(Default, Clone, Copy)]
+pub(super) struct Claims<'a> {
+    pub first: Option<&'a VaultHandoff>,
+    pub ambiguous: bool,
+    pub purge: bool,
+}
+
+impl<'a> Claims<'a> {
+    fn include(&mut self, other: Self) {
+        self.purge |= other.purge;
+        self.ambiguous |= other.ambiguous;
+        if let Some(item) = other.first {
+            self.ambiguous |= self.first.get_or_insert(item).old_note != item.old_note;
+        }
+    }
+}
+
+fn index_handoffs(handoffs: &[VaultHandoff]) -> HashMap<Witness<'_>, Claims<'_>> {
+    let mut index = HashMap::new();
+    for handoff in handoffs {
+        let old = &handoff.observation;
+        for key in [
+            Witness::Path(&old.path.key),
+            Witness::Identity(old.file.identity),
+            Witness::Digest(old.file.digest),
+            Witness::Note(&handoff.old_note),
+        ] {
+            index
+                .entry(key)
+                .or_insert_with(Claims::default)
+                .include(Claims {
+                    first: Some(handoff),
+                    ambiguous: false,
+                    purge: handoff.new_note.is_none(),
+                });
+        }
+    }
+    index
+}
+
 pub(super) struct MoveClaims {
     previous: PathBuf,
     targets: HashSet<PathBuf>,
@@ -73,6 +123,7 @@ enum Outcome {
 impl Worker<'_> {
     pub(super) fn inventory(&mut self, prefix: &Path) -> Result<HashSet<PathBuf>, VaultError> {
         let mut paths = HashSet::new();
+        let mut unseen = HashSet::new();
         if prefix.as_os_str().is_empty() {
             // An unbound candidate removed while offline has neither an
             // observation nor a directory entry to clear its diagnostic.
@@ -83,10 +134,18 @@ impl Worker<'_> {
                         ConflictReason::NameCollision
                             | ConflictReason::InvalidCarrier
                             | ConflictReason::CanonicalDiverged
+                            | ConflictReason::ClaimedPurgedIdentity
                     )
                     && is_note(Path::new(&issue.path))
                 {
                     paths.insert(PathBuf::from(&issue.path));
+                } else if issue.reason == ConflictReason::UnsafePath
+                    && issue.preserved_path.is_none()
+                    && path_use(Path::new(&issue.path)) == PathUse::Notes
+                {
+                    // A nonportable or non-UTF-8 name cannot be reopened
+                    // from its diagnostic. Check it against directory entries.
+                    unseen.insert(issue.path.clone());
                 }
             }
         }
@@ -115,6 +174,9 @@ impl Worker<'_> {
             };
             for entry in entries {
                 let path = directory.join(&entry.name);
+                if !unseen.is_empty() {
+                    unseen.remove(path.to_string_lossy().as_ref());
+                }
                 match (path_use(&path), entry.kind) {
                     (PathUse::Reserved, _) => {
                         self.reserved.observe_reserved(self.vault, &path)?;
@@ -125,6 +187,14 @@ impl Worker<'_> {
                     }
                     _ => {}
                 }
+            }
+        }
+        if !self.inventory_incomplete && !unseen.is_empty() {
+            for intent in &self.pending {
+                unseen.remove(intent.target.to_string_lossy().as_ref());
+            }
+            for name in unseen {
+                self.clear_conflict(Path::new(&name))?;
             }
         }
         Ok(paths)
@@ -308,6 +378,10 @@ impl Worker<'_> {
         handoffs: &[VaultHandoff],
         allow_delete: bool,
     ) -> Result<(), VaultError> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let index = index_handoffs(handoffs);
         let mut file_paths = paths.into_iter().collect::<Vec<_>>();
         let loss = self.watcher.loss();
         let renames: HashMap<_, _> = renames.into_iter().map(|(from, to)| (to, from)).collect();
@@ -377,13 +451,24 @@ impl Worker<'_> {
                 // Seeing an ambiguous spelling must not trash the bound note.
                 self.claim_move(old, &relative);
             }
-            let may_be_purged = handoffs.iter().any(|handoff| {
-                handoff.new_note.is_none()
-                    && (handoff.observation.path.key == path.key
-                        || handoff.observation.file.identity
-                            == file_identity(&observed.stamp.identity)
-                        || handoff.observation.file.digest == observed.stamp.digest)
-            });
+            let mut claims = Claims::default();
+            let mut by_digest = Claims::default();
+            if !index.is_empty() {
+                let stamp = &observed.stamp;
+                for key in [
+                    Witness::Path(&path.key),
+                    Witness::Identity(file_identity(&stamp.identity)),
+                ] {
+                    if let Some(found) = index.get(&key) {
+                        claims.include(*found);
+                    }
+                }
+                by_digest = index
+                    .get(&Witness::Digest(stamp.digest))
+                    .copied()
+                    .unwrap_or_default();
+            }
+            let may_be_purged = claims.purge || by_digest.purge;
             if let Some(binding) = &binding
                 && same_file(&binding.file, &observed.stamp)
                 && !may_be_purged
@@ -414,8 +499,15 @@ impl Worker<'_> {
             if let Some(source) = &source {
                 self.claim_move(source, &relative);
             }
+            if let Some(note) = &carrier.asserted_id {
+                if let Some(found) = index.get(&Witness::Note(note)) {
+                    claims.include(*found);
+                }
+            } else {
+                claims.include(by_digest);
+            }
             if self
-                .filter_handoffs(&relative, &observed.stamp, &carrier, handoffs)
+                .filter_handoffs(&relative, &observed.stamp, &carrier, claims)
                 .await?
                 || self.blocks_ordinary_input(&relative)
             {
@@ -481,7 +573,9 @@ impl Worker<'_> {
                 && !self.git_busy()
             {
                 self.delete_missing(old, loss).await?;
-            } else {
+            } else if !self.inventory_incomplete {
+                // Incomplete coverage requires a new inventory, which already
+                // includes all SQL paths. Polling them cannot prove absence.
                 self.missing_paths.insert(PathBuf::from(old.path.relative));
             }
         }
@@ -635,6 +729,31 @@ impl Worker<'_> {
         }
     }
 
+    // Keep rename evidence only for the same owner at the same source
+    // in the fresh inventory. move_source still checks the target inode.
+    pub(super) fn restore_room_renames(&mut self, renames: &mut Vec<(PathBuf, PathBuf)>) {
+        if self.deferred_disk.is_empty() {
+            return;
+        }
+        let fresh = std::mem::take(renames);
+        self.deferred_disk.retain(|note, (previous, paired)| {
+            let Ok(path) = vault_path(previous) else {
+                return false;
+            };
+            let Some(owner) = self.known.get(&path.key) else {
+                return false;
+            };
+            if owner.note != *note || owner.path.relative != path.relative {
+                return false;
+            }
+            if let Some(target) = paired {
+                renames.push((previous.clone(), target.clone()));
+            }
+            true
+        });
+        renames.extend(fresh);
+    }
+
     pub(super) async fn resume_disk_changes(
         &mut self,
         dirty: &mut Dirty,
@@ -645,7 +764,7 @@ impl Worker<'_> {
         let fresh = std::mem::take(&mut dirty.renames);
         for note in self.deferred_disk.keys().cloned().collect::<Vec<_>>() {
             self.check_stop()?;
-            let released = !self.disk_room_pinned(&note).await?;
+            let released = !self.room_pinned(&note).await?;
             let (previous, paired) = &self.deferred_disk[&note];
             if released {
                 // Recheck the whole group of claims against the current files.
@@ -666,7 +785,7 @@ impl Worker<'_> {
         Ok(())
     }
 
-    async fn disk_room_pinned(&self, note: &NoteId) -> Result<bool, VaultError> {
+    pub(super) async fn room_pinned(&self, note: &NoteId) -> Result<bool, VaultError> {
         let ctx = &self.config.context;
         if let Some(interceptor) = &self.config.live_collaboration
             && matches!(
@@ -680,10 +799,12 @@ impl Worker<'_> {
         if fences.is_room_fenced(&ctx.scope().space_id, note) {
             return Ok(true);
         }
+        // SQLite has one owner. Only a busy local fence or a remote owner
+        // needs a storage read to resolve the current lease.
         if self.store.is_local_sqlite()
-            && matches!(fences.is_room_active(ctx.scope(), note).await, Ok(false))
+            && let Ok(active) = fences.is_room_active(ctx.scope(), note).await
         {
-            return Ok(false);
+            return Ok(active);
         }
         Ok(self
             .store
@@ -703,7 +824,7 @@ impl Worker<'_> {
         if matches!(&error, PortError::Unavailable(failure)
             if failure.effect() == super::CommitEffect::NotCommitted
                 && failure.retry() != super::RetryAdvice::Never)
-            && self.disk_room_pinned(&old.note).await?
+            && self.room_pinned(&old.note).await?
         {
             self.deferred_disk
                 .insert(old.note, (old.path.relative.into(), paired));
@@ -726,7 +847,7 @@ impl Worker<'_> {
         }
         // A store without a registered room owner can still hold a
         // durable lease. Avoid moving the note underneath that room.
-        if self.config.live_collaboration.is_none() && self.disk_room_pinned(&old.note).await? {
+        if self.config.live_collaboration.is_none() && self.room_pinned(&old.note).await? {
             self.deferred_disk.insert(
                 old.note,
                 (old.path.relative.into(), paired.then_some(relative)),
@@ -1217,7 +1338,7 @@ impl Worker<'_> {
     }
 
     async fn resolve_folder(
-        &self,
+        &mut self,
         parent: Option<FolderId>,
         name: &str,
     ) -> Result<FolderId, VaultError> {
@@ -1229,7 +1350,18 @@ impl Worker<'_> {
                 &[parent_key.as_bytes(), lookup.as_bytes()],
             )
             .hash;
+        // Resolving an existing name requires no creation receipt. The
+        // subsequent writer still authorizes the actual destination.
+        if let Some(folder) = self
+            .store
+            .vault_folder_at(&self.config.context, &self.binding, parent.as_ref(), name)
+            .await?
+        {
+            self.journal.clear_folder_attempt(locator)?;
+            return Ok(folder.id);
+        }
         for retry in [false, true] {
+            self.work.folder_attempts += 1;
             let attempt = self.journal.folder_attempt(locator)?;
             let identity = self.command("folder", &[locator.as_bytes(), attempt.as_bytes()]);
             let candidate =
