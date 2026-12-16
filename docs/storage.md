@@ -273,6 +273,8 @@ before commit, the worker retries that path after release while other notes
 continue syncing. For a file without an identity header, a
 sequence of paired rename events must lead back to the same file identity
 and the current database binding. The canonical writer resolves or creates each folder under that binding in one command. The vault reuses resolved folders during the current pass.
+If the original directory cannot be inspected, the worker defers the
+possible move until it can distinguish a move from a copy.
 The private journal retains verified pairs
 across restarts while a room, a collision or a writer retry delays the move.
 When a folder's spelling changes on Linux, each confirmed file moves
@@ -296,7 +298,8 @@ Desktop publishes ordinary and encrypted notes as Markdown. The accepted
 field schema at `.notarium/fields/schema.yaml` and explicitly bound, readable
 Skill notes at `.abilities/<slug>.md` in a Space or project are one-way
 outputs. Manual edits to these files remain on disk and surface as conflicts.
-They cannot modify the schema or authorize a Skill write.
+They cannot modify the schema or authorize a Skill write. Moving a manual
+edit aside frees its name for a newer authorized revision.
 
 The materializer publishes new files exclusively and uses an atomic namespace
 operation for replacements. Each new name requires a fresh check for case and
@@ -316,6 +319,10 @@ vault status. Conversions return
 `CleanupPending` while disposal is unconfirmed, including when a displaced
 file disappears during recovery. The archive writes no plaintext copy.
 `Complete` requires safe retirement of the displaced inode.
+Rebinding does not certify publication or cleanup in the previous directory.
+A replay reports outstanding work there without touching that directory.
+Before submitting an uncommitted conversion, the worker probes the recovery
+volume again, including on restart.
 The journal preserves a request with an unknown commit outcome for replay.
 The replay carrier is stored alongside its record in the private data root.
 Portable paths are limited to 32,760 UTF-8 bytes and the local filesystem
@@ -323,7 +330,8 @@ limit also applies. Journal records are bounded to 96 KiB.
 A definitive rejection ends the request, even if a conflicting name later
 becomes available.
 
-If an inaccessible subtree prevents native watch coverage, the synchronizer
+After a backend event loss, the worker reinstalls its recursive watch before
+reconciling. If watch limits or an inaccessible subtree prevent coverage, it
 polls through the vault root until it restores the native watch. Each pass
 checks accessible Markdown files, pending destinations, published Skills
 and the field schema, even when size and modification time are unchanged.

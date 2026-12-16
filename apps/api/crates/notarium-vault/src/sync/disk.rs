@@ -116,7 +116,14 @@ struct Candidate {
     source: Option<VaultObservation>,
 }
 
+enum SourceName {
+    Present,
+    Missing,
+    Unavailable,
+}
+
 struct Edit {
+    base_bytes: u64,
     relative: PathBuf,
     old: VaultObservation,
     stamp: FileStamp,
@@ -133,7 +140,9 @@ enum Write {
 impl Write {
     fn byte_size(&self) -> u64 {
         match self {
-            Self::Observe(edit) => edit.0.stamp.size,
+            // The writer reads the previous carrier even for a tiny new
+            // body. Charge both before scheduling concurrent observations.
+            Self::Observe(edit) => edit.0.base_bytes + edit.0.stamp.size,
             Self::Import(import) => import.0.stamp.size,
         }
     }
@@ -1040,9 +1049,9 @@ impl Worker<'_> {
         let Some(old) = proposed else {
             return Ok(None);
         };
-        // Any error from a capability-relative probe fails the absence
-        // predicate. Only a confirmed missing name authorizes a move.
-        if !self.old_name_left(&old, relative)? {
+        // Only a confirmed existing source makes this a copy. Preserve the
+        // claim (and a paired rename) if we cannot inspect the source yet.
+        if matches!(self.source_name(&old, relative)?, SourceName::Present) {
             return Ok(None);
         }
         let head = self
@@ -1182,7 +1191,7 @@ impl Worker<'_> {
             self.retry_paths.insert(relative);
             return Ok(());
         }
-        if !self.old_name_left(&old, &relative)? {
+        if !matches!(self.source_name(&old, &relative)?, SourceName::Missing) {
             return self.conflict(&relative, ConflictReason::CanonicalDiverged, None);
         }
         // The vault and the writer can receive their room pins independently.
@@ -1208,7 +1217,7 @@ impl Worker<'_> {
             self.retry_paths.insert(relative);
             return Ok(());
         }
-        if !self.old_name_left(&old, &relative)? {
+        if !matches!(self.source_name(&old, &relative)?, SourceName::Missing) {
             return self.conflict(&relative, ConflictReason::CanonicalDiverged, None);
         }
         let identity = self.identity("move", &path, &stamp, Some(&old.revision));
@@ -1405,6 +1414,7 @@ impl Worker<'_> {
         };
         Ok(Some(Write::Observe(Box::new((
             Edit {
+                base_bytes: current.carrier.len() as u64,
                 relative: relative.to_owned(),
                 old,
                 stamp,
@@ -1487,6 +1497,10 @@ impl Worker<'_> {
     }
 
     async fn write_batch(&mut self, batch: Vec<Write>) -> Result<(), VaultError> {
+        #[cfg(feature = "test-support")]
+        if !batch.is_empty() {
+            self.work.write_batches += 1;
+        }
         let mut operations = tokio::task::JoinSet::new();
         for write in batch {
             let store = self.store.clone();
@@ -1727,14 +1741,27 @@ impl Worker<'_> {
         }
     }
 
-    fn old_name_left(&self, old: &VaultObservation, new: &Path) -> Result<bool, VaultError> {
+    fn source_name(
+        &mut self,
+        old: &VaultObservation,
+        new: &Path,
+    ) -> Result<SourceName, VaultError> {
         let previous = Path::new(&old.path.relative);
         let entry = if previous != new && old.path.key == vault_path(new)?.key {
             self.note_probe(previous, self.vault.entry_kind_exact(previous))
         } else {
             self.note_entry(previous)
         };
-        Ok(matches!(entry, Ok(None)))
+        match entry {
+            Ok(Some(_)) => Ok(SourceName::Present),
+            Ok(None) => Ok(SourceName::Missing),
+            Err(error) if path_error(&error) => {
+                self.inventory_incomplete = true;
+                self.conflict(previous, ConflictReason::UnsafePath, None)?;
+                Ok(SourceName::Unavailable)
+            }
+            Err(error) => Err(error.into()),
+        }
     }
 
     async fn reconcile_folder_spelling(

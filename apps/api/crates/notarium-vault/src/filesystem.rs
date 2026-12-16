@@ -513,7 +513,7 @@ impl VaultDir {
         Ok(())
     }
 
-    pub(crate) fn conversion_parent(&self, target: &Path) -> io::Result<Dir> {
+    fn conversion_parent(&self, target: &Path) -> io::Result<Dir> {
         self.validate_publication_path(target)?;
         let (parent, _) = self.parent(target)?;
         platform::check_conversion_parent(&parent)?;

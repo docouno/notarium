@@ -187,6 +187,32 @@ impl Intent {
     }
 }
 
+// Previous generations provide evidence only. They cannot authorize a
+// filesystem operation against either the current or a detached directory.
+#[derive(Default)]
+pub(crate) struct PriorDisplacements {
+    pub by_file: HashMap<FileIdentity, Vec<Option<NoteId>>>,
+    notes: BTreeSet<NoteId>,
+    conversions: BTreeSet<NoteId>,
+}
+
+impl PriorDisplacements {
+    fn record_owner(&mut self, owner: &CaptureOwner) {
+        match owner {
+            CaptureOwner::Note(note) => {
+                self.notes.insert(note.clone());
+            }
+            CaptureOwner::Conversion { .. } => self.conversions.extend(owner.notes().cloned()),
+        }
+    }
+
+    pub fn pending_cleanup(&self, old: &NoteId, successor: &NoteId) -> bool {
+        self.notes.contains(old)
+            || self.conversions.contains(old)
+            || self.conversions.contains(successor)
+    }
+}
+
 // Publication records contain only fingerprints. A pending mint keeps its
 // ciphertext in a separate private file until the writer settles the command.
 pub(crate) struct Journal {
@@ -317,17 +343,14 @@ impl Journal {
     }
 
     /// Rebinding invalidates mutation authority, not the evidence that a
-    /// previous conversion displaced a plaintext file. Read only identities:
-    /// stale intents must never act on the newly selected directory.
+    /// previous conversion displaced a plaintext file. Keep its ownership
+    /// for receipt replay even when its file identity is already fenced.
     /// An ordinary publication can have installed a second copy before
     /// conversion took over. Its note must be checked against the purge fence.
-    pub fn prior_displacements(
-        &self,
-        private: &Dir,
-    ) -> io::Result<Vec<(FileIdentity, Option<NoteId>)>> {
+    pub fn prior_displacements(&self, private: &Dir) -> io::Result<PriorDisplacements> {
         let space =
             private.open_dir_nofollow(format!("vault-notes-{}", self.binding.scope.space_id))?;
-        let mut identities = Vec::new();
+        let mut prior = PriorDisplacements::default();
         for entry in space.entries()? {
             let name = entry?.file_name();
             let Some(generation) = name.to_str().and_then(|s| ContentDigest::parse_hex(s).ok())
@@ -339,21 +362,38 @@ impl Journal {
             }
             let dir = space.open_dir_nofollow(name)?;
             for (_, capture) in read_records::<ArchivedCapture>(&dir, "capture", MAX_ENTRY_BYTES)? {
+                prior.record_owner(&capture.owner);
                 let owner = match capture.owner {
                     CaptureOwner::Conversion { .. } => None,
                     CaptureOwner::Note(note) => Some(note),
                 };
-                identities.push((capture.expected.identity, owner));
+                prior
+                    .by_file
+                    .entry(capture.expected.identity)
+                    .or_default()
+                    .push(owner);
             }
             for (_, intent) in read_records::<Intent>(&dir, "intent", MAX_ENTRY_BYTES)? {
-                identities.extend(
-                    intent
-                        .witnesses()
-                        .map(|(stamp, owner)| (stamp.identity, owner.cloned())),
-                );
+                match &intent.action {
+                    Action::Withdraw { owner, .. } => prior.record_owner(owner),
+                    Action::Publish(action) if action.purpose == PublishPurpose::Conversion => {
+                        prior.conversions.insert(action.desired.note.clone());
+                    }
+                    Action::Publish(action) if action.purpose == PublishPurpose::Note => {
+                        prior.notes.insert(action.desired.note.clone());
+                    }
+                    _ => {}
+                }
+                for (stamp, owner) in intent.witnesses() {
+                    prior
+                        .by_file
+                        .entry(stamp.identity)
+                        .or_default()
+                        .push(owner.cloned());
+                }
             }
         }
-        Ok(identities)
+        Ok(prior)
     }
 
     pub fn plan_intent(&mut self, target: PathBuf, action: Action) -> io::Result<Intent> {

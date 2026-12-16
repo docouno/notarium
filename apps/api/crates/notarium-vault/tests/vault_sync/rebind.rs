@@ -475,3 +475,83 @@ async fn rebind_after_removing_the_old_file(offline: bool, case: RebindCase, mov
     worker.shutdown().await.unwrap();
     fixture.runtime.shutdown().await.unwrap();
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn receipt_after_rebind_does_not_certify_an_unpublished_conversion() {
+    replay_after_rebind(false).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn receipt_after_rebind_still_reports_retained_plaintext() {
+    replay_after_rebind(true).await;
+}
+
+#[cfg(target_os = "linux")]
+async fn replay_after_rebind(publish: bool) {
+    let fixture = Fixture::open().await;
+    let old = fixture.create("before", 41).await;
+    let source = fixture.root.join("before.md");
+    let worker = fixture.start().await;
+    ready(&mut worker.status(), |_| {
+        disk_id(&source).as_ref() == Some(&old)
+    })
+    .await;
+    let request = local_conversion_request(&fixture, &old).await;
+    let editor = fs::OpenOptions::new().write(true).open(&source).unwrap();
+    let (committed, retained, expected) = if publish {
+        let result = worker.mint_and_purge(request.clone()).await.unwrap();
+        assert_eq!(result.publication, ConversionPublication::CleanupPending);
+        let state = ready(&mut worker.status(), |s| !s.conflicts.is_empty()).await;
+        let capture = state
+            .conflicts
+            .into_iter()
+            .find_map(|issue| issue.preserved_path)
+            .unwrap();
+        worker.shutdown().await.unwrap();
+        (
+            result.committed,
+            capture,
+            ConversionPublication::CleanupPending,
+        )
+    } else {
+        worker.shutdown().await.unwrap();
+        let committed = fixture
+            .store
+            .mint_and_purge(context(&fixture.scope), request.clone())
+            .await
+            .unwrap();
+        (committed, source, ConversionPublication::Pending)
+    };
+    let other = fixture._temp.path().join("other");
+    fs::create_dir(&other).unwrap();
+    let roots = ValidatedRoots::open(fixture.roots.data_root(), Some(&other)).unwrap();
+    let worker = VaultSupervisor::start(
+        Arc::new(roots),
+        fixture.store.clone(),
+        VaultConfig {
+            context: context(&fixture.scope),
+            owned_abilities: vec![],
+            live_collaboration: None,
+            replace_binding: true,
+        },
+    )
+    .await
+    .unwrap();
+    ready(&mut worker.status(), |_| {
+        disk_id(&other.join("new-slug.md")).as_ref() == Some(&request.input.new_note)
+    })
+    .await;
+    let replay = worker.mint_and_purge(request).await.unwrap();
+    assert_eq!(replay.committed.receipt.seq(), committed.receipt.seq());
+    assert!(
+        fs::read_to_string(retained)
+            .unwrap()
+            .contains("Initial words.")
+    );
+    assert_eq!(replay.publication, expected);
+    drop(editor);
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}

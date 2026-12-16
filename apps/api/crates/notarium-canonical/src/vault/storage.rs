@@ -678,6 +678,40 @@ impl CanonicalStore {
         .await
     }
 
+    /// A successor published in a different directory cannot confirm the
+    /// original conversion. Expose only the outstanding work, not old paths.
+    pub async fn has_prior_vault_handoff(
+        &self,
+        ctx: &SpaceContext,
+        binding: &VaultBinding,
+        old: &NoteId,
+        successor: &NoteId,
+    ) -> Result<bool, PortError> {
+        let old = old.clone();
+        let successor = successor.clone();
+        self.read_vault_state(ctx, binding, move |tx, binding| {
+            Box::pin(async move {
+                let found: Option<i64> = query!(
+                    tx,
+                    query_scalar,
+                    "SELECT CAST(1 AS BIGINT) FROM vault_handoffs h
+                     JOIN vault_bindings b ON b.space_id = h.space_id AND b.binding_generation = h.binding_generation
+                     WHERE h.space_id = $1 AND h.binding_generation <> $2
+                       AND b.history_incarnation = $3 AND (h.note_id = $4 OR h.successor_note_id = $5)
+                     LIMIT 1",
+                    fetch_optional,
+                    binding.scope.space_id.as_str(),
+                    binding.generation.as_bytes().as_slice(),
+                    binding.scope.incarnation.as_bytes().as_slice(),
+                    old.as_str(),
+                    successor.as_str()
+                )?;
+                Ok(found.is_some())
+            })
+        })
+        .await
+    }
+
     pub async fn has_prior_vault_bindings(
         &self,
         ctx: &SpaceContext,

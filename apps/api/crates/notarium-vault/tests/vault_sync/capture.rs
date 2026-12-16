@@ -773,6 +773,28 @@ async fn restart_submits_a_private_preparation_and_replays_its_receipt() {
     fs::write(&record, serde_json::to_vec(&prepared).unwrap()).unwrap();
     assert_eq!(fs::read_dir(&fixture.root).unwrap().count(), 1);
 
+    // A restart must recheck the recovery volume before submitting the
+    // prepared command, even when the source stamp has not changed.
+    use std::os::unix::fs::PermissionsExt;
+    let recovery = fixture.roots.data_root().root().join("vault-recovery");
+    fs::create_dir_all(&recovery).unwrap();
+    fs::set_permissions(&recovery, fs::Permissions::from_mode(0o755)).unwrap();
+    let before = fixture.store.vault_head(&ctx).await.unwrap();
+    let worker = fixture.start().await;
+    ready(&mut worker.status(), |_| true).await;
+    worker.shutdown().await.unwrap();
+    assert_eq!(fixture.store.vault_head(&ctx).await.unwrap(), before);
+    assert!(
+        fixture
+            .store
+            .read_vault_note(&ctx, &old)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(record.exists() && carrier_path.exists());
+    fs::set_permissions(&recovery, fs::Permissions::from_mode(0o700)).unwrap();
+
     let worker = fixture.start().await;
     let state = ready(&mut worker.status(), |_| {
         disk_id(&fixture.root.join(target)) == Some(new.clone())
@@ -5463,6 +5485,59 @@ async fn polling_fallback_recovers_confirmed_staged_note_intent_after_unsafe_pat
     );
 
     fs::set_permissions(&blocked, fs::Permissions::from_mode(0o700)).unwrap();
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn offline_purge_removes_the_converted_name_from_the_journal() {
+    let fixture = Fixture::open().await;
+    let ctx = context(&fixture.scope);
+    let old = fixture.create("before", 41).await;
+    let worker = fixture.start().await;
+    ready(&mut worker.status(), |_| {
+        disk_id(&fixture.root.join("before.md")).is_some()
+    })
+    .await;
+    let request = local_conversion_request(&fixture, &old).await;
+    let successor = request.input.new_note.clone();
+    let result = worker.mint_and_purge(request).await.unwrap();
+    assert_eq!(result.publication, ConversionPublication::Complete);
+    worker.shutdown().await.unwrap();
+    let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
+    let record = fixture
+        .roots
+        .data_root()
+        .root()
+        .join(format!("vault-notes-{}", binding.scope.space_id))
+        .join(binding.generation.to_hex())
+        .join(format!(
+            "{}.conversion-name",
+            blake3::hash(successor.as_str().as_bytes()).to_hex()
+        ));
+    assert!(record.exists());
+    fixture
+        .store
+        .delete_note(
+            ctx.clone(),
+            Mutation {
+                identity: identity(&fixture.scope, 43),
+                preconditions: Preconditions {
+                    revision: Some(result.committed.value.new_note.revision),
+                    ..Default::default()
+                },
+                input: DeleteNote {
+                    note: successor,
+                    disposition: DeleteDisposition::Purge,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let worker = fixture.start().await;
+    ready(&mut worker.status(), |_| true).await;
+    assert!(!fixture.root.join("before.md").exists());
+    assert!(!record.exists());
     worker.shutdown().await.unwrap();
     fixture.runtime.shutdown().await.unwrap();
 }

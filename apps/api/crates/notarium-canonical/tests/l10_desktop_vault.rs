@@ -947,6 +947,24 @@ async fn long_vault_keys_preserve_exact_ownership_order_and_purge_on_both_dialec
         assert!(store.has_prior_vault_bindings(&ctx, &next).await.unwrap());
         assert!(
             store
+                .has_prior_vault_handoff(&ctx, &next, &first.note, &second.note)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .has_prior_vault_handoff(&ctx, &next, &second.note, &first.note)
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .has_prior_vault_handoff(&ctx, &binding, &first.note, &second.note)
+                .await
+                .is_err()
+        );
+        assert!(
+            store
                 .vault_publication_ids(&ctx, &binding, None, 2)
                 .await
                 .is_err()

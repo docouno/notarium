@@ -8,7 +8,7 @@ use notarium_core::{
     classes::DocClass,
     error::PortError,
     ids::{ContentDigest, NoteId, RevisionId},
-    ports::FilenamePin,
+    ports::{FilenamePin, RoomFenceState},
 };
 
 use super::{ConversionPublication, VaultError, Worker};
@@ -423,21 +423,11 @@ impl Worker<'_> {
             return Ok(());
         }
         let mut guards = Vec::with_capacity(cycle.len());
-        let fences = self.store.room_fences();
         for (id, _) in cycle {
-            let lock = fences.get_or_init(&self.binding.scope, id);
-            match lock.try_lock_owned() {
-                Ok(guard)
-                    if !guard.is_active()
-                        && !fences.is_room_fenced(&self.binding.scope.space_id, id) =>
-                {
-                    guards.push(guard)
-                }
-                _ => {
-                    self.deferred.insert(id.clone());
-                    return Ok(());
-                }
-            }
+            let Some(guard) = self.try_rename_guard(id) else {
+                return Ok(());
+            };
+            guards.push(guard);
         }
         let intent = self.plan_withdrawal(Path::new(&old.path.relative), &stamp, &old.note)?;
         let Some(captured) = self.take_withdrawal(&intent)? else {
@@ -511,6 +501,24 @@ impl Worker<'_> {
                 })
     }
 
+    // A room may be opening locally while its SQL lease is still absent.
+    // Never wait or cross an await point with the namespace guard held.
+    fn try_rename_guard(
+        &mut self,
+        id: &NoteId,
+    ) -> Option<tokio::sync::OwnedMutexGuard<RoomFenceState>> {
+        let fences = self.store.room_fences();
+        let lock = fences.get_or_init(&self.binding.scope, id);
+        if let Ok(guard) = lock.try_lock_owned()
+            && !guard.is_active()
+            && !fences.is_room_fenced(&self.binding.scope.space_id, id)
+        {
+            return Some(guard);
+        }
+        self.deferred.insert(id.clone());
+        None
+    }
+
     async fn place_note(
         &mut self,
         target: PathBuf,
@@ -521,6 +529,14 @@ impl Worker<'_> {
         retire: Option<(PathBuf, FileStamp)>,
     ) -> Result<bool, VaultError> {
         let desired = desired(current, bytes.as_bytes());
+        let rename_guard = if retire.is_some() {
+            let Some(guard) = self.try_rename_guard(&desired.note) else {
+                return Ok(false);
+            };
+            Some(guard)
+        } else {
+            None
+        };
         let Some((intent, Placement::Applied { stamp, captured })) = self.place(
             target,
             expected,
@@ -532,6 +548,7 @@ impl Worker<'_> {
         else {
             return Ok(false);
         };
+        drop(rename_guard);
         self.confirm_installation(intent, stamp, captured, previous, false)
             .await
     }
@@ -1206,7 +1223,8 @@ impl Worker<'_> {
     }
 
     pub(super) fn has_pending_cleanup(&self, old: &NoteId, successor: &NoteId) -> bool {
-        self.journal.intents_for_note(old).next().is_some()
+        self.prior_displacements.pending_cleanup(old, successor)
+            || self.journal.intents_for_note(old).next().is_some()
             || self
                 .journal
                 .intents_for_note(successor)
@@ -1533,6 +1551,7 @@ impl Worker<'_> {
         // the vault. Consult SQL only for a matching physical file.
         let prior = self
             .prior_displacements
+            .by_file
             .get(&stamp.identity)
             .into_iter()
             .flatten()
@@ -2041,6 +2060,7 @@ impl Worker<'_> {
         // replaced note before SQL retires the handoff so chained RPC replays
         // keep tracking cleanup under the current successor while preserving
         // the origin note for purge handoffs.
+        self.journal.clear_conversion_name(&handoff.old_note)?;
         self.promote_conversion_cleanup(&handoff.old_note, &successor)?;
         match self
             .store

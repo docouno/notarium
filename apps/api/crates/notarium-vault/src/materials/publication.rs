@@ -453,6 +453,17 @@ impl ReservedMaterials {
                     self.flag_path_error(target, error)?;
                 }
             }
+            // Cancel unpublished targets even if the next name is also
+            // blocked. A pending operation or a real file still owns its path.
+            for target in &stale {
+                if self
+                    .records
+                    .get(target)
+                    .is_some_and(|record| record.current.is_none() && record.pending.is_none())
+                {
+                    self.update(vault, target.clone(), None)?;
+                }
+            }
             // Keep the old spelling as a witness until the new name is
             // confirmed. Never move an entire project or a manual edit.
             let source = stale.iter().find_map(|target| {
@@ -656,7 +667,6 @@ impl ReservedMaterials {
         let path = target.path().to_owned();
         let missing = vault.entry_kind(&path)?.is_none();
         if missing
-            && target == &Target::Schema
             && record.external_change()
             && let (Some(current), Some((desired, _))) = (&record.current, &desired)
             && &current.version != desired
@@ -2014,6 +2024,70 @@ mod tests {
                     && issue.kind == ReservedConflictKind::DisplacedChange),
             "independent slot archive must remain after unbinding"
         );
+    }
+
+    #[test]
+    fn new_skill_revision_can_publish_after_a_manual_edit_moves_away() {
+        let (_directory, roots, binding) = fixture();
+        let vault = roots.vault().unwrap();
+        let mut state = ReservedMaterials::open(roots.private_dir(), &binding).unwrap();
+        let path = Path::new(".abilities/audit.md");
+        let absolute = vault.path_for_watcher().join(path);
+        let note = NoteId::from_bytes([32; 16]);
+        let desired = |version| {
+            Some((
+                path.to_owned(),
+                RevisionId::from_bytes([version; 16]),
+                vec![version],
+            ))
+        };
+        state.update_ability(vault, &note, desired(1)).unwrap();
+        fs::write(&absolute, b"manual").unwrap();
+        state.observe_reserved(vault, path).unwrap();
+        state.update_ability(vault, &note, desired(2)).unwrap();
+        let saved = absolute.with_extension("saved");
+        fs::rename(&absolute, &saved).unwrap();
+        let mut state = ReservedMaterials::open(roots.private_dir(), &binding).unwrap();
+        assert!(
+            state
+                .observe_reserved(vault, path)
+                .unwrap()
+                .1
+                .contains(&note)
+        );
+        state.update_ability(vault, &note, desired(1)).unwrap();
+        assert!(!absolute.exists());
+        state.update_ability(vault, &note, desired(2)).unwrap();
+        assert_eq!(fs::read(&absolute).unwrap(), [2]);
+        assert_eq!(fs::read(saved).unwrap(), b"manual");
+        assert!(state.conflicts().next().is_none());
+    }
+
+    #[test]
+    fn blocked_skill_rename_releases_its_unpublished_old_path() {
+        let (_directory, roots, binding) = fixture();
+        let vault = roots.vault().unwrap();
+        let mut state = ReservedMaterials::open(roots.private_dir(), &binding).unwrap();
+        let note = NoteId::from_bytes([33; 16]);
+        for parent in ["alpha", "beta"] {
+            fs::write(vault.path_for_watcher().join(parent), "manual").unwrap();
+            let path = Path::new(parent).join(".abilities/audit.md");
+            state
+                .update_ability(
+                    vault,
+                    &note,
+                    Some((path.clone(), RevisionId::from_bytes([34; 16]), vec![1])),
+                )
+                .unwrap();
+            let reopened = ReservedMaterials::open(roots.private_dir(), &binding).unwrap();
+            assert_eq!(
+                reopened
+                    .conflicts()
+                    .map(|issue| issue.path.clone())
+                    .collect::<Vec<_>>(),
+                [path]
+            );
+        }
     }
 
     #[test]

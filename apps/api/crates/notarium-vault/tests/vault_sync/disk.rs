@@ -2594,3 +2594,56 @@ async fn replacing_a_quarantined_unbound_file_with_independent_markdown_imports_
     worker.shutdown().await.unwrap();
     fixture.runtime.shutdown().await.unwrap();
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn offline_move_waits_for_an_unreadable_source_directory() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::open().await;
+    let source = fixture.root.join("blocked");
+    fs::create_dir(&source).unwrap();
+    let from = source.join("a.md");
+    let to = fixture.root.join("b.md");
+    fs::write(&from, "# Moved\n").unwrap();
+    let worker = fixture.start().await;
+    let before = ready(&mut worker.status(), |_| disk_id(&from).is_some()).await;
+    let id = disk_id(&from).unwrap();
+    worker.shutdown().await.unwrap();
+
+    fs::rename(from, &to).unwrap();
+    fs::set_permissions(&source, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read_dir(&source).is_ok() {
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o700)).unwrap();
+        fixture.runtime.shutdown().await.unwrap();
+        return;
+    }
+    let worker = fixture.start().await;
+    let mut status = worker.status();
+    let held = ready(&mut status, |_| true).await;
+    fs::set_permissions(&source, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(
+        held.cursor, before.cursor,
+        "an ambiguous move must not create a copy"
+    );
+    assert!(conflict_at(
+        &held,
+        "blocked/a.md",
+        ConflictReason::UnsafePath
+    ));
+    let after = ready(&mut status, |s| {
+        s.cursor > held.cursor && s.conflicts.is_empty()
+    })
+    .await;
+    assert_eq!(after.cursor.get(), before.cursor.get() + 1);
+    assert_eq!(disk_id(&to), Some(id.clone()));
+    let note = fixture
+        .store
+        .read_vault_note(&context(&fixture.scope), &id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(note.slug, "b");
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}

@@ -1560,3 +1560,34 @@ async fn polling_imports_an_unbound_file_when_read_access_returns_with_unchanged
     assert_eq!(current.carrier, "# Incoming\n");
     fixture.runtime.shutdown().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn single_rename_waits_for_room_admission_before_changing_names() {
+    let fixture = Fixture::open().await;
+    let note = fixture.create("before", 101).await;
+    let old = fixture.root.join("before.md");
+    let new = fixture.root.join("after.md");
+    let worker = fixture.start().await;
+    ready(&mut worker.status(), |_| old.exists()).await;
+    worker.shutdown().await.unwrap();
+
+    let through = fixture.rename(&note, "after", 102).await;
+    // The local room is being admitted. The active lease is not yet visible in SQL.
+    let fence = fixture
+        .store
+        .room_fences()
+        .get_or_init(&fixture.scope, &note);
+    let admission = fence.lock().await;
+    let worker = fixture.start().await;
+    let mut status = worker.status();
+    ready(&mut status, |state| state.cursor == through).await;
+    assert_eq!(disk_id(&old).as_ref(), Some(&note));
+    assert!(!new.exists());
+    drop(admission);
+    ready(&mut status, |_| {
+        disk_id(&new).as_ref() == Some(&note) && !old.exists()
+    })
+    .await;
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}

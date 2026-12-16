@@ -83,6 +83,9 @@ struct Inbox {
 struct State {
     window: Window,
     loss: u64,
+    // Unlike local queue overflow, a backend loss can also leave entire
+    // subtrees unwatched. Keep that fact across drained event windows.
+    backend_lost: bool,
 }
 
 impl Inbox {
@@ -92,6 +95,7 @@ impl Inbox {
         let event = match event {
             Ok(event) if !event.need_rescan() => event,
             _ => {
+                state.backend_lost = true;
                 Self::lose(&mut state, now);
                 self.ready.notify_one();
                 return;
@@ -156,7 +160,7 @@ impl Inbox {
 
     fn quiet_since(&self, loss: u64) -> bool {
         let state = self.state.lock().expect("vault watcher inbox");
-        state.loss == loss && state.window.dirty.is_empty()
+        !state.backend_lost && state.loss == loss && state.window.dirty.is_empty()
     }
 
     fn finish_window(state: &mut State) -> Dirty {
@@ -346,13 +350,14 @@ fn native_watch(inbox: &Arc<Inbox>) -> notify::Result<RecommendedWatcher> {
     Ok(watcher)
 }
 
-fn inaccessible_descendant(error: &notify::Error, root: &Path) -> bool {
-    matches!(&error.kind, notify::ErrorKind::Io(error) if path_error(error))
-        && !error.paths.is_empty()
-        && error
-            .paths
-            .iter()
-            .all(|path| path != root && path.starts_with(root))
+fn can_poll(error: &notify::Error, root: &Path) -> bool {
+    matches!(error.kind, notify::ErrorKind::MaxFilesWatch)
+        || matches!(&error.kind, notify::ErrorKind::Io(error) if path_error(error))
+            && !error.paths.is_empty()
+            && error
+                .paths
+                .iter()
+                .all(|path| path != root && path.starts_with(root))
 }
 
 fn polling() -> WatchBackend {
@@ -375,7 +380,7 @@ impl VaultWatch {
         });
         let backend = match native_watch(&inbox) {
             Ok(watcher) => WatchBackend::Native { _watcher: watcher },
-            Err(error) if inaccessible_descendant(&error, root) => polling(),
+            Err(error) if can_poll(&error, root) => polling(),
             Err(error) => return Err(error),
         };
         Ok(Self { inbox, backend })
@@ -386,19 +391,26 @@ impl VaultWatch {
     }
 
     pub fn restore_native(&mut self, restore_coverage: bool) -> notify::Result<Coverage> {
-        match &mut self.backend {
-            WatchBackend::Polling { next_retry } if Instant::now() < *next_retry => {
-                return Ok(Coverage::Unchanged);
-            }
-            WatchBackend::Native { .. } if !restore_coverage => return Ok(Coverage::Unchanged),
-            _ => {}
+        if let WatchBackend::Polling { next_retry } = &self.backend
+            && Instant::now() < *next_retry
+        {
+            return Ok(Coverage::Unchanged);
+        }
+        // Clear before registration so another loss during installation
+        // invalidates this cut and schedules a fresh subscription.
+        let lost = {
+            let mut state = self.inbox.state.lock().expect("vault watcher inbox");
+            std::mem::take(&mut state.backend_lost)
+        };
+        if !self.is_polling() && !restore_coverage && !lost {
+            return Ok(Coverage::Unchanged);
         }
         match native_watch(&self.inbox) {
             Ok(watcher) => {
                 self.backend = WatchBackend::Native { _watcher: watcher };
                 Ok(Coverage::Restored)
             }
-            Err(error) if inaccessible_descendant(&error, &self.inbox.root) => {
+            Err(error) if can_poll(&error, &self.inbox.root) => {
                 self.backend = polling();
                 Ok(Coverage::Poll)
             }
@@ -411,6 +423,14 @@ impl VaultWatch {
         if self.is_polling() {
             self.backend = polling();
         }
+    }
+
+    pub fn backend_lost(&self) -> bool {
+        self.inbox
+            .state
+            .lock()
+            .expect("vault watcher inbox")
+            .backend_lost
     }
 
     pub fn loss(&self) -> u64 {
@@ -468,21 +488,50 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn backend_loss_reinstalls_watch_for_a_missed_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let mut watch = VaultWatch::open(root.path()).unwrap();
+        let WatchBackend::Native { _watcher: watcher } = &mut watch.backend else {
+            panic!("expected native watcher");
+        };
+        // Model a missed directory creation without overflowing the host queue.
+        watcher.unwatch(root.path()).unwrap();
+        std::fs::create_dir(root.path().join("missed")).unwrap();
+        watch.inbox.push(Ok(
+            Event::new(EventKind::Other).set_flag(notify::event::Flag::Rescan)
+        ));
+        assert!(watch.take().rescan);
+        assert!(matches!(
+            watch.restore_native(false).unwrap(),
+            Coverage::Restored
+        ));
+        let path = Path::new("missed/later.md");
+        std::fs::write(root.path().join(path), "new").unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !watch.next().await.paths.contains(path) {}
+        })
+        .await
+        .unwrap();
+    }
+
     #[test]
-    fn only_a_blocked_descendant_allows_polling() {
+    fn polling_handles_watch_limits_and_blocked_descendants_but_not_root_errors() {
         use std::io;
 
         let inbox = inbox();
+        assert!(can_poll(
+            &notify::Error::new(notify::ErrorKind::MaxFilesWatch),
+            &inbox.root
+        ));
         let denied = || notify::Error::io(io::Error::from(io::ErrorKind::PermissionDenied));
-        assert!(inaccessible_descendant(
+        assert!(can_poll(
             &denied().add_path("/vault/blocked".into()),
             &inbox.root
         ));
-        assert!(!inaccessible_descendant(
-            &denied().add_path("/vault".into()),
-            &inbox.root
-        ));
-        assert!(!inaccessible_descendant(&denied(), &inbox.root));
+        assert!(!can_poll(&denied().add_path("/vault".into()), &inbox.root));
+        assert!(!can_poll(&denied(), &inbox.root));
     }
 
     #[test]

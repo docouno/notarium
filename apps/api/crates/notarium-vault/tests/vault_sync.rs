@@ -2414,6 +2414,18 @@ async fn full_reconciliation_preserves_large_canonical_notes() {
         assert!(fs::read_to_string(&path).unwrap() == expected, "{path:?}");
     }
     worker.shutdown().await.unwrap();
+
+    // Even tiny replacements require the writer to read their large bases.
+    // Present all of them in one inventory to exercise the byte limit alone.
+    for index in 1..=NOTES {
+        fs::write(fixture.root.join(format!("large-{index}.md")), "short\n").unwrap();
+    }
+    let worker = fixture.start().await;
+    let shortened = ready(&mut worker.status(), |_| true).await;
+    assert_eq!(shortened.cursor.get(), head.get() + u64::from(NOTES));
+    assert!(shortened.conflicts.is_empty(), "{shortened:?}");
+    assert!(shortened.work.write_batches >= 8, "{shortened:?}");
+    worker.shutdown().await.unwrap();
     fixture.runtime.shutdown().await.unwrap();
 }
 

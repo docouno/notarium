@@ -131,7 +131,6 @@ impl Worker<'_> {
                 DocClass::EncryptedNote,
                 &request.input.new_note,
             )?;
-            self.vault.probe_conversion(&target)?;
             let prepared = PendingMint {
                 key: request.identity.key.clone(),
                 scope: request.identity.scope.clone(),
@@ -223,7 +222,9 @@ impl Worker<'_> {
             .await?
         {
             self.vault.check_git()?;
-            self.vault.conversion_parent(&prepared.target)?;
+            // A preparation can survive a restart and a change of mount
+            // or permissions. Admission always needs a fresh recovery probe.
+            self.vault.probe_conversion(&prepared.target)?;
             if self
                 .read_disk(&prepared.target)?
                 .is_some_and(|file| file.stamp == prepared.old_file)
@@ -295,6 +296,23 @@ impl Worker<'_> {
         }
         .await;
         match result {
+            Ok(publication)
+                if publication != ConversionPublication::Pending && self.has_prior_bindings =>
+            {
+                let prior = self
+                    .store
+                    .has_prior_vault_handoff(
+                        &self.config.context,
+                        &self.binding,
+                        &committed.value.old_note,
+                        &committed.value.new_note.note,
+                    )
+                    .await;
+                match prior {
+                    Ok(false) => publication,
+                    Ok(true) | Err(_) => ConversionPublication::Pending,
+                }
+            }
             Ok(publication) => publication,
             Err(error) => {
                 tracing::warn!(%error, "encrypted conversion publication remains pending");

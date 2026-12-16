@@ -135,6 +135,8 @@ pub struct VaultWork {
     pub parsed_carriers: u64,
     pub pending_intents_examined: u64,
     pub folder_attempts: u64,
+    #[cfg(feature = "test-support")]
+    pub write_batches: u64,
     /// Handoff rows loaded by the regular worker poll.
     pub polled_handoffs: u64,
 }
@@ -349,7 +351,7 @@ struct Worker<'a> {
     known: HashMap<String, VaultObservation>,
     retry_paths: HashSet<PathBuf>,
     unresolved_moves: HashMap<NoteId, disk::MoveClaims>,
-    prior_displacements: HashMap<crate::filesystem::FileIdentity, Vec<Option<NoteId>>>,
+    prior_displacements: crate::journal::PriorDisplacements,
     unpublished_names: HashMap<NoteId, DiskConflict>,
     deferred: HashSet<NoteId>,
     waiting_for_path: HashMap<String, PathWaiters>,
@@ -418,16 +420,9 @@ impl<'a> Worker<'a> {
                 },
             )?;
         let known = HashMap::new();
-        let mut prior_displacements = HashMap::new();
-        for (identity, owner) in journal
+        let prior_displacements = journal
             .prior_displacements(roots.private_dir())
-            .map_err(VaultError::Journal)?
-        {
-            prior_displacements
-                .entry(identity)
-                .or_insert_with(Vec::new)
-                .push(owner);
-        }
+            .map_err(VaultError::Journal)?;
         Ok(Self {
             roots,
             vault,
@@ -881,6 +876,9 @@ impl<'a> Worker<'a> {
         // The worker may already have drained pairs while waiting for Git.
         // Keep them in order across inventory retries until disk admission.
         dirty.merge(self.watcher.take());
+        if self.watcher.backend_lost() {
+            return Ok(false);
+        }
         dirty.paths.clear();
         dirty.rescan = false;
         self.recover_captures(None)?;
@@ -966,6 +964,7 @@ impl<'a> Worker<'a> {
                 return Ok(false);
             }
             let key = handoff.observation.path.key.clone();
+            self.journal.clear_conversion_name(&handoff.old_note)?;
             match self
                 .store
                 .complete_vault_purge(
