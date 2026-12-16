@@ -69,20 +69,58 @@ pub(crate) struct ConversionName {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum CaptureOwner {
     Note(NoteId),
-    Conversion(NoteId),
+    Conversion {
+        old: Option<NoteId>,
+        successor: NoteId,
+    },
 }
 
 impl CaptureOwner {
-    pub fn note(&self) -> &NoteId {
-        match self {
-            Self::Note(note) | Self::Conversion(note) => note,
-        }
+    pub fn conversion(old: Option<NoteId>, successor: NoteId) -> Self {
+        Self::Conversion { old, successor }
+    }
+
+    pub fn notes(&self) -> impl Iterator<Item = &NoteId> {
+        let (first, second) = match self {
+            Self::Note(note) => (note, None),
+            Self::Conversion { old, successor } => (successor, old.as_ref()),
+        };
+        std::iter::once(first).chain(second)
     }
 
     pub fn belongs_to(&self, old: &NoteId, successor: &NoteId) -> bool {
         match self {
             Self::Note(note) => note == old,
-            Self::Conversion(note) => note == old || note == successor,
+            Self::Conversion {
+                old: origin,
+                successor: current,
+            } => {
+                origin
+                    .as_ref()
+                    .is_some_and(|note| note == old || note == successor)
+                    || current == old
+                    || current == successor
+            }
+        }
+    }
+
+    pub fn owns_purge_note(&self, note: &NoteId) -> bool {
+        match self {
+            Self::Note(owner) => owner == note,
+            Self::Conversion { old, .. } => old.as_ref() == Some(note),
+        }
+    }
+
+    pub fn promote_to_conversion(&self, old: &NoteId, successor: &NoteId) -> Self {
+        match self {
+            Self::Note(note) => Self::Conversion {
+                old: Some(note.clone()),
+                successor: successor.clone(),
+            },
+            Self::Conversion { old: origin, .. } => Self::Conversion {
+                old: origin.clone().or_else(|| Some(old.clone())),
+                successor: successor.clone(),
+            },
         }
     }
 }
@@ -150,7 +188,7 @@ impl Intent {
                 [Some(expected), None, None],
                 match owner {
                     CaptureOwner::Note(note) => Some(note),
-                    CaptureOwner::Conversion(_) => None,
+                    CaptureOwner::Conversion { .. } => None,
                 },
             ),
             _ => ([None; 3], None),
@@ -313,7 +351,7 @@ impl Journal {
             let dir = space.open_dir_nofollow(name)?;
             for (_, capture) in read_records::<ArchivedCapture>(&dir, "capture", MAX_ENTRY_BYTES)? {
                 let owner = match capture.owner {
-                    CaptureOwner::Conversion(_) => None,
+                    CaptureOwner::Conversion { .. } => None,
                     CaptureOwner::Note(note) => Some(note),
                 };
                 identities.push((capture.expected.identity, owner));
@@ -387,11 +425,21 @@ impl Journal {
         {
             index(&mut self.retiring_paths, path.clone(), intent.id, insert);
         }
-        let note = match &intent.action {
-            Action::Publish(action) => &action.desired.note,
-            Action::Withdraw { owner, .. } => owner.note(),
-        };
-        index(&mut self.intents_by_note, note.clone(), intent.id, insert);
+        match &intent.action {
+            Action::Publish(action) => {
+                index(
+                    &mut self.intents_by_note,
+                    action.desired.note.clone(),
+                    intent.id,
+                    insert,
+                );
+            }
+            Action::Withdraw { owner, .. } => {
+                for note in owner.notes() {
+                    index(&mut self.intents_by_note, note.clone(), intent.id, insert);
+                }
+            }
+        }
         for (stamp, _) in intent.witnesses() {
             index(
                 &mut self.intents_by_identity,
@@ -726,15 +774,14 @@ impl Journal {
     }
 
     fn index_capture(&mut self, capture: &ArchivedCapture, insert: bool) {
-        let note = match &capture.owner {
-            CaptureOwner::Note(note) | CaptureOwner::Conversion(note) => note,
-        };
-        index(
-            &mut self.captures_by_note,
-            note.clone(),
-            capture.operation,
-            insert,
-        );
+        for note in capture.owner.notes() {
+            index(
+                &mut self.captures_by_note,
+                note.clone(),
+                capture.operation,
+                insert,
+            );
+        }
         index(
             &mut self.captures_by_identity,
             file_identity(&capture.expected.identity),

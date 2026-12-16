@@ -2855,8 +2855,8 @@ async fn chained_conversion_retains_original_plaintext_owner_for_cleanup_pending
         serde_json::from_slice(&fs::read(capture_files[0].path()).unwrap()).unwrap();
     assert_eq!(
         capture_json["owner"],
-        serde_json::json!({ "Conversion": note_c }),
-        "chained transfer capture must be attributed to current successor C"
+        serde_json::json!({ "Conversion": { "old": note_a, "successor": note_c } }),
+        "chained transfer capture must be attributed to current successor C while preserving origin A"
     );
     let pending = worker
         .mint_and_purge(mint_c_mutation.clone())
@@ -3245,10 +3245,9 @@ async fn worker_cleanup_retries_retain_private_capture_across_source_barrier_fai
     fs::set_permissions(&drafts, fs::Permissions::from_mode(0o300)).unwrap();
     let worker = fixture.start().await;
     let mut status = worker.status();
-    let mut dirs = ready(&mut status, |_| parked.exists())
-        .await
-        .work
-        .enumerated_directories;
+    let initial_state = ready(&mut status, |_| parked.exists()).await;
+    let mut dirs = initial_state.work.enumerated_directories;
+    let mut polled = initial_state.work.polled_handoffs;
     assert!(
         parked.exists(),
         "capture must be relocated to vault-recovery"
@@ -3257,12 +3256,12 @@ async fn worker_cleanup_retries_retain_private_capture_across_source_barrier_fai
     for mode in [0o300, 0o200, 0o000] {
         fs::set_permissions(&drafts, fs::Permissions::from_mode(mode)).unwrap();
         worker.reconcile().await.unwrap();
-        dirs = ready(&mut status, |state| {
-            state.work.enumerated_directories > dirs
+        let next = ready(&mut status, |state| {
+            state.work.polled_handoffs > polled && state.work.enumerated_directories > dirs
         })
-        .await
-        .work
-        .enumerated_directories;
+        .await;
+        dirs = next.work.enumerated_directories;
+        polled = next.work.polled_handoffs;
         assert!(
             parked.exists(),
             "worker retry under source mode {mode:#o} must not unlink unverified capture"
@@ -3277,6 +3276,11 @@ async fn worker_cleanup_retries_retain_private_capture_across_source_barrier_fai
             json["parked"],
             serde_json::json!(false),
             "source barrier is still unverified under mode {mode:#o}: {json}"
+        );
+        assert_eq!(
+            json["retained_at"],
+            serde_json::json!(parked),
+            "capture record must point to private recovery path under mode {mode:#o}: {json}"
         );
         assert_eq!(
             fixture
@@ -3467,6 +3471,754 @@ async fn chained_conversion_unapplied_note_intent_keeps_cleanup_pending_for_rpc_
     assert_eq!(pending.publication, ConversionPublication::CleanupPending);
 
     drop(held_stage);
+    let complete = worker.mint_and_purge(mint_c_mutation).await.unwrap();
+    assert_eq!(complete.publication, ConversionPublication::Complete);
+    let cleared = ready(&mut worker.status(), |state| state.conflicts.is_empty()).await;
+    assert!(cleared.conflicts.is_empty(), "{cleared:?}");
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn conversion_moved_copy_withdrawal_still_holds_purge_handoff_when_successor_is_purged() {
+    use notarium_vault::filesystem::VaultDir;
+
+    const ARMOR: &str = include_str!("../../../notarium-syntax/tests/fixtures/age-v1.asc");
+    let fixture = Fixture::open().await;
+    let note_a = fixture.create("before-purge", 220).await;
+    let worker = fixture.start().await;
+    let before = Path::new("before-purge.md");
+    let before_file = fixture.root.join(before);
+    ready(&mut worker.status(), |_| {
+        disk_id(&before_file) == Some(note_a.clone())
+    })
+    .await;
+    worker.shutdown().await.unwrap();
+
+    let ctx = context(&fixture.scope);
+    let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
+    let vault = fixture.roots.vault().unwrap();
+    let s0 = vault.read(before, 8192).unwrap().unwrap();
+    let base_a = fixture
+        .store
+        .read_vault_note(&ctx, &note_a)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Commit A -> B in SQL while an unconfirmed applied move of A exists at after.md.
+    let note_b = NoteId::from_bytes([221; 16]);
+    let cipher_b = format!("---\nclass: encrypted-note\ntitle: b\n---\n```age\n{ARMOR}```\n");
+    fixture
+        .store
+        .mint_and_purge(
+            ctx.clone(),
+            Mutation {
+                identity: identity(&fixture.scope, 221),
+                preconditions: Preconditions {
+                    revision: Some(base_a.note.revision.clone()),
+                    ..Default::default()
+                },
+                input: MintAndPurge {
+                    old_note: note_a.clone(),
+                    expected_revision: base_a.note.revision.clone(),
+                    new_note: note_b.clone(),
+                    new_slug: None,
+                    encrypted_carrier: cipher_b,
+                },
+            },
+        )
+        .await
+        .unwrap();
+
+    let after = Path::new("after-purge.md");
+    let after_file = fixture.root.join(after);
+    let after_body =
+        carrier::materialize("# Moved plaintext copy of A\n", DocClass::UserDoc, &note_a).unwrap();
+    fs::write(&after_file, &after_body).unwrap();
+    let after_stamp = vault.read(after, 8192).unwrap().unwrap().stamp;
+    let op_move = ContentDigest::from_bytes([0x81; 32]);
+    let journal_dir = fixture
+        .roots
+        .data_root()
+        .root()
+        .join(format!("vault-notes-{}", binding.scope.space_id))
+        .join(binding.generation.to_hex());
+    fs::create_dir_all(&journal_dir).unwrap();
+    let i_move = serde_json::json!({
+        "scope": binding.scope,
+        "generation": binding.generation,
+        "id": op_move,
+        "target": after,
+        "disposing": false,
+        "action": { "Publish": {
+            "desired": { "note": note_a, "revision": base_a.note.revision,
+                "carrier_digest": base_a.carrier_digest, "disk_digest": after_stamp.digest },
+            "purpose": "Note", "expected": null, "staged": after_stamp,
+            "retire": [before, s0.stamp], "abandoned": false,
+        }}
+    });
+    fs::write(
+        journal_dir.join(format!("{}.intent", op_move.to_hex())),
+        serde_json::to_vec(&i_move).unwrap(),
+    )
+    .unwrap();
+    // Hold after.md open writable and temporarily move before.md aside so
+    // confirm_installation withdraws after.md under Conversion { old: Some(A), successor: B }
+    // without completing A -> B yet.
+    let held_after = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&after_file)
+        .unwrap();
+    let before_backup = fixture.root.join(".before-backup.tmp");
+    fs::rename(&before_file, &before_backup).unwrap();
+
+    let worker = fixture.start().await;
+    ready(&mut worker.status(), |state| {
+        !after_file.exists()
+            && state
+                .conflicts
+                .iter()
+                .any(|issue| issue.reason == ConflictReason::CaptureUnverified)
+    })
+    .await;
+    worker.shutdown().await.unwrap();
+    drop(held_after);
+
+    let capture_files: Vec<_> = fs::read_dir(&journal_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("capture"))
+        .collect();
+    assert_eq!(capture_files.len(), 1);
+    let capture_json: serde_json::Value =
+        serde_json::from_slice(&fs::read(capture_files[0].path()).unwrap()).unwrap();
+    assert_eq!(
+        capture_json["owner"],
+        serde_json::json!({ "Conversion": { "old": note_a, "successor": note_b } }),
+        "moved-copy withdrawal must preserve origin note A alongside successor B"
+    );
+    fs::remove_file(capture_files[0].path()).unwrap();
+
+    // Now test an unresolved Conversion { old: Some(A), successor: B } withdrawal at
+    // after.md when B is purged (mutating vault_handoffs to old_note: A, new_note: None).
+    fs::rename(&before_backup, &before_file).unwrap();
+    fs::write(&after_file, "# Duplicate copy at renamed path\n").unwrap();
+    let disputed_stamp = vault.read(after, 8192).unwrap().unwrap().stamp;
+    let op_withdraw = ContentDigest::from_bytes([0x82; 32]);
+    let withdraw = serde_json::json!({
+        "scope": binding.scope,
+        "generation": binding.generation,
+        "id": op_withdraw,
+        "target": after,
+        "disposing": false,
+        "action": { "Withdraw": {
+            "expected": disputed_stamp,
+            "owner": { "Conversion": { "old": note_a, "successor": note_b } },
+        }},
+    });
+    fs::write(
+        journal_dir.join(format!("{}.intent", op_withdraw.to_hex())),
+        serde_json::to_vec(&withdraw).unwrap(),
+    )
+    .unwrap();
+    // Overwrite after.md so take_withdrawal records ChangedWhilePublishing and keeps the intent.
+    fs::write(&after_file, "# Edited duplicate copy without header\n").unwrap();
+
+    // Purge successor B -> SQL mutates A's handoff in place to (old_note: A, new_note: None).
+    fixture
+        .store
+        .delete_note(
+            ctx.clone(),
+            Mutation {
+                identity: identity(&fixture.scope, 222),
+                preconditions: Preconditions::default(),
+                input: DeleteNote {
+                    note: note_b,
+                    disposition: DeleteDisposition::Purge,
+                },
+            },
+        )
+        .await
+        .unwrap();
+
+    let worker = fixture.start().await;
+    let blocked = ready(&mut worker.status(), |state| {
+        !before_file.exists()
+            && state
+                .conflicts
+                .iter()
+                .any(|issue| issue.path == "after-purge.md")
+    })
+    .await;
+    assert!(!before_file.exists(), "{blocked:?}");
+    assert_eq!(
+        fixture
+            .store
+            .vault_handoffs_page(&ctx, &binding, None, 256)
+            .await
+            .unwrap()
+            .len(),
+        1,
+        "purge handoff for A must stay open while Conversion {{ old: A, successor: B }} withdrawal is unresolved"
+    );
+    let _ = VaultDir::operation_slot(after, &op_withdraw.to_hex()).unwrap();
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn chained_conversion_unapplied_moved_note_intent_keeps_cleanup_pending_for_rpc_replay() {
+    use notarium_vault::filesystem::VaultDir;
+
+    const ARMOR: &str = include_str!("../../../notarium-syntax/tests/fixtures/age-v1.asc");
+    let fixture = Fixture::open().await;
+    let note_a = fixture.create("chain-origin", 223).await;
+    let worker = fixture.start().await;
+    let origin = Path::new("chain-origin.md");
+    let origin_file = fixture.root.join(origin);
+    ready(&mut worker.status(), |_| {
+        disk_id(&origin_file) == Some(note_a.clone())
+    })
+    .await;
+    worker.shutdown().await.unwrap();
+
+    let ctx = context(&fixture.scope);
+    let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
+    let vault = fixture.roots.vault().unwrap();
+    let s0 = vault.read(origin, 8192).unwrap().unwrap();
+    let base_a = fixture
+        .store
+        .read_vault_note(&ctx, &note_a)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Stage an unapplied PublishPurpose::Note move intent at moved.md (different path
+    // from handoff origin.md) and hold its plaintext stage open writable.
+    let moved = Path::new("chain-moved.md");
+    let op_move = ContentDigest::from_bytes([0x83; 32]);
+    let slot_move = VaultDir::operation_slot(moved, &op_move.to_hex()).unwrap();
+    let staged_body =
+        carrier::materialize("# Unapplied moved stage of A\n", DocClass::UserDoc, &note_a).unwrap();
+    let staged = vault
+        .stage(moved, &slot_move, staged_body.as_bytes())
+        .unwrap();
+    let held_stage = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(fixture.root.join(&slot_move))
+        .unwrap();
+
+    let journal_dir = fixture
+        .roots
+        .data_root()
+        .root()
+        .join(format!("vault-notes-{}", binding.scope.space_id))
+        .join(binding.generation.to_hex());
+    fs::create_dir_all(&journal_dir).unwrap();
+    let i_move = serde_json::json!({
+        "scope": binding.scope,
+        "generation": binding.generation,
+        "id": op_move,
+        "target": moved,
+        "disposing": false,
+        "action": { "Publish": {
+            "desired": { "note": note_a, "revision": base_a.note.revision,
+                "carrier_digest": base_a.carrier_digest, "disk_digest": staged.digest },
+            "purpose": "Note", "expected": null, "staged": staged,
+            "retire": [origin, s0.stamp], "abandoned": false,
+        }}
+    });
+    fs::write(
+        journal_dir.join(format!("{}.intent", op_move.to_hex())),
+        serde_json::to_vec(&i_move).unwrap(),
+    )
+    .unwrap();
+
+    // Offline chained conversions A -> B -> C keyed at origin.md.
+    let note_b = NoteId::from_bytes([224; 16]);
+    let cipher_b = format!("---\nclass: encrypted-note\ntitle: b\n---\n```age\n{ARMOR}```\n");
+    let mint_b = fixture
+        .store
+        .mint_and_purge(
+            ctx.clone(),
+            Mutation {
+                identity: identity(&fixture.scope, 224),
+                preconditions: Preconditions {
+                    revision: Some(base_a.note.revision.clone()),
+                    ..Default::default()
+                },
+                input: MintAndPurge {
+                    old_note: note_a.clone(),
+                    expected_revision: base_a.note.revision,
+                    new_note: note_b.clone(),
+                    new_slug: None,
+                    encrypted_carrier: cipher_b,
+                },
+            },
+        )
+        .await
+        .unwrap();
+
+    let note_c = NoteId::from_bytes([225; 16]);
+    let cipher_c = format!("---\nclass: encrypted-note\ntitle: c\n---\n```age\n{ARMOR}```\n");
+    let mint_c_mutation = Mutation {
+        identity: identity(&fixture.scope, 225),
+        preconditions: Preconditions {
+            revision: Some(mint_b.value.new_note.revision.clone()),
+            ..Default::default()
+        },
+        input: MintAndPurge {
+            old_note: note_b,
+            expected_revision: mint_b.value.new_note.revision,
+            new_note: note_c.clone(),
+            new_slug: None,
+            encrypted_carrier: cipher_c,
+        },
+    };
+    fixture
+        .store
+        .mint_and_purge(ctx.clone(), mint_c_mutation.clone())
+        .await
+        .unwrap();
+
+    let worker = fixture.start().await;
+    let state = ready(&mut worker.status(), |state| {
+        disk_id(&origin_file) == Some(note_c.clone()) && !state.conflicts.is_empty()
+    })
+    .await;
+    assert!(
+        state
+            .conflicts
+            .iter()
+            .any(|issue| issue.reason == ConflictReason::CaptureUnverified),
+        "{state:?}"
+    );
+    let pending = worker
+        .mint_and_purge(mint_c_mutation.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        pending.publication,
+        ConversionPublication::CleanupPending,
+        "RPC replay B -> C must report CleanupPending while moved plaintext stage of A is held"
+    );
+
+    drop(held_stage);
+    let complete = worker.mint_and_purge(mint_c_mutation).await.unwrap();
+    assert_eq!(complete.publication, ConversionPublication::Complete);
+    let cleared = ready(&mut worker.status(), |state| state.conflicts.is_empty()).await;
+    assert!(cleared.conflicts.is_empty(), "{cleared:?}");
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_conversion_unblocks_when_applied_move_intent_was_unresolved() {
+    const ARMOR: &str = include_str!("../../../notarium-syntax/tests/fixtures/age-v1.asc");
+    let fixture = Fixture::open().await;
+    let note_a = fixture.create("live-before", 226).await;
+    let worker = fixture.start().await;
+    let before = Path::new("live-before.md");
+    let after = Path::new("live-after.md");
+    let before_file = fixture.root.join(before);
+    let after_file = fixture.root.join(after);
+    ready(&mut worker.status(), |_| {
+        disk_id(&before_file) == Some(note_a.clone())
+    })
+    .await;
+    worker.shutdown().await.unwrap();
+
+    let ctx = context(&fixture.scope);
+    let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
+    let vault = fixture.roots.vault().unwrap();
+    let s0 = vault.read(before, 8192).unwrap().unwrap();
+    let rev1 = fixture
+        .store
+        .read_vault_note(&ctx, &note_a)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Seed an applied PublishPurpose::Note move intent for A at live-after.md with a
+    // mismatched carrier digest so confirm_observation fails with PortError::Domain(_)
+    // (InvalidDigest) while A is live, leaving op_move active in Watching with
+    // UnresolvedPublication while live-after.md has no SQL owner.
+    let after_body =
+        carrier::materialize("# Applied move copy of A\n", DocClass::UserDoc, &note_a).unwrap();
+    fs::write(&after_file, &after_body).unwrap();
+    let after_stamp = vault.read(after, 8192).unwrap().unwrap().stamp;
+    let op_move = ContentDigest::from_bytes([0x84; 32]);
+    let journal_dir = fixture
+        .roots
+        .data_root()
+        .root()
+        .join(format!("vault-notes-{}", binding.scope.space_id))
+        .join(binding.generation.to_hex());
+    fs::create_dir_all(&journal_dir).unwrap();
+    let i_move = serde_json::json!({
+        "scope": binding.scope,
+        "generation": binding.generation,
+        "id": op_move,
+        "target": after,
+        "disposing": false,
+        "action": { "Publish": {
+            "desired": { "note": note_a, "revision": rev1.note.revision,
+                "carrier_digest": ContentDigest::from_bytes([0xee; 32]),
+                "disk_digest": after_stamp.digest },
+            "purpose": "Note", "expected": null, "staged": after_stamp,
+            "retire": [before, s0.stamp], "abandoned": false,
+        }}
+    });
+    fs::write(
+        journal_dir.join(format!("{}.intent", op_move.to_hex())),
+        serde_json::to_vec(&i_move).unwrap(),
+    )
+    .unwrap();
+
+    let worker = fixture.start().await;
+    let mut status = worker.status();
+    let stalled = tokio::time::timeout(
+        Duration::from_secs(10),
+        ready(&mut status, |state| {
+            state.conflicts.iter().any(|issue| {
+                issue.path == "live-after.md"
+                    && issue.reason == ConflictReason::UnresolvedPublication
+            })
+        }),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("did not stall: {:?}", *status.borrow()));
+    assert!(before_file.exists(), "{stalled:?}");
+    assert_eq!(disk_id(&after_file), Some(note_a.clone()), "{stalled:?}");
+
+    // While the worker remains live and idle in Watching (no restart, no manual
+    // reconcile), commit A -> B in SQL. The worker must trigger reconcile_all via
+    // blocked_conversion, withdraw A's moved copy at live-after.md, and install B
+    // at live-before.md.
+    let note_b = NoteId::from_bytes([228; 16]);
+    let cipher_b = format!("---\nclass: encrypted-note\ntitle: b\n---\n```age\n{ARMOR}```\n");
+    fixture
+        .store
+        .mint_and_purge(
+            ctx.clone(),
+            Mutation {
+                identity: identity(&fixture.scope, 228),
+                preconditions: Preconditions {
+                    revision: Some(rev1.note.revision.clone()),
+                    ..Default::default()
+                },
+                input: MintAndPurge {
+                    old_note: note_a,
+                    expected_revision: rev1.note.revision,
+                    new_note: note_b.clone(),
+                    new_slug: None,
+                    encrypted_carrier: cipher_b,
+                },
+            },
+        )
+        .await
+        .unwrap();
+
+    let settled = tokio::time::timeout(
+        Duration::from_secs(10),
+        ready(&mut status, |state| {
+            disk_id(&before_file) == Some(note_b.clone())
+                && !after_file.exists()
+                && state.conflicts.is_empty()
+        }),
+    )
+    .await
+    .expect("live conversion must unblock an applied unresolved move intent without restart");
+    assert!(settled.conflicts.is_empty(), "{settled:?}");
+    assert!(
+        fixture
+            .store
+            .vault_handoffs_page(&ctx, &binding, None, 256)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn materialize_does_not_cancel_foreign_conversion_withdrawal_at_path() {
+    const ARMOR: &str = include_str!("../../../notarium-syntax/tests/fixtures/age-v1.asc");
+    let fixture = Fixture::open().await;
+    let note_a = fixture.create("foreign-before", 214).await;
+    let note_blocker = fixture.create("foreign-after", 215).await;
+    let worker = fixture.start().await;
+    let before = Path::new("foreign-before.md");
+    let after = Path::new("foreign-after.md");
+    let before_file = fixture.root.join(before);
+    let after_file = fixture.root.join(after);
+    ready(&mut worker.status(), |_| {
+        disk_id(&before_file) == Some(note_a.clone())
+            && disk_id(&after_file) == Some(note_blocker.clone())
+    })
+    .await;
+    worker.shutdown().await.unwrap();
+
+    let ctx = context(&fixture.scope);
+    let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
+    let vault = fixture.roots.vault().unwrap();
+    let s0 = vault.read(before, 8192).unwrap().unwrap();
+    let base_a = fixture
+        .store
+        .read_vault_note(&ctx, &note_a)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Overwrite foreign-after.md (owned in SQL by note_blocker) with an applied
+    // move copy of note_a so A -> B plans a Conversion withdrawal at foreign-after.md
+    // that conflicts with note_blocker's SQL observation.
+    let after_body =
+        carrier::materialize("# Applied move copy of A\n", DocClass::UserDoc, &note_a).unwrap();
+    fs::write(&after_file, &after_body).unwrap();
+    let after_stamp = vault.read(after, 8192).unwrap().unwrap().stamp;
+    let op_move = ContentDigest::from_bytes([0x85; 32]);
+    let journal_dir = fixture
+        .roots
+        .data_root()
+        .root()
+        .join(format!("vault-notes-{}", binding.scope.space_id))
+        .join(binding.generation.to_hex());
+    fs::create_dir_all(&journal_dir).unwrap();
+    let i_move = serde_json::json!({
+        "scope": binding.scope,
+        "generation": binding.generation,
+        "id": op_move,
+        "target": after,
+        "disposing": false,
+        "action": { "Publish": {
+            "desired": { "note": note_a, "revision": base_a.note.revision,
+                "carrier_digest": base_a.carrier_digest, "disk_digest": after_stamp.digest },
+            "purpose": "Note", "expected": null, "staged": after_stamp,
+            "retire": [before, s0.stamp], "abandoned": false,
+        }}
+    });
+    fs::write(
+        journal_dir.join(format!("{}.intent", op_move.to_hex())),
+        serde_json::to_vec(&i_move).unwrap(),
+    )
+    .unwrap();
+
+    let note_b = NoteId::from_bytes([216; 16]);
+    let cipher_b = format!("---\nclass: encrypted-note\ntitle: b\n---\n```age\n{ARMOR}```\n");
+    let mint_b_mutation = Mutation {
+        identity: identity(&fixture.scope, 216),
+        preconditions: Preconditions {
+            revision: Some(base_a.note.revision.clone()),
+            ..Default::default()
+        },
+        input: MintAndPurge {
+            old_note: note_a.clone(),
+            expected_revision: base_a.note.revision,
+            new_note: note_b.clone(),
+            new_slug: None,
+            encrypted_carrier: cipher_b,
+        },
+    };
+    fixture
+        .store
+        .mint_and_purge(ctx.clone(), mint_b_mutation.clone())
+        .await
+        .unwrap();
+
+    let worker = fixture.start().await;
+    let mut status = worker.status();
+    let state = tokio::time::timeout(
+        Duration::from_secs(10),
+        ready(&mut status, |state| {
+            disk_id(&before_file) == Some(note_b.clone())
+                && state
+                    .conflicts
+                    .iter()
+                    .any(|issue| issue.path == "foreign-after.md")
+        }),
+    )
+    .await
+    .expect("foreign-after.md conflict must remain reported after materialize(note_blocker)");
+    assert!(
+        state
+            .conflicts
+            .iter()
+            .any(|issue| issue.path == "foreign-after.md"),
+        "materialize(note_blocker) must not cancel A's conversion withdrawal: {state:?}"
+    );
+    let intent_files: Vec<_> = fs::read_dir(&journal_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("intent"))
+        .collect();
+    assert_eq!(
+        intent_files.len(),
+        1,
+        "conversion withdrawal intent must survive materialize(note_blocker)"
+    );
+    let intent_json: serde_json::Value =
+        serde_json::from_slice(&fs::read(intent_files[0].path()).unwrap()).unwrap();
+    assert_eq!(
+        intent_json["action"]["Withdraw"]["owner"],
+        serde_json::json!({ "Conversion": { "old": note_a, "successor": note_b } }),
+    );
+    let replay = worker.mint_and_purge(mint_b_mutation).await.unwrap();
+    assert_eq!(
+        replay.publication,
+        ConversionPublication::CleanupPending,
+        "retained conversion withdrawal must keep RPC replay in CleanupPending"
+    );
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn chained_conversion_promotes_preexisting_note_capture_for_rpc_replay() {
+    use notarium_vault::filesystem::VaultDir;
+
+    const ARMOR: &str = include_str!("../../../notarium-syntax/tests/fixtures/age-v1.asc");
+    let fixture = Fixture::open().await;
+    let note_a = fixture.create("promote-cap", 210).await;
+    let worker = fixture.start().await;
+    let target = Path::new("promote-cap.md");
+    let file = fixture.root.join(target);
+    ready(&mut worker.status(), |_| {
+        disk_id(&file) == Some(note_a.clone())
+    })
+    .await;
+    worker.shutdown().await.unwrap();
+
+    let ctx = context(&fixture.scope);
+    let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
+    let vault = fixture.roots.vault().unwrap();
+    let base_a = fixture
+        .store
+        .read_vault_note(&ctx, &note_a)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Seed a pre-existing Note(A) retained capture from before conversion started
+    // and hold it open writable so finish_conversion_handoff must promote it to
+    // Conversion { old: Some(A), successor: C }.
+    let op_prior = ContentDigest::from_bytes([0x86; 32]);
+    let slot = VaultDir::operation_slot(target, &op_prior.to_hex()).unwrap();
+    let staged_old = vault
+        .stage(target, &slot, b"# Prior displaced plaintext of A\n")
+        .unwrap();
+    let held_capture = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(fixture.root.join(&slot))
+        .unwrap();
+    let journal_dir = fixture
+        .roots
+        .data_root()
+        .root()
+        .join(format!("vault-notes-{}", binding.scope.space_id))
+        .join(binding.generation.to_hex());
+    fs::create_dir_all(&journal_dir).unwrap();
+    let capture_record = journal_dir.join(format!("{}.capture", op_prior.to_hex()));
+    let prior_capture = serde_json::json!({
+        "operation": op_prior,
+        "target": target,
+        "slot": slot,
+        "expected": staged_old,
+        "retained_at": fixture.root.join(&slot),
+        "unlocated": false,
+        "parked": false,
+        "disposing": false,
+        "owner": { "Note": note_a },
+    });
+    fs::write(&capture_record, serde_json::to_vec(&prior_capture).unwrap()).unwrap();
+
+    // Offline chained conversions A -> B -> C.
+    let note_b = NoteId::from_bytes([211; 16]);
+    let cipher_b = format!("---\nclass: encrypted-note\ntitle: b\n---\n```age\n{ARMOR}```\n");
+    let mint_b = fixture
+        .store
+        .mint_and_purge(
+            ctx.clone(),
+            Mutation {
+                identity: identity(&fixture.scope, 211),
+                preconditions: Preconditions {
+                    revision: Some(base_a.note.revision.clone()),
+                    ..Default::default()
+                },
+                input: MintAndPurge {
+                    old_note: note_a.clone(),
+                    expected_revision: base_a.note.revision,
+                    new_note: note_b.clone(),
+                    new_slug: None,
+                    encrypted_carrier: cipher_b,
+                },
+            },
+        )
+        .await
+        .unwrap();
+
+    let note_c = NoteId::from_bytes([212; 16]);
+    let cipher_c = format!("---\nclass: encrypted-note\ntitle: c\n---\n```age\n{ARMOR}```\n");
+    let mint_c_mutation = Mutation {
+        identity: identity(&fixture.scope, 212),
+        preconditions: Preconditions {
+            revision: Some(mint_b.value.new_note.revision.clone()),
+            ..Default::default()
+        },
+        input: MintAndPurge {
+            old_note: note_b,
+            expected_revision: mint_b.value.new_note.revision,
+            new_note: note_c.clone(),
+            new_slug: None,
+            encrypted_carrier: cipher_c,
+        },
+    };
+    fixture
+        .store
+        .mint_and_purge(ctx.clone(), mint_c_mutation.clone())
+        .await
+        .unwrap();
+
+    let worker = fixture.start().await;
+    let state = ready(&mut worker.status(), |state| {
+        disk_id(&file) == Some(note_c.clone()) && !state.conflicts.is_empty()
+    })
+    .await;
+    assert!(
+        state
+            .conflicts
+            .iter()
+            .any(|issue| issue.reason == ConflictReason::CaptureUnverified),
+        "{state:?}"
+    );
+    let promoted: serde_json::Value =
+        serde_json::from_slice(&fs::read(&capture_record).unwrap()).unwrap();
+    assert_eq!(
+        promoted["owner"],
+        serde_json::json!({ "Conversion": { "old": note_a, "successor": note_c } }),
+        "pre-existing Note(A) capture must be promoted to Conversion {{ old: A, successor: C }}"
+    );
+    let pending = worker
+        .mint_and_purge(mint_c_mutation.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        pending.publication,
+        ConversionPublication::CleanupPending,
+        "RPC replay B -> C must report CleanupPending while promoted Note(A) capture is held"
+    );
+
+    drop(held_capture);
     let complete = worker.mint_and_purge(mint_c_mutation).await.unwrap();
     assert_eq!(complete.publication, ConversionPublication::Complete);
     let cleared = ready(&mut worker.status(), |state| state.conflicts.is_empty()).await;

@@ -14,7 +14,7 @@ use notarium_core::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::{Conversion, ConversionPublication, HandoffTracker, VaultError, Worker};
+use super::{Conversion, ConversionPublication, VaultError, Worker};
 use crate::{
     carrier,
     filesystem::{FileStamp, GitBusy, path_error},
@@ -256,16 +256,13 @@ impl Worker<'_> {
             let successor = &committed.value.new_note.note;
             let old = &committed.value.old_note;
             self.recover_captures(Some((old, successor)))?;
-            let handoffs = HandoffTracker::load(&self.store, &self.config.context, &self.binding)
-                .await?;
-            if let Some(handoff) = handoffs
-                .iter()
-                .find(|item| item.old_note == committed.value.old_note)
+            if let Some(handoff) = self
+                .store
+                .vault_handoff_for(&self.config.context, &self.binding, old)
+                .await?
             {
                 let path = Path::new(&handoff.observation.path.relative);
-                return self
-                    .apply_conversion(handoff, path, successor)
-                    .await;
+                return self.apply_conversion(&handoff, path, successor).await;
             }
             let Some(observation) = self
                 .store
