@@ -588,12 +588,14 @@ impl CanonicalStore {
         binding: &VaultBinding,
         expected: VaultObservation,
         observed: VaultFileStamp,
+        claimed: Option<NoteId>,
         request: Mutation<ExternalObservation>,
     ) -> Result<ExternalObservationResult, PortError> {
         check_file(&observed)?;
         if request.input.note != expected.note
             || request.input.base_revision != expected.revision
             || request.input.disk_identity != observed.identity
+            || claimed.as_ref().is_some_and(|id| id != &expected.note)
         {
             return Err(observation_changed());
         }
@@ -605,6 +607,7 @@ impl CanonicalStore {
         let commit = VaultObservationCommit {
             prior: guard.observation_witness()?,
             observed,
+            claimed_note: claimed.is_some(),
         };
         notes::accept_external_observation_with_vault(self, ctx, request, Some((guard, commit)))
             .await
@@ -651,6 +654,37 @@ pub(crate) struct VaultWrite {
     binding: VaultBinding,
     change: VaultChange,
     watch_fence: Option<WatchFence>,
+}
+
+pub(crate) struct VaultBatchCheck {
+    watched_notes: Vec<NoteId>,
+    binding: VaultBinding,
+    path: VaultPath,
+    key_digest: ContentDigest,
+    file: VaultFileStamp,
+    claimed: Option<NoteId>,
+    live_owns_path: bool,
+}
+
+impl VaultBatchCheck {
+    pub(crate) async fn recheck_tx(&self, tx: &mut BackendConn<'_>) -> Result<(), PortError> {
+        if !self.watched_notes.is_empty()
+            && are_any_notes_purge_fenced_tx(tx, &self.binding.scope.space_id, &self.watched_notes)
+                .await?
+        {
+            return Err(DomainError::ResourceNotFound.into());
+        }
+        guarded_candidate_tx(
+            tx,
+            &self.binding,
+            &self.path,
+            self.key_digest,
+            &self.file,
+            self.claimed.as_ref(),
+            self.live_owns_path,
+        )
+        .await
+    }
 }
 
 #[derive(Clone, Serialize)]
@@ -723,7 +757,7 @@ impl VaultWrite {
         space: &SpaceRecord,
         input: &ExternalObservation,
         commit: &VaultObservationCommit,
-    ) -> Result<(VaultBinding, VaultObservation), PortError> {
+    ) -> Result<(VaultBinding, VaultObservation, VaultBatchCheck), PortError> {
         check_actor(ctx.auth(), ctx.scope(), space)?;
         check_file(&commit.observed)?;
         if input.disk_identity != commit.observed.identity {
@@ -748,8 +782,18 @@ impl VaultWrite {
         {
             return Err(observation_changed());
         }
+        let check = VaultBatchCheck {
+            watched_notes: Vec::new(),
+            binding: binding.clone(),
+            key_digest: path_digest(&expected.path.key),
+            path: expected.path.clone(),
+            file: commit.observed.clone(),
+            claimed: commit.claimed_note.then(|| expected.note.clone()),
+            live_owns_path: true,
+        };
+        check.recheck_tx(tx).await?;
         expected.file = commit.observed.clone();
-        Ok((binding, expected))
+        Ok((binding, expected, check))
     }
 
     pub(crate) async fn require_current_binding(
@@ -799,7 +843,7 @@ impl VaultWrite {
         let original = intent.execute;
         intent.execute = Box::new(move |tx, item| {
             Box::pin(async move {
-                let watched_notes = self.check(tx, &ctx).await?;
+                let check = self.check(tx, &ctx).await?;
                 let fence = self.watch_fence.clone();
                 if fence.as_ref().is_some_and(|fence| !fence()) {
                     return Err(observation_changed());
@@ -807,7 +851,9 @@ impl VaultWrite {
                 let result = original(tx, item).await?;
                 self.apply(tx, &result.response_bytes, create_digest)
                     .await?;
-                item.watch_vault_import(watched_notes);
+                if let Some(check) = check {
+                    item.watch_vault_write(check);
+                }
                 if let Some(fence) = fence {
                     if !fence() {
                         return Err(observation_changed());
@@ -834,7 +880,7 @@ impl VaultWrite {
         &self,
         tx: &mut BackendConn<'_>,
         ctx: &SpaceContext,
-    ) -> Result<Vec<NoteId>, PortError> {
+    ) -> Result<Option<VaultBatchCheck>, PortError> {
         let space = load_space_record(tx, &ctx.scope().space_id).await?;
         require_binding_tx(tx, ctx, &space, &self.binding).await?;
         match &self.change {
@@ -872,9 +918,18 @@ impl VaultWrite {
                     destination.key_digest,
                     file,
                     claimed.as_ref(),
+                    false,
                 )
                 .await?;
-                Ok(watched_notes)
+                Ok(Some(VaultBatchCheck {
+                    watched_notes,
+                    binding: self.binding.clone(),
+                    path: path.clone(),
+                    key_digest: destination.key_digest,
+                    file: file.clone(),
+                    claimed: claimed.clone(),
+                    live_owns_path: false,
+                }))
             }
             VaultChange::Move { expected, .. }
             | VaultChange::Trash { expected }
@@ -897,17 +952,19 @@ impl VaultWrite {
                 } = &self.change
                 {
                     destination.require_path(tx, &space, path).await?;
-                    guarded_candidate_tx(
-                        tx,
-                        &self.binding,
-                        path,
-                        destination.key_digest,
-                        &expected.file,
-                        Some(&expected.note),
-                    )
-                    .await?;
+                    let check = VaultBatchCheck {
+                        watched_notes: Vec::new(),
+                        binding: self.binding.clone(),
+                        path: path.clone(),
+                        key_digest: destination.key_digest,
+                        file: expected.file.clone(),
+                        claimed: Some(expected.note.clone()),
+                        live_owns_path: false,
+                    };
+                    check.recheck_tx(tx).await?;
+                    return Ok(Some(check));
                 }
-                Ok(Vec::new())
+                Ok(None)
             }
         }
     }

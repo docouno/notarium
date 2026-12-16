@@ -232,7 +232,21 @@ async fn an_owned_skill_can_change_only_its_filename_case() {
     let mut status = worker.status();
     ready(&mut status, |_| old.exists()).await;
     let bytes = fs::read(&old).unwrap();
-    let moved = fixture
+    let through = recapitalize_skill(&fixture, &skill).await;
+    let state = ready(&mut status, |state| state.cursor >= through).await;
+    assert!(state.conflicts.is_empty(), "{state:?}");
+    let names = fs::read_dir(new.parent().unwrap())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect::<Vec<_>>();
+    assert_eq!(names, ["Audit.md"]);
+    assert_eq!(fs::read(new).unwrap(), bytes);
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+async fn recapitalize_skill(fixture: &Fixture, skill: &NoteId) -> SpaceSeq {
+    fixture
         .store
         .rename_note(
             human_context(&fixture.scope, true),
@@ -248,16 +262,143 @@ async fn an_owned_skill_can_change_only_its_filename_case() {
             },
         )
         .await
-        .unwrap();
-    let through = moved.receipt.seq();
-    let state = ready(&mut status, |state| state.cursor >= through).await;
-    assert!(state.conflicts.is_empty(), "{state:?}");
-    let names = fs::read_dir(new.parent().unwrap())
         .unwrap()
-        .map(|entry| entry.unwrap().file_name())
-        .collect::<Vec<_>>();
-    assert_eq!(names, ["Audit.md"]);
-    assert_eq!(fs::read(new).unwrap(), bytes);
+        .receipt
+        .seq()
+}
+
+#[cfg(unix)]
+async fn journal_skill_withdrawal(fixture: &Fixture, path: &Path) -> PathBuf {
+    use notarium_vault::filesystem::VaultDir;
+
+    let binding = fixture
+        .store
+        .vault_binding(&context(&fixture.scope))
+        .await
+        .unwrap()
+        .unwrap();
+    let directory = fixture
+        .roots
+        .data_root()
+        .root()
+        .join(format!("vault-materials-{}", binding.scope.space_id))
+        .join(binding.generation.to_hex());
+    let record_path = fs::read_dir(directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            path.extension().is_some_and(|ext| ext == "material")
+                && path
+                    .file_name()
+                    .unwrap()
+                    .as_encoded_bytes()
+                    .starts_with(b"ability-")
+        })
+        .unwrap();
+    let slot = VaultDir::operation_slot(path, "0202020202020202").unwrap();
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&fs::read(&record_path).unwrap()).unwrap();
+    assert!(record["pending"].is_null());
+    assert!(!record["current"].is_null());
+    record["pending"] = serde_json::json!({"Ready": {"slot": slot, "next": null}});
+    fs::write(record_path, serde_json::to_vec(&record).unwrap()).unwrap();
+    slot
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn releasing_an_interrupted_withdrawal_retries_the_skill_case_rename() {
+    let fixture = Fixture::open().await;
+    let skill = create_skill(&fixture, None).await;
+    let old = Path::new(".abilities/audit.md");
+    let parent = fixture.root.join(old.parent().unwrap());
+    let new = Path::new(".abilities/Audit.md");
+    let worker = start_with_skill(&fixture, &skill).await;
+    ready(&mut worker.status(), |_| fixture.root.join(old).is_file()).await;
+    worker.shutdown().await.unwrap();
+    journal_skill_withdrawal(&fixture, old).await;
+
+    let aside = fixture.root.with_file_name("held-abilities");
+    fs::rename(&parent, &aside).unwrap();
+    fs::write(&parent, b"temporarily blocked").unwrap();
+    let through = recapitalize_skill(&fixture, &skill).await;
+    let worker = start_with_skill(&fixture, &skill).await;
+    let mut status = worker.status();
+    ready(&mut status, |state| {
+        state.cursor >= through
+            && state
+                .conflicts
+                .iter()
+                .any(|issue| issue.path == ".abilities/Audit.md")
+    })
+    .await;
+
+    fs::remove_file(&parent).unwrap();
+    fs::rename(aside, &parent).unwrap();
+    ready(&mut status, |state| {
+        state
+            .conflicts
+            .iter()
+            .all(|issue| issue.path != ".abilities/Audit.md" && issue.path != ".abilities/audit.md")
+            && fs::read_dir(&parent).is_ok_and(|mut entries| {
+                entries.any(|entry| entry.unwrap().file_name() == "Audit.md")
+            })
+    })
+    .await;
+    assert_eq!(fs::read_to_string(fixture.root.join(new)).unwrap(), SKILL);
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn releasing_an_editor_file_created_after_withdrawal_retries_the_skill_case_rename() {
+    use notarium_vault::filesystem::Withdrawal;
+
+    let fixture = Fixture::open().await;
+    let skill = create_skill(&fixture, None).await;
+    let old = Path::new(".abilities/audit.md");
+    let new = fixture.root.join(".abilities/Audit.md");
+    let worker = start_with_skill(&fixture, &skill).await;
+    ready(&mut worker.status(), |_| fixture.root.join(old).is_file()).await;
+    worker.shutdown().await.unwrap();
+
+    let slot = journal_skill_withdrawal(&fixture, old).await;
+    let vault = fixture.roots.vault().unwrap();
+    let expected = vault.read(old, SKILL.len()).unwrap().unwrap().stamp;
+    assert!(matches!(
+        vault.withdraw(old, &slot, &expected).unwrap(),
+        Withdrawal::Captured(_)
+    ));
+    fs::write(&new, b"editor").unwrap();
+    let through = recapitalize_skill(&fixture, &skill).await;
+    let worker = start_with_skill(&fixture, &skill).await;
+    let mut status = worker.status();
+    let blocked = ready(&mut status, |state| state.cursor >= through).await;
+    assert!(
+        blocked
+            .conflicts
+            .iter()
+            .any(|issue| issue.path == ".abilities/Audit.md"),
+        "{blocked:?}"
+    );
+    assert!(
+        blocked
+            .conflicts
+            .iter()
+            .all(|issue| issue.path != ".abilities/audit.md")
+    );
+    assert_eq!(fs::read(&new).unwrap(), b"editor");
+
+    fs::remove_file(&new).unwrap();
+    ready(&mut status, |state| {
+        state
+            .conflicts
+            .iter()
+            .all(|issue| issue.path != ".abilities/Audit.md")
+            && fs::read_to_string(&new).is_ok_and(|bytes| bytes == SKILL)
+    })
+    .await;
     worker.shutdown().await.unwrap();
     fixture.runtime.shutdown().await.unwrap();
 }

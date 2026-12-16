@@ -31,19 +31,13 @@ use unix as platform;
 #[cfg(windows)]
 use windows as platform;
 
-pub use recovery::CaptureCleanup;
+pub(crate) use recovery::CaptureCleanup;
 pub(crate) fn open_private_state_dir(parent: &Dir, name: &OsStr) -> io::Result<Dir> {
     let dir = roots::open_or_create_private_dir(parent, name)?;
     platform::verify_private_dir(&dir)?;
     Ok(dir)
 }
 pub use roots::{ValidatedRoots, platform_data_root};
-
-#[cfg(all(test, windows))]
-pub(crate) fn create_owner_only_test_vault(parent: &Path, name: &OsStr) -> io::Result<()> {
-    let parent = Dir::open_ambient_dir(parent, cap_std::ambient_authority())?;
-    platform::create_private_dir(&parent, name)
-}
 
 #[derive(Debug, thiserror::Error)]
 #[error("Git is updating the vault")]
@@ -89,71 +83,80 @@ pub(crate) fn random_digest() -> io::Result<ContentDigest> {
     Ok(ContentDigest::from_bytes(bytes))
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
-pub struct FileIdentity {
-    pub volume: u64,
-    pub file: u128,
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct FileStamp {
-    pub identity: FileIdentity,
-    pub size: u64,
-    pub mtime_ns: i128,
-    pub digest: ContentDigest,
-}
-
-#[derive(Debug)]
-pub struct ObservedFile {
-    pub stamp: FileStamp,
-    pub bytes: Vec<u8>,
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum EntryKind {
+pub(crate) enum EntryKind {
     Directory,
     File,
     Special,
 }
 
 #[derive(Debug)]
-pub struct VaultEntry {
-    pub name: OsString,
-    pub kind: EntryKind,
+pub(crate) struct VaultEntry {
+    pub(crate) name: OsString,
+    pub(crate) kind: EntryKind,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum PublishMode<'a> {
-    Regular,
-    /// The journal retains this witness until the old file can be withdrawn.
-    Retiring(&'a Path, &'a FileStamp),
-    /// The existing file may contain plaintext. Its bytes must never be copied.
-    Conversion,
+macro_rules! publication_types {
+    ($visibility:vis) => {
+        #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+        $visibility struct FileIdentity {
+            $visibility volume: u64,
+            $visibility file: u128,
+        }
+
+        #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+        $visibility struct FileStamp {
+            $visibility identity: FileIdentity,
+            $visibility size: u64,
+            $visibility mtime_ns: i128,
+            $visibility digest: ContentDigest,
+        }
+
+        #[derive(Debug)]
+        $visibility struct ObservedFile {
+            $visibility stamp: FileStamp,
+            $visibility bytes: Vec<u8>,
+        }
+
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        $visibility enum PublishMode<'a> {
+            Regular,
+            /// The journal retains this witness until the old file can be withdrawn.
+            Retiring(&'a Path, &'a FileStamp),
+            /// The existing file may contain plaintext. Its bytes must never be copied.
+            Conversion,
+        }
+
+        #[derive(Debug)]
+        $visibility struct CapturedFile {
+            $visibility path: PathBuf,
+            $visibility stamp: FileStamp,
+        }
+
+        #[derive(Debug)]
+        #[allow(clippy::large_enum_variant)] // Keep the fixed-size file witnesses inline.
+        $visibility enum Publication {
+            Applied {
+                published: FileStamp,
+                displaced: Option<CapturedFile>,
+            },
+            /// An unexpected file was found. Any entry already captured remains in its intent slot.
+            Conflict,
+        }
+
+        #[derive(Debug)]
+        $visibility enum Withdrawal {
+            Captured(CapturedFile),
+            Missing,
+            Conflict,
+        }
+    };
 }
 
-#[derive(Debug)]
-pub struct CapturedFile {
-    pub path: PathBuf,
-    pub stamp: FileStamp,
-}
-
-#[derive(Debug)]
-#[allow(clippy::large_enum_variant)] // Keep the fixed-size file witnesses inline on the publication path.
-pub enum Publication {
-    Applied {
-        published: FileStamp,
-        displaced: Option<CapturedFile>,
-    },
-    /// An unexpected file was found. Any entry already captured remains in its intent slot.
-    Conflict,
-}
-
-#[derive(Debug)]
-pub enum Withdrawal {
-    Captured(CapturedFile),
-    Missing,
-    Conflict,
-}
+#[cfg(feature = "test-support")]
+publication_types!(pub);
+#[cfg(not(feature = "test-support"))]
+publication_types!(pub(crate));
 
 /// A held root directory. The path identifies an event source, while every I/O
 /// operation starts from the capability and rejects links on every component.
@@ -168,6 +171,17 @@ pub struct VaultDir {
 // Integration tests manufacture interrupted namespace operations.
 macro_rules! slot_methods {
     ($visibility:vis) => {
+        $visibility fn read(
+            &self,
+            path: &Path,
+            max_bytes: usize,
+        ) -> io::Result<Option<ObservedFile>> {
+            let Some((parent, name)) = present(self.parent(path))? else {
+                return Ok(None);
+            };
+            observe(&parent, name, max_bytes)
+        }
+
         $visibility fn operation_slot(target: &Path, operation_id: &str) -> io::Result<PathBuf> {
             split_target(target)?;
             if !(16..=64).contains(&operation_id.len())
@@ -282,15 +296,15 @@ impl VaultDir {
         })
     }
 
-    pub fn path_for_watcher(&self) -> &Path {
+    pub(crate) fn path_for_watcher(&self) -> &Path {
         &self.path
     }
 
-    pub fn root_identity(&self) -> FileIdentity {
+    pub(crate) fn root_identity(&self) -> FileIdentity {
         self.identity
     }
 
-    pub fn open_dir(&self, path: &Path) -> io::Result<Dir> {
+    pub(crate) fn open_dir(&self, path: &Path) -> io::Result<Dir> {
         self.open_or_create_dir(path, false, None)
     }
 
@@ -300,7 +314,8 @@ impl VaultDir {
         sync_dir(&parent)
     }
 
-    pub fn create_dir_all(&self, path: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    pub(crate) fn create_dir_all(&self, path: &Path) -> io::Result<()> {
         self.open_or_create_dir(path, true, None).map(drop)
     }
 
@@ -404,7 +419,7 @@ impl VaultDir {
         Ok(entries)
     }
 
-    pub fn entry_kind(&self, path: &Path) -> io::Result<Option<EntryKind>> {
+    pub(crate) fn entry_kind(&self, path: &Path) -> io::Result<Option<EntryKind>> {
         let Some((parent, name)) = present(self.parent(path))? else {
             return Ok(None);
         };
@@ -470,13 +485,6 @@ impl VaultDir {
             dir = next;
         }
         Ok(Some(dir))
-    }
-
-    pub fn read(&self, path: &Path, max_bytes: usize) -> io::Result<Option<ObservedFile>> {
-        let Some((parent, name)) = present(self.parent(path))? else {
-            return Ok(None);
-        };
-        observe(&parent, name, max_bytes)
     }
 
     pub(crate) fn read_durable_stage(
@@ -928,11 +936,14 @@ fn observe_checked(
     if exact {
         platform::verify_name(&file, name)?;
     }
-    if flush {
-        checked_file_metadata(&file)?;
-        file.sync_all()?;
-    }
+    let before_flush = flush.then(|| checked_file_metadata(&file)).transpose()?;
     let observed = observe_open(&mut file, max_bytes)?;
+    if let Some(metadata) = before_flush {
+        file.sync_all()?;
+        if !platform::same_read_metadata(&metadata, &checked_file_metadata(&file)?)? {
+            return Err(conflict("vault file metadata changed while flushing"));
+        }
+    }
     if !platform::still_names(parent, name, &file)? {
         return Err(conflict("vault file changed while reading"));
     }

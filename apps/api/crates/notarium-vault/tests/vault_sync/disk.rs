@@ -305,7 +305,11 @@ async fn an_authored_filename_that_resembles_a_conflict_copy_is_imported() {
     let relative = "draft.conflict-version-2026.md";
     fs::write(fixture.root.join(relative), "# Draft\n").unwrap();
     let worker = fixture.start().await;
-    let state = ready(&mut worker.status(), |state| state.cursor > SpaceSeq::ZERO).await;
+    let state = ready(&mut worker.status(), |state| {
+        state.cursor > SpaceSeq::ZERO && disk_id(&fixture.root.join(relative)).is_some()
+    })
+    .await;
+    assert!(state.conflicts.is_empty(), "{state:?}");
     assert_eq!(state.cursor.get(), 1);
     let ctx = context(&fixture.scope);
     let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
@@ -316,6 +320,10 @@ async fn an_authored_filename_that_resembles_a_conflict_copy_is_imported() {
         .unwrap()
         .unwrap();
     assert_eq!(observed.path.relative, relative);
+    assert_eq!(
+        disk_id(&fixture.root.join(relative)),
+        Some(observed.note.clone())
+    );
     let note = fixture
         .store
         .read_vault_note(&ctx, &observed.note)
@@ -324,6 +332,12 @@ async fn an_authored_filename_that_resembles_a_conflict_copy_is_imported() {
         .unwrap();
     assert_eq!(note.carrier, "# Draft\n");
     worker.shutdown().await.unwrap();
+
+    let restarted = fixture.start().await;
+    let settled = ready(&mut restarted.status(), |_| true).await;
+    assert!(settled.conflicts.is_empty(), "{settled:?}");
+    assert_eq!(disk_id(&fixture.root.join(relative)), Some(observed.note));
+    restarted.shutdown().await.unwrap();
     fixture.runtime.shutdown().await.unwrap();
 }
 
@@ -641,7 +655,7 @@ async fn replace_published_note_with_directory(purge: bool) {
         let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
         let pending = fixture
             .store
-            .vault_handoffs_page(&ctx, &binding, None, 512)
+            .vault_handoffs_page(&ctx, &binding, None, 256)
             .await
             .unwrap();
         assert_eq!(pending.len(), 1);
@@ -653,7 +667,7 @@ async fn replace_published_note_with_directory(purge: bool) {
         assert!(
             fixture
                 .store
-                .vault_handoffs_page(&ctx, &binding, None, 512)
+                .vault_handoffs_page(&ctx, &binding, None, 256)
                 .await
                 .unwrap()
                 .is_empty()
@@ -804,7 +818,7 @@ async fn removing_an_invalid_purge_carrier_releases_the_handoff_and_resumes_tras
     let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
     let pending = fixture
         .store
-        .vault_handoffs_page(&ctx, &binding, None, 512)
+        .vault_handoffs_page(&ctx, &binding, None, 256)
         .await
         .unwrap();
     assert_eq!(pending.len(), 1);
@@ -821,7 +835,7 @@ async fn removing_an_invalid_purge_carrier_releases_the_handoff_and_resumes_tras
     assert!(
         fixture
             .store
-            .vault_handoffs_page(&ctx, &binding, None, 512)
+            .vault_handoffs_page(&ctx, &binding, None, 256)
             .await
             .unwrap()
             .is_empty()
@@ -876,7 +890,7 @@ async fn independent_disk_edit_does_not_rehash_blocked_purges_on_the_next_tick()
     let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
     let pending = fixture
         .store
-        .vault_handoffs_page(&ctx, &binding, None, 512)
+        .vault_handoffs_page(&ctx, &binding, None, 256)
         .await
         .unwrap();
     assert_eq!(pending.len(), usize::from(PURGES));
@@ -1644,7 +1658,7 @@ async fn restart_with_reused_path(disposition: DeleteDisposition, prior: PriorFi
         let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
         let handoffs = fixture
             .store
-            .vault_handoffs_page(&ctx, &binding, None, 512)
+            .vault_handoffs_page(&ctx, &binding, None, 256)
             .await
             .unwrap();
         if disposition == DeleteDisposition::Purge {
@@ -1709,7 +1723,7 @@ async fn restart_with_reused_path(disposition: DeleteDisposition, prior: PriorFi
         assert!(
             fixture
                 .store
-                .vault_handoffs_page(&ctx, &binding, None, 512)
+                .vault_handoffs_page(&ctx, &binding, None, 256)
                 .await
                 .unwrap()
                 .is_empty()
@@ -2447,6 +2461,125 @@ async fn offline_deletion_releases_a_folder_name_for_a_move_and_an_import() {
     assert_ne!(imported, sibling);
     assert_ne!(imported, source);
     assert_binding(&fixture, &imported, "taken/new.md").await;
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn renaming_a_headerless_note_over_an_occupied_binding_reports_collision() {
+    let fixture = Fixture::open().await;
+    let first = fixture.create("first", 210).await;
+    let second = fixture.create("second", 211).await;
+    let first_path = fixture.root.join("first.md");
+    let second_path = fixture.root.join("second.md");
+    let worker = fixture.start().await;
+    let mut status = worker.status();
+    let before = ready(&mut status, |_| {
+        disk_id(&first_path) == Some(first.clone()) && disk_id(&second_path) == Some(second.clone())
+    })
+    .await;
+    let ctx = context(&fixture.scope);
+    let second_before = fixture
+        .store
+        .read_vault_note(&ctx, &second)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Strip the ID from first.md in place (keeping its inode) and rename it over second.md
+    // inside one watcher window. The worker must protect both notes instead of overwriting B
+    // and trashing A.
+    fs::write(&first_path, "# First without header\n").unwrap();
+    fs::rename(&first_path, &second_path).unwrap();
+
+    let blocked = tokio::time::timeout(
+        Duration::from_secs(8),
+        ready(&mut status, |state| {
+            conflict_at(state, "second.md", ConflictReason::NameCollision)
+        }),
+    )
+    .await
+    .expect("renaming another bound inode over second.md must report NameCollision");
+    assert_eq!(blocked.cursor, before.cursor);
+    assert!(
+        fixture
+            .store
+            .read_vault_note(&ctx, &first)
+            .await
+            .unwrap()
+            .is_some(),
+        "source note must not be trashed while its moved inode collides with second.md"
+    );
+    let second_after = fixture
+        .store
+        .read_vault_note(&ctx, &second)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(second_after.note.revision, second_before.note.revision);
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replacing_a_quarantined_unbound_file_with_independent_markdown_imports_and_clears_conflict()
+ {
+    let fixture = Fixture::open().await;
+    let purged = fixture.create("secret", 212).await;
+    let secret_path = fixture.root.join("secret.md");
+    let worker = fixture.start().await;
+    let mut status = worker.status();
+    ready(&mut status, |_| {
+        disk_id(&secret_path) == Some(purged.clone())
+    })
+    .await;
+    let leaked_copy = fs::read_to_string(&secret_path).unwrap();
+    let ctx = context(&fixture.scope);
+    fixture
+        .store
+        .delete_note(
+            ctx.clone(),
+            Mutation {
+                identity: identity(&fixture.scope, 213),
+                preconditions: Preconditions::default(),
+                input: DeleteNote {
+                    note: purged.clone(),
+                    disposition: DeleteDisposition::Purge,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    ready(&mut status, |state| {
+        !secret_path.exists() && state.conflicts.is_empty()
+    })
+    .await;
+
+    let draft = fixture.root.join("draft.md");
+    fs::write(&draft, &leaked_copy).unwrap();
+    let quarantined = ready(&mut status, |state| {
+        conflict_at(state, "draft.md", ConflictReason::ClaimedPurgedIdentity)
+    })
+    .await;
+
+    // Atomically replace the quarantined file with an independent headerless document.
+    let staged = fixture.root.join("replacement.tmp");
+    fs::write(&staged, "# Brand new independent note\n").unwrap();
+    fs::rename(&staged, &draft).unwrap();
+    let imported = tokio::time::timeout(
+        Duration::from_secs(8),
+        ready(&mut status, |state| {
+            state.cursor > quarantined.cursor
+                && state.conflicts.is_empty()
+                && disk_id(&draft).is_some()
+        }),
+    )
+    .await
+    .expect("replacing a quarantined file with clean Markdown must clear the quarantine");
+    let new_note = disk_id(&draft).unwrap();
+    assert_ne!(new_note, purged);
+    assert!(imported.conflicts.is_empty(), "{imported:?}");
     worker.shutdown().await.unwrap();
     fixture.runtime.shutdown().await.unwrap();
 }

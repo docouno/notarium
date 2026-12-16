@@ -522,6 +522,7 @@ pub struct VaultFileStamp {
 pub struct VaultObservationCommit {
     pub prior: ContentDigest,
     pub observed: VaultFileStamp,
+    pub claimed_note: bool,
 }
 
 #[derive(Clone, Debug)]

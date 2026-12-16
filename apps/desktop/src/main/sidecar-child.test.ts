@@ -114,29 +114,78 @@ it('withdraws access and waits for forced termination after the grace period', a
   }
 });
 
+function startFakeSidecar(shutdownTimeout: number, platform: NodeJS.Platform) {
+  const child = Object.assign(new EventEmitter(), {
+    pid: 42,
+    exitCode: null,
+    signalCode: null,
+    stdin: new PassThrough(),
+    stdout: new PassThrough(),
+    kill: vi.fn(),
+  });
+  const sidecar = supervise(
+    child as unknown as Parameters<typeof supervise>[0],
+    Buffer.alloc(32),
+    platform,
+    2000,
+    shutdownTimeout,
+  );
+  child.stdout.write(
+    '{"schemaVersion":1,"status":"ready","pid":42,"port":43981,"baseUrl":"http://127.0.0.1:43981"}\n',
+  );
+  return { child, sidecar };
+}
+
+it('allows a graceful exit at 2950 ms', async () => {
+  vi.useFakeTimers();
+  try {
+    const { child, sidecar } = startFakeSidecar(3000, 'linux');
+    await sidecar.ready;
+
+    const stopping = sidecar.stop();
+    setTimeout(() => child.emit('exit', 0, null), 2950);
+    await vi.advanceTimersByTimeAsync(3100);
+
+    await expect(stopping).resolves.toEqual({ code: 0, signal: null });
+    expect(child.kill).toHaveBeenCalledExactlyOnceWith('SIGTERM');
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it('forces a hung sidecar at 3000 ms and rejects at 3100 ms without an exit', async () => {
+  vi.useFakeTimers();
+  try {
+    const { child, sidecar } = startFakeSidecar(3000, 'linux');
+    await sidecar.ready;
+
+    const stopping = sidecar.stop();
+    const observed = expect(stopping).rejects.toThrow('shutdown timed out');
+    const finished = vi.fn();
+    void stopping.then(finished, finished);
+
+    await vi.advanceTimersByTimeAsync(2999);
+    expect(child.kill).toHaveBeenCalledExactlyOnceWith('SIGTERM');
+    await vi.advanceTimersByTimeAsync(1);
+    expect(child.kill).toHaveBeenCalledTimes(2);
+    expect(child.kill).toHaveBeenLastCalledWith('SIGKILL');
+
+    await vi.advanceTimersByTimeAsync(99);
+    expect(finished).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(finished).toHaveBeenCalledOnce();
+    await observed;
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 it.each(['delayed close', 'no close', 'forced exit', 'no exit', 'signal error'])(
   'bounds shutdown and destroys open stdio with %s',
   async (mode) => {
     vi.useFakeTimers();
     try {
-      const child = Object.assign(new EventEmitter(), {
-        pid: 42,
-        exitCode: null,
-        signalCode: null,
-        stdin: new PassThrough(),
-        stdout: new PassThrough(),
-        kill: vi.fn(),
-      });
-      const sidecar = supervise(
-        child as unknown as Parameters<typeof supervise>[0],
-        Buffer.alloc(32),
-        mode === 'signal error' ? 'linux' : 'win32',
-        2000,
-        250,
-      );
-      child.stdout.write(
-        '{"schemaVersion":1,"status":"ready","pid":42,"port":43981,"baseUrl":"http://127.0.0.1:43981"}\n',
-      );
+      const { child, sidecar } = startFakeSidecar(250, mode === 'signal error' ? 'linux' : 'win32');
       await sidecar.ready;
 
       if (mode === 'signal error') {
@@ -168,7 +217,7 @@ it.each(['delayed close', 'no close', 'forced exit', 'no exit', 'signal error'])
 
       const finished = vi.fn();
       void stopping.then(finished, finished);
-      await vi.advanceTimersByTimeAsync(250);
+      await vi.advanceTimersByTimeAsync(350);
       expect(finished).toHaveBeenCalledOnce();
       await observed;
       expect(child.stdin.destroyed).toBe(true);

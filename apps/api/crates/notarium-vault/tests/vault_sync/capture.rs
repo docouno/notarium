@@ -212,7 +212,7 @@ async fn replay_with_displaced_plaintext(scenario: Replay) {
     if let Replay::PendingNoteIntent = scenario {
         let pending = fixture
             .store
-            .vault_handoffs_page(&ctx, &binding, None, 512)
+            .vault_handoffs_page(&ctx, &binding, None, 256)
             .await
             .unwrap();
         assert_eq!(pending.len(), 1);
@@ -223,7 +223,7 @@ async fn replay_with_displaced_plaintext(scenario: Replay) {
         assert!(
             fixture
                 .store
-                .vault_handoffs_page(&ctx, &binding, None, 512)
+                .vault_handoffs_page(&ctx, &binding, None, 256)
                 .await
                 .unwrap()
                 .is_empty(),
@@ -363,7 +363,7 @@ async fn replay_with_displaced_plaintext(scenario: Replay) {
         assert!(
             fixture
                 .store
-                .vault_handoffs_page(&ctx, &binding, None, 512)
+                .vault_handoffs_page(&ctx, &binding, None, 256)
                 .await
                 .unwrap()
                 .is_empty()
@@ -945,7 +945,7 @@ async fn purging_an_unpublished_conversion_releases_the_old_path() {
     assert!(
         fixture
             .store
-            .vault_handoffs_page(&ctx, &binding, None, 512)
+            .vault_handoffs_page(&ctx, &binding, None, 256)
             .await
             .unwrap()
             .is_empty()
@@ -1350,7 +1350,7 @@ async fn replay_before_stamp(kind: Install, change: BeforeStamp) {
         assert!(
             fixture
                 .store
-                .vault_handoffs_page(&ctx, &binding, None, 512)
+                .vault_handoffs_page(&ctx, &binding, None, 256)
                 .await
                 .unwrap()
                 .is_empty()
@@ -1766,5 +1766,217 @@ async fn replay_confirmed_publication(kind: Install) {
         assert_eq!(disk_id(&fixture.root.join(target)).as_ref(), Some(&note));
         worker.shutdown().await.unwrap();
     }
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unstamped_no_replace_stage_is_cleaned_after_offline_purge() {
+    use notarium_vault::filesystem::VaultDir;
+
+    let fixture = Fixture::open().await;
+    let old = fixture.create("secret", 220).await;
+    let ctx = context(&fixture.scope);
+    let head = fixture
+        .store
+        .read_vault_note(&ctx, &old)
+        .await
+        .unwrap()
+        .unwrap();
+    let worker = fixture.start().await;
+    let target = Path::new("secret.md");
+    ready(&mut worker.status(), |_| {
+        disk_id(&fixture.root.join(target)) == Some(old.clone())
+    })
+    .await;
+    worker.shutdown().await.unwrap();
+
+    // Simulate a crash after staging a new copy (`expected: None`) before
+    // `save_intent` recorded `staged: Some(...)`, followed by an offline purge.
+    let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
+    let vault = fixture.roots.vault().unwrap();
+    let copy_target = Path::new("moved-secret.md");
+    let operation = ContentDigest::from_bytes([221; 32]);
+    let slot = VaultDir::operation_slot(copy_target, &operation.to_hex()).unwrap();
+    let projected = carrier::materialize(&head.carrier, DocClass::UserDoc, &old).unwrap();
+    let staged = vault
+        .stage(copy_target, &slot, projected.as_bytes())
+        .unwrap();
+    let record = fixture
+        .roots
+        .data_root()
+        .root()
+        .join(format!("vault-notes-{}", binding.scope.space_id))
+        .join(binding.generation.to_hex())
+        .join(format!("{}.intent", operation.to_hex()));
+    let intent = serde_json::json!({
+        "scope": binding.scope,
+        "generation": binding.generation,
+        "id": operation,
+        "target": copy_target,
+        "disposing": false,
+        "action": { "Publish": {
+            "desired": { "note": old, "revision": head.note.revision,
+                "carrier_digest": head.carrier_digest, "disk_digest": staged.digest },
+            "purpose": "Note", "expected": null, "staged": null,
+            "retire": null, "abandoned": false,
+        }}
+    });
+    fs::write(&record, serde_json::to_vec(&intent).unwrap()).unwrap();
+
+    fixture
+        .store
+        .delete_note(
+            ctx.clone(),
+            Mutation {
+                identity: identity(&fixture.scope, 222),
+                preconditions: Preconditions::default(),
+                input: DeleteNote {
+                    note: old,
+                    disposition: DeleteDisposition::Purge,
+                },
+            },
+        )
+        .await
+        .unwrap();
+
+    let worker = fixture.start().await;
+    let recovered = ready(&mut worker.status(), |state| state.conflicts.is_empty()).await;
+    assert!(recovered.conflicts.is_empty(), "{recovered:?}");
+    assert!(!record.exists());
+    assert!(!fixture.root.join(&slot).exists());
+    assert!(!fixture.root.join(target).exists());
+    assert!(
+        fixture
+            .store
+            .vault_handoffs_page(&ctx, &binding, None, 256)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unstamped_replacement_stage_completes_offline_conversion_on_first_restart() {
+    use notarium_core::ports::{ExternalObservation, ExternalObservationResult, ObservedContent};
+    use notarium_vault::filesystem::VaultDir;
+
+    const ARMOR: &str = include_str!("../../../notarium-syntax/tests/fixtures/age-v1.asc");
+    let fixture = Fixture::open().await;
+    let old = fixture.create("before", 223).await;
+    let worker = fixture.start().await;
+    let target = Path::new("before.md");
+    ready(&mut worker.status(), |_| {
+        disk_id(&fixture.root.join(target)) == Some(old.clone())
+    })
+    .await;
+    worker.shutdown().await.unwrap();
+
+    let ctx = context(&fixture.scope);
+    let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
+    let vault = fixture.roots.vault().unwrap();
+    let original = vault.read(target, 8192).unwrap().unwrap();
+    let base = fixture
+        .store
+        .read_vault_note(&ctx, &old)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Advance rev 2, stage rev 2 without recording `staged`, then convert rev 2 offline.
+    let rev2_body = "# Revised plaintext\n";
+    let rev2_digest = ContentDigest::from_bytes(*blake3::hash(rev2_body.as_bytes()).as_bytes());
+    let ExternalObservationResult::Committed(rev2) = fixture
+        .store
+        .accept_external_observation(
+            ctx.clone(),
+            Mutation {
+                identity: identity(&fixture.scope, 224),
+                preconditions: Preconditions::default(),
+                input: ExternalObservation {
+                    note: old.clone(),
+                    base_revision: base.note.revision,
+                    observed_digest: rev2_digest,
+                    disk_identity: ContentDigest::from_bytes([224; 32]),
+                    content: ObservedContent::Carrier(rev2_body.into()),
+                },
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected rev 2 commit");
+    };
+    let projected = carrier::materialize(rev2_body, DocClass::UserDoc, &old).unwrap();
+    let operation = ContentDigest::from_bytes([225; 32]);
+    let slot = VaultDir::operation_slot(target, &operation.to_hex()).unwrap();
+    let staged = vault.stage(target, &slot, projected.as_bytes()).unwrap();
+    let record = fixture
+        .roots
+        .data_root()
+        .root()
+        .join(format!("vault-notes-{}", binding.scope.space_id))
+        .join(binding.generation.to_hex())
+        .join(format!("{}.intent", operation.to_hex()));
+    let intent = serde_json::json!({
+        "scope": binding.scope,
+        "generation": binding.generation,
+        "id": operation,
+        "target": target,
+        "disposing": false,
+        "action": { "Publish": {
+            "desired": { "note": old, "revision": rev2.value.revision,
+                "carrier_digest": rev2_digest, "disk_digest": staged.digest },
+            "purpose": "Note", "expected": original.stamp, "staged": null,
+            "retire": null, "abandoned": false,
+        }}
+    });
+    fs::write(&record, serde_json::to_vec(&intent).unwrap()).unwrap();
+
+    let successor = NoteId::from_bytes([226; 16]);
+    let cipher = format!("---\nclass: encrypted-note\n---\n```age\n{ARMOR}```\n");
+    fixture
+        .store
+        .mint_and_purge(
+            ctx.clone(),
+            Mutation {
+                identity: identity(&fixture.scope, 226),
+                preconditions: Preconditions {
+                    revision: Some(rev2.value.revision.clone()),
+                    ..Default::default()
+                },
+                input: MintAndPurge {
+                    old_note: old,
+                    expected_revision: rev2.value.revision,
+                    new_note: successor.clone(),
+                    new_slug: None,
+                    encrypted_carrier: cipher.clone(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+
+    // A single restart must clean the unstamped stage and finish conversion without stalling.
+    let worker = fixture.start().await;
+    let recovered = ready(&mut worker.status(), |state| {
+        state.conflicts.is_empty() && disk_id(&fixture.root.join(target)) == Some(successor.clone())
+    })
+    .await;
+    assert!(recovered.conflicts.is_empty(), "{recovered:?}");
+    assert!(!record.exists());
+    assert!(!fixture.root.join(&slot).exists());
+    assert!(
+        fixture
+            .store
+            .vault_handoffs_page(&ctx, &binding, None, 256)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    worker.shutdown().await.unwrap();
     fixture.runtime.shutdown().await.unwrap();
 }

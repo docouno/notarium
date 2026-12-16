@@ -164,7 +164,6 @@ pub(crate) struct Journal {
     pending_moves: HashMap<NoteId, PendingMove>,
     moves_by_path: HashMap<PathBuf, BTreeSet<NoteId>>,
     copies: BTreeMap<PathBuf, (PathBuf, DesiredFile)>,
-    copy_notes: BTreeSet<NoteId>,
 }
 
 pub(crate) fn open_or_create(parent: &Dir, name: &str) -> io::Result<Dir> {
@@ -223,7 +222,6 @@ impl Journal {
             pending_moves: HashMap::new(),
             moves_by_path: HashMap::new(),
             copies: BTreeMap::new(),
-            copy_notes: BTreeSet::new(),
         };
         for (name, intent) in read_records::<Intent>(&journal.dir, "intent", MAX_ENTRY_BYTES)? {
             journal.check_scope(&intent)?;
@@ -378,16 +376,6 @@ impl Journal {
             Action::Withdraw { note, .. } => note,
         };
         index(&mut self.intents_by_note, note.clone(), intent.id, insert);
-        if matches!(&intent.action, Action::Publish(action) if action.purpose == PublishPurpose::ConflictCopy)
-        {
-            if insert || self.intents_for_note(note).any(|other| matches!(
-                &other.action, Action::Publish(action) if action.purpose == PublishPurpose::ConflictCopy
-            )) {
-                self.copy_notes.insert(note.clone());
-            } else {
-                self.copy_notes.remove(note);
-            }
-        }
         for (stamp, _) in intent.witnesses() {
             index(
                 &mut self.intents_by_identity,
@@ -415,18 +403,31 @@ impl Journal {
             .filter(move |intent| intent.target == path)
     }
 
-    pub fn intents_under(&self, paths: &std::collections::HashSet<PathBuf>) -> Vec<&Intent> {
-        let ids: BTreeSet<_> = paths
-            .iter()
-            .flat_map(|path| {
-                let key = watcher_key(path);
-                self.intents_by_path
-                    .range(key.clone()..)
-                    .take_while(move |(target, _)| target.starts_with(&key))
-                    .flat_map(|(_, ids)| ids)
-            })
-            .collect();
-        ids.into_iter().map(|id| &self.intents[id]).collect()
+    pub fn intents_under(&self, paths: &std::collections::HashSet<PathBuf>) -> (Vec<&Intent>, u64) {
+        let mut prefixes: Vec<PathBuf> = paths.iter().map(|path| watcher_key(path)).collect();
+        prefixes.sort_unstable();
+        let mut minimal: Vec<PathBuf> = Vec::with_capacity(prefixes.len());
+        for key in prefixes {
+            if !minimal.last().is_some_and(|prior| key.starts_with(prior)) {
+                minimal.push(key);
+            }
+        }
+        let mut visited = 0u64;
+        let mut ids = BTreeSet::new();
+        for key in minimal {
+            for (_, bucket) in self
+                .intents_by_path
+                .range(key.clone()..)
+                .take_while(|(target, _)| target.starts_with(&key))
+            {
+                visited += bucket.len() as u64;
+                ids.extend(bucket.iter().copied());
+            }
+        }
+        (
+            ids.into_iter().map(|id| &self.intents[&id]).collect(),
+            visited,
+        )
     }
 
     pub fn blocks_input(&self, path: &Path) -> bool {
@@ -441,8 +442,13 @@ impl Journal {
             .map(|id| &self.intents[id])
     }
 
-    pub fn pending_copy_notes(&self) -> &BTreeSet<NoteId> {
-        &self.copy_notes
+    pub fn has_pending_copy(&self, note: &NoteId) -> bool {
+        self.intents_for_note(note).any(|intent| {
+            matches!(
+                &intent.action,
+                Action::Publish(action) if action.purpose == PublishPurpose::ConflictCopy
+            )
+        })
     }
 
     pub fn intents_with_identity(&self, identity: ContentDigest) -> impl Iterator<Item = &Intent> {
@@ -965,5 +971,55 @@ mod tests {
             io::ErrorKind::InvalidInput
         );
         assert_eq!(read_record::<String>(&dir, "state", 4).unwrap(), "ab");
+    }
+
+    #[test]
+    fn intents_under_coalesces_overlapping_and_case_aliased_prefixes() {
+        use std::collections::HashSet;
+
+        use notarium_core::ids::{HistoryIncarnation, SpaceId, SpaceSeq};
+
+        let temp = tempfile::tempdir().unwrap();
+        let private = Dir::open_ambient_dir(temp.path(), cap_std::ambient_authority()).unwrap();
+        let binding = VaultBinding {
+            scope: HistoryScope {
+                space_id: SpaceId::from_bytes([1; 16]),
+                incarnation: HistoryIncarnation::from_bytes([2; 16]),
+            },
+            root_identity: ContentDigest::from_bytes([3; 32]),
+            generation: ContentDigest::from_bytes([4; 32]),
+            cursor: SpaceSeq::ZERO,
+        };
+        let mut journal = Journal::open(&private, &binding).unwrap();
+        let stamp = FileStamp {
+            identity: FileIdentity { volume: 1, file: 1 },
+            size: 10,
+            mtime_ns: 1,
+            digest: ContentDigest::from_bytes([5; 32]),
+        };
+        for index in 0..8u8 {
+            journal
+                .plan_intent(
+                    PathBuf::from(format!("Notes/sub/doc-{index}.md")),
+                    Action::Withdraw {
+                        expected: stamp.clone(),
+                        note: NoteId::from_bytes([index + 10; 16]),
+                    },
+                )
+                .unwrap();
+        }
+        let dirty: HashSet<PathBuf> = [
+            "Notes",
+            "notes",
+            "NOTES/sub",
+            "notes/sub/doc-0.md",
+            "notes/sub/doc-1.md",
+        ]
+        .into_iter()
+        .map(PathBuf::from)
+        .collect();
+        let (found, visited) = journal.intents_under(&dirty);
+        assert_eq!(found.len(), 8);
+        assert_eq!(visited, 8);
     }
 }

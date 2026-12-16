@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -6294,7 +6295,7 @@ pub(crate) async fn accept_external_observation_with_vault(
         .map_err(|_| internal_not_committed("obs_corrupt_utf8", "carrier not valid UTF-8"))?;
 
     let (new_carrier, verified_plan) = match &request.input.content {
-        ObservedContent::Carrier(carrier) => (carrier.clone(), None),
+        ObservedContent::Carrier(carrier) => (Cow::Borrowed(carrier.as_str()), None),
         ObservedContent::Planned(plan) => {
             let carrier = notarium_syntax::patch::apply(&base_carrier, plan)?;
             check_observed_digest(&carrier, request.input.observed_digest)?;
@@ -6337,7 +6338,10 @@ pub(crate) async fn accept_external_observation_with_vault(
                 )
                 .await;
             }
-            (carrier, Some(observation_plan_fingerprint(plan)))
+            (
+                Cow::Owned(carrier),
+                Some(observation_plan_fingerprint(plan)),
+            )
         }
     };
     let preparsed_hdr = if base_head.doc_class != DocClass::EncryptedNote {
@@ -6480,6 +6484,7 @@ pub(crate) async fn accept_external_observation_with_vault(
         })
         .await??;
 
+    let observed_bytes = new_carrier.len() as u64;
     let intent = build_observation_intent(
         store,
         &ctx,
@@ -6488,7 +6493,7 @@ pub(crate) async fn accept_external_observation_with_vault(
         idemp,
         info,
         ticket,
-        new_carrier.len() as u64,
+        observed_bytes,
         verified_plan,
         reservation_opt,
         vault_commit,
@@ -6540,16 +6545,16 @@ fn build_observation_intent(
                 let live_space = load_space_record(tx, &scope_cl.space_id).await?;
                 auth.authorize_space_write(&live_space.space)?;
                 let accepted_vault = if let Some((ctx, commit)) = &vault_commit {
-                    Some(
-                        VaultWrite::prepare_observation_commit(
-                            tx,
-                            ctx,
-                            &live_space,
-                            &obs_input,
-                            commit,
-                        )
-                        .await?,
+                    let (binding, expected, check) = VaultWrite::prepare_observation_commit(
+                        tx,
+                        ctx,
+                        &live_space,
+                        &obs_input,
+                        commit,
                     )
+                    .await?;
+                    item_ctx.watch_vault_write(check);
+                    Some((binding, expected))
                 } else {
                     None
                 };

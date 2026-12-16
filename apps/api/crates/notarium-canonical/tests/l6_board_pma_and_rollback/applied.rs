@@ -1404,6 +1404,7 @@ async fn check_vault_observation_on_live_room(
                 &binding,
                 observation.clone(),
                 observed.clone(),
+                Some(note.clone()),
                 request.clone(),
             ),
             async {
@@ -1444,6 +1445,7 @@ async fn check_vault_observation_on_live_room(
             &binding,
             changed.clone(),
             observed.clone(),
+            Some(note.clone()),
             request.clone(),
         )
         .await
@@ -1452,7 +1454,14 @@ async fn check_vault_observation_on_live_room(
         panic!("the current vault observation must commit through the room");
     };
     let ExternalObservationResult::Committed(replayed) = store
-        .accept_vault_observation(ctx.clone(), &binding, changed, observed.clone(), request)
+        .accept_vault_observation(
+            ctx.clone(),
+            &binding,
+            changed,
+            observed.clone(),
+            Some(note.clone()),
+            request,
+        )
         .await
         .unwrap()
     else {

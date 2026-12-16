@@ -82,13 +82,7 @@ pub(crate) fn note_path(folders: &[String], slug: &str) -> DomainResult<PathBuf>
         path.push(PortableFilename::parse(folder)?.as_str());
     }
     path.push(PortableFilename::note_slug(slug)?.as_str());
-    if !is_note(&path)
-        || path
-            .file_stem()
-            .and_then(|name| name.to_str())
-            .and_then(|stem| stem.rsplit_once(".conflict-"))
-            .is_some_and(|(_, id)| RevisionId::parse(id).is_ok())
-    {
+    if !is_note(&path) {
         return Err(DomainError::validation(
             ValidationReason::InvalidPathComponent,
         ));

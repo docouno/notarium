@@ -357,7 +357,7 @@ async fn pending_replacement_binds_after_purge_of_a_blocked_rename_on_restart() 
     let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
     let handoffs = fixture
         .store
-        .vault_handoffs_page(&ctx, &binding, None, 512)
+        .vault_handoffs_page(&ctx, &binding, None, 256)
         .await
         .unwrap();
     assert_eq!(handoffs.len(), 1);
@@ -369,7 +369,7 @@ async fn pending_replacement_binds_after_purge_of_a_blocked_rename_on_restart() 
     assert!(
         fixture
             .store
-            .vault_handoffs_page(&ctx, &binding, None, 512)
+            .vault_handoffs_page(&ctx, &binding, None, 256)
             .await
             .unwrap()
             .is_empty()

@@ -256,7 +256,7 @@ impl Worker<'_> {
                 }
                 // Returning to either the published base or the current
                 // head cancels the need for a copy, even on a rename.
-                if self.journal.pending_copy_notes().contains(id) {
+                if self.journal.has_pending_copy(id) {
                     self.release_former_targets(id, Some(&target), None)?;
                 }
                 if old_path == target {
@@ -700,6 +700,26 @@ impl Worker<'_> {
         let Action::Publish(action) = &intent.action else {
             return Ok(false);
         };
+        if !action.abandoned && action.staged.is_none() {
+            match publication::recover_stage_stamp(self.vault, intent) {
+                Ok(Some(stamp)) => {
+                    let Action::Publish(action) = &mut intent.action else {
+                        unreachable!("checked above");
+                    };
+                    action.staged = Some(stamp);
+                    self.journal.save_intent(intent)?;
+                }
+                Ok(None) => {}
+                Err(error) if path_error(&error) => {
+                    self.conflict(&intent.target, ConflictReason::UnsafePath, None)?;
+                    return Ok(false);
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        let Action::Publish(action) = &intent.action else {
+            unreachable!("checked above");
+        };
         if !action.abandoned {
             match publication::is_unapplied(self.vault, intent) {
                 Ok(true) => {}
@@ -1051,16 +1071,27 @@ impl Worker<'_> {
         }
         // A crash can leave both records. Let the publishing intent
         // clean its witness once, after confirming the installed file.
-        let captures = self
-            .journal
-            .captures()
-            .values()
-            .filter(|capture| self.journal.intent(capture.operation).is_none())
-            .filter(|capture| {
-                conversion.is_none_or(|(old, new)| capture.owner.belongs_to(old, new))
-            })
-            .cloned()
-            .collect::<Vec<_>>();
+        let mut seen = std::collections::HashSet::new();
+        let captures = match conversion {
+            Some((old, new)) => self
+                .journal
+                .captures_for_note(old)
+                .chain(self.journal.captures_for_note(new))
+                .filter(|capture| {
+                    seen.insert(capture.operation)
+                        && self.journal.intent(capture.operation).is_none()
+                        && capture.owner.belongs_to(old, new)
+                })
+                .cloned()
+                .collect::<Vec<_>>(),
+            None => self
+                .journal
+                .captures()
+                .values()
+                .filter(|capture| self.journal.intent(capture.operation).is_none())
+                .cloned()
+                .collect::<Vec<_>>(),
+        };
         for capture in captures {
             self.check_stop()?;
             self.clean_captured(
@@ -1664,6 +1695,10 @@ impl Worker<'_> {
         // Directory enumeration can return a withdrawal before the publication
         // that owns it. Leave those withdrawals to finish_publication, even
         // when the destination still needs conflict resolution.
+        let conversion_successors: std::collections::HashSet<&NoteId> = handoffs
+            .iter()
+            .filter_map(|handoff| handoff.new_note.as_ref().map(|note| &note.note))
+            .collect();
         let intents: Vec<_> = self.journal.intents().cloned().collect();
         for mut intent in intents {
             self.check_stop()?;
@@ -1676,12 +1711,7 @@ impl Worker<'_> {
                 continue;
             }
             if action.purpose == PublishPurpose::Conversion
-                && handoffs.iter().any(|handoff| {
-                    handoff
-                        .new_note
-                        .as_ref()
-                        .is_some_and(|new_note| new_note.note == desired.note)
-                })
+                && conversion_successors.contains(&desired.note)
             {
                 continue;
             }
@@ -1722,9 +1752,9 @@ impl Worker<'_> {
                         }
                         Err(error) => return Err(error.into()),
                     }
-                    // A completed stage can precede its stamp. Keep it
-                    // for the seed, which rechecks the note and old file.
-                    if action.purpose == PublishPurpose::Note && action.expected.is_some() {
+                    // A completed stage can precede its stamp. Recover it so
+                    // abandonment or later reuse tracks the exact staged inode.
+                    if action.staged.is_none() {
                         match publication::recover_stage_stamp(self.vault, &intent) {
                             Ok(Some(stamp)) => {
                                 let Action::Publish(action) = &mut intent.action else {
@@ -1733,16 +1763,24 @@ impl Worker<'_> {
                                 action.staged = Some(stamp);
                                 self.journal.save_intent(&intent)?;
                             }
-                            Ok(None) => {
-                                self.abandon_preparation(&mut intent)?;
-                            }
+                            Ok(None) => {}
                             Err(error) if path_error(&error) => {
                                 self.conflict(&intent.target, ConflictReason::UnsafePath, None)?;
+                                continue;
                             }
                             Err(error) => return Err(error.into()),
                         }
+                    }
+                    let Action::Publish(action) = &intent.action else {
+                        unreachable!("checked above");
+                    };
+                    // Admit any intervening editor save against the original
+                    // SQL base before the seed or conversion acts on the file.
+                    if action.purpose == PublishPurpose::Note && action.expected.is_some() {
+                        self.abandon_preparation(&mut intent)?;
                         continue;
                     }
+                    let desired = &action.desired;
                     // The seed checks same-revision destinations in materialize
                     // once the current placement and room pin are known.
                     let latest = self

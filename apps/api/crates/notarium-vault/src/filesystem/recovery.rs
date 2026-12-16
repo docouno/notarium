@@ -16,7 +16,7 @@ use super::{
 const RECOVERY_DIR: &str = "vault-recovery";
 
 #[derive(Debug)]
-pub enum CaptureCleanup {
+pub(crate) enum CaptureCleanup {
     Removed,
     /// The exact slot was absent, without proof that its inode was removed.
     Absent,
@@ -109,10 +109,6 @@ impl RecoveryRoot {
     }
 }
 
-pub(super) enum ParkAction {
-    Relocated,
-}
-
 enum Parked {
     Absent,
     Shared(PathBuf),
@@ -160,7 +156,7 @@ impl VaultDir {
         self.clean_capture_with(slot, expected, already_parked, || {}, before_unlink)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn clean_capture_after_observation(
         &self,
         slot: &Path,
@@ -178,7 +174,7 @@ impl VaultDir {
         before_park: impl FnOnce(),
         before_unlink: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<CaptureCleanup> {
-        match self.park(slot, expected, already_parked, before_park)? {
+        match self.park(slot, already_parked, before_park)? {
             Parked::Absent => Ok(CaptureCleanup::Absent),
             Parked::Shared(path) => Ok(CaptureCleanup::Retained { path }),
             Parked::Private { dir, path } => {
@@ -216,7 +212,6 @@ impl VaultDir {
     fn park(
         &self,
         slot: &Path,
-        expected: &FileStamp,
         already_parked: bool,
         before_park: impl FnOnce(),
     ) -> io::Result<Parked> {
@@ -276,11 +271,6 @@ impl VaultDir {
 
         let source = self.probe_capture_source(source_path, |parent| {
             let occupied = present(parent.symlink_metadata(name))?.is_some();
-            #[cfg(windows)]
-            if !occupied {
-                // Replay can observe an earlier disposition before a directory flush.
-                sync_dir(&parent)?;
-            }
             Ok((parent, occupied))
         })?;
         let Some((parent, occupied)) = source else {
@@ -292,10 +282,12 @@ impl VaultDir {
             return Ok(Parked::Absent);
         }
 
-        let recovery = self
-            .recovery
-            .open(true)?
-            .expect("create opens the recovery directory");
+        let recovery = match self.recovery.open(true) {
+            Err(error) if error.kind() == io::ErrorKind::Unsupported => {
+                return Ok(Parked::Shared(shared));
+            }
+            result => result?.expect("create opens the recovery directory"),
+        };
         match platform::require_same_mount(&parent, &recovery) {
             Err(error) if error.kind() == io::ErrorKind::InvalidInput => {
                 return Ok(Parked::Shared(shared));
@@ -303,7 +295,7 @@ impl VaultDir {
             result => result?,
         }
         before_park();
-        match platform::park_private_capture(&parent, name, &recovery, name, expected) {
+        match platform::park_private_capture(&parent, name, &recovery, name) {
             Err(error)
                 if matches!(
                     error.kind(),
@@ -325,7 +317,7 @@ impl VaultDir {
                 }
             }
             Err(error) => Err(error),
-            Ok(ParkAction::Relocated) => {
+            Ok(()) => {
                 sync_dir(&parent)?;
                 sync_dir(&recovery)?;
                 Ok(Parked::Private {

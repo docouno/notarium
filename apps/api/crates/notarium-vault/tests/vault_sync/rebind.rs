@@ -303,7 +303,7 @@ async fn rebind_after_removing_the_old_file(offline: bool, case: RebindCase, mov
         let next = fixture.create("again", 95).await;
         assert_eq!(
             store
-                .vault_handoffs_page(&original, &old, None, 512)
+                .vault_handoffs_page(&original, &old, None, 256)
                 .await
                 .unwrap()
                 .len(),

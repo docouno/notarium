@@ -1,9 +1,8 @@
 use super::*;
 use notarium_core::epoch::DataRoot;
-use std::{
-    fs,
-    time::{Duration, UNIX_EPOCH},
-};
+use std::fs;
+#[cfg(unix)]
+use std::time::{Duration, UNIX_EPOCH};
 use tempfile::TempDir;
 
 const NOTE: &str = "note.md";
@@ -22,10 +21,7 @@ impl Fixture {
         // macOS exposes the system temp directory through /var.
         let root = fs::canonicalize(temp.path()).unwrap();
         let vault = root.join("vault");
-        #[cfg(not(windows))]
         fs::create_dir(&vault).unwrap();
-        #[cfg(windows)]
-        create_owner_only_test_vault(&root, OsStr::new("vault")).unwrap();
         let data = DataRoot::new(root.join("private"));
         Self {
             _temp: temp,
@@ -35,14 +31,23 @@ impl Fixture {
         }
     }
 
+    #[cfg(unix)]
     fn open(&self) -> ValidatedRoots {
         ValidatedRoots::open(&self.data, Some(&self.vault)).unwrap()
+    }
+
+    #[cfg(windows)]
+    fn open_vault(&self) -> VaultDir {
+        let open = |path| Dir::open_ambient_dir(path, cap_std::ambient_authority()).unwrap();
+        let recovery = recovery::RecoveryRoot::new(open(&self.root), self.root.clone());
+        VaultDir::new(self.vault.clone(), open(&self.vault), recovery).unwrap()
     }
 
     fn write(&self, name: &str, bytes: &[u8]) {
         fs::write(self.vault.join(name), bytes).unwrap();
     }
 
+    #[cfg(unix)]
     fn edit_by_replacing(&self, name: &str, bytes: &[u8]) {
         let staged = self.vault.join("editor.tmp");
         fs::write(&staged, bytes).unwrap();
@@ -73,6 +78,7 @@ fn overlapping_or_missing_roots_do_not_create_private_data() {
     assert!(ValidatedRoots::open(&private, Some(&fixture.root)).is_err());
 }
 
+#[cfg(unix)]
 #[test]
 fn held_roots_detect_replacement_and_sidecar_lock_is_exclusive() {
     let fixture = Fixture::new();
@@ -85,12 +91,9 @@ fn held_roots_detect_replacement_and_sidecar_lock_is_exclusive() {
     drop(lock);
     assert!(roots.acquire_sidecar_lock().is_ok());
 
-    #[cfg(unix)]
-    {
-        fs::rename(&fixture.vault, fixture.root.join("retired")).unwrap();
-        fs::create_dir(&fixture.vault).unwrap();
-        assert!(roots.verify_current().is_err());
-    }
+    fs::rename(&fixture.vault, fixture.root.join("retired")).unwrap();
+    fs::create_dir(&fixture.vault).unwrap();
+    assert!(roots.verify_current().is_err());
 }
 
 #[cfg(unix)]
@@ -180,6 +183,7 @@ fn insecure_data_root_and_vault_links_are_rejected() {
     assert_eq!(fs::read(secret).unwrap(), b"private");
 }
 
+#[cfg(unix)]
 #[test]
 fn a_disappearing_entry_does_not_hide_its_siblings_from_inventory() {
     let fixture = Fixture::new();
@@ -215,8 +219,12 @@ fn a_disappearing_entry_does_not_hide_its_siblings_from_inventory() {
 #[test]
 fn exact_entry_checks_the_leaf_and_every_parent_spelling() {
     let fixture = Fixture::new();
+    #[cfg(unix)]
     let roots = fixture.open();
+    #[cfg(unix)]
     let vault = roots.vault().unwrap();
+    #[cfg(windows)]
+    let vault = fixture.open_vault();
     fs::create_dir(fixture.vault.join("Drafts")).unwrap();
     fixture.write("Drafts/Note.md", b"content");
     fixture.write("Alpha.md", b"root content");
@@ -270,6 +278,7 @@ fn exact_entry_does_not_treat_denied_traversal_as_absence() {
     assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
 }
 
+#[cfg(unix)]
 #[test]
 fn equal_size_identity_and_mtime_still_compare_file_bytes() {
     let fixture = Fixture::new();
@@ -294,6 +303,7 @@ fn equal_size_identity_and_mtime_still_compare_file_bytes() {
     assert_ne!(first.digest, second.digest);
 }
 
+#[cfg(unix)]
 #[test]
 fn fresh_sibling_checks_detect_late_ascii_and_unicode_aliases() {
     let fixture = Fixture::new();
@@ -325,6 +335,7 @@ fn fresh_sibling_checks_detect_late_ascii_and_unicode_aliases() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn no_replace_protects_concurrent_create_and_portable_name_collisions() {
     let fixture = Fixture::new();
@@ -413,6 +424,7 @@ fn spelling_change_rechecks_folder_aliases_after_staging() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn replacement_preserves_bytes_saved_after_the_last_check() {
     let fixture = Fixture::new();
@@ -436,26 +448,12 @@ fn replacement_preserves_bytes_saved_after_the_last_check() {
         )
         .unwrap();
     assert!(matches!(outcome, Publication::Conflict));
-    #[cfg(unix)]
-    {
-        assert_eq!(vault.read(path(), 32).unwrap().unwrap().bytes, b"canonical");
-        assert_eq!(vault.read(&slot, 32).unwrap().unwrap().bytes, b"external");
-        assert_retained(vault, &slot, &expected, b"external");
-    }
-    #[cfg(windows)]
-    {
-        assert_eq!(vault.read(path(), 32).unwrap().unwrap().bytes, b"external");
-        assert_eq!(vault.read(&slot, 32).unwrap().unwrap().bytes, b"canonical");
-        assert!(
-            vault
-                .read(&VaultDir::displaced_slot(&slot).unwrap(), 32)
-                .unwrap()
-                .is_none()
-        );
-    }
+    assert_eq!(vault.read(path(), 32).unwrap().unwrap().bytes, b"canonical");
+    assert_eq!(vault.read(&slot, 32).unwrap().unwrap().bytes, b"external");
+    assert_retained(vault, &slot, &expected, b"external");
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
 #[test]
 fn cleanup_of_verified_capture_preserves_a_later_save() {
     let fixture = Fixture::new();
@@ -494,6 +492,29 @@ fn cleanup_of_verified_capture_preserves_a_later_save() {
     assert_eq!(vault.read(path(), 32).unwrap().unwrap().bytes, b"later");
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn cleanup_rechecks_the_private_slot_after_the_disposal_callback() {
+    let fixture = Fixture::new();
+    let roots = fixture.open();
+    let vault = roots.vault().unwrap();
+    let slot = slot();
+    let expected = vault.stage(path(), &slot, b"captured").unwrap();
+    let parked = fixture.data.root().join("vault-recovery").join(&slot);
+    let saved = parked.with_file_name("saved");
+
+    let result = vault
+        .clean_capture(&slot, &expected, || {
+            fs::rename(&parked, &saved)?;
+            fs::write(&parked, b"replacement")
+        })
+        .unwrap();
+    assert!(matches!(result, CaptureCleanup::Retained { path } if path == parked));
+    assert_eq!(fs::read(parked).unwrap(), b"replacement");
+    assert_eq!(fs::read(saved).unwrap(), b"captured");
+}
+
+#[cfg(unix)]
 #[test]
 fn withdrawing_after_a_concurrent_save_preserves_the_third_object() {
     let fixture = Fixture::new();
@@ -556,6 +577,7 @@ fn cleanup_retains_an_inode_with_an_open_editor_writer() {
     assert_eq!(vault.read(path(), 32).unwrap().unwrap().bytes, b"canonical");
 }
 
+#[cfg(unix)]
 #[test]
 fn conversion_has_no_plaintext_copy_and_checks_atomic_support() {
     let fixture = Fixture::new();
@@ -611,6 +633,7 @@ fn conversion_has_no_plaintext_copy_and_checks_atomic_support() {
     assert_eq!(vault.list(Path::new("")).unwrap().len(), 1);
 }
 
+#[cfg(unix)]
 #[test]
 fn cleanup_parks_a_raced_slot_before_deciding_what_to_remove() {
     let fixture = Fixture::new();
@@ -649,6 +672,7 @@ fn cleanup_parks_a_raced_slot_before_deciding_what_to_remove() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn parked_capture_replays_after_the_original_parent_changes_case() {
     let fixture = Fixture::new();
@@ -696,6 +720,7 @@ fn parked_capture_replays_after_the_original_parent_changes_case() {
     assert_eq!(fs::read(&still_shared).unwrap(), b"still shared");
 }
 
+#[cfg(unix)]
 #[test]
 fn a_capture_moved_after_precheck_is_absent_without_a_disposal_witness() {
     let fixture = Fixture::new();
@@ -716,6 +741,7 @@ fn a_capture_moved_after_precheck_is_absent_without_a_disposal_witness() {
     assert_eq!(fs::read(&relocated).unwrap(), b"moved by editor");
 }
 
+#[cfg(unix)]
 #[test]
 fn parked_capture_replays_after_the_original_parent_is_replaced() {
     let fixture = Fixture::new();
@@ -902,6 +928,7 @@ fn private_storage_rejects_symlinks_in_each_sqlite_entry() {
     assert_eq!(fs::read(&outside).unwrap(), b"original");
 }
 
+#[cfg(unix)]
 #[test]
 fn private_storage_rejects_hard_links_and_nonfiles() {
     let fixture = Fixture::new();
@@ -925,9 +952,8 @@ fn private_storage_rejects_hard_links_and_nonfiles() {
 #[test]
 fn windows_rejects_hard_links_even_when_the_alias_is_inside_the_vault() {
     let fixture = Fixture::new();
-    let roots = fixture.open();
-    let vault = roots.vault().unwrap();
-    let secret = fixture.data.root().join("secret");
+    let vault = fixture.open_vault();
+    let secret = fixture.root.join("secret");
     fs::write(&secret, b"private").unwrap();
     fs::hard_link(&secret, fixture.vault.join("hard.md")).unwrap();
     assert!(vault.read(Path::new("hard.md"), 99).is_err());
@@ -936,171 +962,71 @@ fn windows_rejects_hard_links_even_when_the_alias_is_inside_the_vault() {
 
 #[cfg(windows)]
 #[test]
-fn inherited_owner_only_dacls_pass_private_file_validation() {
+fn windows_private_directory_creation_fails_closed() {
     let fixture = Fixture::new();
-    let roots = fixture.open();
-    let v1 = roots.data_root().root().join("v1");
-    for name in super::roots::STORAGE_FILES {
-        fs::write(v1.join(name), b"inherited owner-only DACL").unwrap();
-    }
-    fs::write(fixture.data.sidecar_lock(), []).unwrap();
-    roots.verify_current().unwrap();
-    assert!(fixture.open().acquire_sidecar_lock().is_ok());
-}
-
-#[cfg(windows)]
-#[test]
-fn owner_only_directories_reject_same_volume_moved_sqlite_and_lock_files_with_broad_acl() {
-    let fixture = Fixture::new();
-    let roots = fixture.open();
-    let v1 = roots.data_root().root().join("v1");
-    for name in super::roots::STORAGE_FILES
-        .iter()
-        .map(|name| v1.join(name))
-        .chain(std::iter::once(fixture.data.sidecar_lock()))
-    {
-        let sibling = fixture.vault.join("broad-acl");
-        fs::write(&sibling, b"unchanged").unwrap();
-        grant_everyone_read(&sibling);
-        fs::rename(&sibling, &name).unwrap();
-        assert_eq!(
-            ValidatedRoots::open(&fixture.data, Some(&fixture.vault))
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::PermissionDenied
-        );
-        assert_eq!(
-            roots.verify_current().unwrap_err().kind(),
-            io::ErrorKind::PermissionDenied
-        );
-        assert_eq!(
-            roots.acquire_sidecar_lock().unwrap_err().kind(),
-            io::ErrorKind::PermissionDenied
-        );
-        assert_eq!(fs::read(&name).unwrap(), b"unchanged");
-        fs::remove_file(name).unwrap();
-    }
-    assert!(roots.acquire_sidecar_lock().is_ok());
-}
-
-#[cfg(windows)]
-#[test]
-fn windows_keeps_a_capture_with_an_open_writer_in_its_original_slot() {
-    let fixture = Fixture::new();
-    let roots = fixture.open();
-    let vault = roots.vault().unwrap();
-    let slot = slot();
-    let stamp = vault.stage(path(), &slot, b"before").unwrap();
-    let full = fixture.vault.join(&slot);
-    grant_everyone_read(&full);
-    let mut writer = fs::OpenOptions::new().write(true).open(&full).unwrap();
-
-    assert_eq!(assert_retained(vault, &slot, &stamp, b"before"), full);
-    writer.write_all(b"edited").unwrap();
-    writer.sync_all().unwrap();
-    assert_eq!(fs::read(full).unwrap(), b"edited");
-    assert!(vault.recovered_capture(&slot).unwrap().is_none());
-}
-
-#[cfg(windows)]
-#[test]
-fn windows_keeps_broad_acl_captures_and_unproved_subtrees_in_the_vault() {
-    let fixture = Fixture::new();
-    let roots = fixture.open();
-    let vault = roots.vault().unwrap();
-    let slot = slot();
-    let stamp = vault.stage(path(), &slot, b"preserve").unwrap();
-    let full = fixture.vault.join(&slot);
-    grant_everyone_read(&full);
-    fs::write(&full, b"modified").unwrap();
-    assert_eq!(assert_retained(vault, &slot, &stamp, b"modified"), full);
-    assert!(vault.recovered_capture(&slot).unwrap().is_none());
-
-    let tree_slot = VaultDir::operation_slot(Path::new("package"), "0303030303030303").unwrap();
-    let tree = fixture.vault.join(&tree_slot);
-    fs::create_dir(&tree).unwrap();
-    fs::write(tree.join("member.md"), b"preserve subtree").unwrap();
-    grant_everyone_read(&tree.join("member.md"));
-    assert!(
-        matches!(vault.clean_capture(&tree_slot, &stamp, || Ok(())).unwrap(), CaptureCleanup::Retained { path } if path == tree)
-    );
-    assert!(vault.recovered_capture(&tree_slot).unwrap().is_none());
+    let vault = fixture.open_vault();
+    fixture.write(NOTE, b"existing");
     assert_eq!(
-        fs::read(tree.join("member.md")).unwrap(),
-        b"preserve subtree"
+        platform::create_private_dir(&vault.dir, OsStr::new("private"))
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::Unsupported
     );
+    assert!(vault.create_dir_all(Path::new("../private")).is_err());
+    assert!(!fixture.vault.join("private").exists());
+    assert!(!fixture.root.join("private").exists());
+    assert_eq!(fs::read(fixture.vault.join(NOTE)).unwrap(), b"existing");
 }
 
 #[cfg(windows)]
 #[test]
-fn windows_busy_historical_parent_keeps_the_capture_unconfirmed() {
-    use std::os::windows::fs::OpenOptionsExt;
-    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_READ};
-
+fn windows_replacement_and_conversion_fail_closed() {
     let fixture = Fixture::new();
-    let folder = fixture.vault.join("history");
-    fs::create_dir(&folder).unwrap();
-    let roots = fixture.open();
-    let vault = roots.vault().unwrap();
-    let target = Path::new("history/note.md");
-    let slot = VaultDir::operation_slot(target, OPERATION).unwrap();
-    let expected = vault.stage(target, &slot, b"retained").unwrap();
-    let old = fixture.vault.join(&slot);
-    let moved = fixture.vault.join("moved");
-    fs::rename(&old, &moved).unwrap();
-    let reader = fs::OpenOptions::new()
-        .read(true)
-        .share_mode(FILE_SHARE_READ)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-        .open(&folder)
-        .unwrap();
-
-    assert!(matches!(
-        vault.clean_capture(&slot, &expected, || Ok(())).unwrap(),
-        CaptureCleanup::Retained { path } if path == old
-    ));
-    assert_eq!(fs::read(&moved).unwrap(), b"retained");
-    drop(reader);
-    assert!(matches!(
-        vault.clean_capture(&slot, &expected, || Ok(())).unwrap(),
-        CaptureCleanup::Absent
-    ));
-}
-
-#[cfg(windows)]
-#[test]
-fn windows_disposes_of_a_verified_matching_shared_capture_without_changing_its_acl() {
-    let fixture = Fixture::new();
-    let roots = fixture.open();
-    let vault = roots.vault().unwrap();
+    let vault = fixture.open_vault();
     let slot = slot();
-    let stamp = vault.stage(path(), &slot, b"displaced").unwrap();
-    let full = fixture.vault.join(&slot);
-    grant_everyone_read(&full);
-    let mut reader = fs::File::open(&full).unwrap();
+    fixture.write(NOTE, b"original");
+    fs::write(fixture.vault.join(&slot), b"staged").unwrap();
+    let expected = vault.read(path(), 32).unwrap().unwrap().stamp;
+    let staged = vault.read(&slot, 32).unwrap().unwrap().stamp;
 
-    assert!(matches!(
-        vault.clean_capture(&slot, &stamp, || Ok(())).unwrap(),
-        CaptureCleanup::Removed
-    ));
-    assert!(
-        fs::read_dir(&fixture.vault)
-            .unwrap()
-            .all(|entry| entry.unwrap().file_name() != slot.as_os_str())
+    assert_eq!(
+        vault
+            .publish(
+                path(),
+                &slot,
+                Some(&expected),
+                &staged,
+                PublishMode::Regular
+            )
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::Unsupported
     );
-    let mut original = String::new();
-    reader.read_to_string(&mut original).unwrap();
-    assert_eq!(original, "displaced");
+    assert_eq!(
+        vault.probe_conversion(path()).unwrap_err().kind(),
+        io::ErrorKind::Unsupported
+    );
+    assert_eq!(fs::read(fixture.vault.join(NOTE)).unwrap(), b"original");
+    assert_eq!(fs::read(fixture.vault.join(&slot)).unwrap(), b"staged");
+    assert!(
+        !fixture
+            .vault
+            .join(VaultDir::displaced_slot(&slot).unwrap())
+            .exists()
+    );
     assert!(vault.recovered_capture(&slot).unwrap().is_none());
 }
 
 #[cfg(windows)]
-fn grant_everyone_read(path: &Path) {
-    let root = PathBuf::from(std::env::var_os("SystemRoot").expect("Windows has SystemRoot"));
-    let status = std::process::Command::new(root.join("System32/icacls.exe"))
-        .arg(path)
-        .args(["/grant", "*S-1-1-0:(R)"])
-        .status()
-        .expect("Windows includes icacls");
-    assert!(status.success());
+#[test]
+fn windows_retains_a_shared_capture_when_private_creation_is_unavailable() {
+    let fixture = Fixture::new();
+    let vault = fixture.open_vault();
+    let slot = slot();
+    let full = fixture.vault.join(&slot);
+    fs::write(&full, b"captured").unwrap();
+    let stamp = vault.read(&slot, 32).unwrap().unwrap().stamp;
+    assert_retained(&vault, &slot, &stamp, b"captured");
+    assert!(vault.recovered_capture(&slot).unwrap().is_none());
+    assert_eq!(fs::read(full).unwrap(), b"captured");
 }

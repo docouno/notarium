@@ -950,7 +950,7 @@ async fn restart_conversion(interrupted_probe: bool) {
         assert!(
             fixture
                 .store
-                .vault_handoffs_page(&ctx, &binding, None, 512)
+                .vault_handoffs_page(&ctx, &binding, None, 256)
                 .await
                 .unwrap()
                 .is_empty()
@@ -1014,7 +1014,7 @@ async fn restart_conversion(interrupted_probe: bool) {
     assert!(
         fixture
             .store
-            .vault_handoffs_page(&ctx, &binding, None, 512)
+            .vault_handoffs_page(&ctx, &binding, None, 256)
             .await
             .unwrap()
             .is_empty()
@@ -1629,7 +1629,7 @@ async fn reconcile_diverged_ciphertext(name: CopyName) {
             assert!(
                 fixture
                     .store
-                    .vault_handoffs_page(&ctx, &binding, None, 512)
+                    .vault_handoffs_page(&ctx, &binding, None, 256)
                     .await
                     .unwrap()
                     .is_empty(),
@@ -1780,7 +1780,7 @@ async fn reconcile_diverged_ciphertext(name: CopyName) {
         assert!(
             fixture
                 .store
-                .vault_handoffs_page(&ctx, &binding, None, 512)
+                .vault_handoffs_page(&ctx, &binding, None, 256)
                 .await
                 .unwrap()
                 .is_empty()
@@ -2156,7 +2156,7 @@ async fn conversion_replay_waits_for_git_before_replacing_the_bound_file() {
     assert_eq!(
         fixture
             .store
-            .vault_handoffs_page(&ctx, &binding, None, 512)
+            .vault_handoffs_page(&ctx, &binding, None, 256)
             .await
             .unwrap()
             .len(),
@@ -2420,16 +2420,19 @@ async fn full_reconciliation_preserves_large_canonical_notes() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn checkout_sized_batch_does_not_scan_unrelated_subtrees() {
     if std::env::var_os("NOTARIUM_TEST_GIT_CHECKOUT").is_some() {
-        for siblings in [8, 800] {
-            checkout_batch(siblings, true).await;
-        }
+        let small = checkout_batch(8, true).await;
+        let large = checkout_batch(800, true).await;
+        assert_eq!(
+            small, large,
+            "checkout work must not scale with unrelated sibling subtrees"
+        );
     } else {
         checkout_batch(80, false).await;
     }
 }
 
 #[cfg(target_os = "linux")]
-async fn checkout_batch(siblings: usize, with_git: bool) {
+async fn checkout_batch(siblings: usize, with_git: bool) -> (u64, u64, u64, u64, u64) {
     const NOTES: u64 = 300;
     let fixture = Fixture::open().await;
     let folder = fixture.root.join("before");
@@ -2518,21 +2521,21 @@ async fn checkout_batch(siblings: usize, with_git: bool) {
         assert_eq!(canonical.carrier, "# After\n");
         assert_eq!(observed.revision, canonical.note.revision);
     }
-    assert!(
-        after.work.hashed_files - before.work.hashed_files <= 5 * NOTES + 20,
-        "{after:?}"
-    );
+    let checked = after.work.path_checks - before.work.path_checks;
+    let hashed = after.work.hashed_files - before.work.hashed_files;
+    let parsed = after.work.parsed_carriers - before.work.parsed_carriers;
+    let directories = after.work.enumerated_directories - before.work.enumerated_directories;
     let folder_attempts = after.work.folder_attempts - before.work.folder_attempts;
+    assert!(checked <= 4 * NOTES + 20, "{after:?}");
+    assert!(hashed <= 3 * NOTES + 20, "{after:?}");
+    assert!(parsed <= NOTES + 5, "{after:?}");
     assert_eq!(folder_attempts, 1, "{after:?}");
     eprintln!(
-        "checkout work delta: siblings={siblings}, files={NOTES}, checked={}, hashed={}, parsed={}, directories={}, folder_attempts={folder_attempts}",
-        after.work.path_checks - before.work.path_checks,
-        after.work.hashed_files - before.work.hashed_files,
-        after.work.parsed_carriers - before.work.parsed_carriers,
-        after.work.enumerated_directories - before.work.enumerated_directories
+        "checkout work delta: siblings={siblings}, files={NOTES}, checked={checked}, hashed={hashed}, parsed={parsed}, directories={directories}, folder_attempts={folder_attempts}",
     );
     supervisor.shutdown().await.unwrap();
     fixture.runtime.shutdown().await.unwrap();
+    (checked, hashed, parsed, directories, folder_attempts)
 }
 
 #[cfg(target_os = "linux")]
@@ -2558,6 +2561,20 @@ async fn in_place_edits_skip_feed_echoes_with_unrelated_publications_pending() {
     ready(&mut status, |state| state.conflicts.len() == 16).await;
     wait_for_quiet(&mut status).await;
     let before = status.borrow().clone();
+    let ctx = context(&fixture.scope);
+    let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
+    let journal_dir = fixture
+        .roots
+        .data_root()
+        .root()
+        .join(format!("vault-notes-{}", binding.scope.space_id))
+        .join(binding.generation.to_hex());
+    let pending_intents = fs::read_dir(&journal_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|entry| entry.path().extension().and_then(|ext| ext.to_str()) == Some("intent"))
+        .count();
+    assert_eq!(pending_intents, 16);
     for index in 0..NOTES {
         let path = edited.join(format!("doc-{index}.md"));
         let text = fs::read_to_string(&path)
@@ -2757,7 +2774,7 @@ async fn a_pending_purge_with_a_blocked_directory_allows_other_vault_paths() {
     let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
     let retained = !fixture
         .store
-        .vault_handoffs_page(&ctx, &binding, None, 512)
+        .vault_handoffs_page(&ctx, &binding, None, 256)
         .await
         .unwrap()
         .is_empty();
@@ -2766,7 +2783,7 @@ async fn a_pending_purge_with_a_blocked_directory_allows_other_vault_paths() {
     let acknowledged = tokio::time::timeout(Duration::from_secs(15), async {
         while !fixture
             .store
-            .vault_handoffs_page(&ctx, &binding, None, 512)
+            .vault_handoffs_page(&ctx, &binding, None, 256)
             .await
             .unwrap()
             .is_empty()
@@ -2849,7 +2866,7 @@ async fn unreadable_markdown_does_not_acknowledge_ordinary_purge() {
     let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
     let retained = fixture
         .store
-        .vault_handoffs_page(&ctx, &binding, None, 512)
+        .vault_handoffs_page(&ctx, &binding, None, 256)
         .await
         .unwrap()
         .iter()
@@ -2906,6 +2923,7 @@ async fn pending_canonical_edit_resumes_when_parent_is_writable() {
     if fs::write(&probe, b"probe").is_ok() {
         fs::remove_file(&probe).unwrap();
         fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).unwrap();
+        eprintln!("skipping read-only directory test: process bypassed mode 0555");
         worker.shutdown().await.unwrap();
         fixture.runtime.shutdown().await.unwrap();
         return;
@@ -3052,7 +3070,7 @@ async fn an_unresolved_withdrawal_keeps_its_purge_handoff() {
     assert_eq!(
         fixture
             .store
-            .vault_handoffs_page(&ctx, &binding, None, 512)
+            .vault_handoffs_page(&ctx, &binding, None, 256)
             .await
             .unwrap()
             .len(),
@@ -3075,7 +3093,7 @@ async fn an_unresolved_withdrawal_keeps_its_purge_handoff() {
     assert_eq!(
         fixture
             .store
-            .vault_handoffs_page(&ctx, &binding, None, 512)
+            .vault_handoffs_page(&ctx, &binding, None, 256)
             .await
             .unwrap()
             .len(),
@@ -3138,7 +3156,7 @@ async fn returning_the_missing_capture_releases_purge_and_resumes_independent_tr
     let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
     let pending = fixture
         .store
-        .vault_handoffs_page(&ctx, &binding, None, 512)
+        .vault_handoffs_page(&ctx, &binding, None, 256)
         .await
         .unwrap();
     assert_eq!(pending.len(), 1);
@@ -3159,7 +3177,7 @@ async fn returning_the_missing_capture_releases_purge_and_resumes_independent_tr
     assert!(
         fixture
             .store
-            .vault_handoffs_page(&ctx, &binding, None, 512)
+            .vault_handoffs_page(&ctx, &binding, None, 256)
             .await
             .unwrap()
             .is_empty()
@@ -3265,7 +3283,7 @@ async fn a_name_collision_does_not_hide_an_unclaimed_purge_inode() {
     let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
     let retained = fixture
         .store
-        .vault_handoffs_page(&ctx, &binding, None, 512)
+        .vault_handoffs_page(&ctx, &binding, None, 256)
         .await
         .unwrap()
         .iter()
@@ -3381,7 +3399,7 @@ async fn overlapping_conversion_and_purge_keep_both_handoffs() {
     let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
     let handoffs = fixture
         .store
-        .vault_handoffs_page(&ctx, &binding, None, 512)
+        .vault_handoffs_page(&ctx, &binding, None, 256)
         .await
         .unwrap();
     assert!(
@@ -3462,7 +3480,7 @@ async fn a_foreign_asserted_id_does_not_hide_the_purged_inode() {
     let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
     let retained = fixture
         .store
-        .vault_handoffs_page(&ctx, &binding, None, 512)
+        .vault_handoffs_page(&ctx, &binding, None, 256)
         .await
         .unwrap()
         .iter()

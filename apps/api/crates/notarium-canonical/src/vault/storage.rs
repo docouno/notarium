@@ -619,10 +619,10 @@ impl CanonicalStore {
         ctx: &SpaceContext,
         binding: &VaultBinding,
         after: Option<&NoteId>,
-        limit: usize,
+        limit: u16,
     ) -> Result<Vec<VaultHandoff>, PortError> {
+        let limit = check_page(limit)?;
         let after = after.map_or("", NoteId::as_str).to_owned();
-        let limit = limit.clamp(1, 512) as i64;
         self.read_vault_state(ctx, binding, move |tx, binding| {
             Box::pin(async move {
                 let rows: Vec<HandoffRow> = query!(
@@ -684,8 +684,16 @@ impl CanonicalStore {
         self.read_vault_state(ctx, binding, move |tx, binding| {
             Box::pin(async move {
                 let digest = path_digest(&path.key);
-                match guarded_candidate_tx(tx, &binding, &path, digest, &file, claimed.as_ref())
-                    .await
+                match guarded_candidate_tx(
+                    tx,
+                    &binding,
+                    &path,
+                    digest,
+                    &file,
+                    claimed.as_ref(),
+                    false,
+                )
+                .await
                 {
                     Ok(()) => Ok(false),
                     Err(PortError::Domain(DomainError::ResourceNotFound)) => Ok(true),
@@ -1060,13 +1068,16 @@ pub(super) async fn guarded_candidate_tx(
     digest: ContentDigest,
     file: &VaultFileStamp,
     claimed: Option<&NoteId>,
+    live_owns_path: bool,
 ) -> Result<(), PortError> {
     // Stale incarnations and bindings cannot authorize a filesystem mutation.
     // Their surviving witnesses still prohibit automatic import of a match.
     // A confirmed owner can edit its exact path or move its witnessed file
     // back to a name from an older generation. An ID alone proves neither.
     // Old file identities and current handoffs remain independent vetoes.
-    let live_owns_candidate = if let Some(note) = claimed {
+    let live_owns_candidate = if live_owns_path {
+        true
+    } else if let Some(note) = claimed {
         observation_for_note_tx(tx, binding, note)
             .await?
             .is_some_and(|live| {

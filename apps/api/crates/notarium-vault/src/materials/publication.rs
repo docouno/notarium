@@ -415,6 +415,16 @@ impl ReservedMaterials {
         note: &NoteId,
         desired: Option<(PathBuf, RevisionId, Vec<u8>)>,
     ) -> Result<(), MaterialError> {
+        self.update_ability_after_withdrawal(vault, note, desired, || Ok(()))
+    }
+
+    fn update_ability_after_withdrawal(
+        &mut self,
+        vault: &VaultDir,
+        note: &NoteId,
+        desired: Option<(PathBuf, RevisionId, Vec<u8>)>,
+        after_withdrawal: impl FnOnce() -> io::Result<()>,
+    ) -> Result<(), MaterialError> {
         // A rename changes the reserved path even if the body and revision
         // stay the same. Withdraw only previously witnessed, unchanged files.
         let stale: Vec<_> = self
@@ -430,10 +440,19 @@ impl ReservedMaterials {
             .cloned()
             .collect();
         if let Some((path, revision, bytes)) = desired {
+            // An interrupted withdrawal can still leave a usable spelling witness.
+            for target in &stale {
+                let prior = self.record(target);
+                if prior.pending.is_some()
+                    && let Err(error) = self.recover_record(vault, prior, None)
+                {
+                    self.flag_path_error(target, error)?;
+                }
+            }
             // Keep the old spelling as a witness until the new name is
             // confirmed. Never move an entire project or a manual edit.
             let source = stale.iter().find_map(|target| {
-                let prior = &self.records[target];
+                let prior = self.records.get(target)?;
                 let stamp = &prior.current.as_ref()?.stamp;
                 if prior.pending.is_some() || (prior.conflict.is_some() && !prior.external_change())
                 {
@@ -470,9 +489,7 @@ impl ReservedMaterials {
                     Target::Ability(note.clone(), old_path.to_owned()),
                     None,
                 )?;
-                if vault.entry_kind(&path)?.is_some() {
-                    return Ok(());
-                }
+                after_withdrawal()?;
                 mode = PublishMode::Regular;
             }
             let target = Target::Ability(note.clone(), path);
@@ -807,7 +824,14 @@ impl ReservedMaterials {
             !stage_present && !backup_present
         };
 
-        if capture_accounted_for && vault.matches_stamp(&path, desired)? {
+        let applied = capture_accounted_for
+            && if let Some(desired) = desired {
+                vault.matches_stamp(&path, Some(desired))?
+            } else {
+                // A new spelling can occupy the lookup key after withdrawal.
+                vault.entry_kind_exact(&path)?.is_none()
+            };
+        if applied {
             // Reestablish durability when replay observes an already applied
             // namespace change, including one whose original flush failed.
             vault.sync_parent(&path)?;
@@ -878,9 +902,10 @@ impl ReservedMaterials {
         }
         if record.current.is_none() && record.pending.is_none() && record.conflict.is_none() {
             if self.records.contains_key(&record.target) {
-                self.state_dir
-                    .remove_file(record.target.name())
-                    .map_err(MaterialError::Journal)?;
+                match self.state_dir.remove_file(record.target.name()) {
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    result => result.map_err(MaterialError::Journal)?,
+                }
                 sync_dir(&self.state_dir).map_err(MaterialError::Journal)?;
                 self.records.remove(&record.target);
                 self.paths
@@ -1046,22 +1071,22 @@ fn retire(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use crate::filesystem::ValidatedRoots;
+    #[cfg(unix)]
     use notarium_core::{
         epoch::DataRoot,
         ids::{HistoryIncarnation, SpaceId, SpaceSeq},
     };
+    #[cfg(unix)]
     use std::fs;
 
+    #[cfg(unix)]
     fn fixture() -> (tempfile::TempDir, ValidatedRoots, VaultBinding) {
         let directory = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(directory.path()).unwrap();
         let vault_path = root.join("vault");
-        #[cfg(not(windows))]
         fs::create_dir(&vault_path).unwrap();
-        #[cfg(windows)]
-        crate::filesystem::create_owner_only_test_vault(&root, std::ffi::OsStr::new("vault"))
-            .unwrap();
         let roots =
             ValidatedRoots::open(&DataRoot::new(root.join("private")), Some(&vault_path)).unwrap();
         let binding = VaultBinding {
@@ -1158,6 +1183,7 @@ mod tests {
         assert!(state.conflicts().next().is_none());
     }
 
+    #[cfg(unix)]
     #[test]
     fn schema_updates_and_preserves_manual_edits_and_unrelated_files() {
         let (_directory, roots, binding) = fixture();
@@ -1209,6 +1235,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn skill_rename_retains_manual_edits_but_retires_confirmed_files() {
         let (_directory, roots, binding) = fixture();
@@ -1293,6 +1320,68 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn skill_rename_tracks_an_editor_file_arriving_after_alias_withdrawal() {
+        let (_directory, roots, binding) = fixture();
+        let vault = roots.vault().unwrap();
+        let mut state = ReservedMaterials::open(roots.private_dir(), &binding).unwrap();
+        let note = NoteId::from_bytes([1; 16]);
+        let desired = |path: &str| {
+            Some((
+                PathBuf::from(path),
+                RevisionId::from_bytes([2; 16]),
+                b"canonical".to_vec(),
+            ))
+        };
+        let old = ".abilities/audit.md";
+        let new = ".abilities/Audit.md";
+        let absolute = vault.path_for_watcher().join(new);
+        state.update_ability(vault, &note, desired(old)).unwrap();
+        assert_eq!(
+            fs::read(vault.path_for_watcher().join(old)).unwrap(),
+            b"canonical"
+        );
+        if !absolute.is_file() {
+            return; // A case-sensitive volume can publish before withdrawing the old spelling.
+        }
+
+        state
+            .update_ability_after_withdrawal(vault, &note, desired(new), || {
+                assert!(!absolute.exists());
+                fs::write(&absolute, b"editor")
+            })
+            .unwrap();
+        assert_eq!(fs::read(&absolute).unwrap(), b"editor");
+        assert!(
+            state
+                .record(&Target::Ability(note.clone(), new.into()))
+                .external_change()
+        );
+        fs::remove_file(&absolute).unwrap();
+        let (_, retry) = state.observe_reserved(vault, Path::new(new)).unwrap();
+        assert_eq!(retry, BTreeSet::from([note.clone()]));
+        state.update_ability(vault, &note, desired(new)).unwrap();
+        assert_eq!(fs::read(absolute).unwrap(), b"canonical");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn record_removal_retries_after_the_journal_file_was_unlinked() {
+        let (_directory, roots, binding) = fixture();
+        let mut state = ReservedMaterials::open(roots.private_dir(), &binding).unwrap();
+        let target = Target::Ability(NoteId::from_bytes([1; 16]), ".abilities/audit.md".into());
+        let mut record = state.record(&target);
+        record.flag(ReservedConflictKind::ExternalChange);
+        state.save(record.clone()).unwrap();
+
+        state.state_dir.remove_file(target.name()).unwrap();
+        record.conflict = None;
+        state.save(record).unwrap();
+        assert!(!state.records.contains_key(&target));
+        assert!(state.targets_under(target.path()).next().is_none());
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn unbinding_preserves_an_unlocated_skill_withdrawal() {
@@ -1340,6 +1429,7 @@ mod tests {
         assert_eq!(fs::read(root.join(&slot)).unwrap(), b"approved");
     }
 
+    #[cfg(unix)]
     #[test]
     fn startup_never_publishes_a_stage_without_fresh_authority() {
         let (_directory, roots, binding) = fixture();
@@ -1498,6 +1588,7 @@ mod tests {
         assert_eq!(fs::read(&retained).unwrap(), b"saved");
     }
 
+    #[cfg(unix)]
     #[test]
     fn releasing_a_name_claimed_after_staging_retries_the_schema_or_skill() {
         let (_directory, roots, binding) = fixture();

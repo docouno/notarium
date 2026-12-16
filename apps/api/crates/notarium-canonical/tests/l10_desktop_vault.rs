@@ -15,7 +15,7 @@ use std::{
 use notarium_canonical::{
     CanonicalConfig, CanonicalRuntime, CanonicalStore, CreateSpaceSpec, OpenCollabSession,
     RoomCommandSettlement, SqlBackendConfig,
-    vault::{VaultFileStamp, VaultImport, VaultObservation, VaultPath},
+    vault::{VaultBinding, VaultFileStamp, VaultImport, VaultObservation, VaultPath},
 };
 use notarium_core::{
     DomainError,
@@ -130,6 +130,24 @@ fn candidate(serial: u8, claimed_note: Option<NoteId>, slug: &str, body: &str) -
         path: path(&format!("{slug}.md")),
         file: stamp(body, serial),
     }
+}
+
+fn observation_request(
+    ctx: &SpaceContext,
+    expected: &VaultObservation,
+    file: &VaultFileStamp,
+    carrier: &str,
+) -> Mutation<ExternalObservation> {
+    mutation(
+        ctx,
+        ExternalObservation {
+            note: expected.note.clone(),
+            base_revision: expected.revision.clone(),
+            disk_identity: file.identity,
+            observed_digest: notarium_syntax::content_digest(carrier),
+            content: ObservedContent::Carrier(carrier.into()),
+        },
+    )
 }
 
 async fn edit_body(
@@ -538,6 +556,7 @@ async fn guarded_purge_roundtrip(config: CanonicalConfig) {
                 &binding,
                 original_stamp,
                 fresh_stamp.clone(),
+                Some(original.clone()),
                 observe.clone(),
             )
             .await,
@@ -549,6 +568,7 @@ async fn guarded_purge_roundtrip(config: CanonicalConfig) {
             &binding,
             moved_stamp,
             fresh_stamp.clone(),
+            Some(original.clone()),
             observe,
         )
         .await
@@ -613,7 +633,7 @@ async fn guarded_purge_roundtrip(config: CanonicalConfig) {
             .is_none()
     );
     let handoffs = store
-        .vault_handoffs_page(&ctx, &binding, None, 512)
+        .vault_handoffs_page(&ctx, &binding, None, 256)
         .await
         .unwrap();
     let [handoff] = handoffs.as_slice() else {
@@ -669,7 +689,7 @@ async fn guarded_purge_roundtrip(config: CanonicalConfig) {
     assert_eq!(checks.load(Ordering::SeqCst), 3);
     assert_eq!(
         store
-            .vault_handoffs_page(&ctx, &binding, None, 512)
+            .vault_handoffs_page(&ctx, &binding, None, 256)
             .await
             .unwrap(),
         vec![handoff.clone()]
@@ -680,7 +700,7 @@ async fn guarded_purge_roundtrip(config: CanonicalConfig) {
         .unwrap();
     assert!(
         store
-            .vault_handoffs_page(&ctx, &binding, None, 512)
+            .vault_handoffs_page(&ctx, &binding, None, 256)
             .await
             .unwrap()
             .is_empty()
@@ -813,7 +833,7 @@ async fn long_vault_keys_preserve_exact_ownership_order_and_purge_on_both_dialec
             .await
             .unwrap();
         let handoffs = store
-            .vault_handoffs_page(&ctx, &binding, None, 512)
+            .vault_handoffs_page(&ctx, &binding, None, 256)
             .await
             .unwrap();
         assert_eq!(handoffs.len(), 1);
@@ -887,8 +907,14 @@ async fn long_vault_keys_preserve_exact_ownership_order_and_purge_on_both_dialec
             )
             .await
             .unwrap();
+        for limit in [0, 257] {
+            assert_validation_err(
+                &store.vault_handoffs_page(&ctx, &binding, None, limit).await,
+                ValidationReason::InvalidLimit,
+            );
+        }
         let page = store
-            .vault_handoffs_page(&ctx, &binding, None, 0)
+            .vault_handoffs_page(&ctx, &binding, None, 1)
             .await
             .unwrap();
         assert_eq!(page.len(), 1);
@@ -945,6 +971,15 @@ async fn long_vault_keys_preserve_exact_ownership_order_and_purge_on_both_dialec
                 blocked
             );
         }
+        let carrier = "edited through the new binding";
+        let file = stamp(carrier, 15);
+        let request = observation_request(&ctx, &fresh, &file, carrier);
+        assert!(matches!(
+            store
+                .accept_vault_observation(ctx.clone(), &next, fresh, file, None, request)
+                .await,
+            Ok(ExternalObservationResult::Committed(_))
+        ));
         runtime.shutdown().await.unwrap();
     }
     fixtures.drop_pg_schema(&schema).await;
@@ -952,6 +987,15 @@ async fn long_vault_keys_preserve_exact_ownership_order_and_purge_on_both_dialec
 
 #[tokio::test]
 async fn vault_import_rolls_back_when_a_later_batch_slot_mints_and_purges_its_displaced_owner() {
+    assert_vault_import_rolls_back_on_coalesced_conversion(true).await;
+}
+
+#[tokio::test]
+async fn vault_import_rolls_back_when_a_later_batch_slot_quarantines_its_file_identity() {
+    assert_vault_import_rolls_back_on_coalesced_conversion(false).await;
+}
+
+async fn assert_vault_import_rolls_back_on_coalesced_conversion(watch_displaced_owner: bool) {
     let root = TempDataRoot::new("vault-import-mint-batch");
     let mut config = CanonicalConfig::local_default(sample_installation_id(31), root.data_root());
     config.writer.max_batch_items = 2;
@@ -966,20 +1010,23 @@ async fn vault_import_rolls_back_when_a_later_batch_slot_mints_and_purges_its_di
         )
         .await
         .unwrap();
+    let original = candidate(31, None, "original", "original body");
+    let original_identity = original.file.identity;
     let owner = store
-        .import_vault_note(
-            ctx.clone(),
-            &binding,
-            mutation(&ctx, candidate(31, None, "original", "original body")),
-        )
+        .import_vault_note(ctx.clone(), &binding, mutation(&ctx, original))
         .await
         .unwrap();
     let mut input = candidate(32, None, "copy", "plaintext from a replaced file");
-    input.displaced_owners.insert(owner.value.note.clone());
+    if watch_displaced_owner {
+        input.displaced_owners.insert(owner.value.note.clone());
+    } else {
+        input.file.identity = original_identity;
+    }
     let rejected_note = input.create.note.clone();
     let rejected_digest = input.file.digest;
     let successor = sample_note_id(33);
     let armor = include_str!("../../notarium-syntax/tests/fixtures/age-v1.asc");
+    let original_note = owner.value.note.clone();
     let mint = mutation(
         &ctx,
         MintAndPurge {
@@ -991,62 +1038,51 @@ async fn vault_import_rolls_back_when_a_later_batch_slot_mints_and_purges_its_di
         },
     );
 
-    // Hold the actor on a standalone cursor update so both mutation entries
-    // are in the mailbox in order before it drains the next batch.
-    let safe_point = store.acquire_writer_safe_point().await.unwrap();
-    let cursor = tokio::spawn({
-        let (store, ctx, binding) = (store.clone(), ctx.clone(), binding.clone());
-        async move {
-            store
-                .advance_vault_cursor(ctx, &binding, binding.cursor, owner.receipt.seq())
-                .await
-        }
-    });
-    tokio::time::timeout(
-        Duration::from_secs(5),
-        store.wait_for_writer_safe_point_block_for_test(),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    let faults = store.writer_faults().unwrap();
-    let (enqueued, import_queued) = tokio::sync::oneshot::channel();
-    *faults.single_enqueued_once.lock().unwrap() = Some(enqueued);
-    let importing = tokio::spawn({
+    let importing = {
         let (store, ctx, binding) = (store.clone(), ctx.clone(), binding.clone());
         async move {
             store
                 .import_vault_note(ctx.clone(), &binding, mutation(&ctx, input))
                 .await
         }
-    });
-    tokio::time::timeout(Duration::from_secs(5), import_queued)
-        .await
-        .unwrap()
-        .unwrap();
-    let (enqueued, mint_queued) = tokio::sync::oneshot::channel();
-    *faults.single_enqueued_once.lock().unwrap() = Some(enqueued);
-    let minting = tokio::spawn({
+    };
+    let minting = {
         let (store, ctx, mint) = (store.clone(), ctx.clone(), mint.clone());
         async move { store.mint_and_purge(ctx, mint).await }
-    });
-    tokio::time::timeout(Duration::from_secs(5), mint_queued)
-        .await
-        .unwrap()
-        .unwrap();
-    drop(safe_point);
-    cursor.await.unwrap().unwrap();
+    };
+    let (import_result, mint_result) = coalesce_vault_writes(
+        &store,
+        &ctx,
+        &binding,
+        owner.receipt.seq(),
+        importing,
+        minting,
+    )
+    .await;
 
     assert!(matches!(
-        importing.await.unwrap(),
+        import_result,
         Err(PortError::Domain(DomainError::ResourceNotFound))
     ));
     assert!(matches!(
-        minting.await.unwrap(),
+        mint_result,
         Err(PortError::Unavailable(failure)) if failure.effect() == CommitEffect::NotCommitted
     ));
     let minted = store.mint_and_purge(ctx.clone(), mint).await.unwrap();
     assert_eq!(minted.value.new_note.note, successor);
+    assert!(
+        store
+            .read_vault_note(&ctx, &original_note)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .vault_is_purge_fenced(&ctx, &binding, &original_note)
+            .await
+            .unwrap()
+    );
     assert!(
         store
             .read_vault_note(&ctx, &successor)
@@ -1075,6 +1111,196 @@ async fn vault_import_rolls_back_when_a_later_batch_slot_mints_and_purges_its_di
     .unwrap();
     assert_eq!(persisted, 0);
     drop(db);
+    runtime.shutdown().await.unwrap();
+}
+
+async fn coalesce_vault_writes<T: Send + 'static, U: Send + 'static>(
+    store: &CanonicalStore,
+    ctx: &SpaceContext,
+    binding: &VaultBinding,
+    advance_to: SpaceSeq,
+    first: impl Future<Output = T> + Send + 'static,
+    second: impl Future<Output = U> + Send + 'static,
+) -> (T, U) {
+    // Hold the actor on a standalone cursor update until both writes are queued in order.
+    let safe_point = store.acquire_writer_safe_point().await.unwrap();
+    let cursor = tokio::spawn({
+        let (store, ctx, binding) = (store.clone(), ctx.clone(), binding.clone());
+        async move {
+            store
+                .advance_vault_cursor(ctx, &binding, binding.cursor, advance_to)
+                .await
+        }
+    });
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        store.wait_for_writer_safe_point_block_for_test(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let faults = store.writer_faults().unwrap();
+    let (enqueued, first_queued) = tokio::sync::oneshot::channel();
+    *faults.single_enqueued_once.lock().unwrap() = Some(enqueued);
+    let first = tokio::spawn(first);
+    tokio::time::timeout(Duration::from_secs(5), first_queued)
+        .await
+        .unwrap()
+        .unwrap();
+    let (enqueued, second_queued) = tokio::sync::oneshot::channel();
+    *faults.single_enqueued_once.lock().unwrap() = Some(enqueued);
+    let second = tokio::spawn(second);
+    tokio::time::timeout(Duration::from_secs(5), second_queued)
+        .await
+        .unwrap()
+        .unwrap();
+    drop(safe_point);
+    cursor.await.unwrap().unwrap();
+    (first.await.unwrap(), second.await.unwrap())
+}
+
+#[tokio::test]
+async fn vault_edit_rejects_anonymous_handoff_evidence_before_and_after_a_coalesced_purge() {
+    let root = TempDataRoot::new("vault-edit-purge-batch");
+    let mut config = CanonicalConfig::local_default(sample_installation_id(31), root.data_root());
+    config.writer.max_batch_items = 2;
+    let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
+    let ctx = seed_space(&store).await;
+    let binding = store
+        .bind_vault(
+            ctx.clone(),
+            ContentDigest::from_bytes([1; 32]),
+            ContentDigest::from_bytes([2; 32]),
+            None,
+        )
+        .await
+        .unwrap();
+    let purged_carrier = "withdrawn body";
+    let owner = candidate(31, None, "withdrawn", purged_carrier);
+    let owner_note = owner.create.note.clone();
+    let owner_file = owner.file.clone();
+    store
+        .import_vault_note(ctx.clone(), &binding, mutation(&ctx, owner))
+        .await
+        .unwrap();
+    let target = store
+        .import_vault_note(
+            ctx.clone(),
+            &binding,
+            mutation(&ctx, candidate(32, None, "target", "original target body")),
+        )
+        .await
+        .unwrap();
+    let expected = store
+        .vault_observation_for(&ctx, &binding, &target.value.note)
+        .await
+        .unwrap()
+        .unwrap();
+    let purge = mutation(
+        &ctx,
+        DeleteNote {
+            note: owner_note.clone(),
+            disposition: DeleteDisposition::Purge,
+        },
+    );
+    let same_identity_body = "rewritten with a quarantined identity";
+    let same_identity = VaultFileStamp {
+        identity: owner_file.identity,
+        ..stamp(same_identity_body, 33)
+    };
+    let same_digest = stamp(purged_carrier, 33);
+    let editing = {
+        let (store, ctx, binding) = (store.clone(), ctx.clone(), binding.clone());
+        let (expected, file) = (expected.clone(), same_identity.clone());
+        async move {
+            let request = observation_request(&ctx, &expected, &file, same_identity_body);
+            store
+                .accept_vault_observation(ctx, &binding, expected, file, None, request)
+                .await
+        }
+    };
+    let purging = {
+        let (store, ctx, purge) = (store.clone(), ctx.clone(), purge.clone());
+        async move { store.delete_note(ctx, purge).await }
+    };
+    let (edit_result, purge_result) = coalesce_vault_writes(
+        &store,
+        &ctx,
+        &binding,
+        target.receipt.seq(),
+        editing,
+        purging,
+    )
+    .await;
+    assert!(matches!(
+        edit_result,
+        Err(PortError::Domain(DomainError::ResourceNotFound))
+    ));
+    assert!(matches!(
+        purge_result,
+        Err(PortError::Unavailable(failure)) if failure.effect() == CommitEffect::NotCommitted
+    ));
+    store.delete_note(ctx.clone(), purge).await.unwrap();
+
+    for (file, carrier) in [
+        (same_identity, same_identity_body),
+        (same_digest.clone(), purged_carrier),
+    ] {
+        let request = observation_request(&ctx, &expected, &file, carrier);
+        assert!(matches!(
+            store
+                .accept_vault_observation(
+                    ctx.clone(),
+                    &binding,
+                    expected.clone(),
+                    file,
+                    None,
+                    request,
+                )
+                .await,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ));
+    }
+    assert_eq!(
+        store
+            .read_vault_note(&ctx, &expected.note)
+            .await
+            .unwrap()
+            .unwrap()
+            .note
+            .revision,
+        expected.revision,
+    );
+    assert_eq!(
+        store
+            .vault_observation_for(&ctx, &binding, &expected.note)
+            .await
+            .unwrap()
+            .as_ref(),
+        Some(&expected),
+    );
+
+    let legit = observation_request(&ctx, &expected, &same_digest, purged_carrier);
+    assert_validation_err(
+        &store
+            .accept_vault_observation(
+                ctx.clone(),
+                &binding,
+                expected.clone(),
+                same_digest.clone(),
+                Some(owner_note),
+                legit.clone(),
+            )
+            .await,
+        ValidationReason::CursorStale,
+    );
+    let claimed = Some(expected.note.clone());
+    assert!(matches!(
+        store
+            .accept_vault_observation(ctx.clone(), &binding, expected, same_digest, claimed, legit)
+            .await,
+        Ok(ExternalObservationResult::Committed(_))
+    ));
     runtime.shutdown().await.unwrap();
 }
 
@@ -1172,11 +1398,19 @@ async fn room_observation_replay_rejects_a_rebound_vault_in_the_same_incarnation
     );
     assert_validation_err(
         &store
-            .accept_vault_observation(ctx.clone(), &binding, expected, file, request.clone())
+            .accept_vault_observation(
+                ctx.clone(),
+                &binding,
+                expected,
+                file,
+                Some(created.value.note.clone()),
+                request.clone(),
+            )
             .await,
         ValidationReason::CursorStale,
     );
     let vault_commit = interceptor.0.lock().unwrap().take().unwrap();
+    assert!(vault_commit.claimed_note);
     let settlement = RoomCommandSettlement {
         owner_id: "room-owner".into(),
         expected_lease: opened.lease_epoch,
@@ -1278,7 +1512,7 @@ async fn postgres_mint_purge_handoff_keeps_path_and_completes_with_authenticated
             .is_none()
     );
     let handoffs = store
-        .vault_handoffs_page(&ctx, &binding, None, 512)
+        .vault_handoffs_page(&ctx, &binding, None, 256)
         .await
         .unwrap();
     let [handoff] = handoffs.as_slice() else {
@@ -1315,7 +1549,7 @@ async fn postgres_mint_purge_handoff_keeps_path_and_completes_with_authenticated
     );
     assert!(
         store
-            .vault_handoffs_page(&ctx, &binding, None, 512)
+            .vault_handoffs_page(&ctx, &binding, None, 256)
             .await
             .unwrap()
             .is_empty()

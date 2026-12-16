@@ -116,6 +116,7 @@ struct Edit {
     relative: PathBuf,
     old: VaultObservation,
     stamp: FileStamp,
+    claimed: Option<NoteId>,
     observed_digest: ContentDigest,
     matches_projection: bool,
 }
@@ -355,9 +356,8 @@ impl Worker<'_> {
         }
         // A moved ciphertext can be waiting solely on its copy's name,
         // which is deliberately excluded from normal Markdown import.
-        let copies: Vec<_> = self
-            .journal
-            .intents_under(paths)
+        let (touched_copies, _) = self.journal.intents_under(paths);
+        let copies: Vec<_> = touched_copies
             .into_iter()
             .filter_map(|intent| match &intent.action {
                 Action::Publish(action) if action.purpose == PublishPurpose::ConflictCopy => self
@@ -425,7 +425,10 @@ impl Worker<'_> {
         let mut resolved = Vec::new();
         for copy in maybe_changed {
             if self.journal.intents_at(copy).next().is_none()
-                && matches!(self.note_entry(copy), Ok(None))
+                && matches!(
+                    self.note_probe(copy, self.vault.entry_kind_exact(copy)),
+                    Ok(None)
+                )
             {
                 resolved.push(copy.to_owned());
             }
@@ -452,13 +455,9 @@ impl Worker<'_> {
         let mut conversions = Vec::new();
         let mut withdrawals = Vec::new();
         // Snapshot IDs by portable prefix before adding any retirement sources.
-        let touched = self
-            .journal
-            .intents_under(&dirty.paths)
-            .into_iter()
-            .cloned()
-            .collect::<Vec<_>>();
-        self.work.pending_intents_examined += touched.len() as u64;
+        let (touched_intents, examined) = self.journal.intents_under(&dirty.paths);
+        let touched = touched_intents.into_iter().cloned().collect::<Vec<_>>();
+        self.work.pending_intents_examined += examined;
         for intent in touched {
             retrying = true;
             let Action::Publish(action) = &intent.action else {
@@ -683,7 +682,7 @@ impl Worker<'_> {
                 // A user can undo a divergent save in place while its copy
                 // is still blocked. The copy has its own diagnostic key.
                 if self.clear_disk_conflict(&relative)?
-                    || self.journal.pending_copy_notes().contains(&binding.note)
+                    || self.journal.has_pending_copy(&binding.note)
                 {
                     self.materialize(&binding.note).await?;
                 }
@@ -694,26 +693,30 @@ impl Worker<'_> {
             // while the file still claims a missing source after restart.
             // Even an incomplete save can prove a physical rename. Protect
             // that source from inferred Trash until a valid carrier arrives.
-            let source = if binding.is_none() {
-                // Incomplete armor can still carry a valid move claim.
-                // This hint protects the absent source only. Admission
-                // below still requires the fully validated carrier.
-                let hint = if carrier.is_none() {
-                    markdown(&observed)
-                        .ok()
-                        .and_then(|text| carrier::inspect_header(text).ok())
-                } else {
-                    None
-                };
-                self.move_source(
-                    &relative,
-                    &observed.stamp,
-                    carrier.as_ref().or(hint.as_ref()),
-                    &pairs,
-                )
-                .await?
+            let hint = if carrier.is_none() {
+                markdown(&observed)
+                    .ok()
+                    .and_then(|text| carrier::inspect_header(text).ok())
             } else {
                 None
+            };
+            let observed_carrier = carrier.as_ref().or(hint.as_ref());
+            let check_move_source = match &binding {
+                None => true,
+                Some(bound) => match observed_carrier.and_then(|c| c.asserted_id.as_ref()) {
+                    Some(note) => note != &bound.note,
+                    None => paired_source(&relative, &pairs).is_some(),
+                },
+            };
+            let source = if check_move_source {
+                self.move_source(&relative, &observed.stamp, observed_carrier, &pairs)
+                    .await?
+            } else {
+                None
+            };
+            let source = match (&binding, source) {
+                (Some(bound), Some(other)) if other.note == bound.note => None,
+                (_, source) => source,
             };
             if let Some(source) = &source {
                 let claims = self.claim_move(source, &relative);
@@ -731,6 +734,12 @@ impl Worker<'_> {
                     claims.paired = Some(record.clone());
                     self.journal.save_move(&record)?;
                 }
+            }
+            if binding.is_some() && source.is_some() {
+                // A moved file from another bound note must not overwrite the
+                // current binding or send its own source to inferred Trash.
+                self.conflict(&relative, ConflictReason::NameCollision, None)?;
+                continue;
             }
             // The second spelling can be the only physical continuation of
             // the original file. Keep its claim even though neither may write.
@@ -790,7 +799,14 @@ impl Worker<'_> {
             {
                 continue;
             }
-            if self.blocks_ordinary_input(&relative) {
+            // A replacement on an unbound quarantined path has already passed
+            // witness filtering. Let guarded canonical admission verify it and
+            // clear the conflict only when a new note actually commits.
+            let retry_quarantined_import = quarantined
+                && binding.is_none()
+                && source.is_none()
+                && !self.journal.blocks_input(&relative);
+            if !retry_quarantined_import && self.blocks_ordinary_input(&relative) {
                 continue;
             }
             if let Some(old) = renamed_alias
@@ -1035,8 +1051,14 @@ impl Worker<'_> {
         }
         let text = markdown(&observed)?;
         if let Some(old) = candidate.binding {
-            self.prepare_edit(&candidate.relative, old, observed.stamp.clone(), text)
-                .await
+            self.prepare_edit(
+                &candidate.relative,
+                old,
+                observed.stamp.clone(),
+                candidate.carrier.asserted_id,
+                text,
+            )
+            .await
         } else if let Some(old) = candidate.source {
             // A paired rename can survive removal of the ID. Validate the
             // projection before committing any destination folder or move.
@@ -1051,6 +1073,7 @@ impl Worker<'_> {
                 candidate.relative,
                 old,
                 observed.stamp.clone(),
+                candidate.carrier.asserted_id,
                 text,
             )
             .await?;
@@ -1128,6 +1151,7 @@ impl Worker<'_> {
         relative: PathBuf,
         old: VaultObservation,
         stamp: FileStamp,
+        claimed: Option<NoteId>,
         source: &str,
     ) -> Result<(), VaultError> {
         if self.git_busy() {
@@ -1276,7 +1300,7 @@ impl Worker<'_> {
             Err(error) => return self.handle_room_rejection(old, error).await,
         };
         if let Some(write) = self
-            .prepare_edit(&relative, attached, stamp, source)
+            .prepare_edit(&relative, attached, stamp, claimed, source)
             .await?
         {
             self.write_batch(vec![write]).await?;
@@ -1289,6 +1313,7 @@ impl Worker<'_> {
         relative: &Path,
         old: VaultObservation,
         stamp: FileStamp,
+        claimed: Option<NoteId>,
         source: &str,
     ) -> Result<Option<Write>, VaultError> {
         let Some(current) = self
@@ -1359,6 +1384,7 @@ impl Worker<'_> {
                 relative: relative.to_owned(),
                 old,
                 stamp,
+                claimed,
                 observed_digest: carrier_digest,
                 matches_projection,
             },
@@ -1452,6 +1478,7 @@ impl Worker<'_> {
                                 &binding,
                                 edit.old.clone(),
                                 file_stamp(&edit.stamp),
+                                edit.claimed.clone(),
                                 request,
                             )
                             .await;
@@ -1499,7 +1526,7 @@ impl Worker<'_> {
                     && !result.replayed
                     && !self.deferred.contains(&note)
                     && !self.unpublished_names.contains_key(&note)
-                    && !self.journal.pending_copy_notes().contains(&note)
+                    && !self.journal.has_pending_copy(&note)
                     && let Some(actual) = self
                         .store
                         .vault_observation_for(&self.config.context, &self.binding, &note)
@@ -1524,6 +1551,17 @@ impl Worker<'_> {
                     .store
                     .read_vault_note(&self.config.context, &edit.old.note)
                     .await?;
+                if matches!(
+                    rejected,
+                    Err(PortError::Domain(DomainError::ResourceNotFound))
+                ) && current.is_some()
+                {
+                    return self.conflict(
+                        &edit.relative,
+                        ConflictReason::ClaimedPurgedIdentity,
+                        None,
+                    );
+                }
                 if current
                     .as_ref()
                     .is_some_and(|note| note.note.revision == edit.old.revision)
@@ -1583,7 +1621,7 @@ impl Worker<'_> {
         match result {
             Ok(committed) => {
                 self.known.remove(&candidate.path.key);
-                self.clear_disk_conflict(&candidate.relative)?;
+                self.clear_conflict(&candidate.relative)?;
                 self.materialize(&committed.value.note).await
             }
             Err(PortError::Domain(DomainError::PathConflict { .. })) => {
@@ -1844,8 +1882,6 @@ impl Worker<'_> {
 
 type RenameIndex = HashMap<PathBuf, Vec<(usize, PathBuf)>>;
 
-// Walk backwards in event order, including moves of a containing directory.
-// The strictly decreasing position bounds the walk even when names are reused.
 enum FileClassification {
     Observed(ObservedFile),
     Missing,
@@ -1871,6 +1907,8 @@ fn conflict_copy(issue: &crate::journal::DiskConflict) -> Option<&Path> {
         .flatten()
 }
 
+// Walk backwards in event order, including moves of a containing directory.
+// The strictly decreasing position bounds the walk even when names are reused.
 fn paired_source(path: &Path, renames: &RenameIndex) -> Option<PathBuf> {
     let mut before = usize::MAX;
     let mut source = None;

@@ -322,8 +322,10 @@ impl Worker<'_> {
                 .commit_prepared(&prepared, prepared.request(carrier), true)
                 .await
             {
-                Ok(committed) => {
-                    self.finish_committed_mint(&committed).await;
+                Ok(_) => {
+                    // reconcile_all loads handoffs and applies every committed
+                    // conversion once right after recover_preparations returns.
+                    self.handoffs.through = None;
                 }
                 Err(VaultError::ConversionConflict) => {}
                 Err(VaultError::Canonical(PortError::Domain(_))) => {

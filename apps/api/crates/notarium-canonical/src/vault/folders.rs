@@ -257,7 +257,6 @@ impl CanonicalStore {
                     .await?;
                     inner.check_writer_epoch(&space.scope.space_id, space.active_epoch)?;
                     let Some(event) = event else {
-                        require_binding_tx(tx, &ctx, &space, &binding).await?;
                         let existing = folder
                             .resolve_existing(tx, &ctx, &space, class)
                             .await?

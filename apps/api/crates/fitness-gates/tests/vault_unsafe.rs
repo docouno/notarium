@@ -43,16 +43,25 @@ fn vault_unsafe_operations_are_confined_to_audited_filesystem_leaves() {
         ],
     );
 
-    // The vault integration test binaries also forbid unsafe code at their crate root.
-    for test_root in ["tests/vault_sync.rs", "tests/sidecar_process.rs"] {
-        let source = fs::read_to_string(crate_root.join(test_root))
-            .unwrap_or_else(|err| panic!("read notarium-vault/{test_root}: {err}"));
+    assert_modules_forbid_unsafe(
+        &crate_root.join("src/filesystem.rs"),
+        "notarium-vault/src/filesystem.rs",
+        &["recovery", "roots", "tests"],
+    );
+
+    for crate_entry in [
+        "tests/vault_sync.rs",
+        "tests/sidecar_process.rs",
+        "examples/sidecar_fixture.rs",
+    ] {
+        let source = fs::read_to_string(crate_root.join(crate_entry))
+            .unwrap_or_else(|err| panic!("read notarium-vault/{crate_entry}: {err}"));
         assert!(
             source
                 .lines()
                 .take(10)
                 .any(|line| line.trim() == "#![forbid(unsafe_code)]"),
-            "notarium-vault/{test_root} must declare #![forbid(unsafe_code)]"
+            "notarium-vault/{crate_entry} must declare #![forbid(unsafe_code)]"
         );
     }
 }

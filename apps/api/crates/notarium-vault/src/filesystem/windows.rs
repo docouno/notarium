@@ -1,5 +1,5 @@
-//! Windows bindings for held file identities, owner-only directories and atomic
-//! namespace operations. The safe vault code supplies already validated names.
+//! Windows bindings for held file identities, ACL validation and handle-based
+//! file operations. The safe vault code supplies already validated names.
 #![allow(unsafe_code)]
 
 use std::{
@@ -31,12 +31,12 @@ use windows_sys::Win32::{
     },
     Storage::FileSystem::{
         DELETE, FILE_ALL_ACCESS, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO,
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_WRITE_THROUGH,
-        FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_ID_INFO, FILE_INFO_BY_HANDLE_CLASS,
-        FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FILE_SHARE_DELETE,
-        FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO, FileDispositionInfo, FileIdInfo,
-        FileRenameInfo, FileStandardInfo, GetFileInformationByHandleEx, GetFinalPathNameByHandleW,
-        READ_CONTROL, ReOpenFile, SetFileInformationByHandle, VOLUME_NAME_DOS, VOLUME_NAME_GUID,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_WRITE_THROUGH, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+        FILE_ID_INFO, FILE_INFO_BY_HANDLE_CLASS, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES,
+        FILE_RENAME_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO,
+        FileDispositionInfo, FileIdInfo, FileRenameInfo, FileStandardInfo,
+        GetFileInformationByHandleEx, GetFinalPathNameByHandleW, READ_CONTROL, ReOpenFile,
+        SetFileInformationByHandle, VOLUME_NAME_DOS, VOLUME_NAME_GUID,
     },
     System::{
         Com::CoTaskMemFree,
@@ -46,7 +46,6 @@ use windows_sys::Win32::{
 };
 use windows_sys::core::BOOL;
 
-use super::recovery::ParkAction;
 use super::{
     CapturedAt, FileIdentity, FileStamp, PublishMode, conflict, invalid, observe_open, present,
     same_file_content,
@@ -415,15 +414,13 @@ pub fn park_private_capture(
     from: &OsStr,
     target: &Dir,
     to: &OsStr,
-    _expected: &FileStamp,
-) -> io::Result<ParkAction> {
-    let result: io::Result<ParkAction> = (|| {
+) -> io::Result<()> {
+    let result: io::Result<()> = (|| {
         let file = open_rename_source(source, from)?;
         verify_name(&file, from)?;
         super::checked_file_metadata(&file)?;
         verify_private_file(&file)?;
-        rename_held(target, &file, to)?;
-        Ok(ParkAction::Relocated)
+        rename_held(target, &file, to)
     })();
     result.map_err(|error| {
         if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) {

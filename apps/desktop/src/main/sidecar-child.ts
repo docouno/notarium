@@ -145,18 +145,16 @@ export function supervise(
       if (running() && platform !== 'win32') {
         child.kill('SIGTERM');
       }
-      // Leave part of the shutdown budget for the OS to report the actual exit.
-      const killDelay = shutdownTimeout - Math.min(KILL_EXIT_BUDGET, shutdownTimeout / 2);
       const force = setTimeout(() => {
         if (running()) {
           child.kill('SIGKILL');
         }
-      }, killDelay);
+      }, shutdownTimeout);
       let deadline: NodeJS.Timeout | undefined;
       const timeout = new Promise<never>((_resolve, reject) => {
         deadline = setTimeout(
           () => reject(new Error('Sidecar shutdown timed out.')),
-          shutdownTimeout,
+          shutdownTimeout + KILL_EXIT_BUDGET,
         );
       });
       try {

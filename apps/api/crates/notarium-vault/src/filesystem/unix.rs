@@ -12,7 +12,6 @@ use cap_fs_ext::{
 use cap_std::fs::{Dir, DirBuilder, DirBuilderExt, File, Metadata, OpenOptions, OpenOptionsExt};
 use rustix::fs::{RenameFlags, renameat_with};
 
-use super::recovery::ParkAction;
 use super::{CapturedAt, FileIdentity, FileStamp, PublishMode, conflict, invalid};
 #[cfg(target_os = "linux")]
 use super::{observe_open, same_file_content};
@@ -358,10 +357,8 @@ pub fn park_private_capture(
     from: &OsStr,
     target: &Dir,
     to: &OsStr,
-    _expected: &FileStamp,
-) -> io::Result<ParkAction> {
-    rename_no_replace_between(source, from, target, to)?;
-    Ok(ParkAction::Relocated)
+) -> io::Result<()> {
+    rename_no_replace_between(source, from, target, to)
 }
 
 pub fn verify_parked_capture(_dir: &Dir, _name: &OsStr) -> io::Result<()> {
@@ -495,7 +492,7 @@ pub fn clean_slot(
         return Ok(false);
     }
     before_unlink()?;
-    if !linux::read_lease_intact(&file)? {
+    if !linux::read_lease_intact(&file)? || !still_names(parent, name, &file)? {
         return Ok(false);
     }
     parent.remove_file(name)?;

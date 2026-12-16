@@ -153,7 +153,8 @@ pub(crate) fn is_empty_preparation(vault: &VaultDir, intent: &Intent) -> io::Res
     let Action::Publish(action) = &intent.action else {
         return Ok(false);
     };
-    if action.expected.is_some() || action.staged.is_none() || intent.disposing {
+    if action.expected.is_some() || action.staged.is_none() || action.abandoned || intent.disposing
+    {
         return Ok(false);
     }
     let stage = slot(intent)?;

@@ -104,7 +104,8 @@ pub enum VaultError {
 impl From<MaterialError> for VaultError {
     fn from(error: MaterialError) -> Self {
         match error {
-            MaterialError::Io(error) | MaterialError::Journal(error) => Self::Filesystem(error),
+            MaterialError::Io(error) => Self::Filesystem(error),
+            MaterialError::Journal(error) => Self::Journal(error),
             MaterialError::Canonical(error) => Self::Canonical(error),
             MaterialError::Invalid(error) => Self::Domain(error),
         }
@@ -315,7 +316,7 @@ impl HandoffTracker {
                     ctx,
                     binding,
                     rows.last().map(|row: &VaultHandoff| &row.old_note),
-                    usize::from(PAGE),
+                    PAGE,
                 )
                 .await?;
             let complete = page.len() < usize::from(PAGE);

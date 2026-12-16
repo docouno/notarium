@@ -40,6 +40,7 @@ use crate::{
         lock_and_load_space_outer_tx,
     },
     sql_exec::{BackendConn, PgTransactionLease, WriteTransaction},
+    vault::VaultBatchCheck,
 };
 
 pub(crate) mod fingerprint;
@@ -145,7 +146,7 @@ impl ItemCommitArtifacts {
 
 pub struct ItemExecCtx {
     before_commit: Option<BeforeCommit>,
-    vault_import_notes: Vec<NoteId>,
+    vault_write_check: Option<VaultBatchCheck>,
     pub scope: HistoryScope,
     pub space: notarium_core::auth::Space,
     pub active_epoch: LeaseEpoch,
@@ -171,8 +172,8 @@ type BeforeCommit = Box<dyn FnOnce() -> Result<(), PortError> + Send>;
 pub(crate) type StandaloneCommitCheck = Box<dyn Fn() -> Result<(), PortError> + Send + Sync>;
 
 impl ItemExecCtx {
-    pub(crate) fn watch_vault_import(&mut self, notes: Vec<NoteId>) {
-        self.vault_import_notes = notes;
+    pub(crate) fn watch_vault_write(&mut self, check: VaultBatchCheck) {
+        self.vault_write_check = Some(check);
     }
 
     /// A filesystem observation must still be current after staging and fsync.
@@ -2769,8 +2770,7 @@ pub(crate) enum ItemOutcomeSlot {
     Failed(ItemFailure),
 }
 
-// Guard decisions are independent of provisional SQL state and remain
-// authoritative even if another slot later aborts the transaction.
+// Guard failures remain authoritative after the outer transaction rolls back.
 pub(crate) enum ItemFailure {
     Guard(PortError),
     Command(PortError),
@@ -3284,7 +3284,7 @@ async fn execute_batch_on_conn(
     let mut archive_commits = Vec::new();
     let mut archive_admission = None;
     let mut batch_authority_guards: Vec<(usize, AuthorityGuard)> = Vec::new();
-    let mut vault_import_checks = Vec::new();
+    let mut vault_write_checks = Vec::new();
     let mut slots: Vec<ItemOutcomeSlot> = Vec::with_capacity(intents.len());
 
     let committed_at_ms = match now_unix_ms() {
@@ -3414,7 +3414,7 @@ async fn execute_batch_on_conn(
                 before_commit: item_check,
                 archive_commit,
                 authority_guard,
-                vault_import_notes,
+                vault_write_check,
                 after_commit: item_after_commit,
             }) => {
                 if use_savepoints && let Err(err) = tx.release_savepoint().await {
@@ -3446,8 +3446,8 @@ async fn execute_batch_on_conn(
                 if let Some(guard) = authority_guard {
                     batch_authority_guards.push((slot_idx, guard));
                 }
-                if !vault_import_notes.is_empty() {
-                    vault_import_checks.push((slot_idx, space_id, vault_import_notes));
+                if let Some(check) = vault_write_check {
+                    vault_write_checks.push((slot_idx, space_id, check));
                 }
                 slots.push(ItemOutcomeSlot::Succeeded {
                     response_bytes,
@@ -3498,6 +3498,42 @@ async fn execute_batch_on_conn(
     #[cfg(feature = "test-support")]
     for space_id in space_states.keys() {
         faults.delay_before_commit(space_id).await;
+    }
+
+    // A later slot can quarantine a file that an earlier slot admitted.
+    let mut rejected_slots = HashMap::new();
+    for (slot_idx, space_id, check) in vault_write_checks {
+        if matches!(
+            space_states.get(&space_id),
+            Some(SpaceBatchEntry::Loaded {
+                max_purge_seq: Some(_),
+                ..
+            })
+        ) {
+            match check.recheck_tx(tx).await {
+                Ok(()) => {}
+                Err(err @ PortError::Domain(DomainError::ResourceNotFound)) => {
+                    rejected_slots.insert(slot_idx, err);
+                }
+                Err(err) => {
+                    transaction.rollback().await;
+                    return BatchExecOutcome::AbortedBeforeCommit(err);
+                }
+            }
+        }
+    }
+    if !rejected_slots.is_empty() {
+        for (slot_idx, guard) in &batch_authority_guards {
+            if let Err(err) = guard.check() {
+                rejected_slots.insert(*slot_idx, err);
+            }
+        }
+        let conn_clean = transaction.rollback().await;
+        drop(after_commit);
+        drop(batch_retained_tickets);
+        drop(batch_retained_guards);
+        drop(batch_authority_guards);
+        return rejected_batch_outcome(slots, rejected_slots, &space_states, conn_clean);
     }
 
     // Coalesced per-Space `spaces.last_seq` bump checking `history_incarnation`, `active_epoch`, and `last_seq`.
@@ -3582,39 +3618,8 @@ async fn execute_batch_on_conn(
             crate::peers::archive_import::ArchiveCommitGuard::settle(tx, &archive_commits).await
         }
     };
-    let mut rejected_slots = HashMap::new();
-    // A later slot can fence an imported identity in this same transaction.
-    for (slot_idx, space_id, notes) in vault_import_checks {
-        if matches!(
-            space_states.get(&space_id),
-            Some(SpaceBatchEntry::Loaded {
-                max_purge_seq: Some(_),
-                ..
-            })
-        ) {
-            match are_any_notes_purge_fenced_tx(tx, &space_id, &notes).await {
-                Ok(true) => {
-                    rejected_slots.insert(slot_idx, DomainError::ResourceNotFound.into());
-                }
-                Ok(false) => {}
-                Err(err) => {
-                    if transaction.rollback().await {
-                        store
-                            .unlink_uncommitted_local_publications_async(newly_published_local)
-                            .await;
-                    }
-                    return BatchExecOutcome::AbortedBeforeCommit(err);
-                }
-            }
-        }
-    }
-
-    let settlement = settlement.and_then(|()| {
-        if rejected_slots.is_empty() {
-            before_commit.into_iter().try_for_each(|check| check())?;
-        }
-        Ok(())
-    });
+    let settlement =
+        settlement.and_then(|()| before_commit.into_iter().try_for_each(|check| check()));
     if let Err(err) = settlement {
         if transaction.rollback().await {
             store
@@ -3641,35 +3646,7 @@ async fn execute_batch_on_conn(
         drop(batch_retained_tickets);
         drop(batch_retained_guards);
         drop(batch_authority_guards);
-        // Even a failed peer may have observed a revision from an
-        // earlier savepoint that the outer rollback just discarded.
-        for (idx, slot) in slots.iter_mut().enumerate() {
-            if let Some(err) = rejected_slots.remove(&idx) {
-                *slot = ItemOutcomeSlot::Failed(ItemFailure::Guard(err));
-            } else if !matches!(slot, ItemOutcomeSlot::Failed(ItemFailure::Guard(_))) {
-                *slot = ItemOutcomeSlot::Failed(ItemFailure::Command(unavailable_retryable(
-                    "batch_aborted_peer_rejected",
-                    "coalesced batch rolled back before commit because a peer slot failed a commit check",
-                    Duration::from_millis(5),
-                )));
-            }
-        }
-        let mut space_effective_cuts = BTreeMap::new();
-        for (sid, entry) in &space_states {
-            if let SpaceBatchEntry::Loaded {
-                persisted_initial_seq,
-                ..
-            } = entry
-            {
-                space_effective_cuts.insert(sid.clone(), *persisted_initial_seq);
-            }
-        }
-        return BatchExecOutcome::Committed {
-            slots,
-            space_effective_cuts,
-            conn_clean,
-            visibility_windows: Vec::new(),
-        };
+        return rejected_batch_outcome(slots, rejected_slots, &space_states, conn_clean);
     }
 
     // An isolated claim has no staged publications. Unlike an admitted
@@ -3790,9 +3767,45 @@ async fn execute_batch_on_conn(
     }
 }
 
+fn rejected_batch_outcome(
+    mut slots: Vec<ItemOutcomeSlot>,
+    mut rejected_slots: HashMap<usize, PortError>,
+    space_states: &BTreeMap<SpaceId, SpaceBatchEntry>,
+    conn_clean: bool,
+) -> BatchExecOutcome {
+    // Even a failed peer may have seen a revision discarded by the outer rollback.
+    for (idx, slot) in slots.iter_mut().enumerate() {
+        if let Some(err) = rejected_slots.remove(&idx) {
+            *slot = ItemOutcomeSlot::Failed(ItemFailure::Guard(err));
+        } else if !matches!(slot, ItemOutcomeSlot::Failed(ItemFailure::Guard(_))) {
+            *slot = ItemOutcomeSlot::Failed(ItemFailure::Command(unavailable_retryable(
+                "batch_aborted_peer_rejected",
+                "coalesced batch rolled back before commit because a peer slot failed a commit check",
+                Duration::from_millis(5),
+            )));
+        }
+    }
+    let mut space_effective_cuts = BTreeMap::new();
+    for (sid, entry) in space_states {
+        if let SpaceBatchEntry::Loaded {
+            persisted_initial_seq,
+            ..
+        } = entry
+        {
+            space_effective_cuts.insert(sid.clone(), *persisted_initial_seq);
+        }
+    }
+    BatchExecOutcome::Committed {
+        slots,
+        space_effective_cuts,
+        conn_clean,
+        visibility_windows: Vec::new(),
+    }
+}
+
 struct SingleItemSuccess {
     before_commit: Option<BeforeCommit>,
-    vault_import_notes: Vec<NoteId>,
+    vault_write_check: Option<VaultBatchCheck>,
     response_bytes: Vec<u8>,
     replayed: bool,
     delivery_taint: Option<
@@ -3902,7 +3915,7 @@ async fn execute_single_item_in_savepoint(
                     retained_tickets: Vec::new(),
                     retained_guards: Vec::new(),
                     before_commit: None,
-                    vault_import_notes: Vec::new(),
+                    vault_write_check: None,
                     archive_commit: None,
                     authority_guard: item_guard,
                     after_commit: Vec::new(),
@@ -3959,7 +3972,7 @@ async fn execute_single_item_in_savepoint(
         retained_tickets: Vec::new(),
         retained_guards: Vec::new(),
         before_commit: None,
-        vault_import_notes: Vec::new(),
+        vault_write_check: None,
         archive_commit: None,
         after_commit: Vec::new(),
         delivery_taint: None,
@@ -3992,7 +4005,7 @@ async fn execute_single_item_in_savepoint(
             retained_tickets: item_ctx.retained_tickets,
             retained_guards: item_ctx.retained_guards,
             before_commit: item_ctx.before_commit,
-            vault_import_notes: item_ctx.vault_import_notes,
+            vault_write_check: item_ctx.vault_write_check,
             archive_commit: item_ctx.archive_commit,
             authority_guard: item_guard,
             after_commit: item_ctx.after_commit,
@@ -4084,7 +4097,7 @@ async fn execute_single_item_in_savepoint(
         retained_tickets: item_ctx.retained_tickets,
         retained_guards: item_ctx.retained_guards,
         before_commit: item_ctx.before_commit,
-        vault_import_notes: item_ctx.vault_import_notes,
+        vault_write_check: item_ctx.vault_write_check,
         archive_commit: item_ctx.archive_commit,
         authority_guard: item_guard,
         after_commit: item_ctx.after_commit,

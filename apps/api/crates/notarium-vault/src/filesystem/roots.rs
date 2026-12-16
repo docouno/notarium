@@ -72,7 +72,7 @@ impl ValidatedRoots {
         &self.data
     }
 
-    pub fn private_dir(&self) -> &Dir {
+    pub(crate) fn private_dir(&self) -> &Dir {
         &self.private
     }
 
