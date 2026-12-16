@@ -69,6 +69,10 @@ impl HandoffIndex {
     pub(super) fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
+
+    pub(super) fn has_note(&self, note: &NoteId) -> bool {
+        self.0.contains_key(&Witness::Note(note.clone()))
+    }
 }
 
 pub(super) fn index_handoffs(handoffs: &[VaultHandoff]) -> HandoffIndex {
@@ -183,11 +187,12 @@ impl Worker<'_> {
             self.work.enumerated_directories += 1;
             let entries = match self.vault.list(&directory) {
                 Ok(entries) => {
-                    if self
-                        .journal
-                        .conflicts()
-                        .get(directory.to_string_lossy().as_ref())
-                        .is_some_and(|issue| issue.reason == ConflictReason::UnsafePath)
+                    if !self.journal.blocks_input(&directory)
+                        && self
+                            .journal
+                            .conflicts()
+                            .get(directory.to_string_lossy().as_ref())
+                            .is_some_and(|issue| issue.reason == ConflictReason::UnsafePath)
                     {
                         self.clear_conflict(&directory)?;
                     }

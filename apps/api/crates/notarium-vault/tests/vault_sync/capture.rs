@@ -3895,9 +3895,9 @@ async fn live_conversion_unblocks_when_applied_move_intent_was_unresolved() {
     assert_eq!(disk_id(&after_file), Some(note_a.clone()), "{stalled:?}");
 
     // While the worker remains live and idle in Watching (no restart, no manual
-    // reconcile), commit A -> B in SQL. The worker must trigger reconcile_all via
-    // blocked_conversion, withdraw A's moved copy at live-after.md, and install B
-    // at live-before.md.
+    // reconcile), commit A -> B in SQL. apply_conversion must resolve the moved
+    // intent inline without a full-vault reconcile_all, withdraw A's moved copy
+    // at live-after.md, and install B at live-before.md.
     let note_b = NoteId::from_bytes([228; 16]);
     let cipher_b = format!("---\nclass: encrypted-note\ntitle: b\n---\n```age\n{ARMOR}```\n");
     fixture
@@ -3933,6 +3933,10 @@ async fn live_conversion_unblocks_when_applied_move_intent_was_unresolved() {
     .await
     .expect("live conversion must unblock an applied unresolved move intent without restart");
     assert!(settled.conflicts.is_empty(), "{settled:?}");
+    assert_eq!(
+        settled.work.enumerated_directories, stalled.work.enumerated_directories,
+        "inline moved-intent recovery must not trigger a full-vault directory scan"
+    );
     assert!(
         fixture
             .store
@@ -4405,18 +4409,20 @@ async fn sequential_conversion_retains_promoted_capture_across_superseded_hop() 
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn live_conversion_and_rpc_unblock_moved_intent_under_incomplete_inventory() {
-    use std::os::unix::fs::PermissionsExt;
-
     const ARMOR: &str = include_str!("../../../notarium-syntax/tests/fixtures/age-v1.asc");
     let fixture = Fixture::open().await;
     let note_a = fixture.create("incomp-before", 195).await;
+    let note_held = fixture.create("incomp-held", 180).await;
     let worker = fixture.start().await;
     let before = Path::new("incomp-before.md");
     let after = Path::new("incomp-after.md");
+    let held = Path::new("incomp-held.md");
     let before_file = fixture.root.join(before);
     let after_file = fixture.root.join(after);
+    let held_file = fixture.root.join(held);
     ready(&mut worker.status(), |_| {
         disk_id(&before_file) == Some(note_a.clone())
+            && disk_id(&held_file) == Some(note_held.clone())
     })
     .await;
     worker.shutdown().await.unwrap();
@@ -4432,10 +4438,29 @@ async fn live_conversion_and_rpc_unblock_moved_intent_under_incomplete_inventory
         .unwrap()
         .unwrap();
 
-    // Obstruct an unrelated directory so inventory_incomplete == true.
-    let blocked_dir = fixture.root.join("Unreadable");
-    fs::create_dir(&blocked_dir).unwrap();
-    fs::set_permissions(&blocked_dir, fs::Permissions::from_mode(0o000)).unwrap();
+    // Place a non-portable Windows reserved filename so inventory_incomplete == true
+    // regardless of process privileges, and verify UnsafePath explicitly below.
+    let aux_file = fixture.root.join("aux.md");
+    fs::write(&aux_file, "# Reserved non-portable filename\n").unwrap();
+
+    // Also keep one unrelated open purge handoff (modified file -> ClaimedPurgedIdentity)
+    // so any unintended handoff reload after completed RPC replay bumps polled_handoffs.
+    fs::write(&held_file, "# Modified before purge\n").unwrap();
+    fixture
+        .store
+        .delete_note(
+            ctx.clone(),
+            Mutation {
+                identity: identity(&fixture.scope, 181),
+                preconditions: Preconditions::default(),
+                input: DeleteNote {
+                    note: note_held,
+                    disposition: DeleteDisposition::Purge,
+                },
+            },
+        )
+        .await
+        .unwrap();
 
     let after_body = carrier::materialize(
         "# Applied move under incomplete inventory\n",
@@ -4475,12 +4500,29 @@ async fn live_conversion_and_rpc_unblock_moved_intent_under_incomplete_inventory
 
     let worker = fixture.start().await;
     let mut status = worker.status();
-    ready(&mut status, |state| {
+    let stalled = ready(&mut status, |state| {
         state.conflicts.iter().any(|issue| {
             issue.path == "incomp-after.md" && issue.reason == ConflictReason::UnresolvedPublication
-        })
+        }) && state
+            .conflicts
+            .iter()
+            .any(|issue| issue.path == "aux.md" && issue.reason == ConflictReason::UnsafePath)
+            && state.conflicts.iter().any(|issue| {
+                issue.path == "incomp-held.md"
+                    && issue.reason == ConflictReason::ClaimedPurgedIdentity
+            })
     })
     .await;
+    assert_eq!(
+        fixture
+            .store
+            .vault_handoffs_page(&ctx, &binding, None, 256)
+            .await
+            .unwrap()
+            .len(),
+        1,
+        "{stalled:?}"
+    );
 
     // Direct worker.mint_and_purge RPC must resolve the moved intent and install B
     // immediately even while inventory_incomplete is true.
@@ -4511,25 +4553,37 @@ async fn live_conversion_and_rpc_unblock_moved_intent_under_incomplete_inventory
     );
     assert_eq!(disk_id(&before_file), Some(note_b));
     assert!(!after_file.exists());
-    assert!(
+    // Wait for the post-conversion sync_step to settle (only note_held's handoff remains).
+    let quiet_before = ready(&mut status, |state| {
+        !state
+            .conflicts
+            .iter()
+            .any(|issue| issue.path == "incomp-after.md")
+            && state.work.polled_handoffs > stalled.work.polled_handoffs
+    })
+    .await;
+    assert_eq!(
         fixture
             .store
             .vault_handoffs_page(&ctx, &binding, None, 256)
             .await
             .unwrap()
-            .is_empty()
+            .len(),
+        1,
+        "unrelated open handoff must stay present during replay poll check"
     );
 
-    // Restore permissions so the worker leaves polling mode, then verify that
-    // replaying an already-completed RPC does not invalidate handoffs.through.
-    fs::set_permissions(&blocked_dir, fs::Permissions::from_mode(0o700)).unwrap();
-    fs::remove_dir(&blocked_dir).unwrap();
-    worker.reconcile().await.unwrap();
-    let quiet_before = ready(&mut status, |state| state.conflicts.is_empty()).await;
+    // Replaying the already-completed RPC must NOT invalidate handoffs.through,
+    // so the subsequent sync_step triggered by Control::Convert neither polls
+    // the non-empty vault_handoffs table nor rescans directories.
     let replay = worker.mint_and_purge(mint_b_mutation).await.unwrap();
     assert_eq!(replay.publication, ConversionPublication::Complete);
-    tokio::time::sleep(Duration::from_millis(400)).await;
-    let quiet_after = status.borrow().clone();
+    // Touch an unrelated scratch note to force an observable sync_step after the replay.
+    fs::write(fixture.root.join("probe.md"), "# Probe\n").unwrap();
+    let quiet_after = ready(&mut status, |state| {
+        state.work.path_checks > quiet_before.work.path_checks
+    })
+    .await;
     assert_eq!(
         quiet_after.work.polled_handoffs, quiet_before.work.polled_handoffs,
         "completed RPC replay must not trigger extra handoff table polls"
@@ -4660,6 +4714,254 @@ async fn plan_withdrawal_as_keeps_distinct_stamps_separate_on_same_path() {
         "A's moved plaintext copy must be withdrawn rather than aliased onto W_other: {settled:?}"
     );
     assert_eq!(disk_id(&origin_file), Some(note_b));
+    assert!(
+        fixture
+            .store
+            .vault_handoffs_page(&ctx, &binding, None, 256)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mtime_touch_on_pending_withdrawal_reuses_intent_without_phantom_capture() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::SystemTime;
+
+    if rustix::process::geteuid().as_raw() == 0 {
+        return;
+    }
+    let fixture = Fixture::open().await;
+    let target = Path::new("Sub/touched.md");
+    let file = fixture.root.join(target);
+    let dir = fixture.root.join("Sub");
+    fs::create_dir(&dir).unwrap();
+    fs::write(&file, "# Touched withdrawal note\n").unwrap();
+    let worker = fixture.start().await;
+    let mut status = worker.status();
+    ready(&mut status, |_| disk_id(&file).is_some()).await;
+    let note = disk_id(&file).unwrap();
+
+    let ctx = context(&fixture.scope);
+    let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
+    let journal_dir = fixture
+        .roots
+        .data_root()
+        .root()
+        .join(format!("vault-notes-{}", binding.scope.space_id))
+        .join(binding.generation.to_hex());
+
+    // Make Sub read-only (0o555) so withdrawal fails with EACCES while the file
+    // remains owner-writable for mtime updates.
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+    fixture
+        .store
+        .delete_note(
+            ctx.clone(),
+            Mutation {
+                identity: identity(&fixture.scope, 184),
+                preconditions: Preconditions::default(),
+                input: DeleteNote {
+                    note,
+                    disposition: DeleteDisposition::Purge,
+                },
+            },
+        )
+        .await
+        .unwrap();
+
+    let blocked = tokio::time::timeout(
+        Duration::from_secs(10),
+        ready(&mut status, |state| {
+            state
+                .conflicts
+                .iter()
+                .any(|issue| issue.path == "Sub/touched.md")
+        }),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("mtime test did not block: {:?}", *status.borrow()));
+    let intents_before: Vec<_> = fs::read_dir(&journal_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("intent"))
+        .collect();
+    assert_eq!(intents_before.len(), 1, "{blocked:?}");
+
+    // Touch mtime on the pending withdrawal target without changing content or inode.
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_modified(SystemTime::now() + Duration::from_secs(5))
+        .unwrap();
+    worker.reconcile().await.unwrap();
+    ready(&mut status, |state| {
+        state.work.polled_handoffs > blocked.work.polled_handoffs
+    })
+    .await;
+    let intents_after: Vec<_> = fs::read_dir(&journal_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("intent"))
+        .collect();
+    assert_eq!(
+        intents_after.len(),
+        1,
+        "mtime touch must reuse the existing withdrawal intent instead of creating a duplicate"
+    );
+
+    // Restoring 0o755 must cleanly withdraw the file and retire the purge handoff
+    // with zero phantom CaptureUnverified captures.
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+    worker.reconcile().await.unwrap();
+    let cleared = tokio::time::timeout(
+        Duration::from_secs(10),
+        ready(&mut status, |state| {
+            !file.exists() && state.conflicts.is_empty()
+        }),
+    )
+    .await
+    .expect("withdrawal must finish cleanly without phantom capture after mtime touch");
+    assert!(cleared.conflicts.is_empty(), "{cleared:?}");
+    assert!(
+        fixture
+            .store
+            .vault_handoffs_page(&ctx, &binding, None, 256)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clearing_unsafe_path_on_moved_note_intent_unblocks_live_conversion() {
+    use notarium_vault::filesystem::VaultDir;
+
+    const ARMOR: &str = include_str!("../../../notarium-syntax/tests/fixtures/age-v1.asc");
+    let fixture = Fixture::open().await;
+    let note_a = fixture.create("obst-before", 185).await;
+    let worker = fixture.start().await;
+    let before = Path::new("obst-before.md");
+    let after = Path::new("obst-after.md");
+    let before_file = fixture.root.join(before);
+    ready(&mut worker.status(), |_| {
+        disk_id(&before_file) == Some(note_a.clone())
+    })
+    .await;
+    worker.shutdown().await.unwrap();
+
+    let ctx = context(&fixture.scope);
+    let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
+    let vault = fixture.roots.vault().unwrap();
+    let s0 = vault.read(before, 8192).unwrap().unwrap();
+    let base_a = fixture
+        .store
+        .read_vault_note(&ctx, &note_a)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Stage an unapplied moved Publish(Note) intent at obst-after.md, then obstruct
+    // obst-after.md with a directory so resolve_moved_note_intents records UnsafePath
+    // while inventory_incomplete stays false.
+    let op_move = ContentDigest::from_bytes([0x94; 32]);
+    let slot = VaultDir::operation_slot(after, &op_move.to_hex()).unwrap();
+    let staged_body =
+        carrier::materialize("# Unapplied moved stage of A\n", DocClass::UserDoc, &note_a).unwrap();
+    let staged = vault.stage(after, &slot, staged_body.as_bytes()).unwrap();
+    let obstructing_dir = fixture.root.join(after);
+    fs::create_dir(&obstructing_dir).unwrap();
+
+    let journal_dir = fixture
+        .roots
+        .data_root()
+        .root()
+        .join(format!("vault-notes-{}", binding.scope.space_id))
+        .join(binding.generation.to_hex());
+    fs::create_dir_all(&journal_dir).unwrap();
+    let i_move = serde_json::json!({
+        "scope": binding.scope,
+        "generation": binding.generation,
+        "id": op_move,
+        "target": after,
+        "disposing": false,
+        "action": { "Publish": {
+            "desired": { "note": note_a, "revision": base_a.note.revision,
+                "carrier_digest": base_a.carrier_digest, "disk_digest": staged.digest },
+            "purpose": "Note", "expected": null, "staged": staged,
+            "retire": [before, s0.stamp], "abandoned": false,
+        }}
+    });
+    fs::write(
+        journal_dir.join(format!("{}.intent", op_move.to_hex())),
+        serde_json::to_vec(&i_move).unwrap(),
+    )
+    .unwrap();
+
+    let note_b = NoteId::from_bytes([186; 16]);
+    let cipher_b = format!("---\nclass: encrypted-note\ntitle: b\n---\n```age\n{ARMOR}```\n");
+    fixture
+        .store
+        .mint_and_purge(
+            ctx.clone(),
+            Mutation {
+                identity: identity(&fixture.scope, 186),
+                preconditions: Preconditions {
+                    revision: Some(base_a.note.revision.clone()),
+                    ..Default::default()
+                },
+                input: MintAndPurge {
+                    old_note: note_a.clone(),
+                    expected_revision: base_a.note.revision,
+                    new_note: note_b.clone(),
+                    new_slug: None,
+                    encrypted_carrier: cipher_b,
+                },
+            },
+        )
+        .await
+        .unwrap();
+
+    let worker = fixture.start().await;
+    let mut status = worker.status();
+    let blocked = tokio::time::timeout(
+        Duration::from_secs(10),
+        ready(&mut status, |state| {
+            state.conflicts.iter().any(|issue| {
+                issue.path == "obst-after.md" && issue.reason == ConflictReason::UnsafePath
+            })
+        }),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "obstruction test did not block: status={:?} before={:?}",
+            *status.borrow(),
+            disk_id(&before_file),
+        )
+    });
+    assert_eq!(disk_id(&before_file), Some(note_a), "{blocked:?}");
+
+    // Removing the obstructing directory live (no restart, no manual reconcile)
+    // must wake apply_handoffs, clean the moved intent, and complete A -> B.
+    fs::remove_dir(&obstructing_dir).unwrap();
+    let settled = tokio::time::timeout(
+        Duration::from_secs(10),
+        ready(&mut status, |state| {
+            disk_id(&before_file) == Some(note_b.clone()) && state.conflicts.is_empty()
+        }),
+    )
+    .await
+    .expect("removing UnsafePath obstruction on moved note intent must unblock live conversion");
+    assert!(settled.conflicts.is_empty(), "{settled:?}");
     assert!(
         fixture
             .store

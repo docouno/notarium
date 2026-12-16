@@ -649,6 +649,16 @@ impl ReservedMaterials {
     ) -> Result<(), MaterialError> {
         let record = self.record(target);
         let mut record = self.recover_record(vault, record, None)?;
+        // A cancelled projection that never published has no file to
+        // withdraw. Clear any stale conflict before probing the path.
+        if desired.is_none()
+            && matches!(target, Target::Ability(..))
+            && record.current.is_none()
+            && record.external_change()
+        {
+            record.conflict = None;
+            return self.save(record);
+        }
         let path = target.path().to_owned();
         let missing = vault.entry_kind(&path)?.is_none();
         if missing
@@ -660,14 +670,8 @@ impl ReservedMaterials {
             record.current = None;
         }
         let expected = record.current.as_ref().map(|published| &published.stamp);
-        // A cancelled projection that never published has no file to
-        // withdraw. The occupied path can belong to a different Skill.
         if desired.is_none()
-            && ((matches!(target, Target::Ability(..))
-                && expected.is_none()
-                && record.external_change())
-                || missing
-                || (expected.is_none() && vault.entry_kind_exact(&path)?.is_none()))
+            && (missing || (expected.is_none() && vault.entry_kind_exact(&path)?.is_none()))
         {
             if record.current.take().is_some() || record.conflict.is_some() {
                 record.conflict = None;
@@ -1918,5 +1922,50 @@ mod tests {
             "clean withdrawal must not report ExternalChange"
         );
         assert_eq!(fs::read(&abs_slot).unwrap(), b"foreign slot data");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn withdrawing_unpublished_ability_clears_external_change_even_when_parent_is_inaccessible() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if rustix::process::geteuid().as_raw() == 0 {
+            return;
+        }
+        let (_directory, roots, binding) = fixture();
+        let vault = roots.vault().unwrap();
+        let mut state = ReservedMaterials::open(roots.private_dir(), &binding).unwrap();
+        let note = NoteId::from_bytes([21; 16]);
+        let target = Target::Ability(note.clone(), ".abilities/blocked-skill.md".into());
+        let path = target.path().to_owned();
+        let abilities_dir = vault.path_for_watcher().join(".abilities");
+        fs::create_dir_all(&abilities_dir).unwrap();
+        fs::write(vault.path_for_watcher().join(&path), b"manual skill").unwrap();
+
+        state
+            .update(
+                vault,
+                target,
+                Some((
+                    Version::Ability(RevisionId::from_bytes([22; 16])),
+                    b"canonical skill".to_vec(),
+                )),
+            )
+            .unwrap();
+        assert!(
+            state
+                .conflicts()
+                .any(|issue| issue.path == path
+                    && issue.kind == ReservedConflictKind::ExternalChange)
+        );
+
+        fs::set_permissions(&abilities_dir, fs::Permissions::from_mode(0o000)).unwrap();
+        let withdrawn = state.withdraw_ability(vault, &note);
+        fs::set_permissions(&abilities_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        withdrawn.unwrap();
+        assert!(
+            !state.conflicts().any(|issue| issue.path == path),
+            "withdrawing an unpublished Ability must clear stale ExternalChange without probing parent"
+        );
     }
 }

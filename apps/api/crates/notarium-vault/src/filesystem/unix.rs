@@ -357,6 +357,21 @@ pub fn park_private_capture(
     target: &Dir,
     to: &OsStr,
 ) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut exact = false;
+        for entry in source.entries()? {
+            if entry?.file_name() == from {
+                exact = true;
+                break;
+            }
+        }
+        if !exact {
+            return Err(conflict(
+                "the requested vault path aliases another filename",
+            ));
+        }
+    }
     rename_no_replace_between(source, from, target, to)
 }
 

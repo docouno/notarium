@@ -194,6 +194,7 @@ pub(crate) struct Journal {
     binding: VaultBinding,
     intents: BTreeMap<ContentDigest, Intent>,
     intents_by_path: BTreeMap<PathBuf, BTreeSet<ContentDigest>>,
+    intent_slots: BTreeMap<PathBuf, BTreeSet<ContentDigest>>,
     retiring_paths: HashMap<PathBuf, BTreeSet<ContentDigest>>,
     intents_by_note: HashMap<NoteId, BTreeSet<ContentDigest>>,
     intents_by_identity: HashMap<ContentDigest, BTreeSet<ContentDigest>>,
@@ -252,6 +253,7 @@ impl Journal {
             binding: binding.clone(),
             intents: BTreeMap::new(),
             intents_by_path: BTreeMap::new(),
+            intent_slots: BTreeMap::new(),
             retiring_paths: HashMap::new(),
             intents_by_note: HashMap::new(),
             intents_by_identity: HashMap::new(),
@@ -407,6 +409,20 @@ impl Journal {
                 self.intents_by_path.remove(&path);
             }
         }
+        if let Ok(slot) = crate::publication::slot(intent) {
+            let slot_key = watcher_key(&slot);
+            if insert {
+                self.intent_slots
+                    .entry(slot_key)
+                    .or_default()
+                    .insert(intent.id);
+            } else if let Some(ids) = self.intent_slots.get_mut(&slot_key) {
+                ids.remove(&intent.id);
+                if ids.is_empty() {
+                    self.intent_slots.remove(&slot_key);
+                }
+            }
+        }
         if let Action::Publish(action) = &intent.action
             && let Some((path, _)) = &action.retire
         {
@@ -479,6 +495,33 @@ impl Journal {
             ids.into_iter().map(|id| &self.intents[&id]).collect(),
             visited,
         )
+    }
+
+    pub fn has_slot_under(&self, paths: &std::collections::HashSet<PathBuf>) -> (bool, u64) {
+        if self.intent_slots.is_empty() || paths.is_empty() {
+            return (false, 0);
+        }
+        let mut prefixes: Vec<PathBuf> = paths.iter().map(|path| watcher_key(path)).collect();
+        prefixes.sort_unstable();
+        let mut minimal: Vec<PathBuf> = Vec::with_capacity(prefixes.len());
+        for key in prefixes {
+            if !minimal.last().is_some_and(|prior| key.starts_with(prior)) {
+                minimal.push(key);
+            }
+        }
+        let mut visited = 0u64;
+        for key in minimal {
+            if let Some((_, bucket)) = self
+                .intent_slots
+                .range(key.clone()..)
+                .take_while(|(slot, _)| slot.starts_with(&key))
+                .next()
+            {
+                visited += bucket.len() as u64;
+                return (true, visited);
+            }
+        }
+        (false, visited)
     }
 
     pub fn blocks_input(&self, path: &Path) -> bool {

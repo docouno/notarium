@@ -32,7 +32,10 @@ use tokio::{
 
 use crate::{
     filesystem::{GitBusy, ValidatedRoots, VaultDir, random_digest, validate_relative_path},
-    journal::{ConflictReason, DiskConflict, Journal, MAX_ENTRY_BYTES, read_record, write_record},
+    journal::{
+        Action, ConflictReason, DiskConflict, Journal, MAX_ENTRY_BYTES, PublishPurpose,
+        read_record, write_record,
+    },
     materials::{MaterialError, ReservedMaterials},
     paths::{PathUse, file_identity, path_use, vault_path},
     watch::{Coverage, Dirty, VaultWatch},
@@ -617,6 +620,9 @@ impl<'a> Worker<'a> {
                     Some(Control::Convert(request, reply)) => {
                         let result = self.convert(*request).await;
                         let _ = reply.send(result);
+                        if self.status.borrow().phase == SyncPhase::Watching {
+                            self.report(SyncPhase::Watching);
+                        }
                     }
                     None => return Ok(()),
                 },
@@ -628,7 +634,7 @@ impl<'a> Worker<'a> {
 
     // Apply the same coverage rule to ordinary windows and events drained
     // during the inventory itself, including the tail of the canonical seed.
-    fn needs_inventory(&self, dirty: &mut Dirty) -> bool {
+    fn needs_inventory(&mut self, dirty: &mut Dirty) -> bool {
         if dirty.rescan || dirty.paths.is_empty() {
             return dirty.rescan;
         }
@@ -659,7 +665,7 @@ impl<'a> Worker<'a> {
         // A directory move may be the only event for a blocked child.
         // Its diagnostic can change while the purge or inventory is held.
         let touched = |path: &Path| path.ancestors().any(|p| dirty.paths.contains(p));
-        dirty.paths.iter().any(|path| {
+        if dirty.paths.iter().any(|path| {
             let exact = self
                 .journal
                 .conflicts()
@@ -687,10 +693,12 @@ impl<'a> Worker<'a> {
         }) || self.journal.captures().values().any(|capture| {
             ((capture.unlocated || !capture.parked) && touched(&capture.slot))
                 || (self.inventory_incomplete && touched(&capture.target))
-        }) || self
-            .journal
-            .intents()
-            .any(|intent| crate::publication::slot(intent).is_ok_and(|slot| touched(&slot)))
+        }) {
+            return true;
+        }
+        let (slot_touched, examined) = self.journal.has_slot_under(&dirty.paths);
+        self.work.pending_intents_examined += examined;
+        slot_touched
     }
 
     async fn sync_step(&mut self, dirty: &mut Dirty, reconcile: bool) -> Result<bool, VaultError> {
@@ -703,29 +711,48 @@ impl<'a> Worker<'a> {
             return Ok(reconcile);
         }
         // An installation of the native watch needs its own inventory cut.
-        let needs_seed = reconcile || self.needs_inventory(dirty);
+        let mut needs_seed = reconcile || self.needs_inventory(dirty);
         let coverage = self
             .watcher
             .restore_native(self.inventory_incomplete && needs_seed)?;
         let restored = matches!(coverage, Coverage::Restored);
         if matches!(coverage, Coverage::Poll) && !needs_seed {
-            // A save or permission change can keep the old mtime. Poll
-            // through the same root and filters as startup, including new
-            // files and tracked destinations that may have disappeared.
-            // Conflict copies are deliberately outside the import inventory.
-            self.clear_missing_copies(None)?;
-            dirty.paths.extend(self.inventory(Path::new(""))?);
-            dirty
-                .paths
-                .extend(self.reserved.poll_paths().map(Path::to_owned));
-            dirty
-                .paths
-                .extend(self.journal.intents().map(|plan| plan.target.clone()));
-            dirty.paths.extend(
-                self.known
-                    .values()
-                    .map(|old| PathBuf::from(&old.path.relative)),
-            );
+            let poll_recovery = !self.journal.captures().is_empty()
+                || self.journal.intents().any(|intent| {
+                    matches!(intent.action, Action::Publish(_))
+                        && self
+                            .journal
+                            .conflicts()
+                            .get(intent.target.to_string_lossy().as_ref())
+                            .is_some_and(|issue| {
+                                matches!(
+                                    issue.reason,
+                                    ConflictReason::ChangedWhilePublishing
+                                        | ConflictReason::UnresolvedPublication
+                                )
+                            })
+                });
+            if poll_recovery {
+                needs_seed = true;
+            } else {
+                // A save or permission change can keep the old mtime. Poll
+                // through the same root and filters as startup, including new
+                // files and tracked destinations that may have disappeared.
+                // Conflict copies are deliberately outside the import inventory.
+                self.clear_missing_copies(None)?;
+                dirty.paths.extend(self.inventory(Path::new(""))?);
+                dirty
+                    .paths
+                    .extend(self.reserved.poll_paths().map(Path::to_owned));
+                dirty
+                    .paths
+                    .extend(self.journal.intents().map(|plan| plan.target.clone()));
+                dirty.paths.extend(
+                    self.known
+                        .values()
+                        .map(|old| PathBuf::from(&old.path.relative)),
+                );
+            }
         }
         // Sample before loading handoffs. A later feed read can acknowledge
         // a purge that was not visible to that query. Its head must still
@@ -734,13 +761,25 @@ impl<'a> Worker<'a> {
         let head = self.store.vault_head(ctx).await?;
         // A directory notification covers its descendants. PathBuf ordering
         // groups them together, so a single lower bound finds the first.
-        let touched = dirty.paths.iter().any(|path| {
+        let mut touched = dirty.paths.iter().any(|path| {
             self.handoffs
                 .attempted
                 .range::<PathBuf, _>(path..)
                 .next()
                 .is_some_and(|(target, _)| target.starts_with(path))
         });
+        if !touched && !self.handoffs.index.is_empty() && !dirty.paths.is_empty() {
+            let (intents, examined) = self.journal.intents_under(&dirty.paths);
+            self.work.pending_intents_examined += examined;
+            touched = intents.into_iter().any(|intent| {
+                matches!(
+                    &intent.action,
+                    Action::Publish(action)
+                        if action.purpose == PublishPurpose::Note
+                            && self.handoffs.index.has_note(&action.desired.note)
+                )
+            });
+        }
         let refresh = needs_seed
             || restored
             || touched

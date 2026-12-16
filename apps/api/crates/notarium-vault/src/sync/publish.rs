@@ -14,7 +14,7 @@ use notarium_core::{
 use super::{ConversionPublication, VaultError, Worker};
 use crate::{
     carrier::{self, NoteCarrier},
-    filesystem::{CaptureCleanup, CapturedFile, FileStamp, path_error},
+    filesystem::{CaptureCleanup, CapturedFile, FileStamp, path_error, same_file_content},
     journal::{
         Action, ArchivedCapture, CaptureOwner, ConflictReason, ConversionName, DesiredFile,
         DiskConflict, Intent, PublishPurpose,
@@ -666,11 +666,16 @@ impl Worker<'_> {
             }
             return Err(error.into());
         }
-        let mut previous = self
-            .journal
-            .intents_at(&target)
-            .find(|intent| intent.target == target)
-            .cloned();
+        let existing: Vec<Intent> = self.journal.intents_at(&target).cloned().collect();
+        if existing.len() > 1
+            || existing
+                .iter()
+                .any(|intent| matches!(intent.action, Action::Withdraw { .. }))
+        {
+            self.conflict(&target, ConflictReason::UnresolvedPublication, None)?;
+            return Ok(None);
+        }
+        let mut previous = existing.into_iter().next();
         if let Some(intent) = &mut previous {
             match publication::is_empty_preparation(self.vault, intent) {
                 Ok(true) => match self.abandon_preparation(intent)? {
@@ -799,7 +804,10 @@ impl Worker<'_> {
     }
 
     async fn abandon_intent(&mut self, intent: &mut Intent) -> Result<Abandon, VaultError> {
-        if matches!(&intent.action, Action::Publish(_)) && !self.recover_stage_if_missing(intent)? {
+        if !matches!(&intent.action, Action::Publish(_)) {
+            return Ok(Abandon::Active);
+        }
+        if !self.recover_stage_if_missing(intent)? {
             return Ok(Abandon::ConflictRecorded);
         }
         let owner = match &intent.action {
@@ -810,7 +818,7 @@ impl Worker<'_> {
             }
             _ => None,
         };
-        self.abandon_preparation_as(intent, owner)
+        self.abandon_preparation_checked(intent, owner)
     }
 
     fn abandon_preparation(&mut self, intent: &mut Intent) -> Result<Abandon, VaultError> {
@@ -828,6 +836,14 @@ impl Worker<'_> {
         if !self.recover_stage_if_missing(intent)? {
             return Ok(Abandon::ConflictRecorded);
         }
+        self.abandon_preparation_checked(intent, owner_override)
+    }
+
+    fn abandon_preparation_checked(
+        &mut self,
+        intent: &mut Intent,
+        owner_override: Option<CaptureOwner>,
+    ) -> Result<Abandon, VaultError> {
         let Action::Publish(action) = &intent.action else {
             unreachable!("checked above");
         };
@@ -921,8 +937,7 @@ impl Worker<'_> {
         {
             self.retry_paths.insert(claims.previous.clone());
         }
-        self.journal.finish_intent(intent)?;
-        self.clear_conflict(&intent.target)?;
+        self.finish_intent(intent)?;
         // The destination may have received its only notification while
         // the name was reserved, even when the source disappeared later.
         self.retry_paths.insert(intent.target.clone());
@@ -964,8 +979,7 @@ impl Worker<'_> {
         if let Some(captured) = captured {
             self.clean_captured(intent.id, &intent.target, captured, owner)?;
         }
-        self.journal.finish_intent(&intent)?;
-        self.clear_conflict(&intent.target)?;
+        self.finish_intent(&intent)?;
         if let Some(retirement) = retirement {
             self.finish_withdrawal(&retirement)?;
         }
@@ -1004,7 +1018,7 @@ impl Worker<'_> {
                 intent.target == path
                     && matches!(
                         &intent.action,
-                        Action::Withdraw { expected: prior, .. } if prior == expected
+                        Action::Withdraw { expected: prior, .. } if same_file_content(prior, expected)
                     )
             })
             .cloned();
@@ -1074,10 +1088,10 @@ impl Worker<'_> {
             unreachable!("withdrawal requires a withdrawal intent");
         };
         self.clean_captured(intent.id, &intent.target, captured, owner.clone())?;
-        self.clear_withdrawal(intent)
+        self.finish_intent(intent)
     }
 
-    fn clear_withdrawal(&mut self, intent: &Intent) -> Result<(), VaultError> {
+    fn finish_intent(&mut self, intent: &Intent) -> Result<(), VaultError> {
         self.journal.finish_intent(intent)?;
         if self.journal.intents_at(&intent.target).next().is_none() {
             self.clear_conflict(&intent.target)?;
@@ -1094,7 +1108,7 @@ impl Worker<'_> {
             && matches!(self.vault.entry_kind(&slot), Ok(None))
             && matches!(self.vault.recovered_capture(&slot), Ok(None))
         {
-            self.clear_withdrawal(intent)?;
+            self.finish_intent(intent)?;
             return Ok(true);
         }
         Ok(false)
@@ -1456,8 +1470,23 @@ impl Worker<'_> {
                 .insert(path.to_owned(), handoff.purge_seq);
             // A blocked handoff needs new evidence, not another read of the
             // same file and CAS object on each idle poll.
+            let moved_touched = changes.is_some_and(|dirty| {
+                self.journal
+                    .intents_for_note(&handoff.old_note)
+                    .any(|intent| {
+                        intent.target != path
+                            && matches!(
+                                &intent.action,
+                                Action::Publish(action)
+                                    if action.purpose == PublishPurpose::Note
+                                        && action.desired.note == handoff.old_note
+                            )
+                            && intent.target.ancestors().any(|p| dirty.paths.contains(p))
+                    })
+            });
             if prior.get(path) == Some(&handoff.purge_seq)
                 && changes.is_some_and(|dirty| !path.ancestors().any(|p| dirty.paths.contains(p)))
+                && !moved_touched
             {
                 if let Some(new_note) = &handoff.new_note {
                     self.handoffs
