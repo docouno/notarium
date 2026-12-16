@@ -357,6 +357,22 @@ pub fn park_private_capture(
     target: &Dir,
     to: &OsStr,
 ) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::fs::{Mode, OFlags, openat};
+        let fd = openat(
+            source,
+            from,
+            OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(io::Error::from)?;
+        if !exact_name(&fd, from)? {
+            return Err(conflict(
+                "the requested vault path aliases another filename",
+            ));
+        }
+    }
     #[cfg(target_os = "macos")]
     {
         let mut exact = false;

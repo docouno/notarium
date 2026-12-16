@@ -253,6 +253,10 @@ impl ReservedMaterials {
             paths: records
                 .keys()
                 .map(|target| (watcher_key(target.path()), target.clone()))
+                .chain(std::iter::once((
+                    watcher_key(Target::Schema.path()),
+                    Target::Schema,
+                )))
                 .collect(),
             records,
             blocked_schema: None,
@@ -556,8 +560,7 @@ impl ReservedMaterials {
     }
 
     pub(crate) fn tracks_subtree(&self, path: &Path) -> bool {
-        Target::Schema.path().starts_with(path)
-            || self.targets_under(path).next().is_some()
+        self.targets_under(path).next().is_some()
             || self
                 .slots
                 .range((path.to_owned(), false)..)
@@ -584,12 +587,7 @@ impl ReservedMaterials {
         self.locate_slots(vault, path)?;
         let mut schema = false;
         let mut abilities = BTreeSet::new();
-        let mut targets: Vec<_> = self.targets_under(path).cloned().collect();
-        // A directory notification may be the only event for a manually
-        // created schema, even before its first canonical publication.
-        if targets.is_empty() && Target::Schema.path().starts_with(path) {
-            targets.push(Target::Schema);
-        }
+        let targets: Vec<_> = self.targets_under(path).cloned().collect();
         for target in targets {
             let target_path = target.path().to_owned();
             let mut record = self.record(&target);
@@ -651,11 +649,7 @@ impl ReservedMaterials {
         let mut record = self.recover_record(vault, record, None)?;
         // A cancelled projection that never published has no file to
         // withdraw. Clear any stale conflict before probing the path.
-        if desired.is_none()
-            && matches!(target, Target::Ability(..))
-            && record.current.is_none()
-            && record.external_change()
-        {
+        if desired.is_none() && matches!(target, Target::Ability(..)) && record.current.is_none() {
             record.conflict = None;
             return self.save(record);
         }
@@ -905,8 +899,10 @@ impl ReservedMaterials {
                 }
                 sync_dir(&self.state_dir).map_err(MaterialError::Journal)?;
                 self.records.remove(&record.target);
-                self.paths
-                    .remove(&(watcher_key(record.target.path()), record.target));
+                if record.target != Target::Schema {
+                    self.paths
+                        .remove(&(watcher_key(record.target.path()), record.target));
+                }
             }
             return Ok(());
         }
@@ -1967,5 +1963,101 @@ mod tests {
             !state.conflicts().any(|issue| issue.path == path),
             "withdrawing an unpublished Ability must clear stale ExternalChange without probing parent"
         );
+    }
+
+    #[test]
+    fn withdrawing_unpublished_ability_clears_publication_uncertain_and_keeps_slot() {
+        let (_directory, roots, binding) = fixture();
+        let vault = roots.vault().unwrap();
+        let mut state = ReservedMaterials::open(roots.private_dir(), &binding).unwrap();
+        let note = NoteId::from_bytes([23; 16]);
+        let target = Target::Ability(note.clone(), ".abilities/raced-skill.md".into());
+        let path = target.path().to_owned();
+        let slot = VaultDir::operation_slot(&path, &random_digest().unwrap().to_hex()).unwrap();
+        let desired = b"canonical skill".to_vec();
+        vault.prepare_parent(&path, PublishMode::Regular).unwrap();
+        let staged = vault.stage(&path, &slot, &desired).unwrap();
+        fs::write(vault.path_for_watcher().join(&path), b"manual skill").unwrap();
+
+        let mut record = state.record(&target);
+        record.pending = Some(Pending::Ready {
+            slot: slot.clone(),
+            next: Some(Published {
+                version: Version::Ability(RevisionId::from_bytes([24; 16])),
+                stamp: staged,
+            }),
+        });
+        state.save(record).unwrap();
+        state.recover(vault).unwrap();
+        assert!(
+            state.conflicts().any(|issue| issue.path == path
+                && issue.kind == ReservedConflictKind::PublicationUncertain),
+            "raced first publish must record PublicationUncertain"
+        );
+        assert!(
+            state
+                .conflicts()
+                .any(|issue| issue.path == slot
+                    && issue.kind == ReservedConflictKind::DisplacedChange),
+            "raced first publish must archive the displaced stage slot"
+        );
+
+        state.withdraw_ability(vault, &note).unwrap();
+        assert!(
+            !state.conflicts().any(|issue| issue.path == path),
+            "withdrawing unpublished Ability must clear PublicationUncertain"
+        );
+        assert!(
+            state
+                .conflicts()
+                .any(|issue| issue.path == slot
+                    && issue.kind == ReservedConflictKind::DisplacedChange),
+            "independent slot archive must remain after unbinding"
+        );
+    }
+
+    #[test]
+    fn schema_path_stays_indexed_with_existing_skills_and_case_varied_dir() {
+        let (_directory, roots, binding) = fixture();
+        let vault = roots.vault().unwrap();
+        let mut state = ReservedMaterials::open(roots.private_dir(), &binding).unwrap();
+        let skill = Target::Ability(NoteId::from_bytes([25; 16]), ".abilities/one.md".into());
+        state
+            .update(
+                vault,
+                skill,
+                Some((
+                    Version::Ability(RevisionId::from_bytes([26; 16])),
+                    b"skill".to_vec(),
+                )),
+            )
+            .unwrap();
+
+        assert!(state.tracks_subtree(Path::new(".NOTARIUM")));
+        let schema_abs = vault.path_for_watcher().join(Target::Schema.path());
+        fs::create_dir_all(schema_abs.parent().unwrap()).unwrap();
+        fs::write(&schema_abs, b"manual: true\n").unwrap();
+
+        // Root notification must still inspect unpublished schema even when
+        // another Ability already lives in the path index.
+        state.observe_reserved(vault, Path::new("")).unwrap();
+        assert!(state.conflicts().any(|issue| {
+            issue.path == Target::Schema.path()
+                && issue.kind == ReservedConflictKind::ExternalChange
+        }));
+
+        // Fresh state with no schema journal record must also react to a
+        // case-varied `.NOTARIUM` directory notification.
+        let mut fresh = ReservedMaterials::open(roots.private_dir(), &binding).unwrap();
+        let mut record = fresh.record(&Target::Schema);
+        record.conflict = None;
+        fresh.save(record).unwrap();
+        fresh
+            .observe_reserved(vault, Path::new(".NOTARIUM"))
+            .unwrap();
+        assert!(fresh.conflicts().any(|issue| {
+            issue.path == Target::Schema.path()
+                && issue.kind == ReservedConflictKind::ExternalChange
+        }));
     }
 }

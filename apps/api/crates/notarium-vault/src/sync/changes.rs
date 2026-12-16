@@ -98,9 +98,7 @@ impl Worker<'_> {
                 // Retry a blocked conversion on changes to its successor.
                 // Unrelated commits cannot change a witnessed purge file.
                 if let Some(source) = self.handoffs.conversion_sources.get(&note) {
-                    self.handoffs
-                        .attempted
-                        .remove(&crate::paths::watcher_key(source));
+                    self.handoffs.attempted.remove(source);
                     self.handoffs.through = None;
                     continue;
                 }

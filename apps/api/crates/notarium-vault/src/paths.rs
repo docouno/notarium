@@ -72,8 +72,12 @@ pub(crate) fn is_note(path: &Path) -> bool {
         && !path
             .file_stem()
             .and_then(|name| name.to_str())
-            .and_then(|stem| stem.rsplit_once(".conflict-"))
-            .is_some_and(|(_, id)| RevisionId::parse_v1(id).is_ok())
+            .map(lookup_key)
+            .and_then(|stem| {
+                stem.rsplit_once(".conflict-")
+                    .map(|(_, id)| RevisionId::parse_v1(id).is_ok())
+            })
+            .unwrap_or(false)
 }
 
 pub(crate) fn note_path(folders: &[String], slug: &str) -> DomainResult<PathBuf> {
@@ -145,4 +149,25 @@ pub(crate) fn same_file(recorded: &VaultFileStamp, actual: &FileStamp) -> bool {
     recorded.identity == file_identity(&actual.identity)
         && recorded.digest == actual.digest
         && recorded.size == actual.size
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use notarium_core::ids::RevisionId;
+
+    use super::is_note;
+
+    #[test]
+    fn is_note_rejects_case_varied_conflict_copy_names() {
+        let rev = RevisionId::from_bytes([7; 16]);
+        let lower = format!("note.conflict-{rev}.md");
+        let upper_marker = format!("note.CONFLICT-{rev}.md");
+        let all_upper = format!("NOTE.CONFLICT-{}.MD", rev.as_str().to_ascii_uppercase());
+        assert!(!is_note(Path::new(&lower)));
+        assert!(!is_note(Path::new(&upper_marker)));
+        assert!(!is_note(Path::new(&all_upper)));
+        assert!(is_note(Path::new("note.CONFLICT-not-a-rev.md")));
+    }
 }

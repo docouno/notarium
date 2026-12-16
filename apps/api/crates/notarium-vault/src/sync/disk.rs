@@ -187,16 +187,20 @@ impl Worker<'_> {
             self.work.enumerated_directories += 1;
             let entries = match self.vault.list(&directory) {
                 Ok(entries) => {
-                    if !self.journal.blocks_input(&directory)
-                        && !self.handoffs.conversion_sources.values().any(|target| {
-                            crate::paths::watcher_key(target)
-                                == crate::paths::watcher_key(&directory)
+                    if self
+                        .journal
+                        .conflicts()
+                        .get(directory.to_string_lossy().as_ref())
+                        .is_some_and(|issue| issue.reason == ConflictReason::UnsafePath)
+                        && !self.journal.blocks_input(&directory)
+                        && (self.handoffs.conversion_sources.is_empty() || {
+                            let key = crate::paths::watcher_key(&directory);
+                            !self
+                                .handoffs
+                                .conversion_sources
+                                .values()
+                                .any(|target| target == &key)
                         })
-                        && self
-                            .journal
-                            .conflicts()
-                            .get(directory.to_string_lossy().as_ref())
-                            .is_some_and(|issue| issue.reason == ConflictReason::UnsafePath)
                     {
                         self.clear_conflict(&directory)?;
                     }
@@ -239,6 +243,16 @@ impl Worker<'_> {
         if !self.inventory_incomplete && !unseen.is_empty() {
             for intent in self.journal.intents() {
                 unseen.remove(intent.target.to_string_lossy().as_ref());
+            }
+            if !self.handoffs.conversion_sources.is_empty() {
+                unseen.retain(|name| {
+                    let key = crate::paths::watcher_key(Path::new(name));
+                    !self
+                        .handoffs
+                        .conversion_sources
+                        .values()
+                        .any(|target| target == &key)
+                });
             }
             for name in unseen {
                 self.clear_conflict(Path::new(&name))?;

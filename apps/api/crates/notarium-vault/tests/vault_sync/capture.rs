@@ -5046,9 +5046,6 @@ async fn polling_fallback_recovers_abandoned_partial_stage_after_slot_removal() 
     use notarium_vault::filesystem::VaultDir;
     use std::os::unix::fs::PermissionsExt;
 
-    if rustix::process::geteuid().as_raw() == 0 {
-        return;
-    }
     let fixture = Fixture::open().await;
     let note_a = fixture.create("poll-stage", 172).await;
     let worker = fixture.start().await;
@@ -5072,9 +5069,10 @@ async fn polling_fallback_recovers_abandoned_partial_stage_after_slot_removal() 
         .unwrap();
 
     // Force polling fallback via an unrelated 0o000 directory.
-    let poll_lock = fixture.root.join("PollLock");
-    fs::create_dir(&poll_lock).unwrap();
-    fs::set_permissions(&poll_lock, fs::Permissions::from_mode(0o000)).unwrap();
+    let Some(blocked) = block_native_watch(&fixture) else {
+        fixture.runtime.shutdown().await.unwrap();
+        return;
+    };
 
     // Seed an orphan unstamped Publish(Conversion) intent with a partial stage file
     // so recovery sets abandoned=true and keys UnresolvedPublication on the slot.
@@ -5108,12 +5106,35 @@ async fn polling_fallback_recovers_abandoned_partial_stage_after_slot_removal() 
     let worker = fixture.start().await;
     let mut status = worker.status();
     let slot_key = slot.to_string_lossy().into_owned();
-    ready(&mut status, |state| {
-        state.conflicts.iter().any(|issue| {
-            issue.path == slot_key && issue.reason == ConflictReason::UnresolvedPublication
-        })
+    let before = ready(&mut status, |state| {
+        state
+            .conflicts
+            .iter()
+            .any(|issue| issue.path == "blocked" && issue.reason == ConflictReason::UnsafePath)
+            && state.conflicts.iter().any(|issue| {
+                issue.path == slot_key && issue.reason == ConflictReason::UnresolvedPublication
+            })
     })
     .await;
+
+    // Without touching the filesystem, prove Coverage::Poll actually ticked
+    // (enumerated_directories advances only in polling fallback, never under
+    // an idle native watch) while preserving the unresolved partial stage.
+    let polled = tokio::time::timeout(
+        Duration::from_secs(10),
+        ready(&mut status, |state| {
+            state.work.enumerated_directories > before.work.enumerated_directories
+        }),
+    )
+    .await
+    .expect("worker must be in polling fallback and advance enumerated_directories");
+    assert!(
+        intent_path.exists()
+            && polled.conflicts.iter().any(|issue| {
+                issue.path == slot_key && issue.reason == ConflictReason::UnresolvedPublication
+            }),
+        "polling must keep the abandoned partial-stage conflict until removed: {polled:?}"
+    );
 
     // Remove the partial stage file while still in polling fallback (no manual reconcile).
     fs::remove_file(&slot_path).unwrap();
@@ -5126,11 +5147,322 @@ async fn polling_fallback_recovers_abandoned_partial_stage_after_slot_removal() 
     .await
     .expect("polling fallback must clear abandoned partial-stage intent after slot removal");
     assert!(
-        !cleared.conflicts.iter().any(|issue| issue.path == slot_key),
-        "{cleared:?}"
+        cleared
+            .conflicts
+            .iter()
+            .any(|issue| issue.path == "blocked" && issue.reason == ConflictReason::UnsafePath),
+        "polling lock should remain active throughout recovery: {cleared:?}"
     );
 
-    fs::set_permissions(&poll_lock, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&blocked, fs::Permissions::from_mode(0o700)).unwrap();
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn conversion_source_under_symlink_parent_keeps_unsafe_path_conflict() {
+    use std::os::unix::fs::symlink;
+
+    const ARMOR: &str = include_str!("../../../notarium-syntax/tests/fixtures/age-v1.asc");
+    let fixture = Fixture::open().await;
+    let sub_dir = fixture.root.join("sub");
+    fs::create_dir(&sub_dir).unwrap();
+    let file = sub_dir.join("dir-conv.md");
+    fs::write(&file, "# Symlink parent conversion\n").unwrap();
+
+    let worker = fixture.start().await;
+    ready(&mut worker.status(), |_| disk_id(&file).is_some()).await;
+    let note_a = disk_id(&file).unwrap();
+    worker.shutdown().await.unwrap();
+
+    let ctx = context(&fixture.scope);
+    let base_a = fixture
+        .store
+        .read_vault_note(&ctx, &note_a)
+        .await
+        .unwrap()
+        .unwrap();
+    let note_b = NoteId::from_bytes([174; 16]);
+    let cipher_b = format!("---\nclass: encrypted-note\ntitle: b\n---\n```age\n{ARMOR}```\n");
+    fixture
+        .store
+        .mint_and_purge(
+            ctx.clone(),
+            Mutation {
+                identity: identity(&fixture.scope, 174),
+                preconditions: Preconditions {
+                    revision: Some(base_a.note.revision.clone()),
+                    ..Default::default()
+                },
+                input: MintAndPurge {
+                    old_note: note_a,
+                    expected_revision: base_a.note.revision,
+                    new_note: note_b,
+                    new_slug: None,
+                    encrypted_carrier: cipher_b,
+                },
+            },
+        )
+        .await
+        .unwrap();
+
+    // Replace the parent folder with a symlink; inventory unseen cleanup must
+    // preserve UnsafePath for the blocked conversion source.
+    let outside = tempfile::tempdir().unwrap();
+    fs::remove_dir_all(&sub_dir).unwrap();
+    symlink(outside.path(), &sub_dir).unwrap();
+
+    let worker = fixture.start().await;
+    let state = ready(&mut worker.status(), |_| true).await;
+    assert!(
+        state.conflicts.iter().any(|issue| {
+            issue.path == "sub/dir-conv.md" && issue.reason == ConflictReason::UnsafePath
+        }),
+        "inventory unseen cleanup must preserve UnsafePath for conversion sources: {state:?}"
+    );
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn withdraw_handoff_preserves_unsafe_path_and_recovers_orphan_conversion_on_rmdir() {
+    let fixture = Fixture::open().await;
+    let note_a = fixture.create("purge-dir", 175).await;
+    let sibling = fixture.create("sibling-trash", 176).await;
+    let worker = fixture.start().await;
+    let target = Path::new("purge-dir.md");
+    let file = fixture.root.join(target);
+    let sibling_file = fixture.root.join("sibling-trash.md");
+    ready(&mut worker.status(), |_| {
+        disk_id(&file) == Some(note_a.clone()) && disk_id(&sibling_file) == Some(sibling.clone())
+    })
+    .await;
+    worker.shutdown().await.unwrap();
+
+    let ctx = context(&fixture.scope);
+    let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
+    let vault = fixture.roots.vault().unwrap();
+    let s0 = vault.read(target, 8192).unwrap().unwrap();
+    let base_a = fixture
+        .store
+        .read_vault_note(&ctx, &note_a)
+        .await
+        .unwrap()
+        .unwrap();
+    fixture
+        .store
+        .delete_note(
+            ctx.clone(),
+            Mutation {
+                identity: identity(&fixture.scope, 177),
+                preconditions: Preconditions {
+                    revision: Some(base_a.note.revision.clone()),
+                    ..Default::default()
+                },
+                input: DeleteNote {
+                    note: note_a,
+                    disposition: DeleteDisposition::Purge,
+                },
+            },
+        )
+        .await
+        .unwrap();
+
+    // Replace the purged file with a readable directory and seed a staged
+    // orphan Publish(Conversion) intent on the same path with its real stage file.
+    use notarium_vault::filesystem::VaultDir;
+    fs::remove_file(&file).unwrap();
+    fs::create_dir(&file).unwrap();
+    let op_orphan = ContentDigest::from_bytes([0x96; 32]);
+    let stage_slot = VaultDir::operation_slot(target, &op_orphan.to_hex()).unwrap();
+    let stage_stamp = vault
+        .stage(target, &stage_slot, b"staged-orphan-conversion")
+        .unwrap();
+    let journal_dir = fixture
+        .roots
+        .data_root()
+        .root()
+        .join(format!("vault-notes-{}", binding.scope.space_id))
+        .join(binding.generation.to_hex());
+    fs::create_dir_all(&journal_dir).unwrap();
+    let i_orphan = serde_json::json!({
+        "scope": binding.scope,
+        "generation": binding.generation,
+        "id": op_orphan,
+        "target": target,
+        "disposing": false,
+        "action": { "Publish": {
+            "desired": { "note": NoteId::from_bytes([178; 16]), "revision": base_a.note.revision,
+                "carrier_digest": base_a.carrier_digest, "disk_digest": stage_stamp.digest },
+            "purpose": "Conversion", "expected": s0.stamp, "staged": stage_stamp,
+            "retire": null, "abandoned": false,
+        }}
+    });
+    let intent_path = journal_dir.join(format!("{}.intent", op_orphan.to_hex()));
+    fs::write(&intent_path, serde_json::to_vec(&i_orphan).unwrap()).unwrap();
+
+    let worker = fixture.start().await;
+    let mut status = worker.status();
+    let blocked = ready(&mut status, |_| true).await;
+    assert!(
+        blocked
+            .conflicts
+            .iter()
+            .any(|issue| issue.path == "purge-dir.md" && issue.reason == ConflictReason::UnsafePath),
+        "withdraw_handoff must preserve UnsafePath while an intent blocks the path: {blocked:?}"
+    );
+    assert!(intent_path.exists());
+
+    // Removing the directory under native watch must trigger publication
+    // recovery, clear UnsafePath, finish the purge handoff, and restore full
+    // inventory coverage so subsequent deletions move notes to Trash.
+    fs::remove_dir(&file).unwrap();
+    let after_rmdir = tokio::time::timeout(
+        Duration::from_secs(10),
+        ready(&mut status, |state| {
+            !intent_path.exists()
+                && !state
+                    .conflicts
+                    .iter()
+                    .any(|issue| issue.path == "purge-dir.md")
+        }),
+    )
+    .await
+    .expect("rmdir must recover orphan conversion intent and clear UnsafePath");
+
+    let remaining = fixture
+        .store
+        .vault_handoffs_page(&ctx, &binding, None, 256)
+        .await
+        .unwrap();
+    assert!(
+        remaining.is_empty(),
+        "purge handoff must complete after intent clears: {remaining:?}"
+    );
+
+    fs::remove_file(&sibling_file).unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        ready(&mut status, |state| state.cursor > after_rmdir.cursor),
+    )
+    .await
+    .expect("inventory_incomplete must clear so sibling deletion trashes the note");
+    assert!(
+        fixture
+            .store
+            .read_vault_note(&ctx, &sibling)
+            .await
+            .unwrap()
+            .is_none(),
+        "sibling deletion must move note to Trash once inventory coverage is restored"
+    );
+
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn polling_fallback_recovers_confirmed_staged_note_intent_after_unsafe_path() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::open().await;
+    let sub_dir = fixture.root.join("sub");
+    fs::create_dir(&sub_dir).unwrap();
+    let target = Path::new("sub/moved.md");
+    let new_file = fixture.root.join(target);
+    fs::write(&new_file, "# Confirmed staged note\n").unwrap();
+
+    let worker = fixture.start().await;
+    ready(&mut worker.status(), |_| disk_id(&new_file).is_some()).await;
+    let note_n = disk_id(&new_file).unwrap();
+    worker.shutdown().await.unwrap();
+
+    let ctx = context(&fixture.scope);
+    let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
+    let vault = fixture.roots.vault().unwrap();
+    let s_new = vault.read(target, 8192).unwrap().unwrap();
+    let old_rel = Path::new("old.md");
+    let old_file = fixture.root.join(old_rel);
+    fs::write(&old_file, "# Stale retired plaintext\n").unwrap();
+    let s_old = vault.read(old_rel, 8192).unwrap().unwrap();
+    let base_n = fixture
+        .store
+        .read_vault_note(&ctx, &note_n)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Seed an already-confirmed staged Publish(Note) intent with a retired old path.
+    let op_move = ContentDigest::from_bytes([0x97; 32]);
+    let journal_dir = fixture
+        .roots
+        .data_root()
+        .root()
+        .join(format!("vault-notes-{}", binding.scope.space_id))
+        .join(binding.generation.to_hex());
+    fs::create_dir_all(&journal_dir).unwrap();
+    let i_move = serde_json::json!({
+        "scope": binding.scope,
+        "generation": binding.generation,
+        "id": op_move,
+        "target": target,
+        "disposing": false,
+        "action": { "Publish": {
+            "desired": { "note": note_n, "revision": base_n.note.revision,
+                "carrier_digest": base_n.carrier_digest, "disk_digest": s_new.stamp.digest },
+            "purpose": "Note", "expected": null, "staged": s_new.stamp,
+            "retire": [old_rel, s_old.stamp], "abandoned": false,
+        }}
+    });
+    let intent_path = journal_dir.join(format!("{}.intent", op_move.to_hex()));
+    fs::write(&intent_path, serde_json::to_vec(&i_move).unwrap()).unwrap();
+
+    let Some(blocked) = block_native_watch(&fixture) else {
+        fixture.runtime.shutdown().await.unwrap();
+        return;
+    };
+    fs::set_permissions(&sub_dir, fs::Permissions::from_mode(0o000)).unwrap();
+
+    let worker = fixture.start().await;
+    let mut status = worker.status();
+    ready(&mut status, |state| {
+        state
+            .conflicts
+            .iter()
+            .any(|issue| issue.path == "blocked" && issue.reason == ConflictReason::UnsafePath)
+            && state.conflicts.iter().any(|issue| {
+                issue.path == "sub/moved.md" && issue.reason == ConflictReason::UnsafePath
+            })
+    })
+    .await;
+    assert!(intent_path.exists() && old_file.exists());
+
+    // Restore sub/ permissions while remaining in polling fallback.
+    fs::set_permissions(&sub_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let recovered = tokio::time::timeout(
+        Duration::from_secs(10),
+        ready(&mut status, |state| {
+            !intent_path.exists()
+                && !old_file.exists()
+                && !state
+                    .conflicts
+                    .iter()
+                    .any(|issue| issue.path == "sub/moved.md")
+        }),
+    )
+    .await
+    .expect("polling fallback must finish confirmed staged note intent and retire old.md");
+    assert!(
+        recovered
+            .conflicts
+            .iter()
+            .any(|issue| issue.path == "blocked" && issue.reason == ConflictReason::UnsafePath),
+        "polling lock should remain active throughout recovery: {recovered:?}"
+    );
+
+    fs::set_permissions(&blocked, fs::Permissions::from_mode(0o700)).unwrap();
     worker.shutdown().await.unwrap();
     fixture.runtime.shutdown().await.unwrap();
 }

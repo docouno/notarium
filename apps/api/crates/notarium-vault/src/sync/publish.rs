@@ -1503,7 +1503,7 @@ impl Worker<'_> {
                 if let Some(new_note) = &handoff.new_note {
                     self.handoffs
                         .conversion_sources
-                        .insert(new_note.note.clone(), path.to_owned());
+                        .insert(new_note.note.clone(), path_key);
                 }
                 continue;
             }
@@ -1513,7 +1513,7 @@ impl Worker<'_> {
                 {
                     self.handoffs
                         .conversion_sources
-                        .insert(new_note.note.clone(), path.to_owned());
+                        .insert(new_note.note.clone(), path_key);
                 } else {
                     self.handoffs.attempted.remove(&path_key);
                     converted = true;
@@ -1634,12 +1634,12 @@ impl Worker<'_> {
                     .conflicts()
                     .get(path.to_string_lossy().as_ref())
                     .is_some_and(|issue| {
-                        matches!(
-                            issue.reason,
-                            ConflictReason::UnsafePath | ConflictReason::ClaimedPurgedIdentity
-                        ) || (issue.reason == ConflictReason::UnresolvedPublication
-                            && issue.preserved_path.is_none()
-                            && !self.has_unresolved_purge_work(handoff))
+                        issue.reason == ConflictReason::ClaimedPurgedIdentity
+                            || (issue.reason == ConflictReason::UnsafePath
+                                && !self.journal.blocks_input(path))
+                            || (issue.reason == ConflictReason::UnresolvedPublication
+                                && issue.preserved_path.is_none()
+                                && !self.has_unresolved_purge_work(handoff))
                     })
                 {
                     self.clear_conflict(path)?;

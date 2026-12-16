@@ -891,7 +891,9 @@ fn observe_checked(
         #[cfg(windows)]
         options.write(flush);
         platform::set_read_options(&mut options);
-        let file = parent.open_with(name, &options)?;
+        let Some(file) = present(parent.open_with(name, &options))? else {
+            return Ok(None);
+        };
         platform::require_file_mount(parent, &file)?;
         Some(file)
     };

@@ -33,7 +33,7 @@ use tokio::{
 use crate::{
     filesystem::{GitBusy, ValidatedRoots, VaultDir, random_digest, validate_relative_path},
     journal::{
-        Action, ConflictReason, DiskConflict, Journal, MAX_ENTRY_BYTES, PublishPurpose,
+        Action, ConflictReason, DiskConflict, Intent, Journal, MAX_ENTRY_BYTES, PublishPurpose,
         read_record, write_record,
     },
     materials::{MaterialError, ReservedMaterials},
@@ -634,6 +634,19 @@ impl<'a> Worker<'a> {
 
     // Apply the same coverage rule to ordinary windows and events drained
     // during the inventory itself, including the tail of the canonical seed.
+    fn needs_publication_recovery(&self, intent: &Intent) -> bool {
+        let Action::Publish(action) = &intent.action else {
+            return false;
+        };
+        action.abandoned
+            || action.staged.is_some()
+            || (action.purpose == PublishPurpose::Conversion
+                && !self
+                    .handoffs
+                    .conversion_sources
+                    .contains_key(&action.desired.note))
+    }
+
     fn needs_inventory(&mut self, dirty: &mut Dirty) -> bool {
         if dirty.rescan || dirty.paths.is_empty() {
             return dirty.rescan;
@@ -688,6 +701,11 @@ impl<'a> Worker<'a> {
                                     .intents_at(Path::new(&issue.path))
                                     .next()
                                     .is_some()))
+                            || (issue.reason == ConflictReason::UnsafePath
+                                && self
+                                    .journal
+                                    .intents_at(Path::new(&issue.path))
+                                    .any(|intent| self.needs_publication_recovery(intent)))
                     })
             }
         }) || self.journal.captures().values().any(|capture| {
@@ -718,21 +736,19 @@ impl<'a> Worker<'a> {
         let restored = matches!(coverage, Coverage::Restored);
         if matches!(coverage, Coverage::Poll) && !needs_seed {
             let poll_recovery = self.journal.intents().any(|intent| {
-                let Action::Publish(action) = &intent.action else {
-                    return false;
-                };
-                action.abandoned
-                    || self
-                        .journal
-                        .conflicts()
-                        .get(intent.target.to_string_lossy().as_ref())
-                        .is_some_and(|issue| {
-                            matches!(
-                                issue.reason,
-                                ConflictReason::ChangedWhilePublishing
-                                    | ConflictReason::UnresolvedPublication
-                            )
-                        })
+                self.needs_publication_recovery(intent)
+                    || (matches!(intent.action, Action::Publish(_))
+                        && self
+                            .journal
+                            .conflicts()
+                            .get(intent.target.to_string_lossy().as_ref())
+                            .is_some_and(|issue| {
+                                matches!(
+                                    issue.reason,
+                                    ConflictReason::ChangedWhilePublishing
+                                        | ConflictReason::UnresolvedPublication
+                                )
+                            }))
             });
             if poll_recovery {
                 needs_seed = true;
