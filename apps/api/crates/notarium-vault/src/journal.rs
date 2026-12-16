@@ -194,7 +194,7 @@ pub(crate) struct Journal {
     binding: VaultBinding,
     intents: BTreeMap<ContentDigest, Intent>,
     intents_by_path: BTreeMap<PathBuf, BTreeSet<ContentDigest>>,
-    intent_slots: BTreeMap<PathBuf, BTreeSet<ContentDigest>>,
+    intent_slots: BTreeSet<PathBuf>,
     retiring_paths: HashMap<PathBuf, BTreeSet<ContentDigest>>,
     intents_by_note: HashMap<NoteId, BTreeSet<ContentDigest>>,
     intents_by_identity: HashMap<ContentDigest, BTreeSet<ContentDigest>>,
@@ -253,7 +253,7 @@ impl Journal {
             binding: binding.clone(),
             intents: BTreeMap::new(),
             intents_by_path: BTreeMap::new(),
-            intent_slots: BTreeMap::new(),
+            intent_slots: BTreeSet::new(),
             retiring_paths: HashMap::new(),
             intents_by_note: HashMap::new(),
             intents_by_identity: HashMap::new(),
@@ -412,15 +412,9 @@ impl Journal {
         if let Ok(slot) = crate::publication::slot(intent) {
             let slot_key = watcher_key(&slot);
             if insert {
-                self.intent_slots
-                    .entry(slot_key)
-                    .or_default()
-                    .insert(intent.id);
-            } else if let Some(ids) = self.intent_slots.get_mut(&slot_key) {
-                ids.remove(&intent.id);
-                if ids.is_empty() {
-                    self.intent_slots.remove(&slot_key);
-                }
+                self.intent_slots.insert(slot_key);
+            } else {
+                self.intent_slots.remove(&slot_key);
             }
         }
         if let Action::Publish(action) = &intent.action
@@ -471,14 +465,7 @@ impl Journal {
     }
 
     pub fn intents_under(&self, paths: &std::collections::HashSet<PathBuf>) -> (Vec<&Intent>, u64) {
-        let mut prefixes: Vec<PathBuf> = paths.iter().map(|path| watcher_key(path)).collect();
-        prefixes.sort_unstable();
-        let mut minimal: Vec<PathBuf> = Vec::with_capacity(prefixes.len());
-        for key in prefixes {
-            if !minimal.last().is_some_and(|prior| key.starts_with(prior)) {
-                minimal.push(key);
-            }
-        }
+        let minimal = minimal_watcher_prefixes(paths);
         let mut visited = 0u64;
         let mut ids = BTreeSet::new();
         for key in minimal {
@@ -501,27 +488,17 @@ impl Journal {
         if self.intent_slots.is_empty() || paths.is_empty() {
             return (false, 0);
         }
-        let mut prefixes: Vec<PathBuf> = paths.iter().map(|path| watcher_key(path)).collect();
-        prefixes.sort_unstable();
-        let mut minimal: Vec<PathBuf> = Vec::with_capacity(prefixes.len());
-        for key in prefixes {
-            if !minimal.last().is_some_and(|prior| key.starts_with(prior)) {
-                minimal.push(key);
-            }
-        }
-        let mut visited = 0u64;
-        for key in minimal {
-            if let Some((_, bucket)) = self
+        for key in minimal_watcher_prefixes(paths) {
+            if self
                 .intent_slots
                 .range(key.clone()..)
-                .take_while(|(slot, _)| slot.starts_with(&key))
                 .next()
+                .is_some_and(|slot| slot.starts_with(&key))
             {
-                visited += bucket.len() as u64;
-                return (true, visited);
+                return (true, 1);
             }
         }
-        (false, visited)
+        (false, 0)
     }
 
     pub fn blocks_input(&self, path: &Path) -> bool {
@@ -917,6 +894,18 @@ impl Journal {
     fn write<T: Serialize>(&self, name: &str, record: &T) -> io::Result<()> {
         write_record(&self.dir, name, record, MAX_ENTRY_BYTES)
     }
+}
+
+fn minimal_watcher_prefixes(paths: &std::collections::HashSet<PathBuf>) -> Vec<PathBuf> {
+    let mut prefixes: Vec<PathBuf> = paths.iter().map(|path| watcher_key(path)).collect();
+    prefixes.sort_unstable();
+    let mut minimal: Vec<PathBuf> = Vec::with_capacity(prefixes.len());
+    for key in prefixes {
+        if !minimal.last().is_some_and(|prior| key.starts_with(prior)) {
+            minimal.push(key);
+        }
+    }
+    minimal
 }
 
 fn index<K: Eq + std::hash::Hash, I: Ord>(

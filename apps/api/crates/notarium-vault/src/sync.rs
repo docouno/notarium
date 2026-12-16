@@ -37,7 +37,7 @@ use crate::{
         read_record, write_record,
     },
     materials::{MaterialError, ReservedMaterials},
-    paths::{PathUse, file_identity, path_use, vault_path},
+    paths::{PathUse, file_identity, path_use, vault_path, watcher_key},
     watch::{Coverage, Dirty, VaultWatch},
 };
 
@@ -619,10 +619,10 @@ impl<'a> Worker<'a> {
                     Some(Control::Reconcile) => reconcile = true,
                     Some(Control::Convert(request, reply)) => {
                         let result = self.convert(*request).await;
-                        let _ = reply.send(result);
                         if self.status.borrow().phase == SyncPhase::Watching {
                             self.report(SyncPhase::Watching);
                         }
+                        let _ = reply.send(result);
                     }
                     None => return Ok(()),
                 },
@@ -717,24 +717,29 @@ impl<'a> Worker<'a> {
             .restore_native(self.inventory_incomplete && needs_seed)?;
         let restored = matches!(coverage, Coverage::Restored);
         if matches!(coverage, Coverage::Poll) && !needs_seed {
-            let poll_recovery = !self.journal.captures().is_empty()
-                || self.journal.intents().any(|intent| {
-                    matches!(intent.action, Action::Publish(_))
-                        && self
-                            .journal
-                            .conflicts()
-                            .get(intent.target.to_string_lossy().as_ref())
-                            .is_some_and(|issue| {
-                                matches!(
-                                    issue.reason,
-                                    ConflictReason::ChangedWhilePublishing
-                                        | ConflictReason::UnresolvedPublication
-                                )
-                            })
-                });
+            let poll_recovery = self.journal.intents().any(|intent| {
+                let Action::Publish(action) = &intent.action else {
+                    return false;
+                };
+                action.abandoned
+                    || self
+                        .journal
+                        .conflicts()
+                        .get(intent.target.to_string_lossy().as_ref())
+                        .is_some_and(|issue| {
+                            matches!(
+                                issue.reason,
+                                ConflictReason::ChangedWhilePublishing
+                                    | ConflictReason::UnresolvedPublication
+                            )
+                        })
+            });
             if poll_recovery {
                 needs_seed = true;
             } else {
+                // Retry retained captures without triggering a full canonical
+                // seed on every poll interval while a capture remains held.
+                self.recover_captures(None)?;
                 // A save or permission change can keep the old mtime. Poll
                 // through the same root and filters as startup, including new
                 // files and tracked destinations that may have disappeared.
@@ -762,11 +767,12 @@ impl<'a> Worker<'a> {
         // A directory notification covers its descendants. PathBuf ordering
         // groups them together, so a single lower bound finds the first.
         let mut touched = dirty.paths.iter().any(|path| {
+            let key = watcher_key(path);
             self.handoffs
                 .attempted
-                .range::<PathBuf, _>(path..)
+                .range(key.clone()..)
                 .next()
-                .is_some_and(|(target, _)| target.starts_with(path))
+                .is_some_and(|(target, _)| target.starts_with(&key))
         });
         if !touched && !self.handoffs.index.is_empty() && !dirty.paths.is_empty() {
             let (intents, examined) = self.journal.intents_under(&dirty.paths);

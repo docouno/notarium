@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
 };
 
@@ -19,7 +19,7 @@ use crate::{
         Action, ArchivedCapture, CaptureOwner, ConflictReason, ConversionName, DesiredFile,
         DiskConflict, Intent, PublishPurpose,
     },
-    paths::{digest, file_identity, file_stamp, note_path, same_file, vault_path},
+    paths::{digest, file_identity, file_stamp, note_path, same_file, vault_path, watcher_key},
     publication::{self, Placement, Removal},
 };
 
@@ -1454,6 +1454,13 @@ impl Worker<'_> {
         self.handoffs.conversion_sources.clear();
         self.handoffs.purge_paths.clear();
         let prior = std::mem::take(&mut self.handoffs.attempted);
+        let dirty_keys = changes.filter(|_| !handoffs.is_empty()).map(|dirty| {
+            dirty
+                .paths
+                .iter()
+                .map(|path| watcher_key(path))
+                .collect::<HashSet<PathBuf>>()
+        });
         let mut converted = false;
         for handoff in handoffs {
             self.check_stop()?;
@@ -1465,12 +1472,13 @@ impl Worker<'_> {
             }
             self.known.remove(&handoff.observation.path.key);
             let path = Path::new(&handoff.observation.path.relative);
+            let path_key = watcher_key(path);
             self.handoffs
                 .attempted
-                .insert(path.to_owned(), handoff.purge_seq);
+                .insert(path_key.clone(), handoff.purge_seq);
             // A blocked handoff needs new evidence, not another read of the
             // same file and CAS object on each idle poll.
-            let moved_touched = changes.is_some_and(|dirty| {
+            let moved_touched = dirty_keys.as_ref().is_some_and(|keys| {
                 self.journal
                     .intents_for_note(&handoff.old_note)
                     .any(|intent| {
@@ -1481,11 +1489,15 @@ impl Worker<'_> {
                                     if action.purpose == PublishPurpose::Note
                                         && action.desired.note == handoff.old_note
                             )
-                            && intent.target.ancestors().any(|p| dirty.paths.contains(p))
+                            && watcher_key(&intent.target)
+                                .ancestors()
+                                .any(|p| keys.contains(p))
                     })
             });
-            if prior.get(path) == Some(&handoff.purge_seq)
-                && changes.is_some_and(|dirty| !path.ancestors().any(|p| dirty.paths.contains(p)))
+            if prior.get(&path_key) == Some(&handoff.purge_seq)
+                && dirty_keys
+                    .as_ref()
+                    .is_some_and(|keys| !path_key.ancestors().any(|p| keys.contains(p)))
                 && !moved_touched
             {
                 if let Some(new_note) = &handoff.new_note {
@@ -1503,7 +1515,7 @@ impl Worker<'_> {
                         .conversion_sources
                         .insert(new_note.note.clone(), path.to_owned());
                 } else {
-                    self.handoffs.attempted.remove(path);
+                    self.handoffs.attempted.remove(&path_key);
                     converted = true;
                 }
             } else {

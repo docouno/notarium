@@ -188,6 +188,10 @@ impl Worker<'_> {
             let entries = match self.vault.list(&directory) {
                 Ok(entries) => {
                     if !self.journal.blocks_input(&directory)
+                        && !self.handoffs.conversion_sources.values().any(|target| {
+                            crate::paths::watcher_key(target)
+                                == crate::paths::watcher_key(&directory)
+                        })
                         && self
                             .journal
                             .conflicts()

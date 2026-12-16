@@ -367,6 +367,7 @@ pub fn park_private_capture(
             }
         }
         if !exact {
+            source.symlink_metadata(from)?;
             return Err(conflict(
                 "the requested vault path aliases another filename",
             ));
