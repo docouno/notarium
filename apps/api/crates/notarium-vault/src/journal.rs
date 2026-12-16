@@ -385,6 +385,7 @@ impl Journal {
                 continue;
             }
             let dir = space.open_dir_nofollow(name)?;
+            clear_unfinished_writes(&dir)?;
             for (_, capture) in read_records::<ArchivedCapture>(&dir, "capture", MAX_ENTRY_BYTES)? {
                 prior.record_owner(&capture.owner);
                 let owner = match capture.owner {
@@ -1237,6 +1238,19 @@ mod tests {
         journal.dir.write(".unknown.tmp", b"unrelated").unwrap();
         drop(journal);
         let reopened = Journal::open(&private, &binding).unwrap();
+        assert!(!reopened.dir.exists(temporary));
+        assert_eq!(reopened.dir.read(".unknown.tmp").unwrap(), b"unrelated");
+
+        let temporary = format!(".vault-{}.tmp", random_digest().unwrap().to_hex());
+        reopened.dir.write(&temporary, b"prior ciphertext").unwrap();
+        let rebound = VaultBinding {
+            generation: random_digest().unwrap(),
+            ..binding
+        };
+        Journal::open(&private, &rebound)
+            .unwrap()
+            .prior_displacements(&private)
+            .unwrap();
         assert!(!reopened.dir.exists(temporary));
         assert_eq!(reopened.dir.read(".unknown.tmp").unwrap(), b"unrelated");
     }

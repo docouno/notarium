@@ -62,7 +62,7 @@ impl RecoveryRoot {
         let recovery = self
             .open(true)?
             .expect("create opens the recovery directory");
-        platform::require_same_mount(source, &recovery).map_err(|error| {
+        require_capture_rename(source, &recovery).map_err(|error| {
             if error.kind() == io::ErrorKind::InvalidInput {
                 io::Error::new(
                     io::ErrorKind::Unsupported,
@@ -109,6 +109,21 @@ impl RecoveryRoot {
         sync_dir(recovery)?;
         moved
     }
+}
+
+fn require_capture_rename(source: &Dir, recovery: &Dir) -> io::Result<()> {
+    platform::require_same_mount(source, recovery)?;
+    // Btrfs subvolumes share a mount ID but reject renames across their
+    // distinct device IDs. The target parent must be able to park a capture.
+    if platform::directory_identity(source)?.volume
+        != platform::directory_identity(recovery)?.volume
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "capture crosses filesystem devices",
+        ));
+    }
+    Ok(())
 }
 
 enum Parked {
@@ -352,7 +367,7 @@ impl VaultDir {
             }
             result => result?.expect("create opens the recovery directory"),
         };
-        match platform::require_same_mount(&parent, &recovery) {
+        match require_capture_rename(&parent, &recovery) {
             Err(error) if error.kind() == io::ErrorKind::InvalidInput => {
                 return Ok(Parked::Shared(shared));
             }

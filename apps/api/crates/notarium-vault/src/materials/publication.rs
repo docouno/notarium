@@ -156,6 +156,15 @@ impl Record {
             .is_some_and(|issue| issue.kind == ReservedConflictKind::ExternalChange)
     }
 
+    fn can_replace_missing(&self) -> bool {
+        self.conflict.as_ref().is_none_or(|issue| {
+            matches!(
+                issue.kind,
+                ReservedConflictKind::ExternalChange | ReservedConflictKind::PublicationUncertain
+            )
+        })
+    }
+
     fn flag(&mut self, kind: ReservedConflictKind) {
         self.conflict = Some(ReservedConflict {
             path: self.target.path().to_owned(),
@@ -622,9 +631,12 @@ impl ReservedMaterials {
                         abilities.insert(id.clone());
                     }
                 }
-                // Only the update can tell a free name from a blocked
-                // spelling. Keep the durable conflict until it has done so.
-                continue;
+                // Only the update can arbitrate an interrupted publication.
+                // Ordinary drift can also resolve at a former name while the
+                // new destination remains blocked.
+                if !record.external_change() || record.current.is_none() {
+                    continue;
+                }
             }
             if record.pending.is_none() {
                 let expected = record.current.as_ref().map(|item| &item.stamp);
@@ -635,7 +647,10 @@ impl ReservedMaterials {
                         continue;
                     }
                 };
-                if !matched {
+                if matched && record.external_change() {
+                    record.conflict = None;
+                    self.save(record)?;
+                } else if !matched {
                     record.flag(ReservedConflictKind::ExternalChange);
                     self.save(record)?;
                 }
@@ -675,7 +690,7 @@ impl ReservedMaterials {
         let path = target.path().to_owned();
         let missing = vault.entry_kind(&path)?.is_none();
         if missing
-            && (record.conflict.is_none() || record.external_change())
+            && record.can_replace_missing()
             && let (Some(current), Some((desired, _))) = (&record.current, &desired)
             && &current.version != desired
         {
@@ -1708,6 +1723,44 @@ mod tests {
         let mut state = ReservedMaterials::open(roots.private_dir(), &binding).unwrap();
         state.recover(vault).unwrap();
         assert!(vault.read(path, 100).unwrap().is_none());
+    }
+
+    #[test]
+    fn first_update_after_interrupted_replacement_publishes_the_new_revision() {
+        let (_directory, roots, binding) = fixture();
+        let vault = roots.vault().unwrap();
+        let mut state = ReservedMaterials::open(roots.private_dir(), &binding).unwrap();
+        let note = NoteId::from_bytes([1; 16]);
+        let path = PathBuf::from(".abilities/repair.md");
+        let target = Target::Ability(note.clone(), path.clone());
+        let first = Version::Ability(RevisionId::from_bytes([2; 16]));
+        let next = Version::Ability(RevisionId::from_bytes([3; 16]));
+        state
+            .update(vault, target.clone(), Some((first, b"first".to_vec())))
+            .unwrap();
+        let slot = VaultDir::operation_slot(&path, &random_digest().unwrap().to_hex()).unwrap();
+        let stamp = vault.stage(&path, &slot, b"next").unwrap();
+        let mut record = state.record(&target);
+        record.pending = Some(Pending::Ready {
+            slot: slot.clone(),
+            next: Some(Published {
+                version: next.clone(),
+                stamp,
+            }),
+        });
+        state.save(record).unwrap();
+        drop(state);
+        let root = vault.path_for_watcher();
+        fs::rename(root.join(&path), root.join("moved-skill.md")).unwrap();
+
+        let mut state = ReservedMaterials::open(roots.private_dir(), &binding).unwrap();
+        state.recover(vault).unwrap();
+        state
+            .update(vault, target, Some((next, b"next".to_vec())))
+            .unwrap();
+        assert_eq!(fs::read(root.join(path)).unwrap(), b"next");
+        assert_eq!(fs::read(root.join(slot)).unwrap(), b"next");
+        assert_eq!(fs::read(root.join("moved-skill.md")).unwrap(), b"first");
     }
 
     #[cfg(target_os = "linux")]

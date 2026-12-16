@@ -352,6 +352,12 @@ fn native_watch(inbox: &Arc<Inbox>) -> notify::Result<RecommendedWatcher> {
 
 fn can_poll(error: &notify::Error, root: &Path) -> bool {
     matches!(error.kind, notify::ErrorKind::MaxFilesWatch)
+        // inotify can lose a child between watch registration and its metadata
+        // lookup, returning ENOENT without attaching a path.
+        || (error.paths.is_empty()
+            && matches!(&error.kind, notify::ErrorKind::Io(cause)
+                if cause.kind() == std::io::ErrorKind::NotFound)
+            && root.read_dir().is_ok())
         || (matches!(error.kind, notify::ErrorKind::PathNotFound)
             || matches!(&error.kind, notify::ErrorKind::Io(error) if path_error(error)))
             && !error.paths.is_empty()
@@ -551,6 +557,18 @@ mod tests {
         ));
         assert!(!can_poll(&denied().add_path("/vault".into()), &inbox.root));
         assert!(!can_poll(&denied(), &inbox.root));
+    }
+
+    #[test]
+    fn pathless_enoent_falls_back_only_with_a_readable_root() {
+        let root = tempfile::tempdir().unwrap();
+        let gone = || notify::Error::io(std::io::ErrorKind::NotFound.into());
+        assert!(can_poll(&gone(), root.path()));
+        assert!(!can_poll(&gone(), &root.path().join("missing")));
+        assert!(!can_poll(
+            &gone().add_path(root.path().to_owned()),
+            root.path()
+        ));
     }
 
     #[test]

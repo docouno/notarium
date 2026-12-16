@@ -305,6 +305,10 @@ impl Worker<'_> {
     ) -> Result<HashSet<PathBuf>, VaultError> {
         let mut candidates = HashSet::new();
         let mut abilities = std::collections::BTreeSet::new();
+        let mut scanned = HashSet::new();
+        let mut prior = HashSet::new();
+        let mut paths: Vec<_> = paths.into_iter().collect();
+        paths.sort_unstable();
         for path in paths {
             self.check_stop()?;
             match watcher_use(&path) {
@@ -329,34 +333,43 @@ impl Worker<'_> {
                         abilities.extend(retry);
                     }
                     // A Markdown name is still allowed to be a directory.
-                    match self.note_entry(&path) {
+                    let entry = self.note_entry(&path);
+                    let scan_prior = match &entry {
                         Ok(kind @ (Some(EntryKind::Directory | EntryKind::File) | None)) => {
-                            // A checkout can recreate the source folder before
-                            // the watcher drains. Include its former children
-                            // even if the replacement is a regular file.
-                            self.include_prior_conflicts(&mut candidates, &path);
-                            if let Ok(prefix) = vault_path(&path)
-                                && (kind != Some(EntryKind::File)
-                                    || !self.known.contains_key(&prefix.key))
-                            {
-                                self.add_previous_paths(&mut candidates, Some(&prefix.key))
-                                    .await?;
-                            }
-                            if kind == Some(EntryKind::Directory) {
+                            let known_file = *kind == Some(EntryKind::File)
+                                && vault_path(&path)
+                                    .is_ok_and(|prefix| self.known.contains_key(&prefix.key));
+                            !known_file
+                        }
+                        Err(error) => path_error(error),
+                        _ => false,
+                    };
+                    if scan_prior && !covered_by(&path, &prior) {
+                        self.include_prior_conflicts(&mut candidates, &path);
+                        if let Ok(prefix) = vault_path(&path) {
+                            self.add_previous_paths(&mut candidates, Some(&prefix.key))
+                                .await?;
+                            prior.insert(path.clone());
+                        }
+                    }
+                    match entry {
+                        Ok(Some(EntryKind::Directory)) => {
+                            if !covered_by(&path, &scanned) {
                                 #[cfg(target_os = "linux")]
                                 self.watcher.cover_subtree(&path);
                                 candidates.extend(self.inventory(&path)?);
-                                if is_note(&path)
-                                    && let Ok(key) = vault_path(&path)
-                                    && self
-                                        .observation_at(&key)
-                                        .await?
-                                        .is_some_and(|old| old.path.relative == key.relative)
-                                {
-                                    candidates.insert(path);
-                                }
-                                continue;
+                                scanned.insert(path.clone());
                             }
+                            if is_note(&path)
+                                && let Ok(key) = vault_path(&path)
+                                && self
+                                    .observation_at(&key)
+                                    .await?
+                                    .is_some_and(|old| old.path.relative == key.relative)
+                            {
+                                candidates.insert(path);
+                            }
+                            continue;
                         }
                         Ok(_) => {}
                         Err(error) if path_error(&error) => {
@@ -583,10 +596,27 @@ impl Worker<'_> {
 
     pub(super) async fn reconcile_disk(
         &mut self,
-        paths: HashSet<PathBuf>,
+        mut paths: HashSet<PathBuf>,
         renames: Vec<(PathBuf, PathBuf)>,
         allow_delete: bool,
     ) -> Result<(), VaultError> {
+        if !renames.is_empty() {
+            // Project the known source paths through the event history. An
+            // inaccessible destination may have contributed no inventory.
+            let mut forward = RenameIndex::new();
+            for (index, (from, to)) in renames.iter().rev().enumerate() {
+                forward
+                    .entry(from.clone())
+                    .or_default()
+                    .push((index, to.clone()));
+            }
+            let targets: Vec<_> = paths
+                .iter()
+                .filter_map(|path| paired_source(path, &forward))
+                .filter(|target| self.importable_note(target))
+                .collect();
+            paths.extend(targets);
+        }
         if paths.is_empty() {
             return Ok(());
         }
@@ -595,7 +625,6 @@ impl Worker<'_> {
             .moves_at(&paths)
             .map(|record| (record.note.clone(), record.target.clone()))
             .collect();
-        let mut paths = paths;
         paths.extend(matches.iter().map(|(_, target)| target.clone()));
         let result = self.admit_paths(paths, renames, allow_delete).await;
         if result.is_ok() && !self.inventory_incomplete {
@@ -1646,6 +1675,17 @@ impl Worker<'_> {
                 if let (Some(current), Some(file)) = (current, observed)
                     && file.stamp == edit.stamp
                 {
+                    if current.carrier_digest == edit.observed_digest {
+                        return self
+                            .stamp_edit(
+                                &edit.relative,
+                                edit.old,
+                                &edit.stamp,
+                                current.note.revision,
+                                edit.observed_digest,
+                            )
+                            .await;
+                    }
                     let source = markdown(&file)?;
                     return self
                         .diverged(&edit.relative, &edit.old, &edit.stamp, source, &current)
@@ -1954,6 +1994,12 @@ impl Worker<'_> {
 }
 
 type RenameIndex = HashMap<PathBuf, Vec<(usize, PathBuf)>>;
+
+fn covered_by(path: &Path, prefixes: &HashSet<PathBuf>) -> bool {
+    path.ancestors()
+        .skip(1)
+        .any(|parent| prefixes.contains(parent))
+}
 
 enum FileClassification {
     Observed(ObservedFile),

@@ -2647,3 +2647,111 @@ async fn offline_move_waits_for_an_unreadable_source_directory() {
     worker.shutdown().await.unwrap();
     fixture.runtime.shutdown().await.unwrap();
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn checkout_keeps_headerless_move_into_an_unreadable_subtree_across_restart() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for move_directory in [false, true] {
+        let fixture = Fixture::open().await;
+        let source = fixture.root.join("source");
+        let destination = fixture.root.join("target");
+        let git = fixture.root.join(".git");
+        fs::create_dir(&git).unwrap();
+        fs::create_dir(&source).unwrap();
+        if !move_directory {
+            fs::create_dir(&destination).unwrap();
+        }
+        let from = source.join("note.md");
+        let to = destination.join("note.md");
+        fs::write(&from, "# Before\n").unwrap();
+        let worker = fixture.start().await;
+        let mut status = worker.status();
+        let before = ready(&mut status, |_| disk_id(&from).is_some()).await;
+        let id = disk_id(&from).unwrap();
+        let lock = git.join("index.lock");
+        fs::write(&lock, "").unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(8),
+            status.wait_for(|state| state.phase == SyncPhase::WaitingForGit),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        if move_directory {
+            fs::rename(source, &destination).unwrap();
+        } else {
+            fs::rename(from, &to).unwrap();
+        }
+        fs::write(&to, "# After\n").unwrap();
+        fs::set_permissions(&destination, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read_dir(&destination).is_ok() {
+            fs::set_permissions(&destination, fs::Permissions::from_mode(0o700)).unwrap();
+            worker.shutdown().await.unwrap();
+            fixture.runtime.shutdown().await.unwrap();
+            return;
+        }
+        fs::remove_file(lock).unwrap();
+        let held = ready(&mut status, |state| {
+            conflict_at(state, "target/note.md", ConflictReason::UnsafePath)
+        })
+        .await;
+        assert_eq!(held.cursor, before.cursor);
+        worker.shutdown().await.unwrap();
+
+        fs::set_permissions(&destination, fs::Permissions::from_mode(0o700)).unwrap();
+        let worker = fixture.start().await;
+        ready(&mut worker.status(), |_| disk_id(&to).is_some()).await;
+        assert_eq!(disk_id(&to), Some(id.clone()));
+        assert_binding(&fixture, &id, "target/note.md").await;
+        assert!(fs::read_to_string(to).unwrap().ends_with("# After\n"));
+        worker.shutdown().await.unwrap();
+        fixture.runtime.shutdown().await.unwrap();
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_dirty_window_coalesces_recursive_directory_work() {
+    use std::os::unix::fs::PermissionsExt;
+
+    const DEPTH: u64 = 12;
+    let fixture = Fixture::open().await;
+    let git = fixture.root.join(".git");
+    fs::create_dir(&git).unwrap();
+    let dirs: Vec<_> = (1..=DEPTH)
+        .map(|depth| fixture.root.join("d/".repeat(depth as usize)))
+        .collect();
+    let dir = dirs.last().unwrap();
+    fs::create_dir_all(dir).unwrap();
+    let file = dir.join("note.md");
+    fs::write(&file, "# Before\n").unwrap();
+    let worker = fixture.start().await;
+    let mut status = worker.status();
+    ready(&mut status, |_| disk_id(&file).is_some()).await;
+    wait_for_quiet(&mut status).await;
+    let before = status.borrow().clone();
+    let lock = git.join("index.lock");
+    fs::write(&lock, "").unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(8),
+        status.wait_for(|state| state.phase == SyncPhase::WaitingForGit),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    for directory in &dirs {
+        fs::set_permissions(directory, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let original = fs::read_to_string(&file).unwrap();
+    fs::write(&file, original.replace("# Before", "# After")).unwrap();
+    fs::remove_file(lock).unwrap();
+    let after = ready(&mut status, |state| state.cursor > before.cursor).await;
+    assert_eq!(
+        after.work.enumerated_directories - before.work.enumerated_directories,
+        DEPTH
+    );
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
