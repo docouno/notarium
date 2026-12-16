@@ -679,9 +679,7 @@ impl<'a> Worker<'a> {
                     })
             }
         }) || self.journal.captures().values().any(|capture| {
-            let slot_in_vault = capture.unlocated
-                || capture.retained_at == self.vault.path_for_watcher().join(&capture.slot);
-            (slot_in_vault && touched(&capture.slot))
+            ((capture.unlocated || !capture.parked) && touched(&capture.slot))
                 || (self.inventory_incomplete && touched(&capture.target))
         })
     }
@@ -817,13 +815,26 @@ impl<'a> Worker<'a> {
         dirty.rescan = false;
         self.recover_captures(None)?;
         self.recover_preparations().await?;
-        let mut handoffs =
+        let handoffs =
             HandoffTracker::load(&self.store, &self.config.context, &self.binding).await?;
         self.recover_publications(&handoffs).await?;
         self.clear_missing_copies(None)?;
         self.reserved.recover(self.vault)?;
         self.apply_handoffs(&handoffs, None).await?;
-        handoffs = HandoffTracker::load(&self.store, &self.config.context, &self.binding).await?;
+        let refreshed =
+            HandoffTracker::load(&self.store, &self.config.context, &self.binding).await?;
+        // A concurrent purge or conversion can mutate or add a handoff row in
+        // place while recovery runs. Restart the cut on the fresh snapshot.
+        if refreshed.iter().any(|next| {
+            !handoffs.iter().any(|prior| {
+                prior.old_note == next.old_note
+                    && prior.new_note == next.new_note
+                    && prior.purge_seq == next.purge_seq
+            })
+        }) {
+            return Ok(false);
+        }
+        let handoffs = refreshed;
         self.handoffs.index = disk::index_handoffs(&handoffs);
         let mut paths = self.inventory(Path::new(""))?;
         self.add_previous_paths(&mut paths, None).await?;

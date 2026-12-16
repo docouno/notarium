@@ -28,7 +28,7 @@ pub(super) async fn capture_withdrawal(
     let intent = serde_json::json!({
         "scope": binding.scope, "generation": binding.generation, "id": id, "target": target,
         "disposing": false,
-        "action": { "Withdraw": { "expected": original.stamp, "note": disk_id(&fixture.root.join(target)).unwrap() } },
+        "action": { "Withdraw": { "expected": original.stamp, "owner": { "Note": disk_id(&fixture.root.join(target)).unwrap() } } },
     });
     fs::write(&record, serde_json::to_vec(&intent).unwrap()).unwrap();
     assert!(matches!(
@@ -1717,7 +1717,8 @@ async fn replay_confirmed_publication(kind: Install) {
             }});
             fs::write(&parent, record(publish, target, action)).unwrap();
         }
-        let action = serde_json::json!({"Withdraw": {"expected": original, "note": note}});
+        let action =
+            serde_json::json!({"Withdraw": {"expected": original, "owner": {"Note": note}}});
         if edited {
             // A user saved the destination after the SQL stamp committed
             // but before publication cleanup began.
@@ -2252,7 +2253,7 @@ async fn unresolved_withdrawal_at_renamed_path_holds_purge_handoff() {
         "id": operation,
         "target": after,
         "disposing": false,
-        "action": { "Withdraw": { "expected": after_stamp, "note": old } },
+        "action": { "Withdraw": { "expected": after_stamp, "owner": { "Note": old } } },
     });
     fs::write(&record, serde_json::to_vec(&withdraw).unwrap()).unwrap();
     // Modify after.md so its withdrawal reports ChangedWhilePublishing and stays unresolved.
@@ -3153,6 +3154,323 @@ async fn release_changed_source_with_partial_stage_does_not_deadlock_renamed_tar
         "{settled:?}"
     );
     assert!(!record.exists());
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn worker_cleanup_retries_retain_private_capture_across_source_barrier_failures() {
+    use std::os::unix::fs::PermissionsExt;
+
+    use notarium_vault::filesystem::VaultDir;
+
+    if rustix::process::geteuid().as_raw() == 0 {
+        return;
+    }
+
+    let fixture = Fixture::open().await;
+    let drafts = fixture.root.join("Drafts");
+    fs::create_dir(&drafts).unwrap();
+    let target = Path::new("Drafts/barrier.md");
+    let file = fixture.root.join(target);
+    fs::write(&file, "# Barrier plaintext\n").unwrap();
+
+    let worker = fixture.start().await;
+    ready(&mut worker.status(), |_| disk_id(&file).is_some()).await;
+    let note = disk_id(&file).unwrap();
+    worker.shutdown().await.unwrap();
+
+    let ctx = context(&fixture.scope);
+    let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
+    let vault = fixture.roots.vault().unwrap();
+    let expected = vault.read(target, 8192).unwrap().unwrap().stamp;
+
+    // Purge offline and stage a captured withdrawal slot in Drafts/.
+    fixture
+        .store
+        .delete_note(
+            ctx.clone(),
+            Mutation {
+                identity: identity(&fixture.scope, 240),
+                preconditions: Preconditions::default(),
+                input: DeleteNote {
+                    note: note.clone(),
+                    disposition: DeleteDisposition::Purge,
+                },
+            },
+        )
+        .await
+        .unwrap();
+
+    let operation = ContentDigest::from_bytes([0x99; 32]);
+    let slot = VaultDir::operation_slot(target, &operation.to_hex()).unwrap();
+    let slot_path = fixture.root.join(&slot);
+    fs::rename(&file, &slot_path).unwrap();
+
+    let journal_dir = fixture
+        .roots
+        .data_root()
+        .root()
+        .join(format!("vault-notes-{}", binding.scope.space_id))
+        .join(binding.generation.to_hex());
+    fs::create_dir_all(&journal_dir).unwrap();
+    let parked = fixture
+        .roots
+        .data_root()
+        .root()
+        .join("vault-recovery")
+        .join(slot.file_name().unwrap());
+    let capture_record = journal_dir.join(format!("{}.capture", operation.to_hex()));
+    let initial_capture = serde_json::json!({
+        "operation": operation,
+        "target": target,
+        "slot": slot,
+        "expected": expected,
+        "retained_at": slot_path,
+        "unlocated": false,
+        "parked": false,
+        "disposing": false,
+        "owner": { "Note": note },
+    });
+    fs::write(
+        &capture_record,
+        serde_json::to_vec(&initial_capture).unwrap(),
+    )
+    .unwrap();
+
+    // Set Drafts to 0o300 so park_private_capture succeeds but sync_dir(&Drafts)
+    // fails with EACCES. Subsequent worker retries across 0o300/0o200/0o000
+    // must keep parked=false, retain the private capture, and hold the purge handoff.
+    fs::set_permissions(&drafts, fs::Permissions::from_mode(0o300)).unwrap();
+    let worker = fixture.start().await;
+    let mut status = worker.status();
+    let mut dirs = ready(&mut status, |_| parked.exists())
+        .await
+        .work
+        .enumerated_directories;
+    assert!(
+        parked.exists(),
+        "capture must be relocated to vault-recovery"
+    );
+
+    for mode in [0o300, 0o200, 0o000] {
+        fs::set_permissions(&drafts, fs::Permissions::from_mode(mode)).unwrap();
+        worker.reconcile().await.unwrap();
+        dirs = ready(&mut status, |state| {
+            state.work.enumerated_directories > dirs
+        })
+        .await
+        .work
+        .enumerated_directories;
+        assert!(
+            parked.exists(),
+            "worker retry under source mode {mode:#o} must not unlink unverified capture"
+        );
+        assert!(
+            capture_record.exists(),
+            "capture record must survive retry under source mode {mode:#o}"
+        );
+        let json: serde_json::Value =
+            serde_json::from_slice(&fs::read(&capture_record).unwrap()).unwrap();
+        assert_eq!(
+            json["parked"],
+            serde_json::json!(false),
+            "source barrier is still unverified under mode {mode:#o}: {json}"
+        );
+        assert_eq!(
+            fixture
+                .store
+                .vault_handoffs_page(&ctx, &binding, None, 256)
+                .await
+                .unwrap()
+                .len(),
+            1,
+            "purge handoff must stay open while source barrier is unverified under mode {mode:#o}"
+        );
+    }
+
+    // Restoring 0o700 lets the source sync_dir barrier succeed, unlinking the
+    // private capture and retiring the purge handoff cleanly.
+    fs::set_permissions(&drafts, fs::Permissions::from_mode(0o700)).unwrap();
+    worker.reconcile().await.unwrap();
+    let cleared = tokio::time::timeout(
+        Duration::from_secs(10),
+        ready(&mut status, |state| {
+            state.work.enumerated_directories > dirs
+                && state.conflicts.is_empty()
+                && !parked.exists()
+                && !capture_record.exists()
+        }),
+    )
+    .await
+    .expect("restoring source permissions must allow barrier verification and cleanup");
+    assert!(cleared.conflicts.is_empty(), "{cleared:?}");
+    // Because Drafts started inaccessible, the watcher entered polling fallback
+    // and restores native coverage on its next retry interval before retiring
+    // the purge handoff.
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            if fixture
+                .store
+                .vault_handoffs_page(&ctx, &binding, None, 256)
+                .await
+                .unwrap()
+                .is_empty()
+            {
+                break;
+            }
+            status.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("purge handoff must retire once native coverage restores after 0o700");
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn chained_conversion_unapplied_note_intent_keeps_cleanup_pending_for_rpc_replay() {
+    use notarium_vault::filesystem::VaultDir;
+
+    const ARMOR: &str = include_str!("../../../notarium-syntax/tests/fixtures/age-v1.asc");
+    let fixture = Fixture::open().await;
+    let note_a = fixture.create("chain-note", 241).await;
+    let worker = fixture.start().await;
+    let target = Path::new("chain-note.md");
+    let file = fixture.root.join(target);
+    ready(&mut worker.status(), |_| {
+        disk_id(&file) == Some(note_a.clone())
+    })
+    .await;
+    worker.shutdown().await.unwrap();
+
+    let ctx = context(&fixture.scope);
+    let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
+    let vault = fixture.roots.vault().unwrap();
+    let s0 = vault.read(target, 8192).unwrap().unwrap();
+    let base_a = fixture
+        .store
+        .read_vault_note(&ctx, &note_a)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Stage an unapplied PublishPurpose::Note intent for A and hold its stage
+    // file open writable so recovery retains the plaintext stage.
+    let op_note = ContentDigest::from_bytes([0x77; 32]);
+    let slot_note = VaultDir::operation_slot(target, &op_note.to_hex()).unwrap();
+    let staged_body =
+        carrier::materialize("# Unapplied A stage\n", DocClass::UserDoc, &note_a).unwrap();
+    let staged = vault
+        .stage(target, &slot_note, staged_body.as_bytes())
+        .unwrap();
+    let slot_note_path = fixture.root.join(&slot_note);
+    let held_stage = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&slot_note_path)
+        .unwrap();
+
+    let journal_dir = fixture
+        .roots
+        .data_root()
+        .root()
+        .join(format!("vault-notes-{}", binding.scope.space_id))
+        .join(binding.generation.to_hex());
+    fs::create_dir_all(&journal_dir).unwrap();
+    let i_note = serde_json::json!({
+        "scope": binding.scope,
+        "generation": binding.generation,
+        "id": op_note,
+        "target": target,
+        "disposing": false,
+        "action": { "Publish": {
+            "desired": { "note": note_a, "revision": base_a.note.revision,
+                "carrier_digest": base_a.carrier_digest, "disk_digest": staged.digest },
+            "purpose": "Note", "expected": s0.stamp, "staged": staged,
+            "retire": null, "abandoned": false,
+        }}
+    });
+    fs::write(
+        journal_dir.join(format!("{}.intent", op_note.to_hex())),
+        serde_json::to_vec(&i_note).unwrap(),
+    )
+    .unwrap();
+
+    // Offline chained conversions A -> B -> C.
+    let note_b = NoteId::from_bytes([242; 16]);
+    let cipher_b = format!("---\nclass: encrypted-note\ntitle: b\n---\n```age\n{ARMOR}```\n");
+    let mint_b = fixture
+        .store
+        .mint_and_purge(
+            ctx.clone(),
+            Mutation {
+                identity: identity(&fixture.scope, 242),
+                preconditions: Preconditions {
+                    revision: Some(base_a.note.revision.clone()),
+                    ..Default::default()
+                },
+                input: MintAndPurge {
+                    old_note: note_a.clone(),
+                    expected_revision: base_a.note.revision,
+                    new_note: note_b.clone(),
+                    new_slug: None,
+                    encrypted_carrier: cipher_b,
+                },
+            },
+        )
+        .await
+        .unwrap();
+
+    let note_c = NoteId::from_bytes([243; 16]);
+    let cipher_c = format!("---\nclass: encrypted-note\ntitle: c\n---\n```age\n{ARMOR}```\n");
+    let mint_c_mutation = Mutation {
+        identity: identity(&fixture.scope, 243),
+        preconditions: Preconditions {
+            revision: Some(mint_b.value.new_note.revision.clone()),
+            ..Default::default()
+        },
+        input: MintAndPurge {
+            old_note: note_b,
+            expected_revision: mint_b.value.new_note.revision,
+            new_note: note_c.clone(),
+            new_slug: None,
+            encrypted_carrier: cipher_c,
+        },
+    };
+    fixture
+        .store
+        .mint_and_purge(ctx.clone(), mint_c_mutation.clone())
+        .await
+        .unwrap();
+
+    let worker = fixture.start().await;
+    let state = ready(&mut worker.status(), |state| {
+        disk_id(&file) == Some(note_c.clone()) && !state.conflicts.is_empty()
+    })
+    .await;
+    assert!(
+        state
+            .conflicts
+            .iter()
+            .any(|issue| issue.reason == ConflictReason::CaptureUnverified),
+        "{state:?}"
+    );
+
+    // Public RPC replay B -> C must report CleanupPending while A's stage is held.
+    let pending = worker
+        .mint_and_purge(mint_c_mutation.clone())
+        .await
+        .unwrap();
+    assert_eq!(pending.publication, ConversionPublication::CleanupPending);
+
+    drop(held_stage);
+    let complete = worker.mint_and_purge(mint_c_mutation).await.unwrap();
+    assert_eq!(complete.publication, ConversionPublication::Complete);
+    let cleared = ready(&mut worker.status(), |state| state.conflicts.is_empty()).await;
+    assert!(cleared.conflicts.is_empty(), "{cleared:?}");
     worker.shutdown().await.unwrap();
     fixture.runtime.shutdown().await.unwrap();
 }

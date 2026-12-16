@@ -701,6 +701,7 @@ async fn restart_keeps_an_unlocated_shared_capture_and_continues_importing() {
             "expected": stamp,
             "retained_at": fixture.root.join(&slot),
             "unlocated": false,
+            "parked": false,
             "disposing": false,
             "owner": { "Note": NoteId::from_bytes([31; 16]) },
         }),
@@ -3040,7 +3041,7 @@ async fn an_unresolved_withdrawal_keeps_its_purge_handoff() {
             "id": operation,
             "target": target,
             "disposing": false,
-            "action": { "Withdraw": { "expected": expected, "note": old } },
+            "action": { "Withdraw": { "expected": expected, "owner": { "Note": old } } },
         }),
     )
     .unwrap();

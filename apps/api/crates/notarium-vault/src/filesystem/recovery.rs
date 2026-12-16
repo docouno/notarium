@@ -24,6 +24,8 @@ pub(crate) enum CaptureCleanup {
     /// an editor holds the inode open.
     Retained {
         path: PathBuf,
+        /// The capture reached the private cleanup path.
+        parked: bool,
     },
 }
 
@@ -197,7 +199,10 @@ impl VaultDir {
     ) -> io::Result<CaptureCleanup> {
         match self.park(slot, already_parked, before_park)? {
             Parked::Absent => Ok(CaptureCleanup::Absent),
-            Parked::Shared(path) => Ok(CaptureCleanup::Retained { path }),
+            Parked::Shared(path) => Ok(CaptureCleanup::Retained {
+                path,
+                parked: false,
+            }),
             Parked::Private { dir, path } => {
                 let name = path.file_name().expect("recovery captures have a name");
                 let removed = match present(dir.symlink_metadata(name)) {
@@ -213,7 +218,7 @@ impl VaultDir {
                     Ok(Some(_)) => false,
                     #[cfg(windows)]
                     Err(error) if platform::is_delete_pending_name_error(&error) => {
-                        return Ok(CaptureCleanup::Retained { path });
+                        return Ok(CaptureCleanup::Retained { path, parked: true });
                     }
                     Err(error) => return Err(error),
                 };
@@ -221,7 +226,7 @@ impl VaultDir {
                     return Ok(CaptureCleanup::Removed);
                 }
                 match present(dir.symlink_metadata(name)) {
-                    Ok(Some(_)) => Ok(CaptureCleanup::Retained { path }),
+                    Ok(Some(_)) => Ok(CaptureCleanup::Retained { path, parked: true }),
                     Ok(None) => {
                         // A pending disposal can settle once the missing name is durable.
                         sync_dir(&dir)?;
@@ -229,7 +234,7 @@ impl VaultDir {
                     }
                     #[cfg(windows)]
                     Err(error) if platform::is_delete_pending_name_error(&error) => {
-                        Ok(CaptureCleanup::Retained { path })
+                        Ok(CaptureCleanup::Retained { path, parked: true })
                     }
                     Err(error) => Err(error),
                 }
@@ -253,20 +258,24 @@ impl VaultDir {
         }
     }
 
-    fn sync_capture_source(&self, source_path: &Path, name: &OsStr) -> io::Result<Option<bool>> {
-        match self.open_dir_exact(source_path) {
-            Ok(Some(parent)) => {
-                let occupied = present(parent.symlink_metadata(name))?.is_some();
+    fn sync_capture_source(&self, source_path: &Path, name: &OsStr) -> io::Result<bool> {
+        let result = match self.open_dir_exact(source_path) {
+            Ok(Some(parent)) => present(parent.symlink_metadata(name)).and_then(|entry| {
+                let occupied = entry.is_some();
                 if !occupied {
                     sync_dir(&parent)?;
                 }
-                Ok(Some(occupied))
-            }
-            Ok(None) => Ok(None),
+                Ok(occupied)
+            }),
+            Ok(None) => Ok(false),
             Err(error) if path_error(&error) && error.kind() != io::ErrorKind::PermissionDenied => {
-                Ok(None)
+                Ok(false)
             }
             Err(error) => Err(error),
+        };
+        match result {
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => Ok(true),
+            result => result,
         }
     }
 
@@ -295,13 +304,9 @@ impl VaultDir {
             // parent. Inspect a shared slot only through that exact directory.
             // If the source directory barrier cannot be verified due to
             // permissions, retain the private copy instead of unlinking it.
-            let shared = match self.sync_capture_source(source_path, name) {
-                Ok(shared) => shared,
-                Err(error) if error.kind() == io::ErrorKind::PermissionDenied => Some(true),
-                Err(error) => return Err(error),
-            };
+            let source_busy = self.sync_capture_source(source_path, name)?;
             sync_dir(recovery)?;
-            if shared == Some(true) {
+            if source_busy {
                 // Both names survived, the source barrier could not be verified,
                 // or an editor repopulated the shared slot after parking. Do not
                 // consume either independent entry.

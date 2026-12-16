@@ -564,7 +564,10 @@ fn cleanup_retry_propagates_the_source_directory_sync_failure() {
             "lookup with source mode {mode:#o}"
         );
         assert!(
-            matches!(retry.unwrap(), CaptureCleanup::Retained { path } if path == parked),
+            matches!(
+                retry.unwrap(),
+                CaptureCleanup::Retained { path, parked: false } if path == parked
+            ),
             "cleanup with source mode {mode:#o} must retain the private capture without unlinking"
         );
         assert_eq!(retained.unwrap(), b"captured", "source mode {mode:#o}");
@@ -593,7 +596,7 @@ fn cleanup_rechecks_the_private_slot_after_the_disposal_callback() {
             fs::write(&parked, b"replacement")
         })
         .unwrap();
-    assert!(matches!(result, CaptureCleanup::Retained { path } if path == parked));
+    assert!(matches!(result, CaptureCleanup::Retained { path, parked: true } if path == parked));
     assert_eq!(fs::read(parked).unwrap(), b"replacement");
     assert_eq!(fs::read(saved).unwrap(), b"captured");
 }
@@ -733,6 +736,27 @@ fn conversion_has_no_plaintext_copy_and_checks_atomic_support() {
     assert_eq!(vault.list(Path::new("")).unwrap().len(), 1);
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn conversion_preflight_rejects_a_parent_that_cannot_be_synced() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if rustix::process::geteuid().as_raw() == 0 {
+        return;
+    }
+    let fixture = Fixture::new();
+    let roots = fixture.open();
+    let vault = roots.vault().unwrap();
+    let parent = fixture.vault.join("Drafts");
+    fs::create_dir(&parent).unwrap();
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o300)).unwrap();
+    let result = vault.probe_conversion(Path::new("Drafts/note.md"));
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+    assert!(fs::read_dir(parent).unwrap().next().is_none());
+}
+
 #[cfg(unix)]
 #[test]
 fn cleanup_parks_a_raced_slot_before_deciding_what_to_remove() {
@@ -748,7 +772,7 @@ fn cleanup_parks_a_raced_slot_before_deciding_what_to_remove() {
             fs::write(path, b"substitute").unwrap();
         })
         .unwrap();
-    let CaptureCleanup::Retained { path } = cleanup else {
+    let CaptureCleanup::Retained { path, parked: true } = cleanup else {
         panic!("a different inode must remain available");
     };
     assert!(path.starts_with(fixture.data.root()));
@@ -809,7 +833,7 @@ fn parked_capture_replays_after_the_original_parent_changes_case() {
     }
     assert!(matches!(
         vault.clean_capture(&unparked, &unparked_stamp, || Ok(())).unwrap(),
-        CaptureCleanup::Retained { path } if path == fixture.vault.join(&unparked)
+        CaptureCleanup::Retained { path, parked: false } if path == fixture.vault.join(&unparked)
     ));
     assert_eq!(
         vault.recovered_capture(&slot).unwrap(),
@@ -876,7 +900,7 @@ fn parked_capture_replays_after_the_original_parent_is_replaced() {
         assert!(vault.recovered_capture(&unparked).unwrap().is_none());
         assert!(matches!(
             vault.clean_capture(&unparked, &unparked_stamp, || Ok(())).unwrap(),
-            CaptureCleanup::Retained { path } if path == fixture.vault.join(&unparked)
+            CaptureCleanup::Retained { path, parked: false } if path == fixture.vault.join(&unparked)
         ));
         assert_eq!(fs::read(&still_shared).unwrap(), b"still shared");
     };
@@ -907,8 +931,8 @@ fn parked_capture_replays_after_the_original_parent_is_replaced() {
 }
 
 fn assert_retained(vault: &VaultDir, slot: &Path, expected: &FileStamp, bytes: &[u8]) -> PathBuf {
-    let CaptureCleanup::Retained { path } = vault.clean_capture(slot, expected, || Ok(())).unwrap()
-    else {
+    let cleanup = vault.clean_capture(slot, expected, || Ok(())).unwrap();
+    let CaptureCleanup::Retained { path, .. } = cleanup else {
         panic!("unverified capture was removed");
     };
     assert!(path.is_absolute());

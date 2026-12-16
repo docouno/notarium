@@ -383,6 +383,7 @@ pub fn check_conversion_parent(parent: &Dir) -> io::Result<()> {
         Access::WRITE_OK | Access::EXEC_OK,
         AtFlags::EACCESS,
     )?;
+    sync_dir(parent)?;
     Ok(())
 }
 

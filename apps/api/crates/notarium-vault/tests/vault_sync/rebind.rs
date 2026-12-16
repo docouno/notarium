@@ -68,7 +68,8 @@ async fn rebind_confirmed_move(withdrawal: bool) {
     let previous = vault.read(source, 8192).unwrap().unwrap().stamp;
     assert_ne!(previous.identity, installed.stamp.identity);
     let (path, action) = if withdrawal {
-        let action = serde_json::json!({"Withdraw": {"expected": previous, "note": old}});
+        let action =
+            serde_json::json!({"Withdraw": {"expected": previous, "owner": {"Note": old}}});
         (source, action)
     } else {
         let action = serde_json::json!({"Publish": {
@@ -154,7 +155,8 @@ async fn rebind_conversion_move(withdrawal: bool) {
     if withdrawal {
         let mut intent: serde_json::Value =
             serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
-        intent["action"] = serde_json::json!({"Withdraw": { "expected": published, "note": old }});
+        intent["action"] =
+            serde_json::json!({"Withdraw": { "expected": published, "owner": { "Note": old } }});
         fs::write(&record, serde_json::to_vec(&intent).unwrap()).unwrap();
     }
 

@@ -648,6 +648,36 @@ impl CanonicalStore {
         .await
     }
 
+    pub async fn vault_handoff_for(
+        &self,
+        ctx: &SpaceContext,
+        binding: &VaultBinding,
+        note: &NoteId,
+    ) -> Result<Option<VaultHandoff>, PortError> {
+        let note = note.clone();
+        self.read_vault_state(ctx, binding, move |tx, binding| {
+            Box::pin(async move {
+                let row: Option<HandoffRow> = query!(
+                    tx,
+                    query_as,
+                    concat!(
+                        "SELECT ",
+                        observation_fields!(),
+                        ", successor_note_id,
+                        successor_revision, purge_seq FROM vault_handoffs
+                        WHERE space_id = $1 AND binding_generation = $2 AND note_id = $3"
+                    ),
+                    fetch_optional,
+                    binding.scope.space_id.as_str(),
+                    binding.generation.as_bytes().as_slice(),
+                    note.as_str()
+                )?;
+                row.map(VaultHandoff::try_from).transpose()
+            })
+        })
+        .await
+    }
+
     pub async fn has_prior_vault_bindings(
         &self,
         ctx: &SpaceContext,

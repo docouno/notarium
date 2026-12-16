@@ -818,7 +818,8 @@ impl ReservedMaterials {
             Ok(())
         };
         let slot_present = vault.entry_kind(slot)?.is_some();
-        let capture_accounted_for = slot_present == expected.is_some();
+        let capture_accounted_for =
+            slot_present == expected.is_some() || (desired.is_some() && expected.is_some());
 
         let applied = capture_accounted_for
             && if let Some(desired) = desired {
@@ -1038,7 +1039,7 @@ fn retire(
             CaptureCleanup::Removed => {}
             CaptureCleanup::Absent if disposing => {}
             CaptureCleanup::Absent => retained.push((slot.to_owned(), None)),
-            CaptureCleanup::Retained { path } => {
+            CaptureCleanup::Retained { path, .. } => {
                 let known = path != vault.path_for_watcher().join(slot)
                     || shared_slot_present(vault, slot)?;
                 retained.push((slot.to_owned(), known.then_some(path)));
@@ -1593,6 +1594,74 @@ mod tests {
         assert_eq!(fs::read(root.join(&slot)).unwrap(), b"approved");
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn recovery_tracks_an_applied_skill_replacement_with_an_unlocated_capture() {
+        use crate::filesystem::Publication;
+
+        let (_directory, roots, binding) = fixture();
+        let vault = roots.vault().unwrap();
+        let mut state = ReservedMaterials::open(roots.private_dir(), &binding).unwrap();
+        let note = NoteId::from_bytes([1; 16]);
+        let target = Target::Ability(note.clone(), ".abilities/test.md".into());
+        let path = target.path();
+        state
+            .update_ability(
+                vault,
+                &note,
+                Some((
+                    path.to_owned(),
+                    RevisionId::from_bytes([2; 16]),
+                    b"old".to_vec(),
+                )),
+            )
+            .unwrap();
+
+        let slot = VaultDir::operation_slot(path, &random_digest().unwrap().to_hex()).unwrap();
+        let mut record = state.record(&target);
+        let old = record.current.as_ref().unwrap().stamp.clone();
+        let next = Published {
+            version: Version::Ability(RevisionId::from_bytes([3; 16])),
+            stamp: vault.stage(path, &slot, b"next").unwrap(),
+        };
+        record.pending = Some(Pending::Ready {
+            slot: slot.clone(),
+            next: Some(next.clone()),
+        });
+        state.save(record).unwrap();
+        assert!(matches!(
+            vault
+                .publish(path, &slot, Some(&old), &next.stamp, PublishMode::Regular)
+                .unwrap(),
+            Publication::Applied { .. }
+        ));
+        let root = vault.path_for_watcher();
+        let moved = root.join("moved");
+        fs::rename(root.join(&slot), &moved).unwrap();
+        drop(state);
+
+        let mut state = ReservedMaterials::open(roots.private_dir(), &binding).unwrap();
+        state.recover(vault).unwrap();
+        assert_eq!(state.record(&target).current, Some(next));
+        let witness = ReservedConflict {
+            path: slot,
+            kind: ReservedConflictKind::RetainedCapture,
+            preserved_path: None,
+        };
+        assert!(state.conflicts().any(|issue| issue == &witness));
+
+        state.withdraw_ability(vault, &note).unwrap();
+        assert!(vault.entry_kind_exact(path).unwrap().is_none());
+        let state = ReservedMaterials::open(roots.private_dir(), &binding).unwrap();
+        assert!(state.conflicts().any(|issue| issue == &witness));
+        assert!(
+            !state
+                .conflicts()
+                .any(|issue| issue.kind == ReservedConflictKind::ExternalChange)
+        );
+        assert_eq!(fs::read(moved).unwrap(), b"old");
+    }
+
     #[cfg(unix)]
     #[test]
     fn startup_never_publishes_a_stage_without_fresh_authority() {
@@ -1676,7 +1745,7 @@ mod tests {
         // Simulate a crash after relocation, with a second file at the
         // shared name when replay starts.
         let editor = fs::OpenOptions::new().write(true).open(&shared).unwrap();
-        let CaptureCleanup::Retained { path: private } =
+        let CaptureCleanup::Retained { path: private, .. } =
             vault.clean_capture(&slot, &displaced, || Ok(())).unwrap()
         else {
             panic!("expected a retained capture");

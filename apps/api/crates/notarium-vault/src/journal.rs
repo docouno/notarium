@@ -73,6 +73,12 @@ pub(crate) enum CaptureOwner {
 }
 
 impl CaptureOwner {
+    pub fn note(&self) -> &NoteId {
+        match self {
+            Self::Note(note) | Self::Conversion(note) => note,
+        }
+    }
+
     pub fn belongs_to(&self, old: &NoteId, successor: &NoteId) -> bool {
         match self {
             Self::Note(note) => note == old,
@@ -89,6 +95,7 @@ pub(crate) struct ArchivedCapture {
     pub expected: FileStamp,
     pub retained_at: PathBuf,
     pub unlocated: bool,
+    pub parked: bool,
     pub disposing: bool,
     pub owner: CaptureOwner,
 }
@@ -106,7 +113,10 @@ pub(crate) struct PublishAction {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum Action {
     Publish(Box<PublishAction>),
-    Withdraw { expected: FileStamp, note: NoteId },
+    Withdraw {
+        expected: FileStamp,
+        owner: CaptureOwner,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -136,7 +146,13 @@ impl Intent {
             Action::Publish(action) if action.purpose == PublishPurpose::Conversion => {
                 ([action.expected.as_ref(), None, None], None)
             }
-            Action::Withdraw { expected, note } => ([Some(expected), None, None], Some(note)),
+            Action::Withdraw { expected, owner } => (
+                [Some(expected), None, None],
+                match owner {
+                    CaptureOwner::Note(note) => Some(note),
+                    CaptureOwner::Conversion(_) => None,
+                },
+            ),
             _ => ([None; 3], None),
         };
         stamps
@@ -373,7 +389,7 @@ impl Journal {
         }
         let note = match &intent.action {
             Action::Publish(action) => &action.desired.note,
-            Action::Withdraw { note, .. } => note,
+            Action::Withdraw { owner, .. } => owner.note(),
         };
         index(&mut self.intents_by_note, note.clone(), intent.id, insert);
         for (stamp, _) in intent.witnesses() {
@@ -1004,7 +1020,7 @@ mod tests {
                     PathBuf::from(format!("Notes/sub/doc-{index}.md")),
                     Action::Withdraw {
                         expected: stamp.clone(),
-                        note: NoteId::from_bytes([index + 10; 16]),
+                        owner: CaptureOwner::Note(NoteId::from_bytes([index + 10; 16])),
                     },
                 )
                 .unwrap();
