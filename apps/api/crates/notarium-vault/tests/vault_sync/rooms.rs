@@ -1591,3 +1591,134 @@ async fn single_rename_waits_for_room_admission_before_changing_names() {
     worker.shutdown().await.unwrap();
     fixture.runtime.shutdown().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_second_worker_cannot_rebind_during_publication() {
+    let fixture = Fixture::open().await;
+    let note = fixture.create("source", 101).await;
+    let other = fixture._temp.path().join("other");
+    fs::create_dir(&other).unwrap();
+    let roots = Arc::new(ValidatedRoots::open(fixture.roots.data_root(), Some(&other)).unwrap());
+    let start = || {
+        VaultSupervisor::start(
+            roots.clone(),
+            fixture.store.clone(),
+            VaultConfig {
+                context: context(&fixture.scope),
+                owned_abilities: Vec::new(),
+                live_collaboration: None,
+                replace_binding: true,
+            },
+        )
+    };
+    let pin = Arc::new(PauseFirstPin::default());
+    let worker = fixture.start_with_collaboration(Some(pin.clone())).await;
+    pin.wait().await;
+    let second = start().await;
+    pin.release();
+    assert!(matches!(second,
+        Err(notarium_vault::sync::VaultError::Filesystem(error))
+            if error.kind() == std::io::ErrorKind::WouldBlock
+    ));
+    ready(&mut worker.status(), |_| {
+        disk_id(&fixture.root.join("source.md")).as_ref() == Some(&note)
+    })
+    .await;
+    worker.shutdown().await.unwrap();
+
+    let worker = start().await.unwrap();
+    ready(&mut worker.status(), |_| {
+        disk_id(&other.join("source.md")).as_ref() == Some(&note)
+    })
+    .await;
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn directory_reopened_during_checkout_keeps_receiving_events() {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+    let fixture = Fixture::open().await;
+    let worker = fixture.start().await;
+    let mut status = worker.status();
+    ready(&mut status, |_| true).await;
+    let lock = hold_git_lock(&fixture, &mut status).await;
+    let dir = fixture.root.join("project");
+    fs::DirBuilder::new().mode(0o000).create(&dir).unwrap();
+    // Wait for inotify to process the create while the directory is unreadable.
+    wait_for_quiet(&mut status).await;
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let first = dir.join("first.md");
+    fs::write(&first, "# First\n").unwrap();
+    fs::remove_file(lock).unwrap();
+    ready(&mut status, |_| disk_id(&first).is_some()).await;
+    wait_for_quiet(&mut status).await;
+    let later = dir.join("later.md");
+    fs::write(&later, "# Later\n").unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(8),
+        ready(&mut status, |_| disk_id(&later).is_some()),
+    )
+    .await
+    .expect("the first scan must leave the directory watched");
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unreadable_rename_rechecks_identity_across_restart() {
+    check_unreadable_rename(false).await;
+    check_unreadable_rename(true).await;
+}
+
+#[cfg(target_os = "linux")]
+async fn check_unreadable_rename(replace: bool) {
+    use std::os::unix::fs::PermissionsExt;
+
+    if rustix::process::geteuid().as_raw() == 0 {
+        return;
+    }
+    let fixture = Fixture::open().await;
+    let note = fixture.create("source", 101).await;
+    let source = fixture.root.join("source.md");
+    let target = fixture.root.join("target.md");
+    let worker = fixture.start().await;
+    let mut status = worker.status();
+    ready(&mut status, |_| disk_id(&source).as_ref() == Some(&note)).await;
+    let lock = hold_git_lock(&fixture, &mut status).await;
+    fs::rename(&source, &target).unwrap();
+    fs::write(&target, "# Edited\n").unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o000)).unwrap();
+    wait_for_quiet(&mut status).await;
+    fs::remove_file(lock).unwrap();
+    ready(&mut status, |state| {
+        state
+            .conflicts
+            .iter()
+            .any(|issue| issue.path == "target.md")
+    })
+    .await;
+    worker.shutdown().await.unwrap();
+
+    if replace {
+        let other = fixture.root.join("replacement");
+        fs::write(&other, "# Edited\n").unwrap();
+        fs::rename(other, &target).unwrap();
+    } else {
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let worker = fixture.start().await;
+    ready(&mut worker.status(), |_| disk_id(&target).is_some()).await;
+    let owner = disk_id(&target).unwrap();
+    if replace {
+        assert_ne!(owner, note);
+    } else {
+        assert_eq!(owner, note);
+    }
+    assert!(fs::read_to_string(&target).unwrap().contains("# Edited"));
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}

@@ -5491,6 +5491,15 @@ async fn polling_fallback_recovers_confirmed_staged_note_intent_after_unsafe_pat
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn offline_purge_removes_the_converted_name_from_the_journal() {
+    check_converted_name_removal(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn offline_file_removal_releases_the_converted_name_on_the_first_seed() {
+    check_converted_name_removal(false).await;
+}
+
+async fn check_converted_name_removal(purge: bool) {
     let fixture = Fixture::open().await;
     let ctx = context(&fixture.scope);
     let old = fixture.create("before", 41).await;
@@ -5516,24 +5525,28 @@ async fn offline_purge_removes_the_converted_name_from_the_journal() {
             blake3::hash(successor.as_str().as_bytes()).to_hex()
         ));
     assert!(record.exists());
-    fixture
-        .store
-        .delete_note(
-            ctx.clone(),
-            Mutation {
-                identity: identity(&fixture.scope, 43),
-                preconditions: Preconditions {
-                    revision: Some(result.committed.value.new_note.revision),
-                    ..Default::default()
+    if purge {
+        fixture
+            .store
+            .delete_note(
+                ctx.clone(),
+                Mutation {
+                    identity: identity(&fixture.scope, 43),
+                    preconditions: Preconditions {
+                        revision: Some(result.committed.value.new_note.revision),
+                        ..Default::default()
+                    },
+                    input: DeleteNote {
+                        note: successor,
+                        disposition: DeleteDisposition::Purge,
+                    },
                 },
-                input: DeleteNote {
-                    note: successor,
-                    disposition: DeleteDisposition::Purge,
-                },
-            },
-        )
-        .await
-        .unwrap();
+            )
+            .await
+            .unwrap();
+    } else {
+        fs::remove_file(fixture.root.join("before.md")).unwrap();
+    }
     let worker = fixture.start().await;
     ready(&mut worker.status(), |_| true).await;
     assert!(!fixture.root.join("before.md").exists());

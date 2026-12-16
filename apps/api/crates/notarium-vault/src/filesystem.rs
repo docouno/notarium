@@ -515,8 +515,8 @@ impl VaultDir {
 
     fn conversion_parent(&self, target: &Path) -> io::Result<Dir> {
         self.validate_publication_path(target)?;
-        let (parent, _) = self.parent(target)?;
-        platform::check_conversion_parent(&parent)?;
+        let (parent, name) = self.parent(target)?;
+        platform::check_conversion_target(&parent, name)?;
         Ok(parent)
     }
 
@@ -1022,9 +1022,8 @@ fn acquire_lock(dir: &Dir, name: &OsStr) -> io::Result<File> {
     } else {
         match dir.open_with(name, &options) {
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                let existing = private_file_entry(dir, name)?.ok_or_else(|| {
-                    conflict("sidecar lock disappeared after another process created it")
-                })?;
+                let existing = private_file_entry(dir, name)?
+                    .ok_or_else(|| conflict("lock disappeared after another process created it"))?;
                 platform::open_existing_lock(dir, name, &existing)?
             }
             result => result?,

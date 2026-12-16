@@ -309,6 +309,10 @@ impl Worker<'_> {
             self.check_stop()?;
             match watcher_use(&path) {
                 PathUse::Reserved => {
+                    #[cfg(target_os = "linux")]
+                    if matches!(self.vault.entry_kind(&path), Ok(Some(EntryKind::Directory))) {
+                        self.watcher.cover_subtree(&path);
+                    }
                     let (schema, retry) = self.reserved.observe_reserved(self.vault, &path)?;
                     abilities.extend(retry);
                     if schema {
@@ -339,6 +343,8 @@ impl Worker<'_> {
                                     .await?;
                             }
                             if kind == Some(EntryKind::Directory) {
+                                #[cfg(target_os = "linux")]
+                                self.watcher.cover_subtree(&path);
                                 candidates.extend(self.inventory(&path)?);
                                 if is_note(&path)
                                     && let Ok(key) = vault_path(&path)
@@ -427,6 +433,18 @@ impl Worker<'_> {
             });
         claims.targets.insert(relative.to_owned());
         claims
+    }
+
+    fn remember_pair(&mut self, old: &VaultObservation, relative: &Path) -> Result<(), VaultError> {
+        let record = PendingMove {
+            note: old.note.clone(),
+            source: PathBuf::from(&old.path.relative),
+            target: relative.to_owned(),
+            identity: old.file.identity,
+        };
+        self.journal.save_move(&record)?;
+        self.claim_move(old, relative).paired = Some(record);
+        Ok(())
     }
 
     // Completed conflict copies are excluded from note import. Retire
@@ -663,6 +681,16 @@ impl Worker<'_> {
                         // conflict. Its accessible subtree was already scanned.
                         if !self.directory_in_place_of_note(&relative, &error) {
                             self.inventory_incomplete = true;
+                            // Preserve the event, not an inferred identity. When the
+                            // target is readable, move_source checks the old binding,
+                            // physical identity and source absence again.
+                            if let Some(from) = paired_source(&relative, &pairs)
+                                && let Ok(path) = vault_path(&from)
+                                && let Some(old) = self.observation_at(&path).await?
+                                && old.path.relative == path.relative
+                            {
+                                self.remember_pair(&old, &relative)?;
+                            }
                         }
                         self.conflict(&relative, ConflictReason::UnsafePath, None)?;
                         continue;
@@ -752,20 +780,14 @@ impl Worker<'_> {
                 (_, source) => source,
             };
             if let Some(source) = &source {
-                let claims = self.claim_move(source, &relative);
-                // The header can disappear during a later editor save. Retain
-                // only the pair that also matches the bound physical file.
+                // The header can disappear during a later editor save.
                 if source.file.identity == file_identity(&observed.stamp.identity)
-                    && paired_source(&relative, &pairs).as_ref() == Some(&claims.previous)
+                    && paired_source(&relative, &pairs).as_deref()
+                        == Some(Path::new(&source.path.relative))
                 {
-                    let record = PendingMove {
-                        note: source.note.clone(),
-                        source: claims.previous.clone(),
-                        target: relative.clone(),
-                        identity: source.file.identity,
-                    };
-                    claims.paired = Some(record.clone());
-                    self.journal.save_move(&record)?;
+                    self.remember_pair(source, &relative)?;
+                } else {
+                    self.claim_move(source, &relative);
                 }
             }
             if binding.is_some() && source.is_some() {

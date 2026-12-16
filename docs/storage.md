@@ -249,6 +249,9 @@ filesystem mutation. A purge records its pending filesystem work in the same
 transaction as the permanent purge fence. A restored history invalidates the
 authority of old path stamps. The binding keeps its original history until
 the desktop explicitly rebinds the directory.
+A worker holds an exclusive lock in the private data root from before
+binding selection through shutdown. Stop it before changing vaults.
+
 The private journal groups binding generations by Space. It tracks the
 original owner and both file identities through a move or replacement,
 including any pending withdrawal. If a file matches an unresolved operation,
@@ -256,6 +259,9 @@ the worker checks each matching owner's purge fence. The import transaction
 rechecks these owners alongside the file's claimed ID and the new note ID.
 This also protects displaced plaintext after a rebind or a save that removes
 the identity header. Only the current generation can resume file operations.
+Opening the journal discards unfinished temporary writes. A full seed
+reclaims move and conversion names once their owners are absent from
+observations, active conversions and pending operations.
 
 SQLite indexes the complete portable path key. PostgreSQL uses a bounded
 prefix and a BLAKE3 digest to keep long keys within the B-tree entry limit.
@@ -275,8 +281,9 @@ sequence of paired rename events must lead back to the same file identity
 and the current database binding. The canonical writer resolves or creates each folder under that binding in one command. The vault reuses resolved folders during the current pass.
 If the original directory cannot be inspected, the worker defers the
 possible move until it can distinguish a move from a copy.
-The private journal retains verified pairs
-across restarts while a room, a collision or a writer retry delays the move.
+The private journal also keeps a rename pair across restarts if the
+destination cannot be read yet. The worker rechecks the file identity
+before admitting a headerless move.
 When a folder's spelling changes on Linux, each confirmed file moves
 individually. The previous directory and unrelated files stay in place.
 If canonical renames exchange multiple occupied names while offline, the
@@ -299,7 +306,9 @@ field schema at `.notarium/fields/schema.yaml` and explicitly bound, readable
 Skill notes at `.abilities/<slug>.md` in a Space or project are one-way
 outputs. Manual edits to these files remain on disk and surface as conflicts.
 They cannot modify the schema or authorize a Skill write. Moving a manual
-edit aside frees its name for a newer authorized revision.
+edit aside frees its name for a newer authorized revision, including
+on the first sync after an offline change. A blocked rename keeps the
+former publication under observation.
 
 The materializer publishes new files exclusively and uses an atomic namespace
 operation for replacements. Each new name requires a fresh check for case and
@@ -322,7 +331,8 @@ file disappears during recovery. The archive writes no plaintext copy.
 Rebinding does not certify publication or cleanup in the previous directory.
 A replay reports outstanding work there without touching that directory.
 Before submitting an uncommitted conversion, the worker probes the recovery
-volume again, including on restart.
+volume again, including on restart. In a sticky Unix directory the
+worker requires ownership of the directory or the target entry.
 The journal preserves a request with an unknown commit outcome for replay.
 The replay carrier is stored alongside its record in the private data root.
 Portable paths are limited to 32,760 UTF-8 bytes and the local filesystem
@@ -331,7 +341,9 @@ A definitive rejection ends the request, even if a conflicting name later
 becomes available.
 
 After a backend event loss, the worker reinstalls its recursive watch before
-reconciling. If watch limits or an inaccessible subtree prevent coverage, it
+reconciling. Linux also refreshes the watch on a changed directory before
+scanning it, since it may have been inaccessible at creation time.
+If watch limits or an inaccessible subtree prevent coverage, the worker
 polls through the vault root until it restores the native watch. Each pass
 checks accessible Markdown files, pending destinations, published Skills
 and the field schema, even when size and modification time are unchanged.

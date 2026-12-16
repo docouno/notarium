@@ -1,7 +1,7 @@
 //! The private write-ahead record for filesystem namespace changes.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     io::{self, Read, Write},
     path::{Path, PathBuf},
 };
@@ -252,11 +252,35 @@ fn sync(dir: &Dir) -> io::Result<()> {
     sync_dir(dir)
 }
 
+// Only the worker holding the private data root's worker lock may open
+// these journals. A temporary file has never become a committed record.
+pub(crate) fn clear_unfinished_writes(dir: &Dir) -> io::Result<()> {
+    let mut removed = false;
+    for entry in dir.entries()? {
+        let name = entry?.file_name();
+        if let Some(key) = name
+            .to_str()
+            .and_then(|name| name.strip_prefix(".vault-"))
+            .and_then(|name| name.strip_suffix(".tmp"))
+            && ContentDigest::parse_hex(key).is_ok()
+        {
+            dir.remove_file(name)?;
+            removed = true;
+        }
+    }
+    if removed {
+        sync(dir)?;
+    }
+    Ok(())
+}
+
 impl Journal {
     pub fn open(private: &Dir, binding: &VaultBinding) -> io::Result<Self> {
         let space = open_or_create(private, &format!("vault-notes-{}", binding.scope.space_id))?;
         let dir =
             open_private_state_dir(&space, std::ffi::OsStr::new(&binding.generation.to_hex()))?;
+        clear_unfinished_writes(private)?;
+        clear_unfinished_writes(&dir)?;
         for entry in dir.entries()? {
             let name = entry?.file_name();
             if let Some(key) = name
@@ -689,6 +713,54 @@ impl Journal {
         self.remove(&entry_name(note.as_str(), "conversion-name"))
     }
 
+    // A cold Trash or an interrupted chain of conversions can drop an SQL
+    // owner without ever exposing that ID to the publication feed. A full
+    // seed has all bindings, even when some disk paths are unreadable.
+    pub fn prune_detached_paths<'a>(
+        &mut self,
+        owners: impl Iterator<Item = &'a NoteId>,
+    ) -> io::Result<()> {
+        let mut moves: HashSet<_> = self.pending_moves.keys().cloned().collect();
+        let mut names = HashSet::new();
+        for entry in self.dir.entries()? {
+            let name = entry?.file_name();
+            if let Some(key) = name
+                .to_str()
+                .and_then(|name| name.strip_suffix(".conversion-name"))
+                && let Ok(id) = ContentDigest::parse_hex(key)
+            {
+                names.insert(id);
+            }
+        }
+        if moves.is_empty() && names.is_empty() {
+            return Ok(());
+        }
+        let mut retain = |note: &NoteId| {
+            moves.remove(note);
+            if !names.is_empty() {
+                names.remove(&digest(note.as_str().as_bytes()));
+            }
+            !moves.is_empty() || !names.is_empty()
+        };
+        for note in self.intents_by_note.keys() {
+            if !retain(note) {
+                return Ok(());
+            }
+        }
+        for note in owners {
+            if !retain(note) {
+                return Ok(());
+            }
+        }
+        for note in moves {
+            self.clear_move(&note)?;
+        }
+        for id in names {
+            self.remove(&format!("{}.conversion-name", id.to_hex()))?;
+        }
+        Ok(())
+    }
+
     pub fn moves_at(
         &self,
         paths: &std::collections::HashSet<PathBuf>,
@@ -982,7 +1054,7 @@ pub(crate) fn write_record(
 }
 
 fn write_bytes(dir: &Dir, name: &str, bytes: &[u8]) -> io::Result<()> {
-    let temporary = format!(".{}.tmp", random_digest()?.to_hex());
+    let temporary = format!(".vault-{}.tmp", random_digest()?.to_hex());
     let mut settings = OpenOptions::new();
     settings
         .write(true)
@@ -1096,15 +1168,10 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[test]
-    fn intents_under_coalesces_overlapping_and_case_aliased_prefixes() {
-        use std::collections::HashSet;
-
+    fn binding() -> VaultBinding {
         use notarium_core::ids::{HistoryIncarnation, SpaceId, SpaceSeq};
 
-        let temp = tempfile::tempdir().unwrap();
-        let private = Dir::open_ambient_dir(temp.path(), cap_std::ambient_authority()).unwrap();
-        let binding = VaultBinding {
+        VaultBinding {
             scope: HistoryScope {
                 space_id: SpaceId::from_bytes([1; 16]),
                 incarnation: HistoryIncarnation::from_bytes([2; 16]),
@@ -1112,7 +1179,76 @@ mod tests {
             root_identity: ContentDigest::from_bytes([3; 32]),
             generation: ContentDigest::from_bytes([4; 32]),
             cursor: SpaceSeq::ZERO,
-        };
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_full_seed_prunes_only_detached_names_and_move_candidates() {
+        let temp = tempfile::tempdir().unwrap();
+        let private = Dir::open_ambient_dir(temp.path(), cap_std::ambient_authority()).unwrap();
+        let binding = binding();
+        let mut journal = Journal::open(&private, &binding).unwrap();
+        let active = NoteId::from_bytes([6; 16]);
+        let removed = NoteId::from_bytes([7; 16]);
+        for note in [&active, &removed] {
+            let path = PathBuf::from(format!("{note}.md"));
+            journal
+                .remember_conversion(
+                    note,
+                    &ConversionName {
+                        published: path.clone(),
+                        canonical: "encrypted.md".into(),
+                    },
+                )
+                .unwrap();
+            journal
+                .save_move(&PendingMove {
+                    note: note.clone(),
+                    source: path,
+                    target: "renamed.md".into(),
+                    identity: ContentDigest::from_bytes([8; 32]),
+                })
+                .unwrap();
+        }
+        journal
+            .prune_detached_paths(std::iter::once(&active))
+            .unwrap();
+        drop(journal);
+        let reopened = Journal::open(&private, &binding).unwrap();
+        assert!(reopened.pending_moves.contains_key(&active));
+        assert!(reopened.conversion_name(&active).unwrap().is_some());
+        assert!(!reopened.pending_moves.contains_key(&removed));
+        assert!(reopened.conversion_name(&removed).unwrap().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn journal_reopen_reclaims_only_its_unfinished_writes() {
+        let temp = tempfile::tempdir().unwrap();
+        let private = Dir::open_ambient_dir(temp.path(), cap_std::ambient_authority()).unwrap();
+        let binding = binding();
+        let journal = Journal::open(&private, &binding).unwrap();
+        let temporary = format!(".vault-{}.tmp", random_digest().unwrap().to_hex());
+        journal
+            .dir
+            .write(&temporary, b"partial ciphertext")
+            .unwrap();
+        journal.dir.write(".unknown.tmp", b"unrelated").unwrap();
+        drop(journal);
+        let reopened = Journal::open(&private, &binding).unwrap();
+        assert!(!reopened.dir.exists(temporary));
+        assert_eq!(reopened.dir.read(".unknown.tmp").unwrap(), b"unrelated");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn intents_under_coalesces_overlapping_and_case_aliased_prefixes() {
+        use std::collections::HashSet;
+
+        let temp = tempfile::tempdir().unwrap();
+        let private = Dir::open_ambient_dir(temp.path(), cap_std::ambient_authority()).unwrap();
+        let binding = binding();
         let mut journal = Journal::open(&private, &binding).unwrap();
         let stamp = FileStamp {
             identity: FileIdentity { volume: 1, file: 1 },

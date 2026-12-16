@@ -363,6 +363,7 @@ struct Worker<'a> {
     confirmed_edits: HashMap<NoteId, (RevisionId, SpaceSeq)>,
     work: VaultWork,
     inventory_incomplete: bool,
+    _worker_lock: std::fs::File,
 }
 
 impl<'a> Worker<'a> {
@@ -374,6 +375,7 @@ impl<'a> Worker<'a> {
         status: watch::Sender<VaultStatus>,
     ) -> Result<Self, VaultError> {
         let vault = roots.vault().ok_or(VaultError::NoVault)?;
+        let worker_lock = roots.acquire_worker_lock()?;
         let watcher = VaultWatch::open(vault.path_for_watcher())?;
         roots.verify_current()?;
         let root_identity = file_identity(&vault.root_identity());
@@ -427,6 +429,7 @@ impl<'a> Worker<'a> {
             roots,
             vault,
             watcher,
+            _worker_lock: worker_lock,
             config,
             store,
             binding,
@@ -871,14 +874,20 @@ impl<'a> Worker<'a> {
         self.known.clear();
         self.waiting_for_path.clear();
         let loss = self.watcher.loss();
-        // A polling backend can miss brief namespace transitions between samples.
-        self.inventory_incomplete = self.watcher.is_polling();
         // The worker may already have drained pairs while waiting for Git.
         // Keep them in order across inventory retries until disk admission.
         dirty.merge(self.watcher.take());
         if self.watcher.backend_lost() {
             return Ok(false);
         }
+        // A full scan supersedes directory events without expanding them.
+        // Cover those subtrees before discarding their names.
+        #[cfg(target_os = "linux")]
+        if dirty.rescan || !dirty.paths.is_empty() {
+            self.watcher.restore_native(true)?;
+        }
+        // A polling backend can miss brief namespace transitions between samples.
+        self.inventory_incomplete = self.watcher.is_polling();
         dirty.paths.clear();
         dirty.rescan = false;
         self.recover_captures(None)?;
@@ -935,6 +944,12 @@ impl<'a> Worker<'a> {
         if !self.seed().await? {
             return Ok(false);
         }
+        self.journal.prune_detached_paths(
+            self.known
+                .values()
+                .map(|entry| &entry.note)
+                .chain(self.handoffs.conversion_sources.keys()),
+        )?;
         self.resume_deferred().await?;
         let mut unsettled = self.watcher.take();
         if self.watcher.loss() != loss || self.git_busy() || self.needs_inventory(&mut unsettled) {

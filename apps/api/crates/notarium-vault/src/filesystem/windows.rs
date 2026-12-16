@@ -505,11 +505,11 @@ fn rename_held(parent: &Dir, file: &File, name: &OsStr) -> io::Result<()> {
     })
 }
 
-pub fn probe_conversion(parent: &Dir, _from: &OsStr, _to: &OsStr) -> io::Result<()> {
-    check_conversion_parent(parent)
+pub fn probe_conversion(parent: &Dir, from: &OsStr, _to: &OsStr) -> io::Result<()> {
+    check_conversion_target(parent, from)
 }
 
-pub fn check_conversion_parent(_parent: &Dir) -> io::Result<()> {
+pub fn check_conversion_target(_parent: &Dir, _name: &OsStr) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "Windows vault conversion is unavailable",

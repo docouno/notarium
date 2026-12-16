@@ -102,6 +102,13 @@ impl ValidatedRoots {
         Ok(())
     }
 
+    /// A sidecar can outlive a vault selection. Stop the old worker before
+    /// another one may rebind the store or open the publication journals.
+    pub(crate) fn acquire_worker_lock(&self) -> io::Result<File> {
+        self.verify_current()?;
+        acquire_lock(&self.private, OsStr::new("vault-worker.lock"))
+    }
+
     /// Acquires a non-destructive process lock rooted in the verified private
     /// directory. Leaving the lock file after closing the handle is intentional.
     pub fn acquire_sidecar_lock(&self) -> io::Result<File> {

@@ -352,7 +352,8 @@ fn native_watch(inbox: &Arc<Inbox>) -> notify::Result<RecommendedWatcher> {
 
 fn can_poll(error: &notify::Error, root: &Path) -> bool {
     matches!(error.kind, notify::ErrorKind::MaxFilesWatch)
-        || matches!(&error.kind, notify::ErrorKind::Io(error) if path_error(error))
+        || (matches!(error.kind, notify::ErrorKind::PathNotFound)
+            || matches!(&error.kind, notify::ErrorKind::Io(error) if path_error(error)))
             && !error.paths.is_empty()
             && error
                 .paths
@@ -415,6 +416,18 @@ impl VaultWatch {
                 Ok(Coverage::Poll)
             }
             Err(error) => Err(error),
+        }
+    }
+
+    // inotify can silently skip a newly created or moved subtree if it
+    // cannot enter a directory at event time. Ensure coverage before the
+    // worker inventories the now-readable directory.
+    #[cfg(target_os = "linux")]
+    pub fn cover_subtree(&mut self, path: &Path) {
+        if let WatchBackend::Native { _watcher: watcher } = &mut self.backend
+            && let Err(error) = watcher.watch(&self.inbox.root.join(path), RecursiveMode::Recursive)
+        {
+            self.inbox.push(Err(error));
         }
     }
 
@@ -525,6 +538,12 @@ mod tests {
             &notify::Error::new(notify::ErrorKind::MaxFilesWatch),
             &inbox.root
         ));
+        let gone = || notify::Error::new(notify::ErrorKind::PathNotFound);
+        assert!(can_poll(
+            &gone().add_path("/vault/gone".into()),
+            &inbox.root
+        ));
+        assert!(!can_poll(&gone().add_path("/vault".into()), &inbox.root));
         let denied = || notify::Error::io(io::Error::from(io::ErrorKind::PermissionDenied));
         assert!(can_poll(
             &denied().add_path("/vault/blocked".into()),

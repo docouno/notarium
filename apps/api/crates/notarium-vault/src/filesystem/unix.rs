@@ -407,8 +407,26 @@ pub fn replace_existing(parent: &Dir, from: &OsStr, to: &OsStr) -> io::Result<()
     exchange_entries(parent, from, to)
 }
 
-pub fn check_conversion_parent(parent: &Dir) -> io::Result<()> {
+pub(super) fn check_sticky_entry(parent: &Dir, name: &OsStr, uid: u32) -> io::Result<()> {
+    use cap_std::fs::MetadataExt as _;
+
+    // Write access and an exchange of two private probes cannot establish
+    // permission to replace another owner's entry in a sticky directory.
+    let info = parent.dir_metadata()?;
+    if info.mode() & 0o1000 != 0 && info.uid() != uid && parent.symlink_metadata(name)?.uid() != uid
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "conversion target is owned by another user in a sticky directory",
+        ));
+    }
+    Ok(())
+}
+
+pub fn check_conversion_target(parent: &Dir, name: &OsStr) -> io::Result<()> {
     use rustix::fs::{Access, AtFlags, accessat};
+
+    check_sticky_entry(parent, name, rustix::process::geteuid().as_raw())?;
     accessat(
         parent,
         ".",

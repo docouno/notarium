@@ -1169,3 +1169,26 @@ fn windows_retains_a_shared_capture_when_private_creation_is_unavailable() {
     assert!(vault.recovered_capture(&slot).unwrap().is_none());
     assert_eq!(fs::read(full).unwrap(), b"captured");
 }
+
+#[cfg(unix)]
+#[test]
+fn sticky_conversion_requires_directory_or_target_ownership() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::new();
+    let roots = fixture.open();
+    let vault = roots.vault().unwrap();
+    fixture.write(NOTE, b"source");
+    let (parent, name) = vault.parent(path()).unwrap();
+    let uid = rustix::process::geteuid().as_raw();
+    let other = uid ^ 1;
+    platform::check_sticky_entry(&parent, name, other).unwrap();
+    fs::set_permissions(&fixture.vault, fs::Permissions::from_mode(0o1777)).unwrap();
+    vault.probe_conversion(path()).unwrap();
+    assert_eq!(
+        platform::check_sticky_entry(&parent, name, other)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::PermissionDenied
+    );
+}

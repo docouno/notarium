@@ -1106,7 +1106,7 @@ CREATE TABLE IF NOT EXISTS vault_handoffs (
 );
 
 CREATE INDEX IF NOT EXISTS idx_vault_handoffs_successor
-    ON vault_handoffs (space_id, successor_note_id);
+    ON vault_handoffs (space_id, successor_note_id, binding_generation);
 
 CREATE INDEX IF NOT EXISTS idx_vault_handoffs_path
     ON vault_handoffs (space_id, binding_generation, path_key);

@@ -213,13 +213,14 @@ pub struct ReservedMaterials {
 
 impl ReservedMaterials {
     /// Use a generation-specific journal and reject mismatched history or roots.
-    /// The vault actor serializes filesystem operations and holds the sidecar lock.
+    /// The vault worker holds the private worker lock for the journal lifetime.
     pub fn open(private_root: &Dir, binding: &VaultBinding) -> Result<Self, MaterialError> {
         let space_dir = open_or_create(
             private_root,
             &format!("vault-materials-{}", binding.scope.space_id),
         )?;
         let state_dir = open_or_create(&space_dir, &binding.generation.to_hex())?;
+        crate::journal::clear_unfinished_writes(&state_dir).map_err(MaterialError::Journal)?;
         let mut records = BTreeMap::new();
         for (name, record) in
             read_records::<Record>(&state_dir, RECORD_EXTENSION, MAX_RECORD_BYTES)?
@@ -521,6 +522,13 @@ impl ReservedMaterials {
                 .get(&target)
                 .is_none_or(|record| record.conflict.is_some() || record.pending.is_some())
             {
+                // A failed rename keeps the former publications. Diagnose
+                // changes made there while the watcher was offline.
+                for prior in &stale {
+                    if self.records.contains_key(prior) {
+                        self.observe_reserved(vault, prior.path())?;
+                    }
+                }
                 return Ok(());
             }
         }
@@ -667,7 +675,7 @@ impl ReservedMaterials {
         let path = target.path().to_owned();
         let missing = vault.entry_kind(&path)?.is_none();
         if missing
-            && record.external_change()
+            && (record.conflict.is_none() || record.external_change())
             && let (Some(current), Some((desired, _))) = (&record.current, &desired)
             && &current.version != desired
         {
@@ -2061,6 +2069,60 @@ mod tests {
         assert_eq!(fs::read(&absolute).unwrap(), [2]);
         assert_eq!(fs::read(saved).unwrap(), b"manual");
         assert!(state.conflicts().next().is_none());
+    }
+
+    #[test]
+    fn offline_skill_revision_uses_the_vacated_path_on_first_sync() {
+        let (_directory, roots, binding) = fixture();
+        let vault = roots.vault().unwrap();
+        let path = Path::new(".abilities/audit.md");
+        let absolute = vault.path_for_watcher().join(path);
+        let note = NoteId::from_bytes([32; 16]);
+        let desired = |version| {
+            Some((
+                path.to_owned(),
+                RevisionId::from_bytes([version; 16]),
+                vec![version],
+            ))
+        };
+        let mut state = ReservedMaterials::open(roots.private_dir(), &binding).unwrap();
+        state.update_ability(vault, &note, desired(1)).unwrap();
+        drop(state);
+        fs::write(&absolute, b"manual").unwrap();
+        let saved = absolute.with_extension("saved");
+        fs::rename(&absolute, &saved).unwrap();
+        let mut state = ReservedMaterials::open(roots.private_dir(), &binding).unwrap();
+        state.update_ability(vault, &note, desired(2)).unwrap();
+        assert!(state.conflicts().next().is_none());
+        assert_eq!(fs::read(&absolute).unwrap(), [2]);
+        assert_eq!(fs::read(saved).unwrap(), b"manual");
+    }
+
+    #[test]
+    fn blocked_skill_rename_still_checks_the_old_publication_for_drift() {
+        let (_directory, roots, binding) = fixture();
+        let vault = roots.vault().unwrap();
+        let note = NoteId::from_bytes([35; 16]);
+        let old = Path::new("alpha/.abilities/audit.md");
+        let new = Path::new("beta/.abilities/audit.md");
+        let desired =
+            |path: &Path| Some((path.to_owned(), RevisionId::from_bytes([36; 16]), vec![1]));
+        let mut state = ReservedMaterials::open(roots.private_dir(), &binding).unwrap();
+        state.update_ability(vault, &note, desired(old)).unwrap();
+        drop(state);
+        let file = vault.path_for_watcher().join(old);
+        fs::write(&file, b"manual").unwrap();
+        fs::write(vault.path_for_watcher().join("beta"), b"blocked").unwrap();
+        let mut state = ReservedMaterials::open(roots.private_dir(), &binding).unwrap();
+        state.update_ability(vault, &note, desired(new)).unwrap();
+        for path in [old, new] {
+            assert!(
+                state.conflicts().any(|issue| issue.path == path
+                    && issue.kind == ReservedConflictKind::ExternalChange),
+                "{path:?}"
+            );
+        }
+        assert_eq!(fs::read(file).unwrap(), b"manual");
     }
 
     #[test]

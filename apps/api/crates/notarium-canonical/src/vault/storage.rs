@@ -694,10 +694,15 @@ impl CanonicalStore {
                 let found: Option<i64> = query!(
                     tx,
                     query_scalar,
-                    "SELECT CAST(1 AS BIGINT) FROM vault_handoffs h
-                     JOIN vault_bindings b ON b.space_id = h.space_id AND b.binding_generation = h.binding_generation
-                     WHERE h.space_id = $1 AND h.binding_generation <> $2
-                       AND b.history_incarnation = $3 AND (h.note_id = $4 OR h.successor_note_id = $5)
+                    "SELECT CAST(1 AS BIGINT) FROM vault_bindings b
+                     WHERE b.space_id = $1 AND b.binding_generation <> $2
+                       AND b.history_incarnation = $3
+                       AND (EXISTS (SELECT 1 FROM vault_handoffs h
+                                    WHERE h.space_id = b.space_id AND h.binding_generation = b.binding_generation
+                                      AND h.note_id = $4)
+                         OR EXISTS (SELECT 1 FROM vault_handoffs h
+                                    WHERE h.space_id = b.space_id AND h.binding_generation = b.binding_generation
+                                      AND h.successor_note_id = $5))
                      LIMIT 1",
                     fetch_optional,
                     binding.scope.space_id.as_str(),
