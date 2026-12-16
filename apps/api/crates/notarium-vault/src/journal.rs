@@ -817,15 +817,44 @@ impl Journal {
     }
 
     pub fn clear_move(&mut self, note: &NoteId) -> io::Result<()> {
-        if let Some(records) = self.pending_moves.get(note) {
-            for name in records.keys() {
-                self.remove(name)?;
+        self.retain_moves(note, |_| false)
+    }
+
+    pub fn retain_moves(
+        &mut self,
+        note: &NoteId,
+        keep: impl Fn(&PendingMove) -> bool,
+    ) -> io::Result<()> {
+        let Some(records) = self.pending_moves.get(note) else {
+            return Ok(());
+        };
+        let obsolete: Vec<_> = records
+            .iter()
+            .filter(|(_, record)| !keep(record))
+            .map(|(name, _)| name.clone())
+            .collect();
+        if obsolete.is_empty() {
+            return Ok(());
+        }
+        for name in &obsolete {
+            self.remove(name)?;
+        }
+        // The source key may be shared by multiple targets. Rebuild this
+        // note's index entries so removing one cannot hide another.
+        let mut records = self
+            .pending_moves
+            .remove(note)
+            .expect("moves for this note");
+        for name in obsolete {
+            if let Some(record) = records.remove(&name) {
+                self.index_move(&record, false);
             }
         }
-        if let Some(records) = self.pending_moves.remove(note) {
+        if !records.is_empty() {
             for record in records.values() {
-                self.index_move(record, false);
+                self.index_move(record, true);
             }
+            self.pending_moves.insert(note.clone(), records);
         }
         Ok(())
     }

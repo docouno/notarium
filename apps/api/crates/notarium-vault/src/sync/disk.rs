@@ -102,7 +102,6 @@ pub(super) fn index_handoffs(handoffs: &[VaultHandoff]) -> HandoffIndex {
 pub(super) struct MoveClaims {
     pub(super) previous: PathBuf,
     targets: HashSet<PathBuf>,
-    paired: bool,
 }
 
 #[derive(Debug)]
@@ -435,17 +434,15 @@ impl Worker<'_> {
         });
     }
 
-    fn claim_move(&mut self, old: &VaultObservation, relative: &Path) -> &mut MoveClaims {
+    fn claim_move(&mut self, old: &VaultObservation, relative: &Path) {
         let claims = self
             .unresolved_moves
             .entry(old.note.clone())
             .or_insert_with(|| MoveClaims {
                 previous: PathBuf::from(&old.path.relative),
                 targets: HashSet::new(),
-                paired: false,
             });
         claims.targets.insert(relative.to_owned());
-        claims
     }
 
     fn remember_pair(&mut self, old: &VaultObservation, relative: &Path) -> Result<(), VaultError> {
@@ -456,7 +453,7 @@ impl Worker<'_> {
             identity: old.file.identity,
         };
         self.journal.save_move(&record)?;
-        self.claim_move(old, relative).paired = true;
+        self.claim_move(old, relative);
         Ok(())
     }
 
@@ -630,19 +627,19 @@ impl Worker<'_> {
         if paths.is_empty() {
             return Ok(());
         }
-        let result = self.admit_paths(paths, renames, allow_delete).await;
-        if result.is_ok() && !self.inventory_incomplete {
+        let loss = self.watcher.loss();
+        self.admit_paths(paths, renames, allow_delete).await?;
+        // All previous targets participated in admission. Save continuations
+        // before retiring their predecessors, even for a pinned note.
+        if self.watcher.quiet_since(loss) && !self.git_busy() {
             for note in matched_notes {
-                if self
-                    .unresolved_moves
-                    .get(&note)
-                    .is_none_or(|claims| !claims.paired)
-                {
-                    self.journal.clear_move(&note)?;
-                }
+                let claims = self.unresolved_moves.get(&note);
+                self.journal.retain_moves(&note, |record| {
+                    claims.is_some_and(|group| group.targets.contains(&record.target))
+                })?;
             }
         }
-        result
+        Ok(())
     }
 
     async fn admit_paths(
@@ -653,16 +650,24 @@ impl Worker<'_> {
     ) -> Result<(), VaultError> {
         let loss = self.watcher.loss();
         let mut pairs = RenameIndex::new();
-        let previous = self.journal.moves_at(&paths).filter_map(|record| {
-            let path = vault_path(&record.source).ok()?;
-            let old = self.known.get(&path.key)?;
-            (old.note == record.note
-                && old.path.relative == path.relative
-                && old.file.identity == record.identity)
-                .then(|| (record.source.clone(), record.target.clone()))
-        });
-        for (index, (from, to)) in previous.chain(renames).enumerate() {
+        for (index, (from, to)) in renames.into_iter().enumerate() {
             pairs.entry(to).or_default().push((index, from));
+        }
+        // Only the current event stream has an order. Several unresolved
+        // moves may name the same destination after a restart.
+        let mut previous: HashMap<PathBuf, Vec<VaultObservation>> = HashMap::new();
+        for record in self.journal.moves_at(&paths) {
+            let path = vault_path(&record.source)?;
+            if let Some(old) = self.known.get(&path.key)
+                && old.note == record.note
+                && old.path.relative == path.relative
+                && old.file.identity == record.identity
+            {
+                previous
+                    .entry(record.target.clone())
+                    .or_default()
+                    .push(old.clone());
+            }
         }
         let mut file_paths = paths.into_iter().collect::<Vec<_>>();
         file_paths.sort_unstable();
@@ -678,6 +683,20 @@ impl Worker<'_> {
                 continue;
             };
             let binding = self.observation_at(&path).await?;
+            let mut origins = previous.get(&relative).cloned().unwrap_or_default();
+            if let Some(from) = paired_source(&relative, &pairs)
+                && from != relative
+            {
+                if let Some(earlier) = previous.get(&from) {
+                    origins.extend_from_slice(earlier);
+                }
+                if let Ok(path) = vault_path(&from)
+                    && let Some(old) = self.observation_at(&path).await?
+                    && old.path.relative == path.relative
+                {
+                    origins.push(old);
+                }
+            }
             let read = self.read_disk(&relative);
             let missing_alias = matches!(&read, Err(error) if error.kind() == io::ErrorKind::AlreadyExists)
                 && binding
@@ -714,12 +733,8 @@ impl Worker<'_> {
                             // Preserve the event, not an inferred identity. When the
                             // target is readable, move_source checks the old binding,
                             // physical identity and source absence again.
-                            if let Some(from) = paired_source(&relative, &pairs)
-                                && let Ok(path) = vault_path(&from)
-                                && let Some(old) = self.observation_at(&path).await?
-                                && old.path.relative == path.relative
-                            {
-                                self.remember_pair(&old, &relative)?;
+                            for old in &origins {
+                                self.remember_pair(old, &relative)?;
                             }
                         }
                         self.conflict(&relative, ConflictReason::UnsafePath, None)?;
@@ -792,15 +807,28 @@ impl Worker<'_> {
                 None
             };
             let observed_carrier = carrier.as_ref().or(hint.as_ref());
+            let identity = file_identity(&observed.stamp.identity);
+            origins.retain(|old| old.file.identity == identity);
+            let paired = origins.first();
+            if observed_carrier.is_none_or(|c| c.asserted_id.is_none())
+                && let Some(first) = paired
+                && origins.iter().any(|other| other.note != first.note)
+            {
+                for old in &origins {
+                    self.remember_pair(old, &relative)?;
+                }
+                self.conflict(&relative, ConflictReason::NameCollision, None)?;
+                continue;
+            }
             let check_move_source = match &binding {
                 None => true,
                 Some(bound) => match observed_carrier.and_then(|c| c.asserted_id.as_ref()) {
                     Some(note) => note != &bound.note,
-                    None => paired_source(&relative, &pairs).is_some(),
+                    None => paired.is_some(),
                 },
             };
             let source = if check_move_source {
-                self.move_source(&relative, &observed.stamp, observed_carrier, &pairs)
+                self.move_source(&relative, observed_carrier, paired)
                     .await?
             } else {
                 None
@@ -811,10 +839,7 @@ impl Worker<'_> {
             };
             if let Some(source) = &source {
                 // The header can disappear during a later editor save.
-                if source.file.identity == file_identity(&observed.stamp.identity)
-                    && paired_source(&relative, &pairs).as_deref()
-                        == Some(Path::new(&source.path.relative))
-                {
+                if origins.contains(source) {
                     self.remember_pair(source, &relative)?;
                 } else {
                     self.claim_move(source, &relative);
@@ -1079,24 +1104,15 @@ impl Worker<'_> {
     async fn move_source(
         &mut self,
         relative: &Path,
-        stamp: &FileStamp,
         carrier: Option<&NoteCarrier>,
-        renames: &RenameIndex,
+        paired: Option<&VaultObservation>,
     ) -> Result<Option<VaultObservation>, VaultError> {
         let proposed = if let Some(note) = carrier.and_then(|c| c.asserted_id.as_ref()) {
             self.store
                 .vault_observation_for(&self.config.context, &self.binding, note)
                 .await?
         } else {
-            let old_path = paired_source(relative, renames).and_then(|path| vault_path(&path).ok());
-            match old_path {
-                Some(path) => self
-                    .store
-                    .vault_observation_at(&self.config.context, &self.binding, &path.key)
-                    .await?
-                    .filter(|old| old.file.identity == file_identity(&stamp.identity)),
-                None => None,
-            }
+            paired.cloned()
         };
         let Some(old) = proposed else {
             return Ok(None);
@@ -1418,9 +1434,11 @@ impl Worker<'_> {
                 }
             };
         let carrier_digest = digest(normalized.as_bytes());
-        if current.note.revision != old.revision && old.file.digest == stamp.digest {
+        if current.note.revision != old.revision
+            && (old.file.digest == stamp.digest || old.carrier_digest == carrier_digest)
+        {
             // Refresh the physical witness even if a rename cycle prevents
-            // publication. Identical bytes still attest to the old revision.
+            // publication. Removing the projected ID preserves the base.
             let revision = old.revision.clone();
             let digest = old.carrier_digest;
             self.stamp_edit(relative, old, &stamp, revision, digest)

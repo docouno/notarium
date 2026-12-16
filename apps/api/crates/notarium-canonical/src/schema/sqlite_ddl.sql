@@ -1052,6 +1052,9 @@ CREATE TABLE IF NOT EXISTS vault_bindings (
 CREATE UNIQUE INDEX IF NOT EXISTS uq_vault_bindings_active
     ON vault_bindings (space_id) WHERE active = 1;
 
+CREATE INDEX IF NOT EXISTS idx_vault_bindings_root
+    ON vault_bindings (space_id, root_identity, binding_generation);
+
 CREATE TABLE IF NOT EXISTS vault_observations (
     space_id TEXT NOT NULL,
     binding_generation BLOB NOT NULL CHECK (typeof(binding_generation) = 'blob' AND length(binding_generation) = 32),

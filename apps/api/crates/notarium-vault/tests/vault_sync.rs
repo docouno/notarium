@@ -1080,7 +1080,9 @@ async fn releasing_a_copy_after_an_offline_canonical_rename_keeps_one_ciphertext
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn atomic_save_of_identical_ciphertext_does_not_create_a_copy() {
-    reconcile_diverged_ciphertext(CopyName::IdenticalSave).await;
+    for strip_id in [false, true] {
+        reconcile_diverged_ciphertext(CopyName::IdenticalSave { strip_id }).await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1167,11 +1169,15 @@ fn stage_note(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rename_seed_recognizes_the_same_ciphertext_saved_without_a_projected_id() {
-    reconcile_diverged_ciphertext(CopyName::SameHeadDuringRename).await;
+    for save_base in [false, true] {
+        reconcile_diverged_ciphertext(CopyName::SaveDuringRename { save_base }).await;
+    }
 }
 
 enum CopyName {
-    SameHeadDuringRename,
+    SaveDuringRename {
+        save_base: bool,
+    },
     #[cfg(target_os = "linux")]
     PollRemoval,
     RemoveCopy {
@@ -1185,7 +1191,9 @@ enum CopyName {
     },
     MovedNewRevision,
     MovedRenameOffline,
-    IdenticalSave,
+    IdenticalSave {
+        strip_id: bool,
+    },
     MovedBack,
     NewRevision,
     Renamed {
@@ -1270,11 +1278,15 @@ async fn reconcile_diverged_ciphertext(name: CopyName) {
         &note,
     )
     .unwrap();
-    if matches!(name, CopyName::IdenticalSave) {
+    if let CopyName::IdenticalSave { strip_id } = name {
         let replacement = directory.with_file_name("identical.md");
-        fs::copy(&main, &replacement).unwrap();
+        if strip_id {
+            fs::write(&replacement, encrypted("Base", FIRST_ARMOR)).unwrap();
+        } else {
+            fs::copy(&main, &replacement).unwrap();
+        }
         fs::rename(replacement, &main).unwrap();
-    } else if !matches!(name, CopyName::SameHeadDuringRename) {
+    } else if !matches!(name, CopyName::SaveDuringRename { .. }) {
         fs::write(&main, &from_disk).unwrap();
     }
     let from_canonical = encrypted("Canonical edition", FIRST_ARMOR);
@@ -1306,19 +1318,28 @@ async fn reconcile_diverged_ciphertext(name: CopyName) {
         committed
     };
     let committed = advance(initial.value.revision, &from_canonical, 73).await;
-    if matches!(name, CopyName::SameHeadDuringRename) {
+    if let CopyName::SaveDuringRename { save_base } = name {
         let through = fixture.rename(&note, "renamed", 74).await;
         let gate = Arc::new(room_cases::PauseFirstPin::default());
         let worker = fixture.start_with_collaboration(Some(gate.clone())).await;
         // Inventory has finished. The seed has the new head, but has not read
-        // the old filename yet. An editor saves that head without its disk ID.
+        // the old filename yet. The editor saves the base or head without its ID.
         gate.wait().await;
-        fs::write(&main, &from_canonical).unwrap();
+        if save_base {
+            fs::write(&main, encrypted("Base", FIRST_ARMOR)).unwrap();
+        } else {
+            fs::write(&main, &from_canonical).unwrap();
+        }
         gate.release();
         let target = directory.join("renamed.md");
         let settled = ready(&mut worker.status(), |status| status.cursor >= through).await;
         assert!(settled.conflicts.is_empty(), "{settled:?}");
         assert_eq!(disk_id(&target), Some(note));
+        assert!(
+            fs::read_to_string(&target)
+                .unwrap()
+                .contains("Canonical edition")
+        );
         assert_eq!(fs::read_dir(&directory).unwrap().count(), 1);
         worker.shutdown().await.unwrap();
         fixture.runtime.shutdown().await.unwrap();
@@ -1331,7 +1352,7 @@ async fn reconcile_diverged_ciphertext(name: CopyName) {
     );
     let mut projected =
         carrier::materialize(&from_canonical, DocClass::EncryptedNote, &note).unwrap();
-    if matches!(name, CopyName::IdenticalSave) {
+    if matches!(name, CopyName::IdenticalSave { .. }) {
         let worker = fixture.start().await;
         let settled = ready(&mut worker.status(), |_| true).await;
         assert!(settled.conflicts.is_empty(), "{settled:?}");

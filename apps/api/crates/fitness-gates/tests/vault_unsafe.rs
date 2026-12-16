@@ -9,8 +9,8 @@ fn vault_unsafe_operations_are_confined_to_audited_filesystem_leaves() {
         leaves: &[
             AuditedLeaf {
                 path: "src/filesystem/unix.rs",
-                exact_unsafe_tokens: Some(8),
-                exact_safety_comments: Some(8),
+                exact_unsafe_tokens: Some(9),
+                exact_safety_comments: Some(9),
                 require_mmap_options: false,
                 forbid_map_mut: true,
                 required_token_pairs: &[["allow", "unsafe_code"]],

@@ -151,6 +151,17 @@ struct Record {
 }
 
 impl Record {
+    fn watch_keys(&self) -> impl Iterator<Item = (PathBuf, Target)> + '_ {
+        let slot = self.pending.as_ref().map(|pending| match pending {
+            Pending::Staging { slot }
+            | Pending::Ready { slot, .. }
+            | Pending::Cleanup { slot, .. } => slot.as_path(),
+        });
+        std::iter::once(self.target.path())
+            .chain(slot)
+            .map(|path| (watcher_key(path), self.target.clone()))
+    }
+
     fn external_change(&self) -> bool {
         self.conflict
             .as_ref()
@@ -262,8 +273,8 @@ impl ReservedMaterials {
             slots,
             binding: binding.clone(),
             paths: records
-                .keys()
-                .map(|target| (watcher_key(target.path()), target.clone()))
+                .values()
+                .flat_map(Record::watch_keys)
                 .chain(std::iter::once((
                     watcher_key(Target::Schema.path()),
                     Target::Schema,
@@ -616,7 +627,8 @@ impl ReservedMaterials {
         self.locate_slots(vault, path)?;
         let mut schema = false;
         let mut abilities = BTreeSet::new();
-        let targets: Vec<_> = self.targets_under(path).cloned().collect();
+        // A directory event may include both a target and its staged sibling.
+        let targets: BTreeSet<_> = self.targets_under(path).cloned().collect();
         for target in targets {
             // A manual save may have won the name either before staging
             // or during publication. Both cases need a fresh authority check.
@@ -925,11 +937,7 @@ impl ReservedMaterials {
                     result => result.map_err(MaterialError::Journal)?,
                 }
                 sync_dir(&self.state_dir).map_err(MaterialError::Journal)?;
-                self.records.remove(&record.target);
-                if record.target != Target::Schema {
-                    self.paths
-                        .remove(&(watcher_key(record.target.path()), record.target));
-                }
+                self.remove_record(&record.target);
             }
             return Ok(());
         }
@@ -940,10 +948,20 @@ impl ReservedMaterials {
             MAX_RECORD_BYTES,
         )
         .map_err(MaterialError::Journal)?;
-        self.paths
-            .insert((watcher_key(record.target.path()), record.target.clone()));
+        self.remove_record(&record.target);
+        self.paths.extend(record.watch_keys());
         self.records.insert(record.target.clone(), record);
         Ok(())
+    }
+
+    fn remove_record(&mut self, target: &Target) {
+        if let Some(previous) = self.records.remove(target) {
+            for key in previous.watch_keys() {
+                if key.0 != Path::new(FIELDS_SCHEMA_PATH) {
+                    self.paths.remove(&key);
+                }
+            }
+        }
     }
 
     // Write the independent recovery record before clearing the pending
@@ -1755,6 +1773,55 @@ mod tests {
         assert_eq!(fs::read(root.join(path)).unwrap(), b"next");
         assert_eq!(fs::read(root.join(slot)).unwrap(), b"next");
         assert_eq!(fs::read(root.join("moved-skill.md")).unwrap(), b"first");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn restored_access_to_a_pending_slot_retries_its_owner() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if rustix::process::geteuid().as_raw() == 0 {
+            return;
+        }
+        let (_directory, roots, binding) = fixture();
+        let vault = roots.vault().unwrap();
+        let mut state = ReservedMaterials::open(roots.private_dir(), &binding).unwrap();
+        let target = Target::Schema;
+        let path = target.path();
+        let version = Version::Schema(digest(b"next"));
+        state
+            .update(
+                vault,
+                target.clone(),
+                Some((Version::Schema(digest(b"first")), b"first".to_vec())),
+            )
+            .unwrap();
+        let slot = VaultDir::operation_slot(path, &random_digest().unwrap().to_hex()).unwrap();
+        let stamp = vault.stage(path, &slot, b"next").unwrap();
+        let mut record = state.record(&target);
+        record.pending = Some(Pending::Ready {
+            slot: slot.clone(),
+            next: Some(Published {
+                version: version.clone(),
+                stamp,
+            }),
+        });
+        state.save(record).unwrap();
+        assert!(state.tracks_subtree(&slot));
+        drop(state);
+        let root = vault.path_for_watcher();
+        fs::set_permissions(root.join(&slot), fs::Permissions::from_mode(0o000)).unwrap();
+        let mut state = ReservedMaterials::open(roots.private_dir(), &binding).unwrap();
+        state.recover(vault).unwrap();
+        assert!(state.record(&target).external_change());
+        fs::set_permissions(root.join(&slot), fs::Permissions::from_mode(0o600)).unwrap();
+        let (schema, abilities) = state.observe_reserved(vault, &slot).unwrap();
+        assert!(schema && abilities.is_empty());
+        state
+            .update(vault, target, Some((version, b"next".to_vec())))
+            .unwrap();
+        assert_eq!(fs::read(root.join(FIELDS_SCHEMA_PATH)).unwrap(), b"next");
+        assert!(!state.tracks_subtree(&slot));
     }
 
     #[cfg(target_os = "linux")]

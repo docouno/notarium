@@ -968,7 +968,7 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
             col("acknowledged_seq", Int, false),
             col("active", Int, false),
         ],
-        indexes: &["uq_vault_bindings_active"],
+        indexes: &["uq_vault_bindings_active", "idx_vault_bindings_root"],
     },
     TableSpec {
         name: "vault_observations",

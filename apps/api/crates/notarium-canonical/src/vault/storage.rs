@@ -1155,6 +1155,9 @@ pub(super) async fn guarded_candidate_tx(
     } else {
         false
     };
+    // Headerless files often share a digest. Probe the two index ranges
+    // outside this generation first, then check only bindings on this root.
+    // Joining every matching file to its binding makes repeated imports quadratic.
     let result: Option<i64> = query!(
         tx,
         query_scalar,
@@ -1175,13 +1178,25 @@ pub(super) async fn guarded_candidate_tx(
              SELECT binding_generation, 1 FROM vault_observations
              WHERE space_id = $1 AND binding_generation <> $7 AND $8 = 0
                AND path_key_blake3 = $9 AND path_key = $3
-             UNION ALL
-             SELECT binding_generation, 1 FROM vault_observations
-             WHERE space_id = $1 AND binding_generation <> $7 AND $5 = 1 AND disk_digest = $6
          )
          SELECT CAST(1 AS BIGINT) FROM witnesses w CROSS JOIN vault_bindings b
          WHERE b.space_id = $1 AND b.binding_generation = w.generation
            AND (w.needs_same_root = 0 OR b.root_identity = $2)
+         UNION ALL
+         SELECT CAST(1 AS BIGINT)
+         WHERE $5 = 1
+           AND EXISTS (
+               SELECT 1 FROM vault_observations
+               WHERE space_id = $1 AND disk_digest = $6 AND binding_generation < $7
+               UNION ALL
+               SELECT 1 FROM vault_observations
+               WHERE space_id = $1 AND disk_digest = $6 AND binding_generation > $7
+           )
+           AND EXISTS (
+               SELECT 1 FROM vault_bindings b CROSS JOIN vault_observations o
+               WHERE b.space_id = $1 AND b.root_identity = $2 AND b.binding_generation <> $7
+                 AND o.space_id = $1 AND o.disk_digest = $6 AND o.binding_generation = b.binding_generation
+           )
          LIMIT 1",
         fetch_optional,
         binding.scope.space_id.as_str(),

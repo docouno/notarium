@@ -768,7 +768,12 @@ async fn long_vault_keys_preserve_exact_ownership_order_and_purge_on_both_dialec
             .unwrap();
         let mut observations = Vec::new();
         for (serial, suffix) in [(31, "/a.md"), (32, "/b.md"), (33, "-other/c.md")] {
-            let input = candidate(serial, None, &format!("note-{serial}"), "body");
+            let input = candidate(
+                serial,
+                None,
+                &format!("note-{serial}"),
+                &format!("body {serial}"),
+            );
             let created = store
                 .create_note(ctx.clone(), mutation(&ctx, input.create))
                 .await
@@ -789,6 +794,16 @@ async fn long_vault_keys_preserve_exact_ownership_order_and_purge_on_both_dialec
         let [first, second, sibling] = observations.as_slice() else {
             unreachable!()
         };
+        // Only the second observation has this digest. A new path and
+        // identity isolate digest matching from path and file witnesses.
+        let copy = stamp("body 32", 35);
+        let copied_path = path("copy.md");
+        assert!(
+            !store
+                .vault_candidate_is_quarantined(&ctx, &binding, &copied_path, &copy, None)
+                .await
+                .unwrap()
+        );
         assert_eq!(
             store
                 .vault_observation_at(&ctx, &binding, &second.path.key)
@@ -944,6 +959,12 @@ async fn long_vault_keys_preserve_exact_ownership_order_and_purge_on_both_dialec
             .await
             .unwrap();
         let mut fresh = second.clone();
+        assert!(
+            store
+                .vault_candidate_is_quarantined(&ctx, &next, &copied_path, &copy, None)
+                .await
+                .unwrap()
+        );
         assert!(store.has_prior_vault_bindings(&ctx, &next).await.unwrap());
         assert!(
             store
@@ -998,6 +1019,21 @@ async fn long_vault_keys_preserve_exact_ownership_order_and_purge_on_both_dialec
                 .await,
             Ok(ExternalObservationResult::Committed(_))
         ));
+        let other = store
+            .bind_vault(
+                ctx.clone(),
+                ContentDigest::from_bytes([5; 32]),
+                ContentDigest::from_bytes([6; 32]),
+                Some(next.generation),
+            )
+            .await
+            .unwrap();
+        assert!(
+            !store
+                .vault_candidate_is_quarantined(&ctx, &other, &copied_path, &copy, None)
+                .await
+                .unwrap()
+        );
         runtime.shutdown().await.unwrap();
     }
     fixtures.drop_pg_schema(&schema).await;

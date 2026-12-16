@@ -738,6 +738,46 @@ fn conversion_has_no_plaintext_copy_and_checks_atomic_support() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn stage_survives_an_inherited_write_only_owner_acl() {
+    use rustix::fs::{XattrFlags, setxattr};
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::new();
+    let roots = fixture.open();
+    let vault = roots.vault().unwrap();
+    fixture.write(NOTE, b"original");
+    // Linux POSIX ACL xattr version 2, owner -w-, group and other ---.
+    let mut acl = 2u32.to_le_bytes().to_vec();
+    for (tag, mode) in [(1u16, 2u16), (4, 0), (32, 0)] {
+        acl.extend(tag.to_le_bytes());
+        acl.extend(mode.to_le_bytes());
+        acl.extend(u32::MAX.to_le_bytes());
+    }
+    match setxattr(
+        &fixture.vault,
+        "system.posix_acl_default",
+        &acl,
+        XattrFlags::empty(),
+    ) {
+        Err(rustix::io::Errno::OPNOTSUPP) => return,
+        result => result.unwrap(),
+    }
+    vault.probe_conversion(path()).unwrap();
+    let staged = vault.stage(path(), &slot(), b"replacement").unwrap();
+    assert_eq!(
+        fs::metadata(fixture.vault.join(slot()))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    assert!(vault.matches_stamp(&slot(), Some(&staged)).unwrap());
+    assert_eq!(fs::read(fixture.vault.join(NOTE)).unwrap(), b"original");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn conversion_preflight_rejects_a_parent_that_cannot_be_synced() {
     use std::os::unix::fs::PermissionsExt;
 

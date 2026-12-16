@@ -282,8 +282,10 @@ and the current database binding. The canonical writer resolves or creates each 
 If the original directory cannot be inspected, the worker defers the
 possible move until it can distinguish a move from a copy.
 The private journal also keeps a rename pair across restarts if the
-destination cannot be read yet. The worker rechecks the file identity
-before admitting a headerless move.
+destination cannot be read yet. If several moves reuse a destination,
+the worker checks the file identity against each possible source before
+admitting a headerless move. It retires obsolete intermediate names once
+the continuation has been recorded.
 When a folder's spelling changes on Linux, each confirmed file moves
 individually. The previous directory and unrelated files stay in place.
 If canonical renames exchange multiple occupied names while offline, the
@@ -335,8 +337,9 @@ volume again, including on restart. In a sticky Unix directory the
 worker requires ownership of the directory or the target entry.
 On Linux the worker also checks the source, target and private recovery
 directory for immutable or append-only flags and incompatible inherited
-project IDs. Conversion requires a filesystem that exposes these attributes
-and permits renames between the two directories.
+project IDs. An encrypted fscrypt recovery directory requires the same
+encryption policy on the displaced file. Conversion requires a filesystem
+that exposes these attributes and permits renames between the two directories.
 The journal preserves a request with an unknown commit outcome for replay.
 The replay carrier is stored alongside its record in the private data root.
 Portable paths are limited to 32,760 UTF-8 bytes and the local filesystem

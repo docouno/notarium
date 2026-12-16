@@ -282,12 +282,13 @@ impl Worker<'_> {
                     let Ok(source) = super::disk::markdown(&observed) else {
                         return self.conflict(&old_path, ConflictReason::InvalidCarrier, None);
                     };
-                    let matches_head =
+                    let matches_known_revision =
                         carrier::for_observation(source, &current.carrier, current.class, id)
                             .is_ok_and(|normalized| {
-                                digest(normalized.as_bytes()) == current.carrier_digest
+                                let observed = digest(normalized.as_bytes());
+                                observed == old.carrier_digest || observed == current.carrier_digest
                             });
-                    if !matches_head {
+                    if !matches_known_revision {
                         return self
                             .diverged(&old_path, old, &observed.stamp, source, &current)
                             .await;

@@ -636,21 +636,87 @@ mod linux {
         parent.accepts(&target).unwrap();
     }
 
+    // Linux UAPI <linux/fscrypt.h>. Compare the complete policy, including
+    // its key identifier. A private probe inherits the destination's policy
+    // and cannot establish whether the actual displaced file can enter it.
+    #[repr(C)]
+    #[derive(Debug, Eq, PartialEq)]
+    struct EncryptionPolicy {
+        size: u64,
+        bytes: [u8; 24],
+    }
+
+    impl EncryptionPolicy {
+        fn read(file: &File) -> io::Result<Option<Self>> {
+            let info = statx(file, "", AtFlags::EMPTY_PATH, StatxFlags::BASIC_STATS)?;
+            if !info
+                .stx_attributes
+                .contains(rustix::fs::StatxAttributes::ENCRYPTED)
+            {
+                return Ok(None);
+            }
+            // FS_IOC_GET_ENCRYPTION_POLICY_EX encodes only size + version.
+            const GET: libc::Ioctl = libc::_IOWR::<[u8; 9]>(b'f' as u32, 22);
+            let mut policy = Self {
+                size: 24,
+                bytes: [0; 24],
+            };
+            // SAFETY: The live descriptor and initialized repr(C) buffer
+            // are valid for this ioctl. The payload capacity is in size.
+            if unsafe { libc::ioctl(file.as_raw_fd(), GET, &mut policy) } < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Some(policy))
+        }
+
+        fn accepts(&self, file: Option<&Self>) -> io::Result<()> {
+            if file != Some(self) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "conversion would cross an encryption policy boundary",
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn encrypted_recovery_requires_the_same_policy_on_the_displaced_file() {
+        let recovery = EncryptionPolicy {
+            size: 24,
+            bytes: [1; 24],
+        };
+        let different = EncryptionPolicy {
+            size: 24,
+            bytes: [2; 24],
+        };
+        recovery.accepts(Some(&recovery)).unwrap();
+        for policy in [None, Some(&different)] {
+            assert_eq!(
+                recovery.accepts(policy).unwrap_err().kind(),
+                io::ErrorKind::Unsupported
+            );
+        }
+    }
+
     pub(in crate::filesystem) fn check_conversion(
         source: &Dir,
         name: &OsStr,
         recovery: &Dir,
     ) -> io::Result<()> {
-        let directory = |dir: &Dir| {
-            FsXAttr::read(&dir.open_with(".", OpenOptions::new().read(true).maybe_dir(true))?)
-        };
-        let source_attrs = directory(source)?;
-        let recovery_attrs = directory(recovery)?;
+        let directory =
+            |dir: &Dir| dir.open_with(".", OpenOptions::new().read(true).maybe_dir(true));
+        let source_attrs = FsXAttr::read(&directory(source)?)?;
+        let recovery = directory(recovery)?;
+        let recovery_attrs = FsXAttr::read(&recovery)?;
         if let Some(file) = open_observed_file(source, name)? {
             verify_name(&file, name)?;
             let target = FsXAttr::read(&file)?;
             source_attrs.accepts(&target)?;
             recovery_attrs.accepts(&target)?;
+            if let Some(policy) = EncryptionPolicy::read(&recovery)? {
+                policy.accepts(EncryptionPolicy::read(&file)?.as_ref())?;
+            }
         }
         Ok(())
     }

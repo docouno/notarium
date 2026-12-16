@@ -211,6 +211,10 @@ macro_rules! slot_methods {
                 .follow(FollowSymlinks::No);
             platform::set_stage_options(&mut options);
             let mut file = parent.open_with(stage_name, &options)?;
+            // A default ACL can mask owner access despite mode 0600. Set the
+            // mode on our exclusive inode before writing or reopening it.
+            #[cfg(target_os = "linux")]
+            rustix::fs::fchmod(&file, rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR)?;
             file.write_all(bytes)?;
             file.sync_all()?;
             let stamp = stamp_from_file(&file, bytes)?;
