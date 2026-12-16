@@ -515,8 +515,9 @@ pub fn check_conversion_parent(_parent: &Dir) -> io::Result<()> {
     ))
 }
 
-pub(super) fn is_delete_pending(error: &io::Error) -> bool {
+pub(super) fn is_delete_pending_name_error(error: &io::Error) -> bool {
     error.raw_os_error() == Some(ERROR_DELETE_PENDING as i32)
+        || error.kind() == io::ErrorKind::PermissionDenied
 }
 
 pub(super) fn clean_slot(
@@ -539,7 +540,9 @@ pub(super) fn clean_slot(
         Err(error) if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) => {
             return Ok(false);
         }
-        Err(error) if is_delete_pending(&error) => return Ok(false),
+        Err(error) if error.raw_os_error() == Some(ERROR_DELETE_PENDING as i32) => {
+            return Ok(false);
+        }
         Err(error) => return Err(error),
     };
     let metadata = file.metadata()?;
@@ -578,11 +581,7 @@ pub(super) fn clean_slot(
             Ok(true)
         }
         Ok(Some(_)) => Ok(false),
-        Err(error)
-            if error.kind() == io::ErrorKind::PermissionDenied || is_delete_pending(&error) =>
-        {
-            Ok(false)
-        }
+        Err(error) if is_delete_pending_name_error(&error) => Ok(false),
         Err(error) => Err(error),
     }
 }

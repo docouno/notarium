@@ -76,7 +76,7 @@ impl CaptureOwner {
     pub fn belongs_to(&self, old: &NoteId, successor: &NoteId) -> bool {
         match self {
             Self::Note(note) => note == old,
-            Self::Conversion(note) => note == successor,
+            Self::Conversion(note) => note == old || note == successor,
         }
     }
 }

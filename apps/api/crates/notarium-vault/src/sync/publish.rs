@@ -72,26 +72,38 @@ impl Worker<'_> {
         source: &Path,
         stamp: Option<&FileStamp>,
     ) -> Result<bool, VaultError> {
-        let pending = self.journal.intents_for_note(id).find(|intent| {
-            let Action::Publish(action) = &intent.action else {
-                return false;
-            };
-            action.purpose == PublishPurpose::Note
-                && &action.desired.note == id
-                && ((intent.target == source
-                    && action
-                        .expected
-                        .as_ref()
-                        .is_some_and(|old| Some(old) != stamp))
-                    || action
-                        .retire
-                        .as_ref()
-                        .is_some_and(|(path, old)| path == source && Some(old) != stamp))
-        });
-        match pending.cloned() {
-            Some(mut intent) => Ok(self.abandon_preparation(&mut intent)? == Abandon::Done),
-            None => Ok(true),
+        let pending: Vec<_> = self
+            .journal
+            .intents_for_note(id)
+            .filter(|intent| {
+                let Action::Publish(action) = &intent.action else {
+                    return false;
+                };
+                action.purpose == PublishPurpose::Note
+                    && &action.desired.note == id
+                    && ((intent.target == source
+                        && action
+                            .expected
+                            .as_ref()
+                            .is_some_and(|old| Some(old) != stamp))
+                        || action
+                            .retire
+                            .as_ref()
+                            .is_some_and(|(path, old)| path == source && Some(old) != stamp))
+            })
+            .cloned()
+            .collect();
+        for mut intent in pending {
+            match self.abandon_preparation(&mut intent)? {
+                Abandon::Done => {}
+                Abandon::ConflictRecorded => return Ok(false),
+                Abandon::Active => {
+                    self.conflict(&intent.target, ConflictReason::UnresolvedPublication, None)?;
+                    return Ok(false);
+                }
+            }
         }
+        Ok(true)
     }
 
     pub(super) async fn materialize(&mut self, id: &NoteId) -> Result<(), VaultError> {
@@ -245,7 +257,7 @@ impl Worker<'_> {
             };
             if let Some(observed) = observed {
                 if !self.release_changed_source(id, &old_path, Some(&observed.stamp))? {
-                    return self.conflict(&target, ConflictReason::UnresolvedPublication, None);
+                    return Ok(());
                 }
                 // An editor can atomically replace a file with identical bytes.
                 if old.file.digest != observed.stamp.digest && observed.bytes != bytes.as_bytes() {
@@ -517,7 +529,7 @@ impl Worker<'_> {
         stamp: FileStamp,
         captured: Option<CapturedFile>,
         previous: Option<VaultObservation>,
-        known_handoffs: Option<&[VaultHandoff]>,
+        recovery_handoffs: Option<&HashMap<&NoteId, &VaultHandoff>>,
     ) -> Result<bool, VaultError> {
         let Action::Publish(action) = &intent.action else {
             unreachable!("installation requires a publication intent");
@@ -550,19 +562,20 @@ impl Worker<'_> {
             return Ok(false);
         }
         // A conversion owns the last SQL path, including the source of
-        // a move whose destination has not been acknowledged.
+        // a move whose destination has not been acknowledged. Reuse the
+        // recovery snapshot on hits, and reload on misses so a concurrent
+        // mint_and_purge committed after the snapshot cannot be missed.
         let loaded_handoffs;
-        let handoffs = match known_handoffs {
-            Some(handoffs) => handoffs,
+        let handoff = match recovery_handoffs.and_then(|map| map.get(&desired.note).copied()) {
+            Some(handoff) => Some(handoff),
             None => {
                 loaded_handoffs = HandoffTracker::load(&self.store, ctx, &self.binding).await?;
-                &loaded_handoffs
+                loaded_handoffs
+                    .iter()
+                    .find(|handoff| handoff.old_note == desired.note)
             }
         };
-        if let Some(handoff) = handoffs
-            .iter()
-            .find(|handoff| handoff.new_note.is_some() && handoff.old_note == desired.note)
-        {
+        if let Some(handoff) = handoff.filter(|handoff| handoff.new_note.is_some()) {
             // A move can leave two plaintext names until the observation
             // commits. Both belong to the same conversion during recovery.
             let source = Path::new(&handoff.observation.path.relative);
@@ -600,7 +613,7 @@ impl Worker<'_> {
         self.finish_publication(intent, captured)?;
         // During recovery, defer withdrawal execution to the post-loop pass so
         // a sibling conversion intent reuses the same planned withdrawal.
-        if known_handoffs.is_none() {
+        if recovery_handoffs.is_none() {
             self.recover_withdrawal(&withdrawal).await?;
         }
         Ok(false)
@@ -637,11 +650,11 @@ impl Worker<'_> {
             .cloned();
         if let Some(intent) = &mut previous {
             match publication::is_empty_preparation(self.vault, intent) {
-                Ok(true) => {
-                    if self.abandon_preparation(intent)? == Abandon::Done {
-                        previous = None;
-                    }
-                }
+                Ok(true) => match self.abandon_preparation(intent)? {
+                    Abandon::Done => previous = None,
+                    Abandon::ConflictRecorded => return Ok(None),
+                    Abandon::Active => {}
+                },
                 Ok(false) => {}
                 Err(error) if path_error(&error) => {
                     self.conflict(&target, ConflictReason::UnsafePath, None)?;
@@ -1023,7 +1036,7 @@ impl Worker<'_> {
         }
         if self
             .store
-            .read_vault_note(&self.config.context, &old.note)
+            .vault_note_head(&self.config.context, &old.note)
             .await?
             .is_some()
             && self.cancel_unapplied_withdrawal(intent)?
@@ -1567,23 +1580,40 @@ impl Worker<'_> {
             })
             .cloned()
             .collect();
+        let abandoned_notes: Vec<Intent> = self
+            .journal
+            .intents_at(target)
+            .filter(|intent| {
+                matches!(&intent.action, Action::Publish(action)
+                    if action.purpose == PublishPurpose::Note && action.abandoned
+                    && action.desired.note == handoff.old_note)
+            })
+            .cloned()
+            .collect();
         let planned = current_conversion.is_some();
-        let transfer_owner = CaptureOwner::Note(handoff.old_note.clone());
+        let transfer_owner = CaptureOwner::Conversion(successor.clone());
         let mut transfer = None;
         let mut applied_successor = None;
-        let expected = if let Some(intent) = installed {
+        let mut installed_expected = None;
+        if let Some(mut intent) = installed {
             match publication::recover_published(self.vault, &intent) {
                 Ok(Some(Placement::Applied { stamp, captured })) => {
                     transfer = Some((intent, captured));
-                    Some(stamp)
+                    installed_expected = Some(Some(stamp));
                 }
                 Ok(Some(Placement::Conflict(path))) => {
                     self.conflict(target, ConflictReason::ChangedWhilePublishing, path)?;
                     return Ok(ConversionPublication::Pending);
                 }
                 Ok(None) => {
-                    self.conflict(target, ConflictReason::ChangedWhilePublishing, None)?;
-                    return Ok(ConversionPublication::Pending);
+                    match self.abandon_preparation_as(&mut intent, Some(transfer_owner.clone()))? {
+                        Abandon::Done => {}
+                        Abandon::ConflictRecorded => return Ok(ConversionPublication::Pending),
+                        Abandon::Active => {
+                            self.conflict(target, ConflictReason::ChangedWhilePublishing, None)?;
+                            return Ok(ConversionPublication::Pending);
+                        }
+                    }
                 }
                 Err(error) if path_error(&error) => {
                     self.conflict(target, ConflictReason::UnsafePath, None)?;
@@ -1591,6 +1621,9 @@ impl Worker<'_> {
                 }
                 Err(error) => return Err(error.into()),
             }
+        }
+        let expected = if let Some(expected) = installed_expected {
+            expected
         } else {
             let mut applied_prior_idx = None;
             let mut applied_prior = None;
@@ -1694,11 +1727,11 @@ impl Worker<'_> {
             )?;
         }
         if let Some((prior, captured)) = transfer {
-            // Both the original inode and any chained replacement belong to
-            // handoff.old_note so cleanup tracking survives A -> B -> C.
+            // Attribute transferred plaintext/chained captures to the current
+            // successor so cleanup tracking holds across A -> B -> C and RPC replays.
             self.finish_publication_as(prior, captured, Some(transfer_owner.clone()))?;
         }
-        for mut prior in prior_conversions {
+        for mut prior in prior_conversions.into_iter().chain(abandoned_notes) {
             match self.abandon_preparation_as(&mut prior, Some(transfer_owner.clone()))? {
                 Abandon::Done => {}
                 Abandon::ConflictRecorded => return Ok(ConversionPublication::Pending),
@@ -1872,6 +1905,10 @@ impl Worker<'_> {
             .iter()
             .map(|handoff| (Path::new(&handoff.observation.path.relative), handoff))
             .collect();
+        let handoffs_by_old_note: HashMap<&NoteId, &VaultHandoff> = handoffs
+            .iter()
+            .map(|handoff| (&handoff.old_note, handoff))
+            .collect();
         let intents: Vec<_> = self.journal.intents().cloned().collect();
         for mut intent in intents {
             self.check_stop()?;
@@ -1879,14 +1916,19 @@ impl Worker<'_> {
                 continue;
             };
             let desired = &action.desired;
-            if action.abandoned {
-                self.abandon_preparation(&mut intent)?;
-                continue;
-            }
             let target_handoff = handoffs_by_target.get(intent.target.as_path()).copied();
             if action.purpose == PublishPurpose::Conversion
                 && target_handoff.is_some_and(|handoff| handoff.new_note.is_some())
             {
+                continue;
+            }
+            let purge_owner = (action.purpose == PublishPurpose::Conversion)
+                .then_some(target_handoff)
+                .flatten()
+                .filter(|handoff| handoff.new_note.is_none())
+                .map(|handoff| CaptureOwner::Note(handoff.old_note.clone()));
+            if action.abandoned {
+                self.abandon_preparation_as(&mut intent, purge_owner)?;
                 continue;
             }
             match publication::recover_published(self.vault, &intent) {
@@ -1907,7 +1949,7 @@ impl Worker<'_> {
                             stamp,
                             captured,
                             expected,
-                            Some(handoffs),
+                            Some(&handoffs_by_old_note),
                         )
                         .await?;
                         continue;
@@ -1935,7 +1977,36 @@ impl Worker<'_> {
                     // Admit any intervening editor save against the original
                     // SQL base before the seed or conversion acts on the file.
                     if action.purpose == PublishPurpose::Note && action.expected.is_some() {
-                        self.abandon_preparation(&mut intent)?;
+                        let (note, revision) =
+                            (action.desired.note.clone(), action.desired.revision.clone());
+                        if self.abandon_preparation(&mut intent)? != Abandon::Active {
+                            continue;
+                        }
+                        let still_live_target = self
+                            .store
+                            .vault_note_head(&self.config.context, &note)
+                            .await?
+                            .is_some_and(|head| head.revision == revision)
+                            && match self.vault.entry_kind(&intent.target) {
+                                Ok(Some(_)) => true,
+                                Ok(None) => false,
+                                Err(error) if path_error(&error) => {
+                                    self.conflict(
+                                        &intent.target,
+                                        ConflictReason::UnsafePath,
+                                        None,
+                                    )?;
+                                    continue;
+                                }
+                                Err(error) => return Err(error.into()),
+                            };
+                        if !still_live_target {
+                            self.conflict(
+                                &intent.target,
+                                ConflictReason::UnresolvedPublication,
+                                None,
+                            )?;
+                        }
                         continue;
                     }
                     let desired = &action.desired;
@@ -1961,7 +2032,8 @@ impl Worker<'_> {
                         {
                             self.plan_withdrawal(&intent.target, expected, &handoff.old_note)?;
                         }
-                        if self.abandon_preparation(&mut intent)? == Abandon::Active {
+                        if self.abandon_preparation_as(&mut intent, purge_owner)? == Abandon::Active
+                        {
                             self.conflict(
                                 &intent.target,
                                 ConflictReason::UnresolvedPublication,

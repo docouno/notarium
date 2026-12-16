@@ -2776,19 +2776,17 @@ async fn chained_conversion_retains_original_plaintext_owner_for_cleanup_pending
         new_slug: None,
         encrypted_carrier: cipher_c.clone(),
     };
+    let mint_c_mutation = Mutation {
+        identity: identity(&fixture.scope, 251),
+        preconditions: Preconditions {
+            revision: Some(mint_b.value.new_note.revision.clone()),
+            ..Default::default()
+        },
+        input: mint_c_req,
+    };
     fixture
         .store
-        .mint_and_purge(
-            ctx.clone(),
-            Mutation {
-                identity: identity(&fixture.scope, 251),
-                preconditions: Preconditions {
-                    revision: Some(mint_b.value.new_note.revision.clone()),
-                    ..Default::default()
-                },
-                input: mint_c_req.clone(),
-            },
-        )
+        .mint_and_purge(ctx.clone(), mint_c_mutation.clone())
         .await
         .unwrap();
 
@@ -2856,13 +2854,23 @@ async fn chained_conversion_retains_original_plaintext_owner_for_cleanup_pending
         serde_json::from_slice(&fs::read(capture_files[0].path()).unwrap()).unwrap();
     assert_eq!(
         capture_json["owner"],
-        serde_json::json!({ "Note": note_a }),
-        "chained transfer capture must remain owned by original note A"
+        serde_json::json!({ "Conversion": note_c }),
+        "chained transfer capture must be attributed to current successor C"
+    );
+    let pending = worker
+        .mint_and_purge(mint_c_mutation.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        pending.publication,
+        ConversionPublication::CleanupPending,
+        "RPC replay B -> C must report CleanupPending while plaintext A is held"
     );
 
-    // Release the held handle and reconcile; cleanup must finish completely.
+    // Release the held handle; RPC replay B -> C must now clean up and report Complete.
     drop(held_plaintext);
-    worker.reconcile().await.unwrap();
+    let complete = worker.mint_and_purge(mint_c_mutation).await.unwrap();
+    assert_eq!(complete.publication, ConversionPublication::Complete);
     let cleared = ready(&mut worker.status(), |state| state.conflicts.is_empty()).await;
     assert!(cleared.conflicts.is_empty(), "{cleared:?}");
     worker.shutdown().await.unwrap();
@@ -3023,6 +3031,128 @@ async fn coexisting_applied_note_and_transferred_conversion_on_offline_purge_has
         leftover.is_empty(),
         "leftover journal records: {leftover:?}"
     );
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn release_changed_source_with_partial_stage_does_not_deadlock_renamed_target() {
+    use notarium_core::ports::RenameNote;
+    use notarium_vault::filesystem::VaultDir;
+
+    let fixture = Fixture::open().await;
+    let note = fixture.create("before-rename", 255).await;
+    let worker = fixture.start().await;
+    let old_rel = Path::new("before-rename.md");
+    let old_file = fixture.root.join(old_rel);
+    ready(&mut worker.status(), |_| {
+        disk_id(&old_file) == Some(note.clone())
+    })
+    .await;
+    worker.shutdown().await.unwrap();
+
+    let ctx = context(&fixture.scope);
+    let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
+    let vault = fixture.roots.vault().unwrap();
+    let s0 = vault.read(old_rel, 8192).unwrap().unwrap();
+    let base = fixture
+        .store
+        .read_vault_note(&ctx, &note)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Leave an unstamped Note intent for old.md with a partial stage file,
+    // touch old.md offline (changing its stamp), and rename the note in SQL to after-rename.md.
+    let operation = ContentDigest::from_bytes([255; 32]);
+    let slot = VaultDir::operation_slot(old_rel, &operation.to_hex()).unwrap();
+    let slot_path = fixture.root.join(&slot);
+    fs::write(&slot_path, "# Partial stage bytes").unwrap();
+    let record = fixture
+        .roots
+        .data_root()
+        .root()
+        .join(format!("vault-notes-{}", binding.scope.space_id))
+        .join(binding.generation.to_hex())
+        .join(format!("{}.intent", operation.to_hex()));
+    let intent = serde_json::json!({
+        "scope": binding.scope,
+        "generation": binding.generation,
+        "id": operation,
+        "target": old_rel,
+        "disposing": false,
+        "action": { "Publish": {
+            "desired": { "note": note, "revision": base.note.revision,
+                "carrier_digest": base.carrier_digest,
+                "disk_digest": ContentDigest::from_bytes([254; 32]) },
+            "purpose": "Note", "expected": s0.stamp, "staged": null,
+            "retire": null, "abandoned": false,
+        }}
+    });
+    fs::write(&record, serde_json::to_vec(&intent).unwrap()).unwrap();
+
+    let edited_body = carrier::materialize("# Offline edit\n", DocClass::UserDoc, &note).unwrap();
+    let tmp = fixture.root.join("touch.tmp");
+    fs::write(&tmp, &edited_body).unwrap();
+    fs::rename(&tmp, &old_file).unwrap();
+
+    fixture
+        .store
+        .rename_note(
+            ctx.clone(),
+            Mutation {
+                identity: identity(&fixture.scope, 253),
+                preconditions: Preconditions::default(),
+                input: RenameNote {
+                    note: note.clone(),
+                    slug: "after-rename".into(),
+                    plan: None,
+                    title: None,
+                },
+            },
+        )
+        .await
+        .unwrap();
+
+    let worker = fixture.start().await;
+    let mut status = worker.status();
+    let held = ready(&mut status, |state| !state.conflicts.is_empty()).await;
+    let slot_str = slot.to_string_lossy().into_owned();
+    assert!(
+        held.conflicts.iter().any(|issue| {
+            issue.path == slot_str && issue.reason == ConflictReason::UnresolvedPublication
+        }),
+        "{held:?}"
+    );
+    assert!(
+        !held
+            .conflicts
+            .iter()
+            .any(|issue| issue.path == "after-rename.md"),
+        "partial stage conflict at old.md must not poison renamed target after-rename.md: {held:?}"
+    );
+
+    // Live deletion of the partial stage must clear the slot conflict without
+    // leaving a permanent deadlock on after-rename.md.
+    fs::remove_file(&slot_path).unwrap();
+    let settled = tokio::time::timeout(
+        Duration::from_secs(10),
+        ready(&mut status, |state| {
+            !state.conflicts.iter().any(|issue| issue.path == slot_str)
+        }),
+    )
+    .await
+    .expect("live removal of partial stage must clear slot conflict");
+    assert!(
+        !settled
+            .conflicts
+            .iter()
+            .any(|issue| issue.path == "after-rename.md"
+                && issue.reason == ConflictReason::UnresolvedPublication),
+        "{settled:?}"
+    );
+    assert!(!record.exists());
     worker.shutdown().await.unwrap();
     fixture.runtime.shutdown().await.unwrap();
 }

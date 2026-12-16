@@ -548,16 +548,32 @@ fn cleanup_retry_propagates_the_source_directory_sync_failure() {
     // Rename needs search and write access. Reopening for sync also needs read access.
     fs::set_permissions(&source, fs::Permissions::from_mode(0o300)).unwrap();
     let first = vault.clean_capture_durable(&slot, &expected, false, || Ok(()));
-    let parked_before_retry = fs::read(&parked);
-    let lookup = vault.recovered_capture(&slot);
-    let retry = vault.clean_capture_durable(&slot, &expected, false, || Ok(()));
+    let retries = [0o300, 0o200, 0o000].map(|mode| {
+        fs::set_permissions(&source, fs::Permissions::from_mode(mode)).unwrap();
+        let lookup = vault.recovered_capture(&slot);
+        let retry = vault.clean_capture_durable(&slot, &expected, false, || Ok(()));
+        (mode, lookup, retry, fs::read(&parked))
+    });
     fs::set_permissions(&source, fs::Permissions::from_mode(0o700)).unwrap();
 
     assert_eq!(first.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
-    assert_eq!(parked_before_retry.unwrap(), b"captured");
-    assert_eq!(lookup.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
-    assert_eq!(retry.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
-    assert_eq!(fs::read(parked).unwrap(), b"captured");
+    for (mode, lookup, retry, retained) in retries {
+        assert_eq!(
+            lookup.unwrap(),
+            Some(parked.clone()),
+            "lookup with source mode {mode:#o}"
+        );
+        assert!(
+            matches!(retry.unwrap(), CaptureCleanup::Retained { path } if path == parked),
+            "cleanup with source mode {mode:#o} must retain the private capture without unlinking"
+        );
+        assert_eq!(retained.unwrap(), b"captured", "source mode {mode:#o}");
+    }
+    let final_cleanup = vault
+        .clean_capture_durable(&slot, &expected, false, || Ok(()))
+        .unwrap();
+    assert!(matches!(final_cleanup, CaptureCleanup::Removed));
+    assert!(!parked.exists());
 }
 
 #[cfg(target_os = "linux")]

@@ -679,7 +679,10 @@ impl<'a> Worker<'a> {
                     })
             }
         }) || self.journal.captures().values().any(|capture| {
-            touched(&capture.slot) || (self.inventory_incomplete && touched(&capture.target))
+            let slot_in_vault = capture.unlocated
+                || capture.retained_at == self.vault.path_for_watcher().join(&capture.slot);
+            (slot_in_vault && touched(&capture.slot))
+                || (self.inventory_incomplete && touched(&capture.target))
         })
     }
 

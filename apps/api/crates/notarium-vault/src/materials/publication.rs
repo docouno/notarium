@@ -371,7 +371,7 @@ impl ReservedMaterials {
                         preserved_path: None,
                     },
                 );
-                return Ok(());
+                return self.update_ability(vault, note, None);
             };
             // Project renames can exchange two occupied Skill paths while
             // offline. Retire a former owner only after confirming that it
@@ -1107,6 +1107,162 @@ mod tests {
         state.withdraw_ability(vault, &note).unwrap();
 
         assert!(state.conflicts().next().is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sync_ability_withdraws_a_skill_after_its_project_path_becomes_invalid() {
+        use notarium_canonical::{
+            CanonicalConfig, CanonicalRuntime, CreateFolderSpec, CreateSpaceSpec,
+        };
+        use notarium_core::{
+            auth::{EngineAuthContext, SpaceGrant, SpaceKind, SpaceRole, VerifiedHuman},
+            classes::DocClass,
+            ids::{
+                CommandKey, FolderId, GrantId, InstallationId, LeaseEpoch, PrincipalId, RequestId,
+            },
+            ports::{
+                CallBudget, CreateNoteAt, Mutation, NoteDestination, NoteWritePort, Preconditions,
+                RenameProject,
+            },
+            receipt::CommandIdentity,
+        };
+        use std::time::Duration;
+
+        let (_directory, roots, binding) = fixture();
+        let vault = roots.vault().unwrap();
+        let mut state = ReservedMaterials::open(roots.private_dir(), &binding).unwrap();
+        let config = CanonicalConfig::local_default(
+            InstallationId::from_bytes([1; 16]),
+            roots.data_root().clone(),
+        );
+        let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
+        let scope = &binding.scope;
+        let actor = PrincipalId::from_bytes([1; 16]);
+        let epoch = LeaseEpoch::new(1).unwrap();
+        store
+            .create_space(CreateSpaceSpec {
+                space_id: scope.space_id.clone(),
+                incarnation: scope.incarnation,
+                root_folder_id: FolderId::from_bytes([1; 16]),
+                kind: SpaceKind::Personal,
+                slug: "fixture".into(),
+                owner: actor.clone(),
+                active_epoch: epoch,
+                initial_last_seq: SpaceSeq::ZERO,
+                created_at: None,
+            })
+            .await
+            .unwrap();
+        let project = FolderId::from_bytes([2; 16]);
+        store
+            .create_folder(CreateFolderSpec {
+                scope: scope.clone(),
+                active_epoch: epoch,
+                folder_id: project.clone(),
+                parent: None,
+                slug: "project".into(),
+                display_name: "Project".into(),
+                is_project: true,
+                project_slug: Some("project".into()),
+                actor: actor.clone(),
+                timestamp: None,
+            })
+            .await
+            .unwrap();
+        let auth = VerifiedHuman::attest(
+            actor.clone(),
+            GrantId::from_bytes([1; 16]),
+            BTreeMap::from([(
+                scope.space_id.clone(),
+                SpaceGrant {
+                    role: SpaceRole::Owner,
+                    read_classes: DocClass::all(),
+                    write_classes: DocClass::all(),
+                    project_root: None,
+                },
+            )]),
+            true,
+        )
+        .with_human_management(true);
+        let ctx = SpaceContext::new(
+            EngineAuthContext::for_human(auth),
+            scope.clone(),
+            CallBudget {
+                request: RequestId::from_bytes([1; 16]),
+                cancellation: Default::default(),
+                remaining: Duration::from_secs(15),
+            },
+        )
+        .unwrap();
+        let identity = |tag| CommandIdentity {
+            scope: scope.clone(),
+            actor: actor.clone(),
+            key: CommandKey::from_bytes([tag; 16]),
+            hash: ContentDigest::from_bytes([tag; 32]),
+        };
+        let note = NoteId::from_bytes([1; 16]);
+        let carrier = "---\nclass: skill\nkind: skill\nname: audit\n---\n# Audit\n";
+        store
+            .create_note_at(
+                ctx.clone(),
+                Mutation {
+                    identity: identity(1),
+                    preconditions: Preconditions::default(),
+                    input: CreateNoteAt {
+                        note: note.clone(),
+                        destination: NoteDestination::EnsureSuffix {
+                            base: Some(project.clone()),
+                            suffix: ".abilities".into(),
+                        },
+                        slug: "audit".into(),
+                        class: DocClass::Skill,
+                        carrier: carrier.into(),
+                        folder_page: false,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        state
+            .sync_ability(vault, &store, &ctx, &note)
+            .await
+            .unwrap();
+        let old_path = vault.path_for_watcher().join("project/.abilities/audit.md");
+        assert_eq!(fs::read_to_string(&old_path).unwrap(), carrier);
+
+        store
+            .rename_project(
+                ctx.clone(),
+                Mutation {
+                    identity: identity(2),
+                    preconditions: Preconditions::default(),
+                    input: RenameProject {
+                        folder: project,
+                        name: ".hidden".into(),
+                        display_name: None,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        state
+            .sync_ability(vault, &store, &ctx, &note)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            state
+                .conflicts()
+                .find(|conflict| conflict.kind == ReservedConflictKind::InvalidPath),
+            Some(&ReservedConflict {
+                path: ".hidden/.abilities/audit.md".into(),
+                kind: ReservedConflictKind::InvalidPath,
+                preserved_path: None,
+            })
+        );
+        assert!(!old_path.exists());
+        runtime.shutdown().await.unwrap();
     }
 
     #[cfg(unix)]

@@ -116,23 +116,24 @@ enum Parked {
 }
 
 fn has_parked_capture(dir: &Dir, name: &OsStr) -> io::Result<bool> {
-    let checked = present(dir.symlink_metadata(name)).and_then(|metadata| {
-        if metadata.is_none() {
-            return Ok(false);
-        }
-        platform::verify_parked_capture(dir, name)?;
-        Ok(true)
-    });
+    let metadata = present(dir.symlink_metadata(name));
     #[cfg(windows)]
-    if checked.as_ref().is_err_and(platform::is_delete_pending) {
+    if metadata
+        .as_ref()
+        .is_err_and(platform::is_delete_pending_name_error)
+    {
         // The name remains occupied until the final handle closes.
         return Ok(true);
     }
-    checked
+    if metadata?.is_none() {
+        return Ok(false);
+    }
+    platform::verify_parked_capture(dir, name)?;
+    Ok(true)
 }
 
 impl VaultDir {
-    /// Report a durable relocation even if the original slot vanished before
+    /// Report a durable private capture even if the original slot vanished before
     /// the operation journal could acknowledge cleanup.
     pub(super) fn find_recovered_capture(&self, slot: &Path) -> io::Result<Option<PathBuf>> {
         let (source_path, name) = split_target(slot)?;
@@ -143,13 +144,12 @@ impl VaultDir {
         if !has_parked_capture(&recovery, name)? {
             return Ok(None);
         }
-        if let Some(parent) = self.probe_capture_source(source_path, |parent| {
-            // Opening the exact directory can succeed without search access.
-            let _ = present(parent.symlink_metadata(name))?;
-            Ok(parent)
-        })? {
-            sync_dir(&parent)?;
-        }
+        let _ = self.probe_capture_source(source_path, |parent| {
+            if present(parent.symlink_metadata(name))?.is_none() {
+                sync_dir(&parent)?;
+            }
+            Ok(())
+        })?;
         sync_dir(&recovery)?;
         Ok(Some(self.recovery.path.join(name)))
     }
@@ -212,7 +212,7 @@ impl VaultDir {
                     }
                     Ok(Some(_)) => false,
                     #[cfg(windows)]
-                    Err(error) if platform::is_delete_pending(&error) => {
+                    Err(error) if platform::is_delete_pending_name_error(&error) => {
                         return Ok(CaptureCleanup::Retained { path });
                     }
                     Err(error) => return Err(error),
@@ -228,10 +228,7 @@ impl VaultDir {
                         Ok(CaptureCleanup::Absent)
                     }
                     #[cfg(windows)]
-                    Err(error)
-                        if error.kind() == io::ErrorKind::PermissionDenied
-                            || platform::is_delete_pending(&error) =>
-                    {
+                    Err(error) if platform::is_delete_pending_name_error(&error) => {
                         Ok(CaptureCleanup::Retained { path })
                     }
                     Err(error) => Err(error),
@@ -253,6 +250,23 @@ impl VaultDir {
         {
             Err(error) if path_error(&error) => Ok(None),
             result => result,
+        }
+    }
+
+    fn sync_capture_source(&self, source_path: &Path, name: &OsStr) -> io::Result<Option<bool>> {
+        match self.open_dir_exact(source_path) {
+            Ok(Some(parent)) => {
+                let occupied = present(parent.symlink_metadata(name))?.is_some();
+                if !occupied {
+                    sync_dir(&parent)?;
+                }
+                Ok(Some(occupied))
+            }
+            Ok(None) => Ok(None),
+            Err(error) if path_error(&error) && error.kind() != io::ErrorKind::PermissionDenied => {
+                Ok(None)
+            }
+            Err(error) => Err(error),
         }
     }
 
@@ -279,19 +293,18 @@ impl VaultDir {
             }
             // The verified private capture survives changes to its former
             // parent. Inspect a shared slot only through that exact directory.
-            let shared = self.probe_capture_source(source_path, |parent| {
-                let occupied = present(parent.symlink_metadata(name))?.is_some();
-                Ok((parent, occupied))
-            })?;
-            if let Some((parent, false)) = &shared {
-                // Replay may have observed the private name before the
-                // first operation reached the source directory barrier.
-                sync_dir(parent)?;
-            }
+            // If the source directory barrier cannot be verified due to
+            // permissions, retain the private copy instead of unlinking it.
+            let shared = match self.sync_capture_source(source_path, name) {
+                Ok(shared) => shared,
+                Err(error) if error.kind() == io::ErrorKind::PermissionDenied => Some(true),
+                Err(error) => return Err(error),
+            };
             sync_dir(recovery)?;
-            if matches!(shared, Some((_, true))) {
-                // Both names survived, or an editor repopulated the shared
-                // slot after parking. Do not consume either independent entry.
+            if shared == Some(true) {
+                // Both names survived, the source barrier could not be verified,
+                // or an editor repopulated the shared slot after parking. Do not
+                // consume either independent entry.
                 return Ok(Parked::Shared(private));
             }
             return Ok(Parked::Private {
