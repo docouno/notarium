@@ -4,7 +4,9 @@ use std::{
 };
 
 use crate::{
-    filesystem::{CapturedFile, FileStamp, Publication, PublishMode, VaultDir, Withdrawal},
+    filesystem::{
+        CapturedFile, FileStamp, Publication, PublishMode, VaultDir, Withdrawal, same_file_content,
+    },
     journal::{Action, DesiredFile, Intent, Journal, PublishAction, PublishPurpose},
     paths::digest,
 };
@@ -23,14 +25,14 @@ pub(crate) enum Placement {
 /// Start with a durable intent even for no-replace creation. A filename slot
 /// is never derived from a user's requested name.
 pub(crate) fn plan(
-    journal: &Journal,
+    journal: &mut Journal,
     target: PathBuf,
     expected: Option<FileStamp>,
     desired: DesiredFile,
     purpose: PublishPurpose,
     retire: Option<(PathBuf, FileStamp)>,
 ) -> io::Result<Intent> {
-    journal.intent(
+    journal.plan_intent(
         target,
         Action::Publish(Box::new(PublishAction {
             desired,
@@ -45,7 +47,7 @@ pub(crate) fn plan(
 
 pub(crate) fn place(
     vault: &VaultDir,
-    journal: &Journal,
+    journal: &mut Journal,
     intent: &mut Intent,
     bytes: &[u8],
 ) -> io::Result<Placement> {
@@ -72,21 +74,33 @@ pub(crate) fn place(
     };
     let displaced = VaultDir::displaced_slot(&slot)?;
     let Some(stage) = staged else {
-        if vault.entry_kind(&slot)?.is_some() || vault.entry_kind(&displaced)?.is_some() {
-            // The record was durable but the staged object's fingerprint was
-            // not. Preserve the unproven object for explicit resolution.
-            return Ok(Placement::Conflict(first_present(
-                vault,
-                [&slot, &displaced],
-            )?));
+        if vault.entry_kind(&displaced)?.is_some() || vault.recovered_capture(&displaced)?.is_some()
+        {
+            return Ok(Placement::Conflict(
+                first_present(vault, [&slot, &displaced])?.or(vault.recovered_capture(&displaced)?),
+            ));
         }
-        if expected.is_none() && vault.entry_kind(target)?.is_some() {
-            return Ok(Placement::Conflict(None));
-        }
-        vault.prepare_parent(target, mode)?;
-        let stamp = vault.stage(target, &slot, bytes)?;
+        let stamp = if vault.entry_kind(&slot)?.is_some() {
+            match vault.read_durable_stage(&slot, MAX_NOTE_BYTES) {
+                Ok(Some(file)) if file.stamp.digest == desired.disk_digest => file.stamp,
+                Ok(_) => return Ok(Placement::Conflict(Some(slot))),
+                Err(error) if crate::filesystem::path_error(&error) => {
+                    return Ok(Placement::Conflict(Some(slot)));
+                }
+                Err(error) => return Err(error),
+            }
+        } else {
+            if let Some(path) = vault.recovered_capture(&slot)? {
+                return Ok(Placement::Conflict(Some(path)));
+            }
+            if expected.is_none() && vault.entry_kind(target)?.is_some() {
+                return Ok(Placement::Conflict(None));
+            }
+            vault.prepare_parent(target, mode)?;
+            vault.stage(target, &slot, bytes)?
+        };
         *staged = Some(stamp);
-        journal.save(intent)?;
+        journal.save_intent(intent)?;
         return place(vault, journal, intent, bytes);
     };
     if let Some(applied) =
@@ -107,6 +121,48 @@ pub(crate) fn place(
             Ok(Placement::Conflict(preserved))
         }
     }
+}
+
+/// Recover a stage whose bytes reached disk before its stamp reached the journal.
+pub(crate) fn recover_stage_stamp(
+    vault: &VaultDir,
+    intent: &Intent,
+) -> io::Result<Option<FileStamp>> {
+    let Action::Publish(action) = &intent.action else {
+        return Ok(None);
+    };
+    if action.staged.is_some() || action.abandoned {
+        return Ok(None);
+    }
+    let stage = slot(intent)?;
+    let displaced = VaultDir::displaced_slot(&stage)?;
+    if vault.entry_kind(&displaced)?.is_some()
+        || vault.recovered_capture(&displaced)?.is_some()
+        || vault.recovered_capture(&stage)?.is_some()
+    {
+        return Ok(None);
+    }
+    Ok(vault
+        .read_durable_stage(&stage, MAX_NOTE_BYTES)?
+        .filter(|file| file.stamp.digest == action.desired.disk_digest)
+        .map(|file| file.stamp))
+}
+
+/// A no-replace preparation without any remaining file can be staged again.
+pub(crate) fn is_empty_preparation(vault: &VaultDir, intent: &Intent) -> io::Result<bool> {
+    let Action::Publish(action) = &intent.action else {
+        return Ok(false);
+    };
+    if action.expected.is_some() || action.staged.is_none() || intent.disposing {
+        return Ok(false);
+    }
+    let stage = slot(intent)?;
+    let displaced = VaultDir::displaced_slot(&stage)?;
+    Ok(vault.entry_kind(&intent.target)?.is_none()
+        && vault.entry_kind(&stage)?.is_none()
+        && vault.entry_kind(&displaced)?.is_none()
+        && vault.recovered_capture(&stage)?.is_none()
+        && vault.recovered_capture(&displaced)?.is_none())
 }
 
 pub(crate) fn recover_published(
@@ -157,7 +213,7 @@ pub(crate) fn is_unapplied(vault: &VaultDir, intent: &Intent) -> io::Result<bool
     if let Some(expected) = &action.staged
         && let Some(actual) = vault.read(&stage, MAX_NOTE_BYTES)?
     {
-        if !same(expected, &actual.stamp) {
+        if !same_file_content(expected, &actual.stamp) {
             return Ok(false);
         }
         if action.purpose == PublishPurpose::Note {
@@ -169,7 +225,7 @@ pub(crate) fn is_unapplied(vault: &VaultDir, intent: &Intent) -> io::Result<bool
         vault.read(&intent.target, MAX_NOTE_BYTES)?,
     ) {
         (None, None) => Ok(true),
-        (Some(expected), Some(actual)) => Ok(same(expected, &actual.stamp)),
+        (Some(expected), Some(actual)) => Ok(same_file_content(expected, &actual.stamp)),
         _ => Ok(false),
     }
 }
@@ -184,7 +240,7 @@ fn already_published(
     let Some(current) = vault.read(target, MAX_NOTE_BYTES)? else {
         return Ok(None);
     };
-    if !same(&current.stamp, staged) {
+    if !same_file_content(&current.stamp, staged) {
         return Ok(None);
     }
     // A restart can see the new name before the namespace commit was
@@ -204,7 +260,9 @@ pub(crate) fn recover_installation(
     let mut captured = None;
     for path in capture_slots {
         if let Some(file) = vault.read(path, MAX_NOTE_BYTES)? {
-            if captured.is_some() || !expected.is_some_and(|old| same(old, &file.stamp)) {
+            if captured.is_some()
+                || !expected.is_some_and(|old| same_file_content(old, &file.stamp))
+            {
                 return Ok(Placement::Conflict(Some(path.to_owned())));
             }
             captured = Some(CapturedFile {
@@ -224,8 +282,8 @@ pub(crate) fn recover_installation(
     // A Unix exchange always leaves the displaced inode at the stage name.
     // Finding only the new target proves publication, not disposal. Carry
     // the old witness into cleanup so an absent slot stays in the journal.
-    #[cfg(unix)]
-    if captured.is_none()
+    if cfg!(unix)
+        && captured.is_none()
         && let Some(old) = expected
     {
         captured = Some(CapturedFile {
@@ -246,7 +304,7 @@ fn capture_if_changed(
         return Ok(Some(displaced.to_owned()));
     }
     match vault.read(slot, MAX_NOTE_BYTES)? {
-        Some(file) if !same(&file.stamp, stage) => Ok(Some(slot.to_owned())),
+        Some(file) if !same_file_content(&file.stamp, stage) => Ok(Some(slot.to_owned())),
         _ => Ok(None),
     }
 }
@@ -269,7 +327,7 @@ pub(crate) fn remove(vault: &VaultDir, intent: &Intent) -> io::Result<Removal> {
     }
     if let Some(capture) = vault.read(&slot, MAX_NOTE_BYTES)? {
         vault.sync_parent(&slot)?;
-        return Ok(if same(&capture.stamp, expected) {
+        return Ok(if same_file_content(&capture.stamp, expected) {
             Removal::Withdrawn(CapturedFile {
                 path: slot,
                 stamp: capture.stamp,
@@ -277,6 +335,12 @@ pub(crate) fn remove(vault: &VaultDir, intent: &Intent) -> io::Result<Removal> {
         } else {
             Removal::Conflict(Some(slot))
         });
+    }
+    if intent.disposing {
+        return Ok(Removal::Withdrawn(CapturedFile {
+            path: slot,
+            stamp: expected.clone(),
+        }));
     }
     match vault.withdraw(&intent.target, &slot, expected)? {
         Withdrawal::Captured(file) => Ok(Removal::Withdrawn(file)),
@@ -304,10 +368,6 @@ fn first_present<'a>(
         }
     }
     Ok(None)
-}
-
-fn same(left: &FileStamp, right: &FileStamp) -> bool {
-    left.identity == right.identity && left.digest == right.digest && left.size == right.size
 }
 
 fn invalid() -> io::Error {

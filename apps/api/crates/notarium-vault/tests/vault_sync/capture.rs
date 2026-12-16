@@ -27,6 +27,7 @@ pub(super) async fn capture_withdrawal(
         .join(format!("{}.intent", id.to_hex()));
     let intent = serde_json::json!({
         "scope": binding.scope, "generation": binding.generation, "id": id, "target": target,
+        "disposing": false,
         "action": { "Withdraw": { "expected": original.stamp, "note": disk_id(&fixture.root.join(target)).unwrap() } },
     });
     fs::write(&record, serde_json::to_vec(&intent).unwrap()).unwrap();
@@ -38,12 +39,52 @@ pub(super) async fn capture_withdrawal(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn durable_disposition_recovers_on_both_sides_of_unlink() {
+    use std::os::unix::fs::DirBuilderExt;
+
+    for already_unlinked in [false, true] {
+        let fixture = Fixture::open().await;
+        let note = fixture.create("retired", 106).await;
+        let target = Path::new("retired.md");
+        let worker = fixture.start().await;
+        ready(&mut worker.status(), |_| {
+            disk_id(&fixture.root.join(target)) == Some(note.clone())
+        })
+        .await;
+        worker.shutdown().await.unwrap();
+
+        let (record, slot, _) = capture_withdrawal(&fixture, target).await;
+        let recovery = fixture.roots.data_root().root().join("vault-recovery");
+        fs::DirBuilder::new().mode(0o700).create(&recovery).unwrap();
+        let private = recovery.join(slot.file_name().unwrap());
+        fs::rename(fixture.root.join(&slot), &private).unwrap();
+        let mut intent: serde_json::Value =
+            serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+        intent["disposing"] = true.into();
+        fs::write(&record, serde_json::to_vec(&intent).unwrap()).unwrap();
+        if already_unlinked {
+            fs::remove_file(&private).unwrap();
+        }
+
+        let worker = fixture.start().await;
+        let after = ready(&mut worker.status(), |_| {
+            disk_id(&fixture.root.join(target)) == Some(note.clone())
+        })
+        .await;
+        assert!(after.conflicts.is_empty(), "{after:?}");
+        assert!(!record.exists() && !private.exists());
+        worker.shutdown().await.unwrap();
+        fixture.runtime.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn interrupted_withdrawal_after_capture_republishes_the_restored_child() {
     let fixture = Fixture::open().await;
     let note = fixture.create("restored", 106).await;
     let target = Path::new("restored.md");
     let file = fixture.root.join(target);
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     let before = ready(&mut worker.status(), |_| {
         disk_id(&file).as_ref() == Some(&note)
     })
@@ -53,7 +94,7 @@ async fn interrupted_withdrawal_after_capture_republishes_the_restored_child() {
     // The parent was restored while offline. The child's own revision and
     // SQL binding are unchanged, but withdrawal already captured the file.
     let (record, slot, original) = capture_withdrawal(&fixture, target).await;
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     let after = ready(&mut worker.status(), |_| true).await;
     assert_eq!(after.cursor, before.cursor);
     assert!(after.conflicts.is_empty(), "{after:?}");
@@ -107,7 +148,7 @@ async fn replay_with_displaced_plaintext(scenario: Replay) {
     let old = fixture.create("before", 101).await;
     let name = Path::new("before.md");
     let target = fixture.root.join(name);
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     ready(&mut worker.status(), |_| {
         disk_id(&target) == Some(old.clone())
     })
@@ -137,7 +178,7 @@ async fn replay_with_displaced_plaintext(scenario: Replay) {
         // A different client converts the same note before recovery.
         let intent = serde_json::json!({
             "scope": binding.scope, "generation": binding.generation, "id": operation,
-            "target": name, "action": { "Publish": {
+            "target": name, "disposing": false, "action": { "Publish": {
                 "desired": { "note": old, "revision": original.revision,
                     "carrier_digest": original.carrier_digest, "disk_digest": plaintext.stamp.digest },
                 "purpose": "Note", "expected": null, "staged": plaintext.stamp,
@@ -169,16 +210,20 @@ async fn replay_with_displaced_plaintext(scenario: Replay) {
         .unwrap();
     let bytes = carrier::materialize(&cipher, DocClass::EncryptedNote, &successor).unwrap();
     if let Replay::PendingNoteIntent = scenario {
-        let pending = fixture.store.vault_handoffs(&ctx, &binding).await.unwrap();
+        let pending = fixture
+            .store
+            .vault_handoffs_page(&ctx, &binding, None, 512)
+            .await
+            .unwrap();
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].observation.file, original.file);
-        let worker = fixture.start();
+        let worker = fixture.start().await;
         let state = ready(&mut worker.status(), |_| true).await;
         assert_eq!(state.cursor, committed.receipt.seq());
         assert!(
             fixture
                 .store
-                .vault_handoffs(&ctx, &binding)
+                .vault_handoffs_page(&ctx, &binding, None, 512)
                 .await
                 .unwrap()
                 .is_empty(),
@@ -200,6 +245,7 @@ async fn replay_with_displaced_plaintext(scenario: Replay) {
         "generation": binding.generation,
         "id": operation,
         "target": name,
+        "disposing": false,
         "action": { "Publish": {
             "desired": { "note": successor, "revision": committed.value.new_note.revision,
                 "carrier_digest": ContentDigest::from_bytes(*blake3::hash(cipher.as_bytes()).as_bytes()),
@@ -231,7 +277,7 @@ async fn replay_with_displaced_plaintext(scenario: Replay) {
         let saved = fixture.root.join(&slot);
         fs::write(&saved, "# Late save\n").unwrap();
         for _ in 0..2 {
-            let worker = fixture.start();
+            let worker = fixture.start().await;
             let state = ready(&mut worker.status(), |_| true).await;
             assert!(
                 state.conflicts.iter().any(|issue| issue.path == "before.md"
@@ -265,10 +311,10 @@ async fn replay_with_displaced_plaintext(scenario: Replay) {
             let edited = carrier::materialize(&later, DocClass::EncryptedNote, &successor).unwrap();
             let worker = if offline {
                 fs::write(&target, &edited).unwrap();
-                fixture.start()
+                fixture.start().await
             } else {
                 fs::remove_file(&target).unwrap();
-                let worker = fixture.start();
+                let worker = fixture.start().await;
                 let mut status = worker.status();
                 let before = ready(&mut status, |_| true).await;
                 let replay = worker.mint_and_purge(request.clone()).await.unwrap();
@@ -303,7 +349,7 @@ async fn replay_with_displaced_plaintext(scenario: Replay) {
             fixture.runtime.shutdown().await.unwrap();
             return;
         }
-        let worker = fixture.start();
+        let worker = fixture.start().await;
         let state = ready(&mut worker.status(), |_| true).await;
         assert!(
             state.conflicts.iter().any(|issue| {
@@ -317,7 +363,7 @@ async fn replay_with_displaced_plaintext(scenario: Replay) {
         assert!(
             fixture
                 .store
-                .vault_handoffs(&ctx, &binding)
+                .vault_handoffs_page(&ctx, &binding, None, 512)
                 .await
                 .unwrap()
                 .is_empty()
@@ -391,6 +437,7 @@ async fn replay_with_displaced_plaintext(scenario: Replay) {
                     replace_binding,
                 },
             )
+            .await
             .unwrap();
             let state = ready(&mut worker.status(), |_| true).await;
             assert_eq!(state.cursor, cursor, "{state:?}");
@@ -421,7 +468,7 @@ async fn replay_with_displaced_plaintext(scenario: Replay) {
     let draft = fixture.root.join("draft.md");
     fs::write(&moved, "# Saved from an old editor window\n").unwrap();
     fs::rename(&moved, &draft).unwrap();
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     let state = ready(&mut worker.status(), |_| true).await;
     assert!(
         state.conflicts.iter().any(|issue| issue.path == "draft.md"
@@ -439,7 +486,7 @@ async fn replay_with_displaced_plaintext(scenario: Replay) {
     fs::rename(&draft, &moved).unwrap();
     fs::write(&moved, &plaintext.bytes).unwrap();
     fs::rename(&hidden, &target).unwrap();
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     ready(&mut worker.status(), |_| archived.exists()).await;
     worker.shutdown().await.unwrap();
 
@@ -447,7 +494,7 @@ async fn replay_with_displaced_plaintext(scenario: Replay) {
     // capture and retiring the intent. Clean the returned inode just once.
     fs::write(&record, &encoded).unwrap();
     fs::rename(&moved, fixture.root.join(&slot)).unwrap();
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     let state = ready(&mut worker.status(), |_| true).await;
     assert!(state.conflicts.is_empty(), "{state:?}");
     let replay = worker.mint_and_purge(request).await.unwrap();
@@ -467,7 +514,7 @@ async fn a_declined_conversion_stays_declined_but_a_lost_reply_is_recovered() {
     let fixture = Fixture::open().await;
     let old = fixture.create("checked-name", 41).await;
     let other = fixture.create("busy", 40).await;
-    let supervisor = fixture.start();
+    let supervisor = fixture.start().await;
     let mut state = supervisor.status();
     let target = fixture.root.join("checked-name.md");
     ready(&mut state, |_| disk_id(&target) == Some(old.clone())).await;
@@ -525,7 +572,7 @@ async fn a_declined_conversion_stays_declined_but_a_lost_reply_is_recovered() {
         )
         .await
         .unwrap();
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     let state = ready(&mut worker.status(), |_| true).await;
     assert_eq!(state.cursor, renamed.receipt.seq());
     assert_eq!(disk_id(&target), Some(old));
@@ -559,9 +606,19 @@ async fn a_declined_conversion_stays_declined_but_a_lost_reply_is_recovered() {
         .map(|entry| entry.unwrap().path())
         .find(|path| path.extension().is_some_and(|ext| ext == "mint"))
         .unwrap();
-    let mut prepared: serde_json::Value =
-        serde_json::from_slice(&fs::read(&saved).unwrap()).unwrap();
-    let worker = fixture.start();
+    let carrier_path = saved.with_extension("mint-carrier");
+    assert_eq!(
+        fs::read_to_string(&carrier_path).unwrap(),
+        request.input.encrypted_carrier
+    );
+    assert!(!fs::read_dir(&fixture.root).unwrap().any(|entry| {
+        entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".notarium-stage-")
+    }));
+    let worker = fixture.start().await;
     let state = ready(&mut worker.status(), |_| true).await;
     assert_eq!(disk_id(&target), Some(new.clone()));
     let replay = worker.mint_and_purge(request.clone()).await.unwrap();
@@ -570,14 +627,14 @@ async fn a_declined_conversion_stays_declined_but_a_lost_reply_is_recovered() {
     worker.shutdown().await.unwrap();
     assert!(!saved.exists());
 
-    // Crash between removal of the temporary ciphertext and journal cleanup.
-    prepared["retiring"] = true.into();
-    fs::write(&saved, serde_json::to_vec(&prepared).unwrap()).unwrap();
-    let worker = fixture.start();
+    // A crash between publishing the carrier and its record leaves no
+    // admitted command. Restart removes the orphan without touching the vault.
+    fs::write(&carrier_path, &request.input.encrypted_carrier).unwrap();
+    let worker = fixture.start().await;
     let settled = ready(&mut worker.status(), |_| true).await;
     assert!(settled.conflicts.is_empty(), "{settled:?}");
     assert_eq!(settled.cursor, state.cursor);
-    assert!(!saved.exists());
+    assert!(!saved.exists() && !carrier_path.exists());
     assert_eq!(disk_id(&target), Some(new));
     assert_eq!(
         worker.mint_and_purge(request).await.unwrap().publication,
@@ -594,14 +651,14 @@ async fn rejected_mint_recovery_allows_the_next_edit_to_the_bound_file() {
     let old = fixture.create("before", 101).await;
     let name = Path::new("before.md");
     let target = fixture.root.join(name);
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     let before = ready(&mut worker.status(), |_| {
         disk_id(&target).as_ref() == Some(&old)
     })
     .await;
     worker.shutdown().await.unwrap();
 
-    // Crash after the ciphertext stage was recorded, before writer admission.
+    // Crash after the private request and ciphertext were saved, before writer admission.
     let ctx = context(&fixture.scope);
     let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
     let original = fixture
@@ -613,10 +670,7 @@ async fn rejected_mint_recovery_allows_the_next_edit_to_the_bound_file() {
     let vault = fixture.roots.vault().unwrap();
     let plaintext = vault.read(name, 8192).unwrap().unwrap();
     let command = identity(&fixture.scope, 102);
-    let operation = ContentDigest::from_bytes([103; 32]);
-    let slot = VaultDir::operation_slot(name, &operation.to_hex()).unwrap();
     let cipher = format!("---\nclass: encrypted-note\n---\n```age\n{ARMOR}```\n");
-    let staged = vault.stage(name, &slot, cipher.as_bytes()).unwrap();
     let key = blake3::hash(command.key.as_str().as_bytes()).to_hex();
     let record = fixture
         .roots
@@ -627,12 +681,14 @@ async fn rejected_mint_recovery_allows_the_next_edit_to_the_bound_file() {
         .join(format!("{key}.mint"));
     let prepared = serde_json::json!({
         "key": command.key, "scope": command.scope, "actor": command.actor,
-        "hash": command.hash, "operation": operation, "old": old,
+        "hash": command.hash, "old": old,
         "new": NoteId::from_bytes([102; 16]), "base": original.revision,
         "requested_slug": null, "revision": original.revision, "lease": null,
         "lineage": null, "target": name, "old_file": plaintext.stamp,
-        "cipher_digest": staged.digest, "staged": staged, "retiring": false,
+        "cipher_digest": notarium_syntax::content_digest(&cipher),
     });
+    let carrier_path = record.with_extension("mint-carrier");
+    fs::write(&carrier_path, &cipher).unwrap();
     fs::write(&record, serde_json::to_vec(&prepared).unwrap()).unwrap();
 
     // A changed timestamp invalidates the prepared command. The bound file
@@ -641,16 +697,16 @@ async fn rejected_mint_recovery_allows_the_next_edit_to_the_bound_file() {
         .unwrap()
         .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(10_000))
         .unwrap();
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     let rejected = ready(&mut worker.status(), |_| true).await;
     worker.shutdown().await.unwrap();
     assert_eq!(rejected.cursor, before.cursor);
     assert_eq!(fs::read(&target).unwrap(), plaintext.bytes);
-    assert!(!record.exists() && !fixture.root.join(slot).exists());
+    assert!(!record.exists() && !carrier_path.exists());
 
     let text = fs::read_to_string(&target).unwrap();
     fs::write(&target, text.replace("Initial words.", "Later edit.")).unwrap();
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     let edited = ready(&mut worker.status(), |_| true).await;
     assert!(edited.conflicts.is_empty(), "{edited:?}");
     assert_eq!(edited.cursor.get(), before.cursor.get() + 1);
@@ -667,12 +723,155 @@ async fn rejected_mint_recovery_allows_the_next_edit_to_the_bound_file() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restart_submits_a_private_preparation_and_replays_its_receipt() {
+    const ARMOR: &str = include_str!("../../../notarium-syntax/tests/fixtures/age-v1.asc");
+    let fixture = Fixture::open().await;
+    let old = fixture.create("before", 101).await;
+    let target = Path::new("before.md");
+    let worker = fixture.start().await;
+    ready(&mut worker.status(), |_| {
+        disk_id(&fixture.root.join(target)) == Some(old.clone())
+    })
+    .await;
+    worker.shutdown().await.unwrap();
+
+    let ctx = context(&fixture.scope);
+    let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
+    let observation = fixture
+        .store
+        .vault_observation_for(&ctx, &binding, &old)
+        .await
+        .unwrap()
+        .unwrap();
+    let old_file = fixture
+        .roots
+        .vault()
+        .unwrap()
+        .read(target, 8192)
+        .unwrap()
+        .unwrap()
+        .stamp;
+    let new = NoteId::from_bytes([102; 16]);
+    let command = identity(&fixture.scope, 102);
+    let cipher = format!("---\nclass: encrypted-note\n---\n```age\n{ARMOR}```\n");
+    let journal = fixture
+        .roots
+        .data_root()
+        .root()
+        .join(format!("vault-notes-{}", binding.scope.space_id))
+        .join(binding.generation.to_hex());
+    let key = blake3::hash(command.key.as_str().as_bytes()).to_hex();
+    let record = journal.join(format!("{key}.mint"));
+    let carrier_path = record.with_extension("mint-carrier");
+    let prepared = serde_json::json!({
+        "key": command.key, "scope": command.scope, "actor": command.actor, "hash": command.hash,
+        "old": old, "new": new, "base": observation.revision, "requested_slug": null,
+        "revision": observation.revision, "lease": null, "lineage": null, "target": target,
+        "old_file": old_file, "cipher_digest": notarium_syntax::content_digest(&cipher),
+    });
+    fs::write(&carrier_path, &cipher).unwrap();
+    fs::write(&record, serde_json::to_vec(&prepared).unwrap()).unwrap();
+    assert_eq!(fs::read_dir(&fixture.root).unwrap().count(), 1);
+
+    let worker = fixture.start().await;
+    let state = ready(&mut worker.status(), |_| {
+        disk_id(&fixture.root.join(target)) == Some(new.clone())
+    })
+    .await;
+    assert!(!record.exists() && !carrier_path.exists());
+    let replay = worker
+        .mint_and_purge(Mutation {
+            identity: command,
+            preconditions: Preconditions {
+                revision: Some(observation.revision.clone()),
+                ..Default::default()
+            },
+            input: MintAndPurge {
+                old_note: old,
+                new_note: new,
+                expected_revision: observation.revision,
+                new_slug: None,
+                encrypted_carrier: cipher,
+            },
+        })
+        .await
+        .unwrap();
+    assert!(replay.committed.replayed);
+    assert_eq!(replay.committed.receipt.seq(), state.cursor);
+    assert_eq!(replay.publication, ConversionPublication::Complete);
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn conversion_refuses_a_readable_file_under_a_read_only_directory() {
+    use std::os::unix::fs::PermissionsExt;
+    const ARMOR: &str = include_str!("../../../notarium-syntax/tests/fixtures/age-v1.asc");
+    let fixture = Fixture::open().await;
+    let parent = fixture.root.join("restricted");
+    fs::create_dir(&parent).unwrap();
+    let target = parent.join("source.md");
+    fs::write(&target, "# Source\n").unwrap();
+    let worker = fixture.start().await;
+    let before = ready(&mut worker.status(), |_| disk_id(&target).is_some()).await;
+    let note = disk_id(&target).unwrap();
+    let ctx = context(&fixture.scope);
+    let base = fixture
+        .store
+        .read_vault_note(&ctx, &note)
+        .await
+        .unwrap()
+        .unwrap();
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o555)).unwrap();
+    let probe = parent.join(".permission-probe");
+    if fs::write(&probe, "").is_ok() {
+        eprintln!("Skipping permission test: the process can write to a chmod-0555 directory");
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::remove_file(probe).unwrap();
+        worker.shutdown().await.unwrap();
+        fixture.runtime.shutdown().await.unwrap();
+        return;
+    }
+    let new = NoteId::from_bytes([105; 16]);
+    let result = worker
+        .mint_and_purge(Mutation {
+            identity: identity(&fixture.scope, 105),
+            preconditions: Preconditions::default(),
+            input: MintAndPurge {
+                old_note: note.clone(),
+                new_note: new.clone(),
+                expected_revision: base.note.revision,
+                new_slug: None,
+                encrypted_carrier: format!("---\nclass: encrypted-note\n---\n```age\n{ARMOR}```\n"),
+            },
+        })
+        .await;
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(
+        matches!(result, Err(notarium_vault::sync::VaultError::Filesystem(error))
+        if error.kind() == std::io::ErrorKind::PermissionDenied)
+    );
+    assert_eq!(fixture.store.vault_head(&ctx).await.unwrap(), before.cursor);
+    assert_eq!(disk_id(&target), Some(note));
+    assert!(
+        fixture
+            .store
+            .read_vault_note(&ctx, &new)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn purging_an_unpublished_conversion_releases_the_old_path() {
     const ARMOR: &str = include_str!("../../../notarium-syntax/tests/fixtures/age-v1.asc");
     let fixture = Fixture::open().await;
     let old = fixture.create("before", 101).await;
     let target = fixture.root.join("before.md");
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     ready(&mut worker.status(), |_| {
         disk_id(&target).as_ref() == Some(&old)
     })
@@ -710,7 +909,7 @@ async fn purging_an_unpublished_conversion_releases_the_old_path() {
         )
         .await
         .unwrap();
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     let blocked = ready(&mut worker.status(), |_| true).await;
     assert!(
         blocked
@@ -741,12 +940,12 @@ async fn purging_an_unpublished_conversion_releases_the_old_path() {
         .await
         .unwrap();
     let replacement = fixture.create("before", 104).await;
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     let settled = ready(&mut worker.status(), |_| true).await;
     assert!(
         fixture
             .store
-            .vault_handoffs(&ctx, &binding)
+            .vault_handoffs_page(&ctx, &binding, None, 512)
             .await
             .unwrap()
             .is_empty()
@@ -843,7 +1042,7 @@ async fn replay_before_stamp(kind: Install, change: BeforeStamp) {
     } else {
         None
     };
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     ready(&mut worker.status(), |_| true).await;
     worker.shutdown().await.unwrap();
     let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
@@ -951,7 +1150,7 @@ async fn replay_before_stamp(kind: Install, change: BeforeStamp) {
         // name sorts before draft.md, so the import is still outstanding.
         fs::rename(fixture.root.join("neighbor.md"), fixture.root.join("a.md")).unwrap();
         let request = local_conversion_request(&fixture, &note).await;
-        let worker = fixture.start_with_collaboration(Some(gate.clone()));
+        let worker = fixture.start_with_collaboration(Some(gate.clone())).await;
         gate.wait().await;
         fixture
             .store
@@ -1035,14 +1234,14 @@ async fn replay_before_stamp(kind: Install, change: BeforeStamp) {
         match fs::read(&moved) {
             Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied),
             Ok(_) => {
-                // Privileged runners may bypass the mode bits.
+                eprintln!("Skipping permission test: the process can read a chmod-000 file");
                 fs::set_permissions(&moved, fs::Permissions::from_mode(0o600)).unwrap();
                 fixture.runtime.shutdown().await.unwrap();
                 return;
             }
         }
     }
-    let mut worker = fixture.start();
+    let mut worker = fixture.start().await;
     let mut status = worker.status();
     let state = tokio::time::timeout(Duration::from_secs(8), ready(&mut status, |_| true))
         .await
@@ -1125,7 +1324,7 @@ async fn replay_before_stamp(kind: Install, change: BeforeStamp) {
         assert_eq!(pending.publication, ConversionPublication::CleanupPending);
         assert!(parked.exists());
         worker.shutdown().await.unwrap();
-        worker = fixture.start();
+        worker = fixture.start().await;
         let restarted = ready(&mut worker.status(), |_| true).await;
         assert_eq!(restarted.conflicts, state.conflicts);
         drop(writer);
@@ -1151,7 +1350,7 @@ async fn replay_before_stamp(kind: Install, change: BeforeStamp) {
         assert!(
             fixture
                 .store
-                .vault_handoffs(&ctx, &binding)
+                .vault_handoffs_page(&ctx, &binding, None, 512)
                 .await
                 .unwrap()
                 .is_empty()
@@ -1192,7 +1391,7 @@ async fn replay_matching_replacement(staged: bool) {
     let (head, projected, record) = interrupted_replacement(&fixture, "# Original\n", staged).await;
     let file = fixture.root.join("inbox.md");
     fs::write(&file, &projected).unwrap();
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     let mut status = worker.status();
     let recovered = ready(&mut status, |_| true).await;
     assert!(recovered.conflicts.is_empty(), "{recovered:?}");
@@ -1233,7 +1432,21 @@ async fn staged_replacement_preserves_diverged_ciphertext_and_publishes_the_head
     replay_diverged_replacement(true).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unstamped_conflict_copy_stage_is_reused() {
+    replay_diverged_replacement_with_copy(false, Some(false)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn missing_conflict_copy_stage_is_replaced_without_an_unlocated_capture() {
+    replay_diverged_replacement_with_copy(false, Some(true)).await;
+}
+
 async fn replay_diverged_replacement(staged: bool) {
+    replay_diverged_replacement_with_copy(staged, None).await;
+}
+
+async fn replay_diverged_replacement_with_copy(staged: bool, interrupted_copy: Option<bool>) {
     const ARMOR: &str = include_str!("../../../notarium-syntax/tests/fixtures/age-v1.asc");
     const OTHER: &str = include_str!("../fixtures/offline-conflict.asc");
     let fixture = Fixture::open().await;
@@ -1245,8 +1458,45 @@ async fn replay_diverged_replacement(staged: bool) {
     let copy = carrier::conflict_filename("inbox", &head.revision).unwrap();
     let conflict = fixture.root.join(copy.as_str());
 
+    let prior_stage = if let Some(missing) = interrupted_copy {
+        let ctx = context(&fixture.scope);
+        let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
+        let current = fixture
+            .store
+            .read_vault_note(&ctx, &head.note)
+            .await
+            .unwrap()
+            .unwrap();
+        let operation = ContentDigest::from_bytes([27; 32]);
+        let name = Path::new(copy.as_str());
+        let slot = VaultDir::operation_slot(name, &operation.to_hex()).unwrap();
+        let stage = fixture
+            .roots
+            .vault()
+            .unwrap()
+            .stage(name, &slot, external.as_bytes())
+            .unwrap();
+        let intent = serde_json::json!({
+            "scope": binding.scope, "generation": binding.generation, "id": operation,
+            "target": name, "disposing": false, "action": { "Publish": {
+                "desired": { "note": head.note, "revision": head.revision,
+                    "carrier_digest": current.carrier_digest, "disk_digest": stage.digest },
+                "purpose": "ConflictCopy", "expected": null,
+                "staged": missing.then_some(&stage), "retire": null, "abandoned": false,
+            }}
+        });
+        let path = record.with_file_name(format!("{}.intent", operation.to_hex()));
+        fs::write(&path, serde_json::to_vec(&intent).unwrap()).unwrap();
+        if missing {
+            fs::remove_file(fixture.root.join(slot)).unwrap();
+        }
+        Some((missing, stage.identity, path))
+    } else {
+        None
+    };
+
     for _ in 0..2 {
-        let worker = fixture.start();
+        let worker = fixture.start().await;
         let recovered = ready(&mut worker.status(), |_| true).await;
         assert_eq!(fs::read_to_string(&conflict).unwrap(), external);
         assert_eq!(
@@ -1263,6 +1513,19 @@ async fn replay_diverged_replacement(staged: bool) {
             issue.preserved_path.as_deref(),
             Some(Path::new(copy.as_str()))
         );
+        if let Some((missing, identity, path)) = &prior_stage {
+            assert!(!path.exists());
+            if !missing {
+                let copied = fixture
+                    .roots
+                    .vault()
+                    .unwrap()
+                    .read(Path::new(copy.as_str()), 8192)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(&copied.stamp.identity, identity);
+            }
+        }
         assert!(!record.exists());
         assert_eq!(fs::read_dir(&fixture.root).unwrap().count(), 2);
         worker.shutdown().await.unwrap();
@@ -1281,7 +1544,7 @@ async fn interrupted_replacement(
     let target = Path::new("inbox.md");
     let file = fixture.root.join(target);
     fs::write(&file, original).unwrap();
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     ready(&mut worker.status(), |_| disk_id(&file).is_some()).await;
     worker.shutdown().await.unwrap();
     let note = disk_id(&file).unwrap();
@@ -1337,6 +1600,7 @@ async fn interrupted_replacement(
         .join(format!("{}.intent", operation.to_hex()));
     let intent = serde_json::json!({
         "scope": binding.scope, "generation": binding.generation, "id": operation, "target": target,
+        "disposing": false,
         "action": { "Publish": {
             "desired": { "note": note, "revision": committed.value.revision,
                 "carrier_digest": carrier_digest, "disk_digest": content_digest(&projected) },
@@ -1376,7 +1640,7 @@ async fn replay_confirmed_publication(kind: Install) {
     let note = fixture.create("after", 110).await;
     let source = Path::new("before.md");
     let target = Path::new("after.md");
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     let state = ready(&mut worker.status(), |_| {
         disk_id(&fixture.root.join(target)).as_ref() == Some(&note)
     })
@@ -1429,6 +1693,7 @@ async fn replay_confirmed_publication(kind: Install) {
                 "generation": binding.generation,
                 "id": id,
                 "target": path,
+                "disposing": false,
                 "action": action,
             }))
             .unwrap()
@@ -1474,7 +1739,7 @@ async fn replay_confirmed_publication(kind: Install) {
             ));
         }
 
-        let worker = fixture.start();
+        let worker = fixture.start().await;
         let recovered = ready(&mut worker.status(), |_| true).await;
         assert!(recovered.conflicts.is_empty(), "{recovered:?}");
         if edited {

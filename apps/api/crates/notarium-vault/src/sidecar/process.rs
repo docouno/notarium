@@ -40,7 +40,9 @@ impl ProcessInput {
             .name("sidecar-stdin".into())
             .spawn(move || {
                 let mut input = io::stdin().lock();
-                let launch = read_token(&mut input).and_then(|token| {
+                let launch = read_token(&mut input);
+                #[cfg(unix)]
+                let launch = launch.and_then(|token| {
                     if stdin_peer_open()? {
                         Ok(token)
                     } else {
@@ -93,8 +95,7 @@ impl ProcessInput {
             return Err(SidecarError::StoppedBeforeReady);
         }
         // POSIX poll observes a hangup even when the reader thread has not
-        // yet been scheduled. On Windows the Job handles host death, while
-        // the reader checks the pipe before handing the token off.
+        // yet been scheduled.
         #[cfg(unix)]
         if !stdin_peer_open()? {
             return Err(SidecarError::StoppedBeforeReady);
@@ -156,9 +157,6 @@ fn stdin_peer_open() -> io::Result<bool> {
     Ok(!fd[0].revents().intersects(closed))
 }
 
-#[cfg(windows)]
-use windows::stdin_peer_open;
-
 #[cfg(unix)]
 struct TerminationSignal {
     term: tokio::signal::unix::Signal,
@@ -210,7 +208,6 @@ impl TerminationSignal {
     }
 
     async fn wait(&mut self) {
-        // A graceful Windows quit arrives over stdin. The Job's kill is final.
         std::future::pending::<()>().await;
     }
 }

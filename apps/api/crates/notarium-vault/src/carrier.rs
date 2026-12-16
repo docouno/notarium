@@ -38,6 +38,28 @@ pub(crate) fn can_materialize(source: &str, class: DocClass, note: &NoteId) -> b
         .is_ok()
 }
 
+pub(crate) fn matches_projection(
+    canonical: &str,
+    class: DocClass,
+    note: &NoteId,
+    mut observed: &str,
+) -> DomainResult<bool> {
+    let plan = frontmatter::patch_vault_identity(canonical, class, note)?;
+    patch::validate(canonical, &plan)?;
+    let mut cursor = 0;
+    for edit in &plan.edits {
+        let Some(tail) = observed
+            .strip_prefix(&canonical[cursor..edit.bytes.0.start()])
+            .and_then(|tail| tail.strip_prefix(edit.replacement.as_str()))
+        else {
+            return Ok(false);
+        };
+        observed = tail;
+        cursor = edit.bytes.0.end();
+    }
+    Ok(observed == &canonical[cursor..])
+}
+
 pub fn for_observation(
     source: &str,
     canonical: &str,

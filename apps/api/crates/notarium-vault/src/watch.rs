@@ -9,17 +9,16 @@ use std::{
 
 use notify::{
     Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher,
-    event::{CreateKind, ModifyKind, RemoveKind, RenameMode},
+    event::{ModifyKind, RemoveKind, RenameMode},
 };
 use tokio::{sync::Notify, time::Instant};
 
 use crate::{
-    filesystem::{is_internal_name, path_error, validate_relative_path},
-    paths::{GIT_LOCK, PathUse, path_use, watcher_use},
+    filesystem::{is_internal_name, path_error},
+    paths::{GIT_LOCK, PathUse, path_use, watcher_key, watcher_use},
 };
 
 const MAX_PATHS: usize = 4096;
-const BURST_EVENTS: u16 = 50;
 const QUIET: Duration = Duration::from_millis(100);
 const MAX_WINDOW: Duration = Duration::from_secs(1);
 const POLL_FALLBACK: Duration = Duration::from_secs(2);
@@ -29,7 +28,7 @@ pub(crate) struct Dirty {
     pub paths: HashSet<PathBuf>,
     pub renames: Vec<(PathBuf, PathBuf)>,
     pub rescan: bool,
-    pub storm: bool,
+    pub removed_files: HashSet<PathBuf>,
 }
 
 impl Dirty {
@@ -38,9 +37,10 @@ impl Dirty {
     }
 
     pub fn merge(&mut self, next: Self) {
+        self.removed_files.retain(|path| !next.paths.contains(path));
+        self.removed_files.extend(next.removed_files);
         self.paths.extend(next.paths);
         self.renames.extend(next.renames);
-        self.storm |= next.storm;
         self.rescan |= next.rescan || self.paths.len() > MAX_PATHS;
         // Inventory supersedes dirty names, but a completed rename pair
         // still identifies a moved file when its header was edited away.
@@ -50,6 +50,7 @@ impl Dirty {
         }
         if self.rescan {
             self.paths.clear();
+            self.removed_files.clear();
         }
     }
 }
@@ -62,7 +63,6 @@ struct Window {
     completed: HashSet<usize>,
     completed_from: HashSet<PathBuf>,
     completed_to: HashSet<PathBuf>,
-    count: u16,
     first: Option<Instant>,
     last: Option<Instant>,
 }
@@ -122,7 +122,14 @@ impl Inbox {
         }
         let window = &mut state.window;
         if !window.dirty.rescan {
-            window.dirty.paths.extend(paths.into_iter().cloned());
+            for path in paths {
+                if matches!(event.kind, EventKind::Remove(RemoveKind::File)) {
+                    window.dirty.removed_files.insert(path.clone());
+                } else {
+                    window.dirty.removed_files.remove(path);
+                }
+                window.dirty.paths.insert(path.clone());
+            }
             if window.dirty.paths.len() > MAX_PATHS {
                 Self::lose(&mut state, now);
                 self.ready.notify_one();
@@ -130,8 +137,6 @@ impl Inbox {
             }
             window.collect_rename(&event, &relative);
         }
-        window.count = window.count.saturating_add(1);
-        window.dirty.storm = window.count > BURST_EVENTS;
         window.first.get_or_insert(now);
         window.last = Some(now);
         self.ready.notify_one();
@@ -142,6 +147,7 @@ impl Inbox {
         let window = &mut state.window;
         window.dirty.rescan = true;
         window.dirty.paths.clear();
+        window.dirty.removed_files.clear();
         window.split.clear();
         window.untracked.clear();
         window.first.get_or_insert(now);
@@ -261,7 +267,29 @@ fn ignored(path: &Path, event: EventKind) -> bool {
     match watcher_use(path) {
         // A missing capture can return under its internal name.
         PathUse::Ignore => !path.file_name().is_some_and(is_internal_name),
-        PathUse::Reserved => false,
+        PathUse::Reserved => {
+            if path.file_name().is_some_and(is_internal_name) {
+                return false;
+            }
+            let key = watcher_key(path);
+            let schema = Path::new(crate::materials::FIELDS_SCHEMA_PATH);
+            if schema.starts_with(&key) {
+                return false;
+            }
+            let mut parts = key.components();
+            if !parts
+                .any(|part| part.as_os_str() == notarium_syntax::ability::ABILITIES_FOLDER_SLUG)
+            {
+                return true;
+            }
+            let Some(name) = parts.next() else {
+                return false;
+            };
+            parts.next().is_some()
+                || !Path::new(name.as_os_str())
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+        }
         PathUse::Notes
             if path
                 .extension()
@@ -271,13 +299,24 @@ fn ignored(path: &Path, event: EventKind) -> bool {
         }
         // An ordinary file can replace a directory, so keep namespace
         // changes unless the name cannot have had any bound descendants.
-        PathUse::Notes => match event {
-            EventKind::Modify(ModifyKind::Data(_)) => true,
-            EventKind::Create(CreateKind::File) | EventKind::Remove(RemoveKind::File) => {
-                validate_relative_path(path).is_err()
-            }
-            _ => false,
-        },
+        PathUse::Notes => matches!(event, EventKind::Modify(ModifyKind::Data(_))),
+    }
+}
+
+#[cfg(feature = "test-support")]
+#[derive(Clone)]
+pub(crate) struct WatchProbe(Arc<Inbox>);
+
+#[cfg(feature = "test-support")]
+impl WatchProbe {
+    pub fn saw(&self, path: &Path, removal: bool) -> bool {
+        let state = self.0.state.lock().expect("vault watcher inbox");
+        let dirty = &state.window.dirty;
+        if removal {
+            dirty.removed_files.contains(path)
+        } else {
+            dirty.paths.contains(path)
+        }
     }
 }
 
@@ -323,6 +362,11 @@ fn polling() -> WatchBackend {
 }
 
 impl VaultWatch {
+    #[cfg(feature = "test-support")]
+    pub fn probe(&self) -> WatchProbe {
+        WatchProbe(self.inbox.clone())
+    }
+
     pub fn open(root: &Path) -> notify::Result<Self> {
         let inbox = Arc::new(Inbox {
             root: root.to_owned(),
@@ -462,7 +506,7 @@ mod tests {
     #[test]
     fn deduplicates_bursts_and_exposes_lost_observations() {
         let inbox = inbox();
-        for _ in 0..=BURST_EVENTS {
+        for _ in 0..=50 {
             inbox.push(Ok(
                 Event::new(EventKind::Any).add_path("/vault/doc.md".into())
             ));
@@ -470,7 +514,6 @@ mod tests {
         {
             let state = inbox.state.lock().unwrap();
             assert_eq!(state.window.dirty.paths.len(), 1);
-            assert!(state.window.dirty.storm);
         }
         for index in 0..MAX_PATHS {
             let path = format!("/vault/{index}.md");

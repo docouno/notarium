@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use notarium_core::{
     DomainError,
     auth::{EngineAuthContext, SpaceKind},
@@ -17,6 +19,7 @@ use crate::{
     domain::common::CommandDeadline,
     runtime::{load_space_record, require_command_end_tx},
     sql_exec::BackendConn,
+    writer::StandaloneCommitCheck,
 };
 
 const MAX_PAGE: u16 = 256;
@@ -116,7 +119,7 @@ fn generation_changed() -> PortError {
     DomainError::validation(ValidationReason::GenerationMismatch).into()
 }
 
-pub(super) fn check_actor(
+pub(crate) fn check_actor(
     auth: &EngineAuthContext,
     scope: &HistoryScope,
     space: &SpaceRecord,
@@ -180,7 +183,7 @@ pub(super) fn check_page(limit: u16) -> Result<i64, PortError> {
     Ok(i64::from(limit))
 }
 
-pub(super) async fn active_binding_tx(
+pub(crate) async fn active_binding_tx(
     tx: &mut BackendConn<'_>,
     scope: &HistoryScope,
     auth: &EngineAuthContext,
@@ -266,7 +269,7 @@ impl CanonicalStore {
         new_generation: ContentDigest,
         expected_generation: Option<ContentDigest>,
     ) -> Result<VaultBinding, PortError> {
-        self.write_vault_state(ctx, "bind_vault", move |tx, ctx, space| {
+        self.write_vault_state(ctx, "bind_vault", None, move |tx, ctx, space| {
             Box::pin(async move {
                 let old = active_binding_tx(tx, &space.scope, ctx.auth()).await?;
                 if let Some(binding) = &old
@@ -327,7 +330,7 @@ impl CanonicalStore {
         next: SpaceSeq,
     ) -> Result<(), PortError> {
         let binding = binding.clone();
-        self.write_vault_state(ctx, "advance_vault_cursor", move |tx, ctx, space| {
+        self.write_vault_state(ctx, "advance_vault_cursor", None, move |tx, ctx, space| {
             Box::pin(async move {
                 let current = require_binding_tx(tx, &ctx, &space, &binding).await?;
                 if next < expected || next > space.last_seq {
@@ -451,9 +454,10 @@ impl CanonicalStore {
             Box::pin(async move {
                 let sid = binding.scope.space_id.as_str();
                 let generation = binding.generation.as_bytes().as_slice();
-                // PostgreSQL seeks by a bounded prefix. Keep equal prefixes
-                // in the range and break ties with the complete binary key.
-                // SQLite can seek and stream directly from its full-key index.
+                // PostgreSQL's index starts with a bounded prefix to fit long
+                // keys on a B-tree page. Keep equal prefixes in the range and
+                // sort ties by the full binary key; the index's digest does not
+                // preserve that order. SQLite streams from its full-key index.
                 let postgres = matches!(tx, BackendConn::Postgres(_));
                 let rows: Vec<ObservationRow> = if let Some((lower, upper)) = descendants {
                     let lower = lower.max(after);
@@ -517,7 +521,7 @@ impl CanonicalStore {
         check_path(&observation.path)?;
         check_file(&observation.file)?;
         let binding = binding.clone();
-        self.write_vault_state(ctx, "put_vault_observation", move |tx, ctx, space| {
+        self.write_vault_state(ctx, "put_vault_observation", None, move |tx, ctx, space| {
             Box::pin(async move {
                 require_binding_tx(tx, &ctx, &space, &binding).await?;
                 super::content::require_vault_publication_tx(tx, &space, &ctx, &observation)
@@ -563,19 +567,24 @@ impl CanonicalStore {
         expected: VaultObservation,
     ) -> Result<(), PortError> {
         let binding = binding.clone();
-        self.write_vault_state(ctx, "remove_vault_observation", move |tx, ctx, space| {
-            Box::pin(async move {
-                require_binding_tx(tx, &ctx, &space, &binding).await?;
-                let current = observation_for_note_tx(tx, &binding, &expected.note).await?;
-                if let Some(current) = current {
-                    if current != expected {
-                        return Err(observation_changed());
+        self.write_vault_state(
+            ctx,
+            "remove_vault_observation",
+            None,
+            move |tx, ctx, space| {
+                Box::pin(async move {
+                    require_binding_tx(tx, &ctx, &space, &binding).await?;
+                    let current = observation_for_note_tx(tx, &binding, &expected.note).await?;
+                    if let Some(current) = current {
+                        if current != expected {
+                            return Err(observation_changed());
+                        }
+                        delete_observation_tx(tx, &binding, &expected.note).await?;
                     }
-                    delete_observation_tx(tx, &binding, &expected.note).await?;
-                }
-                Ok(())
-            })
-        })
+                    Ok(())
+                })
+            },
+        )
         .await
     }
 
@@ -605,12 +614,16 @@ impl CanonicalStore {
         .await
     }
 
-    pub async fn vault_handoffs(
+    pub async fn vault_handoffs_page(
         &self,
         ctx: &SpaceContext,
         binding: &VaultBinding,
+        after: Option<&NoteId>,
+        limit: usize,
     ) -> Result<Vec<VaultHandoff>, PortError> {
-        self.read_vault_state(ctx, binding, |tx, binding| {
+        let after = after.map_or("", NoteId::as_str).to_owned();
+        let limit = limit.clamp(1, 512) as i64;
+        self.read_vault_state(ctx, binding, move |tx, binding| {
             Box::pin(async move {
                 let rows: Vec<HandoffRow> = query!(
                     tx,
@@ -620,13 +633,38 @@ impl CanonicalStore {
                         observation_fields!(),
                         ", successor_note_id,
                         successor_revision, purge_seq FROM vault_handoffs
-                        WHERE space_id = $1 AND binding_generation = $2 ORDER BY note_id"
+                        WHERE space_id = $1 AND binding_generation = $2 AND note_id > $3
+                        ORDER BY note_id LIMIT $4"
                     ),
                     fetch_all,
                     binding.scope.space_id.as_str(),
-                    binding.generation.as_bytes().as_slice()
+                    binding.generation.as_bytes().as_slice(),
+                    &after,
+                    limit
                 )?;
                 rows.into_iter().map(VaultHandoff::try_from).collect()
+            })
+        })
+        .await
+    }
+
+    pub async fn has_prior_vault_bindings(
+        &self,
+        ctx: &SpaceContext,
+        binding: &VaultBinding,
+    ) -> Result<bool, PortError> {
+        self.read_vault_state(ctx, binding, |tx, binding| {
+            Box::pin(async move {
+                let found: Option<i64> = query!(
+                    tx,
+                    query_scalar,
+                    "SELECT CAST(1 AS BIGINT) FROM vault_bindings
+                     WHERE space_id = $1 AND binding_generation <> $2 LIMIT 1",
+                    fetch_optional,
+                    binding.scope.space_id.as_str(),
+                    binding.generation.as_bytes().as_slice()
+                )?;
+                Ok(found.is_some())
             })
         })
         .await
@@ -650,7 +688,7 @@ impl CanonicalStore {
                     .await
                 {
                     Ok(()) => Ok(false),
-                    Err(PortError::Domain(DomainError::PathConflict { .. })) => Ok(true),
+                    Err(PortError::Domain(DomainError::ResourceNotFound)) => Ok(true),
                     Err(error) => Err(error),
                 }
             })
@@ -698,62 +736,73 @@ impl CanonicalStore {
         binding: &VaultBinding,
         expected: VaultHandoff,
         successor: Option<VaultObservation>,
-        still_safe: impl Fn() -> bool + Send + 'static,
+        still_safe: impl Fn() -> bool + Send + Sync + 'static,
     ) -> Result<(), PortError> {
         let binding = binding.clone();
-        self.write_vault_state(ctx, "complete_vault_handoff", move |tx, ctx, space| {
-            Box::pin(async move {
-                require_binding_tx(tx, &ctx, &space, &binding).await?;
-                if !still_safe() {
-                    return Err(observation_changed());
-                }
-                let row: Option<HandoffRow> = query!(
-                    tx,
-                    query_as,
-                    concat!(
-                        "SELECT ",
-                        observation_fields!(),
-                        ", successor_note_id,
-                        successor_revision, purge_seq FROM vault_handoffs
-                        WHERE space_id = $1 AND binding_generation = $2 AND note_id = $3"
-                    ),
-                    fetch_optional,
-                    binding.scope.space_id.as_str(),
-                    binding.generation.as_bytes().as_slice(),
-                    expected.old_note.as_str()
-                )?;
-                let Some(current) = row.map(VaultHandoff::try_from).transpose()? else {
-                    if let Some(stamp) = &successor
-                        && observation_for_note_tx(tx, &binding, &stamp.note)
-                            .await?
-                            .as_ref()
-                            != Some(stamp)
-                    {
+        let still_safe = Arc::new(still_safe);
+        let commit_check = {
+            let still_safe = Arc::clone(&still_safe);
+            Box::new(move || still_safe().then_some(()).ok_or_else(observation_changed))
+        };
+        self.write_vault_state(
+            ctx,
+            "complete_vault_handoff",
+            Some(commit_check),
+            move |tx, ctx, space| {
+                Box::pin(async move {
+                    require_binding_tx(tx, &ctx, &space, &binding).await?;
+                    if !still_safe() {
                         return Err(observation_changed());
                     }
-                    return Ok(());
-                };
-                if current != expected {
-                    return Err(observation_changed());
-                }
-                if let Some(stamp) = &successor {
-                    super::content::require_vault_publication_tx(tx, &space, &ctx, stamp).await?;
-                    upsert_observation_tx(tx, &binding, stamp).await?;
-                }
-                execute!(
-                    tx,
-                    "DELETE FROM vault_handoffs
-                         WHERE space_id = $1 AND binding_generation = $2 AND note_id = $3",
-                    binding.scope.space_id.as_str(),
-                    binding.generation.as_bytes().as_slice(),
-                    expected.old_note.as_str()
-                )?;
-                if !still_safe() {
-                    return Err(observation_changed());
-                }
-                Ok(())
-            })
-        })
+                    let row: Option<HandoffRow> = query!(
+                        tx,
+                        query_as,
+                        concat!(
+                            "SELECT ",
+                            observation_fields!(),
+                            ", successor_note_id,
+                            successor_revision, purge_seq FROM vault_handoffs
+                            WHERE space_id = $1 AND binding_generation = $2 AND note_id = $3"
+                        ),
+                        fetch_optional,
+                        binding.scope.space_id.as_str(),
+                        binding.generation.as_bytes().as_slice(),
+                        expected.old_note.as_str()
+                    )?;
+                    let Some(current) = row.map(VaultHandoff::try_from).transpose()? else {
+                        if let Some(stamp) = &successor
+                            && observation_for_note_tx(tx, &binding, &stamp.note)
+                                .await?
+                                .as_ref()
+                                != Some(stamp)
+                        {
+                            return Err(observation_changed());
+                        }
+                        return Ok(());
+                    };
+                    if current != expected {
+                        return Err(observation_changed());
+                    }
+                    if let Some(stamp) = &successor {
+                        super::content::require_vault_publication_tx(tx, &space, &ctx, stamp)
+                            .await?;
+                        upsert_observation_tx(tx, &binding, stamp).await?;
+                    }
+                    execute!(
+                        tx,
+                        "DELETE FROM vault_handoffs
+                             WHERE space_id = $1 AND binding_generation = $2 AND note_id = $3",
+                        binding.scope.space_id.as_str(),
+                        binding.generation.as_bytes().as_slice(),
+                        expected.old_note.as_str()
+                    )?;
+                    if !still_safe() {
+                        return Err(observation_changed());
+                    }
+                    Ok(())
+                })
+            },
+        )
         .await
     }
 
@@ -784,10 +833,11 @@ impl CanonicalStore {
         .await
     }
 
-    pub(super) async fn write_vault_state<T, F>(
+    async fn write_vault_state<T, F>(
         &self,
         ctx: SpaceContext,
         name: &'static str,
+        before_commit: Option<StandaloneCommitCheck>,
         operation: F,
     ) -> Result<T, PortError>
     where
@@ -810,11 +860,14 @@ impl CanonicalStore {
         check_actor(ctx.auth(), ctx.scope(), &space)?;
         self.inner
             .check_writer_epoch(&space.scope.space_id, space.active_epoch)?;
-        self.with_standalone_command(
+        self.with_standalone_commit_check(
             space.scope.space_id.clone(),
+            None,
             Some((&budget, deadline)),
+            None,
+            before_commit,
             Ok,
-            move |tx| {
+            move |tx, _| {
                 Box::pin(async move {
                     let space =
                         lock_and_check_space_tx(tx, &space.scope, space.active_epoch).await?;
@@ -827,7 +880,7 @@ impl CanonicalStore {
     }
 }
 
-pub(super) fn observation_changed() -> PortError {
+pub(crate) fn observation_changed() -> PortError {
     DomainError::validation(ValidationReason::CursorStale).into()
 }
 
@@ -1013,6 +1066,16 @@ pub(super) async fn guarded_candidate_tx(
     // A confirmed owner can edit its exact path or move its witnessed file
     // back to a name from an older generation. An ID alone proves neither.
     // Old file identities and current handoffs remain independent vetoes.
+    let live_owns_candidate = if let Some(note) = claimed {
+        observation_for_note_tx(tx, binding, note)
+            .await?
+            .is_some_and(|live| {
+                live.path == *path
+                    || (live.file.identity == file.identity && live.file.digest == file.digest)
+            })
+    } else {
+        false
+    };
     let result: Option<i64> = query!(
         tx, query_scalar,
         "SELECT CAST(1 AS BIGINT) FROM vault_bindings b
@@ -1023,13 +1086,8 @@ pub(super) async fn guarded_candidate_tx(
              OR (b.root_identity = $2 AND (
                  EXISTS (SELECT 1 FROM vault_handoffs h
                          WHERE h.space_id = b.space_id AND h.binding_generation = b.binding_generation
-                           AND h.path_key = $3 AND h.path_key_blake3 = $10
-                           AND (b.binding_generation = $7 OR NOT EXISTS (
-                               SELECT 1 FROM vault_observations live
-                               WHERE live.space_id = $1 AND live.binding_generation = $7
-                                 AND live.note_id = $8
-                                 AND ((live.rel_path = $9 AND live.path_key = $3)
-                                   OR (live.disk_identity = $4 AND live.disk_digest = $6)))))
+                           AND h.path_key = $3 AND h.path_key_blake3 = $9
+                           AND (b.binding_generation = $7 OR $8 = 0))
                  OR ($5 = 1 AND EXISTS (SELECT 1 FROM vault_handoffs h
                          WHERE h.space_id = b.space_id AND h.binding_generation = b.binding_generation
                            AND h.disk_digest = $6))
@@ -1041,14 +1099,9 @@ pub(super) async fn guarded_candidate_tx(
                  OR (b.root_identity = $2 AND (
                      EXISTS (SELECT 1 FROM vault_observations o
                              WHERE o.space_id = b.space_id AND o.binding_generation = b.binding_generation
-                               AND o.path_key = $3 AND o.path_key_blake3 = $10
+                               AND o.path_key = $3 AND o.path_key_blake3 = $9
                                AND substr(o.path_key, 1, 512) = substr($3, 1, 512)
-                               AND NOT EXISTS (
-                                   SELECT 1 FROM vault_observations live
-                                   WHERE live.space_id = $1 AND live.binding_generation = $7
-                                     AND live.note_id = $8
-                                     AND ((live.rel_path = $9 AND live.path_key = $3)
-                                       OR (live.disk_identity = $4 AND live.disk_digest = $6))))
+                               AND $8 = 0)
                      OR ($5 = 1 AND EXISTS (SELECT 1 FROM vault_observations o
                              WHERE o.space_id = b.space_id AND o.binding_generation = b.binding_generation
                                AND o.disk_digest = $6))
@@ -1059,10 +1112,10 @@ pub(super) async fn guarded_candidate_tx(
         fetch_optional, binding.scope.space_id.as_str(), binding.root_identity.as_bytes().as_slice(),
         &path.key, file.identity.as_bytes().as_slice(), i32::from(claimed.is_none()),
         file.digest.as_bytes().as_slice(), binding.generation.as_bytes().as_slice(),
-        claimed.map(NoteId::as_str), &path.relative, digest.as_bytes().as_slice()
+        i32::from(live_owns_candidate), digest.as_bytes().as_slice()
     )?;
     if result.is_some() {
-        return Err(path_conflict(binding, path));
+        return Err(DomainError::ResourceNotFound.into());
     }
     Ok(())
 }

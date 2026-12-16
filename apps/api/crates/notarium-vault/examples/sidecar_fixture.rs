@@ -1,21 +1,18 @@
 #![forbid(unsafe_code)]
 
-#[path = "sidecar_fixture/support.rs"]
-mod support;
-
 use notarium_core::epoch::DataRoot;
-use notarium_vault::sidecar::SidecarOrigin;
+use notarium_vault::sidecar::{ALLOWED_ORIGIN_FLAG, SidecarOrigin, TOKEN_STDIN_FLAG, fixture};
 use std::{env, path::PathBuf, process::ExitCode};
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let [mode, origin_flag, origin] = args.as_slice() else {
-        eprintln!("expected --token-stdin --allowed-origin ORIGIN");
+        eprintln!("expected {TOKEN_STDIN_FLAG} {ALLOWED_ORIGIN_FLAG} ORIGIN");
         return ExitCode::FAILURE;
     };
-    if mode != "--token-stdin" || origin_flag != "--allowed-origin" {
-        eprintln!("expected --token-stdin --allowed-origin ORIGIN");
+    if mode != TOKEN_STDIN_FLAG || origin_flag != ALLOWED_ORIGIN_FLAG {
+        eprintln!("expected {TOKEN_STDIN_FLAG} {ALLOWED_ORIGIN_FLAG} ORIGIN");
         return ExitCode::FAILURE;
     }
     let Ok(origin) = SidecarOrigin::try_from(origin.as_str()) else {
@@ -27,7 +24,7 @@ async fn main() -> ExitCode {
         return ExitCode::FAILURE;
     };
     let root = DataRoot::new(PathBuf::from(root));
-    match support::launch(root, origin, false).await {
+    match fixture::launch(root, origin, false).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("{error:?}");

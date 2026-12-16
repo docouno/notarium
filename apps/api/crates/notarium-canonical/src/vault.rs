@@ -43,9 +43,11 @@ mod folders;
 mod storage;
 
 pub(crate) use content::VaultWrite;
-pub(crate) use folders::VaultFolderReplay;
 pub use notarium_core::ports::VaultFileStamp;
-pub(crate) use storage::{handoff_purged_note_tx, upsert_observation_tx};
+pub(crate) use storage::{
+    active_binding_tx, check_actor, handoff_purged_note_tx, observation_changed,
+    upsert_observation_tx,
+};
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct VaultBinding {

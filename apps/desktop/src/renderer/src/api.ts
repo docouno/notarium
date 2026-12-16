@@ -4,6 +4,8 @@ import {
   collabPath,
   collabSubprotocol,
   collabTicketPath,
+  collabTicketPrefix,
+  collabTicketTtlSeconds,
   isCollabTicket,
   webSocketOrigin,
   type CollabScope,
@@ -52,12 +54,12 @@ export async function openSidecarCollab(
     !value ||
     typeof value !== 'object' ||
     !('ticket' in value && isCollabTicket(value.ticket)) ||
-    !('expires_in' in value && value.expires_in === 30)
+    !('expires_in' in value && value.expires_in === collabTicketTtlSeconds)
   ) {
     throw new Error('The sidecar returned an invalid collaboration ticket.');
   }
   return connect(`${webSocketOrigin(sidecarEndpoint)}${path}`, [
     collabSubprotocol,
-    `notarium.ticket.${value.ticket}`,
+    `${collabTicketPrefix}${value.ticket}`,
   ]);
 }

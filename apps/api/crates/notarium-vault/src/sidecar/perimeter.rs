@@ -34,7 +34,9 @@ const ALLOW_PRIVATE_NETWORK: HeaderName =
 
 pub const COLLAB_PROTOCOL: &str = "notarium.collab.v1";
 pub const TICKET_PROTOCOL_PREFIX: &str = "notarium.ticket.";
+pub const WS_COLLAB_PATH: &str = "/api/v1/spaces/{space_id}/notes/{note_id}/collab";
 pub const WS_TICKET_PATH: &str = "/api/v1/auth/ws-ticket";
+pub const WS_TICKET_TTL_SECS: u64 = 30;
 
 /// The bearer is held in decoded form and has no logging or serialization surface.
 pub struct LaunchToken(Zeroizing<[u8; 32]>);
@@ -64,7 +66,8 @@ fn decode<const N: usize>(encoded: &str) -> Option<Zeroizing<[u8; N]>> {
     (URL_SAFE_NO_PAD.decode_slice(encoded, &mut *decoded).ok()? == N).then_some(decoded)
 }
 
-/// A preflight rule for an exact path and method served by the sidecar.
+/// A preflight rule for a literal or parameterized path and method.
+#[derive(Clone, Debug)]
 pub struct PreflightRule {
     path: &'static str,
     method: Method,
@@ -78,6 +81,27 @@ impl PreflightRule {
             method,
             headers,
         }
+    }
+
+    fn matches_path(&self, path: &str) -> bool {
+        let mut segments = path.split('/');
+        for pattern in self.path.split('/') {
+            let Some(segment) = segments.next() else {
+                return false;
+            };
+            if pattern
+                .strip_prefix('{')
+                .and_then(|name| name.strip_suffix('}'))
+                .is_some_and(|name| !name.is_empty() && !name.contains(['{', '}']))
+            {
+                if matches!(segment, "" | "." | "..") {
+                    return false;
+                }
+            } else if pattern != segment {
+                return false;
+            }
+        }
+        segments.next().is_none()
     }
 }
 
@@ -238,7 +262,7 @@ impl Rules {
             return forbidden();
         };
         let Some(rule) = self.preflight.iter().find(|rule| {
-            rule.path == request.uri().path()
+            rule.matches_path(request.uri().path())
                 && rule.method.as_str().as_bytes() == method.as_bytes()
         }) else {
             return forbidden();
@@ -317,7 +341,8 @@ fn is_upgrade(request: &Request) -> bool {
 
 fn ticket(request: &Request) -> Option<WsTicketRequest> {
     let headers = request.headers();
-    if request.method() != Method::GET
+    if request.version() != Version::HTTP_11
+        || request.method() != Method::GET
         || request.uri().query().is_some()
         || headers.contains_key(AUTHORIZATION)
         || !single(headers, UPGRADE)?
@@ -343,11 +368,11 @@ fn ticket(request: &Request) -> Option<WsTicketRequest> {
         .path()
         .strip_prefix("/api/v1/spaces/")?
         .split('/');
-    let space_id = SpaceId::parse_v1(path.next()?).ok()?;
+    let space_id = SpaceId::parse(path.next()?).ok()?;
     if path.next()? != "notes" {
         return None;
     }
-    let note_id = NoteId::parse_v1(path.next()?).ok()?;
+    let note_id = NoteId::parse(path.next()?).ok()?;
     if path.next()? != "collab" || path.next().is_some() {
         return None;
     }
@@ -388,6 +413,120 @@ mod tests {
 
     const AUTHORITY: &str = "127.0.0.1:42157";
     const TOKEN: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+    #[test]
+    fn preflight_matches_literal_paths_and_single_parameter_segments() {
+        let literal = PreflightRule::new("/api/greeting", Method::GET, &[]);
+        assert!(literal.matches_path("/api/greeting"));
+        assert!(!literal.matches_path("/api/Greeting"));
+        assert!(!literal.matches_path("/api/greeting/"));
+
+        let rule = PreflightRule::new(
+            "/api/v1/spaces/{space_id}/notes/{note_id}",
+            Method::GET,
+            &[],
+        );
+        assert!(rule.matches_path("/api/v1/spaces/space/notes/note"));
+        for path in [
+            "/api/v1/spaces//notes/note",
+            "/api/v1/spaces/./notes/note",
+            "/api/v1/spaces/space/notes/..",
+            "/api/v1/spaces/space/notes/",
+            "/api/v1/spaces/space/notes",
+            "/api/v1/spaces/space/folders/note",
+            "/api/v1/spaces/space/nested/notes/note",
+            "/api/v1/spaces/space/notes/note/",
+        ] {
+            assert!(!rule.matches_path(path), "{path}");
+        }
+        for invalid in ["/api/{}", "/api/{{name}}", "/api/{na/me}"] {
+            assert!(!PreflightRule::new(invalid, Method::GET, &[]).matches_path("/api/value"));
+        }
+    }
+
+    #[tokio::test]
+    async fn only_http_11_spends_a_ticket_and_accepts_short_core_ids() {
+        struct Verifier(AtomicUsize);
+
+        impl WsTicketVerifier for Verifier {
+            fn consume(
+                &self,
+                request: WsTicketRequest,
+            ) -> Pin<Box<dyn Future<Output = Option<Extensions>> + Send + '_>> {
+                Box::pin(async move {
+                    let expected = [
+                        ("Az09_-bcDE12", "0123456789abCDef"),
+                        ("0123456789abCDef", "Az09_-bcDE12"),
+                    ];
+                    let index = self.0.fetch_add(1, Ordering::Relaxed);
+                    assert_eq!(
+                        (request.space_id.as_str(), request.note_id.as_str()),
+                        expected[index],
+                    );
+                    Some(Extensions::new())
+                })
+            }
+        }
+
+        let verifier = Arc::new(Verifier(AtomicUsize::new(0)));
+        let protected = Router::new()
+            .route(WS_COLLAB_PATH, any(|| async { StatusCode::OK }))
+            .layer(SidecarPerimeter::new(
+                42157,
+                SidecarOrigin::App,
+                LaunchToken::parse(TOKEN).unwrap(),
+                vec![],
+                Some(verifier.clone()),
+            ));
+
+        for (version, space_id, note_id, expected) in [
+            (
+                Version::HTTP_10,
+                "Az09_-bcDE12",
+                "0123456789abCDef",
+                StatusCode::UNAUTHORIZED,
+            ),
+            (
+                Version::HTTP_11,
+                "Az09_-bcDE12",
+                "0123456789abCDef",
+                StatusCode::OK,
+            ),
+            (
+                Version::HTTP_11,
+                "0123456789abCDef",
+                "Az09_-bcDE12",
+                StatusCode::OK,
+            ),
+        ] {
+            let request = Request::builder()
+                .version(version)
+                .uri(format!("/api/v1/spaces/{space_id}/notes/{note_id}/collab"))
+                .header(HOST, AUTHORITY)
+                .header(ORIGIN, SidecarOrigin::App.as_str())
+                .header(CONNECTION, "Upgrade")
+                .header(UPGRADE, "websocket")
+                .header(SEC_WEBSOCKET_VERSION, "13")
+                .header(SEC_WEBSOCKET_KEY, "dGhlIHNhbXBsZSBub25jZQ==")
+                .header(
+                    SEC_WEBSOCKET_PROTOCOL,
+                    format!(
+                        "{COLLAB_PROTOCOL}, {TICKET_PROTOCOL_PREFIX}{}",
+                        "A".repeat(22)
+                    ),
+                )
+                .body(Body::empty())
+                .unwrap();
+            assert_eq!(
+                protected.clone().oneshot(request).await.unwrap().status(),
+                expected,
+            );
+            if version == Version::HTTP_10 {
+                assert_eq!(verifier.0.load(Ordering::Relaxed), 0);
+            }
+        }
+        assert_eq!(verifier.0.load(Ordering::Relaxed), 2);
+    }
 
     #[tokio::test]
     async fn denied_requests_and_allowed_preflights_never_reach_inner_service() {

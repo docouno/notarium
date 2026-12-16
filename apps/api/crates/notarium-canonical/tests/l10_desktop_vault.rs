@@ -6,26 +6,29 @@ use std::{
     collections::BTreeMap,
     fs,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
 };
 
 use notarium_canonical::{
-    CanonicalConfig, CanonicalRuntime, CanonicalStore, CreateSpaceSpec, SqlBackendConfig,
+    CanonicalConfig, CanonicalRuntime, CanonicalStore, CreateSpaceSpec, OpenCollabSession,
+    RoomCommandSettlement, SqlBackendConfig,
     vault::{VaultFileStamp, VaultImport, VaultObservation, VaultPath},
 };
 use notarium_core::{
     DomainError,
     auth::{EngineAuthContext, SpaceGrant, SpaceKind, SpaceRole, VerifiedHuman},
     classes::DocClass,
-    error::{PortError, ValidationReason},
+    error::{CommitEffect, PortError, ValidationReason},
     ids::{CommandKey, ContentDigest, GrantId, LeaseEpoch, NoteId, RequestId, SpaceSeq},
     ports::{
         CallBudget, CreateNote, DeleteDisposition, DeleteNote, ExternalObservation,
-        ExternalObservationResult, MintAndPurge, MoveNote, Mutation, NoteRevision, NoteWritePort,
-        ObservedContent, RenameFolder, ServicePurpose, SpaceContext,
+        ExternalObservationResult, FilenamePin, InterceptedMutation, InterceptedPayload,
+        InterceptionResult, LiveCollabInterceptor, MintAndPurge, MoveNote, Mutation, NoteRevision,
+        NoteWritePort, ObservedContent, PortFuture, RenameFolder, RollbackReservation,
+        ServicePurpose, SpaceContext, VaultObservationCommit,
     },
     receipt::CommandIdentity,
 };
@@ -284,8 +287,8 @@ async fn changed_head_is_reread_and_exact_prior_publication_can_be_stamped() {
 }
 
 #[tokio::test]
-async fn folder_creation_receipt_is_invalid_after_rename_and_a_new_attempt_reuses_the_name() {
-    let root = TempDataRoot::new("vault-folder-receipt-placement");
+async fn folder_resolution_recovers_after_lost_reply_and_reuses_vacated_name() {
+    let root = TempDataRoot::new("vault-folder-resolution");
     let config = CanonicalConfig::local_default(sample_installation_id(31), root.data_root());
     let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
     let ctx = seed_space(&store).await;
@@ -298,8 +301,6 @@ async fn folder_creation_receipt_is_invalid_after_rename_and_a_new_attempt_reuse
         )
         .await
         .unwrap();
-    let old = sample_folder_id(3);
-    let attempt = identity(&ctx);
     store
         .writer_faults()
         .unwrap()
@@ -307,31 +308,16 @@ async fn folder_creation_receipt_is_invalid_after_rename_and_a_new_attempt_reuse
         .store(true, Ordering::SeqCst);
     assert!(
         store
-            .resolve_vault_folder(
-                ctx.clone(),
-                &binding,
-                None,
-                "Folder",
-                old.clone(),
-                attempt.clone(),
-            )
+            .resolve_vault_folder(ctx.clone(), &binding, None, "Folder")
             .await
             .is_err()
     );
-    assert_eq!(
-        store
-            .resolve_vault_folder(
-                ctx.clone(),
-                &binding,
-                None,
-                "Folder",
-                old.clone(),
-                attempt.clone()
-            )
-            .await
-            .unwrap(),
-        old,
-    );
+    let cut = store.vault_head(&ctx).await.unwrap();
+    let old = store
+        .resolve_vault_folder(ctx.clone(), &binding, None, "folder")
+        .await
+        .unwrap();
+    assert_eq!(store.vault_head(&ctx).await.unwrap(), cut);
     store
         .rename_folder(
             ctx.clone(),
@@ -345,37 +331,39 @@ async fn folder_creation_receipt_is_invalid_after_rename_and_a_new_attempt_reuse
         )
         .await
         .unwrap();
-    assert_validation_err(
-        &store
-            .resolve_vault_folder(ctx.clone(), &binding, None, "Folder", old.clone(), attempt)
-            .await,
-        ValidationReason::CursorStale,
+    let cut = store.vault_head(&ctx).await.unwrap();
+    let safe_point = store.acquire_writer_safe_point().await.unwrap();
+    let resolving = |name: &'static str| {
+        let (store, ctx, binding) = (store.clone(), ctx.clone(), binding.clone());
+        tokio::spawn(async move { store.resolve_vault_folder(ctx, &binding, None, name).await })
+    };
+    let first = resolving("Folder");
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        store.wait_for_writer_safe_point_block_for_test(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let faults = store.writer_faults().unwrap();
+    let (enqueued, queued) = tokio::sync::oneshot::channel();
+    *faults.single_enqueued_once.lock().unwrap() = Some(enqueued);
+    let second = resolving("folder");
+    tokio::time::timeout(Duration::from_secs(5), queued)
+        .await
+        .unwrap()
+        .unwrap();
+    drop(safe_point);
+    let fresh = first.await.unwrap().unwrap();
+    assert_eq!(second.await.unwrap().unwrap(), fresh);
+    assert_ne!(fresh, old);
+    assert_eq!(
+        store.vault_head(&ctx).await.unwrap(),
+        cut.checked_next().unwrap()
     );
-    let fresh = sample_folder_id(4);
     assert_eq!(
         store
-            .resolve_vault_folder(
-                ctx.clone(),
-                &binding,
-                None,
-                "Folder",
-                fresh.clone(),
-                identity(&ctx)
-            )
-            .await
-            .unwrap(),
-        fresh,
-    );
-    assert_eq!(
-        store
-            .resolve_vault_folder(
-                ctx.clone(),
-                &binding,
-                None,
-                "renamed",
-                sample_folder_id(5),
-                identity(&ctx)
-            )
+            .resolve_vault_folder(ctx.clone(), &binding, None, "renamed")
             .await
             .unwrap(),
         old,
@@ -450,25 +438,17 @@ async fn guarded_purge_roundtrip(config: CanonicalConfig) {
         )
         .await
         .unwrap();
-    let directory_id = sample_folder_id(3);
-    let folder_identity = identity(&ctx);
-    for _ in 0..2 {
-        assert_eq!(
-            store
-                .resolve_vault_folder(
-                    ctx.clone(),
-                    &binding,
-                    None,
-                    "Folder",
-                    directory_id.clone(),
-                    folder_identity.clone(),
-                )
-                .await
-                .unwrap(),
-            directory_id
-        );
-    }
-
+    let directory_id = store
+        .resolve_vault_folder(ctx.clone(), &binding, None, "Folder")
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .resolve_vault_folder(ctx.clone(), &binding, None, "Folder")
+            .await
+            .unwrap(),
+        directory_id
+    );
     let input = candidate(31, None, "original", "note body");
     let original = input.create.note.clone();
     let import = mutation(&ctx, input);
@@ -632,7 +612,10 @@ async fn guarded_purge_roundtrip(config: CanonicalConfig) {
             .unwrap()
             .is_none()
     );
-    let handoffs = store.vault_handoffs(&ctx, &binding).await.unwrap();
+    let handoffs = store
+        .vault_handoffs_page(&ctx, &binding, None, 512)
+        .await
+        .unwrap();
     let [handoff] = handoffs.as_slice() else {
         panic!("expected a single withdrawal");
     };
@@ -674,16 +657,21 @@ async fn guarded_purge_roundtrip(config: CanonicalConfig) {
         "the purged identity must remain fenced: {denied:?}"
     );
 
-    let checks = AtomicUsize::new(0);
-    assert!(matches!(
-        store.complete_vault_purge(ctx.clone(), &binding, handoff.clone(), move || {
-                checks.fetch_add(1, Ordering::Relaxed) == 0
-        }).await,
-        Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
-            if diagnostic.reason == ValidationReason::CursorStale
-    ));
+    let checks = Arc::new(AtomicUsize::new(0));
+    let writer_checks = Arc::clone(&checks);
+    // Both checks inside the operation pass. Invalidate the cut at commit.
+    let result = store
+        .complete_vault_purge(ctx.clone(), &binding, handoff.clone(), move || {
+            writer_checks.fetch_add(1, Ordering::SeqCst) < 2
+        })
+        .await;
+    assert_validation_err(&result, ValidationReason::CursorStale);
+    assert_eq!(checks.load(Ordering::SeqCst), 3);
     assert_eq!(
-        store.vault_handoffs(&ctx, &binding).await.unwrap(),
+        store
+            .vault_handoffs_page(&ctx, &binding, None, 512)
+            .await
+            .unwrap(),
         vec![handoff.clone()]
     );
     store
@@ -692,7 +680,7 @@ async fn guarded_purge_roundtrip(config: CanonicalConfig) {
         .unwrap();
     assert!(
         store
-            .vault_handoffs(&ctx, &binding)
+            .vault_handoffs_page(&ctx, &binding, None, 512)
             .await
             .unwrap()
             .is_empty()
@@ -712,19 +700,19 @@ async fn guarded_purge_roundtrip(config: CanonicalConfig) {
     let mut displaced = candidate(34, Some(sample_note_id(35)), "draft", "external edit");
     displaced
         .displaced_owners
-        .extend([sample_note_id(36), original]);
+        .extend([sample_note_id(30), original]);
     assert!(matches!(
         store
             .import_vault_note(ctx.clone(), &binding, mutation(&ctx, displaced))
             .await,
         Err(PortError::Domain(DomainError::ResourceNotFound))
     ));
+    let mut independent = candidate(33, None, "independent", "unrelated");
+    independent
+        .displaced_owners
+        .extend([sample_note_id(30), sample_note_id(36)]);
     store
-        .import_vault_note(
-            ctx.clone(),
-            &binding,
-            mutation(&ctx, candidate(33, None, "independent", "unrelated")),
-        )
+        .import_vault_note(ctx.clone(), &binding, mutation(&ctx, independent))
         .await
         .unwrap();
     runtime.shutdown().await.unwrap();
@@ -804,6 +792,12 @@ async fn long_vault_keys_preserve_exact_ownership_order_and_purge_on_both_dialec
             .await
             .unwrap();
         assert_eq!(all, [sibling.clone(), first.clone(), second.clone()]);
+        assert!(
+            !store
+                .has_prior_vault_bindings(&ctx, &binding)
+                .await
+                .unwrap()
+        );
 
         store
             .delete_note(
@@ -818,7 +812,10 @@ async fn long_vault_keys_preserve_exact_ownership_order_and_purge_on_both_dialec
             )
             .await
             .unwrap();
-        let handoffs = store.vault_handoffs(&ctx, &binding).await.unwrap();
+        let handoffs = store
+            .vault_handoffs_page(&ctx, &binding, None, 512)
+            .await
+            .unwrap();
         assert_eq!(handoffs.len(), 1);
         assert_eq!(&handoffs[0].observation, first);
         for (path, blocked) in [(&first.path, true), (&second.path, false)] {
@@ -877,6 +874,38 @@ async fn long_vault_keys_preserve_exact_ownership_order_and_purge_on_both_dialec
                 .unwrap()
                 .is_empty()
         );
+        store
+            .delete_note(
+                ctx.clone(),
+                mutation(
+                    &ctx,
+                    DeleteNote {
+                        note: sibling.note.clone(),
+                        disposition: DeleteDisposition::Purge,
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+        let page = store
+            .vault_handoffs_page(&ctx, &binding, None, 0)
+            .await
+            .unwrap();
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].old_note, first.note);
+        let page = store
+            .vault_handoffs_page(&ctx, &binding, Some(&page[0].old_note), 1)
+            .await
+            .unwrap();
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].old_note, sibling.note);
+        assert!(
+            store
+                .vault_handoffs_page(&ctx, &binding, Some(&page[0].old_note), 1)
+                .await
+                .unwrap()
+                .is_empty()
+        );
         // A retired generation still identifies its old files. Its path alone
         // cannot veto an edit to a confirmed publication in a new binding.
         let next = store
@@ -889,6 +918,7 @@ async fn long_vault_keys_preserve_exact_ownership_order_and_purge_on_both_dialec
             .await
             .unwrap();
         let mut fresh = second.clone();
+        assert!(store.has_prior_vault_bindings(&ctx, &next).await.unwrap());
         assert!(
             store
                 .vault_publication_ids(&ctx, &binding, None, 2)
@@ -918,6 +948,275 @@ async fn long_vault_keys_preserve_exact_ownership_order_and_purge_on_both_dialec
         runtime.shutdown().await.unwrap();
     }
     fixtures.drop_pg_schema(&schema).await;
+}
+
+#[tokio::test]
+async fn vault_import_rolls_back_when_a_later_batch_slot_mints_and_purges_its_displaced_owner() {
+    let root = TempDataRoot::new("vault-import-mint-batch");
+    let mut config = CanonicalConfig::local_default(sample_installation_id(31), root.data_root());
+    config.writer.max_batch_items = 2;
+    let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
+    let ctx = seed_space(&store).await;
+    let binding = store
+        .bind_vault(
+            ctx.clone(),
+            ContentDigest::from_bytes([1; 32]),
+            ContentDigest::from_bytes([2; 32]),
+            None,
+        )
+        .await
+        .unwrap();
+    let owner = store
+        .import_vault_note(
+            ctx.clone(),
+            &binding,
+            mutation(&ctx, candidate(31, None, "original", "original body")),
+        )
+        .await
+        .unwrap();
+    let mut input = candidate(32, None, "copy", "plaintext from a replaced file");
+    input.displaced_owners.insert(owner.value.note.clone());
+    let rejected_note = input.create.note.clone();
+    let rejected_digest = input.file.digest;
+    let successor = sample_note_id(33);
+    let armor = include_str!("../../notarium-syntax/tests/fixtures/age-v1.asc");
+    let mint = mutation(
+        &ctx,
+        MintAndPurge {
+            old_note: owner.value.note,
+            expected_revision: owner.value.revision,
+            new_note: successor.clone(),
+            new_slug: None,
+            encrypted_carrier: format!("---\nclass: encrypted-note\n---\n\n```age\n{armor}```\n"),
+        },
+    );
+
+    // Hold the actor on a standalone cursor update so both mutation entries
+    // are in the mailbox in order before it drains the next batch.
+    let safe_point = store.acquire_writer_safe_point().await.unwrap();
+    let cursor = tokio::spawn({
+        let (store, ctx, binding) = (store.clone(), ctx.clone(), binding.clone());
+        async move {
+            store
+                .advance_vault_cursor(ctx, &binding, binding.cursor, owner.receipt.seq())
+                .await
+        }
+    });
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        store.wait_for_writer_safe_point_block_for_test(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let faults = store.writer_faults().unwrap();
+    let (enqueued, import_queued) = tokio::sync::oneshot::channel();
+    *faults.single_enqueued_once.lock().unwrap() = Some(enqueued);
+    let importing = tokio::spawn({
+        let (store, ctx, binding) = (store.clone(), ctx.clone(), binding.clone());
+        async move {
+            store
+                .import_vault_note(ctx.clone(), &binding, mutation(&ctx, input))
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), import_queued)
+        .await
+        .unwrap()
+        .unwrap();
+    let (enqueued, mint_queued) = tokio::sync::oneshot::channel();
+    *faults.single_enqueued_once.lock().unwrap() = Some(enqueued);
+    let minting = tokio::spawn({
+        let (store, ctx, mint) = (store.clone(), ctx.clone(), mint.clone());
+        async move { store.mint_and_purge(ctx, mint).await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), mint_queued)
+        .await
+        .unwrap()
+        .unwrap();
+    drop(safe_point);
+    cursor.await.unwrap().unwrap();
+
+    assert!(matches!(
+        importing.await.unwrap(),
+        Err(PortError::Domain(DomainError::ResourceNotFound))
+    ));
+    assert!(matches!(
+        minting.await.unwrap(),
+        Err(PortError::Unavailable(failure)) if failure.effect() == CommitEffect::NotCommitted
+    ));
+    let minted = store.mint_and_purge(ctx.clone(), mint).await.unwrap();
+    assert_eq!(minted.value.new_note.note, successor);
+    assert!(
+        store
+            .read_vault_note(&ctx, &successor)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        store
+            .vault_observation_for(&ctx, &binding, &rejected_note)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let mut db = root.open_raw_sqlite().await;
+    let persisted: i64 = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM note_heads WHERE space_id = ?1 AND note_id = ?2)
+             OR EXISTS(SELECT 1 FROM revisions WHERE space_id = ?1 AND entity_key = ?2)
+             OR EXISTS(SELECT 1 FROM blob_catalog WHERE space_id = ?1 AND content_blake3 = ?3)",
+    )
+    .bind(ctx.scope().space_id.as_str())
+    .bind(rejected_note.as_str())
+    .bind(rejected_digest.as_bytes().as_slice())
+    .fetch_one(&mut db)
+    .await
+    .unwrap();
+    assert_eq!(persisted, 0);
+    drop(db);
+    runtime.shutdown().await.unwrap();
+}
+
+#[derive(Default)]
+struct CaptureVaultCommit(Mutex<Option<VaultObservationCommit>>);
+
+impl LiveCollabInterceptor for CaptureVaultCommit {
+    fn intercept(&self, request: InterceptedMutation) -> PortFuture<'_, InterceptionResult> {
+        Box::pin(async move {
+            let InterceptedPayload::ExternalObservation { vault_commit, .. } = request.payload
+            else {
+                panic!("expected a vault observation");
+            };
+            *self.0.lock().unwrap() = vault_commit;
+            Ok(InterceptionResult::Conflict(DomainError::validation(
+                ValidationReason::CursorStale,
+            )))
+        })
+    }
+
+    fn reserve_rollback(
+        &self,
+        _: SpaceContext,
+        _: NoteId,
+        _: CommandIdentity,
+    ) -> PortFuture<'_, RollbackReservation> {
+        panic!("this fixture only captures external observations")
+    }
+
+    fn filename_pin(&self, _: SpaceContext, _: NoteId) -> PortFuture<'_, FilenamePin> {
+        Box::pin(async { Ok(FilenamePin::Unpinned) })
+    }
+}
+
+#[tokio::test]
+async fn room_observation_replay_rejects_a_rebound_vault_in_the_same_incarnation() {
+    let root = TempDataRoot::new("vault-room-rebind");
+    let config = CanonicalConfig::local_default(sample_installation_id(31), root.data_root());
+    let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
+    let ctx = seed_space(&store).await;
+    let binding = store
+        .bind_vault(
+            ctx.clone(),
+            ContentDigest::from_bytes([1; 32]),
+            ContentDigest::from_bytes([2; 32]),
+            None,
+        )
+        .await
+        .unwrap();
+    let created = store
+        .import_vault_note(
+            ctx.clone(),
+            &binding,
+            mutation(&ctx, candidate(31, None, "draft", "original body\n")),
+        )
+        .await
+        .unwrap();
+    let expected = store
+        .vault_observation_for(&ctx, &binding, &created.value.note)
+        .await
+        .unwrap()
+        .unwrap();
+    let opened = store
+        .open_collab_session(
+            &ctx.budget,
+            OpenCollabSession {
+                scope: ctx.scope().clone(),
+                note: created.value.note.clone(),
+                owner_id: "room-owner".into(),
+                expected_carrier_rev: created.value.revision.clone(),
+                expected_lease: None,
+                expected_lineage: None,
+                initial_yrs_snapshot: Some(vec![0, 0]),
+                allow_fenced_recovery: false,
+            },
+        )
+        .await
+        .unwrap();
+    let interceptor = Arc::new(CaptureVaultCommit::default());
+    store
+        .register_collab_interceptor(interceptor.clone())
+        .unwrap();
+
+    let edited = "edited through the room\n";
+    let file = stamp(edited, 31);
+    let request = mutation(
+        &ctx,
+        ExternalObservation {
+            note: created.value.note.clone(),
+            base_revision: created.value.revision.clone(),
+            observed_digest: file.digest,
+            disk_identity: file.identity,
+            content: ObservedContent::Carrier(edited.into()),
+        },
+    );
+    assert_validation_err(
+        &store
+            .accept_vault_observation(ctx.clone(), &binding, expected, file, request.clone())
+            .await,
+        ValidationReason::CursorStale,
+    );
+    let vault_commit = interceptor.0.lock().unwrap().take().unwrap();
+    let settlement = RoomCommandSettlement {
+        owner_id: "room-owner".into(),
+        expected_lease: opened.lease_epoch,
+        expected_lineage: opened.lineage_epoch,
+        expected_base_rev: created.value.revision,
+        final_carrier: edited.into(),
+        yrs_snapshot: vec![1, 0],
+        compacted_through_update_seq: Some(0),
+    };
+    let commit = || {
+        store.commit_intercepted_external_observation(
+            ctx.clone(),
+            request.identity.clone(),
+            request.preconditions.clone(),
+            request.input.clone(),
+            settlement.clone(),
+            Some(vault_commit.clone()),
+        )
+    };
+    let ExternalObservationResult::Committed(first) = commit().await.unwrap() else {
+        panic!("expected a committed vault observation");
+    };
+    let ExternalObservationResult::Committed(replayed) = commit().await.unwrap() else {
+        panic!("expected a replay under the original binding");
+    };
+    assert!(!first.replayed);
+    assert!(replayed.replayed);
+    assert_eq!(first.receipt, replayed.receipt);
+    let rebound = store
+        .bind_vault(
+            ctx.clone(),
+            binding.root_identity,
+            ContentDigest::from_bytes([3; 32]),
+            Some(binding.generation),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rebound.scope, binding.scope);
+    assert_validation_err(&commit().await, ValidationReason::CursorStale);
+    runtime.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -978,7 +1277,10 @@ async fn postgres_mint_purge_handoff_keeps_path_and_completes_with_authenticated
             .unwrap()
             .is_none()
     );
-    let handoffs = store.vault_handoffs(&ctx, &binding).await.unwrap();
+    let handoffs = store
+        .vault_handoffs_page(&ctx, &binding, None, 512)
+        .await
+        .unwrap();
     let [handoff] = handoffs.as_slice() else {
         panic!("expected a single conversion");
     };
@@ -1013,7 +1315,7 @@ async fn postgres_mint_purge_handoff_keeps_path_and_completes_with_authenticated
     );
     assert!(
         store
-            .vault_handoffs(&ctx, &binding)
+            .vault_handoffs_page(&ctx, &binding, None, 512)
             .await
             .unwrap()
             .is_empty()
@@ -1043,16 +1345,8 @@ async fn case_only_folder_rename_keeps_folder_and_note_identity_and_records_exac
         )
         .await
         .unwrap();
-    let id = sample_folder_id(3);
-    store
-        .resolve_vault_folder(
-            ctx.clone(),
-            &binding,
-            None,
-            "alpha",
-            id.clone(),
-            identity(&ctx),
-        )
+    let id = store
+        .resolve_vault_folder(ctx.clone(), &binding, None, "alpha")
         .await
         .unwrap();
     let initial = store

@@ -3116,6 +3116,7 @@ dependencies = [
  "notarium-canonical",
  "notarium-core",
  "notarium-syntax",
+ "notarium-vault",
  "notify",
  "rustix",
  "serde",

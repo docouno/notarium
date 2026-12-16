@@ -42,7 +42,7 @@ async fn rebind_preserves_the_move_source_when_only_the_withdrawal_survives() {
 async fn rebind_confirmed_move(withdrawal: bool) {
     let fixture = Fixture::open().await;
     let old = fixture.create("inbox", 41).await;
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     ready(&mut worker.status(), |_| true).await;
     let through = fixture.rename(&old, "after", 43).await;
     ready(&mut worker.status(), |state| state.cursor == through).await;
@@ -89,6 +89,7 @@ async fn rebind_confirmed_move(withdrawal: bool) {
         .join(format!("{}.intent", id.to_hex()));
     let intent = serde_json::json!({
         "scope": binding.scope, "generation": binding.generation, "id": id, "target": path,
+        "disposing": false,
         "action": action,
     });
     fs::write(&record, serde_json::to_vec(&intent).unwrap()).unwrap();
@@ -104,7 +105,7 @@ async fn rebind_conversion_move(withdrawal: bool) {
     use notarium_vault::filesystem::{Publication, PublishMode};
     let fixture = Fixture::open().await;
     let old = fixture.create("inbox", 41).await;
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     ready(&mut worker.status(), |_| true).await;
     worker.shutdown().await.unwrap();
 
@@ -193,6 +194,7 @@ async fn check_rebound_draft(mut fixture: Fixture, stale: &Path, record: &Path, 
             replace_binding: true,
         },
     )
+    .await
     .unwrap();
     let state = ready(&mut worker.status(), |_| true).await;
     assert!(
@@ -268,7 +270,7 @@ async fn rebind_after_removing_the_old_file(offline: bool, case: RebindCase, mov
     let mut fixture = Fixture::open().await;
     let note = fixture.create("again", 90).await;
     let mut path = fixture.root.join("again.md");
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     ready(&mut worker.status(), |_| {
         disk_id(&path) == Some(note.clone())
     })
@@ -300,7 +302,11 @@ async fn rebind_after_removing_the_old_file(offline: bool, case: RebindCase, mov
             .unwrap();
         let next = fixture.create("again", 95).await;
         assert_eq!(
-            store.vault_handoffs(&original, &old).await.unwrap().len(),
+            store
+                .vault_handoffs_page(&original, &old, None, 512)
+                .await
+                .unwrap()
+                .len(),
             1
         );
         next
@@ -334,6 +340,7 @@ async fn rebind_after_removing_the_old_file(offline: bool, case: RebindCase, mov
             replace_binding: true,
         },
     )
+    .await
     .unwrap();
     let quarantined = |state: &VaultStatus| {
         state.conflicts.iter().any(|issue| {
@@ -351,7 +358,10 @@ async fn rebind_after_removing_the_old_file(offline: bool, case: RebindCase, mov
     // Keep the old inode allocated outside the watched root during restore.
     let saved = fixture.root.with_file_name("previous.md");
     fs::rename(&path, &saved).unwrap();
-    let worker = live.unwrap_or_else(|| fixture.start());
+    let worker = match live {
+        Some(worker) => worker,
+        None => fixture.start().await,
+    };
     let mut status = worker.status();
     let seeded = ready(&mut status, |_| disk_id(&path) == Some(note.clone())).await;
     let active = store.vault_binding(&ctx).await.unwrap().unwrap();

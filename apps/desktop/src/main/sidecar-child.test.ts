@@ -1,7 +1,9 @@
 // @vitest-environment node
 import { spawn } from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import { resolve } from 'node:path';
-import { expect, it } from 'vitest';
+import { PassThrough } from 'node:stream';
+import { expect, it, vi } from 'vitest';
 import { parseReadyLine, sidecarExecutable, supervise } from './sidecar-child.js';
 
 it('selects the deployment resource or a repository-local native profile', () => {
@@ -111,6 +113,78 @@ it('withdraws access and waits for forced termination after the grace period', a
     await sidecar.stop();
   }
 });
+
+it.each(['delayed close', 'no close', 'forced exit', 'no exit', 'signal error'])(
+  'bounds shutdown and destroys open stdio with %s',
+  async (mode) => {
+    vi.useFakeTimers();
+    try {
+      const child = Object.assign(new EventEmitter(), {
+        pid: 42,
+        exitCode: null,
+        signalCode: null,
+        stdin: new PassThrough(),
+        stdout: new PassThrough(),
+        kill: vi.fn(),
+      });
+      const sidecar = supervise(
+        child as unknown as Parameters<typeof supervise>[0],
+        Buffer.alloc(32),
+        mode === 'signal error' ? 'linux' : 'win32',
+        2000,
+        250,
+      );
+      child.stdout.write(
+        '{"schemaVersion":1,"status":"ready","pid":42,"port":43981,"baseUrl":"http://127.0.0.1:43981"}\n',
+      );
+      await sidecar.ready;
+
+      if (mode === 'signal error') {
+        child.kill.mockImplementationOnce(() => {
+          child.emit('error', new Error('Permission denied'));
+          return false;
+        });
+      }
+      const stopping = sidecar.stop();
+      const observed =
+        mode === 'no exit'
+          ? expect(stopping).rejects.toThrow('shutdown timed out')
+          : expect(stopping).resolves.toEqual(
+              mode === 'forced exit'
+                ? { code: null, signal: 'SIGKILL' }
+                : { code: 7, signal: null },
+            );
+      if (mode === 'forced exit') {
+        child.kill.mockImplementation(() => {
+          setTimeout(() => child.emit('exit', null, 'SIGKILL'), 10);
+          return true;
+        });
+      } else if (mode !== 'no exit') {
+        setTimeout(() => child.emit('exit', 7, null), 10);
+        if (mode === 'delayed close') {
+          setTimeout(() => child.emit('close', 7, null), 1000);
+        }
+      }
+
+      const finished = vi.fn();
+      void stopping.then(finished, finished);
+      await vi.advanceTimersByTimeAsync(250);
+      expect(finished).toHaveBeenCalledOnce();
+      await observed;
+      expect(child.stdin.destroyed).toBe(true);
+      expect(child.stdout.destroyed).toBe(true);
+      if (mode === 'forced exit' || mode === 'no exit') {
+        expect(child.kill).toHaveBeenCalledExactlyOnceWith('SIGKILL');
+      } else if (mode === 'signal error') {
+        expect(child.kill).toHaveBeenCalledExactlyOnceWith('SIGTERM');
+      } else {
+        expect(child.kill).not.toHaveBeenCalled();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  },
+);
 
 it.each([
   ['malformed', 'readiness'],

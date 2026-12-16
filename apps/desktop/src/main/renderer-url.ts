@@ -1,7 +1,6 @@
-import type { SidecarOrigin } from './sidecar-child.js';
-
-const appOrigin = 'app://local';
-const nativeDevelopmentOrigin = 'http://localhost:5173';
+export const appOrigin = 'app://local';
+export const nativeDevelopmentOrigin = 'http://localhost:5173';
+export type SidecarOrigin = typeof appOrigin | typeof nativeDevelopmentOrigin;
 
 export function selectRenderer(
   packaged: boolean,
@@ -26,7 +25,7 @@ export function selectRenderer(
     throw new Error('Development requires a local HTTP renderer origin.');
   }
   if (!compose && development.origin !== nativeDevelopmentOrigin) {
-    throw new Error('Native development requires the http://localhost:5173 renderer origin.');
+    throw new Error(`Native development requires the ${nativeDevelopmentOrigin} renderer origin.`);
   }
   return { url: development.href, development, nativeOrigin: nativeDevelopmentOrigin };
 }
@@ -42,11 +41,8 @@ export function isTrustedRendererURL(candidate: string, expected: string): boole
       return target.protocol === 'http:' && target.origin === renderer.origin;
     }
     return (
-      renderer.protocol === 'app:' &&
-      renderer.hostname === 'local' &&
-      target.protocol === 'app:' &&
-      target.hostname === 'local' &&
-      target.port === ''
+      `${renderer.protocol}//${renderer.host}` === appOrigin &&
+      `${target.protocol}//${target.host}` === appOrigin
     );
   } catch {
     return false;

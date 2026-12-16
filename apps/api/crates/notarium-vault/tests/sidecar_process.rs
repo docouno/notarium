@@ -1,11 +1,11 @@
-#![deny(unsafe_code)]
+#![forbid(unsafe_code)]
+#![cfg(unix)]
 
-#[path = "../examples/sidecar_fixture/support.rs"]
-mod support;
+use notarium_vault::sidecar::fixture as support;
 
 use std::{
     env, fs,
-    io::{BufRead, BufReader, Read, Write},
+    io::{self, BufRead, BufReader, Read, Write},
     net::{Ipv4Addr, TcpStream},
     process::{Child, Command, ExitStatus, Stdio},
     sync::mpsc,
@@ -22,7 +22,10 @@ use notarium_core::{
 };
 use notarium_vault::{
     filesystem::ValidatedRoots,
-    sidecar::{COLLAB_PROTOCOL, SidecarOrigin, TICKET_PROTOCOL_PREFIX, WS_TICKET_PATH},
+    sidecar::{
+        COLLAB_PROTOCOL, SidecarError, SidecarOrigin, TICKET_PROTOCOL_PREFIX, WS_TICKET_PATH,
+        WS_TICKET_TTL_SECS,
+    },
 };
 use serde::Deserialize;
 
@@ -60,12 +63,16 @@ fn fixture_process(test: &str, mode: &str, root: &DataRoot) -> Command {
     command
 }
 
-fn launch_token(child: &mut Child) -> String {
+fn write_launch_token(mut input: impl Write) -> String {
     let mut token = [0; 32];
     getrandom::fill(&mut token).unwrap();
     let token = URL_SAFE_NO_PAD.encode(token);
-    writeln!(child.stdin.as_mut().unwrap(), "{{\"token\":\"{token}\"}}").unwrap();
+    writeln!(input, "{{\"token\":\"{token}\"}}").unwrap();
     token
+}
+
+fn launch_token(child: &mut Child) -> String {
+    write_launch_token(child.stdin.as_mut().unwrap())
 }
 
 fn read_ready(child: &mut Child) -> ReadyFrame {
@@ -123,22 +130,18 @@ fn run() -> tokio::runtime::Runtime {
 #[test]
 fn sidecar_child_helper() {
     let Ok(mode) = env::var(MODE) else { return };
-    if !matches!(mode.as_str(), "early-eof" | "barrier") {
+    if !matches!(mode.as_str(), "early-eof" | "barrier" | "lifecycle-pipe") {
         return;
     }
     let root = DataRoot::new(env::var_os(DATA_ROOT).unwrap());
     let outcome = run().block_on(support::launch(root, SidecarOrigin::App, mode == "barrier"));
-    if mode == "early-eof"
-        && matches!(
-            &outcome,
-            Err(notarium_vault::sidecar::SidecarError::StoppedBeforeReady)
-        )
-    {
+    if mode == "early-eof" && matches!(&outcome, Err(SidecarError::StoppedBeforeReady)) {
         std::process::exit(1);
     }
     outcome.unwrap();
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn sidecar_parent_helper() {
     if env::var(MODE).as_deref() != Ok("parent") {
@@ -147,14 +150,10 @@ fn sidecar_parent_helper() {
     let root = DataRoot::new(env::var_os(DATA_ROOT).unwrap());
     let mut child = ChildGuard(
         fixture_process("sidecar_child_helper", "barrier", &root)
-            .stdin(Stdio::piped())
+            .stdin(Stdio::inherit())
             .spawn()
             .unwrap(),
     );
-    launch_token(&mut child.0);
-    // Keep the sole stdin writer and the Windows Job handle in this process.
-    // Child::wait closes its own stdin field, so hold the writer independently.
-    let _lifecycle = child.0.stdin.take().unwrap();
     assert!(child.0.wait().unwrap().success());
 }
 
@@ -180,7 +179,7 @@ fn assert_released(root: &DataRoot, checkpointed: bool) {
         .expect("sidecar ownership released");
 }
 
-fn verify_saved(root: DataRoot, checkpointed: bool) {
+fn verify_saved(root: DataRoot) {
     run().block_on(async {
         let (store, runtime) = CanonicalRuntime::open(support::config(root)).await.unwrap();
         let record = store.get_space(&support::space_id()).await.unwrap();
@@ -190,7 +189,7 @@ fn verify_saved(root: DataRoot, checkpointed: bool) {
             (false, support::RECEIPT_BODY),
             (true, support::CHECKPOINT_BODY),
         ];
-        for (checkpoint, expected) in cases.into_iter().take(if checkpointed { 2 } else { 1 }) {
+        for (checkpoint, expected) in cases {
             let saved = store
                 .get_note(
                     context.clone(),
@@ -218,22 +217,6 @@ fn verify_saved(root: DataRoot, checkpointed: bool) {
                 .last_seq,
             record.last_seq
         );
-        if !checkpointed {
-            assert!(
-                store
-                    .get_note(
-                        context,
-                        GetNote {
-                            note: support::note_id(true),
-                            revision: None,
-                            causal: CausalBasis::Exact(ReceiptSet::default()),
-                        },
-                    )
-                    .await
-                    .is_err(),
-                "hard Job kill cannot persist the gated room write"
-            );
-        }
         runtime.shutdown_with_wal_truncate().await.unwrap();
     });
 }
@@ -363,7 +346,7 @@ fn assert_perimeter(port: u16, token: &str) {
     assert!(response.contains("cache-control: no-store"));
     let (_, json) = response.split_once("\r\n\r\n").unwrap();
     let issued: serde_json::Value = serde_json::from_str(json).unwrap();
-    assert_eq!(issued["expires_in"], 30);
+    assert_eq!(issued["expires_in"], WS_TICKET_TTL_SECS);
     let secret = issued["ticket"].as_str().unwrap();
     let upgrade = format!(
         "GET /api/v1/spaces/{}/notes/{}/collab HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{origin}Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: {COLLAB_PROTOCOL}, {TICKET_PROTOCOL_PREFIX}{secret}\r\n\r\n",
@@ -417,7 +400,97 @@ fn real_child_checks_loopback_and_drains_on_eof_with_parent_alive() {
         elapsed < DRAIN_BUDGET,
         "managed EOF exceeded {DRAIN_BUDGET:?}: {elapsed:?}"
     );
-    verify_saved(root, true);
+    verify_saved(root);
+}
+
+#[test]
+fn unexpected_stdin_data_after_readiness_is_a_lifecycle_error() {
+    let (_base, root) = fixture_root();
+    let mut child = ChildGuard(
+        fixture_process("sidecar_child_helper", "lifecycle-pipe", &root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    launch_token(&mut child.0);
+    read_ready(&mut child.0);
+    child
+        .0
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"unexpected")
+        .unwrap();
+    assert!(!wait_for_exit(&mut child.0).success());
+    let mut stderr = String::new();
+    child
+        .0
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    assert!(stderr.contains("LifecyclePipe"), "{stderr}");
+    assert_released(&root, true);
+}
+
+#[test]
+fn eof_drains_an_active_http_handler_before_checkpointing() {
+    let (_base, root) = fixture_root();
+    let mut child = ChildGuard(
+        fixture_process("sidecar_child_helper", "barrier", &root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let token = launch_token(&mut child.0);
+    let ready = read_ready(&mut child.0);
+    let mut socket = connect(ready.port);
+    write!(
+        socket,
+        "GET {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: {}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n",
+        support::DRAIN_PATH,
+        ready.port,
+        SidecarOrigin::App.as_str(),
+    )
+    .unwrap();
+    let dir = root.root();
+    wait_until(
+        Duration::from_secs(3),
+        || dir.join("request.waiting").exists().then_some(()),
+        "active HTTP handler",
+    );
+
+    let started = Instant::now();
+    drop(child.0.stdin.take());
+    wait_until(
+        Duration::from_secs(3),
+        || dir.join("intake.stopped").exists().then_some(()),
+        "shutdown intake stop",
+    );
+    socket
+        .set_read_timeout(Some(Duration::from_millis(50)))
+        .unwrap();
+    let waiting = socket.peek(&mut [0]).expect_err("request is still blocked");
+    assert!(matches!(
+        waiting.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+    ));
+    assert!(!dir.join("checkpoint.waiting").exists());
+    socket
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    fs::write(dir.join("request.release"), b"release").unwrap();
+    let mut response = String::new();
+    socket.read_to_string(&mut response).unwrap();
+    assert!(response.starts_with("HTTP/1.1 204"), "{response}");
+    hold_then_release_checkpoint(&root, started, Duration::ZERO);
+    assert!(wait_for_exit(&mut child.0).success());
+    assert_released(&root, true);
+    verify_saved(root);
 }
 
 #[test]
@@ -437,10 +510,9 @@ fn managed_checkpoint_wait_remains_observable_past_the_budget() {
     hold_then_release_checkpoint(&root, started, DRAIN_BUDGET + Duration::from_millis(25));
     assert!(wait_for_exit(&mut child.0).success());
     assert_released(&root, true);
-    verify_saved(root, true);
+    verify_saved(root);
 }
 
-#[cfg(unix)]
 #[test]
 fn managed_signal_drains_with_the_lifecycle_pipe_still_open() {
     use rustix::process::{Pid, Signal, kill_process};
@@ -463,7 +535,7 @@ fn managed_signal_drains_with_the_lifecycle_pipe_still_open() {
     assert!(child.0.stdin.is_some());
     assert_released(&root, true);
     assert!(started.elapsed() < DRAIN_BUDGET);
-    verify_saved(root, true);
+    verify_saved(root);
 }
 
 #[test]
@@ -501,7 +573,15 @@ fn unexpected_linux_parent_death_drains_and_releases_sidecar() {
     let mut timings = Vec::new();
     for _ in 0..3 {
         let (_base, root) = fixture_root();
-        let mut parent = killable_parent(&root);
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        let mut parent = ChildGuard(
+            fixture_process("sidecar_parent_helper", "parent", &root)
+                .stdin(Stdio::from(reader))
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        write_launch_token(&mut writer);
         let ready = read_ready(&mut parent.0);
         let orphan = Pid::from_raw(i32::try_from(ready.pid).unwrap()).unwrap();
         assert_nonempty_wal(&root);
@@ -518,69 +598,14 @@ fn unexpected_linux_parent_death_drains_and_releases_sidecar() {
             },
             "adopted sidecar exit",
         );
+        // The runner alone owns the writer, so launcher death cannot signal EOF.
+        drop(writer);
         assert_eq!(status.exit_status(), Some(0));
         assert_released(&root, true);
         timings.push(started.elapsed());
-        verify_saved(root, true);
+        verify_saved(root);
     }
     set_child_subreaper(None).unwrap();
     eprintln!("sidecar Linux launcher SIGKILL: {timings:?}");
     assert!(timings.into_iter().all(|duration| duration < DRAIN_BUDGET));
-}
-
-#[cfg(windows)]
-#[test]
-fn unexpected_windows_parent_death_releases_job_and_recovers_confirmed_blob() {
-    let (_base, root) = fixture_root();
-    let mut parent = killable_parent(&root);
-    let ready = read_ready(&mut parent.0);
-    let orphan = windows::observe_process(ready.pid);
-    assert_nonempty_wal(&root);
-    let started = Instant::now();
-    parent.0.kill().unwrap();
-    assert!(!parent.0.wait().unwrap().success());
-    windows::assert_forced_exit(&orphan);
-    assert_released(&root, false);
-    eprintln!(
-        "sidecar Windows launcher Job death: {:?}",
-        started.elapsed()
-    );
-    verify_saved(root, false);
-}
-
-#[cfg(any(windows, target_os = "linux"))]
-fn killable_parent(root: &DataRoot) -> ChildGuard {
-    ChildGuard(
-        fixture_process("sidecar_parent_helper", "parent", root)
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap(),
-    )
-}
-
-#[cfg(windows)]
-#[allow(unsafe_code)]
-mod windows {
-    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-    use windows_sys::Win32::{
-        Foundation::WAIT_OBJECT_0,
-        System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
-    };
-
-    pub fn observe_process(pid: u32) -> OwnedHandle {
-        // SAFETY: OpenProcess has no pointer arguments and returns a live
-        // owning handle or null. Pin this identity before killing its parent.
-        let raw = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
-        assert!(!raw.is_null());
-        // SAFETY: raw is the newly owned handle, checked above.
-        unsafe { OwnedHandle::from_raw_handle(raw) }
-    }
-
-    pub fn assert_forced_exit(process: &OwnedHandle) {
-        // SAFETY: This observer owns a synchronizable process handle.
-        let waited = unsafe { WaitForSingleObject(process.as_raw_handle(), 2000) };
-        // The unreleased checkpoint cannot finish within this window. Windows
-        // can report a successful exit code for termination on Job close.
-        assert_eq!(waited, WAIT_OBJECT_0);
-    }
 }

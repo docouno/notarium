@@ -36,7 +36,7 @@ use crate::{
         },
         notes,
     },
-    runtime::{is_note_purge_fenced_tx, load_space_record},
+    runtime::{are_any_notes_purge_fenced_tx, is_note_purge_fenced_tx, load_space_record},
     sql_exec::BackendConn,
     writer::{CommandIdentitySpec, PreparedWriteIntent},
 };
@@ -771,7 +771,7 @@ impl VaultWrite {
             .with_read_tx_budget(Some(&ctx.budget), |tx| {
                 let ctx = ctx.clone();
                 let guard = self.clone();
-                Box::pin(async move { guard.check(tx, &ctx).await })
+                Box::pin(async move { guard.check(tx, &ctx).await.map(drop) })
             })
             .await
     }
@@ -799,7 +799,7 @@ impl VaultWrite {
         let original = intent.execute;
         intent.execute = Box::new(move |tx, item| {
             Box::pin(async move {
-                self.check(tx, &ctx).await?;
+                let watched_notes = self.check(tx, &ctx).await?;
                 let fence = self.watch_fence.clone();
                 if fence.as_ref().is_some_and(|fence| !fence()) {
                     return Err(observation_changed());
@@ -807,6 +807,7 @@ impl VaultWrite {
                 let result = original(tx, item).await?;
                 self.apply(tx, &result.response_bytes, create_digest)
                     .await?;
+                item.watch_vault_import(watched_notes);
                 if let Some(fence) = fence {
                     if !fence() {
                         return Err(observation_changed());
@@ -829,11 +830,11 @@ impl VaultWrite {
         intent
     }
 
-    pub(crate) async fn check(
+    async fn check(
         &self,
         tx: &mut BackendConn<'_>,
         ctx: &SpaceContext,
-    ) -> Result<(), PortError> {
+    ) -> Result<Vec<NoteId>, PortError> {
         let space = load_space_record(tx, &ctx.scope().space_id).await?;
         require_binding_tx(tx, ctx, &space, &self.binding).await?;
         match &self.change {
@@ -847,10 +848,15 @@ impl VaultWrite {
             } => {
                 // Conversion can commit between disk admission and this write,
                 // even if the displaced file no longer carries its original ID.
-                for note in std::iter::once(note).chain(claimed).chain(displaced_owners) {
-                    if is_note_purge_fenced_tx(tx, &space.scope.space_id, note.as_str()).await? {
-                        return Err(DomainError::ResourceNotFound.into());
-                    }
+                let mut watched_notes: Vec<_> = std::iter::once(note)
+                    .chain(claimed)
+                    .chain(displaced_owners)
+                    .cloned()
+                    .collect();
+                watched_notes.sort_unstable();
+                watched_notes.dedup();
+                if are_any_notes_purge_fenced_tx(tx, &space.scope.space_id, &watched_notes).await? {
+                    return Err(DomainError::ResourceNotFound.into());
                 }
                 if observation_for_key_tx(tx, &self.binding, &path.key, destination.key_digest)
                     .await?
@@ -868,6 +874,7 @@ impl VaultWrite {
                     claimed.as_ref(),
                 )
                 .await?;
+                Ok(watched_notes)
             }
             VaultChange::Move { expected, .. }
             | VaultChange::Trash { expected }
@@ -900,9 +907,9 @@ impl VaultWrite {
                     )
                     .await?;
                 }
+                Ok(Vec::new())
             }
         }
-        Ok(())
     }
 
     async fn apply(

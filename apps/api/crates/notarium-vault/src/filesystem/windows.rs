@@ -11,41 +11,32 @@ use std::{
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
     },
     path::{Path, PathBuf, Prefix},
-    ptr::{self, null, null_mut},
+    ptr::{self, null_mut},
 };
 
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt, OpenOptionsMaybeDirExt};
 use cap_std::fs::{Dir, File, Metadata, MetadataExt, OpenOptions, OpenOptionsExt};
 use windows_sys::Win32::{
     Foundation::{
-        ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NO_TOKEN, ERROR_NOT_SUPPORTED,
-        ERROR_RM_NOT_ACTIVE, ERROR_SHARING_VIOLATION, ERROR_TRANSACTIONAL_CONFLICT,
-        ERROR_TRANSACTIONS_UNSUPPORTED_REMOTE, GENERIC_READ, GENERIC_WRITE, HANDLE,
+        ERROR_NO_TOKEN, ERROR_SHARING_VIOLATION, GENERIC_READ, GENERIC_WRITE, HANDLE,
         INVALID_HANDLE_VALUE, LocalFree,
     },
     Security::{
         ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, AclSizeInformation,
-        Authorization::{
-            ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-            GetSecurityInfo, SE_FILE_OBJECT,
-        },
+        Authorization::{GetSecurityInfo, SE_FILE_OBJECT},
         CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetAclInformation,
         GetSecurityDescriptorControl, GetTokenInformation, INHERIT_ONLY_ACE, IsValidAcl,
         NO_PROPAGATE_INHERIT_ACE, OBJECT_INHERIT_ACE, OWNER_SECURITY_INFORMATION, PSID,
-        SE_DACL_PROTECTED, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser,
+        SE_DACL_PROTECTED, TOKEN_QUERY, TOKEN_USER, TokenUser,
     },
     Storage::FileSystem::{
-        CommitTransaction, CreateDirectoryW, CreateFileTransactedW, CreateTransaction, DELETE,
-        DeleteFileTransactedW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_REPARSE_POINT,
-        FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO,
-        FILE_DISPOSITION_INFO_EX, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-        FILE_FLAG_WRITE_THROUGH, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_ID_INFO,
-        FILE_INFO_BY_HANDLE_CLASS, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_RENAME_INFO,
-        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO,
-        FileDispositionInfo, FileDispositionInfoEx, FileIdInfo, FileRenameInfo, FileStandardInfo,
-        GetFileInformationByHandleEx, GetFinalPathNameByHandleW, OPEN_EXISTING, READ_CONTROL,
-        ReOpenFile, RollbackTransaction, SetFileInformationByHandle, VOLUME_NAME_DOS,
-        VOLUME_NAME_GUID,
+        DELETE, FILE_ALL_ACCESS, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_WRITE_THROUGH,
+        FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_ID_INFO, FILE_INFO_BY_HANDLE_CLASS,
+        FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO, FileDispositionInfo, FileIdInfo,
+        FileRenameInfo, FileStandardInfo, GetFileInformationByHandleEx, GetFinalPathNameByHandleW,
+        READ_CONTROL, ReOpenFile, SetFileInformationByHandle, VOLUME_NAME_DOS, VOLUME_NAME_GUID,
     },
     System::{
         Com::CoTaskMemFree,
@@ -58,7 +49,7 @@ use windows_sys::core::BOOL;
 use super::recovery::ParkAction;
 use super::{
     CapturedAt, FileIdentity, FileStamp, PublishMode, conflict, invalid, observe_open, present,
-    same_file_content, stamp_from_file,
+    same_file_content,
 };
 
 pub fn system_data_path() -> io::Result<PathBuf> {
@@ -87,41 +78,11 @@ pub fn verify_prefix(prefix: Prefix<'_>) -> io::Result<()> {
     Err(invalid("desktop roots require a local drive path"))
 }
 
-pub fn create_private_dir(parent: &Dir, name: &OsStr) -> io::Result<()> {
-    let parent = pinned_path(parent)?;
-    let mut text = null_mut();
-    let user = UserSid::get()?;
-    // SAFETY: The token information owns a valid SID. The SID conversion
-    // allocates a terminated buffer freed by LocalAllocation.
-    succeeded(unsafe { ConvertSidToStringSidW(user.sid(), &mut text) })?;
-    let text = LocalAllocation(text.cast());
-    // SAFETY: Successful SID conversion returned a terminated UTF-16 value.
-    let wide = unsafe { os_string_from_pcwstr(text.0.cast()) };
-    let sid = wide
-        .to_str()
-        .ok_or_else(|| invalid("invalid Windows user SID"))?;
-    let description = wide_z(OsStr::new(&format!("O:{sid}D:P(A;OICI;FA;;;{sid})")))?;
-    let mut descriptor = null_mut();
-    // SAFETY: Valid NUL-terminated descriptor text. The output is allocated
-    // by LocalAlloc and remains live through the directory creation call.
-    succeeded(unsafe {
-        ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            description.as_ptr(),
-            1,
-            &mut descriptor,
-            null_mut(),
-        )
-    })?;
-    let descriptor = LocalAllocation(descriptor);
-    let attributes = SECURITY_ATTRIBUTES {
-        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: descriptor.0,
-        bInheritHandle: 0,
-    };
-    let path = wide_z(parent.join(name).as_os_str())?;
-    // SAFETY: Path is terminated and derived from a live, non-delete-shared
-    // parent capability. The descriptor and attribute pointers remain live.
-    succeeded(unsafe { CreateDirectoryW(path.as_ptr(), &attributes) })
+pub fn create_private_dir(_parent: &Dir, _name: &OsStr) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "Windows capability-relative private directory creation is unavailable",
+    ))
 }
 
 pub fn verify_private_dir(dir: &Dir) -> io::Result<()> {
@@ -132,7 +93,6 @@ pub fn verify_private_dir(dir: &Dir) -> io::Result<()> {
 }
 
 pub fn verify_storage_dir(dir: &Dir) -> io::Result<()> {
-    // Older installations may inherit their owner-only ACL from DataRoot.
     verify_owner_acl(
         dir.as_raw_handle(),
         AclPolicy::Directory { protected: false },
@@ -455,73 +415,23 @@ pub fn park_private_capture(
     from: &OsStr,
     target: &Dir,
     to: &OsStr,
-    expected: &FileStamp,
+    _expected: &FileStamp,
 ) -> io::Result<ParkAction> {
-    relocate_or_dispose_capture(source, from, target, to, expected).map_err(|error| {
+    let result: io::Result<ParkAction> = (|| {
+        let file = open_rename_source(source, from)?;
+        verify_name(&file, from)?;
+        super::checked_file_metadata(&file)?;
+        verify_private_file(&file)?;
+        rename_held(target, &file, to)?;
+        Ok(ParkAction::Relocated)
+    })();
+    result.map_err(|error| {
         if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) {
-            // Rust does not map this Win32 code to a portable kind.
             io::Error::new(io::ErrorKind::WouldBlock, error)
         } else {
             error
         }
     })
-}
-
-fn relocate_or_dispose_capture(
-    source: &Dir,
-    from: &OsStr,
-    target: &Dir,
-    to: &OsStr,
-    expected: &FileStamp,
-) -> io::Result<ParkAction> {
-    let mut file = open_rename_source(source, from)?;
-    verify_name(&file, from)?;
-    super::checked_file_metadata(&file)?;
-    if let Err(error) = verify_private_file(&file) {
-        // A same-volume move could preserve this DACL across the private
-        // boundary. A verified unchanged file can instead be disposed of
-        // through its held handle while excluding writers and renames.
-        if error.kind() == io::ErrorKind::PermissionDenied && matches_open(&mut file, expected)? {
-            dispose_shared_held(file)?;
-            return Ok(ParkAction::Disposed);
-        }
-        return Err(error);
-    }
-    rename_held(target, &file, to)?;
-    Ok(ParkAction::Relocated)
-}
-
-pub fn dispose_cross_volume_capture(
-    parent: &Dir,
-    name: &OsStr,
-    expected: &FileStamp,
-) -> io::Result<bool> {
-    let result: io::Result<bool> = (|| {
-        let mut file = open_rename_source(parent, name)?;
-        verify_name(&file, name)?;
-        super::checked_file_metadata(&file)?;
-        if !matches_open(&mut file, expected)? {
-            return Ok(false);
-        }
-        dispose_shared_held(file)?;
-        Ok(true)
-    })();
-    match result {
-        Err(error)
-            if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32)
-                || matches!(
-                    error.kind(),
-                    io::ErrorKind::AlreadyExists
-                        | io::ErrorKind::InvalidInput
-                        | io::ErrorKind::NotFound
-                        | io::ErrorKind::PermissionDenied
-                        | io::ErrorKind::Unsupported
-                ) =>
-        {
-            Ok(false)
-        }
-        result => result,
-    }
 }
 
 pub fn verify_parked_capture(dir: &Dir, name: &OsStr) -> io::Result<()> {
@@ -553,39 +463,18 @@ fn open_rename_source(source: &Dir, from: &OsStr) -> io::Result<File> {
 }
 
 pub fn replace_existing(
-    parent: &Dir,
-    from: &OsStr,
-    to: &OsStr,
-    displaced: &OsStr,
-    expected: &FileStamp,
-    staged: &FileStamp,
-    mode: PublishMode,
+    _parent: &Dir,
+    _from: &OsStr,
+    _to: &OsStr,
+    _displaced: &OsStr,
+    _expected: &FileStamp,
+    _staged: &FileStamp,
+    _mode: PublishMode,
 ) -> io::Result<CapturedAt> {
-    let transaction = Transaction::new()?;
-    let mut source = transaction.open(parent, from)?;
-    let mut target = transaction.open(parent, to)?;
-    if !matches_open(&mut source, staged)? || !matches_open(&mut target, expected)? {
-        return Ok(CapturedAt::Conflict);
-    }
-
-    // Both transacted handles identify the exact no-follow target and stage.
-    // No data is copied, and all names are resolved relative to the pinned
-    // directory. A failed write or comparison rolls back the entire exchange.
-    rename_held(parent, &target, displaced).map_err(transaction_issue)?;
-    rename_held(parent, &source, to).map_err(transaction_issue)?;
-    drop(target);
-    drop(source);
-
-    let captured = if mode == PublishMode::Conversion {
-        // The old plaintext name was never committed or visible. TxF journals
-        // the namespace changes; the existing old inode is deleted at commit.
-        transaction.delete(parent, displaced)?;
-        CapturedAt::Absent
-    } else {
-        CapturedAt::Displaced
-    };
-    transaction.commit()?;
-    Ok(captured)
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "Windows atomic vault replacement is unavailable",
+    ))
 }
 
 fn rename_held(parent: &Dir, file: &File, name: &OsStr) -> io::Result<()> {
@@ -629,64 +518,23 @@ fn rename_held(parent: &Dir, file: &File, name: &OsStr) -> io::Result<()> {
     })
 }
 
-fn matches_open(file: &mut File, expected: &FileStamp) -> io::Result<bool> {
-    let metadata = file.metadata()?;
-    if metadata.len() != expected.size || link_count(file, &metadata)? != 1 {
-        return Ok(false);
-    }
-    let max =
-        usize::try_from(expected.size).map_err(|_| invalid("file size exceeds platform limit"))?;
-    Ok(same_file_content(&observe_open(file, max)?.stamp, expected))
+pub fn probe_conversion(parent: &Dir, _from: &OsStr, _to: &OsStr) -> io::Result<()> {
+    check_conversion_parent(parent)
 }
 
-pub fn probe_conversion(parent: &Dir, from: &OsStr, to: &OsStr) -> io::Result<()> {
-    let mut options = OpenOptions::new();
-    options
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .follow(FollowSymlinks::No);
-    set_stage_options(&mut options);
-    let first = parent.open_with(from, &options)?;
-    let first_stamp = stamp_from_file(&first, b"")?;
-    first.sync_all()?;
-    drop(first);
-    let second = match parent.open_with(to, &options) {
-        Ok(file) => file,
-        Err(error) => {
-            clean_slot(parent, from, &first_stamp)?;
-            return Err(error);
-        }
-    };
-    let second_stamp = stamp_from_file(&second, b"")?;
-    second.sync_all()?;
-    drop(second);
-
-    let mut scratch_name = from.to_owned();
-    scratch_name.push("-probe");
-    let result = replace_existing(
-        parent,
-        from,
-        to,
-        &scratch_name,
-        &second_stamp,
-        &first_stamp,
-        PublishMode::Conversion,
-    );
-    if matches!(result, Ok(CapturedAt::Absent)) {
-        if !clean_slot(parent, to, &first_stamp)? {
-            return Err(conflict("filesystem conversion probe result changed"));
-        }
-        return Ok(());
-    }
-    if !clean_slot(parent, from, &first_stamp)? || !clean_slot(parent, to, &second_stamp)? {
-        return Err(conflict("filesystem conversion probe slots changed"));
-    }
-    result?;
-    Err(conflict("filesystem did not support atomic conversion"))
+pub fn check_conversion_parent(_parent: &Dir) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "Windows vault conversion is unavailable",
+    ))
 }
 
-pub fn clean_slot(parent: &Dir, name: &OsStr, expected: &FileStamp) -> io::Result<bool> {
+pub fn clean_slot(
+    parent: &Dir,
+    name: &OsStr,
+    expected: &FileStamp,
+    before_unlink: impl FnOnce() -> io::Result<()>,
+) -> io::Result<bool> {
     let mut options = OpenOptions::new();
     options
         .read(true)
@@ -719,6 +567,7 @@ pub fn clean_slot(parent: &Dir, name: &OsStr, expected: &FileStamp) -> io::Resul
         return Ok(false);
     }
 
+    before_unlink()?;
     let delete = FILE_DISPOSITION_INFO { DeleteFile: true };
     // SAFETY: This deletion targets the exact file checked above while its
     // exclusive sharing mode keeps other readers, writers and renames out.
@@ -733,38 +582,6 @@ pub fn clean_slot(parent: &Dir, name: &OsStr, expected: &FileStamp) -> io::Resul
     drop(file);
     sync_dir(parent)?;
     Ok(true)
-}
-
-fn dispose_shared_held(file: File) -> io::Result<()> {
-    // POSIX disposition removes the name on closing this handle even when a
-    // different handle already had read access. It keeps existing readers valid.
-    let delete = FILE_DISPOSITION_INFO_EX {
-        Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
-    };
-    // SAFETY: This no-follow regular file handle was verified in place and
-    // excludes writing and renaming. The buffer matches FileDispositionInfoEx.
-    succeeded(unsafe {
-        SetFileInformationByHandle(
-            file.as_raw_handle(),
-            FileDispositionInfoEx,
-            ptr::from_ref(&delete).cast(),
-            size_of::<FILE_DISPOSITION_INFO_EX>() as u32,
-        )
-    })
-    .map_err(|error| match error.raw_os_error().map(|code| code as u32) {
-        Some(ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED | ERROR_INVALID_PARAMETER) => {
-            io::Error::new(io::ErrorKind::Unsupported, error)
-        }
-        _ => error,
-    })
-}
-
-fn pinned_path(parent: &Dir) -> io::Result<PathBuf> {
-    let directory = parent.dir_metadata()?;
-    if is_link(&directory) {
-        return Err(invalid("directory reparse point is not supported"));
-    }
-    final_path(parent.as_raw_handle(), VOLUME_NAME_DOS)
 }
 
 fn final_path(handle: HANDLE, volume: u32) -> io::Result<PathBuf> {
@@ -889,94 +706,5 @@ impl UserSid {
     fn sid(&self) -> PSID {
         // SAFETY: The buffer was successfully filled with TOKEN_USER data.
         unsafe { (*self.0.as_ptr().cast::<TOKEN_USER>()).User.Sid }
-    }
-}
-
-fn transaction_issue(error: io::Error) -> io::Error {
-    match error.raw_os_error().map(|status| status as u32) {
-        Some(
-            ERROR_INVALID_FUNCTION
-            | ERROR_NOT_SUPPORTED
-            | ERROR_RM_NOT_ACTIVE
-            | ERROR_TRANSACTIONS_UNSUPPORTED_REMOTE,
-        ) => io::Error::new(
-            io::ErrorKind::Unsupported,
-            format!("the Windows volume does not support vault transactions: {error}"),
-        ),
-        Some(ERROR_SHARING_VIOLATION | ERROR_TRANSACTIONAL_CONFLICT) => {
-            conflict("an external process holds the file needed by a vault transaction")
-        }
-        _ => error,
-    }
-}
-
-struct Transaction(OwnedHandle);
-
-impl Transaction {
-    fn new() -> io::Result<Self> {
-        // SAFETY: Null optional parameters request a default synchronous KTM
-        // transaction with no inheritable attributes.
-        let handle = unsafe { CreateTransaction(null_mut(), null_mut(), 0, 0, 0, 0, null()) };
-        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
-            return Err(transaction_issue(io::Error::last_os_error()));
-        }
-        // SAFETY: Ownership transfers from the successful CreateTransaction.
-        Ok(Self(unsafe { OwnedHandle::from_raw_handle(handle) }))
-    }
-
-    fn open(&self, parent: &Dir, name: &OsStr) -> io::Result<File> {
-        let path = wide_z(pinned_path(parent)?.join(name).as_os_str())?;
-        // SAFETY: The terminated path comes from the pinned parent. A writer
-        // handle obtains a transactional lock. No writes are issued against the
-        // file's content, and final-component reparse points are not followed.
-        let handle = unsafe {
-            CreateFileTransactedW(
-                path.as_ptr(),
-                GENERIC_READ | GENERIC_WRITE | DELETE,
-                FILE_SHARE_READ | FILE_SHARE_DELETE,
-                null(),
-                OPEN_EXISTING,
-                FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
-                null_mut(),
-                self.0.as_raw_handle(),
-                null(),
-                null(),
-            )
-        };
-        let file = cap_file(handle).map_err(transaction_issue)?;
-        let metadata = file.metadata()?;
-        if is_link(&metadata) || !metadata.is_file() {
-            return Err(invalid(
-                "transactional entry is not the expected regular type",
-            ));
-        }
-        require_file_mount(parent, &file)?;
-        verify_name(&file, name)?;
-        Ok(file)
-    }
-
-    fn delete(&self, parent: &Dir, name: &OsStr) -> io::Result<()> {
-        let path = wide_z(pinned_path(parent)?.join(name).as_os_str())?;
-        // SAFETY: A terminated sibling path in the held parent and a live
-        // transaction are used. The locked namespace entry was already moved
-        // to this name inside the same transaction.
-        succeeded(unsafe { DeleteFileTransactedW(path.as_ptr(), self.0.as_raw_handle()) })
-            .map_err(transaction_issue)
-    }
-
-    fn commit(self) -> io::Result<()> {
-        // SAFETY: The transaction owns its handle and no transacted file
-        // handles remain at commit.
-        succeeded(unsafe { CommitTransaction(self.0.as_raw_handle()) }).map_err(transaction_issue)
-    }
-}
-
-impl Drop for Transaction {
-    fn drop(&mut self) {
-        // SAFETY: This rollback releases any uncommitted namespace changes.
-        // It has no effect if the transaction was already committed.
-        unsafe {
-            RollbackTransaction(self.0.as_raw_handle());
-        }
     }
 }

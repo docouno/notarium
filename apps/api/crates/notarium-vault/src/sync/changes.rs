@@ -54,7 +54,14 @@ impl Worker<'_> {
                         if change.class.is_none_or(|class| class == DocClass::Skill) {
                             abilities.insert(note.clone());
                         }
-                        if change.class.is_none_or(allowed_class) {
+                        if change.class.is_none_or(allowed_class)
+                            && !(change.kind == ChangeKind::Edit
+                                && self.confirmed_edits.get(&note).is_some_and(
+                                    |(revision, seq)| {
+                                        revision == &change.revision && change.cursor.after == *seq
+                                    },
+                                ))
+                        {
                             notes.insert(note);
                         }
                     }
@@ -90,9 +97,9 @@ impl Worker<'_> {
                 self.check_stop()?;
                 // Retry a blocked conversion on changes to its successor.
                 // Unrelated commits cannot change a witnessed purge file.
-                if let Some(source) = self.conversion_sources.get(&note) {
-                    self.attempted_handoffs.remove(source);
-                    self.handoffs_through = None;
+                if let Some(source) = self.handoffs.conversion_sources.get(&note) {
+                    self.handoffs.attempted.remove(source);
+                    self.handoffs.through = None;
                     continue;
                 }
                 self.materialize(&note).await?;

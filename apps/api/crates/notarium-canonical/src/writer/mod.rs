@@ -145,6 +145,7 @@ impl ItemCommitArtifacts {
 
 pub struct ItemExecCtx {
     before_commit: Option<BeforeCommit>,
+    vault_import_notes: Vec<NoteId>,
     pub scope: HistoryScope,
     pub space: notarium_core::auth::Space,
     pub active_epoch: LeaseEpoch,
@@ -167,8 +168,13 @@ pub struct ItemExecCtx {
 }
 
 type BeforeCommit = Box<dyn FnOnce() -> Result<(), PortError> + Send>;
+pub(crate) type StandaloneCommitCheck = Box<dyn Fn() -> Result<(), PortError> + Send + Sync>;
 
 impl ItemExecCtx {
+    pub(crate) fn watch_vault_import(&mut self, notes: Vec<NoteId>) {
+        self.vault_import_notes = notes;
+    }
+
     /// A filesystem observation must still be current after staging and fsync.
     pub(crate) fn require_before_commit(
         &mut self,
@@ -398,6 +404,7 @@ struct StandaloneWrite {
     visible_space: Option<SpaceId>,
     timing: Option<(CallBudget, crate::domain::common::CommandDeadline)>,
     registration: Option<AuthorityGuard>,
+    before_commit: Option<StandaloneCommitCheck>,
     commit_permission: Arc<AtomicBool>,
     cancel_notify: Arc<Notify>,
     reservation: QueueReservation,
@@ -438,6 +445,7 @@ pub struct WriterFaultState {
     pub drop_room_open_response_once: AtomicBool,
     pub room_wal_admission_pause_once: std::sync::Mutex<Option<RoomWalAdmissionPause>>,
     pub guarded_admission_pause_once: std::sync::Mutex<Option<TestPauseGate>>,
+    pub single_enqueued_once: std::sync::Mutex<Option<oneshot::Sender<()>>>,
     pub active_sql_pause_once: std::sync::Mutex<Option<ActiveSqlPauseGate>>,
     pub planned_observation_pause_once: std::sync::Mutex<Option<PlannedObservationPause>>,
     pub safe_point_blocked_waiters: AtomicUsize,
@@ -1102,6 +1110,16 @@ impl WriteCoordinator {
         } else {
             permit.send(entry);
         }
+        #[cfg(feature = "test-support")]
+        if let Some(enqueued) = self
+            .faults
+            .single_enqueued_once
+            .lock()
+            .expect("single enqueue notification mutex")
+            .take()
+        {
+            let _ = enqueued.send(());
+        }
 
         match wait.acknowledgement(reply_rx).await {
             Some(outcome) => outcome,
@@ -1194,6 +1212,7 @@ impl WriteCoordinator {
         visible_space: Option<SpaceId>,
         timing: Option<(&CallBudget, crate::domain::common::CommandDeadline)>,
         registration: Option<AuthorityGuard>,
+        before_commit: Option<StandaloneCommitCheck>,
         after_commit: StandaloneAfterCommitFn,
         op: StandaloneOpFn,
     ) -> Result<BoxedAny, PortError> {
@@ -1230,6 +1249,7 @@ impl WriteCoordinator {
             visible_space,
             timing: timing.map(|(budget, deadline)| (budget.clone(), deadline)),
             registration,
+            before_commit,
             commit_permission,
             cancel_notify,
             reservation,
@@ -1705,6 +1725,39 @@ impl crate::CanonicalStore {
         T: Send + 'static,
         R: Send + 'static,
     {
+        self.with_standalone_commit_check(
+            space,
+            visible_space,
+            timing,
+            registration,
+            None,
+            after_commit,
+            op,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn with_standalone_commit_check<T, R, F>(
+        &self,
+        space: SpaceId,
+        visible_space: Option<SpaceId>,
+        timing: Option<(&CallBudget, crate::domain::common::CommandDeadline)>,
+        registration: Option<AuthorityGuard>,
+        before_commit: Option<StandaloneCommitCheck>,
+        after_commit: impl FnOnce(T) -> Result<R, PortError> + Send + 'static,
+        op: F,
+    ) -> Result<R, PortError>
+    where
+        F: for<'c> FnOnce(
+                &'c mut BackendConn<'_>,
+                Option<AuthorityGuard>,
+            ) -> BoxFuture<'c, Result<T, PortError>>
+            + Send
+            + 'static,
+        T: Send + 'static,
+        R: Send + 'static,
+    {
         let writer = self.inner.writer()?;
         let boxed = writer
             .submit_standalone(
@@ -1713,6 +1766,7 @@ impl crate::CanonicalStore {
                 visible_space,
                 timing,
                 registration,
+                before_commit,
                 Box::new(move |value| {
                     let typed = *value.downcast::<T>().map_err(|_| {
                         internal_not_committed(
@@ -2277,6 +2331,7 @@ async fn flush_standalone_entry(
         visible_space,
         timing,
         registration,
+        before_commit,
         commit_permission,
         cancel_notify,
         reservation,
@@ -2347,6 +2402,13 @@ async fn flush_standalone_entry(
         }
         Ok(())
     };
+    let check_before_commit = || {
+        check_guard()?;
+        if let Some(check) = &before_commit {
+            check()?;
+        }
+        Ok(())
+    };
     let mut clean_pg_connection = None;
 
     let sql_outcome = match &inner.sql {
@@ -2401,7 +2463,7 @@ async fn flush_standalone_entry(
                                         #[cfg(feature = "test-support")]
                                         maybe_pause_active_sql(faults, registration.as_ref()).await;
                                         let pre_commit = check_timing()
-                                            .and_then(|()| check_guard())
+                                            .and_then(|()| check_before_commit())
                                             .and_then(|()| {
                                                 if commit_permission.swap(false, Ordering::AcqRel) {
                                                     Ok(())
@@ -2561,7 +2623,7 @@ async fn flush_standalone_entry(
                                                 )
                                                 .await;
                                                 let pre_commit = check_timing()
-                                                    .and_then(|()| check_guard())
+                                                    .and_then(|()| check_before_commit())
                                                     .and_then(|()| {
                                                         if commit_permission
                                                             .swap(false, Ordering::AcqRel)
@@ -3222,6 +3284,7 @@ async fn execute_batch_on_conn(
     let mut archive_commits = Vec::new();
     let mut archive_admission = None;
     let mut batch_authority_guards: Vec<(usize, AuthorityGuard)> = Vec::new();
+    let mut vault_import_checks = Vec::new();
     let mut slots: Vec<ItemOutcomeSlot> = Vec::with_capacity(intents.len());
 
     let committed_at_ms = match now_unix_ms() {
@@ -3351,6 +3414,7 @@ async fn execute_batch_on_conn(
                 before_commit: item_check,
                 archive_commit,
                 authority_guard,
+                vault_import_notes,
                 after_commit: item_after_commit,
             }) => {
                 if use_savepoints && let Err(err) = tx.release_savepoint().await {
@@ -3381,6 +3445,9 @@ async fn execute_batch_on_conn(
                 let slot_idx = slots.len();
                 if let Some(guard) = authority_guard {
                     batch_authority_guards.push((slot_idx, guard));
+                }
+                if !vault_import_notes.is_empty() {
+                    vault_import_checks.push((slot_idx, space_id, vault_import_notes));
                 }
                 slots.push(ItemOutcomeSlot::Succeeded {
                     response_bytes,
@@ -3515,9 +3582,40 @@ async fn execute_batch_on_conn(
             crate::peers::archive_import::ArchiveCommitGuard::settle(tx, &archive_commits).await
         }
     };
-    if let Err(err) =
-        settlement.and_then(|()| before_commit.into_iter().try_for_each(|check| check()))
-    {
+    let mut rejected_slots = HashMap::new();
+    // A later slot can fence an imported identity in this same transaction.
+    for (slot_idx, space_id, notes) in vault_import_checks {
+        if matches!(
+            space_states.get(&space_id),
+            Some(SpaceBatchEntry::Loaded {
+                max_purge_seq: Some(_),
+                ..
+            })
+        ) {
+            match are_any_notes_purge_fenced_tx(tx, &space_id, &notes).await {
+                Ok(true) => {
+                    rejected_slots.insert(slot_idx, DomainError::ResourceNotFound.into());
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    if transaction.rollback().await {
+                        store
+                            .unlink_uncommitted_local_publications_async(newly_published_local)
+                            .await;
+                    }
+                    return BatchExecOutcome::AbortedBeforeCommit(err);
+                }
+            }
+        }
+    }
+
+    let settlement = settlement.and_then(|()| {
+        if rejected_slots.is_empty() {
+            before_commit.into_iter().try_for_each(|check| check())?;
+        }
+        Ok(())
+    });
+    if let Err(err) = settlement {
         if transaction.rollback().await {
             store
                 .unlink_uncommitted_local_publications_async(newly_published_local)
@@ -3526,58 +3624,52 @@ async fn execute_batch_on_conn(
         return BatchExecOutcome::AbortedBeforeCommit(err);
     }
 
-    // Re-check every retained AuthorityGuard right before the outer SQL COMMIT
-    // so a revocation arriving during later batch slots or local CAS fsync
-    // never commits a revoked item.
-    if !batch_authority_guards.is_empty() {
-        let mut revoked_map: std::collections::HashMap<usize, PortError> =
-            std::collections::HashMap::new();
-        for &(slot_idx, ref guard) in &batch_authority_guards {
-            if let Err(err) = guard.check() {
-                revoked_map.insert(slot_idx, err);
+    // Re-check retained authority after the last SQL queries and CAS fsync.
+    for (slot_idx, guard) in &batch_authority_guards {
+        if let Err(err) = guard.check() {
+            rejected_slots.insert(*slot_idx, err);
+        }
+    }
+    if !rejected_slots.is_empty() {
+        let conn_clean = transaction.rollback().await;
+        drop(after_commit);
+        if conn_clean {
+            store
+                .unlink_uncommitted_local_publications_async(newly_published_local)
+                .await;
+        }
+        drop(batch_retained_tickets);
+        drop(batch_retained_guards);
+        drop(batch_authority_guards);
+        // Even a failed peer may have observed a revision from an
+        // earlier savepoint that the outer rollback just discarded.
+        for (idx, slot) in slots.iter_mut().enumerate() {
+            if let Some(err) = rejected_slots.remove(&idx) {
+                *slot = ItemOutcomeSlot::Failed(ItemFailure::Guard(err));
+            } else if !matches!(slot, ItemOutcomeSlot::Failed(ItemFailure::Guard(_))) {
+                *slot = ItemOutcomeSlot::Failed(ItemFailure::Command(unavailable_retryable(
+                    "batch_aborted_peer_rejected",
+                    "coalesced batch rolled back before commit because a peer slot failed a commit check",
+                    Duration::from_millis(5),
+                )));
             }
         }
-        if !revoked_map.is_empty() {
-            let conn_clean = transaction.rollback().await;
-            drop(after_commit);
-            if conn_clean {
-                store
-                    .unlink_uncommitted_local_publications_async(newly_published_local)
-                    .await;
+        let mut space_effective_cuts = BTreeMap::new();
+        for (sid, entry) in &space_states {
+            if let SpaceBatchEntry::Loaded {
+                persisted_initial_seq,
+                ..
+            } = entry
+            {
+                space_effective_cuts.insert(sid.clone(), *persisted_initial_seq);
             }
-            drop(batch_retained_tickets);
-            drop(batch_retained_guards);
-            drop(batch_authority_guards);
-            // Even a failed peer may have observed a revision from an
-            // earlier savepoint that the outer rollback just discarded.
-            for (idx, slot) in slots.iter_mut().enumerate() {
-                if let Some(err) = revoked_map.remove(&idx) {
-                    *slot = ItemOutcomeSlot::Failed(ItemFailure::Guard(err));
-                } else if !matches!(slot, ItemOutcomeSlot::Failed(ItemFailure::Guard(_))) {
-                    *slot = ItemOutcomeSlot::Failed(ItemFailure::Command(unavailable_retryable(
-                        "batch_aborted_peer_revoked",
-                        "coalesced batch rolled back before commit because a peer slot lost authority",
-                        Duration::from_millis(5),
-                    )));
-                }
-            }
-            let mut space_effective_cuts = BTreeMap::new();
-            for (sid, entry) in &space_states {
-                if let SpaceBatchEntry::Loaded {
-                    persisted_initial_seq,
-                    ..
-                } = entry
-                {
-                    space_effective_cuts.insert(sid.clone(), *persisted_initial_seq);
-                }
-            }
-            return BatchExecOutcome::Committed {
-                slots,
-                space_effective_cuts,
-                conn_clean,
-                visibility_windows: Vec::new(),
-            };
         }
+        return BatchExecOutcome::Committed {
+            slots,
+            space_effective_cuts,
+            conn_clean,
+            visibility_windows: Vec::new(),
+        };
     }
 
     // An isolated claim has no staged publications. Unlike an admitted
@@ -3700,6 +3792,7 @@ async fn execute_batch_on_conn(
 
 struct SingleItemSuccess {
     before_commit: Option<BeforeCommit>,
+    vault_import_notes: Vec<NoteId>,
     response_bytes: Vec<u8>,
     replayed: bool,
     delivery_taint: Option<
@@ -3809,6 +3902,7 @@ async fn execute_single_item_in_savepoint(
                     retained_tickets: Vec::new(),
                     retained_guards: Vec::new(),
                     before_commit: None,
+                    vault_import_notes: Vec::new(),
                     archive_commit: None,
                     authority_guard: item_guard,
                     after_commit: Vec::new(),
@@ -3865,6 +3959,7 @@ async fn execute_single_item_in_savepoint(
         retained_tickets: Vec::new(),
         retained_guards: Vec::new(),
         before_commit: None,
+        vault_import_notes: Vec::new(),
         archive_commit: None,
         after_commit: Vec::new(),
         delivery_taint: None,
@@ -3872,7 +3967,9 @@ async fn execute_single_item_in_savepoint(
 
     let artifacts = (intent.execute)(tx, &mut item_ctx).await?;
 
-    if room_wal.is_some() {
+    // An idempotency-free lookup can discover the existing resource inside
+    // the writer transaction. It returns an unsequenced reply like room WAL.
+    if room_wal.is_some() || artifacts.command_id.is_empty() {
         if item_ctx.allocated_count != 0
             || !artifacts.events.is_empty()
             || artifacts.change_payload.is_some()
@@ -3880,7 +3977,7 @@ async fn execute_single_item_in_savepoint(
         {
             return Err(ItemFailure::Command(internal_not_committed(
                 "writer_unsequenced_item_effects",
-                "room WAL item cannot allocate sequence numbers or publish change events",
+                "unsequenced item cannot allocate sequence numbers or publish change events",
             )));
         }
         return Ok(SingleItemSuccess {
@@ -3895,6 +3992,7 @@ async fn execute_single_item_in_savepoint(
             retained_tickets: item_ctx.retained_tickets,
             retained_guards: item_ctx.retained_guards,
             before_commit: item_ctx.before_commit,
+            vault_import_notes: item_ctx.vault_import_notes,
             archive_commit: item_ctx.archive_commit,
             authority_guard: item_guard,
             after_commit: item_ctx.after_commit,
@@ -3986,6 +4084,7 @@ async fn execute_single_item_in_savepoint(
         retained_tickets: item_ctx.retained_tickets,
         retained_guards: item_ctx.retained_guards,
         before_commit: item_ctx.before_commit,
+        vault_import_notes: item_ctx.vault_import_notes,
         archive_commit: item_ctx.archive_commit,
         authority_guard: item_guard,
         after_commit: item_ctx.after_commit,
@@ -4137,7 +4236,7 @@ async fn lookup_active_command_receipt_tx(
 
     if hash == idemp.command_hash
         && let Err(err) = idemp
-            .authorize_replayed_placement(tx, scope, &status, &effective_blob)
+            .authorize_replayed_outcome(tx, scope, &status, &effective_blob)
             .await
     {
         pending_taint.discard();

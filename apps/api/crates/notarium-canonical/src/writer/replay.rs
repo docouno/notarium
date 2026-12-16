@@ -45,7 +45,7 @@ pub(crate) enum ReplayPolicy {
     Documents(Vec<ReplayResource>),
     RollbackRun(AgentRunId),
     Schema(Vec<ReplayResource>),
-    VaultFolder(crate::vault::VaultFolderReplay),
+    VaultObservation(NoteId),
     Memory(ResolvedMemoryTarget),
     Chat(ChatThreadId, Vec<NoteRef>, BoundaryTaint),
     Job(
@@ -486,7 +486,18 @@ impl CommandIdentitySpec {
                     .await?,
                 );
             }
-            ReplayPolicy::VaultFolder(attempt) => attempt.authorize(tx, &srec, auth).await?,
+            ReplayPolicy::VaultObservation(note) => {
+                crate::vault::check_actor(auth, scope, &srec)?;
+                taint_bits |= take_pending_bits(
+                    authorize_resource(
+                        tx,
+                        &srec,
+                        auth,
+                        &ReplayResource::WriteUnpurged(note.clone()),
+                    )
+                    .await?,
+                );
+            }
             ReplayPolicy::Documents(targets) | ReplayPolicy::Schema(targets) => {
                 auth.authorize_space_write(&srec.space)?;
                 if matches!(policy, ReplayPolicy::Schema(_)) {
@@ -509,7 +520,7 @@ impl CommandIdentitySpec {
             ReplayPolicy::Documents(_)
             | ReplayPolicy::RollbackRun(_)
             | ReplayPolicy::Memory(_)
-            | ReplayPolicy::VaultFolder(_) => {
+            | ReplayPolicy::VaultObservation(_) => {
                 authority.auth.authorize_space_write(space)?;
             }
             ReplayPolicy::Schema(_) => {
@@ -520,7 +531,7 @@ impl CommandIdentitySpec {
         Ok(())
     }
 
-    pub(crate) async fn authorize_replayed_placement(
+    pub(crate) async fn authorize_replayed_outcome(
         &self,
         tx: &mut BackendConn<'_>,
         scope: &HistoryScope,
@@ -528,6 +539,34 @@ impl CommandIdentitySpec {
         response_blob: &[u8],
     ) -> Result<(), PortError> {
         if status != "completed" {
+            return Ok(());
+        }
+        if let Some(ReplayAuthority {
+            auth,
+            policy: ReplayPolicy::VaultObservation(_),
+            ..
+        }) = self.authority.as_deref()
+        {
+            use crate::{domain::common::StoredExternalObsOutcomeV1, vault};
+
+            let outcome = crate::codec::decode_msgpack_bounded(response_blob, 16 * 1024)?;
+            let StoredExternalObsOutcomeV1::Committed {
+                vault_binding: Some((generation, root_identity)),
+                ..
+            } = outcome
+            else {
+                return Err(vault::observation_changed());
+            };
+            if !vault::active_binding_tx(tx, scope, auth)
+                .await?
+                .is_some_and(|binding| {
+                    binding.scope == *scope
+                        && binding.generation == generation
+                        && binding.root_identity == root_identity
+                })
+            {
+                return Err(vault::observation_changed());
+            }
             return Ok(());
         }
         let Some(ReplayAuthority {

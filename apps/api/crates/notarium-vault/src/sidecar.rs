@@ -1,5 +1,7 @@
 //! The local process contract for desktop hosts.
 
+#[cfg(feature = "test-support")]
+pub mod fixture;
 mod perimeter;
 mod process;
 
@@ -15,8 +17,12 @@ use process::ProcessInput;
 
 pub use perimeter::{
     COLLAB_PROTOCOL, LaunchToken, PreflightRule, SidecarPerimeter, SidecarService,
-    TICKET_PROTOCOL_PREFIX, WS_TICKET_PATH, WsTicketRequest, WsTicketVerifier,
+    TICKET_PROTOCOL_PREFIX, WS_COLLAB_PATH, WS_TICKET_PATH, WS_TICKET_TTL_SECS, WsTicketRequest,
+    WsTicketVerifier,
 };
+
+pub const TOKEN_STDIN_FLAG: &str = "--token-stdin";
+pub const ALLOWED_ORIGIN_FLAG: &str = "--allowed-origin";
 
 #[derive(Debug, thiserror::Error)]
 pub enum SidecarError {
@@ -143,20 +149,24 @@ where
                 .with_graceful_shutdown(async move { stopped.cancelled().await })
                 .await
         });
-        let first = tokio::select! {
-            exit = process.wait() => (exit, None),
-            serve = &mut server => (Ok(()), Some(serve)),
+        let (exit, serve) = tokio::select! {
+            exit = process.wait() => (Some(exit), None),
+            serve = &mut server => (None, Some(serve)),
         };
         process.stop.cancel();
         let stopped_intake = lifecycle.stop_event_intake().await;
-        let drained = match first.1 {
+        let exit = match exit {
+            Some(exit) => exit,
+            None => process.wait().await,
+        };
+        let drained = match serve {
             Some(serve) => serve,
             None => server.await,
         };
         let drained = drained
             .map_err(SidecarError::from)
             .and_then(|result| result.map_err(Into::into));
-        first.0.and(stopped_intake).and(drained)
+        exit.and(stopped_intake).and(drained)
     } else {
         drop(listener);
         drop(router);

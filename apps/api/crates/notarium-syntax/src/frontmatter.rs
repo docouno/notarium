@@ -631,12 +631,16 @@ pub fn patch_vault_identity(
     patch_frontmatter_impl(
         source,
         vault_class(class)?,
-        &[FieldEdit::Set {
-            key: VAULT_IDENTITY_FIELD.into(),
-            value: YamlValue::String(note.as_str().into()),
-        }],
+        &[vault_identity_edit(note)],
         true,
     )
+}
+
+fn vault_identity_edit(note: &NoteId) -> FieldEdit {
+    FieldEdit::Set {
+        key: VAULT_IDENTITY_FIELD.into(),
+        value: YamlValue::String(note.as_str().into()),
+    }
 }
 
 /// A bound edit uses the on-disk identity for routing. Restore the dedicated
@@ -665,15 +669,21 @@ pub fn restore_vault_identity(
             .is_some_and(|fields| fields.get(VAULT_IDENTITY_FIELD) != Some(&projected_id))
     {
         // Reuse the exact canonical header when the editor kept its projection.
-        let plan = patch_vault_identity(canonical, class, note)?;
-        let projected = patch::apply(canonical, &plan)?;
-        let projected_header = Carrier::scan(&projected)?;
-        if projected[..projected_header.body.start()]
-            == source[..observed_header.carrier.body.start()]
-        {
-            let mut restored = canonical[..canonical_header.carrier.body.start()].to_owned();
-            restored.push_str(observed_header.carrier.body.slice(source)?);
+        let carrier = &canonical_header.carrier;
+        let header = &canonical[..carrier.body.start()];
+        let plan = patch_frontmatter_header(header, class, carrier, &[vault_identity_edit(note)])?;
+        let projected = patch::apply(header, &plan)?;
+        if projected == source[..observed_header.carrier.body.start()] {
+            let body = observed_header.carrier.body.slice(source)?;
+            let size = header.len() + body.len();
+            if size > notarium_core::document::MAX_BLOB_BYTES {
+                return Err(failure(ValidationReason::InvalidRange));
+            }
+            let mut restored = String::with_capacity(size);
+            restored.push_str(header);
+            restored.push_str(body);
             if class == DocClass::EncryptedNote {
+                // The observed body is new input and still needs full validation.
                 crate::encrypted::validate(&restored)?;
             }
             return Ok(restored);
@@ -1219,8 +1229,25 @@ fn patch_frontmatter_impl(
         }
     }
     let carrier = analysis.carrier;
+    let header = &source[..carrier.body.start()];
+    let plan = patch_frontmatter_header(header, expected, &carrier, edits)?;
+    // Header edits keep their absolute byte and UTF-16 offsets. The already
+    // validated body (including any encrypted payload) is untouched.
+    Ok(CarrierPatchPlan {
+        base_content_hash: crate::content_digest(source),
+        body_range: carrier.body,
+        edits: plan.edits,
+    })
+}
+
+fn patch_frontmatter_header(
+    header: &str,
+    expected: DocClass,
+    carrier: &Carrier,
+    edits: &[FieldEdit],
+) -> DomainResult<CarrierPatchPlan> {
     let splices = if let Some(range) = carrier.yaml {
-        edit_mapping(range.slice(source)?, edits, carrier.eol)?
+        edit_mapping(range.slice(header)?, edits, carrier.eol)?
             .into_iter()
             .map(|(s, v)| {
                 Ok((
@@ -1245,7 +1272,6 @@ fn patch_frontmatter_impl(
     };
     // A caller may also shorten the body. Validate only the edited prefix
     // here so the blob limit applies to the combined document at apply time.
-    let header = &source[..carrier.body.start()];
     let plan = patch::plan(header, span(header.len(), header.len())?, splices)?;
     let changed = patch::apply(header, &plan)?;
     let after = analyze(&changed, expected)?;
@@ -1256,13 +1282,7 @@ fn patch_frontmatter_impl(
     if !edits.is_empty() {
         validate_field_budget(after.fields.as_ref())?;
     }
-    // Header edits keep their absolute byte and UTF-16 offsets. The already
-    // validated body (including any encrypted payload) is untouched.
-    Ok(CarrierPatchPlan {
-        base_content_hash: crate::content_digest(source),
-        body_range: carrier.body,
-        edits: plan.edits,
-    })
+    Ok(plan)
 }
 pub fn set_field(
     source: &str,
@@ -1286,6 +1306,28 @@ pub fn unset_field(source: &str, expected: DocClass, key: &str) -> DomainResult<
 #[cfg(test)]
 mod root_writeability_tests {
     use super::*;
+
+    #[test]
+    fn vault_identity_restore_reuses_the_header_and_validates_the_new_encrypted_body() {
+        let note = NoteId::from_bytes([6; 16]);
+        let class = DocClass::EncryptedNote;
+        let armor = include_str!("../tests/fixtures/age-v1.asc").trim_end();
+        let header = "\u{feff}---\r\nclass: encrypted-note # keep\r\n---\r\n";
+        let canonical = format!("{header}# Original\n\n```age\n{armor}\n```\n");
+        let plan = patch_vault_identity(&canonical, class, &note).unwrap();
+        let projected = patch::apply(&canonical, &plan).unwrap();
+        let edited = projected.replace("# Original", "# Edited");
+        assert_eq!(
+            restore_vault_identity(&edited, &canonical, class, &note).unwrap(),
+            canonical.replace("# Original", "# Edited"),
+        );
+
+        let invalid = edited.replace("# Edited", "Unexpected plaintext");
+        assert_eq!(
+            restore_vault_identity(&invalid, &canonical, class, &note),
+            Err(DomainError::UnsafePlaintextOutsideAgeFence),
+        );
+    }
 
     #[test]
     fn vault_identity_removal_preserves_appended_flow_fields_and_trailing_comma() {

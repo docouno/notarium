@@ -9,7 +9,7 @@ use notarium_core::{
 };
 
 mod publication;
-pub use publication::{MaterialError, ReservedConflict, ReservedConflictKind, ReservedMaterials};
+pub(crate) use publication::{MaterialError, ReservedMaterials};
 
 pub const FIELDS_SCHEMA_PATH: &str = ".notarium/fields/schema.yaml";
 

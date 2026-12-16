@@ -28,7 +28,7 @@ async fn assert_observed(fixture: &Fixture, note: &NoteId, relative: &str) {
 async fn canonical_case_rename_retires_only_the_confirmed_spelling() {
     let fixture = Fixture::open().await;
     let note = fixture.create("alpha", 71).await;
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     let mut status = worker.status();
     let old = fixture.root.join("alpha.md");
     ready(&mut status, |_| disk_id(&old).as_ref() == Some(&note)).await;
@@ -39,7 +39,7 @@ async fn canonical_case_rename_retires_only_the_confirmed_spelling() {
     assert_observed(&fixture, &note, "Alpha.md").await;
     worker.shutdown().await.unwrap();
 
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     let state = ready(&mut worker.status(), |_| true).await;
     assert!(state.conflicts.is_empty(), "{state:?}");
     assert!(!old.exists());
@@ -76,7 +76,7 @@ async fn matching_offline_rename(filename: &str, blocker: Option<&str>) {
     if let Some(name) = blocker {
         fs::create_dir(fixture.root.join(name)).unwrap();
     }
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     let mut status = worker.status();
     ready(&mut status, |_| true).await;
     assert_observed(&fixture, &note, "source.md").await;
@@ -133,7 +133,7 @@ async fn matching_offline_rename(filename: &str, blocker: Option<&str>) {
         published
     };
 
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     let mut status = worker.status();
     let seeded = ready(&mut status, |_| true).await;
     let published = check(seeded, renamed, "# Start\n\nInitial words.\n").await;
@@ -145,7 +145,7 @@ async fn matching_offline_rename(filename: &str, blocker: Option<&str>) {
     check(edited, cursor, "# Start\n\nAfter rename.\n").await;
     worker.shutdown().await.unwrap();
 
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     let restarted = ready(&mut worker.status(), |_| true).await;
     check(restarted, cursor, "# Start\n\nAfter rename.\n").await;
     worker.shutdown().await.unwrap();
@@ -163,7 +163,7 @@ async fn canonical_folder_case_rename_publishes_notes_individually() {
     fs::write(&first, "# One\n").unwrap();
     fs::write(&second, "# Two\n").unwrap();
     fs::write(&foreign, b"external").unwrap();
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     let mut status = worker.status();
     ready(&mut status, |_| {
         disk_id(&first).is_some() && disk_id(&second).is_some()
@@ -213,7 +213,7 @@ async fn offline_folder_spelling_and_note_slug_can_change_together() {
     fs::create_dir_all(original.parent().unwrap()).unwrap();
     fs::write(&original, "# One\n").unwrap();
     fs::write(&foreign, b"external").unwrap();
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     ready(&mut worker.status(), |_| disk_id(&original).is_some()).await;
     worker.shutdown().await.unwrap();
 
@@ -243,7 +243,7 @@ async fn offline_folder_spelling_and_note_slug_can_change_together() {
         .unwrap();
     fixture.rename(&note, "two", 75).await;
 
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     let state = ready(&mut worker.status(), |_| true).await;
     assert!(state.conflicts.is_empty(), "{state:?}");
     assert!(!original.exists());
@@ -268,7 +268,7 @@ async fn offline_moves_to_unsupported_names_hold_trash_until_the_name_is_fixed()
         let fixture = Fixture::open().await;
         let note = fixture.create("source", 76).await;
         let original = fixture.root.join("source.md");
-        let worker = fixture.start();
+        let worker = fixture.start().await;
         ready(&mut worker.status(), |_| disk_id(&original).is_some()).await;
         worker.shutdown().await.unwrap();
 
@@ -283,7 +283,7 @@ async fn offline_moves_to_unsupported_names_hold_trash_until_the_name_is_fixed()
         let other = fixture.root.join("other.md");
         fs::write(&other, "# Other\n").unwrap();
 
-        let worker = fixture.start();
+        let worker = fixture.start().await;
         let state = ready(&mut worker.status(), |_| true).await;
         assert!(
             state.conflicts.iter().any(|issue| {
@@ -307,7 +307,7 @@ async fn offline_moves_to_unsupported_names_hold_trash_until_the_name_is_fixed()
         if nested {
             fs::remove_dir(invalid).unwrap();
         }
-        let worker = fixture.start();
+        let worker = fixture.start().await;
         let state = ready(&mut worker.status(), |_| true).await;
         assert!(state.conflicts.is_empty(), "{state:?}");
         assert_observed(&fixture, &note, "fixed.md").await;
@@ -323,7 +323,7 @@ async fn pending_replacement_binds_after_purge_of_a_blocked_rename_on_restart() 
     let original = fixture.create("inbox", 77).await;
     let blocker = fixture.root.join("busy.md");
     fs::create_dir(&blocker).unwrap();
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     let mut status = worker.status();
     ready(&mut status, |_| true).await;
     assert_observed(&fixture, &original, "inbox.md").await;
@@ -355,17 +355,21 @@ async fn pending_replacement_binds_after_purge_of_a_blocked_rename_on_restart() 
         .await
         .unwrap();
     let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
-    let handoffs = fixture.store.vault_handoffs(&ctx, &binding).await.unwrap();
+    let handoffs = fixture
+        .store
+        .vault_handoffs_page(&ctx, &binding, None, 512)
+        .await
+        .unwrap();
     assert_eq!(handoffs.len(), 1);
     assert_eq!(handoffs[0].observation.path.relative, "inbox.md");
 
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     let settled = ready(&mut worker.status(), |_| true).await;
     assert!(settled.conflicts.is_empty(), "{settled:?}");
     assert!(
         fixture
             .store
-            .vault_handoffs(&ctx, &binding)
+            .vault_handoffs_page(&ctx, &binding, None, 512)
             .await
             .unwrap()
             .is_empty()
@@ -407,7 +411,7 @@ async fn live_canonical_rename_cycle_follows_an_accepted_disk_edit() {
     let target = fixture.root.join("b.md");
     let git = fixture.root.join(".git");
     fs::create_dir(&git).unwrap();
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     let mut status = worker.status();
     let before = ready(&mut status, |_| true).await;
     let edited = fs::read_to_string(&source)
@@ -470,7 +474,7 @@ async fn canonical_rename_cycle(names: &[&str], scenario: Cycle) {
     for (i, name) in names.iter().enumerate() {
         notes.push(fixture.create(name, 70 + i as u8).await);
     }
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     ready(&mut worker.status(), |_| true).await;
     for (note, name) in notes.iter().zip(names) {
         assert_observed(&fixture, note, &format!("{name}.md")).await;
@@ -504,7 +508,7 @@ async fn canonical_rename_cycle(names: &[&str], scenario: Cycle) {
             fs::write(fixture.root.join("group/aux.md"), "# External\n").unwrap();
         }
     }
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     let mut status = worker.status();
     let seeded = ready(&mut status, |state| state.cursor >= cursor).await;
     if matches!(scenario, Cycle::Edited | Cycle::Pinned) {

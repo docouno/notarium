@@ -6050,14 +6050,21 @@ fn external_observation_identity(
         fp.update(b"vault-observation-commit");
         fp.update(&CanonicalStore::encode_command_outcome(commit)?);
     }
-    Ok(derive_command_identity_spec(
+    let idemp = derive_command_identity_spec(
         ctx,
         &request.identity,
         "accept_external_observation",
         fp.finalize().as_bytes(),
     )
-    .with_preconditions(&request.preconditions)
-    .for_note(ctx.auth(), &request.input.note))
+    .with_preconditions(&request.preconditions);
+    Ok(if vault_commit.is_some() {
+        idemp.with_policy(
+            ctx.auth(),
+            crate::writer::replay::ReplayPolicy::VaultObservation(request.input.note.clone()),
+        )
+    } else {
+        idemp.for_note(ctx.auth(), &request.input.note)
+    })
 }
 
 fn external_observation_result(
@@ -6770,6 +6777,9 @@ fn build_observation_intent(
                     }
                 }
 
+                let vault_binding = accepted_vault
+                    .as_ref()
+                    .map(|(binding, _)| (binding.generation, binding.root_identity));
                 if let Some((binding, mut observation)) = accepted_vault {
                     // A merged carrier that has not reached disk cannot be
                     // the base of the next edit, move, or removal. Keep the
@@ -6893,6 +6903,7 @@ fn build_observation_intent(
                         receipt,
                     },
                     verified_plan,
+                    vault_binding,
                 };
                 let resp_bytes = CanonicalStore::encode_command_outcome(&stored_resp)?;
                 let detail = room_receipt_detail(room_grant.as_ref(), &stored_resp)?

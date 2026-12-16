@@ -9,7 +9,7 @@ import {
   validGreetingName,
   webSocketOrigin,
 } from '../sidecar-wire.js';
-import { isTrustedRendererURL } from './renderer-url.js';
+import { appOrigin, isTrustedRendererURL } from './renderer-url.js';
 import type { SidecarChild } from './sidecar-child.js';
 
 function within(root: string, file: string): boolean {
@@ -76,7 +76,7 @@ export async function registerRendererProtocol(
 ): Promise<void> {
   const root = await realpath(rendererRoot);
   session.protocol.handle('app', async (request) => {
-    if (!isTrustedRendererURL(request.url, 'app://local')) {
+    if (!isTrustedRendererURL(request.url, appOrigin)) {
       return new Response('Forbidden', { status: 403 });
     }
     if (request.method !== 'GET' && request.method !== 'HEAD') {
@@ -148,7 +148,7 @@ export function installRendererAccess(
     policy,
   }: SessionAccess,
 ): void {
-  const rendererOrigin = development?.origin ?? 'app://local';
+  const rendererOrigin = development?.origin ?? appOrigin;
   const hmrOrigin = development ? webSocketOrigin(development.origin) : undefined;
   const socketOrigin = endpoint ? webSocketOrigin(endpoint) : undefined;
   const network = session.webRequest;

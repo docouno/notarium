@@ -2,7 +2,7 @@
 //! acknowledgement for the selected Desktop vault.
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     io,
     path::{Path, PathBuf},
     sync::Arc,
@@ -16,7 +16,7 @@ use notarium_canonical::{
 use notarium_core::{
     DomainError,
     error::{CommitEffect, PortError, RetryAdvice, ValidationReason},
-    ids::{ContentDigest, NoteId, SpaceSeq},
+    ids::{ContentDigest, FolderId, NoteId, RevisionId, SpaceSeq},
     model::HistoryScope,
     ports::{
         Cancellation, Committed, LiveCollabInterceptor, MintAndPurge, MintAndPurgeResult, Mutation,
@@ -32,10 +32,7 @@ use tokio::{
 
 use crate::{
     filesystem::{GitBusy, ValidatedRoots, VaultDir, random_digest, validate_relative_path},
-    journal::{
-        ArchivedCapture, ConflictReason, DiskConflict, Intent, Journal, MAX_ENTRY_BYTES,
-        PendingMove, read_record, write_record,
-    },
+    journal::{ConflictReason, DiskConflict, Journal, MAX_ENTRY_BYTES, read_record, write_record},
     materials::{MaterialError, ReservedMaterials},
     paths::{PathUse, file_identity, path_use, vault_path},
     watch::{Coverage, Dirty, VaultWatch},
@@ -98,10 +95,20 @@ pub enum VaultError {
     Canonical(#[from] PortError),
     #[error(transparent)]
     Domain(#[from] DomainError),
-    #[error("reserved vault material: {0}")]
-    Materials(#[from] MaterialError),
+    #[error("vault journal: {0}")]
+    Journal(#[source] io::Error),
     #[error("vault worker could not be joined")]
     Join,
+}
+
+impl From<MaterialError> for VaultError {
+    fn from(error: MaterialError) -> Self {
+        match error {
+            MaterialError::Io(error) | MaterialError::Journal(error) => Self::Filesystem(error),
+            MaterialError::Canonical(error) => Self::Canonical(error),
+            MaterialError::Invalid(error) => Self::Domain(error),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -122,6 +129,7 @@ pub struct VaultWork {
     pub path_checks: u64,
     pub hashed_files: u64,
     pub parsed_carriers: u64,
+    pub pending_intents_examined: u64,
     pub folder_attempts: u64,
     /// Handoff rows loaded by the regular worker poll.
     pub polled_handoffs: u64,
@@ -164,17 +172,18 @@ pub struct VaultSupervisor {
     controls: mpsc::Sender<Control>,
     status: watch::Receiver<VaultStatus>,
     worker: JoinHandle<Result<(), VaultError>>,
+    #[cfg(feature = "test-support")]
+    watcher_probe: crate::watch::WatchProbe,
 }
 
 impl VaultSupervisor {
     /// Start after the canonical store and private data root have opened.
     /// The watcher is installed by the worker before it takes its first cut.
-    pub fn start(
+    pub async fn start(
         roots: Arc<ValidatedRoots>,
         store: CanonicalStore,
         mut config: VaultConfig,
     ) -> Result<Self, VaultError> {
-        roots.verify_current()?;
         config.owned_abilities.sort_unstable();
         config.owned_abilities.dedup();
         if roots.vault().is_none() {
@@ -192,11 +201,25 @@ impl VaultSupervisor {
         });
         // A slow mounted filesystem must not block the server's async workers.
         let handle = Handle::current();
+        let (ready, opened) = oneshot::channel();
         let worker = tokio::task::spawn_blocking(move || {
             let result = handle.block_on(async {
-                let mut sync =
-                    Worker::open(&roots, store, config, cancellation, status_tx.clone()).await?;
-                sync.run(rx).await
+                match Worker::open(&roots, store, config, cancellation, status_tx.clone()).await {
+                    Ok(mut sync) => {
+                        #[cfg(feature = "test-support")]
+                        let probe = sync.watcher.probe();
+                        #[cfg(not(feature = "test-support"))]
+                        let probe = ();
+                        if ready.send(Ok(probe)).is_err() {
+                            return Ok(());
+                        }
+                        sync.run(rx).await
+                    }
+                    Err(error) => {
+                        let _ = ready.send(Err(error));
+                        Ok(())
+                    }
+                }
             });
             status_tx.send_modify(|state| {
                 state.phase = if matches!(result, Ok(()) | Err(VaultError::Stopped)) {
@@ -214,12 +237,20 @@ impl VaultSupervisor {
                 result
             }
         });
+        let _probe = opened.await.map_err(|_| VaultError::Join)??;
         Ok(Self {
             stopping,
             controls,
             status,
             worker,
+            #[cfg(feature = "test-support")]
+            watcher_probe: _probe,
         })
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn has_queued_event(&self, path: &Path, removal: bool) -> bool {
+        self.watcher_probe.saw(path, removal)
     }
 
     pub fn status(&self) -> watch::Receiver<VaultStatus> {
@@ -258,8 +289,46 @@ impl VaultSupervisor {
 // and several disk arrivals below that folder can await the same release.
 #[derive(Default)]
 struct PathWaiters {
-    publication: Option<NoteId>,
+    publication: BTreeSet<NoteId>,
     arrivals: HashSet<PathBuf>,
+}
+
+#[derive(Default)]
+struct HandoffTracker {
+    purge_paths: HashSet<String>,
+    conversion_sources: HashMap<NoteId, PathBuf>,
+    attempted: BTreeMap<PathBuf, SpaceSeq>,
+    through: Option<SpaceSeq>,
+    index: disk::HandoffIndex,
+}
+
+impl HandoffTracker {
+    async fn load(
+        store: &CanonicalStore,
+        ctx: &SpaceContext,
+        binding: &VaultBinding,
+    ) -> Result<Vec<VaultHandoff>, PortError> {
+        let mut rows = Vec::new();
+        loop {
+            let page = store
+                .vault_handoffs_page(
+                    ctx,
+                    binding,
+                    rows.last().map(|row: &VaultHandoff| &row.old_note),
+                    usize::from(PAGE),
+                )
+                .await?;
+            let complete = page.len() < usize::from(PAGE);
+            rows.extend(page);
+            if complete {
+                return Ok(rows);
+            }
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.index.is_empty()
+    }
 }
 
 struct Worker<'a> {
@@ -276,21 +345,16 @@ struct Worker<'a> {
     known: HashMap<String, VaultObservation>,
     retry_paths: HashSet<PathBuf>,
     unresolved_moves: HashMap<NoteId, disk::MoveClaims>,
-    pending: Vec<Intent>,
-    captures: HashMap<ContentDigest, ArchivedCapture>,
     prior_displacements: HashMap<crate::filesystem::FileIdentity, Vec<Option<NoteId>>>,
-    conflicts: BTreeMap<String, DiskConflict>,
     unpublished_names: HashMap<NoteId, DiskConflict>,
     deferred: HashSet<NoteId>,
     waiting_for_path: HashMap<String, PathWaiters>,
     check_renames: bool,
-    purge_paths: HashSet<String>,
     deferred_disk: HashMap<NoteId, PathBuf>,
-    pending_moves: HashMap<NoteId, PendingMove>,
-    conversion_sources: HashMap<NoteId, PathBuf>,
-    attempted_handoffs: BTreeMap<PathBuf, SpaceSeq>,
-    handoffs_through: Option<SpaceSeq>,
-    handoff_index: disk::HandoffIndex,
+    handoffs: HandoffTracker,
+    has_prior_bindings: bool,
+    resolved_folders: HashMap<(Option<FolderId>, String), FolderId>,
+    confirmed_edits: HashMap<NoteId, (RevisionId, SpaceSeq)>,
     work: VaultWork,
     inventory_incomplete: bool,
 }
@@ -327,40 +391,39 @@ impl<'a> Worker<'a> {
                     .await?
             }
         };
-        let journal = Journal::open(roots.private_dir(), &binding)?;
+        let journal = Journal::open(roots.private_dir(), &binding).map_err(VaultError::Journal)?;
+        let has_prior_bindings = store
+            .has_prior_vault_bindings(&config.context, &binding)
+            .await?;
         let selection = SavedVault {
             scope: binding.scope.clone(),
             root: vault.path_for_watcher().to_owned(),
             root_identity,
         };
         if saved_vault(roots)?.as_ref() != Some(&selection) {
-            write_record(roots.private_dir(), SELECTION, &selection, MAX_ENTRY_BYTES)?;
+            write_record(roots.private_dir(), SELECTION, &selection, MAX_ENTRY_BYTES)
+                .map_err(VaultError::Journal)?;
         }
-        let reserved = ReservedMaterials::open(roots.private_dir(), &binding)?;
+        let reserved =
+            ReservedMaterials::open(roots.private_dir(), &binding).map_err(
+                |error| match error {
+                    MaterialError::Io(error) | MaterialError::Journal(error) => {
+                        VaultError::Journal(error)
+                    }
+                    error => error.into(),
+                },
+            )?;
         let known = HashMap::new();
-        let pending = journal.intents()?;
-        let pending_moves = journal
-            .pending_moves()?
-            .into_iter()
-            .map(|record| (record.note.clone(), record))
-            .collect();
         let mut prior_displacements = HashMap::new();
-        for (identity, owner) in journal.prior_displacements(roots.private_dir())? {
+        for (identity, owner) in journal
+            .prior_displacements(roots.private_dir())
+            .map_err(VaultError::Journal)?
+        {
             prior_displacements
                 .entry(identity)
                 .or_insert_with(Vec::new)
                 .push(owner);
         }
-        let captures = journal
-            .captures()?
-            .into_iter()
-            .map(|capture| (capture.operation, capture))
-            .collect();
-        let conflicts = journal
-            .conflicts()?
-            .into_iter()
-            .map(|issue| (issue.key().to_owned(), issue))
-            .collect();
         Ok(Self {
             roots,
             vault,
@@ -375,22 +438,17 @@ impl<'a> Worker<'a> {
             known,
             retry_paths: HashSet::new(),
             unresolved_moves: HashMap::new(),
-            pending,
-            captures,
             prior_displacements,
-            conflicts,
             unpublished_names: HashMap::new(),
             // Startup always seeds canonical heads and rechecks live room pins.
             deferred: HashSet::new(),
             waiting_for_path: HashMap::new(),
             check_renames: false,
-            purge_paths: HashSet::new(),
             deferred_disk: HashMap::new(),
-            pending_moves,
-            conversion_sources: HashMap::new(),
-            attempted_handoffs: BTreeMap::new(),
-            handoffs_through: None,
-            handoff_index: disk::HandoffIndex::default(),
+            handoffs: HandoffTracker::default(),
+            has_prior_bindings,
+            resolved_folders: HashMap::new(),
+            confirmed_edits: HashMap::new(),
             work: VaultWork::default(),
             inventory_incomplete: false,
         })
@@ -409,24 +467,41 @@ impl<'a> Worker<'a> {
     }
 
     fn report(&self, phase: SyncPhase) {
-        let mut conflicts = self.conflicts.values().cloned().collect::<Vec<_>>();
+        let mut conflicts = self
+            .journal
+            .conflicts()
+            .values()
+            .cloned()
+            .collect::<Vec<_>>();
         conflicts.extend(
             self.unpublished_names
                 .values()
-                .filter(|issue| !self.conflicts.contains_key(&issue.path))
+                .filter(|issue| !self.journal.conflicts().contains_key(&issue.path))
                 .cloned(),
         );
-        conflicts.extend(self.captures.values().map(|capture| DiskConflict {
-            path: capture.target.to_string_lossy().into_owned(),
-            reason: ConflictReason::CaptureUnverified,
-            preserved_path: (!capture.unlocated).then(|| capture.retained_at.clone()),
-        }));
+        conflicts.extend(
+            self.journal
+                .captures()
+                .values()
+                .map(|capture| DiskConflict {
+                    path: capture.target.to_string_lossy().into_owned(),
+                    reason: ConflictReason::CaptureUnverified,
+                    preserved_path: (!capture.unlocated).then(|| capture.retained_at.clone()),
+                }),
+        );
         conflicts.extend(self.reserved.conflicts().map(|issue| DiskConflict {
             path: issue.path.to_string_lossy().into_owned(),
             reason: ConflictReason::ReservedMaterial,
             preserved_path: issue.preserved_path.clone(),
         }));
-        conflicts.sort_unstable_by(|left, right| left.path.cmp(&right.path));
+        conflicts.sort_unstable_by(|left, right| {
+            (&left.path, left.reason as u8, &left.preserved_path).cmp(&(
+                &right.path,
+                right.reason as u8,
+                &right.preserved_path,
+            ))
+        });
+        conflicts.dedup();
         self.status.send_replace(VaultStatus {
             phase,
             cursor: self.binding.cursor,
@@ -446,7 +521,7 @@ impl<'a> Worker<'a> {
         // An inventory can also classify this path as quarantined. Keep
         // the actionable location until publication resolves the dispute.
         if preserved_path.is_none()
-            && self.conflicts.get(&path).is_some_and(|prior| {
+            && self.journal.conflicts().get(&path).is_some_and(|prior| {
                 prior.reason == ConflictReason::ChangedWhilePublishing
                     && prior.preserved_path.is_some()
             })
@@ -458,35 +533,32 @@ impl<'a> Worker<'a> {
             reason,
             preserved_path,
         };
-        if self.conflicts.get(issue.key()) != Some(&issue) {
-            self.journal.conflict(&issue)?;
-            self.conflicts.insert(issue.key().to_owned(), issue);
-        }
+        self.journal.set_conflict(issue)?;
         Ok(())
     }
 
-    fn release_waiters(&mut self, key: &str) -> Option<NoteId> {
-        let waiting = self.waiting_for_path.remove(key)?;
+    fn release_waiters(&mut self, key: &str) -> BTreeSet<NoteId> {
+        let Some(waiting) = self.waiting_for_path.remove(key) else {
+            return BTreeSet::new();
+        };
         self.retry_paths.extend(waiting.arrivals);
         waiting.publication
     }
 
     fn release_binding(&mut self, key: &str) {
         self.known.remove(key);
-        if let Some(note) = self.release_waiters(key) {
-            self.deferred.insert(note);
-        }
+        let notes = self.release_waiters(key);
+        self.deferred.extend(notes);
     }
 
     fn clear_conflict(&mut self, path: &Path) -> Result<(), VaultError> {
         let name = path.to_string_lossy();
-        let resolved = self.conflicts.remove(name.as_ref()).is_some();
+        let resolved = self.journal.clear_conflict(name.as_ref())?;
         if !self.waiting_for_path.is_empty()
             && let Ok(portable) = vault_path(path)
         {
-            if let Some(note) = self.release_waiters(&portable.key) {
-                self.deferred.insert(note);
-            }
+            let notes = self.release_waiters(&portable.key);
+            self.deferred.extend(notes);
             // A blocked arrival can be removed or moved before its parent
             // name becomes available. Do not retain historical paths.
             if resolved {
@@ -495,15 +567,12 @@ impl<'a> Worker<'a> {
                     if let Some(waiting) = self.waiting_for_path.get_mut(&key)
                         && waiting.arrivals.remove(path)
                         && waiting.arrivals.is_empty()
-                        && waiting.publication.is_none()
+                        && waiting.publication.is_empty()
                     {
                         self.waiting_for_path.remove(&key);
                     }
                 }
             }
-        }
-        if resolved {
-            self.journal.clear_conflict(name.as_ref())?;
         }
         Ok(())
     }
@@ -522,18 +591,15 @@ impl<'a> Worker<'a> {
             self.roots.verify_current()?;
             match self.sync_step(&mut dirty, reconcile).await {
                 Ok(again) => reconcile = again,
-                Err(
-                    VaultError::Filesystem(error) | VaultError::Materials(MaterialError::Io(error)),
-                ) if error.get_ref().is_some_and(|cause| cause.is::<GitBusy>()) => {
+                Err(VaultError::Filesystem(error))
+                    if error.get_ref().is_some_and(|cause| cause.is::<GitBusy>()) =>
+                {
                     // A checkout started during this pass. Replay the durable
                     // intent and rebuild the interrupted cut after it ends.
                     reconcile = true;
                     self.report(SyncPhase::WaitingForGit);
                 }
-                Err(
-                    VaultError::Canonical(error)
-                    | VaultError::Materials(MaterialError::Canonical(error)),
-                ) if retry_reconciliation(&error) => {
+                Err(VaultError::Canonical(error)) if retry_reconciliation(&error) => {
                     // Reconcile an incomplete cut before withdrawing a file
                     // or advancing the feed after a transient store failure.
                     reconcile = true;
@@ -572,8 +638,13 @@ impl<'a> Worker<'a> {
             if path_use(path) == PathUse::Notes && validate_relative_path(path).is_err() {
                 #[cfg(unix)]
                 if !crate::paths::is_note(path)
-                    && self.vault.is_regular_entry(path)
-                    && !self.conflicts.contains_key(path.to_string_lossy().as_ref())
+                    && (self.vault.is_regular_entry(path) || dirty.removed_files.contains(path))
+                    && !self
+                        .journal
+                        .conflicts()
+                        .contains_key(path.to_string_lossy().as_ref())
+                    && !self.journal.has_conflict_under(path)
+                    && !self.journal.blocks_input(path)
                 {
                     return false;
                 }
@@ -587,17 +658,30 @@ impl<'a> Worker<'a> {
         // A directory move may be the only event for a blocked child.
         // Its diagnostic can change while the purge or inventory is held.
         let touched = |path: &Path| path.ancestors().any(|p| dirty.paths.contains(p));
-        self.conflicts.values().any(|issue| {
-            (self.inventory_incomplete || issue.reason == ConflictReason::ClaimedPurgedIdentity)
-                && touched(Path::new(&issue.path))
+        dirty.paths.iter().any(|path| {
+            let exact = self
+                .journal
+                .conflicts()
+                .get(path.to_string_lossy().as_ref());
+            if self.inventory_incomplete {
+                exact.is_some() || self.journal.has_conflict_under(path)
+            } else {
+                exact
+                    .into_iter()
+                    .chain(self.journal.conflicts_under(path))
+                    .any(|issue| issue.reason == ConflictReason::ClaimedPurgedIdentity)
+            }
         }) || (self.inventory_incomplete
             && self
-                .captures
+                .journal
+                .captures()
                 .values()
                 .any(|capture| touched(&capture.target) || touched(&capture.slot)))
     }
 
     async fn sync_step(&mut self, dirty: &mut Dirty, reconcile: bool) -> Result<bool, VaultError> {
+        self.resolved_folders.clear();
+        self.confirmed_edits.clear();
         if self.git_busy() {
             if !self.reported(SyncPhase::WaitingForGit) {
                 self.report(SyncPhase::WaitingForGit);
@@ -622,7 +706,7 @@ impl<'a> Worker<'a> {
                 .extend(self.reserved.poll_paths().map(Path::to_owned));
             dirty
                 .paths
-                .extend(self.pending.iter().map(|plan| plan.target.clone()));
+                .extend(self.journal.intents().map(|plan| plan.target.clone()));
             dirty.paths.extend(
                 self.known
                     .values()
@@ -637,7 +721,8 @@ impl<'a> Worker<'a> {
         // A directory notification covers its descendants. PathBuf ordering
         // groups them together, so a single lower bound finds the first.
         let touched = dirty.paths.iter().any(|path| {
-            self.attempted_handoffs
+            self.handoffs
+                .attempted
                 .range::<PathBuf, _>(path..)
                 .next()
                 .is_some_and(|(target, _)| target.starts_with(path))
@@ -645,7 +730,7 @@ impl<'a> Worker<'a> {
         let refresh = needs_seed
             || restored
             || touched
-            || match self.handoffs_through {
+            || match self.handoffs.through {
                 None => true,
                 Some(after) if after != head => {
                     self.store
@@ -655,26 +740,25 @@ impl<'a> Worker<'a> {
                 Some(_) => self.store.vault_binding(ctx).await?.as_ref() != Some(&self.binding),
             };
         let mut handoffs = if refresh {
-            let rows = self.store.vault_handoffs(ctx, &self.binding).await?;
+            let rows = HandoffTracker::load(&self.store, ctx, &self.binding).await?;
             self.work.polled_handoffs += rows.len() as u64;
             rows
         } else {
             Vec::new()
         };
-        self.handoffs_through = Some(head);
+        self.handoffs.through = Some(head);
         let pending_purge = handoffs.iter().any(|handoff| handoff.new_note.is_none());
         let settled = if needs_seed || restored || (pending_purge && !self.inventory_incomplete) {
             self.report(SyncPhase::Reconciling);
-            self.reconcile_all(handoffs, dirty).await?
+            self.reconcile_all(dirty).await?
         } else {
             if refresh {
                 if self.apply_handoffs(&handoffs, Some(dirty)).await? {
-                    handoffs = self
-                        .store
-                        .vault_handoffs(&self.config.context, &self.binding)
-                        .await?;
+                    handoffs =
+                        HandoffTracker::load(&self.store, &self.config.context, &self.binding)
+                            .await?;
                 }
-                self.handoff_index = disk::index_handoffs(&handoffs);
+                self.handoffs.index = disk::index_handoffs(&handoffs);
             }
             let complete = !self.inventory_incomplete;
             self.resume_disk_changes(dirty).await?;
@@ -708,12 +792,12 @@ impl<'a> Worker<'a> {
         Ok(!settled)
     }
 
-    async fn reconcile_all(
-        &mut self,
-        mut handoffs: Vec<VaultHandoff>,
-        dirty: &mut Dirty,
-    ) -> Result<bool, VaultError> {
+    async fn reconcile_all(&mut self, dirty: &mut Dirty) -> Result<bool, VaultError> {
         // A lost writer reply may have moved or removed a binding in SQL.
+        self.has_prior_bindings = self
+            .store
+            .has_prior_vault_bindings(&self.config.context, &self.binding)
+            .await?;
         self.known.clear();
         self.waiting_for_path.clear();
         let loss = self.watcher.loss();
@@ -725,20 +809,15 @@ impl<'a> Worker<'a> {
         dirty.paths.clear();
         dirty.rescan = false;
         self.recover_captures(None)?;
-        self.recover_preparations(&handoffs).await?;
-        handoffs = self
-            .store
-            .vault_handoffs(&self.config.context, &self.binding)
-            .await?;
+        self.recover_preparations().await?;
+        let mut handoffs =
+            HandoffTracker::load(&self.store, &self.config.context, &self.binding).await?;
         self.recover_publications(&handoffs).await?;
         self.clear_missing_copies(None)?;
         self.reserved.recover(self.vault)?;
         self.apply_handoffs(&handoffs, None).await?;
-        handoffs = self
-            .store
-            .vault_handoffs(&self.config.context, &self.binding)
-            .await?;
-        self.handoff_index = disk::index_handoffs(&handoffs);
+        handoffs = HandoffTracker::load(&self.store, &self.config.context, &self.binding).await?;
+        self.handoffs.index = disk::index_handoffs(&handoffs);
         let mut paths = self.inventory(Path::new(""))?;
         self.add_previous_paths(&mut paths, None).await?;
         dirty.merge(self.watcher.take());
@@ -785,7 +864,7 @@ impl<'a> Worker<'a> {
         if self.inventory_incomplete {
             return Ok(true);
         }
-        let mut released = Vec::new();
+        let mut released = BTreeSet::new();
         for handoff in handoffs
             .into_iter()
             .filter(|handoff| handoff.new_note.is_none())
@@ -809,11 +888,9 @@ impl<'a> Worker<'a> {
                 .await
             {
                 Ok(()) => {
-                    self.handoffs_through = None;
-                    self.purge_paths.remove(&key);
-                    if let Some(note) = self.release_waiters(&key) {
-                        released.push(note);
-                    }
+                    self.handoffs.through = None;
+                    self.handoffs.purge_paths.remove(&key);
+                    released.extend(self.release_waiters(&key));
                 }
                 Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
                     if diagnostic.reason == ValidationReason::CursorStale =>

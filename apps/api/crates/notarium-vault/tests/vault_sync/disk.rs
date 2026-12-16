@@ -16,7 +16,7 @@ async fn idle_worker_does_not_republish_unchanged_conflicts() {
     for i in 0..300 {
         fs::write(fixture.root.join(format!("pending-{i}.md")), [0xff]).unwrap();
     }
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     let mut status = worker.status();
     let settled = ready(&mut status, |_| true).await;
     assert_eq!(settled.conflicts.len(), 300);
@@ -95,7 +95,7 @@ async fn incomplete_inventory_ignores_unrelated_assets_and_reserved_editor_files
     for i in 0..300 {
         fs::write(fixture.root.join(format!("pending-{i}.md")), [0xff]).unwrap();
     }
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     let mut status = worker.status();
     let initial = ready(&mut status, |_| true).await;
     assert_eq!(initial.conflicts.len(), 301);
@@ -122,6 +122,13 @@ async fn incomplete_inventory_ignores_unrelated_assets_and_reserved_editor_files
             "unexpected status after writing {name}"
         );
     }
+    fs::remove_file(fixture.root.join("assets/aux.json")).unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(650), status.changed())
+            .await
+            .is_err(),
+        "removing an unrelated file rebuilt the partial inventory"
+    );
     // Replacing the actual blocked entry must restore coverage.
     let fixed = fixture.root.join("group/fixed.md");
     fs::rename(unsafe_name, &fixed).unwrap();
@@ -129,6 +136,193 @@ async fn incomplete_inventory_ignores_unrelated_assets_and_reserved_editor_files
         state.conflicts.len() == 300 && disk_id(&fixed).is_some()
     })
     .await;
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn offline_asset_replacement_clears_the_old_directory_diagnostic() {
+    let fixture = Fixture::open().await;
+    let relative = "assets/aux.json";
+    let asset = fixture.root.join(relative);
+    fs::create_dir_all(&asset).unwrap();
+    let worker = fixture.start().await;
+    let blocked = ready(&mut worker.status(), |_| true).await;
+    assert!(
+        conflict_at(&blocked, relative, ConflictReason::UnsafePath),
+        "{blocked:?}"
+    );
+    worker.shutdown().await.unwrap();
+    fs::remove_dir(&asset).unwrap();
+    fs::write(&asset, "{}").unwrap();
+    let worker = fixture.start().await;
+    let settled = ready(&mut worker.status(), |_| true).await;
+    assert!(settled.conflicts.is_empty(), "{settled:?}");
+    assert_eq!(fs::read_to_string(asset).unwrap(), "{}");
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rejected_encrypted_edit_keeps_the_unchanged_canonical_revision_and_user_file() {
+    use notarium_syntax::encrypted;
+    const ARMOR: &str = include_str!("../../../notarium-syntax/tests/fixtures/age-v1.asc");
+    const OTHER: &str = include_str!("../../tests/fixtures/offline-conflict.asc");
+    let fixture = Fixture::open().await;
+    let ctx = context(&fixture.scope);
+    let folder = FolderId::from_bytes([91; 16]);
+    fixture
+        .store
+        .create_folder(notarium_canonical::CreateFolderSpec {
+            scope: fixture.scope.clone(),
+            active_epoch: LeaseEpoch::new(1).unwrap(),
+            folder_id: folder.clone(),
+            parent: None,
+            slug: "locked".into(),
+            display_name: "Locked".into(),
+            is_project: false,
+            project_slug: None,
+            actor: principal(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+    let note = NoteId::from_bytes([92; 16]);
+    let original = format!("---\nclass: encrypted-note\n---\n```age\n{ARMOR}```\n");
+    fixture
+        .store
+        .create_note(
+            ctx.clone(),
+            Mutation {
+                identity: identity(&fixture.scope, 92),
+                preconditions: Preconditions::default(),
+                input: CreateNote {
+                    note: note.clone(),
+                    parent: Some(folder.clone()),
+                    slug: "cipher".into(),
+                    class: DocClass::EncryptedNote,
+                    carrier: original,
+                    folder_page: false,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let path = fixture.root.join("locked/cipher.md");
+    let worker = fixture.start().await;
+    let mut status = worker.status();
+    let _before = ready(&mut status, |_| disk_id(&path).as_ref() == Some(&note)).await;
+    let base = fixture
+        .store
+        .read_vault_note(&ctx, &note)
+        .await
+        .unwrap()
+        .unwrap();
+    fixture
+        .store
+        .set_folder_write_lock(ctx.clone(), folder, true)
+        .await
+        .unwrap();
+    let head_after_lock = fixture.store.vault_head(&ctx).await.unwrap();
+    let edited = fs::read_to_string(&path).unwrap().replace(ARMOR, OTHER);
+    let normalized = carrier::for_observation(&edited, &base.carrier, base.class, &note).unwrap();
+    assert!(encrypted::validate_for_write(&normalized).is_ok());
+    fs::write(&path, &edited).unwrap();
+
+    let rejected = ready(&mut status, |state| {
+        conflict_at(state, "locked/cipher.md", ConflictReason::CanonicalDiverged)
+    })
+    .await;
+    assert_eq!(head_after_lock, rejected.cursor);
+    assert_eq!(fs::read_to_string(&path).unwrap(), edited);
+    assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+    let after = fixture
+        .store
+        .read_vault_note(&ctx, &note)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after.note.revision, base.note.revision);
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unrepresentable_path_does_not_stop_unrelated_sync() {
+    use cap_std::{ambient_authority, fs::Dir};
+
+    let fixture = Fixture::open().await;
+    let mut dir = Dir::open_ambient_dir(&fixture.root, ambient_authority()).unwrap();
+    let mut relative = PathBuf::new();
+    let component = "x".repeat(240);
+    while fixture
+        .root
+        .join(&relative)
+        .as_os_str()
+        .as_encoded_bytes()
+        .len()
+        <= 4096
+    {
+        dir.create_dir(&component).unwrap();
+        dir = dir.open_dir(&component).unwrap();
+        relative.push(&component);
+    }
+    dir.create("deep.md").unwrap();
+    let note = fixture.create("independent", 101).await;
+    let worker = fixture.start().await;
+    let mut status = worker.status();
+    let adjacent = fixture.root.join("independent.md");
+    let state = ready(&mut status, |_| disk_id(&adjacent) == Some(note.clone())).await;
+    assert!(
+        state.conflicts.iter().any(|issue| {
+            issue.reason == ConflictReason::UnsafePath
+                && relative.join("deep.md").starts_with(&issue.path)
+        }),
+        "{state:?}"
+    );
+    let edited = fs::read_to_string(&adjacent)
+        .unwrap()
+        .replace("Initial words.", "Still watching.");
+    fs::write(&adjacent, &edited).unwrap();
+    let after = ready(&mut status, |next| next.cursor > state.cursor).await;
+    assert_eq!(after.cursor.get(), state.cursor.get() + 1);
+    let current = fixture
+        .store
+        .read_vault_note(&context(&fixture.scope), &note)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(current.carrier.contains("Still watching."));
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_authored_filename_that_resembles_a_conflict_copy_is_imported() {
+    let fixture = Fixture::open().await;
+    let relative = "draft.conflict-version-2026.md";
+    fs::write(fixture.root.join(relative), "# Draft\n").unwrap();
+    let worker = fixture.start().await;
+    let state = ready(&mut worker.status(), |state| state.cursor > SpaceSeq::ZERO).await;
+    assert_eq!(state.cursor.get(), 1);
+    let ctx = context(&fixture.scope);
+    let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
+    let observed = fixture
+        .store
+        .vault_observation_at(&ctx, &binding, relative)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(observed.path.relative, relative);
+    let note = fixture
+        .store
+        .read_vault_note(&ctx, &observed.note)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(note.carrier, "# Draft\n");
     worker.shutdown().await.unwrap();
     fixture.runtime.shutdown().await.unwrap();
 }
@@ -149,7 +343,7 @@ async fn check_unrelated_asset_saves(atomic_target: Option<&str>, at_root: bool)
         fs::write(assets.join(format!("pending-{i}.md")), [0xff]).unwrap();
     }
 
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     let mut status = worker.status();
     let initial = ready(&mut status, |_| true).await;
     assert_eq!(initial.conflicts.len(), 300);
@@ -223,7 +417,7 @@ async fn offline_extension_case_change_keeps_the_original_note_editable() {
     let fixture = Fixture::open().await;
     let note = fixture.create("a", 20).await;
     let original = fixture.root.join("a.md");
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     ready(&mut worker.status(), |_| {
         disk_id(&original).as_ref() == Some(&note)
     })
@@ -231,7 +425,7 @@ async fn offline_extension_case_change_keeps_the_original_note_editable() {
     worker.shutdown().await.unwrap();
 
     fs::rename(&original, fixture.root.join("a.MD")).unwrap();
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     let mut status = worker.status();
     let seeded = ready(&mut status, |_| true).await;
     assert!(seeded.conflicts.is_empty(), "{seeded:?}");
@@ -268,7 +462,7 @@ async fn cold_ambiguous_move_keeps_the_source_until_one_claim_remains() {
     let other = fixture.root.join("unrelated.md");
     let moved = fixture.root.join("moved.md");
     let copy = fixture.root.join("copy.md");
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     ready(&mut worker.status(), |_| {
         original.exists() && other.exists()
     })
@@ -277,7 +471,7 @@ async fn cold_ambiguous_move_keeps_the_source_until_one_claim_remains() {
 
     fs::rename(&original, &moved).unwrap();
     fs::copy(&moved, &copy).unwrap();
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     let mut status = worker.status();
     let blocked = ready(&mut status, |state| {
         conflict_at(state, "moved.md", ConflictReason::NameCollision)
@@ -313,7 +507,7 @@ async fn pending_publication_keeps_an_offline_move_claim_across_restart() {
     let fixture = Fixture::open().await;
     let source = fixture.create("source", 28).await;
     let original = fixture.root.join("source.md");
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     ready(&mut worker.status(), |_| {
         disk_id(&original) == Some(source.clone())
     })
@@ -326,7 +520,7 @@ async fn pending_publication_keeps_an_offline_move_claim_across_restart() {
     #[cfg(target_os = "linux")]
     fs::write(fixture.root.join("diagram.canvas"), "{}").unwrap();
     // The first seed records a publication intent for the occupied name.
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     let blocked = ready(&mut worker.status(), |_| true).await;
     assert!(conflict_at(
         &blocked,
@@ -336,7 +530,7 @@ async fn pending_publication_keeps_an_offline_move_claim_across_restart() {
     assert_binding(&fixture, &source, "source.md").await;
     worker.shutdown().await.unwrap();
 
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     let mut status = worker.status();
     let restarted = ready(&mut status, |_| true).await;
     assert_eq!(restarted.cursor, blocked.cursor);
@@ -374,7 +568,7 @@ async fn markdown_named_directory_does_not_block_independent_trash() {
     let fixture = Fixture::open().await;
     let note = fixture.create("unrelated", 30).await;
     let path = fixture.root.join("unrelated.md");
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     let mut status = worker.status();
     let initial = ready(&mut status, |_| path.exists()).await;
     let directory = fixture.root.join("Guide.md");
@@ -415,7 +609,7 @@ async fn replace_published_note_with_directory(purge: bool) {
     let other = fixture.create("other", 52).await;
     let path = fixture.root.join("Guide.md");
     let other_path = fixture.root.join("other.md");
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     ready(&mut worker.status(), |_| {
         path.exists() && other_path.exists()
     })
@@ -445,17 +639,21 @@ async fn replace_published_note_with_directory(purge: bool) {
             .await
             .unwrap();
         let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
-        let pending = fixture.store.vault_handoffs(&ctx, &binding).await.unwrap();
+        let pending = fixture
+            .store
+            .vault_handoffs_page(&ctx, &binding, None, 512)
+            .await
+            .unwrap();
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].old_note, guide);
-        let worker = fixture.start();
+        let worker = fixture.start().await;
         let mut status = worker.status();
         ready(&mut status, |_| true).await;
         assert_later_trash(&fixture, &mut status, &other).await;
         assert!(
             fixture
                 .store
-                .vault_handoffs(&ctx, &binding)
+                .vault_handoffs_page(&ctx, &binding, None, 512)
                 .await
                 .unwrap()
                 .is_empty()
@@ -465,7 +663,7 @@ async fn replace_published_note_with_directory(purge: bool) {
         fixture.runtime.shutdown().await.unwrap();
         return;
     }
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     let mut status = worker.status();
     let before = ready(&mut status, |_| true).await;
     assert!(
@@ -540,7 +738,7 @@ async fn moving_a_directory_with_a_nonportable_child_resumes_trash() {
     fs::create_dir(&group).unwrap();
     fs::create_dir(&trash).unwrap();
     fs::write(group.join("aux.md"), "# External\n").unwrap();
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     let mut status = worker.status();
     let blocked = ready(&mut status, |_| true).await;
     assert!(conflict_at(
@@ -570,7 +768,7 @@ async fn removing_an_invalid_purge_carrier_releases_the_handoff_and_resumes_tras
     let old = fixture.create("purged", 55).await;
     let other = fixture.create("other", 56).await;
     let path = fixture.root.join("purged.md");
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     ready(&mut worker.status(), |_| {
         disk_id(&path).as_ref() == Some(&old)
     })
@@ -594,7 +792,7 @@ async fn removing_an_invalid_purge_carrier_releases_the_handoff_and_resumes_tras
         )
         .await
         .unwrap();
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     let mut status = worker.status();
     let blocked = ready(&mut status, |_| true).await;
     assert!(conflict_at(
@@ -604,7 +802,11 @@ async fn removing_an_invalid_purge_carrier_releases_the_handoff_and_resumes_tras
     ));
     assert_eq!(fs::read(&path).unwrap(), [0xff, 0x80]);
     let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
-    let pending = fixture.store.vault_handoffs(&ctx, &binding).await.unwrap();
+    let pending = fixture
+        .store
+        .vault_handoffs_page(&ctx, &binding, None, 512)
+        .await
+        .unwrap();
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].old_note, old);
 
@@ -619,7 +821,7 @@ async fn removing_an_invalid_purge_carrier_releases_the_handoff_and_resumes_tras
     assert!(
         fixture
             .store
-            .vault_handoffs(&ctx, &binding)
+            .vault_handoffs_page(&ctx, &binding, None, 512)
             .await
             .unwrap()
             .is_empty()
@@ -640,7 +842,7 @@ async fn independent_disk_edit_does_not_rehash_blocked_purges_on_the_next_tick()
         let note = fixture.create(&slug, tag).await;
         retired.push((tag, note, fixture.root.join(format!("{slug}.md"))));
     }
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     ready(&mut worker.status(), |_| true).await;
     worker.shutdown().await.unwrap();
 
@@ -664,7 +866,7 @@ async fn independent_disk_edit_does_not_rehash_blocked_purges_on_the_next_tick()
             .await
             .unwrap();
     }
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     let mut status = worker.status();
     let before = ready(&mut status, |_| true).await;
     assert_eq!(before.conflicts.len(), usize::from(PURGES));
@@ -672,7 +874,11 @@ async fn independent_disk_edit_does_not_rehash_blocked_purges_on_the_next_tick()
         assert_eq!(issue.reason, ConflictReason::ClaimedPurgedIdentity);
     }
     let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
-    let pending = fixture.store.vault_handoffs(&ctx, &binding).await.unwrap();
+    let pending = fixture
+        .store
+        .vault_handoffs_page(&ctx, &binding, None, 512)
+        .await
+        .unwrap();
     assert_eq!(pending.len(), usize::from(PURGES));
 
     let original = fs::read_to_string(&path).unwrap();
@@ -716,7 +922,7 @@ async fn move_into_an_occupied_folder_name_is_a_local_recoverable_conflict() {
     let sibling = fixture.create("taken", 24).await;
     let original = fixture.root.join("source.md");
     let occupied = fixture.root.join("taken.md");
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     ready(&mut worker.status(), |_| {
         original.exists() && occupied.exists()
     })
@@ -726,7 +932,7 @@ async fn move_into_an_occupied_folder_name_is_a_local_recoverable_conflict() {
     let blocked = fixture.root.join("taken/source.md");
     fs::create_dir(fixture.root.join("taken")).unwrap();
     fs::rename(original, &blocked).unwrap();
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     let mut status = worker.status();
     let collision = ready(&mut status, |state| {
         conflict_at(state, "taken/source.md", ConflictReason::NameCollision)
@@ -738,7 +944,7 @@ async fn move_into_an_occupied_folder_name_is_a_local_recoverable_conflict() {
     worker.shutdown().await.unwrap();
 
     fs::rename(blocked, fixture.root.join("free.md")).unwrap();
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     let settled = ready(&mut worker.status(), |_| true).await;
     assert!(settled.cursor > collision.cursor);
     assert!(settled.conflicts.is_empty(), "{settled:?}");
@@ -759,7 +965,7 @@ async fn lost_first_move_reply_preserves_the_next_headerless_rename() {
     let b = fixture.root.join("b.md");
     let lock = fixture.root.join(".git/index.lock");
     fs::create_dir(fixture.root.join(".git")).unwrap();
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     let mut status = worker.status();
     let before = ready(&mut status, |_| true).await;
 
@@ -808,7 +1014,7 @@ async fn offline_encrypted_move_waits_for_complete_armor() {
     let target = fixture.root.join("moved.md");
     let initial = format!("---\nclass: encrypted-note\n---\n```age\n{ARMOR}```\n");
     fs::write(&source, &initial).unwrap();
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     let before = ready(&mut worker.status(), |_| disk_id(&source).is_some()).await;
     let note = disk_id(&source).unwrap();
     worker.shutdown().await.unwrap();
@@ -817,7 +1023,7 @@ async fn offline_encrypted_move_waits_for_complete_armor() {
     let full = fs::read_to_string(&target).unwrap();
     let (partial, suffix) = full.split_at(full.find("-----END AGE ENCRYPTED FILE-----").unwrap());
     fs::write(&target, partial).unwrap();
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     let mut status = worker.status();
     let blocked = ready(&mut status, |_| true).await;
     assert!(conflict_at(
@@ -863,7 +1069,7 @@ async fn check_headerless_move_after_invalid_save(invalid: &[u8]) {
     let fixture = Fixture::open().await;
     let note = fixture.create("source", 39).await;
     let target = fixture.root.join("edited.md");
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     let mut status = worker.status();
     let before = ready(&mut status, |_| true).await;
     fs::rename(fixture.root.join("source.md"), &target).unwrap();
@@ -875,7 +1081,7 @@ async fn check_headerless_move_after_invalid_save(invalid: &[u8]) {
     assert_eq!(blocked.cursor, before.cursor);
     worker.shutdown().await.unwrap();
 
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     let mut status = worker.status();
     let restarted = ready(&mut status, |_| true).await;
     assert_eq!(restarted.cursor, before.cursor);
@@ -906,7 +1112,7 @@ async fn headerless_move_keeps_its_identity_through_a_folder_name_collision() {
     fs::create_dir(fixture.root.join("taken")).unwrap();
     let blocked = fixture.root.join("taken/source.md");
     let free = fixture.root.join("free.md");
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     let mut status = worker.status();
     ready(&mut status, |_| true).await;
 
@@ -943,7 +1149,7 @@ async fn unpatchable_edits_keep_the_old_revision_until_the_file_is_repaired() {
     let fixture = Fixture::open().await;
     let note = fixture.create("bound", 25).await;
     let path = fixture.root.join("bound.md");
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     let mut status = worker.status();
     let before = ready(&mut status, |_| disk_id(&path).as_ref() == Some(&note)).await;
     let full = full_header();
@@ -1019,6 +1225,7 @@ async fn encrypted_edit_after_a_blocked_identity_write_is_imported_on_restart() 
     fs::set_permissions(&directory, fs::Permissions::from_mode(0o555)).unwrap();
     let probe = directory.join(".permission-probe");
     if fs::write(&probe, b"probe").is_ok() {
+        eprintln!("Skipping permission test: the process can write to the restricted directory");
         fs::remove_file(probe).unwrap();
         fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
         fixture.runtime.shutdown().await.unwrap();
@@ -1026,7 +1233,7 @@ async fn encrypted_edit_after_a_blocked_identity_write_is_imported_on_restart() 
     }
 
     // Import succeeds, but the worker cannot stage the projected identity.
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     let blocked = ready(&mut worker.status(), |_| true).await;
     worker.shutdown().await.unwrap();
     fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
@@ -1043,7 +1250,7 @@ async fn encrypted_edit_after_a_blocked_identity_write_is_imported_on_restart() 
 
     // The disk edit still has the same canonical base as the failed publication.
     fs::write(&target, &edited).unwrap();
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     let restarted = ready(&mut worker.status(), |_| true).await;
     assert!(restarted.conflicts.is_empty(), "{restarted:?}");
     assert_eq!(restarted.cursor.get(), blocked.cursor.get() + 1);
@@ -1070,7 +1277,7 @@ async fn repair_after_restart(initial: &str, full: &str, fixed: &str) {
     let ctx = context(&fixture.scope);
     let path = fixture.root.join("bound.md");
     fs::write(&path, initial).unwrap();
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     let mut status = worker.status();
     let before = ready(&mut status, |_| disk_id(&path).is_some()).await;
     let note = disk_id(&path).unwrap();
@@ -1092,7 +1299,7 @@ async fn repair_after_restart(initial: &str, full: &str, fixed: &str) {
     .await;
     worker.shutdown().await.unwrap();
 
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     let mut status = worker.status();
     let restarted = ready(&mut status, |_| true).await;
     assert_eq!(restarted.cursor, before.cursor);
@@ -1143,7 +1350,7 @@ async fn unpatchable_imports_do_not_create_bindings_or_block_other_notes() {
     fs::write(fixture.root.join("full.md"), &full).unwrap();
     let valid = fixture.root.join("valid.md");
     fs::write(&valid, "# Valid\n").unwrap();
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     let state = ready(&mut worker.status(), |_| disk_id(&valid).is_some()).await;
     assert_eq!(state.cursor.get(), 1);
     let ctx = context(&fixture.scope);
@@ -1179,7 +1386,7 @@ async fn releasing_a_pending_withdrawal_publishes_the_new_owner_of_the_same_path
     let target = fixture.root.join(relative);
     fs::create_dir(&directory).unwrap();
     fs::write(&target, "# Original\n").unwrap();
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     let mut status = worker.status();
     ready(&mut status, |_| disk_id(&target).is_some()).await;
     let original = disk_id(&target).unwrap();
@@ -1193,6 +1400,7 @@ async fn releasing_a_pending_withdrawal_publishes_the_new_owner_of_the_same_path
     fs::set_permissions(&directory, fs::Permissions::from_mode(0o555)).unwrap();
     let probe = directory.join(".permission-probe");
     if fs::write(&probe, b"probe").is_ok() {
+        eprintln!("Skipping permission test: the process can write to the restricted directory");
         fs::remove_file(probe).unwrap();
         fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
         worker.shutdown().await.unwrap();
@@ -1318,7 +1526,7 @@ async fn moving_the_edited_parent_releases_the_successor_without_a_full_scan() {
         note
     };
     let original = create(51).await;
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     ready(&mut worker.status(), |_| {
         disk_id(&target).as_ref() == Some(&original)
     })
@@ -1343,7 +1551,7 @@ async fn moving_the_edited_parent_releases_the_successor_without_a_full_scan() {
         .await
         .unwrap();
     let successor = create(53).await;
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     let mut status = worker.status();
     let blocked = ready(&mut status, |_| true).await;
     assert!(
@@ -1399,7 +1607,7 @@ async fn restart_with_reused_path(disposition: DeleteDisposition, prior: PriorFi
         let ctx = context(&fixture.scope);
         let original = fixture.create("inbox", 43).await;
         let path = fixture.root.join("inbox.md");
-        let worker = fixture.start();
+        let worker = fixture.start().await;
         ready(&mut worker.status(), |_| {
             disk_id(&path).as_ref() == Some(&original)
         })
@@ -1434,7 +1642,11 @@ async fn restart_with_reused_path(disposition: DeleteDisposition, prior: PriorFi
             .unwrap();
         let replacement = fixture.create(slug, 45).await;
         let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
-        let handoffs = fixture.store.vault_handoffs(&ctx, &binding).await.unwrap();
+        let handoffs = fixture
+            .store
+            .vault_handoffs_page(&ctx, &binding, None, 512)
+            .await
+            .unwrap();
         if disposition == DeleteDisposition::Purge {
             assert_eq!(handoffs.len(), 1);
             assert_eq!(handoffs[0].old_note, original);
@@ -1445,7 +1657,7 @@ async fn restart_with_reused_path(disposition: DeleteDisposition, prior: PriorFi
 
         let relative = format!("{slug}.md");
         let target = fixture.root.join(&relative);
-        let worker = fixture.start();
+        let worker = fixture.start().await;
         if matches!(prior, PriorFile::Directory) {
             let blocked = ready(&mut worker.status(), |_| true).await;
             assert!(path.is_dir());
@@ -1471,7 +1683,7 @@ async fn restart_with_reused_path(disposition: DeleteDisposition, prior: PriorFi
             let worker = if offline {
                 worker.shutdown().await.unwrap();
                 fs::rename(&path, &saved).unwrap();
-                fixture.start()
+                fixture.start().await
             } else {
                 fs::rename(&path, &saved).unwrap();
                 worker
@@ -1497,7 +1709,7 @@ async fn restart_with_reused_path(disposition: DeleteDisposition, prior: PriorFi
         assert!(
             fixture
                 .store
-                .vault_handoffs(&ctx, &binding)
+                .vault_handoffs_page(&ctx, &binding, None, 512)
                 .await
                 .unwrap()
                 .is_empty()
@@ -1529,7 +1741,7 @@ async fn freeing_a_case_alias_retries_a_blocked_note() {
     let blocker = fixture.root.join("BUSY.md");
     let external = "---\nclass: skill\n---\n# External\n";
     fs::write(&blocker, external).unwrap();
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     let mut status = worker.status();
     let blocked = ready(&mut status, |_| true).await;
     assert!(!blocked.conflicts.is_empty());
@@ -1552,7 +1764,7 @@ async fn freeing_an_occupied_path_retries_publication_without_a_new_revision() {
     let target = fixture.root.join("busy.md");
     let external = "---\nclass: skill\n---\n# External\n";
     fs::write(&target, external).unwrap();
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     let mut status = worker.status();
     let blocked = ready(&mut status, |state| {
         conflict_at(state, "busy.md", ConflictReason::NameCollision)
@@ -1582,7 +1794,7 @@ async fn returning_a_diverged_move_to_its_original_name_publishes_the_new_body()
     let note = fixture.create("original", 31).await;
     let original = fixture.root.join("original.md");
     let moved = fixture.root.join("moved.md");
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     ready(&mut worker.status(), |_| {
         disk_id(&original).as_ref() == Some(&note)
     })
@@ -1592,7 +1804,7 @@ async fn returning_a_diverged_move_to_its_original_name_publishes_the_new_body()
     fs::rename(&original, &moved).unwrap();
     let body = "# Changed in canonical\n";
     let through = replace_canonical_body(&fixture, &note, body).await;
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     let mut status = worker.status();
     let blocked = ready(&mut status, |_| true).await;
     assert!(
@@ -1651,7 +1863,7 @@ async fn atomic_save_of_the_unchanged_base_allows_a_new_canonical_body() {
     let fixture = Fixture::open().await;
     let note = fixture.create("base", 31).await;
     let path = fixture.root.join("base.md");
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     ready(&mut worker.status(), |_| path.exists()).await;
     worker.shutdown().await.unwrap();
 
@@ -1661,7 +1873,7 @@ async fn atomic_save_of_the_unchanged_base_allows_a_new_canonical_body() {
     fs::rename(replacement, &path).unwrap();
     let body = "# Canonical edit\n";
     let through = replace_canonical_body(&fixture, &note, body).await;
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     let settled = ready(&mut worker.status(), |_| true).await;
     assert!(settled.conflicts.is_empty(), "{settled:?}");
     assert_eq!(settled.cursor, through);
@@ -1681,7 +1893,7 @@ async fn freeing_an_occupied_path_publishes_the_superseding_revision() {
     let target = fixture.root.join("busy.md");
     let external = "---\nclass: skill\n---\n# External\n";
     fs::write(&target, external).unwrap();
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     let mut status = worker.status();
     ready(&mut status, |state| {
         conflict_at(state, "busy.md", ConflictReason::NameCollision)
@@ -1759,7 +1971,7 @@ async fn block_folder_rename(
             ConflictReason::UnsafePath
         }
     };
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     let mut status = worker.status();
     ready(&mut status, |_| disk_id(&source).is_some()).await;
     let note = disk_id(&source).unwrap();
@@ -1817,7 +2029,10 @@ async fn check_blocked_folder_edit(blocker: RenameBlocker) {
             RenameBlocker::TargetDirectory => fs::remove_dir(&target).unwrap(),
             RenameBlocker::ParentFile => fs::remove_file(fixture.root.join("filed")).unwrap(),
         }
-        let worker = worker.unwrap_or_else(|| fixture.start());
+        let worker = match worker {
+            Some(worker) => worker,
+            None => fixture.start().await,
+        };
         let mut status = worker.status();
         let settled = tokio::time::timeout(
             Duration::from_secs(8),
@@ -1978,7 +2193,7 @@ async fn check_blocked_publication_after_folder_rename(folder: &str) {
         let filed = fixture.root.join(&destination);
         fs::create_dir(fixture.root.join("inbox")).unwrap();
         fs::write(&occupied, "---\nclass: skill\n---\n# External\n").unwrap();
-        let worker = fixture.start();
+        let worker = fixture.start().await;
         let mut status = worker.status();
         let blocked = ready(&mut status, |state| {
             conflict_at(state, relative, ConflictReason::NameCollision)
@@ -2001,7 +2216,10 @@ async fn check_blocked_publication_after_folder_rename(folder: &str) {
             Some(worker)
         };
         rename_folder(&fixture, original.value.parent, folder).await;
-        let worker = worker.unwrap_or_else(|| fixture.start());
+        let worker = match worker {
+            Some(worker) => worker,
+            None => fixture.start().await,
+        };
         let mut status = worker.status();
         let settled = tokio::time::timeout(
             Duration::from_secs(5),
@@ -2047,7 +2265,7 @@ async fn reversing_offline_renames_clears_the_occupied_path_conflict() {
     let second = fixture.create("b", 72).await;
     let a = fixture.root.join("a.md");
     let b = fixture.root.join("b.md");
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     ready(&mut worker.status(), |_| true).await;
     assert_binding(&fixture, &first, "a.md").await;
     assert_binding(&fixture, &second, "b.md").await;
@@ -2055,7 +2273,7 @@ async fn reversing_offline_renames_clears_the_occupied_path_conflict() {
 
     fixture.rename(&first, ".draft", 73).await;
     let through = fixture.rename(&second, "a", 74).await;
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     let mut status = worker.status();
     let blocked = ready(&mut status, |state| state.cursor >= through).await;
     assert!(
@@ -2090,7 +2308,7 @@ async fn renaming_a_hidden_note_clears_the_path_conflict_across_restart() {
     let note = fixture.create(".draft", 61).await;
     let hidden = fixture.root.join(".draft.md");
     let visible = fixture.root.join("draft.md");
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     let initial = ready(&mut worker.status(), |_| true).await;
     assert!(
         conflict_at(&initial, ".draft.md", ConflictReason::UnsafePath),
@@ -2099,7 +2317,7 @@ async fn renaming_a_hidden_note_clears_the_path_conflict_across_restart() {
     assert!(!hidden.exists());
     worker.shutdown().await.unwrap();
 
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     let mut status = worker.status();
     let blocked = ready(&mut status, |_| true).await;
     assert!(
@@ -2115,7 +2333,7 @@ async fn renaming_a_hidden_note_clears_the_path_conflict_across_restart() {
     assert_binding(&fixture, &note, "draft.md").await;
     worker.shutdown().await.unwrap();
 
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     let restarted = ready(&mut worker.status(), |_| true).await;
     assert!(restarted.conflicts.is_empty(), "{restarted:?}");
     assert!(!hidden.exists());
@@ -2139,7 +2357,7 @@ async fn repair_invalid_note(move_offline: bool) {
     let fixture = Fixture::open().await;
     let note = fixture.create("restore", 27).await;
     let path = fixture.root.join("restore.md");
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     let before = ready(&mut worker.status(), |_| {
         disk_id(&path) == Some(note.clone())
     })
@@ -2148,7 +2366,7 @@ async fn repair_invalid_note(move_offline: bool) {
     worker.shutdown().await.unwrap();
 
     fs::write(&path, [0xff, 0xfe]).unwrap();
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     let mut status = worker.status();
     let invalid = ready(&mut status, |_| true).await;
     assert!(
@@ -2169,7 +2387,7 @@ async fn repair_invalid_note(move_offline: bool) {
         "restore.md"
     };
 
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     let restarted = ready(&mut worker.status(), |_| true).await;
     assert!(restarted.conflicts.is_empty(), "{restarted:?}");
     assert_eq!(disk_id(&fixture.root.join(relative)).as_ref(), Some(&note));
@@ -2188,7 +2406,7 @@ async fn offline_deletion_releases_a_folder_name_for_a_move_and_an_import() {
     let source = fixture.create("source", 47).await;
     let occupied = fixture.root.join("taken.md");
     let original = fixture.root.join("source.md");
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     let before = ready(&mut worker.status(), |_| {
         disk_id(&occupied).as_ref() == Some(&sibling)
             && disk_id(&original).as_ref() == Some(&source)
@@ -2204,7 +2422,7 @@ async fn offline_deletion_releases_a_folder_name_for_a_move_and_an_import() {
     fs::rename(&original, &moved).unwrap();
     fs::write(&added, "# New\n").unwrap();
 
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     let mut status = worker.status();
     tokio::time::timeout(
         Duration::from_secs(10),

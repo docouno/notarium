@@ -5,9 +5,9 @@ use notarium_core::{
     model::Lifecycle,
     query::{FieldSchema, FieldType, ScalarType},
 };
-use notarium_vault::materials::{FIELDS_SCHEMA_PATH, schema_yaml};
+use notarium_vault::test_support::materials::{FIELDS_SCHEMA_PATH, schema_yaml};
 
-fn filtered_worker(fixture: &Fixture) -> VaultSupervisor {
+async fn filtered_worker(fixture: &Fixture) -> VaultSupervisor {
     let reader = SpaceContext::new(
         EngineAuthContext::for_human(VerifiedHuman::attest(
             principal(),
@@ -37,6 +37,7 @@ fn filtered_worker(fixture: &Fixture) -> VaultSupervisor {
             replace_binding: false,
         },
     )
+    .await
     .unwrap()
 }
 
@@ -48,7 +49,7 @@ async fn filtered_feed_does_not_rescan_a_blocked_schema_directory() {
     let blocker = fixture.root.join(".NOTARIUM");
     fs::create_dir(&blocker).unwrap();
     let (through, fields) = create_due_schema(&fixture).await;
-    let worker = filtered_worker(&fixture);
+    let worker = filtered_worker(&fixture).await;
     let mut status = worker.status();
     let blocked = ready(&mut status, |state| state.cursor >= through).await;
     assert!(!blocked.conflicts.is_empty());
@@ -75,7 +76,7 @@ async fn filtered_feed_does_not_rescan_a_blocked_schema_directory() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn space_schema_tracks_updates_when_the_carrier_event_is_filtered_out() {
     let fixture = Fixture::open().await;
-    let worker = filtered_worker(&fixture);
+    let worker = filtered_worker(&fixture).await;
     let mut status = worker.status();
     ready(&mut status, |_| true).await;
     let projection = fixture.root.join(FIELDS_SCHEMA_PATH);
@@ -99,7 +100,7 @@ async fn filtered_feed_does_not_reread_a_manually_edited_schema_after_purge() {
 
     let fixture = Fixture::open().await;
     let (mut through, fields) = create_due_schema(&fixture).await;
-    let worker = filtered_worker(&fixture);
+    let worker = filtered_worker(&fixture).await;
     let mut status = worker.status();
     ready(&mut status, |state| state.cursor >= through).await;
     let projection = fixture.root.join(FIELDS_SCHEMA_PATH);
@@ -151,6 +152,112 @@ async fn filtered_feed_does_not_reread_a_manually_edited_schema_after_purge() {
     fs::remove_file(&projection).unwrap();
     ready(&mut status, |state| !conflicted(state)).await;
     assert!(!projection.exists());
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn releasing_an_edited_schema_publishes_the_new_fingerprint() {
+    let fixture = Fixture::open().await;
+    let (through, mut fields) = create_due_schema(&fixture).await;
+    let worker = fixture.start().await;
+    let mut status = worker.status();
+    let path = fixture.root.join(FIELDS_SCHEMA_PATH);
+    ready(&mut status, |state| {
+        state.cursor >= through && path.exists()
+    })
+    .await;
+    fs::write(&path, "manual: true\n").unwrap();
+    ready(&mut status, |state| {
+        state
+            .conflicts
+            .iter()
+            .any(|issue| issue.path == FIELDS_SCHEMA_PATH)
+    })
+    .await;
+    let ctx = context(&fixture.scope);
+    let current = fixture
+        .store
+        .read_vault_schema(&ctx)
+        .await
+        .unwrap()
+        .unwrap();
+    fields.get_mut("due").unwrap().nullable = true;
+    let committed = fixture
+        .store
+        .update_space_schema(
+            ctx,
+            Mutation {
+                identity: identity(&fixture.scope, 70),
+                preconditions: Preconditions::default(),
+                input: UpdateSpaceSchema {
+                    schema_note: NoteId::from_bytes([69; 16]),
+                    parent: None,
+                    slug: "fields".into(),
+                    carrier: "# Updated fields\n".into(),
+                    schema: fields.clone(),
+                    expected_schema_revision: Some(current.revision),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let blocked = ready(&mut status, |state| state.cursor >= committed.receipt.seq()).await;
+    assert!(
+        blocked
+            .conflicts
+            .iter()
+            .any(|issue| issue.path == FIELDS_SCHEMA_PATH)
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), "manual: true\n");
+
+    fs::remove_file(&path).unwrap();
+    let settled = ready(&mut status, |state| {
+        state.conflicts.is_empty() && path.exists()
+    })
+    .await;
+    assert_eq!(settled.cursor, committed.receipt.seq());
+    assert_eq!(fs::read_to_string(path).unwrap(), schema_yaml(&fields));
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_owned_skill_can_change_only_its_filename_case() {
+    let fixture = Fixture::open().await;
+    let skill = create_skill(&fixture, None).await;
+    let old = fixture.root.join(".abilities/audit.md");
+    let new = fixture.root.join(".abilities/Audit.md");
+    let worker = start_with_skill(&fixture, &skill).await;
+    let mut status = worker.status();
+    ready(&mut status, |_| old.exists()).await;
+    let bytes = fs::read(&old).unwrap();
+    let moved = fixture
+        .store
+        .rename_note(
+            human_context(&fixture.scope, true),
+            Mutation {
+                identity: identity(&fixture.scope, 73),
+                preconditions: Preconditions::default(),
+                input: notarium_core::ports::RenameNote {
+                    plan: None,
+                    note: skill.clone(),
+                    slug: "Audit".into(),
+                    title: None,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let through = moved.receipt.seq();
+    let state = ready(&mut status, |state| state.cursor >= through).await;
+    assert!(state.conflicts.is_empty(), "{state:?}");
+    let names = fs::read_dir(new.parent().unwrap())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect::<Vec<_>>();
+    assert_eq!(names, ["Audit.md"]);
+    assert_eq!(fs::read(new).unwrap(), bytes);
     worker.shutdown().await.unwrap();
     fixture.runtime.shutdown().await.unwrap();
 }
@@ -223,11 +330,11 @@ async fn create_audit_skill(
     ability
 }
 
-fn start_with_skill(fixture: &Fixture, ability: &NoteId) -> VaultSupervisor {
-    start_with_skills(fixture, vec![ability.clone()])
+async fn start_with_skill(fixture: &Fixture, ability: &NoteId) -> VaultSupervisor {
+    start_with_skills(fixture, vec![ability.clone()]).await
 }
 
-fn start_with_skills(fixture: &Fixture, owned_abilities: Vec<NoteId>) -> VaultSupervisor {
+async fn start_with_skills(fixture: &Fixture, owned_abilities: Vec<NoteId>) -> VaultSupervisor {
     VaultSupervisor::start(
         fixture.roots.clone(),
         fixture.store.clone(),
@@ -238,6 +345,7 @@ fn start_with_skills(fixture: &Fixture, owned_abilities: Vec<NoteId>) -> VaultSu
             replace_binding: false,
         },
     )
+    .await
     .unwrap()
 }
 
@@ -251,7 +359,7 @@ async fn polling_reports_a_manual_schema_even_before_the_first_publication() {
         fixture.runtime.shutdown().await.unwrap();
         return;
     };
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     let mut status = worker.status();
     let before = ready(&mut status, |_| true).await;
     let schema = fixture.root.join(FIELDS_SCHEMA_PATH);
@@ -304,7 +412,7 @@ async fn polling_reports_skill_and_schema_edits_with_unchanged_mtime() {
     let fixture = Fixture::open().await;
     let ability = create_skill(&fixture, None).await;
     let (through, fields) = create_due_schema(&fixture).await;
-    let worker = start_with_skill(&fixture, &ability);
+    let worker = start_with_skill(&fixture, &ability).await;
     ready(&mut worker.status(), |state| state.cursor >= through).await;
     worker.shutdown().await.unwrap();
 
@@ -314,7 +422,7 @@ async fn polling_reports_skill_and_schema_edits_with_unchanged_mtime() {
         fixture.runtime.shutdown().await.unwrap();
         return;
     };
-    let worker = start_with_skill(&fixture, &ability);
+    let worker = start_with_skill(&fixture, &ability).await;
     let mut status = worker.status();
     let before = ready(&mut status, |_| true).await;
     assert!(before.conflicts.iter().any(|issue| issue.path == "blocked"));
@@ -364,14 +472,14 @@ async fn polling_reports_skill_and_schema_edits_with_unchanged_mtime() {
 async fn restoring_a_manually_edited_skill_finishes_its_pending_unbind() {
     let fixture = Fixture::open().await;
     let ability = create_skill(&fixture, None).await;
-    let worker = start_with_skill(&fixture, &ability);
+    let worker = start_with_skill(&fixture, &ability).await;
     let relative = ".abilities/audit.md";
     let path = fixture.root.join(relative);
     ready(&mut worker.status(), |_| path.exists()).await;
     worker.shutdown().await.unwrap();
 
     fs::write(&path, "manual edit").unwrap();
-    let unbound = fixture.start();
+    let unbound = fixture.start().await;
     let mut status = unbound.status();
     ready(&mut status, |state| {
         state.conflicts.iter().any(|issue| issue.path == relative)
@@ -405,7 +513,7 @@ async fn reclaim_skill_path(publish_successor: bool) {
     let path = fixture.root.join(relative);
     let saved = fixture.root.parent().unwrap().join("saved.md");
     let original = create_skill(&fixture, None).await;
-    let worker = start_with_skill(&fixture, &original);
+    let worker = start_with_skill(&fixture, &original).await;
     ready(&mut worker.status(), |_| path.exists()).await;
     worker.shutdown().await.unwrap();
     assert_eq!(fs::read_to_string(&path).unwrap(), SKILL);
@@ -433,7 +541,7 @@ async fn reclaim_skill_path(publish_successor: bool) {
     let successor = create_audit_skill(&fixture, None, 69, &replacement).await;
     // The watcher visits the successor before the pending withdrawal.
     assert!(successor < original);
-    let worker = start_with_skill(&fixture, &successor);
+    let worker = start_with_skill(&fixture, &successor).await;
     let mut status = worker.status();
     let blocked = ready(&mut status, |_| true).await;
     assert!(blocked.conflicts.iter().any(|issue| issue.path == relative));
@@ -460,7 +568,7 @@ async fn reclaim_skill_path(publish_successor: bool) {
     }
     transition(&successor, DeleteDisposition::Trash, 72).await;
     transition(&original, DeleteDisposition::Restore, 73).await;
-    let worker = start_with_skill(&fixture, &original);
+    let worker = start_with_skill(&fixture, &original).await;
     let restored = ready(&mut worker.status(), |_| true).await;
     assert!(restored.conflicts.is_empty(), "{restored:?}");
     assert_eq!(fs::read_to_string(&path).unwrap(), SKILL);
@@ -520,7 +628,7 @@ async fn project_swap(manual_edit: bool) {
     let alpha = "alpha/.abilities/audit.md";
     let first_path = fixture.root.join(alpha);
     let second_path = fixture.root.join("beta/.abilities/audit.md");
-    let worker = start_with_skills(&fixture, skills.clone());
+    let worker = start_with_skills(&fixture, skills.clone()).await;
     ready(&mut worker.status(), |_| true).await;
     worker.shutdown().await.unwrap();
     assert_eq!(fs::read_to_string(&first_path).unwrap(), SKILL);
@@ -553,7 +661,7 @@ async fn project_swap(manual_edit: bool) {
         fs::write(&first_path, "manual edit").unwrap();
     }
 
-    let worker = start_with_skills(&fixture, skills);
+    let worker = start_with_skills(&fixture, skills).await;
     let mut status = worker.status();
     if manual_edit {
         let blocked = ready(&mut status, |state| state.cursor >= through).await;
@@ -594,7 +702,7 @@ async fn assert_missing_project_skill(replace_with_file: bool) {
     let fixture = Fixture::open().await;
     let (project, _) = create_project(&fixture).await;
     let ability = create_skill(&fixture, Some(project)).await;
-    let worker = start_with_skill(&fixture, &ability);
+    let worker = start_with_skill(&fixture, &ability).await;
     let mut status = worker.status();
     let relative = "project/.abilities/audit.md";
     let path = fixture.root.join(relative);
@@ -658,7 +766,7 @@ async fn restoring_a_skill_in_place_unblocks_a_project_spelling_change() {
         let fixture = Fixture::open().await;
         let (project, _) = create_project(&fixture).await;
         let ability = create_skill(&fixture, Some(project.clone())).await;
-        let mut worker = start_with_skill(&fixture, &ability);
+        let mut worker = start_with_skill(&fixture, &ability).await;
         let mut status = worker.status();
         let old = fixture.root.join("project/.abilities/audit.md");
         let new = fixture.root.join("Project/.abilities/audit.md");
@@ -700,7 +808,7 @@ async fn restoring_a_skill_in_place_unblocks_a_project_spelling_change() {
         if offline {
             worker.shutdown().await.unwrap();
             fs::write(&old, SKILL).unwrap();
-            worker = start_with_skill(&fixture, &ability);
+            worker = start_with_skill(&fixture, &ability).await;
             status = worker.status();
         } else {
             fs::write(&old, SKILL).unwrap();
@@ -747,7 +855,7 @@ async fn project_case_rename_uses_the_current_skill_path_after_an_older_edit_is_
     let alpha = fixture.root.join("alpha/.abilities/audit.md");
     let beta = fixture.root.join("beta/.abilities/audit.md");
     let target = fixture.root.join("Beta/.abilities/audit.md");
-    let worker = start_with_skill(&fixture, &ability);
+    let worker = start_with_skill(&fixture, &ability).await;
     let mut status = worker.status();
     ready(&mut status, |_| alpha.exists()).await;
     fs::write(&alpha, "manual edit").unwrap();
@@ -766,7 +874,7 @@ async fn project_case_rename_uses_the_current_skill_path_after_an_older_edit_is_
     // Both old files now match their stamps. Only beta explains the new spelling.
     fs::write(&alpha, SKILL).unwrap();
     let through = rename("Beta", 72).await;
-    let worker = start_with_skill(&fixture, &ability);
+    let worker = start_with_skill(&fixture, &ability).await;
     let mut status = worker.status();
     tokio::time::timeout(
         Duration::from_secs(5),
@@ -791,7 +899,7 @@ async fn assert_skill_retry(blocking_name: &str, replace_with_directory: bool) {
     fs::create_dir_all(blocker.parent().unwrap()).unwrap();
     fs::write(&blocker, "external").unwrap();
     fs::create_dir_all(fixture.root.join("unrelated/subtree")).unwrap();
-    let worker = start_with_skill(&fixture, &ability);
+    let worker = start_with_skill(&fixture, &ability).await;
     let mut status = worker.status();
     let relative = "project/.abilities/audit.md";
     let projection = fixture.root.join(relative);
@@ -925,6 +1033,7 @@ fn block_withdrawal(parent: &Path) -> bool {
     fs::set_permissions(parent, fs::Permissions::from_mode(0o555)).unwrap();
     let probe = parent.join(".permission-probe");
     if fs::write(&probe, b"probe").is_ok() {
+        eprintln!("Skipping permission test: the process can write to the restricted directory");
         fs::remove_file(probe).unwrap();
         fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).unwrap();
         return false;
@@ -940,7 +1049,7 @@ async fn reversing_a_project_rename_retries_a_child_after_blocked_withdrawal() {
 
     let fixture = Fixture::open().await;
     let (project, _, note, ability) = project_with_materials(&fixture).await;
-    let worker = start_with_skill(&fixture, &ability);
+    let worker = start_with_skill(&fixture, &ability).await;
     let mut status = worker.status();
     let relative = "project/child/audit.md";
     let document = fixture.root.join(relative);
@@ -1014,7 +1123,7 @@ async fn folder_lifecycle(blocked: bool, restart: bool) {
         .unwrap()
         .unwrap()
         .parent;
-    let worker = start_with_skill(&fixture, &ability);
+    let worker = start_with_skill(&fixture, &ability).await;
     let document = fixture.root.join("project/child/audit.md");
     let projection = fixture.root.join("project/.abilities/audit.md");
     let mut status = worker.status();
@@ -1097,7 +1206,10 @@ async fn folder_lifecycle(blocked: bool, restart: bool) {
         )
         .await
         .unwrap();
-    let worker = worker.unwrap_or_else(|| start_with_skill(&fixture, &ability));
+    let worker = match worker {
+        Some(worker) => worker,
+        None => start_with_skill(&fixture, &ability).await,
+    };
     let restored = ready(&mut worker.status(), |state| state.cursor >= through).await;
     assert_eq!(restored.cursor, through, "{restored:?}");
     assert!(restored.conflicts.is_empty(), "{restored:?}");
@@ -1139,7 +1251,7 @@ async fn schema_survives_carrier_trash_until_purge() {
         )
         .await
         .unwrap();
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     let mut status = worker.status();
     let projection = fixture.root.join(FIELDS_SCHEMA_PATH);
     ready(&mut status, |_| projection.exists()).await;

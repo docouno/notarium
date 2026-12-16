@@ -8,13 +8,22 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::{
+    filesystem::ValidatedRoots,
+    sidecar::{
+        COLLAB_PROTOCOL, PreflightRule, SidecarApplication, SidecarError, SidecarLifecycle,
+        SidecarOrigin, WS_COLLAB_PATH, WS_TICKET_PATH, WS_TICKET_TTL_SECS, WsTicketRequest,
+        WsTicketVerifier, run_sidecar,
+    },
+};
 use axum::{
     Extension, Json, Router,
-    extract::{Query, State, WebSocketUpgrade, ws::Message},
+    extract::{Query, Request, State, WebSocketUpgrade, ws::Message},
     http::{
         Extensions, Method, StatusCode,
         header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE},
     },
+    middleware::{Next, from_fn_with_state},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
@@ -34,19 +43,13 @@ use notarium_core::{
     ports::{CallBudget, CreateNote, Mutation, NoteWritePort, Preconditions, SpaceContext},
     receipt::CommandIdentity,
 };
-use notarium_vault::{
-    filesystem::ValidatedRoots,
-    sidecar::{
-        COLLAB_PROTOCOL, PreflightRule, SidecarApplication, SidecarError, SidecarLifecycle,
-        SidecarOrigin, WS_TICKET_PATH, WsTicketRequest, WsTicketVerifier, run_sidecar,
-    },
-};
 use serde::{Deserialize, Serialize};
 
 pub const RECEIPT_BODY: &str =
     "# Confirmed sidecar write\n\nCanonical CAS survives process exit.\n";
 pub const CHECKPOINT_BODY: &str = "# Final checkpoint marker\n\nWritten during shutdown.\n";
 const GREETING_PATH: &str = "/api/greeting";
+pub const DRAIN_PATH: &str = "/api/fixture/drain";
 
 pub fn space_id() -> SpaceId {
     SpaceId::from_bytes([1; 16])
@@ -167,14 +170,22 @@ pub async fn launch(
             }
         };
         let tickets = Arc::new(FixtureTickets::default());
-        let router = Router::new()
+        let mut router = Router::new()
             .route(GREETING_PATH, get(greeting))
             .route(WS_TICKET_PATH, post(issue_ticket))
-            .route(
-                "/api/v1/spaces/{space_id}/notes/{note_id}/collab",
-                get(collab),
-            )
+            .route(WS_COLLAB_PATH, get(collab))
             .with_state(tickets.clone());
+        if hold_checkpoint {
+            let dir = root.root().to_owned();
+            let handler = get({
+                let dir = dir.clone();
+                move || drain_request(dir.clone())
+            });
+            router = router.route(
+                DRAIN_PATH,
+                handler.layer(from_fn_with_state(dir, mark_drain_complete)),
+            );
+        }
         Ok(SidecarApplication {
             router,
             preflight: vec![
@@ -202,6 +213,9 @@ struct FixtureLifecycle {
 
 impl SidecarLifecycle for FixtureLifecycle {
     async fn stop_event_intake(&mut self) -> Result<(), SidecarError> {
+        if let Some(dir) = &self.checkpoint_barrier {
+            tokio::fs::write(dir.join("intake.stopped"), b"stopped").await?;
+        }
         Ok(())
     }
 
@@ -209,6 +223,11 @@ impl SidecarLifecycle for FixtureLifecycle {
         let Some(dir) = &self.checkpoint_barrier else {
             return Ok(());
         };
+        if dir.join("request.waiting").try_exists()?
+            && !dir.join("request.completed").try_exists()?
+        {
+            return Err(io::Error::other("fixture request was still active at checkpoint").into());
+        }
         // A room checkpoint is accepted by the test room before the control
         // probe releases the simulated room worker to submit its write.
         let (release, ready) = tokio::sync::oneshot::channel();
@@ -219,21 +238,7 @@ impl SidecarLifecycle for FixtureLifecycle {
             commit_note(&store, &scope, true).await
         });
         tokio::fs::write(dir.join("checkpoint.waiting"), b"checkpoint accepted").await?;
-        tokio::time::timeout(Duration::from_secs(4), async {
-            loop {
-                if tokio::fs::try_exists(dir.join("checkpoint.release")).await? {
-                    return Ok::<_, io::Error>(());
-                }
-                tokio::time::sleep(Duration::from_millis(3)).await;
-            }
-        })
-        .await
-        .map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::TimedOut,
-                "fixture checkpoint was not released",
-            )
-        })??;
+        wait_for_release(dir.join("checkpoint.release")).await?;
         release
             .send(())
             .map_err(|()| io::Error::other("fixture checkpoint worker closed"))?;
@@ -244,6 +249,40 @@ impl SidecarLifecycle for FixtureLifecycle {
         self.runtime.shutdown_with_wal_truncate().await?;
         Ok(())
     }
+}
+
+async fn wait_for_release(path: PathBuf) -> io::Result<()> {
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while !tokio::fs::try_exists(&path).await? {
+            tokio::time::sleep(Duration::from_millis(3)).await;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|error| io::Error::new(io::ErrorKind::TimedOut, error))?
+}
+
+async fn drain_request(dir: PathBuf) -> StatusCode {
+    let result = async {
+        tokio::fs::write(dir.join("request.waiting"), b"waiting").await?;
+        wait_for_release(dir.join("request.release")).await
+    }
+    .await;
+    match result {
+        Ok(()) => StatusCode::NO_CONTENT,
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR,
+    }
+}
+
+async fn mark_drain_complete(State(dir): State<PathBuf>, request: Request, next: Next) -> Response {
+    let response = next.run(request).await;
+    if tokio::fs::write(dir.join("request.completed"), b"completed")
+        .await
+        .is_err()
+    {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    response
 }
 
 #[derive(Deserialize)]
@@ -305,7 +344,7 @@ impl WsTicketVerifier for FixtureTickets {
 #[derive(Serialize)]
 struct TicketResponse {
     ticket: String,
-    expires_in: u32,
+    expires_in: u64,
 }
 
 async fn issue_ticket(
@@ -329,14 +368,14 @@ async fn issue_ticket(
         secret,
         TicketGrant {
             scope,
-            expiry: now + Duration::from_secs(30),
+            expiry: now + Duration::from_secs(WS_TICKET_TTL_SECS),
         },
     );
     (
         [(CACHE_CONTROL, "no-store")],
         Json(TicketResponse {
             ticket: URL_SAFE_NO_PAD.encode(secret),
-            expires_in: 30,
+            expires_in: WS_TICKET_TTL_SECS,
         }),
     )
         .into_response()

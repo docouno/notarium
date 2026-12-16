@@ -86,7 +86,7 @@ async fn vault_move_rechecks_the_active_lease_in_the_writer() {
     let fixture = Fixture::open().await;
     let note = fixture.create("source", 101).await;
     let ctx = context(&fixture.scope);
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     ready(&mut worker.status(), |_| {
         fixture.root.join("source.md").exists()
     })
@@ -153,7 +153,7 @@ async fn vault_only_filename_pin_defers_an_external_rename_until_release() {
         held: AtomicBool::new(true),
     });
     // Only the vault knows about this pin. The writer cannot defer the move.
-    let worker = fixture.start_with_collaboration(Some(room.clone()));
+    let worker = fixture.start_with_collaboration(Some(room.clone())).await;
     let mut status = worker.status();
     let before = ready(&mut status, |_| disk_id(&source) == Some(note.clone())).await;
     let ctx = context(&fixture.scope);
@@ -201,7 +201,7 @@ async fn pinned_move(remove_header: bool) {
     let note = fixture.create("source", 101).await;
     let source = fixture.root.join("source.md");
     let target = fixture.root.join("target.md");
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     ready(&mut worker.status(), |_| source.exists()).await;
     worker.shutdown().await.unwrap();
 
@@ -216,7 +216,7 @@ async fn pinned_move(remove_header: bool) {
     if !remove_header {
         fs::rename(&source, &target).unwrap();
     }
-    let worker = fixture.start_with_collaboration(Some(room.clone()));
+    let worker = fixture.start_with_collaboration(Some(room.clone())).await;
     let mut status = worker.status();
     if remove_header {
         let before = ready(&mut status, |_| true).await;
@@ -242,6 +242,19 @@ async fn pinned_move(remove_header: bool) {
         assert!(held.conflicts.is_empty(), "{held:?}");
         assert_eq!(disk_id(&target), None);
     }
+    let worker = if remove_header {
+        // The fresh worker has no native pair or identity header. Only the
+        // earlier durable move record can bind this file to the old note.
+        worker.shutdown().await.unwrap();
+        let worker = fixture.start_with_collaboration(Some(room.clone())).await;
+        status = worker.status();
+        let restarted = ready(&mut status, |_| true).await;
+        assert_eq!(restarted.cursor, cursor);
+        assert_eq!(disk_id(&target), None);
+        worker
+    } else {
+        worker
+    };
     room.held.store(false, Ordering::Release);
     let settled = ready(&mut status, |state| state.cursor > cursor).await;
     assert!(settled.conflicts.is_empty(), "{settled:?}");
@@ -340,7 +353,7 @@ async fn release_arrivals(move_group: bool) {
         folder.clone()
     };
     fs::create_dir_all(&group).unwrap();
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     let mut status = worker.status();
     ready(&mut status, |_| disk_id(&occupied).as_ref() == Some(&owner)).await;
 
@@ -404,7 +417,7 @@ async fn a_vanished_nonportable_name_does_not_block_later_trash() {
     let fixture = Fixture::open().await;
     let note = fixture.create("other", 101).await;
     let other = fixture.root.join("other.md");
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     let mut status = worker.status();
     let before = ready(&mut status, |_| disk_id(&other).as_ref() == Some(&note)).await;
 
@@ -474,10 +487,16 @@ impl PauseFirstPin {
     }
 
     #[cfg(target_os = "linux")]
-    async fn resume_seed_after_events(&self) {
-        // Let the native watcher queue the changes for the tail of this seed.
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        self.resume.notify_one();
+    async fn resume_seed_after_event(&self, worker: &VaultSupervisor, path: &str, removal: bool) {
+        tokio::time::timeout(Duration::from_secs(8), async {
+            let mut poll = tokio::time::interval(Duration::from_millis(10));
+            while !worker.has_queued_event(Path::new(path), removal) {
+                poll.tick().await;
+            }
+        })
+        .await
+        .expect("native watcher did not queue the event");
+        self.release();
     }
 
     pub(super) fn release(&self) {
@@ -514,12 +533,53 @@ impl LiveCollabInterceptor for PauseFirstPin {
 
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn observed_rename_is_durable_before_the_room_pin_returns() {
+    let fixture = Fixture::open().await;
+    let note = fixture.create("source", 101).await;
+    let target = fixture.root.join("target.md");
+    let source = fixture.root.join("source.md");
+    let worker = fixture.start().await;
+    ready(&mut worker.status(), |_| {
+        disk_id(&source).as_ref() == Some(&note)
+    })
+    .await;
+    worker.shutdown().await.unwrap();
+
+    let pin = Arc::new(PauseFirstPin::for_note(note.clone()));
+    let worker = fixture.start_with_collaboration(Some(pin.clone())).await;
+    let before = ready(&mut worker.status(), |_| true).await;
+    fs::rename(&source, &target).unwrap();
+    fs::write(&target, "# Start\n\nInitial words.\n").unwrap();
+    pin.wait().await;
+    let ctx = context(&fixture.scope);
+    let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
+    let hash = blake3::hash(note.as_str().as_bytes()).to_hex();
+    let record = fixture
+        .roots
+        .data_root()
+        .root()
+        .join(format!("vault-notes-{}", binding.scope.space_id))
+        .join(binding.generation.to_hex())
+        .join(format!("{hash}.move"));
+    let evidence: serde_json::Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+    assert_eq!(evidence["source"], "source.md");
+    assert_eq!(evidence["target"], "target.md");
+    pin.release();
+    ready(&mut worker.status(), |status| status.cursor > before.cursor).await;
+    assert_target_owner(&fixture, &note).await;
+    assert!(!record.exists());
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn canonical_rename_waits_for_git_when_checkout_starts_during_the_pin_check() {
     let fixture = Fixture::open().await;
     let note = fixture.create("source", 101).await;
     let source = fixture.root.join("source.md");
     let target = fixture.root.join("target.md");
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     ready(&mut worker.status(), |_| {
         disk_id(&source).as_ref() == Some(&note)
     })
@@ -531,12 +591,13 @@ async fn canonical_rename_waits_for_git_when_checkout_starts_during_the_pin_chec
     fs::create_dir(&git).unwrap();
     let lock = git.join("index.lock");
     let pin = Arc::new(PauseFirstPin::default());
-    let worker = fixture.start_with_collaboration(Some(pin.clone()));
+    let worker = fixture.start_with_collaboration(Some(pin.clone())).await;
     let mut status = worker.status();
     // The seed has already read the renamed head and the old disk binding.
     pin.wait().await;
     fs::write(&lock, "").unwrap();
-    pin.resume_seed_after_events().await;
+    pin.resume_seed_after_event(&worker, ".git/index.lock", false)
+        .await;
     tokio::time::timeout(
         Duration::from_secs(8),
         status.wait_for(|state| state.phase == SyncPhase::WaitingForGit),
@@ -625,7 +686,7 @@ async fn rename_cycle_with_room(wait_for_next_owner: bool) {
     let second = fixture.create("b", 102).await;
     let a = fixture.root.join("a.md");
     let b = fixture.root.join("b.md");
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     ready(&mut worker.status(), |_| a.exists() && b.exists()).await;
     worker.shutdown().await.unwrap();
 
@@ -638,7 +699,7 @@ async fn rename_cycle_with_room(wait_for_next_owner: bool) {
         wait_for_next_owner,
         pause: PauseFirstPin::default(),
     });
-    let worker = fixture.start_with_collaboration(Some(gate.clone()));
+    let worker = fixture.start_with_collaboration(Some(gate.clone())).await;
     let mut status = worker.status();
     // Pin the owner selected for withdrawal either during its lease check
     // or after that check has passed, while its peer is being checked.
@@ -696,13 +757,13 @@ async fn a_nonportable_name_vanishing_during_seed_does_not_block_later_trash() {
     let note = fixture.create("other", 101).await;
     let other = fixture.root.join("other.md");
     let seed = Arc::new(PauseFirstPin::default());
-    let worker = fixture.start_with_collaboration(Some(seed.clone()));
+    let worker = fixture.start_with_collaboration(Some(seed.clone())).await;
     let mut status = worker.status();
     seed.wait().await;
     let temporary = fixture.root.join("aux.md");
     fs::write(&temporary, "# Temporary\n").unwrap();
     fs::remove_file(temporary).unwrap();
-    seed.resume_seed_after_events().await;
+    seed.resume_seed_after_event(&worker, "aux.md", true).await;
     let before = tokio::time::timeout(
         Duration::from_secs(8),
         ready(&mut status, |_| disk_id(&other).as_ref() == Some(&note)),
@@ -724,14 +785,15 @@ async fn removing_a_case_collision_during_seed_resumes_import_and_trash() {
     fs::write(&kept, "# Keep this invoice\n").unwrap();
     fs::write(&removed, "# Duplicate\n").unwrap();
     let seed = Arc::new(PauseFirstPin::default());
-    let worker = fixture.start_with_collaboration(Some(seed.clone()));
+    let worker = fixture.start_with_collaboration(Some(seed.clone())).await;
     let mut status = worker.status();
     seed.wait().await;
     // Both names blocked import during inventory. Only the removed name
     // gets a notification while the worker publishes the unrelated note.
     assert_eq!(disk_id(&kept), None);
     fs::remove_file(&removed).unwrap();
-    seed.resume_seed_after_events().await;
+    seed.resume_seed_after_event(&worker, "Invoice.md", true)
+        .await;
     let imported = tokio::time::timeout(
         Duration::from_secs(8),
         ready(&mut status, |_| disk_id(&kept).is_some()),
@@ -758,7 +820,7 @@ async fn live_trash_during_publication_releases_the_name_for_its_successor() {
     let ctx = context(&fixture.scope);
     let target = fixture.root.join("inbox.md");
     let pin = Arc::new(PauseFirstPin::default());
-    let worker = fixture.start_with_collaboration(Some(pin.clone()));
+    let worker = fixture.start_with_collaboration(Some(pin.clone())).await;
     let mut status = worker.status();
     ready(&mut status, |_| true).await;
 
@@ -833,7 +895,7 @@ async fn checkout_reusing_directory_name(replacement: Option<&str>, remove_child
     fs::create_dir(&source).unwrap();
     let path = source.join("doc.md");
     fs::write(&path, "# Original\n").unwrap();
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     let mut status = worker.status();
     let before = ready(&mut status, |_| disk_id(&path).is_some()).await;
     let note = disk_id(&path).unwrap();
@@ -955,7 +1017,7 @@ async fn a_second_git_lock_retries_the_remaining_moves_without_another_save() {
     let fixture = Fixture::open().await;
     let first = fixture.create("x", 101).await;
     let second = fixture.create("y", 102).await;
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     let mut status = worker.status();
     let before = ready(&mut status, |_| true).await;
     let lock = hold_git_lock(&fixture, &mut status).await;
@@ -1029,7 +1091,7 @@ async fn pinned_queued_move(restart: bool) {
     let note = fixture.create("source", 101).await;
     let source = fixture.root.join("source.md");
     let target = fixture.root.join("target.md");
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     let mut status = worker.status();
     let before = ready(&mut status, |_| disk_id(&source) == Some(note.clone())).await;
     let close = open_session(&fixture, &note).await;
@@ -1050,7 +1112,7 @@ async fn pinned_queued_move(restart: bool) {
     assert_eq!(disk_id(&target), None);
     let worker = if restart {
         worker.shutdown().await.unwrap();
-        let reopened = fixture.start();
+        let reopened = fixture.start().await;
         status = reopened.status();
         let pinned = ready(&mut status, |_| true).await;
         assert_eq!(pinned.cursor, held.cursor);
@@ -1093,7 +1155,7 @@ async fn competing_copy(copy_name: &str, restart: bool) {
     let source = fixture.root.join("source.md");
     let target = fixture.root.join("target.md");
     let copy = fixture.root.join(copy_name);
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     let mut status = worker.status();
     let before = ready(&mut status, |_| disk_id(&source) == Some(note.clone())).await;
 
@@ -1120,7 +1182,7 @@ async fn competing_copy(copy_name: &str, restart: bool) {
     let worker = if restart {
         worker.shutdown().await.unwrap();
         fs::remove_file(copy).unwrap();
-        let worker = fixture.start();
+        let worker = fixture.start().await;
         status = worker.status();
         worker
     } else {
@@ -1156,7 +1218,7 @@ async fn pinned_rename_chain(strip_early: bool) {
     let last = fixture.root.join("last");
     let target = last.join("final.md");
     fs::create_dir(&first).unwrap();
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     let mut status = worker.status();
     let before = ready(&mut status, |_| disk_id(&source) == Some(note.clone())).await;
     let close = open_session(&fixture, &note).await;
@@ -1212,14 +1274,14 @@ async fn active_session_defers_only_its_missing_file_even_without_an_interceptor
     let fixture = Fixture::open().await;
     let note = fixture.create("source", 101).await;
     let source = fixture.root.join("source.md");
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     ready(&mut worker.status(), |_| source.exists()).await;
     worker.shutdown().await.unwrap();
 
     let ctx = context(&fixture.scope);
     let close = open_session(&fixture, &note).await;
     fs::remove_file(&source).unwrap();
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     let mut status = worker.status();
     let cursor = assert_unblocked(&fixture, &mut status, &note).await;
     fixture
@@ -1246,7 +1308,7 @@ async fn active_session_defers_a_disk_edit_without_stalling_the_feed() {
     let fixture = Fixture::open().await;
     let note = fixture.create("source", 101).await;
     let source = fixture.root.join("source.md");
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     ready(&mut worker.status(), |_| {
         disk_id(&source) == Some(note.clone())
     })
@@ -1259,7 +1321,7 @@ async fn active_session_defers_a_disk_edit_without_stalling_the_feed() {
         .unwrap()
         .replace("Initial words.", "Disk edit.");
     fs::write(&source, &edited).unwrap();
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     let mut status = worker.status();
     let cursor = tokio::time::timeout(
         Duration::from_secs(8),
@@ -1306,7 +1368,7 @@ async fn active_session_pins_the_published_name_across_restart_without_an_interc
     let note = fixture.create("source", 101).await;
     let source = fixture.root.join("source.md");
     let target = fixture.root.join("target.md");
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     let mut status = worker.status();
     ready(&mut status, |_| disk_id(&source) == Some(note.clone())).await;
 
@@ -1334,7 +1396,7 @@ async fn active_session_pins_the_published_name_across_restart_without_an_interc
     assert!(!target.exists());
     worker.shutdown().await.unwrap();
 
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     let mut status = worker.status();
     assert_unblocked(&fixture, &mut status, &note).await;
     assert_eq!(disk_id(&source), Some(note.clone()));
@@ -1359,7 +1421,7 @@ async fn lost_move_reply_releases_the_old_path_for_a_new_note() {
     let note = fixture.create("source", 101).await;
     let source = fixture.root.join("source.md");
     let target = fixture.root.join("target.md");
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     let mut status = worker.status();
     let before = ready(&mut status, |_| disk_id(&source) == Some(note.clone())).await;
     fixture
@@ -1396,7 +1458,7 @@ async fn polling_detects_an_in_place_edit_with_unchanged_mtime() {
     let source = fixture.root.join("open/source.md");
     fs::create_dir(fixture.root.join("open")).unwrap();
     fs::write(&source, "# Initial\n").unwrap();
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     ready(&mut worker.status(), |_| disk_id(&source).is_some()).await;
     worker.shutdown().await.unwrap();
     let note = disk_id(&source).unwrap();
@@ -1407,7 +1469,7 @@ async fn polling_detects_an_in_place_edit_with_unchanged_mtime() {
         fixture.runtime.shutdown().await.unwrap();
         return;
     };
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     let mut status = worker.status();
     let before = ready(&mut status, |_| true).await;
     assert!(before.conflicts.iter().any(|issue| issue.path == "blocked"));
@@ -1458,7 +1520,7 @@ async fn polling_imports_an_unbound_file_when_read_access_returns_with_unchanged
     fs::write(&source, "# Incoming\n").unwrap();
     fs::set_permissions(&source, fs::Permissions::from_mode(0o000)).unwrap();
     let mtime = fs::metadata(&source).unwrap().modified().unwrap();
-    let worker = fixture.start();
+    let worker = fixture.start().await;
     let mut status = worker.status();
     let before = ready(&mut status, |_| true).await;
     assert_eq!(before.cursor, SpaceSeq::ZERO);

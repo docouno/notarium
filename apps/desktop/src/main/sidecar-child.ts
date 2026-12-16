@@ -3,12 +3,13 @@ import { randomBytes } from 'node:crypto';
 import { resolve } from 'node:path';
 import type { Readable, Writable } from 'node:stream';
 import { TextDecoder } from 'node:util';
+import type { SidecarOrigin } from './renderer-url.js';
 
 const STARTUP_TIMEOUT = 10_000;
 const SHUTDOWN_TIMEOUT = 3_000;
+const KILL_EXIT_BUDGET = 100;
 const MAX_READY_LINE = 4_096;
 
-export type SidecarOrigin = 'app://local' | 'http://localhost:5173';
 type SidecarProcess = ChildProcessByStdio<Writable, Readable, null>;
 
 export function sidecarExecutable({
@@ -107,14 +108,19 @@ export function supervise(
     resolveReady = resolve;
     rejectReady = reject;
   });
-  const closed = new Promise<SidecarExit>((resolve) => {
-    child.once('close', (code, signal) => {
+  const terminated = new Promise<SidecarExit>((resolve) => {
+    const reportExit = (code: number | null, signal: NodeJS.Signals | null) => {
       exited = true;
       revoke();
       clearTimeout(startupTimer);
-      rejectReady(new Error('Sidecar closed before reporting readiness.'));
+      rejectReady(new Error('Sidecar exited before reporting readiness.'));
+      child.off('exit', reportExit);
+      child.off('close', reportExit);
       resolve({ code, signal });
-    });
+    };
+    child.once('exit', reportExit);
+    // A failed spawn can close without emitting exit.
+    child.once('close', reportExit);
   });
 
   function revoke() {
@@ -123,31 +129,45 @@ export function supervise(
   }
 
   function running() {
-    return child.pid !== undefined && child.exitCode === null && child.signalCode === null;
+    return (
+      !exited && child.pid !== undefined && child.exitCode === null && child.signalCode === null
+    );
   }
 
   function stop(): Promise<SidecarExit> {
     revoke();
     clearTimeout(startupTimer);
     rejectReady(new Error('Sidecar stopped before becoming ready.'));
-    return (stopping ??= (async () => {
+    return (stopping ??= Promise.resolve().then(async () => {
       if (!child.stdin.destroyed) {
         child.stdin.end();
       }
       if (running() && platform !== 'win32') {
         child.kill('SIGTERM');
       }
-      const deadline = setTimeout(() => {
+      // Leave part of the shutdown budget for the OS to report the actual exit.
+      const killDelay = shutdownTimeout - Math.min(KILL_EXIT_BUDGET, shutdownTimeout / 2);
+      const force = setTimeout(() => {
         if (running()) {
           child.kill('SIGKILL');
         }
-      }, shutdownTimeout);
+      }, killDelay);
+      let deadline: NodeJS.Timeout | undefined;
+      const timeout = new Promise<never>((_resolve, reject) => {
+        deadline = setTimeout(
+          () => reject(new Error('Sidecar shutdown timed out.')),
+          shutdownTimeout,
+        );
+      });
       try {
-        return await closed;
+        return await Promise.race([terminated, timeout]);
       } finally {
+        clearTimeout(force);
         clearTimeout(deadline);
+        child.stdin.destroy();
+        child.stdout.destroy();
       }
-    })());
+    }));
   }
 
   function fail(error: Error) {
@@ -166,12 +186,6 @@ export function supervise(
     if (!receivedFrame) {
       fail(new Error('Sidecar closed stdout before reporting readiness.'));
     }
-  });
-  child.once('exit', () => {
-    exited = true;
-    revoke();
-    clearTimeout(startupTimer);
-    rejectReady(new Error('Sidecar exited before reporting readiness.'));
   });
   child.stdout.on('data', (chunk: Buffer) => {
     if (stopping || exited) {
@@ -206,7 +220,7 @@ export function supervise(
   return {
     ready,
     connection() {
-      return endpoint && !exited && running()
+      return endpoint && running()
         ? { endpoint, authorization: `Bearer ${token.toString('base64url')}` }
         : undefined;
     },

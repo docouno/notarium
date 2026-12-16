@@ -24,8 +24,7 @@ use serde::{Deserialize, Serialize};
 use super::{FIELDS_SCHEMA_PATH, no_access, schema_yaml};
 use crate::{
     filesystem::{
-        CaptureCleanup, EntryKind, FileStamp, PublishMode, VaultDir, path_error, random_digest,
-        same_file_content, sync_dir,
+        CaptureCleanup, FileStamp, PublishMode, VaultDir, path_error, random_digest, sync_dir,
     },
     journal::{open_or_create, read_records, write_record},
     paths::{digest, file_identity, watcher_key},
@@ -135,6 +134,7 @@ enum Pending {
     Cleanup {
         slot: PathBuf,
         displaced: FileStamp,
+        disposing: bool,
     },
 }
 
@@ -215,10 +215,11 @@ impl ReservedMaterials {
     /// Use a generation-specific journal and reject mismatched history or roots.
     /// The vault actor serializes filesystem operations and holds the sidecar lock.
     pub fn open(private_root: &Dir, binding: &VaultBinding) -> Result<Self, MaterialError> {
-        let state_dir = open_or_create(
+        let space_dir = open_or_create(
             private_root,
-            &format!("vault-materials-{}", binding.generation.to_hex()),
+            &format!("vault-materials-{}", binding.scope.space_id),
         )?;
+        let state_dir = open_or_create(&space_dir, &binding.generation.to_hex())?;
         let mut records = BTreeMap::new();
         for (name, record) in
             read_records::<Record>(&state_dir, RECORD_EXTENSION, MAX_RECORD_BYTES)?
@@ -446,11 +447,34 @@ impl ReservedMaterials {
                     .flatten()?;
                 Some((target.path(), stamp.clone()))
             });
-            let mode = source
+            let mut mode = source
                 .as_ref()
                 .map_or(PublishMode::Regular, |(path, stamp)| {
                     PublishMode::Retiring(path, stamp)
                 });
+            let retiring_alias = match vault.matches_retiring_alias(&path, mode) {
+                Ok(alias) => alias,
+                Err(error) => {
+                    return self
+                        .flag_path_error(&Target::Ability(note.clone(), path), error.into());
+                }
+            };
+            if retiring_alias {
+                // Both spellings refer to the same bound object on this
+                // volume. Its old record owns the withdrawal and recovery.
+                let PublishMode::Retiring(old_path, _) = mode else {
+                    unreachable!()
+                };
+                self.update(
+                    vault,
+                    Target::Ability(note.clone(), old_path.to_owned()),
+                    None,
+                )?;
+                if vault.entry_kind(&path)?.is_some() {
+                    return Ok(());
+                }
+                mode = PublishMode::Regular;
+            }
             let target = Target::Ability(note.clone(), path);
             if let Err(error) = self.update_record(
                 vault,
@@ -568,7 +592,7 @@ impl ReservedMaterials {
             }
             if record.pending.is_none() {
                 let expected = record.current.as_ref().map(|item| &item.stamp);
-                let matched = match artifact_matches(vault, &target_path, expected) {
+                let matched = match vault.matches_stamp(&target_path, expected) {
                     Ok(matched) => matched,
                     Err(error) => {
                         self.flag_path_error(&target, error.into())?;
@@ -607,6 +631,15 @@ impl ReservedMaterials {
         let record = self.record(target);
         let mut record = self.recover_record(vault, record, None)?;
         let path = target.path().to_owned();
+        let missing = vault.entry_kind(&path)?.is_none();
+        if missing
+            && target == &Target::Schema
+            && record.external_change()
+            && let (Some(current), Some((desired, _))) = (&record.current, &desired)
+            && &current.version != desired
+        {
+            record.current = None;
+        }
         let expected = record.current.as_ref().map(|published| &published.stamp);
         // A cancelled projection that never published has no file to
         // withdraw. The occupied path can belong to a different Skill.
@@ -614,7 +647,8 @@ impl ReservedMaterials {
             && ((matches!(target, Target::Ability(..))
                 && expected.is_none()
                 && record.external_change())
-                || vault.entry_kind(&path)?.is_none())
+                || missing
+                || (expected.is_none() && vault.entry_kind_exact(&path)?.is_none()))
         {
             if record.current.take().is_some() || record.conflict.is_some() {
                 record.conflict = None;
@@ -622,7 +656,7 @@ impl ReservedMaterials {
             }
             return Ok(());
         }
-        if !artifact_matches(vault, &path, expected)? {
+        if !vault.matches_stamp(&path, expected)? {
             record.flag(ReservedConflictKind::ExternalChange);
             return self.save(record);
         }
@@ -698,8 +732,23 @@ impl ReservedMaterials {
                 self.publish_ready(vault, &mut record, &slot, next, mode)?;
                 return self.recover_record(vault, record, None);
             }
-            Some(Pending::Cleanup { slot, displaced }) => {
-                for (source, preserved) in retire(vault, &slot, &displaced)? {
+            Some(Pending::Cleanup {
+                slot,
+                displaced,
+                disposing,
+            }) => {
+                let retained = retire(vault, &slot, &displaced, disposing, || {
+                    if !disposing {
+                        record.pending = Some(Pending::Cleanup {
+                            slot: slot.clone(),
+                            displaced: displaced.clone(),
+                            disposing: true,
+                        });
+                        self.save(record.clone()).map_err(io::Error::other)?;
+                    }
+                    Ok(())
+                })?;
+                for (source, preserved) in retained {
                     self.archive_slot(
                         vault,
                         source,
@@ -727,8 +776,8 @@ impl ReservedMaterials {
         let expected = record.current.as_ref().map(|item| &item.stamp);
         let desired = next.as_ref().map(|item| &item.stamp);
 
-        let before = artifact_matches(vault, &path, expected)?
-            && artifact_matches(vault, slot, desired)?
+        let before = vault.matches_stamp(&path, expected)?
+            && vault.matches_stamp(slot, desired)?
             && vault.entry_kind(&backup)?.is_none();
         if before && mode.is_none() {
             // Startup may settle an applied swap. An unpublished stage has
@@ -736,6 +785,7 @@ impl ReservedMaterials {
             record.pending = next.map(|value| Pending::Cleanup {
                 slot: slot.to_path_buf(),
                 displaced: value.stamp,
+                disposing: false,
             });
             return self.save(record.clone());
         }
@@ -757,13 +807,14 @@ impl ReservedMaterials {
             !stage_present && !backup_present
         };
 
-        if capture_accounted_for && artifact_matches(vault, &path, desired)? {
+        if capture_accounted_for && vault.matches_stamp(&path, desired)? {
             // Reestablish durability when replay observes an already applied
             // namespace change, including one whose original flush failed.
-            sync_dir(&vault.open_dir(path.parent().expect("material path is nested"))?)?;
+            vault.sync_parent(&path)?;
             record.pending = expected.zip(displaced).map(|(old, slot)| Pending::Cleanup {
                 slot: slot.to_path_buf(),
                 displaced: old.clone(),
+                disposing: false,
             });
             record.current = next;
             record.conflict = None;
@@ -771,8 +822,8 @@ impl ReservedMaterials {
             // I/O failure with unchanged preconditions is retryable. A namespace
             // mismatch may have captured external data and must preserve it.
             if let Err(error) = syscall
-                && artifact_matches(vault, &path, expected)?
-                && artifact_matches(vault, slot, desired)?
+                && vault.matches_stamp(&path, expected)?
+                && vault.matches_stamp(slot, desired)?
                 && vault.entry_kind(&backup)?.is_none()
             {
                 return Err(error.into());
@@ -791,7 +842,7 @@ impl ReservedMaterials {
             if expected.is_some()
                 && !stage_present
                 && !backup_present
-                && !artifact_matches(vault, &path, expected)?
+                && !vault.matches_stamp(&path, expected)?
             {
                 // A missing shared slot does not prove that the displaced
                 // object was retired. Keep this evidence after unbinding.
@@ -929,39 +980,6 @@ fn invalid_record() -> io::Error {
     )
 }
 
-fn size_for(stamp: &FileStamp) -> io::Result<usize> {
-    usize::try_from(stamp.size).map_err(|_| invalid_record())
-}
-
-fn file_matches(vault: &VaultDir, path: &Path, stamp: &FileStamp) -> io::Result<bool> {
-    if vault.entry_kind(path)? != Some(EntryKind::File) {
-        return Ok(false);
-    }
-    match vault.read(path, size_for(stamp)?) {
-        Ok(value) => Ok(value.is_some_and(|file| same_file_content(&file.stamp, stamp))),
-        Err(error)
-            if matches!(
-                error.kind(),
-                io::ErrorKind::InvalidInput | io::ErrorKind::AlreadyExists
-            ) =>
-        {
-            Ok(false)
-        }
-        Err(error) => Err(error),
-    }
-}
-
-fn artifact_matches(
-    vault: &VaultDir,
-    path: &Path,
-    expected: Option<&FileStamp>,
-) -> io::Result<bool> {
-    match expected {
-        None => Ok(vault.entry_kind(path)?.is_none()),
-        Some(stamp) => file_matches(vault, path, stamp),
-    }
-}
-
 fn publish(
     vault: &VaultDir,
     path: &Path,
@@ -992,13 +1010,20 @@ fn shared_slot_present(vault: &VaultDir, slot: &Path) -> io::Result<bool> {
     }
 }
 
-fn retire(vault: &VaultDir, slot: &Path, stamp: &FileStamp) -> io::Result<RetainedCaptures> {
+fn retire(
+    vault: &VaultDir,
+    slot: &Path,
+    stamp: &FileStamp,
+    disposing: bool,
+    before_unlink: impl FnOnce() -> io::Result<()>,
+) -> io::Result<RetainedCaptures> {
     let mut retained = Vec::new();
-    if let Some(path) = vault.recovered_capture(slot)? {
+    if !disposing && let Some(path) = vault.recovered_capture(slot)? {
         retained.push((slot.to_owned(), Some(path)));
     } else {
-        match vault.clean_capture(slot, stamp)? {
+        match vault.clean_capture_durable(slot, stamp, disposing, before_unlink)? {
             CaptureCleanup::Removed => {}
+            CaptureCleanup::Absent if disposing => {}
             CaptureCleanup::Absent => retained.push((slot.to_owned(), None)),
             CaptureCleanup::Retained { path } => {
                 let known = path != vault.path_for_watcher().join(slot)
@@ -1390,6 +1415,7 @@ mod tests {
         record.pending = Some(Pending::Cleanup {
             slot: slot.clone(),
             displaced: displaced.clone(),
+            disposing: false,
         });
         state.save(record).unwrap();
 
@@ -1397,7 +1423,7 @@ mod tests {
         // shared name when replay starts.
         let editor = fs::OpenOptions::new().write(true).open(&shared).unwrap();
         let CaptureCleanup::Retained { path: private } =
-            vault.clean_capture(&slot, &displaced).unwrap()
+            vault.clean_capture(&slot, &displaced, || Ok(())).unwrap()
         else {
             panic!("expected a retained capture");
         };

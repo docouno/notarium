@@ -218,7 +218,48 @@ pub fn set_lock_options(options: &mut OpenOptions) {
     set_stage_options(options);
 }
 
+#[cfg(not(target_os = "linux"))]
 pub fn set_read_options(_options: &mut OpenOptions) {}
+
+#[cfg(target_os = "linux")]
+pub fn open_observed_file(parent: &Dir, name: &OsStr) -> io::Result<Option<File>> {
+    open_observed_file_after_check(parent, name, || {})
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn open_observed_file_after_check(
+    parent: &Dir,
+    name: &OsStr,
+    after_check: impl FnOnce(),
+) -> io::Result<Option<File>> {
+    use rustix::fs::{Mode, OFlags, open, openat};
+    use std::os::fd::AsRawFd;
+
+    let Some(path_fd) = super::present(
+        openat(
+            parent,
+            name,
+            OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(io::Error::from),
+    )?
+    else {
+        return Ok(None);
+    };
+    let path_file = File::from_std(std::fs::File::from(path_fd));
+    super::checked_file_metadata(&path_file)?;
+    require_file_mount(parent, &path_file)?;
+    after_check();
+    // Reopen the checked inode. Opening the shared name again could open a
+    // substituted hard link and release a live database's locks on close.
+    let fd = open(
+        format!("/proc/self/fd/{}", path_file.as_raw_fd()).as_str(),
+        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    Ok(Some(File::from_std(std::fs::File::from(fd))))
+}
 
 pub fn set_metadata_options(options: &mut OpenOptions) {
     // Closing a second ordinary descriptor would release SQLite's POSIX
@@ -347,6 +388,17 @@ pub fn replace_existing(
     Ok(CapturedAt::Stage)
 }
 
+pub fn check_conversion_parent(parent: &Dir) -> io::Result<()> {
+    use rustix::fs::{Access, AtFlags, accessat};
+    accessat(
+        parent,
+        ".",
+        Access::WRITE_OK | Access::EXEC_OK,
+        AtFlags::EACCESS,
+    )?;
+    Ok(())
+}
+
 pub fn probe_conversion(parent: &Dir, from: &OsStr, to: &OsStr) -> io::Result<()> {
     // Both names are private probes. No untrusted process can replace their
     // directory entries through the shared vault namespace.
@@ -385,7 +437,12 @@ pub fn probe_conversion(parent: &Dir, from: &OsStr, to: &OsStr) -> io::Result<()
 }
 
 #[cfg(target_os = "macos")]
-pub fn clean_slot(parent: &Dir, name: &OsStr, _expected: &FileStamp) -> io::Result<bool> {
+pub fn clean_slot(
+    parent: &Dir,
+    name: &OsStr,
+    _expected: &FileStamp,
+    _before_unlink: impl FnOnce() -> io::Result<()>,
+) -> io::Result<bool> {
     // An ordinary process cannot acquire a Darwin file lease. An editor can
     // still hold the captured inode writable after the namespace exchange.
     // Keep that inode and the durable conflict until explicit resolution.
@@ -397,7 +454,12 @@ pub fn clean_slot(parent: &Dir, name: &OsStr, _expected: &FileStamp) -> io::Resu
 }
 
 #[cfg(target_os = "linux")]
-pub fn clean_slot(parent: &Dir, name: &OsStr, expected: &FileStamp) -> io::Result<bool> {
+pub fn clean_slot(
+    parent: &Dir,
+    name: &OsStr,
+    expected: &FileStamp,
+    before_unlink: impl FnOnce() -> io::Result<()>,
+) -> io::Result<bool> {
     // The caller has already relocated the inode into the verified private
     // recovery directory. The lease excludes users of the captured inode.
     let Some(before) = super::present(parent.symlink_metadata(name))? else {
@@ -429,6 +491,10 @@ pub fn clean_slot(parent: &Dir, name: &OsStr, expected: &FileStamp) -> io::Resul
     {
         return Ok(false);
     }
+    if !linux::read_lease_intact(&file)? {
+        return Ok(false);
+    }
+    before_unlink()?;
     if !linux::read_lease_intact(&file)? {
         return Ok(false);
     }
@@ -592,6 +658,7 @@ mod apple {
         const ACL_NEXT_ENTRY: libc::c_int = -1;
         const ACL_EXTENDED_DENY: libc::c_int = 2;
 
+        // SAFETY: These declarations match the Darwin ACL API and its C ABI.
         unsafe extern "C" {
             fn acl_get_fd_np(fd: libc::c_int, kind: libc::c_int) -> *mut libc::c_void;
             fn acl_get_entry(

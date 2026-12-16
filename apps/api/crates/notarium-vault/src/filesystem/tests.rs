@@ -486,7 +486,7 @@ fn cleanup_of_verified_capture_preserves_a_later_save() {
     fixture.edit_by_replacing(NOTE, b"later");
     assert!(matches!(
         vault
-            .clean_capture(&displaced.path, &displaced.stamp)
+            .clean_capture(&displaced.path, &displaced.stamp, || Ok(()))
             .unwrap(),
         CaptureCleanup::Removed
     ));
@@ -603,7 +603,7 @@ fn conversion_has_no_plaintext_copy_and_checks_atomic_support() {
         #[cfg(not(target_os = "macos"))]
         assert!(matches!(
             vault
-                .clean_capture(&displaced.path, &displaced.stamp)
+                .clean_capture(&displaced.path, &displaced.stamp, || Ok(()))
                 .unwrap(),
             CaptureCleanup::Removed
         ));
@@ -684,7 +684,7 @@ fn parked_capture_replays_after_the_original_parent_changes_case() {
         );
     }
     assert!(matches!(
-        vault.clean_capture(&unparked, &unparked_stamp).unwrap(),
+        vault.clean_capture(&unparked, &unparked_stamp, || Ok(())).unwrap(),
         CaptureCleanup::Retained { path } if path == fixture.vault.join(&unparked)
     ));
     assert_eq!(
@@ -749,7 +749,7 @@ fn parked_capture_replays_after_the_original_parent_is_replaced() {
         assert_eq!(assert_retained(vault, &slot, &expected, b"edited"), parked);
         assert!(vault.recovered_capture(&unparked).unwrap().is_none());
         assert!(matches!(
-            vault.clean_capture(&unparked, &unparked_stamp).unwrap(),
+            vault.clean_capture(&unparked, &unparked_stamp, || Ok(())).unwrap(),
             CaptureCleanup::Retained { path } if path == fixture.vault.join(&unparked)
         ));
         assert_eq!(fs::read(&still_shared).unwrap(), b"still shared");
@@ -781,7 +781,8 @@ fn parked_capture_replays_after_the_original_parent_is_replaced() {
 }
 
 fn assert_retained(vault: &VaultDir, slot: &Path, expected: &FileStamp, bytes: &[u8]) -> PathBuf {
-    let CaptureCleanup::Retained { path } = vault.clean_capture(slot, expected).unwrap() else {
+    let CaptureCleanup::Retained { path } = vault.clean_capture(slot, expected, || Ok(())).unwrap()
+    else {
         panic!("unverified capture was removed");
     };
     assert!(path.is_absolute());
@@ -823,6 +824,45 @@ fn private_storage_checks_preserve_live_sqlite_record_locks() {
         );
         fs::remove_file(alias).unwrap();
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn replacing_a_checked_name_with_a_database_link_keeps_its_posix_lock() {
+    use rustix::fs::{FlockOperation, fcntl_lock};
+    use std::os::fd::AsRawFd;
+
+    let fixture = Fixture::new();
+    let roots = fixture.open();
+    let database = roots.data_root().root().join("v1/canonical.sqlite");
+    let file = File::create(&database).unwrap();
+    fcntl_lock(&file, FlockOperation::NonBlockingLockExclusive).unwrap();
+    let target = fixture.vault.join(NOTE);
+    fs::write(&target, b"vault bytes").unwrap();
+
+    let vault = roots.vault().unwrap();
+    let mut checked =
+        super::unix::open_observed_file_after_check(&vault.dir, OsStr::new(NOTE), || {
+            fs::rename(&target, fixture.vault.join("original.md")).unwrap();
+            fs::hard_link(&database, &target).unwrap();
+        })
+        .unwrap()
+        .unwrap();
+    let mut contents = Vec::new();
+    checked.read_to_end(&mut contents).unwrap();
+    assert_eq!(contents, b"vault bytes");
+    assert!(!super::unix::still_names(&vault.dir, OsStr::new(NOTE), &checked).unwrap());
+    drop(checked);
+    let fdinfo = format!("/proc/self/fdinfo/{}", file.as_raw_fd());
+    assert!(fs::read_to_string(fdinfo).unwrap().contains("POSIX"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn name_too_long_is_a_local_path_error() {
+    assert!(path_error(&io::Error::from_raw_os_error(
+        libc::ENAMETOOLONG
+    )));
 }
 
 #[cfg(unix)]
@@ -982,7 +1022,7 @@ fn windows_keeps_broad_acl_captures_and_unproved_subtrees_in_the_vault() {
     fs::write(tree.join("member.md"), b"preserve subtree").unwrap();
     grant_everyone_read(&tree.join("member.md"));
     assert!(
-        matches!(vault.clean_capture(&tree_slot, &stamp).unwrap(), CaptureCleanup::Retained { path } if path == tree)
+        matches!(vault.clean_capture(&tree_slot, &stamp, || Ok(())).unwrap(), CaptureCleanup::Retained { path } if path == tree)
     );
     assert!(vault.recovered_capture(&tree_slot).unwrap().is_none());
     assert_eq!(
@@ -1016,13 +1056,13 @@ fn windows_busy_historical_parent_keeps_the_capture_unconfirmed() {
         .unwrap();
 
     assert!(matches!(
-        vault.clean_capture(&slot, &expected).unwrap(),
+        vault.clean_capture(&slot, &expected, || Ok(())).unwrap(),
         CaptureCleanup::Retained { path } if path == old
     ));
     assert_eq!(fs::read(&moved).unwrap(), b"retained");
     drop(reader);
     assert!(matches!(
-        vault.clean_capture(&slot, &expected).unwrap(),
+        vault.clean_capture(&slot, &expected, || Ok(())).unwrap(),
         CaptureCleanup::Absent
     ));
 }
@@ -1040,7 +1080,7 @@ fn windows_disposes_of_a_verified_matching_shared_capture_without_changing_its_a
     let mut reader = fs::File::open(&full).unwrap();
 
     assert!(matches!(
-        vault.clean_capture(&slot, &stamp).unwrap(),
+        vault.clean_capture(&slot, &stamp, || Ok(())).unwrap(),
         CaptureCleanup::Removed
     ));
     assert!(

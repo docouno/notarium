@@ -111,25 +111,18 @@ impl RecoveryRoot {
 
 pub(super) enum ParkAction {
     Relocated,
-    #[cfg(windows)]
-    Disposed,
 }
 
 enum Parked {
     Absent,
-    #[cfg(windows)]
-    Disposed,
     Shared(PathBuf),
-    Private {
-        dir: Dir,
-        path: PathBuf,
-    },
+    Private { dir: Dir, path: PathBuf },
 }
 
 impl VaultDir {
     /// Report a durable relocation even if the original slot vanished before
     /// the operation journal could acknowledge cleanup.
-    pub fn recovered_capture(&self, slot: &Path) -> io::Result<Option<PathBuf>> {
+    pub(super) fn find_recovered_capture(&self, slot: &Path) -> io::Result<Option<PathBuf>> {
         let (source_path, name) = split_target(slot)?;
         validate_slot_name(name)?;
         let Some(recovery) = self.recovery.open(false)? else {
@@ -146,21 +139,47 @@ impl VaultDir {
 
     /// Capture the actual slot entry before inspecting or deleting it. A
     /// changed file or a still-open writer leaves the original inode intact.
-    pub fn clean_capture(&self, slot: &Path, expected: &FileStamp) -> io::Result<CaptureCleanup> {
-        self.check_git()?;
-        self.clean_capture_after_observation(slot, expected, || {})
+    #[cfg(test)]
+    pub(crate) fn clean_capture(
+        &self,
+        slot: &Path,
+        expected: &FileStamp,
+        before_unlink: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<CaptureCleanup> {
+        self.clean_capture_durable(slot, expected, false, before_unlink)
     }
 
+    pub(crate) fn clean_capture_durable(
+        &self,
+        slot: &Path,
+        expected: &FileStamp,
+        already_parked: bool,
+        before_unlink: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<CaptureCleanup> {
+        self.check_git()?;
+        self.clean_capture_with(slot, expected, already_parked, || {}, before_unlink)
+    }
+
+    #[cfg(test)]
     pub(super) fn clean_capture_after_observation(
         &self,
         slot: &Path,
         expected: &FileStamp,
         before_park: impl FnOnce(),
     ) -> io::Result<CaptureCleanup> {
-        match self.park(slot, expected, before_park)? {
+        self.clean_capture_with(slot, expected, false, before_park, || Ok(()))
+    }
+
+    fn clean_capture_with(
+        &self,
+        slot: &Path,
+        expected: &FileStamp,
+        already_parked: bool,
+        before_park: impl FnOnce(),
+        before_unlink: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<CaptureCleanup> {
+        match self.park(slot, expected, already_parked, before_park)? {
             Parked::Absent => Ok(CaptureCleanup::Absent),
-            #[cfg(windows)]
-            Parked::Disposed => Ok(CaptureCleanup::Removed),
             Parked::Shared(path) => Ok(CaptureCleanup::Retained { path }),
             Parked::Private { dir, path } => {
                 let name = path.file_name().expect("recovery captures have a name");
@@ -168,7 +187,7 @@ impl VaultDir {
                     return Ok(CaptureCleanup::Absent);
                 };
                 if entry_kind(&metadata) == EntryKind::File
-                    && platform::clean_slot(&dir, name, expected)?
+                    && platform::clean_slot(&dir, name, expected, before_unlink)?
                 {
                     Ok(CaptureCleanup::Removed)
                 } else {
@@ -198,6 +217,7 @@ impl VaultDir {
         &self,
         slot: &Path,
         expected: &FileStamp,
+        already_parked: bool,
         before_park: impl FnOnce(),
     ) -> io::Result<Parked> {
         let (source_path, name) = split_target(slot)?;
@@ -205,10 +225,17 @@ impl VaultDir {
         let shared = self.path.join(slot);
         let private = self.recovery.path.join(name);
 
-        if let Some(recovery) = self.recovery.open(false)?
+        let recovery = self.recovery.open(false)?;
+        if let Some(recovery) = &recovery
             && present(recovery.symlink_metadata(name))?.is_some()
         {
-            platform::verify_parked_capture(&recovery, name)?;
+            platform::verify_parked_capture(recovery, name)?;
+            if already_parked {
+                return Ok(Parked::Private {
+                    dir: recovery.try_clone()?,
+                    path: private,
+                });
+            }
             // The verified private capture survives changes to its former
             // parent. Inspect a shared slot only through that exact directory.
             let shared = self.probe_capture_source(source_path, |parent| {
@@ -220,15 +247,30 @@ impl VaultDir {
                 }
                 Ok(occupied)
             })?;
-            sync_dir(&recovery)?;
+            sync_dir(recovery)?;
             if shared == Some(true) {
                 // Both names survived, or an editor repopulated the shared
                 // slot after parking. Do not consume either independent entry.
                 return Ok(Parked::Shared(private));
             }
             return Ok(Parked::Private {
-                dir: recovery,
+                dir: recovery.try_clone()?,
                 path: private,
+            });
+        }
+        if already_parked {
+            // Complete the directory barrier if the process died just after
+            // unlink. The old inode could only be disposed of in recovery.
+            if let Some(recovery) = &recovery {
+                sync_dir(recovery)?;
+            }
+            let occupied = self.probe_capture_source(source_path, |parent| {
+                Ok(present(parent.symlink_metadata(name))?.is_some())
+            })?;
+            return Ok(if occupied == Some(true) {
+                Parked::Shared(shared)
+            } else {
+                Parked::Absent
             });
         }
 
@@ -256,11 +298,6 @@ impl VaultDir {
             .expect("create opens the recovery directory");
         match platform::require_same_mount(&parent, &recovery) {
             Err(error) if error.kind() == io::ErrorKind::InvalidInput => {
-                #[cfg(windows)]
-                if platform::dispose_cross_volume_capture(&parent, name, expected)? {
-                    sync_dir(&parent)?;
-                    return Ok(Parked::Disposed);
-                }
                 return Ok(Parked::Shared(shared));
             }
             result => result?,
@@ -288,11 +325,6 @@ impl VaultDir {
                 }
             }
             Err(error) => Err(error),
-            #[cfg(windows)]
-            Ok(ParkAction::Disposed) => {
-                sync_dir(&parent)?;
-                Ok(Parked::Disposed)
-            }
             Ok(ParkAction::Relocated) => {
                 sync_dir(&parent)?;
                 sync_dir(&recovery)?;

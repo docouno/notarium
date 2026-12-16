@@ -1,10 +1,8 @@
-//! Local conversion admission carries the exact command across a restart.
-//! The sibling holds ciphertext only. The canonical writer owns the handoff
-//! once the command commits.
+//! Local conversion admission saves the exact request in private storage.
+//! The canonical writer owns the handoff once the command commits.
 
 use std::path::{Path, PathBuf};
 
-use notarium_canonical::vault::VaultHandoff;
 use notarium_core::{
     DomainError,
     classes::DocClass,
@@ -16,11 +14,11 @@ use notarium_core::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::{Conversion, ConversionPublication, VaultError, Worker, disk::markdown};
+use super::{Conversion, ConversionPublication, HandoffTracker, VaultError, Worker};
 use crate::{
     carrier,
-    filesystem::{CapturedFile, FileStamp, VaultDir, path_error, random_digest},
-    journal::{Action, CaptureOwner, ConflictReason, PublishPurpose},
+    filesystem::{FileStamp, GitBusy, path_error},
+    journal::{Action, ConflictReason, PublishPurpose},
     paths::{digest, same_file},
 };
 
@@ -30,7 +28,7 @@ pub(crate) struct PendingMint {
     scope: HistoryScope,
     actor: PrincipalId,
     hash: ContentDigest,
-    operation: ContentDigest,
+
     old: NoteId,
     new: NoteId,
     base: RevisionId,
@@ -41,18 +39,9 @@ pub(crate) struct PendingMint {
     target: PathBuf,
     old_file: FileStamp,
     cipher_digest: ContentDigest,
-    staged: Option<FileStamp>,
-    retiring: bool,
 }
 
 impl PendingMint {
-    fn slot(&self) -> Result<PathBuf, VaultError> {
-        Ok(VaultDir::operation_slot(
-            &self.target,
-            &self.operation.to_hex(),
-        )?)
-    }
-
     fn request(&self, encrypted_carrier: String) -> Mutation<MintAndPurge> {
         Mutation {
             identity: CommandIdentity {
@@ -78,7 +67,7 @@ impl PendingMint {
     }
 
     fn same_request(&self, request: &Mutation<MintAndPurge>) -> bool {
-        let saved = self.request(request.input.encrypted_carrier.clone());
+        let saved = self.request(String::new());
         saved.identity == request.identity
             && saved.preconditions == request.preconditions
             && saved.input.old_note == request.input.old_note
@@ -95,6 +84,9 @@ impl Worker<'_> {
         request: Mutation<MintAndPurge>,
     ) -> Result<Conversion, VaultError> {
         self.check_stop()?;
+        if request.input.encrypted_carrier.len() > crate::publication::MAX_NOTE_BYTES {
+            return Err(DomainError::validation(ValidationReason::InvalidRange).into());
+        }
         self.binding.scope.check(&request.identity.scope)?;
         if let Some(slug) = &request.input.new_slug {
             notarium_syntax::unicode::PortableFilename::note_slug(slug)?;
@@ -118,7 +110,7 @@ impl Worker<'_> {
         // During checkout only a committed receipt may be read. Leave
         // even an interrupted preparation untouched until the lock clears.
         let busy = self.git_busy();
-        let mut prepared = if let Some(saved) = saved
+        let prepared = if let Some(saved) = saved
             && !busy
         {
             saved
@@ -140,12 +132,12 @@ impl Worker<'_> {
                 &request.input.new_note,
             )?;
             self.vault.probe_conversion(&target)?;
-            PendingMint {
+            let prepared = PendingMint {
                 key: request.identity.key.clone(),
                 scope: request.identity.scope.clone(),
                 actor: request.identity.actor.clone(),
                 hash: request.identity.hash,
-                operation: random_digest()?,
+
                 old: request.input.old_note.clone(),
                 new: request.input.new_note.clone(),
                 base: request.input.expected_revision.clone(),
@@ -156,9 +148,10 @@ impl Worker<'_> {
                 target,
                 old_file: file.stamp,
                 cipher_digest: digest(request.input.encrypted_carrier.as_bytes()),
-                staged: None,
-                retiring: false,
-            }
+            };
+            self.journal
+                .save_mint(&prepared, &request.input.encrypted_carrier)?;
+            prepared
         } else {
             // The original preparation may already have been retired. Use
             // the writer's exact receipt replay once the old note is fenced.
@@ -178,21 +171,8 @@ impl Worker<'_> {
                 committed,
             });
         };
-        if prepared.staged.is_none() {
-            self.journal.save_mint(&prepared)?;
-            let slot = prepared.slot()?;
-            prepared.staged = Some(self.vault.stage(
-                &prepared.target,
-                &slot,
-                request.input.encrypted_carrier.as_bytes(),
-            )?);
-            self.journal.save_mint(&prepared)?;
-        }
-        let committed = self.commit_prepared(&prepared, request).await?;
+        let committed = self.commit_prepared(&prepared, request, false).await?;
         let publication = self.finish_committed_mint(&committed).await;
-        if let Err(error) = self.retire_preparation(&prepared) {
-            tracing::warn!(%error, "could not retire encrypted conversion preparation");
-        }
         Ok(Conversion {
             committed,
             publication,
@@ -203,6 +183,7 @@ impl Worker<'_> {
         &mut self,
         prepared: &PendingMint,
         request: Mutation<MintAndPurge>,
+        replaying: bool,
     ) -> Result<Committed<MintAndPurgeResult>, VaultError> {
         let result = self.submit_mint(prepared, request).await;
         if let Err(error) = &result {
@@ -212,9 +193,21 @@ impl Worker<'_> {
                 PortError::Unavailable(failure) | PortError::DeadlineExceeded(failure)
                 | PortError::Cancelled(failure) | PortError::Internal(failure)
             ) if failure.effect() == CommitEffect::Unknown);
-            if !uncertain {
-                self.retire_preparation(prepared)?;
+            // On replay, a temporary local obstruction can delay inspection
+            // of a preparation that already survived process exit.
+            let blocked_replay = replaying
+                && matches!(error, VaultError::Filesystem(error)
+                if path_error(error) || error.get_ref().is_some_and(|cause| cause.is::<GitBusy>()));
+            if !uncertain && !blocked_replay {
+                self.journal
+                    .clear_mint(&prepared.key)
+                    .map_err(VaultError::Journal)?;
             }
+        }
+        if result.is_ok()
+            && let Err(error) = self.journal.clear_mint(&prepared.key)
+        {
+            tracing::warn!(%error, "could not clear the committed private conversion preparation");
         }
         result
     }
@@ -228,11 +221,18 @@ impl Worker<'_> {
             .store
             .vault_is_purge_fenced(&self.config.context, &self.binding, &prepared.old)
             .await?
-            && (self.git_busy()
-                || self
-                    .read_disk(&prepared.target)?
-                    .is_none_or(|file| file.stamp != prepared.old_file))
         {
+            self.vault.check_git()?;
+            self.vault.conversion_parent(&prepared.target)?;
+            if self
+                .read_disk(&prepared.target)?
+                .is_some_and(|file| file.stamp == prepared.old_file)
+            {
+                return Ok(self
+                    .store
+                    .mint_and_purge(self.config.context.clone(), request)
+                    .await?);
+            }
             // No writer admission or publication took place. Retire this
             // request and let normal synchronization inspect the source.
             return Err(VaultError::ConversionConflict);
@@ -248,7 +248,7 @@ impl Worker<'_> {
         committed: &Committed<MintAndPurgeResult>,
     ) -> ConversionPublication {
         // Replaying a receipt can retire a handoff without advancing the feed.
-        self.handoffs_through = None;
+        self.handoffs.through = None;
         if self.git_busy() {
             return ConversionPublication::Pending;
         }
@@ -256,9 +256,7 @@ impl Worker<'_> {
             let successor = &committed.value.new_note.note;
             let old = &committed.value.old_note;
             self.recover_captures(Some((old, successor)))?;
-            let handoffs = self
-                .store
-                .vault_handoffs(&self.config.context, &self.binding)
+            let handoffs = HandoffTracker::load(&self.store, &self.config.context, &self.binding)
                 .await?;
             if let Some(handoff) = handoffs
                 .iter()
@@ -275,7 +273,7 @@ impl Worker<'_> {
                 .await? else {
                 return Ok(ConversionPublication::Pending);
             };
-            let publication_pending = self.pending.iter().any(|intent| matches!(
+            let publication_pending = self.journal.intents_for_note(successor).any(|intent| matches!(
                 &intent.action, Action::Publish(action)
                     if action.purpose == PublishPurpose::Conversion && &action.desired.note == successor
             ));
@@ -299,68 +297,33 @@ impl Worker<'_> {
         }
     }
 
-    pub(super) async fn recover_preparations(
-        &mut self,
-        handoffs: &[VaultHandoff],
-    ) -> Result<(), VaultError> {
+    pub(super) async fn recover_preparations(&mut self) -> Result<(), VaultError> {
         for prepared in self.journal.mints()? {
             self.check_stop()?;
+            if self.git_busy() {
+                break;
+            }
             if &prepared.scope != self.config.context.scope()
                 || &prepared.actor != self.config.context.auth().principal()
             {
                 continue;
             }
-            if prepared.retiring
-                || handoffs.iter().any(|item| {
-                    item.old_note == prepared.old
-                        && item
-                            .new_note
-                            .as_ref()
-                            .is_some_and(|note| note.note == prepared.new)
-                })
-            {
-                self.retire_preparation(&prepared)?;
-                continue;
+            let carrier = self
+                .journal
+                .mint_carrier(&prepared.key)
+                .map_err(VaultError::Journal)?;
+            if digest(carrier.as_bytes()) != prepared.cipher_digest {
+                return Err(VaultError::Journal(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "private conversion carrier digest mismatch",
+                )));
             }
-            let slot = prepared.slot()?;
-            let found = match self.read_disk(&slot) {
-                Ok(found) => found,
-                Err(error) if path_error(&error) => {
-                    self.conflict(&prepared.target, ConflictReason::UnsafePath, None)?;
-                    continue;
-                }
-                Err(error) => return Err(error.into()),
-            };
-            let Some(observed) = found else {
-                if prepared.staged.is_some() {
-                    self.conflict(
-                        &prepared.target,
-                        ConflictReason::UnresolvedPublication,
-                        None,
-                    )?;
-                } else {
-                    self.journal.clear_mint(&prepared.key)?;
-                }
-                continue;
-            };
-            if prepared.staged.as_ref() != Some(&observed.stamp)
-                || observed.stamp.digest != prepared.cipher_digest
-            {
-                self.conflict(
-                    &prepared.target,
-                    ConflictReason::UnresolvedPublication,
-                    Some(slot),
-                )?;
-                continue;
-            }
-            let carrier = markdown(&observed)?.to_owned();
             match self
-                .commit_prepared(&prepared, prepared.request(carrier))
+                .commit_prepared(&prepared, prepared.request(carrier), true)
                 .await
             {
                 Ok(committed) => {
                     self.finish_committed_mint(&committed).await;
-                    self.retire_preparation(&prepared)?;
                 }
                 Err(VaultError::ConversionConflict) => {}
                 Err(VaultError::Canonical(PortError::Domain(_))) => {
@@ -372,52 +335,6 @@ impl Worker<'_> {
                 Err(error) => return Err(error),
             }
         }
-        Ok(())
-    }
-
-    fn retire_preparation(&mut self, prepared: &PendingMint) -> Result<(), VaultError> {
-        let slot = prepared.slot()?;
-        if let Some(stamp) = &prepared.staged {
-            // Once the command has a known outcome this slot contains only
-            // temporary ciphertext. Persist that transition before cleanup,
-            // so a crash cannot turn a missing stage into a blocked note or
-            // cause a rejected request to run again.
-            if !prepared.retiring {
-                let mut retiring = prepared.clone();
-                retiring.retiring = true;
-                self.journal.save_mint(&retiring)?;
-            } else if matches!(self.vault.entry_kind(&slot), Ok(None))
-                && matches!(self.vault.recovered_capture(&slot), Ok(None))
-            {
-                self.journal.clear_mint(&prepared.key)?;
-                return Ok(());
-            }
-            self.clean_captured(
-                prepared.operation,
-                &prepared.target,
-                CapturedFile {
-                    path: slot,
-                    stamp: stamp.clone(),
-                },
-                CaptureOwner::Temporary,
-            )?;
-        } else {
-            match self.vault.entry_kind(&slot) {
-                Ok(Some(_)) => {
-                    return self.conflict(
-                        &prepared.target,
-                        ConflictReason::CaptureUnverified,
-                        Some(slot),
-                    );
-                }
-                Ok(None) => {}
-                Err(error) if path_error(&error) => {
-                    return self.conflict(&prepared.target, ConflictReason::UnsafePath, None);
-                }
-                Err(error) => return Err(error.into()),
-            }
-        }
-        self.journal.clear_mint(&prepared.key)?;
         Ok(())
     }
 }

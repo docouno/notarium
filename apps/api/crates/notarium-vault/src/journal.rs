@@ -1,6 +1,7 @@
 //! The private write-ahead record for filesystem namespace changes.
 
 use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
     io::{self, Read, Write},
     path::{Path, PathBuf},
 };
@@ -15,12 +16,14 @@ use notarium_core::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    filesystem::{FileIdentity, FileStamp, random_digest, sync_dir},
-    paths::digest,
+    filesystem::{FileIdentity, FileStamp, open_private_state_dir, random_digest, sync_dir},
+    paths::{digest, file_identity, watcher_key},
     sync::PendingMint,
 };
 
-pub(crate) const MAX_ENTRY_BYTES: u64 = 32 * 1024;
+pub(crate) const MAX_ENTRY_BYTES: u64 = 96 * 1024;
+// Saving a stage adds one stamp to the original serialized intent.
+const STAGED_STAMP_HEADROOM: u64 = 512;
 
 /// A paired rename awaiting admission. The current binding, source absence
 /// and target file identity must all be checked again before moving the note.
@@ -57,17 +60,16 @@ impl DesiredFile {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ConversionName {
     pub published: PathBuf,
     pub canonical: PathBuf,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum CaptureOwner {
     Note(NoteId),
     Conversion(NoteId),
-    Temporary,
 }
 
 impl CaptureOwner {
@@ -75,12 +77,11 @@ impl CaptureOwner {
         match self {
             Self::Note(note) => note == old,
             Self::Conversion(note) => note == successor,
-            Self::Temporary => false,
         }
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ArchivedCapture {
     pub operation: ContentDigest,
     pub target: PathBuf,
@@ -88,10 +89,11 @@ pub(crate) struct ArchivedCapture {
     pub expected: FileStamp,
     pub retained_at: PathBuf,
     pub unlocated: bool,
+    pub disposing: bool,
     pub owner: CaptureOwner,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct PublishAction {
     pub desired: DesiredFile,
     pub purpose: PublishPurpose,
@@ -101,19 +103,20 @@ pub(crate) struct PublishAction {
     pub abandoned: bool,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum Action {
     Publish(Box<PublishAction>),
     Withdraw { expected: FileStamp, note: NoteId },
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Intent {
     pub scope: HistoryScope,
     pub generation: ContentDigest,
     pub id: ContentDigest,
     pub target: PathBuf,
     pub action: Action,
+    pub disposing: bool,
 }
 
 impl Intent {
@@ -143,11 +146,25 @@ impl Intent {
     }
 }
 
-// Persist only the fingerprints needed to repeat or diagnose publication.
-// Never serialize a Markdown body or any ciphertext into this journal.
+// Publication records contain only fingerprints. A pending mint keeps its
+// ciphertext in a separate private file until the writer settles the command.
 pub(crate) struct Journal {
     dir: Dir,
     binding: VaultBinding,
+    intents: BTreeMap<ContentDigest, Intent>,
+    intents_by_path: BTreeMap<PathBuf, BTreeSet<ContentDigest>>,
+    retiring_paths: HashMap<PathBuf, BTreeSet<ContentDigest>>,
+    intents_by_note: HashMap<NoteId, BTreeSet<ContentDigest>>,
+    intents_by_identity: HashMap<ContentDigest, BTreeSet<ContentDigest>>,
+    captures: HashMap<ContentDigest, ArchivedCapture>,
+    captures_by_identity: HashMap<ContentDigest, BTreeSet<ContentDigest>>,
+    captures_by_path: HashMap<PathBuf, BTreeSet<ContentDigest>>,
+    captures_by_note: HashMap<NoteId, BTreeSet<ContentDigest>>,
+    conflicts: BTreeMap<String, DiskConflict>,
+    pending_moves: HashMap<NoteId, PendingMove>,
+    moves_by_path: HashMap<PathBuf, BTreeSet<NoteId>>,
+    copies: BTreeMap<PathBuf, (PathBuf, DesiredFile)>,
+    copy_notes: BTreeSet<NoteId>,
 }
 
 pub(crate) fn open_or_create(parent: &Dir, name: &str) -> io::Result<Dir> {
@@ -171,11 +188,91 @@ fn sync(dir: &Dir) -> io::Result<()> {
 impl Journal {
     pub fn open(private: &Dir, binding: &VaultBinding) -> io::Result<Self> {
         let space = open_or_create(private, &format!("vault-notes-{}", binding.scope.space_id))?;
-        let dir = open_or_create(&space, &binding.generation.to_hex())?;
-        Ok(Self {
+        let dir =
+            open_private_state_dir(&space, std::ffi::OsStr::new(&binding.generation.to_hex()))?;
+        for entry in dir.entries()? {
+            let name = entry?.file_name();
+            if let Some(key) = name
+                .to_str()
+                .and_then(|name| name.strip_suffix(".mint-carrier"))
+            {
+                match dir.symlink_metadata(format!("{key}.mint")) {
+                    Ok(_) => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        sync_dir(&dir)?;
+                        dir.remove_file(name)?;
+                        sync_dir(&dir)?;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        let mut journal = Self {
             dir,
             binding: binding.clone(),
-        })
+            intents: BTreeMap::new(),
+            intents_by_path: BTreeMap::new(),
+            retiring_paths: HashMap::new(),
+            intents_by_note: HashMap::new(),
+            intents_by_identity: HashMap::new(),
+            captures: HashMap::new(),
+            captures_by_identity: HashMap::new(),
+            captures_by_path: HashMap::new(),
+            captures_by_note: HashMap::new(),
+            conflicts: BTreeMap::new(),
+            pending_moves: HashMap::new(),
+            moves_by_path: HashMap::new(),
+            copies: BTreeMap::new(),
+            copy_notes: BTreeSet::new(),
+        };
+        for (name, intent) in read_records::<Intent>(&journal.dir, "intent", MAX_ENTRY_BYTES)? {
+            journal.check_scope(&intent)?;
+            if name != format!("{}.intent", intent.id.to_hex()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "vault intent name mismatch",
+                ));
+            }
+            journal.index_intent(&intent, true);
+            journal.intents.insert(intent.id, intent);
+        }
+        for (name, capture) in
+            read_records::<ArchivedCapture>(&journal.dir, "capture", MAX_ENTRY_BYTES)?
+        {
+            if name != format!("{}.capture", capture.operation.to_hex()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "vault capture name mismatch",
+                ));
+            }
+            journal.index_capture(&capture, true);
+            journal.captures.insert(capture.operation, capture);
+        }
+        for (_, issue) in read_records::<DiskConflict>(&journal.dir, "conflict", MAX_ENTRY_BYTES)? {
+            journal.conflicts.insert(issue.key().to_owned(), issue);
+        }
+        for (name, record) in read_records::<PendingMove>(&journal.dir, "move", MAX_ENTRY_BYTES)? {
+            if name != entry_name(record.note.as_str(), "move") {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "vault move name mismatch",
+                ));
+            }
+            journal.index_move(&record, true);
+            journal.pending_moves.insert(record.note.clone(), record);
+        }
+        for (name, (path, desired)) in
+            read_records::<(PathBuf, DesiredFile)>(&journal.dir, "copy", MAX_ENTRY_BYTES)?
+        {
+            if name != entry_name(path.to_string_lossy().as_ref(), "copy") {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "vault conflict copy name mismatch",
+                ));
+            }
+            journal.copies.insert(watcher_key(&path), (path, desired));
+        }
+        Ok(journal)
     }
 
     /// Rebinding invalidates mutation authority, not the evidence that a
@@ -204,7 +301,6 @@ impl Journal {
                 let owner = match capture.owner {
                     CaptureOwner::Conversion(_) => None,
                     CaptureOwner::Note(note) => Some(note),
-                    CaptureOwner::Temporary => continue,
                 };
                 identities.push((capture.expected.identity, owner));
             }
@@ -219,72 +315,244 @@ impl Journal {
         Ok(identities)
     }
 
-    pub fn intent(&self, target: PathBuf, action: Action) -> io::Result<Intent> {
+    pub fn plan_intent(&mut self, target: PathBuf, action: Action) -> io::Result<Intent> {
+        crate::filesystem::validate_relative_path(&target)?;
         let intent = Intent {
             scope: self.binding.scope.clone(),
             generation: self.binding.generation,
             id: random_digest()?,
             target,
             action,
+            disposing: false,
         };
-        self.save(&intent)?;
+        if serde_json::to_vec(&intent)?.len() as u64 + STAGED_STAMP_HEADROOM > MAX_ENTRY_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidFilename,
+                "vault publication paths exceed the journal limit",
+            ));
+        }
+        self.save_intent(&intent)?;
         Ok(intent)
     }
 
-    pub fn save(&self, intent: &Intent) -> io::Result<()> {
+    pub fn save_intent(&mut self, intent: &Intent) -> io::Result<()> {
         self.check_scope(intent)?;
-        self.write(&format!("{}.intent", intent.id.to_hex()), intent)
-    }
-
-    pub fn finish(&self, intent: &Intent) -> io::Result<()> {
-        self.check_scope(intent)?;
-        self.dir
-            .remove_file(format!("{}.intent", intent.id.to_hex()))?;
-        sync(&self.dir)
-    }
-
-    pub fn intents(&self) -> io::Result<Vec<Intent>> {
-        let mut intents = Vec::new();
-        for (name, intent) in read_records(&self.dir, "intent", MAX_ENTRY_BYTES)? {
-            self.check_scope(&intent)?;
-            if name != format!("{}.intent", intent.id.to_hex()) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "vault intent name mismatch",
-                ));
-            }
-            intents.push(intent);
+        self.write(&format!("{}.intent", intent.id.to_hex()), intent)?;
+        if let Some(old) = self.intents.remove(&intent.id) {
+            self.index_intent(&old, false);
         }
-        Ok(intents)
+        self.index_intent(intent, true);
+        self.intents.insert(intent.id, intent.clone());
+        Ok(())
     }
 
-    pub fn conflict(&self, issue: &DiskConflict) -> io::Result<()> {
-        self.write(&entry_name(issue.key(), "conflict"), issue)
+    pub fn finish_intent(&mut self, intent: &Intent) -> io::Result<()> {
+        self.check_scope(intent)?;
+        self.remove(&format!("{}.intent", intent.id.to_hex()))?;
+        if let Some(old) = self.intents.remove(&intent.id) {
+            self.index_intent(&old, false);
+        }
+        Ok(())
     }
 
-    pub fn clear_conflict(&self, path: &str) -> io::Result<()> {
-        self.remove(&entry_name(path, "conflict"))
+    fn index_intent(&mut self, intent: &Intent, insert: bool) {
+        let path = watcher_key(&intent.target);
+        if insert {
+            self.intents_by_path
+                .entry(path)
+                .or_default()
+                .insert(intent.id);
+        } else if let Some(ids) = self.intents_by_path.get_mut(&path) {
+            ids.remove(&intent.id);
+            if ids.is_empty() {
+                self.intents_by_path.remove(&path);
+            }
+        }
+        if let Action::Publish(action) = &intent.action
+            && let Some((path, _)) = &action.retire
+        {
+            index(&mut self.retiring_paths, path.clone(), intent.id, insert);
+        }
+        let note = match &intent.action {
+            Action::Publish(action) => &action.desired.note,
+            Action::Withdraw { note, .. } => note,
+        };
+        index(&mut self.intents_by_note, note.clone(), intent.id, insert);
+        if matches!(&intent.action, Action::Publish(action) if action.purpose == PublishPurpose::ConflictCopy)
+        {
+            if insert || self.intents_for_note(note).any(|other| matches!(
+                &other.action, Action::Publish(action) if action.purpose == PublishPurpose::ConflictCopy
+            )) {
+                self.copy_notes.insert(note.clone());
+            } else {
+                self.copy_notes.remove(note);
+            }
+        }
+        for (stamp, _) in intent.witnesses() {
+            index(
+                &mut self.intents_by_identity,
+                file_identity(&stamp.identity),
+                intent.id,
+                insert,
+            );
+        }
     }
 
-    pub fn conflicts(&self) -> io::Result<Vec<DiskConflict>> {
-        read_records(&self.dir, "conflict", MAX_ENTRY_BYTES)
-            .map(|entries| entries.into_iter().map(|(_, conflict)| conflict).collect())
+    pub fn intents(&self) -> impl Iterator<Item = &Intent> {
+        self.intents.values()
     }
 
-    pub fn record_conflict_copy(&self, path: &Path, desired: &DesiredFile) -> io::Result<()> {
+    pub fn intent(&self, id: ContentDigest) -> Option<&Intent> {
+        self.intents.get(&id)
+    }
+
+    pub fn intents_at<'a>(&'a self, path: &'a Path) -> impl Iterator<Item = &'a Intent> {
+        self.intents_by_path
+            .get(&watcher_key(path))
+            .into_iter()
+            .flatten()
+            .map(|id| &self.intents[id])
+            .filter(move |intent| intent.target == path)
+    }
+
+    pub fn intents_under(&self, paths: &std::collections::HashSet<PathBuf>) -> Vec<&Intent> {
+        let ids: BTreeSet<_> = paths
+            .iter()
+            .flat_map(|path| {
+                let key = watcher_key(path);
+                self.intents_by_path
+                    .range(key.clone()..)
+                    .take_while(move |(target, _)| target.starts_with(&key))
+                    .flat_map(|(_, ids)| ids)
+            })
+            .collect();
+        ids.into_iter().map(|id| &self.intents[id]).collect()
+    }
+
+    pub fn blocks_input(&self, path: &Path) -> bool {
+        self.intents_at(path).next().is_some() || self.retiring_paths.contains_key(path)
+    }
+
+    pub fn intents_for_note(&self, note: &NoteId) -> impl Iterator<Item = &Intent> {
+        self.intents_by_note
+            .get(note)
+            .into_iter()
+            .flatten()
+            .map(|id| &self.intents[id])
+    }
+
+    pub fn pending_copy_notes(&self) -> &BTreeSet<NoteId> {
+        &self.copy_notes
+    }
+
+    pub fn intents_with_identity(&self, identity: ContentDigest) -> impl Iterator<Item = &Intent> {
+        self.intents_by_identity
+            .get(&identity)
+            .into_iter()
+            .flatten()
+            .map(|id| &self.intents[id])
+    }
+
+    pub fn intent_owners(&self, identity: FileIdentity) -> impl Iterator<Item = Option<&NoteId>> {
+        self.intents_with_identity(file_identity(&identity))
+            .flat_map(Intent::witnesses)
+            .filter(move |(stamp, _)| stamp.identity == identity)
+            .map(|(_, owner)| owner)
+    }
+
+    pub fn independent_withdrawals(&self) -> Vec<Intent> {
+        self.intents()
+            .filter(|intent| self.is_independent_withdrawal(intent))
+            .cloned()
+            .collect()
+    }
+
+    pub fn is_independent_withdrawal(&self, intent: &Intent) -> bool {
+        matches!(intent.action, Action::Withdraw { .. })
+            && !self.retiring_paths.contains_key(&intent.target)
+    }
+
+    pub fn set_conflict(&mut self, issue: DiskConflict) -> io::Result<()> {
+        if self.conflicts.get(issue.key()) != Some(&issue) {
+            self.write(&entry_name(issue.key(), "conflict"), &issue)?;
+            self.conflicts.insert(issue.key().to_owned(), issue);
+        }
+        Ok(())
+    }
+
+    pub fn clear_conflict(&mut self, path: &str) -> io::Result<bool> {
+        if !self.conflicts.contains_key(path) {
+            return Ok(false);
+        }
+        self.remove(&entry_name(path, "conflict"))?;
+        self.conflicts.remove(path);
+        Ok(true)
+    }
+
+    pub fn conflicts(&self) -> &BTreeMap<String, DiskConflict> {
+        &self.conflicts
+    }
+
+    pub fn conflicts_under(&self, directory: &Path) -> impl Iterator<Item = &DiskConflict> {
+        let prefix = if directory.as_os_str().is_empty() {
+            String::new()
+        } else {
+            format!("{}/", directory.to_string_lossy())
+        };
+        self.conflicts
+            .range(prefix.clone()..)
+            .take_while(move |(key, _)| key.starts_with(&prefix))
+            .map(|(_, issue)| issue)
+    }
+
+    pub fn has_conflict_under(&self, directory: &Path) -> bool {
+        self.conflicts_under(directory).next().is_some()
+    }
+
+    pub fn record_conflict_copy(&mut self, path: &Path, desired: &DesiredFile) -> io::Result<()> {
         self.write(
             &entry_name(path.to_string_lossy().as_ref(), "copy"),
-            desired,
-        )
+            &(path, desired),
+        )?;
+        let key = watcher_key(path);
+        if let Some((prior, _)) = self.copies.get(&key)
+            && prior != path
+        {
+            self.remove(&entry_name(prior.to_string_lossy().as_ref(), "copy"))?;
+        }
+        self.copies.insert(key, (path.to_owned(), desired.clone()));
+        Ok(())
     }
 
-    pub fn has_conflict_copy(&self, path: &Path, desired: &DesiredFile) -> io::Result<bool> {
-        let name = entry_name(path.to_string_lossy().as_ref(), "copy");
-        match read_record(&self.dir, &name, MAX_ENTRY_BYTES) {
-            Ok(record) => Ok(desired == &record),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-            Err(error) => Err(error),
+    pub fn is_conflict_copy(&self, path: &Path) -> bool {
+        self.copies.contains_key(&watcher_key(path))
+    }
+
+    pub fn has_conflict_copy(&self, path: &Path, desired: &DesiredFile) -> bool {
+        self.copies
+            .get(&watcher_key(path))
+            .is_some_and(|(_, stored)| stored == desired)
+    }
+
+    pub fn clear_conflict_copy(&mut self, path: &Path) -> io::Result<()> {
+        let key = watcher_key(path);
+        if let Some((prior, _)) = self.copies.get(&key) {
+            self.remove(&entry_name(prior.to_string_lossy().as_ref(), "copy"))?;
+            self.copies.remove(&key);
         }
+        Ok(())
+    }
+
+    pub fn copy_paths(&self) -> impl Iterator<Item = &Path> {
+        self.copies.values().map(|(path, _)| path.as_path())
+    }
+
+    pub fn copies_under(&self, prefix: &Path) -> impl Iterator<Item = &Path> {
+        let prefix = watcher_key(prefix);
+        self.copies
+            .range(prefix.clone()..)
+            .take_while(move |(key, _)| key.starts_with(&prefix))
+            .map(|(_, (path, _))| path.as_path())
     }
 
     pub fn remember_conversion(&self, note: &NoteId, name: &ConversionName) -> io::Result<()> {
@@ -304,31 +572,81 @@ impl Journal {
         self.remove(&entry_name(note.as_str(), "conversion-name"))
     }
 
-    pub fn pending_moves(&self) -> io::Result<Vec<PendingMove>> {
-        read_records::<PendingMove>(&self.dir, "move", MAX_ENTRY_BYTES)?
-            .into_iter()
-            .map(|(name, record)| {
-                if name != entry_name(record.note.as_str(), "move") {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "vault move name mismatch",
-                    ));
-                }
-                Ok(record)
-            })
-            .collect()
+    pub fn moves_at(
+        &self,
+        paths: &std::collections::HashSet<PathBuf>,
+    ) -> impl Iterator<Item = &PendingMove> {
+        let notes: BTreeSet<_> = paths
+            .iter()
+            .flat_map(|path| self.moves_by_path.get(path).into_iter().flatten())
+            .collect();
+        notes.into_iter().map(|note| &self.pending_moves[note])
     }
 
-    pub fn save_move(&self, record: &PendingMove) -> io::Result<()> {
-        self.write(&entry_name(record.note.as_str(), "move"), record)
+    fn index_move(&mut self, record: &PendingMove, insert: bool) {
+        for path in [&record.source, &record.target] {
+            index(
+                &mut self.moves_by_path,
+                path.clone(),
+                record.note.clone(),
+                insert,
+            );
+        }
     }
 
-    pub fn clear_move(&self, note: &NoteId) -> io::Result<()> {
-        self.remove(&entry_name(note.as_str(), "move"))
+    pub fn save_move(&mut self, record: &PendingMove) -> io::Result<()> {
+        if self.pending_moves.get(&record.note) != Some(record) {
+            self.write(&entry_name(record.note.as_str(), "move"), record)?;
+            if let Some(old) = self.pending_moves.remove(&record.note) {
+                self.index_move(&old, false);
+            }
+            self.index_move(record, true);
+            self.pending_moves
+                .insert(record.note.clone(), record.clone());
+        }
+        Ok(())
     }
 
-    pub fn save_mint(&self, prepared: &PendingMint) -> io::Result<()> {
-        self.write(&entry_name(prepared.key.as_str(), "mint"), prepared)
+    pub fn clear_move(&mut self, note: &NoteId) -> io::Result<()> {
+        self.remove(&entry_name(note.as_str(), "move"))?;
+        if let Some(old) = self.pending_moves.remove(note) {
+            self.index_move(&old, false);
+        }
+        Ok(())
+    }
+
+    pub fn save_mint(&self, prepared: &PendingMint, carrier: &str) -> io::Result<()> {
+        if carrier.len() > crate::publication::MAX_NOTE_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "conversion carrier exceeds byte limit",
+            ));
+        }
+        let key = prepared.key.as_str();
+        write_bytes(
+            &self.dir,
+            &entry_name(key, "mint-carrier"),
+            carrier.as_bytes(),
+        )?;
+        self.write(&entry_name(key, "mint"), prepared)
+    }
+
+    pub fn mint_carrier(&self, key: &CommandKey) -> io::Result<String> {
+        let mut settings = OpenOptions::new();
+        settings.read(true).follow(FollowSymlinks::No);
+        let file = self
+            .dir
+            .open_with(entry_name(key.as_str(), "mint-carrier"), &settings)?;
+        let maximum = crate::publication::MAX_NOTE_BYTES as u64;
+        let mut carrier = String::new();
+        file.take(maximum + 1).read_to_string(&mut carrier)?;
+        if carrier.len() as u64 > maximum {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "conversion carrier exceeds byte limit",
+            ));
+        }
+        Ok(carrier)
     }
 
     pub fn mint(&self, key: &CommandKey) -> io::Result<Option<PendingMint>> {
@@ -361,48 +679,122 @@ impl Journal {
     }
 
     pub fn clear_mint(&self, key: &CommandKey) -> io::Result<()> {
-        self.remove(&entry_name(key.as_str(), "mint"))
-    }
-
-    pub fn folder_attempt(&self, locator: ContentDigest) -> io::Result<ContentDigest> {
-        let name = format!("{}.folder", locator.to_hex());
-        match read_record(&self.dir, &name, MAX_ENTRY_BYTES) {
-            Ok(attempt) => Ok(attempt),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                let attempt = random_digest()?;
-                self.write(&name, &attempt)?;
-                Ok(attempt)
-            }
-            Err(error) => Err(error),
+        // A crash between removals may leave ciphertext without a record.
+        // Removal of the replay record must be durable before its carrier goes.
+        match self.dir.remove_file(entry_name(key.as_str(), "mint")) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
         }
+        sync_dir(&self.dir)?;
+        self.remove(&entry_name(key.as_str(), "mint-carrier"))
     }
 
-    pub fn clear_folder_attempt(&self, locator: ContentDigest) -> io::Result<()> {
-        self.remove(&format!("{}.folder", locator.to_hex()))
+    pub fn set_capture(&mut self, capture: ArchivedCapture) -> io::Result<()> {
+        if self.captures.get(&capture.operation) == Some(&capture) {
+            return Ok(());
+        }
+        self.write(&format!("{}.capture", capture.operation.to_hex()), &capture)?;
+        if let Some(old) = self.captures.remove(&capture.operation) {
+            self.index_capture(&old, false);
+        }
+        self.index_capture(&capture, true);
+        self.captures.insert(capture.operation, capture);
+        Ok(())
     }
 
-    pub fn archive_capture(&self, capture: &ArchivedCapture) -> io::Result<()> {
-        self.write(&format!("{}.capture", capture.operation.to_hex()), capture)
+    fn index_capture(&mut self, capture: &ArchivedCapture, insert: bool) {
+        let note = match &capture.owner {
+            CaptureOwner::Note(note) | CaptureOwner::Conversion(note) => note,
+        };
+        index(
+            &mut self.captures_by_note,
+            note.clone(),
+            capture.operation,
+            insert,
+        );
+        index(
+            &mut self.captures_by_identity,
+            file_identity(&capture.expected.identity),
+            capture.operation,
+            insert,
+        );
+        index(
+            &mut self.captures_by_path,
+            capture.target.clone(),
+            capture.operation,
+            insert,
+        );
     }
 
-    pub fn clear_capture(&self, operation: ContentDigest) -> io::Result<()> {
-        self.remove(&format!("{}.capture", operation.to_hex()))
+    pub fn clear_capture(&mut self, operation: ContentDigest) -> io::Result<()> {
+        self.remove(&format!("{}.capture", operation.to_hex()))?;
+        if let Some(old) = self.captures.remove(&operation) {
+            self.index_capture(&old, false);
+        }
+        Ok(())
     }
 
-    pub fn captures(&self) -> io::Result<Vec<ArchivedCapture>> {
-        read_records::<ArchivedCapture>(&self.dir, "capture", MAX_ENTRY_BYTES)?
+    pub fn captures(&self) -> &HashMap<ContentDigest, ArchivedCapture> {
+        &self.captures
+    }
+
+    pub fn captures_for_note(&self, note: &NoteId) -> impl Iterator<Item = &ArchivedCapture> {
+        self.captures_by_note
+            .get(note)
             .into_iter()
-            .map(|(name, capture)| {
-                if name == format!("{}.capture", capture.operation.to_hex()) {
-                    Ok(capture)
-                } else {
-                    Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "vault capture name mismatch",
-                    ))
-                }
-            })
-            .collect()
+            .flatten()
+            .map(|id| &self.captures[id])
+    }
+
+    pub fn has_capture_identity(&self, identity: FileIdentity) -> bool {
+        self.captures_by_identity
+            .contains_key(&file_identity(&identity))
+    }
+
+    pub fn captures_at(&self, path: &Path) -> impl Iterator<Item = &ArchivedCapture> {
+        self.captures_by_path
+            .get(path)
+            .into_iter()
+            .flatten()
+            .map(|id| &self.captures[id])
+    }
+
+    pub fn captures_with_identity(
+        &self,
+        identity: ContentDigest,
+    ) -> impl Iterator<Item = &ArchivedCapture> {
+        self.captures_by_identity
+            .get(&identity)
+            .into_iter()
+            .flatten()
+            .map(|id| &self.captures[id])
+    }
+
+    pub fn mark_disposing(&mut self, operation: ContentDigest) -> io::Result<()> {
+        if let Some(intent) = self.intent(operation).filter(|intent| !intent.disposing) {
+            let mut intent = intent.clone();
+            intent.disposing = true;
+            self.save_intent(&intent)?;
+        } else if let Some(capture) = self
+            .captures
+            .get(&operation)
+            .filter(|capture| !capture.disposing)
+        {
+            let mut capture = capture.clone();
+            capture.disposing = true;
+            self.set_capture(capture)?;
+        }
+        Ok(())
+    }
+
+    pub fn is_disposing(&self, operation: ContentDigest) -> bool {
+        self.intent(operation)
+            .is_some_and(|intent| intent.disposing)
+            || self
+                .captures
+                .get(&operation)
+                .is_some_and(|capture| capture.disposing)
     }
 
     fn remove(&self, name: &str) -> io::Result<()> {
@@ -428,6 +820,22 @@ impl Journal {
     }
 }
 
+fn index<K: Eq + std::hash::Hash, I: Ord>(
+    index: &mut HashMap<K, BTreeSet<I>>,
+    key: K,
+    id: I,
+    insert: bool,
+) {
+    if insert {
+        index.entry(key).or_default().insert(id);
+    } else if let Some(ids) = index.get_mut(&key) {
+        ids.remove(&id);
+        if ids.is_empty() {
+            index.remove(&key);
+        }
+    }
+}
+
 pub(crate) fn write_record(
     dir: &Dir,
     name: &str,
@@ -442,6 +850,10 @@ pub(crate) fn write_record(
             "vault journal entry exceeds its read limit",
         ));
     }
+    write_bytes(dir, name, &bytes)
+}
+
+fn write_bytes(dir: &Dir, name: &str, bytes: &[u8]) -> io::Result<()> {
     let temporary = format!(".{}.tmp", random_digest()?.to_hex());
     let mut settings = OpenOptions::new();
     settings
@@ -450,7 +862,7 @@ pub(crate) fn write_record(
         .follow(FollowSymlinks::No);
     let mut file = dir.open_with(&temporary, &settings)?;
     let result = (|| {
-        file.write_all(&bytes)?;
+        file.write_all(bytes)?;
         file.flush()?;
         file.sync_all()?;
         drop(file);

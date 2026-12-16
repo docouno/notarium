@@ -14,9 +14,12 @@ use notarium_core::ids::ContentDigest;
 use notarium_syntax::unicode::{PortableFilename, lookup_key};
 use serde::{Deserialize, Serialize};
 
+#[forbid(unsafe_code)]
 mod recovery;
+#[forbid(unsafe_code)]
 mod roots;
 #[cfg(test)]
+#[forbid(unsafe_code)]
 mod tests;
 #[cfg(unix)]
 mod unix;
@@ -29,6 +32,11 @@ use unix as platform;
 use windows as platform;
 
 pub use recovery::CaptureCleanup;
+pub(crate) fn open_private_state_dir(parent: &Dir, name: &OsStr) -> io::Result<Dir> {
+    let dir = roots::open_or_create_private_dir(parent, name)?;
+    platform::verify_private_dir(&dir)?;
+    Ok(dir)
+}
 pub use roots::{ValidatedRoots, platform_data_root};
 
 #[cfg(all(test, windows))]
@@ -36,8 +44,6 @@ pub(crate) fn create_owner_only_test_vault(parent: &Path, name: &OsStr) -> io::R
     let parent = Dir::open_ambient_dir(parent, cap_std::ambient_authority())?;
     platform::create_private_dir(&parent, name)
 }
-
-pub type FsError = io::Error;
 
 #[derive(Debug, thiserror::Error)]
 #[error("Git is updating the vault")]
@@ -47,18 +53,24 @@ pub(crate) struct GitBusy;
 /// Callers validate the private root and its journal separately.
 pub(crate) fn path_error(error: &io::Error) -> bool {
     #[cfg(windows)]
-    if error.raw_os_error() == Some(windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION as i32)
-    {
+    if error.raw_os_error().is_some_and(|code| {
+        use windows_sys::Win32::Foundation::{ERROR_FILENAME_EXCED_RANGE, ERROR_SHARING_VIOLATION};
+        matches!(
+            code as u32,
+            ERROR_SHARING_VIOLATION | ERROR_FILENAME_EXCED_RANGE
+        )
+    }) {
         return true;
     }
     #[cfg(unix)]
-    if error.raw_os_error() == Some(libc::ELOOP) {
+    if matches!(error.raw_os_error(), Some(libc::ELOOP | libc::ENAMETOOLONG)) {
         return true;
     }
     matches!(
         error.kind(),
         io::ErrorKind::InvalidData
             | io::ErrorKind::InvalidInput
+            | io::ErrorKind::InvalidFilename
             | io::ErrorKind::PermissionDenied
             | io::ErrorKind::AlreadyExists
             | io::ErrorKind::NotADirectory
@@ -153,7 +165,101 @@ pub struct VaultDir {
     recovery: recovery::RecoveryRoot,
 }
 
+// Integration tests manufacture interrupted namespace operations.
+macro_rules! slot_methods {
+    ($visibility:vis) => {
+        $visibility fn operation_slot(target: &Path, operation_id: &str) -> io::Result<PathBuf> {
+            split_target(target)?;
+            if !(16..=64).contains(&operation_id.len())
+                || !operation_id
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            {
+                return Err(invalid("invalid filesystem operation id"));
+            }
+            Ok(target.with_file_name(format!("{STAGE_PREFIX}{operation_id}")))
+        }
+
+        $visibility fn displaced_slot(slot: &Path) -> io::Result<PathBuf> {
+            let (_, name) = split_target(slot)?;
+            let id = name
+                .to_str()
+                .and_then(|s| s.strip_prefix(STAGE_PREFIX))
+                .ok_or_else(|| invalid("invalid staging slot"))?;
+            Self::operation_slot(slot, id)?;
+            Ok(slot.with_file_name(format!("{DISPLACED_PREFIX}{id}")))
+        }
+
+        /// Writes an exclusive sibling. The caller records the intent before calling
+        /// this method and retains it until publication and cleanup are acknowledged.
+        $visibility fn stage(&self, target: &Path, slot: &Path, bytes: &[u8]) -> io::Result<FileStamp> {
+            let (parent, _, stage_name) = self.publication_names(target, slot)?;
+            let mut options = OpenOptions::new();
+            options
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .follow(FollowSymlinks::No);
+            platform::set_stage_options(&mut options);
+            let mut file = parent.open_with(stage_name, &options)?;
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            let stamp = stamp_from_file(&file, bytes)?;
+            drop(file);
+            #[cfg(windows)]
+            let stamp = {
+                // NTFS can defer the visible last-write time until the writer closes.
+                let current = observe(&parent, stage_name, bytes.len())?
+                    .ok_or_else(|| conflict("the staged file disappeared"))?
+                    .stamp;
+                if current.identity != stamp.identity || current.digest != stamp.digest {
+                    return Err(conflict("the staged file changed"));
+                }
+                current
+            };
+            sync_dir(&parent)?;
+            Ok(stamp)
+        }
+
+        $visibility fn publish(
+            &self,
+            target: &Path,
+            slot: &Path,
+            expected: Option<&FileStamp>,
+            staged: &FileStamp,
+            mode: PublishMode<'_>,
+        ) -> io::Result<Publication> {
+            self.publish_after_check(target, slot, expected, staged, mode, || {})
+        }
+
+        $visibility fn withdraw(
+            &self,
+            target: &Path,
+            slot: &Path,
+            expected: &FileStamp,
+        ) -> io::Result<Withdrawal> {
+            self.withdraw_after_check(target, slot, expected, || {})
+        }
+
+        $visibility fn recovered_capture(&self, slot: &Path) -> io::Result<Option<PathBuf>> {
+            self.find_recovered_capture(slot)
+        }
+
+        /// Verify the exact selected volume can perform an atomic conversion before
+        /// admitting a local Mint-and-Purge. Probe files contain only marker bytes.
+        $visibility fn probe_conversion(&self, target: &Path) -> io::Result<()> {
+            let parent = self.conversion_parent(target)?;
+            self.recovery.probe(&parent)
+        }
+    };
+}
+
 impl VaultDir {
+    #[cfg(feature = "test-support")]
+    slot_methods!(pub);
+    #[cfg(not(feature = "test-support"))]
+    slot_methods!(pub(crate));
+
     // A pin or a storage read may have yielded since the worker checked the
     // index. Recheck at the namespace operation for notes and reserved files.
     pub(crate) fn check_git(&self) -> io::Result<()> {
@@ -184,22 +290,12 @@ impl VaultDir {
         self.identity
     }
 
-    /// Checks that the event source still names the held directory. A replaced
-    /// root requires explicit reattachment instead of watching a different tree.
-    pub fn verify_current(&self) -> io::Result<()> {
-        let current = roots::walk_absolute(&self.path)?;
-        if !current.missing.is_empty() || current.identity != self.identity {
-            return Err(conflict("vault directory was replaced"));
-        }
-        Ok(())
-    }
-
     pub fn open_dir(&self, path: &Path) -> io::Result<Dir> {
         self.open_or_create_dir(path, false, None)
     }
 
     /// Makes observed namespace state durable before replay acknowledges it.
-    pub fn sync_parent(&self, path: &Path) -> io::Result<()> {
+    pub(crate) fn sync_parent(&self, path: &Path) -> io::Result<()> {
         let (parent, _) = self.parent(path)?;
         sync_dir(&parent)
     }
@@ -267,7 +363,7 @@ impl VaultDir {
         Ok(Some(source))
     }
 
-    pub fn list(&self, path: &Path) -> io::Result<Vec<VaultEntry>> {
+    pub(crate) fn list(&self, path: &Path) -> io::Result<Vec<VaultEntry>> {
         self.list_with_metadata(path, |dir, name| dir.symlink_metadata(name))
     }
 
@@ -319,7 +415,7 @@ impl VaultDir {
 
     /// Checks the exact spelling of each component. A case or normalization
     /// alias can resolve to an object whose former spelling is now absent.
-    pub fn entry_kind_exact(&self, path: &Path) -> io::Result<Option<EntryKind>> {
+    pub(crate) fn entry_kind_exact(&self, path: &Path) -> io::Result<Option<EntryKind>> {
         let (parent, leaf) = split_target(path)?;
         let Some(dir) = self.open_dir_exact(parent)? else {
             return Ok(None);
@@ -383,68 +479,78 @@ impl VaultDir {
         observe(&parent, name, max_bytes)
     }
 
-    pub fn operation_slot(target: &Path, operation_id: &str) -> io::Result<PathBuf> {
-        split_target(target)?;
-        if !(16..=64).contains(&operation_id.len())
-            || !operation_id
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        {
-            return Err(invalid("invalid filesystem operation id"));
-        }
-        Ok(target.with_file_name(format!("{STAGE_PREFIX}{operation_id}")))
-    }
-
-    pub fn displaced_slot(slot: &Path) -> io::Result<PathBuf> {
-        let (_, name) = split_target(slot)?;
-        let id = name
-            .to_str()
-            .and_then(|s| s.strip_prefix(STAGE_PREFIX))
-            .ok_or_else(|| invalid("invalid staging slot"))?;
-        Self::operation_slot(slot, id)?;
-        Ok(slot.with_file_name(format!("{DISPLACED_PREFIX}{id}")))
-    }
-
-    /// Writes an exclusive sibling. The caller records the intent before calling
-    /// this method and retains it until publication and cleanup are acknowledged.
-    pub fn stage(&self, target: &Path, slot: &Path, bytes: &[u8]) -> io::Result<FileStamp> {
-        let (parent, _, stage_name) = self.publication_names(target, slot)?;
-        let mut options = OpenOptions::new();
-        options
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .follow(FollowSymlinks::No);
-        platform::set_stage_options(&mut options);
-        let mut file = parent.open_with(stage_name, &options)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        let stamp = stamp_from_file(&file, bytes)?;
-        drop(file);
-        #[cfg(windows)]
-        let stamp = {
-            // NTFS can defer the visible last-write time until the writer closes.
-            let current = observe(&parent, stage_name, bytes.len())?
-                .ok_or_else(|| conflict("the staged file disappeared"))?
-                .stamp;
-            if current.identity != stamp.identity || current.digest != stamp.digest {
-                return Err(conflict("the staged file changed"));
-            }
-            current
+    pub(crate) fn read_durable_stage(
+        &self,
+        slot: &Path,
+        max_bytes: usize,
+    ) -> io::Result<Option<ObservedFile>> {
+        let Some((parent, name)) = present(self.parent(slot))? else {
+            return Ok(None);
         };
-        sync_dir(&parent)?;
-        Ok(stamp)
+        validate_slot_name(name)?;
+        let observed = observe_checked(&parent, name, max_bytes, true, true)?;
+        if observed.is_some() {
+            sync_dir(&parent)?;
+        }
+        Ok(observed)
     }
 
-    pub fn publish(
+    pub(crate) fn validate_publication_path(&self, path: &Path) -> io::Result<()> {
+        validate_relative_path(path)?;
+        #[cfg(target_os = "linux")]
+        {
+            let placeholder = "0".repeat(64);
+            let slot = Self::operation_slot(path, &placeholder)?;
+            let displaced = Self::displaced_slot(&slot)?;
+            let length = |path: &Path| self.path.join(path).as_os_str().as_encoded_bytes().len();
+            if length(path).max(length(&displaced)) >= libc::PATH_MAX as usize {
+                return Err(io::Error::from_raw_os_error(libc::ENAMETOOLONG));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn conversion_parent(&self, target: &Path) -> io::Result<Dir> {
+        self.validate_publication_path(target)?;
+        let (parent, _) = self.parent(target)?;
+        platform::check_conversion_parent(&parent)?;
+        Ok(parent)
+    }
+
+    pub(crate) fn matches_stamp(&self, path: &Path, stamp: Option<&FileStamp>) -> io::Result<bool> {
+        let Some(stamp) = stamp else {
+            return Ok(self.entry_kind(path)?.is_none());
+        };
+        let Some((parent, name)) = present(self.parent(path))? else {
+            return Ok(false);
+        };
+        matches_stamp(&parent, name, stamp)
+    }
+
+    pub(crate) fn matches_retiring_alias(
         &self,
         target: &Path,
-        slot: &Path,
-        expected: Option<&FileStamp>,
-        staged: &FileStamp,
         mode: PublishMode<'_>,
-    ) -> io::Result<Publication> {
-        self.publish_after_check(target, slot, expected, staged, mode, || {})
+    ) -> io::Result<bool> {
+        let PublishMode::Retiring(_, expected) = mode else {
+            return Ok(false);
+        };
+        if self.spelling_source(target, mode)?.is_none() || self.entry_kind_exact(target)?.is_some()
+        {
+            return Ok(false);
+        }
+        let (parent, name) = match self.parent(target) {
+            Ok(parent) => parent,
+            Err(error) if path_error(&error) => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        let max = usize::try_from(expected.size)
+            .map_err(|_| invalid("file size exceeds platform limit"))?;
+        match observe_checked(&parent, name, max, false, false) {
+            Ok(file) => Ok(file.is_some_and(|file| same_file_content(&file.stamp, expected))),
+            Err(error) if path_error(&error) => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
     fn publish_after_check(
@@ -524,24 +630,8 @@ impl VaultDir {
         })
     }
 
-    /// Verify the exact selected volume can perform an atomic conversion before
-    /// admitting a local Mint-and-Purge. Probe files contain only marker bytes.
-    pub fn probe_conversion(&self, target: &Path) -> io::Result<()> {
-        let (parent, _) = self.parent(target)?;
-        self.recovery.probe(&parent)
-    }
-
     /// Capture the actual directory entry before verification. Replaced or
     /// modified captures survive in the slot so reconciliation can preserve them.
-    pub fn withdraw(
-        &self,
-        target: &Path,
-        slot: &Path,
-        expected: &FileStamp,
-    ) -> io::Result<Withdrawal> {
-        self.withdraw_after_check(target, slot, expected, || {})
-    }
-
     fn withdraw_after_check(
         &self,
         target: &Path,
@@ -659,14 +749,14 @@ enum CapturedAt {
     Conflict,
 }
 
-pub fn is_internal_name(name: &OsStr) -> bool {
+pub(crate) fn is_internal_name(name: &OsStr) -> bool {
     name.to_str().is_some_and(|s| {
         let key = lookup_key(s);
         key.starts_with(STAGE_PREFIX) || key.starts_with(DISPLACED_PREFIX)
     })
 }
 
-pub fn sync_dir(dir: &Dir) -> io::Result<()> {
+pub(crate) fn sync_dir(dir: &Dir) -> io::Result<()> {
     platform::sync_dir(dir)
 }
 
@@ -695,6 +785,12 @@ pub(crate) fn validate_relative_path(path: &Path) -> io::Result<()> {
     let raw = path
         .to_str()
         .ok_or_else(|| invalid("vault filenames must be UTF-8"))?;
+    if raw.len() > 32_760 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidFilename,
+            "vault path exceeds its byte limit",
+        ));
+    }
     if raw.is_empty() {
         return Ok(());
     }
@@ -799,18 +895,43 @@ fn check_file_before_open(metadata: &Metadata) -> io::Result<()> {
 }
 
 fn observe(parent: &Dir, name: &OsStr, max_bytes: usize) -> io::Result<Option<ObservedFile>> {
-    let Some(before) = present(parent.symlink_metadata(name))? else {
+    observe_checked(parent, name, max_bytes, true, false)
+}
+
+fn observe_checked(
+    parent: &Dir,
+    name: &OsStr,
+    max_bytes: usize,
+    exact: bool,
+    flush: bool,
+) -> io::Result<Option<ObservedFile>> {
+    #[cfg(target_os = "linux")]
+    let file = platform::open_observed_file(parent, name)?;
+    #[cfg(not(target_os = "linux"))]
+    let file = {
+        let Some(before) = present(parent.symlink_metadata(name))? else {
+            return Ok(None);
+        };
+        check_file_before_open(&before)?;
+        let mut options = OpenOptions::new();
+        options.read(true).nonblock(true).follow(FollowSymlinks::No);
+        #[cfg(windows)]
+        options.write(flush);
+        platform::set_read_options(&mut options);
+        let file = parent.open_with(name, &options)?;
+        platform::require_file_mount(parent, &file)?;
+        Some(file)
+    };
+    let Some(mut file) = file else {
         return Ok(None);
     };
-    check_file_before_open(&before)?;
-    let mut options = OpenOptions::new();
-    options.read(true).nonblock(true).follow(FollowSymlinks::No);
-    platform::set_read_options(&mut options);
-    let Some(mut file) = present(parent.open_with(name, &options))? else {
-        return Err(conflict("vault file disappeared while reading"));
-    };
-    platform::require_file_mount(parent, &file)?;
-    platform::verify_name(&file, name)?;
+    if exact {
+        platform::verify_name(&file, name)?;
+    }
+    if flush {
+        checked_file_metadata(&file)?;
+        file.sync_all()?;
+    }
     let observed = observe_open(&mut file, max_bytes)?;
     if !platform::still_names(parent, name, &file)? {
         return Err(conflict("vault file changed while reading"));

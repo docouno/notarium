@@ -272,7 +272,8 @@ checks the pin on startup. If a room blocks a disk edit, move or deletion
 before commit, the worker retries that path after release while other notes
 continue syncing. For a file without an identity header, a
 sequence of paired rename events must lead back to the same file identity
-and the current database binding. The private journal retains verified pairs
+and the current database binding. The canonical writer resolves or creates each folder under that binding in one command. The vault reuses resolved folders during the current pass.
+The private journal retains verified pairs
 across restarts while a room, a collision or a writer retry delays the move.
 When a folder's spelling changes on Linux, each confirmed file moves
 individually. The previous directory and unrelated files stay in place.
@@ -304,9 +305,9 @@ worker's inventory counter. The chosen Markdown vault and private data root
 remain separate. A displaced file with uncertain ownership or stability stays
 available for recovery without holding the live path open. On Linux and macOS,
 the adapter parks it in private recovery when the roots support an atomic
-same-volume move. Existing-file replacement on Windows requires a volume that
-passes the transaction probe. A matching Windows capture can be retired on the
-source volume through a verified handle that excludes writers. When an earlier
+same-volume move. Windows private directory creation, existing-file replacement
+and conversion fail closed with `Unsupported` until native Windows support is
+implemented. When an earlier
 shared capture can no longer be found at its exact path, the vault retains its
 recovery record and reports the capture without a confirmed location. On macOS,
 an atomic exchange publishes the replacement while the private archive
@@ -316,6 +317,9 @@ vault status. Conversions return
 file disappears during recovery. The archive writes no plaintext copy.
 `Complete` requires safe retirement of the displaced inode.
 The journal preserves a request with an unknown commit outcome for replay.
+The replay carrier is stored alongside its record in the private data root.
+Portable paths are limited to 32,760 UTF-8 bytes and the local filesystem
+limit also applies. Journal records are bounded to 96 KiB.
 A definitive rejection ends the request, even if a conflicting name later
 becomes available.
 
