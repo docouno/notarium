@@ -430,7 +430,14 @@ impl VaultDir {
         let kind = entry_kind(&metadata);
         // Never follow a special entry in order to infer its physical name.
         if kind == EntryKind::Special {
-            return Ok(Some(kind));
+            let mut exact = false;
+            for entry in dir.entries()? {
+                if entry?.file_name() == leaf {
+                    exact = true;
+                    break;
+                }
+            }
+            return Ok(exact.then_some(kind));
         }
         #[cfg(target_os = "macos")]
         if kind == EntryKind::File {

@@ -247,12 +247,10 @@ impl Worker<'_> {
         &mut self,
         committed: &Committed<MintAndPurgeResult>,
     ) -> ConversionPublication {
-        // Replaying a receipt can retire a handoff without advancing the feed.
-        self.handoffs.through = None;
         if self.git_busy() {
             return ConversionPublication::Pending;
         }
-        let result = async {
+        let result: Result<ConversionPublication, VaultError> = async {
             let successor = &committed.value.new_note.note;
             let old = &committed.value.old_note;
             self.recover_captures(Some((old, successor)))?;
@@ -260,9 +258,20 @@ impl Worker<'_> {
                 .store
                 .vault_handoff_for(&self.config.context, &self.binding, old)
                 .await?
+                .filter(|handoff| {
+                    handoff
+                        .new_note
+                        .as_ref()
+                        .is_some_and(|next| &next.note == successor)
+                })
             {
                 let path = Path::new(&handoff.observation.path.relative);
-                return self.apply_conversion(&handoff, path, successor).await;
+                let publication = self.apply_conversion(&handoff, path, successor).await?;
+                if publication != ConversionPublication::Pending {
+                    // Replaying a receipt can retire a handoff without advancing the feed.
+                    self.handoffs.through = None;
+                }
+                return Ok(publication);
             }
             let Some(observation) = self
                 .store

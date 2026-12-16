@@ -403,6 +403,7 @@ pub fn rename_no_replace_between(
     to: &OsStr,
 ) -> io::Result<()> {
     let file = open_rename_source(source, from)?;
+    verify_name(&file, from)?;
     rename_held(target, &file, to)
 }
 

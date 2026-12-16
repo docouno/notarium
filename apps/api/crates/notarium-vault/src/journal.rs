@@ -110,19 +110,6 @@ impl CaptureOwner {
             Self::Conversion { old, .. } => old.as_ref() == Some(note),
         }
     }
-
-    pub fn promote_to_conversion(&self, old: &NoteId, successor: &NoteId) -> Self {
-        match self {
-            Self::Note(note) => Self::Conversion {
-                old: Some(note.clone()),
-                successor: successor.clone(),
-            },
-            Self::Conversion { old: origin, .. } => Self::Conversion {
-                old: origin.clone().or_else(|| Some(old.clone())),
-                successor: successor.clone(),
-            },
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -1135,6 +1135,27 @@ fn windows_replacement_and_conversion_fail_closed() {
     assert!(vault.recovered_capture(&slot).unwrap().is_none());
 }
 
+#[cfg(unix)]
+#[test]
+fn entry_kind_exact_checks_special_entry_spelling_without_following() {
+    use std::os::unix::fs::symlink;
+
+    let fixture = Fixture::new();
+    let roots = fixture.open();
+    let vault = roots.vault().unwrap();
+    symlink(
+        fixture.root.join("outside.md"),
+        fixture.vault.join("Link.md"),
+    )
+    .unwrap();
+
+    assert_eq!(
+        vault.entry_kind_exact(Path::new("Link.md")).unwrap(),
+        Some(EntryKind::Special)
+    );
+    assert_eq!(vault.entry_kind_exact(Path::new("link.md")).unwrap(), None);
+}
+
 #[cfg(windows)]
 #[test]
 fn windows_retains_a_shared_capture_when_private_creation_is_unavailable() {

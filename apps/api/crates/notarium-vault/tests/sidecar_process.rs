@@ -550,7 +550,7 @@ fn closed_startup_pipe_prevents_readiness_and_releases_the_lock() {
     );
     launch_token(&mut child.0);
     drop(child.0.stdin.take());
-    assert!(!wait_for_exit(&mut child.0).success());
+    assert_eq!(wait_for_exit(&mut child.0).code(), Some(1));
     let mut stdout = String::new();
     child
         .0

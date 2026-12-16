@@ -675,13 +675,22 @@ impl<'a> Worker<'a> {
                             issue.reason,
                             ConflictReason::ClaimedPurgedIdentity
                                 | ConflictReason::UnresolvedPublication
-                        )
+                        ) || (issue.reason == ConflictReason::ChangedWhilePublishing
+                            && (issue.preserved_path.is_some()
+                                || self
+                                    .journal
+                                    .intents_at(Path::new(&issue.path))
+                                    .next()
+                                    .is_some()))
                     })
             }
         }) || self.journal.captures().values().any(|capture| {
             ((capture.unlocated || !capture.parked) && touched(&capture.slot))
                 || (self.inventory_incomplete && touched(&capture.target))
-        })
+        }) || self
+            .journal
+            .intents()
+            .any(|intent| crate::publication::slot(intent).is_ok_and(|slot| touched(&slot)))
     }
 
     async fn sync_step(&mut self, dirty: &mut Dirty, reconcile: bool) -> Result<bool, VaultError> {
@@ -753,15 +762,7 @@ impl<'a> Worker<'a> {
         };
         self.handoffs.through = Some(head);
         let pending_purge = handoffs.iter().any(|handoff| handoff.new_note.is_none());
-        let blocked_conversion = handoffs.iter().any(|handoff| {
-            handoff.new_note.is_some()
-                && self
-                    .has_moved_note_intent(handoff, Path::new(&handoff.observation.path.relative))
-        });
-        let settled = if needs_seed
-            || restored
-            || ((pending_purge || blocked_conversion) && !self.inventory_incomplete)
-        {
+        let settled = if needs_seed || restored || (pending_purge && !self.inventory_incomplete) {
             self.report(SyncPhase::Reconciling);
             self.reconcile_all(dirty).await?
         } else {

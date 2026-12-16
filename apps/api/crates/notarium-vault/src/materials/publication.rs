@@ -818,20 +818,24 @@ impl ReservedMaterials {
             Ok(())
         };
         let slot_present = vault.entry_kind(slot)?.is_some();
-        let capture_accounted_for =
-            slot_present == expected.is_some() || (desired.is_some() && expected.is_some());
-
-        let applied = capture_accounted_for
-            && if let Some(desired) = desired {
-                vault.matches_stamp(&path, Some(desired))?
-            } else {
-                // A new spelling can occupy the lookup key after withdrawal.
-                vault.entry_kind_exact(&path)?.is_none()
-            };
+        let applied = if let Some(desired) = desired {
+            vault.matches_stamp(&path, Some(desired))?
+        } else {
+            // A new spelling can occupy the lookup key after withdrawal.
+            slot_present && vault.entry_kind_exact(&path)?.is_none()
+        };
         if applied {
             // Reestablish durability when replay observes an already applied
             // namespace change, including one whose original flush failed.
             vault.sync_parent(&path)?;
+            if expected.is_none() && slot_present {
+                self.archive_slot(
+                    vault,
+                    slot.to_path_buf(),
+                    ReservedConflictKind::DisplacedChange,
+                    None,
+                )?;
+            }
             record.pending = expected.map(|old| Pending::Cleanup {
                 slot: slot.to_path_buf(),
                 displaced: old.clone(),
@@ -1861,5 +1865,58 @@ mod tests {
         });
         let expected = [(true, BTreeSet::new()), (false, BTreeSet::from([note]))];
         assert_eq!(retries, expected);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn first_publication_with_foreign_slot_still_confirms_ownership_and_archives_slot() {
+        let (_directory, roots, binding) = fixture();
+        let vault = roots.vault().unwrap();
+        let mut state = ReservedMaterials::open(roots.private_dir(), &binding).unwrap();
+        let note = NoteId::from_bytes([19; 16]);
+        let target = Target::Ability(note.clone(), ".abilities/first-slot.md".into());
+        let path = target.path().to_owned();
+        vault.create_dir_all(path.parent().unwrap()).unwrap();
+        let slot = VaultDir::operation_slot(&path, &random_digest().unwrap().to_hex()).unwrap();
+        let stamp = vault.stage(&path, &slot, b"published skill").unwrap();
+        let mut record = state.record(&target);
+        record.pending = Some(Pending::Ready {
+            slot: slot.clone(),
+            next: Some(Published {
+                version: Version::Ability(RevisionId::from_bytes([20; 16])),
+                stamp,
+            }),
+        });
+        state.save(record).unwrap();
+
+        // Simulate crash right after rename_no_replace succeeded, followed by a
+        // foreign file appearing at the old stage slot name before recovery.
+        let abs_target = vault.path_for_watcher().join(&path);
+        let abs_slot = vault.path_for_watcher().join(&slot);
+        fs::rename(&abs_slot, &abs_target).unwrap();
+        fs::write(&abs_slot, b"foreign slot data").unwrap();
+
+        let mut reopened = ReservedMaterials::open(roots.private_dir(), &binding).unwrap();
+        reopened.recover(vault).unwrap();
+        assert!(
+            reopened
+                .conflicts()
+                .any(|issue| issue.path == slot
+                    && issue.kind == ReservedConflictKind::DisplacedChange),
+            "foreign file in stage slot must be archived as DisplacedChange"
+        );
+        assert!(
+            !reopened.conflicts().any(|issue| issue.path == path),
+            "confirmed first publication must not flag conflict on target path"
+        );
+        // Subsequent withdrawal must recognize ownership and delete the skill
+        // cleanly without reporting ExternalChange.
+        reopened.withdraw_ability(vault, &note).unwrap();
+        assert!(!abs_target.exists(), "withdrawn skill must be removed");
+        assert!(
+            !reopened.conflicts().any(|issue| issue.path == path),
+            "clean withdrawal must not report ExternalChange"
+        );
+        assert_eq!(fs::read(&abs_slot).unwrap(), b"foreign slot data");
     }
 }

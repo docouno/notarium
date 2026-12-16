@@ -799,6 +799,9 @@ impl Worker<'_> {
     }
 
     async fn abandon_intent(&mut self, intent: &mut Intent) -> Result<Abandon, VaultError> {
+        if matches!(&intent.action, Action::Publish(_)) && !self.recover_stage_if_missing(intent)? {
+            return Ok(Abandon::ConflictRecorded);
+        }
         let owner = match &intent.action {
             Action::Publish(action)
                 if action.purpose == PublishPurpose::Note && action.staged.is_some() =>
@@ -998,20 +1001,27 @@ impl Worker<'_> {
             .journal
             .intents_at(path)
             .find(|intent| {
-                intent.target == path && matches!(intent.action, Action::Withdraw { .. })
+                intent.target == path
+                    && matches!(
+                        &intent.action,
+                        Action::Withdraw { expected: prior, .. } if prior == expected
+                    )
             })
             .cloned();
         if let Some(mut intent) = existing {
-            if let Action::Withdraw {
-                expected: existing,
-                owner: current,
-            } = &mut intent.action
-                && *existing == *expected
-                && matches!(owner, CaptureOwner::Conversion { .. })
-                && *current != owner
+            if let Action::Withdraw { owner: current, .. } = &mut intent.action
+                && let CaptureOwner::Conversion { old, successor } = owner
             {
-                *current = owner;
-                self.journal.save_intent(&intent)?;
+                let preserved_old = match (&*current, old) {
+                    (_, Some(note)) => Some(note),
+                    (CaptureOwner::Note(note), None) => Some(note.clone()),
+                    (CaptureOwner::Conversion { old, .. }, None) => old.clone(),
+                };
+                let upgraded = CaptureOwner::conversion(preserved_old, successor);
+                if *current != upgraded {
+                    *current = upgraded;
+                    self.journal.save_intent(&intent)?;
+                }
             }
             return Ok(intent);
         }
@@ -1069,7 +1079,10 @@ impl Worker<'_> {
 
     fn clear_withdrawal(&mut self, intent: &Intent) -> Result<(), VaultError> {
         self.journal.finish_intent(intent)?;
-        self.clear_conflict(&intent.target)
+        if self.journal.intents_at(&intent.target).next().is_none() {
+            self.clear_conflict(&intent.target)?;
+        }
+        Ok(())
     }
 
     // Only an active owner at this exact path can cancel an unexecuted
@@ -1144,18 +1157,19 @@ impl Worker<'_> {
         old: &NoteId,
         successor: &NoteId,
     ) -> Result<(), VaultError> {
+        // By SQL invariant `old` is the unique active handoff key for this
+        // lineage, so keeping `old` indexed preserves cleanup tracking across
+        // CursorStale retries and follow-up conversions.
+        let target_owner = CaptureOwner::conversion(Some(old.clone()), successor.clone());
         let captures: Vec<_> = self
             .journal
             .captures_for_note(old)
-            .filter(|capture| capture.owner.belongs_to(old, successor))
+            .filter(|capture| capture.owner != target_owner)
             .cloned()
             .collect();
         for mut capture in captures {
-            let promoted = capture.owner.promote_to_conversion(old, successor);
-            if capture.owner != promoted {
-                capture.owner = promoted;
-                self.journal.set_capture(capture)?;
-            }
+            capture.owner = target_owner.clone();
+            self.journal.set_capture(capture)?;
         }
         let withdrawals: Vec<_> = self
             .journal
@@ -1163,19 +1177,16 @@ impl Worker<'_> {
             .filter(|intent| {
                 matches!(
                     &intent.action,
-                    Action::Withdraw { owner, .. } if owner.belongs_to(old, successor)
+                    Action::Withdraw { owner, .. } if owner != &target_owner
                 )
             })
             .cloned()
             .collect();
         for mut intent in withdrawals {
             if let Action::Withdraw { owner, .. } = &mut intent.action {
-                let promoted = owner.promote_to_conversion(old, successor);
-                if *owner != promoted {
-                    *owner = promoted;
-                    self.journal.save_intent(&intent)?;
-                }
+                *owner = target_owner.clone();
             }
+            self.journal.save_intent(&intent)?;
         }
         Ok(())
     }
@@ -1638,8 +1649,61 @@ impl Worker<'_> {
                 .any(|capture| capture.unlocated || !capture.parked)
     }
 
-    pub(super) fn has_moved_note_intent(&self, handoff: &VaultHandoff, target: &Path) -> bool {
-        self.journal
+    async fn resolve_moved_note_intents(
+        &mut self,
+        handoff: &VaultHandoff,
+        target: &Path,
+        transfer_owner: &CaptureOwner,
+    ) -> Result<bool, VaultError> {
+        let moved: Vec<Intent> = self
+            .journal
+            .intents_for_note(&handoff.old_note)
+            .filter(|intent| {
+                intent.target != target
+                    && matches!(
+                        &intent.action,
+                        Action::Publish(action)
+                            if action.purpose == PublishPurpose::Note
+                                && action.desired.note == handoff.old_note
+                    )
+            })
+            .cloned()
+            .collect();
+        if moved.is_empty() {
+            return Ok(true);
+        }
+        for mut intent in moved {
+            self.check_stop()?;
+            let Action::Publish(action) = &intent.action else {
+                continue;
+            };
+            if action.abandoned {
+                self.abandon_preparation_as(&mut intent, Some(transfer_owner.clone()))?;
+                continue;
+            }
+            match publication::recover_published(self.vault, &intent) {
+                Ok(Some(Placement::Applied { stamp, captured })) => {
+                    self.confirm_installation(intent, stamp, captured, None, false)
+                        .await?;
+                }
+                Ok(None) => {
+                    if self.abandon_preparation_as(&mut intent, Some(transfer_owner.clone()))?
+                        == Abandon::Active
+                    {
+                        self.conflict(&intent.target, ConflictReason::UnresolvedPublication, None)?;
+                    }
+                }
+                Ok(Some(Placement::Conflict(path))) => {
+                    self.conflict(&intent.target, ConflictReason::ChangedWhilePublishing, path)?;
+                }
+                Err(error) if path_error(&error) => {
+                    self.conflict(&intent.target, ConflictReason::UnsafePath, None)?;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(!self
+            .journal
             .intents_for_note(&handoff.old_note)
             .any(|intent| {
                 intent.target != target
@@ -1649,7 +1713,7 @@ impl Worker<'_> {
                             if action.purpose == PublishPurpose::Note
                                 && action.desired.note == handoff.old_note
                     )
-            })
+            }))
     }
 
     pub(super) async fn apply_conversion(
@@ -1658,10 +1722,15 @@ impl Worker<'_> {
         target: &Path,
         successor: &NoteId,
     ) -> Result<ConversionPublication, VaultError> {
+        let transfer_owner =
+            CaptureOwner::conversion(Some(handoff.old_note.clone()), successor.clone());
         // An unconfirmed move can leave another installed plaintext copy.
-        // Keep the handoff until recovery has resolved that other name or
-        // transferred its cleanup to a withdrawal for the old note.
-        if self.has_moved_note_intent(handoff, target) {
+        // Resolve moved note intents directly before publishing the successor,
+        // without requiring a full-vault inventory cut.
+        if !self
+            .resolve_moved_note_intents(handoff, target, &transfer_owner)
+            .await?
+        {
             return Ok(ConversionPublication::Pending);
         }
         let Some(current) = self
@@ -1725,8 +1794,6 @@ impl Worker<'_> {
             .cloned()
             .collect();
         let planned = current_conversion.is_some();
-        let transfer_owner =
-            CaptureOwner::conversion(Some(handoff.old_note.clone()), successor.clone());
         let mut transfer = None;
         let mut applied_successor = None;
         let mut installed_expected = None;
