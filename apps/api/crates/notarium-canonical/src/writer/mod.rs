@@ -40,7 +40,6 @@ use crate::{
         lock_and_load_space_outer_tx,
     },
     sql_exec::{BackendConn, PgTransactionLease, WriteTransaction},
-    vault::VaultBatchCheck,
 };
 
 pub(crate) mod fingerprint;
@@ -146,7 +145,6 @@ impl ItemCommitArtifacts {
 
 pub struct ItemExecCtx {
     before_commit: Option<BeforeCommit>,
-    vault_write_check: Option<VaultBatchCheck>,
     pub scope: HistoryScope,
     pub space: notarium_core::auth::Space,
     pub active_epoch: LeaseEpoch,
@@ -172,10 +170,6 @@ type BeforeCommit = Box<dyn FnOnce() -> Result<(), PortError> + Send>;
 pub(crate) type StandaloneCommitCheck = Box<dyn Fn() -> Result<(), PortError> + Send + Sync>;
 
 impl ItemExecCtx {
-    pub(crate) fn watch_vault_write(&mut self, check: VaultBatchCheck) {
-        self.vault_write_check = Some(check);
-    }
-
     /// A filesystem observation must still be current after staging and fsync.
     pub(crate) fn require_before_commit(
         &mut self,
@@ -299,6 +293,7 @@ pub struct PreparedWriteIntent {
 
 struct BatchWriteIntent {
     prepared: PreparedWriteIntent,
+    is_purge: bool,
     room_wal: Option<RoomWalMode>,
     canonical_effect: Option<AuthorityGuard>,
 }
@@ -313,6 +308,7 @@ impl From<PreparedWriteIntent> for BatchWriteIntent {
     fn from(prepared: PreparedWriteIntent) -> Self {
         Self {
             prepared,
+            is_purge: false,
             room_wal: None,
             canonical_effect: None,
         }
@@ -1586,10 +1582,39 @@ impl crate::CanonicalStore {
     where
         R: Serialize + DeserializeOwned + Send + 'static,
     {
-        let is_idempotent = intent.idempotency.is_some();
-        let writer = self.inner.writer()?;
         let mut batch_intent: BatchWriteIntent = intent.into();
         batch_intent.canonical_effect = canonical_effect;
+        self.submit_single_intent(budget, deadline, batch_intent, pretracked_guard)
+            .await
+    }
+
+    pub(crate) async fn submit_purge_intent<R>(
+        &self,
+        budget: &CallBudget,
+        deadline: tokio::time::Instant,
+        intent: PreparedWriteIntent,
+    ) -> Result<(R, bool), PortError>
+    where
+        R: Serialize + DeserializeOwned + Send + 'static,
+    {
+        let mut batch_intent: BatchWriteIntent = intent.into();
+        batch_intent.is_purge = true;
+        self.submit_single_intent(budget, deadline, batch_intent, None)
+            .await
+    }
+
+    async fn submit_single_intent<R>(
+        &self,
+        budget: &CallBudget,
+        deadline: tokio::time::Instant,
+        intent: BatchWriteIntent,
+        pretracked_guard: Option<ActiveWriteOpGuard>,
+    ) -> Result<(R, bool), PortError>
+    where
+        R: Serialize + DeserializeOwned + Send + 'static,
+    {
+        let is_idempotent = intent.prepared.idempotency.is_some();
+        let writer = self.inner.writer()?;
         let outcome = writer
             .submit_raw_inner(
                 &self.inner,
@@ -1598,7 +1623,7 @@ impl crate::CanonicalStore {
                     deadline,
                     room_wal_admission: None,
                 },
-                batch_intent,
+                intent,
                 pretracked_guard,
             )
             .await?;
@@ -1640,6 +1665,7 @@ impl crate::CanonicalStore {
                 },
                 BatchWriteIntent {
                     prepared: intent,
+                    is_purge: false,
                     room_wal: Some(RoomWalMode {
                         check_space_lease,
                         replay_safe,
@@ -2810,7 +2836,7 @@ enum ReplyTarget {
 
 async fn flush_single_batch(
     inner: &Arc<CanonicalInner>,
-    batch: Vec<QueuedWriteEntry>,
+    mut batch: Vec<QueuedWriteEntry>,
     cfg: WriterConfig,
     faults: &WriterFaultState,
 ) {
@@ -2855,6 +2881,11 @@ async fn flush_single_batch(
     let mut group_spaces = Vec::new();
     let mut claim = None;
     let mut intents: Vec<BatchWriteIntent> = Vec::with_capacity(batch.len());
+
+    // Install purge fences before peer savepoints, preserving FIFO within both sets.
+    batch.sort_by_key(
+        |entry| !matches!(entry, QueuedWriteEntry::Single { intent, .. } if intent.is_purge),
+    );
 
     // Mailbox admission can precede a local owner drain. This guard keeps the
     // execution-time lease check ordered with revocation through SQL commit.
@@ -3284,7 +3315,6 @@ async fn execute_batch_on_conn(
     let mut archive_commits = Vec::new();
     let mut archive_admission = None;
     let mut batch_authority_guards: Vec<(usize, AuthorityGuard)> = Vec::new();
-    let mut vault_write_checks = Vec::new();
     let mut slots: Vec<ItemOutcomeSlot> = Vec::with_capacity(intents.len());
 
     let committed_at_ms = match now_unix_ms() {
@@ -3414,7 +3444,6 @@ async fn execute_batch_on_conn(
                 before_commit: item_check,
                 archive_commit,
                 authority_guard,
-                vault_write_check,
                 after_commit: item_after_commit,
             }) => {
                 if use_savepoints && let Err(err) = tx.release_savepoint().await {
@@ -3445,9 +3474,6 @@ async fn execute_batch_on_conn(
                 let slot_idx = slots.len();
                 if let Some(guard) = authority_guard {
                     batch_authority_guards.push((slot_idx, guard));
-                }
-                if let Some(check) = vault_write_check {
-                    vault_write_checks.push((slot_idx, space_id, check));
                 }
                 slots.push(ItemOutcomeSlot::Succeeded {
                     response_bytes,
@@ -3498,42 +3524,6 @@ async fn execute_batch_on_conn(
     #[cfg(feature = "test-support")]
     for space_id in space_states.keys() {
         faults.delay_before_commit(space_id).await;
-    }
-
-    // A later slot can quarantine a file that an earlier slot admitted.
-    let mut rejected_slots = HashMap::new();
-    for (slot_idx, space_id, check) in vault_write_checks {
-        if matches!(
-            space_states.get(&space_id),
-            Some(SpaceBatchEntry::Loaded {
-                max_purge_seq: Some(_),
-                ..
-            })
-        ) {
-            match check.recheck_tx(tx).await {
-                Ok(()) => {}
-                Err(err @ PortError::Domain(DomainError::ResourceNotFound)) => {
-                    rejected_slots.insert(slot_idx, err);
-                }
-                Err(err) => {
-                    transaction.rollback().await;
-                    return BatchExecOutcome::AbortedBeforeCommit(err);
-                }
-            }
-        }
-    }
-    if !rejected_slots.is_empty() {
-        for (slot_idx, guard) in &batch_authority_guards {
-            if let Err(err) = guard.check() {
-                rejected_slots.insert(*slot_idx, err);
-            }
-        }
-        let conn_clean = transaction.rollback().await;
-        drop(after_commit);
-        drop(batch_retained_tickets);
-        drop(batch_retained_guards);
-        drop(batch_authority_guards);
-        return rejected_batch_outcome(slots, rejected_slots, &space_states, conn_clean);
     }
 
     // Coalesced per-Space `spaces.last_seq` bump checking `history_incarnation`, `active_epoch`, and `last_seq`.
@@ -3630,6 +3620,7 @@ async fn execute_batch_on_conn(
     }
 
     // Re-check retained authority after the last SQL queries and CAS fsync.
+    let mut rejected_slots = HashMap::new();
     for (slot_idx, guard) in &batch_authority_guards {
         if let Err(err) = guard.check() {
             rejected_slots.insert(*slot_idx, err);
@@ -3805,7 +3796,6 @@ fn rejected_batch_outcome(
 
 struct SingleItemSuccess {
     before_commit: Option<BeforeCommit>,
-    vault_write_check: Option<VaultBatchCheck>,
     response_bytes: Vec<u8>,
     replayed: bool,
     delivery_taint: Option<
@@ -3851,6 +3841,7 @@ async fn execute_single_item_in_savepoint(
         prepared: intent,
         room_wal,
         canonical_effect,
+        ..
     } = intent;
     space_rec.scope.check(&intent.scope)?;
     if expected_active_epoch.is_some_and(|epoch| epoch != space_rec.active_epoch) {
@@ -3915,7 +3906,6 @@ async fn execute_single_item_in_savepoint(
                     retained_tickets: Vec::new(),
                     retained_guards: Vec::new(),
                     before_commit: None,
-                    vault_write_check: None,
                     archive_commit: None,
                     authority_guard: item_guard,
                     after_commit: Vec::new(),
@@ -3972,7 +3962,6 @@ async fn execute_single_item_in_savepoint(
         retained_tickets: Vec::new(),
         retained_guards: Vec::new(),
         before_commit: None,
-        vault_write_check: None,
         archive_commit: None,
         after_commit: Vec::new(),
         delivery_taint: None,
@@ -4005,7 +3994,6 @@ async fn execute_single_item_in_savepoint(
             retained_tickets: item_ctx.retained_tickets,
             retained_guards: item_ctx.retained_guards,
             before_commit: item_ctx.before_commit,
-            vault_write_check: item_ctx.vault_write_check,
             archive_commit: item_ctx.archive_commit,
             authority_guard: item_guard,
             after_commit: item_ctx.after_commit,
@@ -4097,7 +4085,6 @@ async fn execute_single_item_in_savepoint(
         retained_tickets: item_ctx.retained_tickets,
         retained_guards: item_ctx.retained_guards,
         before_commit: item_ctx.before_commit,
-        vault_write_check: item_ctx.vault_write_check,
         archive_commit: item_ctx.archive_commit,
         authority_guard: item_guard,
         after_commit: item_ctx.after_commit,
@@ -5268,6 +5255,7 @@ mod tests {
                     })
                 }),
             },
+            is_purge: false,
             room_wal: None,
             canonical_effect: effect,
         };
@@ -5509,6 +5497,7 @@ mod tests {
                     })
                 }),
             },
+            is_purge: false,
             room_wal: None,
             canonical_effect: Some(late_guard.clone()),
         };

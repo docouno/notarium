@@ -600,8 +600,8 @@ async fn purge_note_inner(
         }),
     };
 
-    match deadline
-        .submit_with_replay::<StoredCommittedNoteRevV1>(store, &ctx.budget, intent)
+    match store
+        .submit_purge_intent::<StoredCommittedNoteRevV1>(&ctx.budget, deadline.at, intent)
         .await
     {
         Ok((stored, replayed)) => {
@@ -1309,8 +1309,8 @@ pub(crate) async fn mint_and_purge_impl(
         }),
     };
 
-    match deadline
-        .submit_with_replay::<StoredCommittedMintAndPurgeV1>(store, &ctx.budget, intent)
+    match store
+        .submit_purge_intent::<StoredCommittedMintAndPurgeV1>(&ctx.budget, deadline.at, intent)
         .await
     {
         Ok((stored, replayed)) => {

@@ -21,7 +21,7 @@ use notarium_core::{
     DomainError,
     auth::{EngineAuthContext, SpaceGrant, SpaceKind, SpaceRole, VerifiedHuman},
     classes::DocClass,
-    error::{CommitEffect, PortError, ValidationReason},
+    error::{PortError, ValidationReason},
     ids::{CommandKey, ContentDigest, GrantId, LeaseEpoch, NoteId, RequestId, SpaceSeq},
     ports::{
         CallBudget, CreateNote, DeleteDisposition, DeleteNote, ExternalObservation,
@@ -986,16 +986,16 @@ async fn long_vault_keys_preserve_exact_ownership_order_and_purge_on_both_dialec
 }
 
 #[tokio::test]
-async fn vault_import_rolls_back_when_a_later_batch_slot_mints_and_purges_its_displaced_owner() {
-    assert_vault_import_rolls_back_on_coalesced_conversion(true).await;
+async fn vault_import_rejects_a_displaced_owner_purged_in_the_same_batch() {
+    assert_vault_import_rejects_coalesced_conversion(true).await;
 }
 
 #[tokio::test]
-async fn vault_import_rolls_back_when_a_later_batch_slot_quarantines_its_file_identity() {
-    assert_vault_import_rolls_back_on_coalesced_conversion(false).await;
+async fn vault_import_rejects_a_file_identity_quarantined_in_the_same_batch() {
+    assert_vault_import_rejects_coalesced_conversion(false).await;
 }
 
-async fn assert_vault_import_rolls_back_on_coalesced_conversion(watch_displaced_owner: bool) {
+async fn assert_vault_import_rejects_coalesced_conversion(watch_displaced_owner: bool) {
     let root = TempDataRoot::new("vault-import-mint-batch");
     let mut config = CanonicalConfig::local_default(sample_installation_id(31), root.data_root());
     config.writer.max_batch_items = 2;
@@ -1047,7 +1047,7 @@ async fn assert_vault_import_rolls_back_on_coalesced_conversion(watch_displaced_
         }
     };
     let minting = {
-        let (store, ctx, mint) = (store.clone(), ctx.clone(), mint.clone());
+        let (store, ctx) = (store.clone(), ctx.clone());
         async move { store.mint_and_purge(ctx, mint).await }
     };
     let (import_result, mint_result) = coalesce_vault_writes(
@@ -1064,11 +1064,7 @@ async fn assert_vault_import_rolls_back_on_coalesced_conversion(watch_displaced_
         import_result,
         Err(PortError::Domain(DomainError::ResourceNotFound))
     ));
-    assert!(matches!(
-        mint_result,
-        Err(PortError::Unavailable(failure)) if failure.effect() == CommitEffect::NotCommitted
-    ));
-    let minted = store.mint_and_purge(ctx.clone(), mint).await.unwrap();
+    let minted = mint_result.unwrap();
     assert_eq!(minted.value.new_note.note, successor);
     assert!(
         store
@@ -1160,7 +1156,7 @@ async fn coalesce_vault_writes<T: Send + 'static, U: Send + 'static>(
 }
 
 #[tokio::test]
-async fn vault_edit_rejects_anonymous_handoff_evidence_before_and_after_a_coalesced_purge() {
+async fn vault_edit_rejects_anonymous_handoff_evidence_during_and_after_a_coalesced_purge() {
     let root = TempDataRoot::new("vault-edit-purge-batch");
     let mut config = CanonicalConfig::local_default(sample_installation_id(31), root.data_root());
     config.writer.max_batch_items = 2;
@@ -1220,7 +1216,7 @@ async fn vault_edit_rejects_anonymous_handoff_evidence_before_and_after_a_coales
         }
     };
     let purging = {
-        let (store, ctx, purge) = (store.clone(), ctx.clone(), purge.clone());
+        let (store, ctx) = (store.clone(), ctx.clone());
         async move { store.delete_note(ctx, purge).await }
     };
     let (edit_result, purge_result) = coalesce_vault_writes(
@@ -1236,11 +1232,7 @@ async fn vault_edit_rejects_anonymous_handoff_evidence_before_and_after_a_coales
         edit_result,
         Err(PortError::Domain(DomainError::ResourceNotFound))
     ));
-    assert!(matches!(
-        purge_result,
-        Err(PortError::Unavailable(failure)) if failure.effect() == CommitEffect::NotCommitted
-    ));
-    store.delete_note(ctx.clone(), purge).await.unwrap();
+    purge_result.unwrap();
 
     for (file, carrier) in [
         (same_identity, same_identity_body),
@@ -1301,6 +1293,110 @@ async fn vault_edit_rejects_anonymous_handoff_evidence_before_and_after_a_coales
             .await,
         Ok(ExternalObservationResult::Committed(_))
     ));
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn vault_edit_loses_to_purge_of_the_same_note_in_one_batch() {
+    assert_vault_write_loses_to_coalesced_purge(true).await;
+}
+
+#[tokio::test]
+async fn vault_move_loses_to_purge_of_the_same_note_in_one_batch() {
+    assert_vault_write_loses_to_coalesced_purge(false).await;
+}
+
+async fn assert_vault_write_loses_to_coalesced_purge(edit: bool) {
+    let root = TempDataRoot::new("vault-write-purge-batch");
+    let mut config = CanonicalConfig::local_default(sample_installation_id(31), root.data_root());
+    config.writer.max_batch_items = 2;
+    let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
+    let ctx = seed_space(&store).await;
+    let binding = store
+        .bind_vault(
+            ctx.clone(),
+            ContentDigest::from_bytes([1; 32]),
+            ContentDigest::from_bytes([2; 32]),
+            None,
+        )
+        .await
+        .unwrap();
+    let created = store
+        .import_vault_note(
+            ctx.clone(),
+            &binding,
+            mutation(&ctx, candidate(31, None, "original", "original body")),
+        )
+        .await
+        .unwrap();
+    let note = created.value.note;
+    let expected = store
+        .vault_observation_for(&ctx, &binding, &note)
+        .await
+        .unwrap()
+        .unwrap();
+    let writing = {
+        let (store, ctx, binding) = (store.clone(), ctx.clone(), binding.clone());
+        async move {
+            if edit {
+                let carrier = "edited body";
+                let file = stamp(carrier, 32);
+                let request = observation_request(&ctx, &expected, &file, carrier);
+                store
+                    .accept_vault_observation(ctx, &binding, expected, file, None, request)
+                    .await
+                    .map(drop)
+            } else {
+                let request = mutation(
+                    &ctx,
+                    MoveNote {
+                        note: expected.note.clone(),
+                        parent: None,
+                        slug: "moved".into(),
+                    },
+                );
+                store
+                    .move_vault_note(ctx, &binding, expected, path("moved.md"), request)
+                    .await
+                    .map(drop)
+            }
+        }
+    };
+    let purging = {
+        let (store, ctx, note) = (store.clone(), ctx.clone(), note.clone());
+        async move {
+            let request = mutation(
+                &ctx,
+                DeleteNote {
+                    note,
+                    disposition: DeleteDisposition::Purge,
+                },
+            );
+            store.delete_note(ctx, request).await
+        }
+    };
+    let (write_result, purge_result) = coalesce_vault_writes(
+        &store,
+        &ctx,
+        &binding,
+        created.receipt.seq(),
+        writing,
+        purging,
+    )
+    .await;
+
+    purge_result.unwrap();
+    assert!(matches!(
+        write_result,
+        Err(PortError::Domain(DomainError::ResourceNotFound))
+    ));
+    assert!(store.read_vault_note(&ctx, &note).await.unwrap().is_none());
+    assert!(
+        store
+            .vault_is_purge_fenced(&ctx, &binding, &note)
+            .await
+            .unwrap()
+    );
     runtime.shutdown().await.unwrap();
 }
 

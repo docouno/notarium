@@ -493,6 +493,37 @@ fn cleanup_of_verified_capture_preserves_a_later_save() {
 }
 
 #[cfg(target_os = "linux")]
+thread_local! {
+    static REMOVE_BEFORE_CLEAN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn before_clean_slot(path: &Path) {
+    if REMOVE_BEFORE_CLEAN.replace(false) {
+        fs::remove_file(path).unwrap();
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cleanup_reports_a_parked_capture_that_disappeared_before_disposal_as_absent() {
+    let fixture = Fixture::new();
+    let roots = fixture.open();
+    let vault = roots.vault().unwrap();
+    let slot = slot();
+    let expected = vault.stage(path(), &slot, b"captured").unwrap();
+
+    REMOVE_BEFORE_CLEAN.set(true);
+    let cleanup = vault
+        .clean_capture_durable(&slot, &expected, false, || {
+            panic!("disposal callback called for an absent capture")
+        })
+        .unwrap();
+    assert!(matches!(cleanup, CaptureCleanup::Absent));
+    assert!(!REMOVE_BEFORE_CLEAN.get());
+}
+
+#[cfg(target_os = "linux")]
 #[test]
 fn cleanup_rechecks_the_private_slot_after_the_disposal_callback() {
     let fixture = Fixture::new();
@@ -512,6 +543,22 @@ fn cleanup_rechecks_the_private_slot_after_the_disposal_callback() {
     assert!(matches!(result, CaptureCleanup::Retained { path } if path == parked));
     assert_eq!(fs::read(parked).unwrap(), b"replacement");
     assert_eq!(fs::read(saved).unwrap(), b"captured");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cleanup_reports_absence_when_the_disposal_callback_removes_the_slot() {
+    let fixture = Fixture::new();
+    let roots = fixture.open();
+    let vault = roots.vault().unwrap();
+    let slot = slot();
+    let expected = vault.stage(path(), &slot, b"captured").unwrap();
+    let parked = fixture.data.root().join("vault-recovery").join(&slot);
+
+    let cleanup = vault
+        .clean_capture_durable(&slot, &expected, false, || fs::remove_file(parked))
+        .unwrap();
+    assert!(matches!(cleanup, CaptureCleanup::Absent));
 }
 
 #[cfg(unix)]

@@ -47,7 +47,7 @@ use windows_sys::Win32::{
 use windows_sys::core::BOOL;
 
 use super::{
-    CapturedAt, FileIdentity, FileStamp, PublishMode, conflict, invalid, observe_open, present,
+    FileIdentity, FileStamp, SlotCleanup, conflict, invalid, observe_open, present,
     same_file_content,
 };
 
@@ -459,15 +459,7 @@ fn open_rename_source(source: &Dir, from: &OsStr) -> io::Result<File> {
     Ok(file)
 }
 
-pub fn replace_existing(
-    _parent: &Dir,
-    _from: &OsStr,
-    _to: &OsStr,
-    _displaced: &OsStr,
-    _expected: &FileStamp,
-    _staged: &FileStamp,
-    _mode: PublishMode,
-) -> io::Result<CapturedAt> {
+pub fn replace_existing(_parent: &Dir, _from: &OsStr, _to: &OsStr) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "Windows atomic vault replacement is unavailable",
@@ -526,12 +518,12 @@ pub fn check_conversion_parent(_parent: &Dir) -> io::Result<()> {
     ))
 }
 
-pub fn clean_slot(
+pub(super) fn clean_slot(
     parent: &Dir,
     name: &OsStr,
     expected: &FileStamp,
     before_unlink: impl FnOnce() -> io::Result<()>,
-) -> io::Result<bool> {
+) -> io::Result<SlotCleanup> {
     let mut options = OpenOptions::new();
     options
         .read(true)
@@ -542,9 +534,9 @@ pub fn clean_slot(
         .follow(FollowSymlinks::No);
     let mut file = match parent.open_with(name, &options) {
         Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(SlotCleanup::Absent),
         Err(error) if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) => {
-            return Ok(false);
+            return Ok(SlotCleanup::Retained);
         }
         Err(error) => return Err(error),
     };
@@ -555,13 +547,13 @@ pub fn clean_slot(
         || link_count(&file, &metadata)? != 1
         || metadata.len() != expected.size
     {
-        return Ok(false);
+        return Ok(SlotCleanup::Retained);
     }
     verify_private_file(&file)?;
     let max =
         usize::try_from(expected.size).map_err(|_| invalid("file size exceeds platform limit"))?;
     if !same_file_content(&observe_open(&mut file, max)?.stamp, expected) {
-        return Ok(false);
+        return Ok(SlotCleanup::Retained);
     }
 
     before_unlink()?;
@@ -578,7 +570,7 @@ pub fn clean_slot(
     })?;
     drop(file);
     sync_dir(parent)?;
-    Ok(true)
+    Ok(SlotCleanup::Removed)
 }
 
 fn final_path(handle: HANDLE, volume: u32) -> io::Result<PathBuf> {

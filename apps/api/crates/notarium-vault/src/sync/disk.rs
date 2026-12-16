@@ -356,7 +356,8 @@ impl Worker<'_> {
         }
         // A moved ciphertext can be waiting solely on its copy's name,
         // which is deliberately excluded from normal Markdown import.
-        let (touched_copies, _) = self.journal.intents_under(paths);
+        let (touched_copies, visited) = self.journal.intents_under(paths);
+        self.work.pending_intents_examined += visited;
         let copies: Vec<_> = touched_copies
             .into_iter()
             .filter_map(|intent| match &intent.action {
@@ -1021,12 +1022,12 @@ impl Worker<'_> {
         if !self.old_name_left(&old, relative)? {
             return Ok(None);
         }
-        let current = self
+        let class = self
             .store
-            .read_vault_note(&self.config.context, &old.note)
+            .vault_note_class(&self.config.context, &old.note)
             .await?;
-        Ok(current
-            .filter(|current| carrier.is_none_or(|c| current.class == c.class))
+        Ok(class
+            .filter(|class| carrier.is_none_or(|c| *class == c.class))
             .map(|_| old))
     }
 

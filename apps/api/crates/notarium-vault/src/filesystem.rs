@@ -574,7 +574,7 @@ impl VaultDir {
         if !matches_stamp(&parent, stage_name, staged)? {
             return Ok(Publication::Conflict);
         }
-        let captured_path = match expected {
+        match expected {
             None => {
                 if present(parent.symlink_metadata(target_name))?.is_some() {
                     return Ok(Publication::Conflict);
@@ -588,7 +588,6 @@ impl VaultDir {
                     }
                     result => result?,
                 }
-                None
             }
             Some(expected) => {
                 if !matches_stamp(&parent, target_name, expected)? {
@@ -598,39 +597,24 @@ impl VaultDir {
                     self.recovery.probe(&parent)?;
                 }
                 before_namespace_change();
-                let displaced = Self::displaced_slot(slot)?;
-                let displaced_name = displaced.file_name().expect("validated slot");
                 self.check_git()?;
-                let captured = platform::replace_existing(
-                    &parent,
-                    stage_name,
-                    target_name,
-                    displaced_name,
-                    expected,
-                    staged,
-                    mode,
-                )?;
-                match captured {
-                    CapturedAt::Stage => Some(slot.to_owned()),
-                    CapturedAt::Displaced => Some(displaced),
-                    CapturedAt::Absent => None,
-                    CapturedAt::Conflict => return Ok(Publication::Conflict),
-                }
+                platform::replace_existing(&parent, stage_name, target_name)?;
             }
-        };
+        }
         sync_dir(&parent)?;
         let Some(published) = read_matching_stamp(&parent, target_name, staged)? else {
             return Ok(Publication::Conflict);
         };
-        let displaced = match (expected, captured_path) {
-            (Some(expected), Some(path)) => {
-                let name = path.file_name().expect("validated slot");
-                let Some(stamp) = read_matching_stamp(&parent, name, expected)? else {
-                    return Ok(Publication::Conflict);
-                };
-                Some(CapturedFile { path, stamp })
-            }
-            _ => None,
+        let displaced = if let Some(expected) = expected {
+            let Some(stamp) = read_matching_stamp(&parent, stage_name, expected)? else {
+                return Ok(Publication::Conflict);
+            };
+            Some(CapturedFile {
+                path: slot.to_owned(),
+                stamp,
+            })
+        } else {
+            None
         };
         Ok(Publication::Applied {
             published,
@@ -748,13 +732,11 @@ impl VaultDir {
     }
 }
 
-#[derive(Clone, Copy)]
-#[allow(dead_code)] // Native implementations return different capture locations.
-enum CapturedAt {
-    Stage,
-    Displaced,
+pub(super) enum SlotCleanup {
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    Removed,
+    Retained,
     Absent,
-    Conflict,
 }
 
 pub(crate) fn is_internal_name(name: &OsStr) -> bool {

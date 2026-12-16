@@ -6545,7 +6545,7 @@ fn build_observation_intent(
                 let live_space = load_space_record(tx, &scope_cl.space_id).await?;
                 auth.authorize_space_write(&live_space.space)?;
                 let accepted_vault = if let Some((ctx, commit)) = &vault_commit {
-                    let (binding, expected, check) = VaultWrite::prepare_observation_commit(
+                    let (binding, expected) = VaultWrite::prepare_observation_commit(
                         tx,
                         ctx,
                         &live_space,
@@ -6553,7 +6553,6 @@ fn build_observation_intent(
                         commit,
                     )
                     .await?;
-                    item_ctx.watch_vault_write(check);
                     Some((binding, expected))
                 } else {
                     None

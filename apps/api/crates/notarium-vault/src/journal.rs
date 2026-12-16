@@ -973,6 +973,7 @@ mod tests {
         assert_eq!(read_record::<String>(&dir, "state", 4).unwrap(), "ab");
     }
 
+    #[cfg(unix)]
     #[test]
     fn intents_under_coalesces_overlapping_and_case_aliased_prefixes() {
         use std::collections::HashSet;

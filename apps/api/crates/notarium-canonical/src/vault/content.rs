@@ -279,6 +279,23 @@ impl CanonicalStore {
             .await
     }
 
+    /// Authorized document class for the current vault note.
+    pub async fn vault_note_class(
+        &self,
+        ctx: &SpaceContext,
+        note: &NoteId,
+    ) -> Result<Option<DocClass>, PortError> {
+        self.with_read_tx_budget(Some(&ctx.budget), |tx| {
+            let ctx = ctx.clone();
+            let note = note.clone();
+            Box::pin(async move {
+                let meta = load_note_metadata_tx(tx, &ctx, &note, VaultRead::Document).await?;
+                Ok(meta.map(|m| m.class))
+            })
+        })
+        .await
+    }
+
     /// Read a bound, visible Skill in a structural abilities folder. This
     /// separate, read-only path never admits Skills for external observations.
     pub async fn read_vault_ability(
@@ -656,37 +673,6 @@ pub(crate) struct VaultWrite {
     watch_fence: Option<WatchFence>,
 }
 
-pub(crate) struct VaultBatchCheck {
-    watched_notes: Vec<NoteId>,
-    binding: VaultBinding,
-    path: VaultPath,
-    key_digest: ContentDigest,
-    file: VaultFileStamp,
-    claimed: Option<NoteId>,
-    live_owns_path: bool,
-}
-
-impl VaultBatchCheck {
-    pub(crate) async fn recheck_tx(&self, tx: &mut BackendConn<'_>) -> Result<(), PortError> {
-        if !self.watched_notes.is_empty()
-            && are_any_notes_purge_fenced_tx(tx, &self.binding.scope.space_id, &self.watched_notes)
-                .await?
-        {
-            return Err(DomainError::ResourceNotFound.into());
-        }
-        guarded_candidate_tx(
-            tx,
-            &self.binding,
-            &self.path,
-            self.key_digest,
-            &self.file,
-            self.claimed.as_ref(),
-            self.live_owns_path,
-        )
-        .await
-    }
-}
-
 #[derive(Clone, Serialize)]
 enum VaultChange {
     Import {
@@ -757,7 +743,7 @@ impl VaultWrite {
         space: &SpaceRecord,
         input: &ExternalObservation,
         commit: &VaultObservationCommit,
-    ) -> Result<(VaultBinding, VaultObservation, VaultBatchCheck), PortError> {
+    ) -> Result<(VaultBinding, VaultObservation), PortError> {
         check_actor(ctx.auth(), ctx.scope(), space)?;
         check_file(&commit.observed)?;
         if input.disk_identity != commit.observed.identity {
@@ -782,18 +768,18 @@ impl VaultWrite {
         {
             return Err(observation_changed());
         }
-        let check = VaultBatchCheck {
-            watched_notes: Vec::new(),
-            binding: binding.clone(),
-            key_digest: path_digest(&expected.path.key),
-            path: expected.path.clone(),
-            file: commit.observed.clone(),
-            claimed: commit.claimed_note.then(|| expected.note.clone()),
-            live_owns_path: true,
-        };
-        check.recheck_tx(tx).await?;
+        guarded_candidate_tx(
+            tx,
+            &binding,
+            &expected.path,
+            path_digest(&expected.path.key),
+            &commit.observed,
+            commit.claimed_note.then_some(&expected.note),
+            true,
+        )
+        .await?;
         expected.file = commit.observed.clone();
-        Ok((binding, expected, check))
+        Ok((binding, expected))
     }
 
     pub(crate) async fn require_current_binding(
@@ -815,7 +801,7 @@ impl VaultWrite {
             .with_read_tx_budget(Some(&ctx.budget), |tx| {
                 let ctx = ctx.clone();
                 let guard = self.clone();
-                Box::pin(async move { guard.check(tx, &ctx).await.map(drop) })
+                Box::pin(async move { guard.check(tx, &ctx).await })
             })
             .await
     }
@@ -843,7 +829,7 @@ impl VaultWrite {
         let original = intent.execute;
         intent.execute = Box::new(move |tx, item| {
             Box::pin(async move {
-                let check = self.check(tx, &ctx).await?;
+                self.check(tx, &ctx).await?;
                 let fence = self.watch_fence.clone();
                 if fence.as_ref().is_some_and(|fence| !fence()) {
                     return Err(observation_changed());
@@ -851,9 +837,6 @@ impl VaultWrite {
                 let result = original(tx, item).await?;
                 self.apply(tx, &result.response_bytes, create_digest)
                     .await?;
-                if let Some(check) = check {
-                    item.watch_vault_write(check);
-                }
                 if let Some(fence) = fence {
                     if !fence() {
                         return Err(observation_changed());
@@ -876,11 +859,7 @@ impl VaultWrite {
         intent
     }
 
-    async fn check(
-        &self,
-        tx: &mut BackendConn<'_>,
-        ctx: &SpaceContext,
-    ) -> Result<Option<VaultBatchCheck>, PortError> {
+    async fn check(&self, tx: &mut BackendConn<'_>, ctx: &SpaceContext) -> Result<(), PortError> {
         let space = load_space_record(tx, &ctx.scope().space_id).await?;
         require_binding_tx(tx, ctx, &space, &self.binding).await?;
         match &self.change {
@@ -894,14 +873,14 @@ impl VaultWrite {
             } => {
                 // Conversion can commit between disk admission and this write,
                 // even if the displaced file no longer carries its original ID.
-                let mut watched_notes: Vec<_> = std::iter::once(note)
+                let mut note_ids: Vec<_> = std::iter::once(note)
                     .chain(claimed)
                     .chain(displaced_owners)
                     .cloned()
                     .collect();
-                watched_notes.sort_unstable();
-                watched_notes.dedup();
-                if are_any_notes_purge_fenced_tx(tx, &space.scope.space_id, &watched_notes).await? {
+                note_ids.sort_unstable();
+                note_ids.dedup();
+                if are_any_notes_purge_fenced_tx(tx, &space.scope.space_id, &note_ids).await? {
                     return Err(DomainError::ResourceNotFound.into());
                 }
                 if observation_for_key_tx(tx, &self.binding, &path.key, destination.key_digest)
@@ -920,16 +899,7 @@ impl VaultWrite {
                     claimed.as_ref(),
                     false,
                 )
-                .await?;
-                Ok(Some(VaultBatchCheck {
-                    watched_notes,
-                    binding: self.binding.clone(),
-                    path: path.clone(),
-                    key_digest: destination.key_digest,
-                    file: file.clone(),
-                    claimed: claimed.clone(),
-                    live_owns_path: false,
-                }))
+                .await
             }
             VaultChange::Move { expected, .. }
             | VaultChange::Trash { expected }
@@ -952,19 +922,18 @@ impl VaultWrite {
                 } = &self.change
                 {
                     destination.require_path(tx, &space, path).await?;
-                    let check = VaultBatchCheck {
-                        watched_notes: Vec::new(),
-                        binding: self.binding.clone(),
-                        path: path.clone(),
-                        key_digest: destination.key_digest,
-                        file: expected.file.clone(),
-                        claimed: Some(expected.note.clone()),
-                        live_owns_path: false,
-                    };
-                    check.recheck_tx(tx).await?;
-                    return Ok(Some(check));
+                    guarded_candidate_tx(
+                        tx,
+                        &self.binding,
+                        path,
+                        destination.key_digest,
+                        &expected.file,
+                        Some(&expected.note),
+                        false,
+                    )
+                    .await?;
                 }
-                Ok(None)
+                Ok(())
             }
         }
     }

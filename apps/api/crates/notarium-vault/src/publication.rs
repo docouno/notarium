@@ -214,12 +214,7 @@ pub(crate) fn is_unapplied(vault: &VaultDir, intent: &Intent) -> io::Result<bool
     if let Some(expected) = &action.staged
         && let Some(actual) = vault.read(&stage, MAX_NOTE_BYTES)?
     {
-        if !same_file_content(expected, &actual.stamp) {
-            return Ok(false);
-        }
-        if action.purpose == PublishPurpose::Note {
-            return Ok(true);
-        }
+        return Ok(same_file_content(expected, &actual.stamp));
     }
     match (
         &action.expected,

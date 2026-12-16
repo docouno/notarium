@@ -300,9 +300,7 @@ impl Worker<'_> {
     pub(super) async fn recover_preparations(&mut self) -> Result<(), VaultError> {
         for prepared in self.journal.mints()? {
             self.check_stop()?;
-            if self.git_busy() {
-                break;
-            }
+            self.vault.check_git()?;
             if &prepared.scope != self.config.context.scope()
                 || &prepared.actor != self.config.context.auth().principal()
             {

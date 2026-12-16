@@ -754,6 +754,7 @@ impl ReservedMaterials {
                 displaced,
                 disposing,
             }) => {
+                let mut journal_error: Option<MaterialError> = None;
                 let retained = retire(vault, &slot, &displaced, disposing, || {
                     if !disposing {
                         record.pending = Some(Pending::Cleanup {
@@ -761,11 +762,17 @@ impl ReservedMaterials {
                             displaced: displaced.clone(),
                             disposing: true,
                         });
-                        self.save(record.clone()).map_err(io::Error::other)?;
+                        if let Err(err) = self.save(record.clone()) {
+                            journal_error = Some(err);
+                            return Err(io::Error::other("material journal save failed"));
+                        }
                     }
                     Ok(())
-                })?;
-                for (source, preserved) in retained {
+                });
+                if let Some(err) = journal_error {
+                    return Err(err);
+                }
+                for (source, preserved) in retained? {
                     self.archive_slot(
                         vault,
                         source,

@@ -8,8 +8,8 @@ use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::fs::{Dir, OpenOptions};
 
 use super::{
-    EntryKind, FileStamp, VaultDir, conflict, entry_kind, open_child_dir, path_error, platform,
-    present, read_matching_stamp, roots, split_target, stamp_from_file, sync_dir,
+    EntryKind, FileStamp, SlotCleanup, VaultDir, conflict, entry_kind, open_child_dir, path_error,
+    platform, present, read_matching_stamp, roots, split_target, stamp_from_file, sync_dir,
     validate_slot_name,
 };
 
@@ -179,15 +179,25 @@ impl VaultDir {
             Parked::Shared(path) => Ok(CaptureCleanup::Retained { path }),
             Parked::Private { dir, path } => {
                 let name = path.file_name().expect("recovery captures have a name");
-                let Some(metadata) = present(dir.symlink_metadata(name))? else {
-                    return Ok(CaptureCleanup::Absent);
+                let cleanup = match present(dir.symlink_metadata(name))? {
+                    None => SlotCleanup::Absent,
+                    Some(metadata) if entry_kind(&metadata) == EntryKind::File => {
+                        #[cfg(all(test, target_os = "linux"))]
+                        super::tests::before_clean_slot(&path);
+                        platform::clean_slot(&dir, name, expected, before_unlink)?
+                    }
+                    Some(_) => SlotCleanup::Retained,
                 };
-                if entry_kind(&metadata) == EntryKind::File
-                    && platform::clean_slot(&dir, name, expected, before_unlink)?
-                {
-                    Ok(CaptureCleanup::Removed)
-                } else {
-                    Ok(CaptureCleanup::Retained { path })
+                match cleanup {
+                    SlotCleanup::Removed => Ok(CaptureCleanup::Removed),
+                    SlotCleanup::Retained if present(dir.symlink_metadata(name))?.is_some() => {
+                        Ok(CaptureCleanup::Retained { path })
+                    }
+                    SlotCleanup::Absent | SlotCleanup::Retained => {
+                        // A pending disposal can settle once the missing name is durable.
+                        sync_dir(&dir)?;
+                        Ok(CaptureCleanup::Absent)
+                    }
                 }
             }
         }

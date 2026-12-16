@@ -2487,11 +2487,22 @@ async fn renaming_a_headerless_note_over_an_occupied_binding_reports_collision()
         .unwrap()
         .unwrap();
 
-    // Strip the ID from first.md in place (keeping its inode) and rename it over second.md
-    // inside one watcher window. The worker must protect both notes instead of overwriting B
-    // and trashing A.
+    // Hold .git/index.lock so the strip-in-place and rename arrive deterministically
+    // in one reconciliation window regardless of scheduler pauses.
+    let git_dir = fixture.root.join(".git");
+    fs::create_dir(&git_dir).unwrap();
+    let lock = git_dir.join("index.lock");
+    fs::write(&lock, "").unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        status.wait_for(|state| state.phase == SyncPhase::WaitingForGit),
+    )
+    .await
+    .expect("worker must observe the Git lock")
+    .unwrap();
     fs::write(&first_path, "# First without header\n").unwrap();
     fs::rename(&first_path, &second_path).unwrap();
+    fs::remove_file(&lock).unwrap();
 
     let blocked = tokio::time::timeout(
         Duration::from_secs(8),
