@@ -670,14 +670,17 @@ impl<'a> Worker<'a> {
                 exact
                     .into_iter()
                     .chain(self.journal.conflicts_under(path))
-                    .any(|issue| issue.reason == ConflictReason::ClaimedPurgedIdentity)
+                    .any(|issue| {
+                        matches!(
+                            issue.reason,
+                            ConflictReason::ClaimedPurgedIdentity
+                                | ConflictReason::UnresolvedPublication
+                        )
+                    })
             }
-        }) || (self.inventory_incomplete
-            && self
-                .journal
-                .captures()
-                .values()
-                .any(|capture| touched(&capture.target) || touched(&capture.slot)))
+        }) || self.journal.captures().values().any(|capture| {
+            touched(&capture.slot) || (self.inventory_incomplete && touched(&capture.target))
+        })
     }
 
     async fn sync_step(&mut self, dirty: &mut Dirty, reconcile: bool) -> Result<bool, VaultError> {

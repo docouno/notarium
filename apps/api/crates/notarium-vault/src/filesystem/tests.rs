@@ -525,6 +525,43 @@ fn cleanup_reports_a_parked_capture_that_disappeared_before_disposal_as_absent()
 
 #[cfg(target_os = "linux")]
 #[test]
+fn cleanup_retry_propagates_the_source_directory_sync_failure() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if rustix::process::geteuid().as_raw() == 0 {
+        return;
+    }
+    let fixture = Fixture::new();
+    let roots = fixture.open();
+    let vault = roots.vault().unwrap();
+    let source = fixture.vault.join("Drafts");
+    fs::create_dir(&source).unwrap();
+    let target = Path::new("Drafts/note.md");
+    let slot = VaultDir::operation_slot(target, OPERATION).unwrap();
+    let expected = vault.stage(target, &slot, b"captured").unwrap();
+    let parked = fixture
+        .data
+        .root()
+        .join("vault-recovery")
+        .join(slot.file_name().unwrap());
+
+    // Rename needs search and write access. Reopening for sync also needs read access.
+    fs::set_permissions(&source, fs::Permissions::from_mode(0o300)).unwrap();
+    let first = vault.clean_capture_durable(&slot, &expected, false, || Ok(()));
+    let parked_before_retry = fs::read(&parked);
+    let lookup = vault.recovered_capture(&slot);
+    let retry = vault.clean_capture_durable(&slot, &expected, false, || Ok(()));
+    fs::set_permissions(&source, fs::Permissions::from_mode(0o700)).unwrap();
+
+    assert_eq!(first.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+    assert_eq!(parked_before_retry.unwrap(), b"captured");
+    assert_eq!(lookup.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+    assert_eq!(retry.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+    assert_eq!(fs::read(parked).unwrap(), b"captured");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn cleanup_rechecks_the_private_slot_after_the_disposal_callback() {
     let fixture = Fixture::new();
     let roots = fixture.open();
@@ -1055,12 +1092,6 @@ fn windows_replacement_and_conversion_fail_closed() {
     );
     assert_eq!(fs::read(fixture.vault.join(NOTE)).unwrap(), b"original");
     assert_eq!(fs::read(fixture.vault.join(&slot)).unwrap(), b"staged");
-    assert!(
-        !fixture
-            .vault
-            .join(VaultDir::displaced_slot(&slot).unwrap())
-            .exists()
-    );
     assert!(vault.recovered_capture(&slot).unwrap().is_none());
 }
 

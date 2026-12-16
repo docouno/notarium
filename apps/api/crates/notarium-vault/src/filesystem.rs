@@ -75,7 +75,6 @@ pub(crate) fn path_error(error: &io::Error) -> bool {
 }
 
 const STAGE_PREFIX: &str = ".notarium-stage-";
-const DISPLACED_PREFIX: &str = ".notarium-displaced-";
 
 pub(crate) fn random_digest() -> io::Result<ContentDigest> {
     let mut bytes = [0; 32];
@@ -192,16 +191,6 @@ macro_rules! slot_methods {
                 return Err(invalid("invalid filesystem operation id"));
             }
             Ok(target.with_file_name(format!("{STAGE_PREFIX}{operation_id}")))
-        }
-
-        $visibility fn displaced_slot(slot: &Path) -> io::Result<PathBuf> {
-            let (_, name) = split_target(slot)?;
-            let id = name
-                .to_str()
-                .and_then(|s| s.strip_prefix(STAGE_PREFIX))
-                .ok_or_else(|| invalid("invalid staging slot"))?;
-            Self::operation_slot(slot, id)?;
-            Ok(slot.with_file_name(format!("{DISPLACED_PREFIX}{id}")))
         }
 
         /// Writes an exclusive sibling. The caller records the intent before calling
@@ -509,9 +498,8 @@ impl VaultDir {
         {
             let placeholder = "0".repeat(64);
             let slot = Self::operation_slot(path, &placeholder)?;
-            let displaced = Self::displaced_slot(&slot)?;
             let length = |path: &Path| self.path.join(path).as_os_str().as_encoded_bytes().len();
-            if length(path).max(length(&displaced)) >= libc::PATH_MAX as usize {
+            if length(path).max(length(&slot)) >= libc::PATH_MAX as usize {
                 return Err(io::Error::from_raw_os_error(libc::ENAMETOOLONG));
             }
         }
@@ -732,18 +720,9 @@ impl VaultDir {
     }
 }
 
-pub(super) enum SlotCleanup {
-    #[cfg_attr(target_os = "macos", allow(dead_code))]
-    Removed,
-    Retained,
-    Absent,
-}
-
 pub(crate) fn is_internal_name(name: &OsStr) -> bool {
-    name.to_str().is_some_and(|s| {
-        let key = lookup_key(s);
-        key.starts_with(STAGE_PREFIX) || key.starts_with(DISPLACED_PREFIX)
-    })
+    name.to_str()
+        .is_some_and(|s| lookup_key(s).starts_with(STAGE_PREFIX))
 }
 
 pub(crate) fn sync_dir(dir: &Dir) -> io::Result<()> {
@@ -753,10 +732,7 @@ pub(crate) fn sync_dir(dir: &Dir) -> io::Result<()> {
 fn validate_slot_name(name: &OsStr) -> io::Result<()> {
     let id = name
         .to_str()
-        .and_then(|s| {
-            s.strip_prefix(STAGE_PREFIX)
-                .or_else(|| s.strip_prefix(DISPLACED_PREFIX))
-        })
+        .and_then(|s| s.strip_prefix(STAGE_PREFIX))
         .ok_or_else(|| invalid("cleanup requires a reserved operation slot"))?;
     VaultDir::operation_slot(Path::new("witness"), id)?;
     Ok(())

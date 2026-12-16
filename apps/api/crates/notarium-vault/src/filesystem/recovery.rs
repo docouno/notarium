@@ -8,8 +8,8 @@ use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::fs::{Dir, OpenOptions};
 
 use super::{
-    EntryKind, FileStamp, SlotCleanup, VaultDir, conflict, entry_kind, open_child_dir, path_error,
-    platform, present, read_matching_stamp, roots, split_target, stamp_from_file, sync_dir,
+    EntryKind, FileStamp, VaultDir, conflict, entry_kind, open_child_dir, path_error, platform,
+    present, read_matching_stamp, roots, split_target, stamp_from_file, sync_dir,
     validate_slot_name,
 };
 
@@ -115,6 +115,22 @@ enum Parked {
     Private { dir: Dir, path: PathBuf },
 }
 
+fn has_parked_capture(dir: &Dir, name: &OsStr) -> io::Result<bool> {
+    let checked = present(dir.symlink_metadata(name)).and_then(|metadata| {
+        if metadata.is_none() {
+            return Ok(false);
+        }
+        platform::verify_parked_capture(dir, name)?;
+        Ok(true)
+    });
+    #[cfg(windows)]
+    if checked.as_ref().is_err_and(platform::is_delete_pending) {
+        // The name remains occupied until the final handle closes.
+        return Ok(true);
+    }
+    checked
+}
+
 impl VaultDir {
     /// Report a durable relocation even if the original slot vanished before
     /// the operation journal could acknowledge cleanup.
@@ -124,11 +140,16 @@ impl VaultDir {
         let Some(recovery) = self.recovery.open(false)? else {
             return Ok(None);
         };
-        if present(recovery.symlink_metadata(name))?.is_none() {
+        if !has_parked_capture(&recovery, name)? {
             return Ok(None);
         }
-        platform::verify_parked_capture(&recovery, name)?;
-        self.probe_capture_source(source_path, |dir| sync_dir(&dir))?;
+        if let Some(parent) = self.probe_capture_source(source_path, |parent| {
+            // Opening the exact directory can succeed without search access.
+            let _ = present(parent.symlink_metadata(name))?;
+            Ok(parent)
+        })? {
+            sync_dir(&parent)?;
+        }
         sync_dir(&recovery)?;
         Ok(Some(self.recovery.path.join(name)))
     }
@@ -179,25 +200,41 @@ impl VaultDir {
             Parked::Shared(path) => Ok(CaptureCleanup::Retained { path }),
             Parked::Private { dir, path } => {
                 let name = path.file_name().expect("recovery captures have a name");
-                let cleanup = match present(dir.symlink_metadata(name))? {
-                    None => SlotCleanup::Absent,
-                    Some(metadata) if entry_kind(&metadata) == EntryKind::File => {
+                let removed = match present(dir.symlink_metadata(name)) {
+                    Ok(None) => {
+                        sync_dir(&dir)?;
+                        return Ok(CaptureCleanup::Absent);
+                    }
+                    Ok(Some(metadata)) if entry_kind(&metadata) == EntryKind::File => {
                         #[cfg(all(test, target_os = "linux"))]
                         super::tests::before_clean_slot(&path);
                         platform::clean_slot(&dir, name, expected, before_unlink)?
                     }
-                    Some(_) => SlotCleanup::Retained,
-                };
-                match cleanup {
-                    SlotCleanup::Removed => Ok(CaptureCleanup::Removed),
-                    SlotCleanup::Retained if present(dir.symlink_metadata(name))?.is_some() => {
-                        Ok(CaptureCleanup::Retained { path })
+                    Ok(Some(_)) => false,
+                    #[cfg(windows)]
+                    Err(error) if platform::is_delete_pending(&error) => {
+                        return Ok(CaptureCleanup::Retained { path });
                     }
-                    SlotCleanup::Absent | SlotCleanup::Retained => {
+                    Err(error) => return Err(error),
+                };
+                if removed {
+                    return Ok(CaptureCleanup::Removed);
+                }
+                match present(dir.symlink_metadata(name)) {
+                    Ok(Some(_)) => Ok(CaptureCleanup::Retained { path }),
+                    Ok(None) => {
                         // A pending disposal can settle once the missing name is durable.
                         sync_dir(&dir)?;
                         Ok(CaptureCleanup::Absent)
                     }
+                    #[cfg(windows)]
+                    Err(error)
+                        if error.kind() == io::ErrorKind::PermissionDenied
+                            || platform::is_delete_pending(&error) =>
+                    {
+                        Ok(CaptureCleanup::Retained { path })
+                    }
+                    Err(error) => Err(error),
                 }
             }
         }
@@ -232,9 +269,8 @@ impl VaultDir {
 
         let recovery = self.recovery.open(false)?;
         if let Some(recovery) = &recovery
-            && present(recovery.symlink_metadata(name))?.is_some()
+            && has_parked_capture(recovery, name)?
         {
-            platform::verify_parked_capture(recovery, name)?;
             if already_parked {
                 return Ok(Parked::Private {
                     dir: recovery.try_clone()?,
@@ -245,15 +281,15 @@ impl VaultDir {
             // parent. Inspect a shared slot only through that exact directory.
             let shared = self.probe_capture_source(source_path, |parent| {
                 let occupied = present(parent.symlink_metadata(name))?.is_some();
-                if !occupied {
-                    // Replay may have observed the private name before the
-                    // first operation reached the source directory barrier.
-                    sync_dir(&parent)?;
-                }
-                Ok(occupied)
+                Ok((parent, occupied))
             })?;
+            if let Some((parent, false)) = &shared {
+                // Replay may have observed the private name before the
+                // first operation reached the source directory barrier.
+                sync_dir(parent)?;
+            }
             sync_dir(recovery)?;
-            if shared == Some(true) {
+            if matches!(shared, Some((_, true))) {
                 // Both names survived, or an editor repopulated the shared
                 // slot after parking. Do not consume either independent entry.
                 return Ok(Parked::Shared(private));

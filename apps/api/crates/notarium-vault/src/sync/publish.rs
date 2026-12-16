@@ -14,7 +14,7 @@ use notarium_core::{
 use super::{ConversionPublication, HandoffTracker, VaultError, Worker};
 use crate::{
     carrier::{self, NoteCarrier},
-    filesystem::{CaptureCleanup, CapturedFile, FileStamp, VaultDir, path_error},
+    filesystem::{CaptureCleanup, CapturedFile, FileStamp, path_error},
     journal::{
         Action, ArchivedCapture, CaptureOwner, ConflictReason, ConversionName, DesiredFile,
         DiskConflict, Intent, PublishPurpose,
@@ -22,6 +22,13 @@ use crate::{
     paths::{digest, file_identity, file_stamp, note_path, same_file, vault_path},
     publication::{self, Placement, Removal},
 };
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Abandon {
+    Done,
+    ConflictRecorded,
+    Active,
+}
 
 impl Worker<'_> {
     pub(super) async fn confirm_observation(
@@ -82,7 +89,7 @@ impl Worker<'_> {
                         .is_some_and(|(path, old)| path == source && Some(old) != stamp))
         });
         match pending.cloned() {
-            Some(mut intent) => self.abandon_preparation(&mut intent),
+            Some(mut intent) => Ok(self.abandon_preparation(&mut intent)? == Abandon::Done),
             None => Ok(true),
         }
     }
@@ -498,7 +505,7 @@ impl Worker<'_> {
         else {
             return Ok(false);
         };
-        self.confirm_installation(intent, stamp, captured, previous)
+        self.confirm_installation(intent, stamp, captured, previous, None)
             .await
     }
 
@@ -510,6 +517,7 @@ impl Worker<'_> {
         stamp: FileStamp,
         captured: Option<CapturedFile>,
         previous: Option<VaultObservation>,
+        known_handoffs: Option<&[VaultHandoff]>,
     ) -> Result<bool, VaultError> {
         let Action::Publish(action) = &intent.action else {
             unreachable!("installation requires a publication intent");
@@ -534,7 +542,7 @@ impl Worker<'_> {
         let ctx = &self.config.context;
         if self
             .store
-            .read_vault_note(ctx, &desired.note)
+            .vault_note_head(ctx, &desired.note)
             .await?
             .is_some()
         {
@@ -543,7 +551,14 @@ impl Worker<'_> {
         }
         // A conversion owns the last SQL path, including the source of
         // a move whose destination has not been acknowledged.
-        let handoffs = HandoffTracker::load(&self.store, ctx, &self.binding).await?;
+        let loaded_handoffs;
+        let handoffs = match known_handoffs {
+            Some(handoffs) => handoffs,
+            None => {
+                loaded_handoffs = HandoffTracker::load(&self.store, ctx, &self.binding).await?;
+                &loaded_handoffs
+            }
+        };
         if let Some(handoff) = handoffs
             .iter()
             .find(|handoff| handoff.new_note.is_some() && handoff.old_note == desired.note)
@@ -583,7 +598,11 @@ impl Worker<'_> {
             self.forget_observation(old).await?;
         }
         self.finish_publication(intent, captured)?;
-        self.recover_withdrawal(&withdrawal).await?;
+        // During recovery, defer withdrawal execution to the post-loop pass so
+        // a sibling conversion intent reuses the same planned withdrawal.
+        if known_handoffs.is_none() {
+            self.recover_withdrawal(&withdrawal).await?;
+        }
         Ok(false)
     }
 
@@ -619,7 +638,7 @@ impl Worker<'_> {
         if let Some(intent) = &mut previous {
             match publication::is_empty_preparation(self.vault, intent) {
                 Ok(true) => {
-                    if self.abandon_preparation(intent)? {
+                    if self.abandon_preparation(intent)? == Abandon::Done {
                         previous = None;
                     }
                 }
@@ -642,11 +661,18 @@ impl Worker<'_> {
                 if prior.desired.note == desired.note && prior.purpose == purpose
                     && (prior.abandoned || prior.desired.revision != desired.revision
                         || purpose == PublishPurpose::ConflictCopy));
-            if !superseded || !self.abandon_preparation(intent)? {
+            if !superseded {
                 self.conflict(&target, ConflictReason::UnresolvedPublication, None)?;
                 return Ok(None);
             }
-            previous = None;
+            match self.abandon_preparation(intent)? {
+                Abandon::Done => previous = None,
+                Abandon::ConflictRecorded => return Ok(None),
+                Abandon::Active => {
+                    self.conflict(&target, ConflictReason::UnresolvedPublication, None)?;
+                    return Ok(None);
+                }
+            }
         }
         let mut intent = match previous {
             Some(intent) => intent,
@@ -721,12 +747,20 @@ impl Worker<'_> {
         }
     }
 
-    fn abandon_preparation(&mut self, intent: &mut Intent) -> Result<bool, VaultError> {
+    fn abandon_preparation(&mut self, intent: &mut Intent) -> Result<Abandon, VaultError> {
+        self.abandon_preparation_as(intent, None)
+    }
+
+    fn abandon_preparation_as(
+        &mut self,
+        intent: &mut Intent,
+        owner_override: Option<CaptureOwner>,
+    ) -> Result<Abandon, VaultError> {
         if !matches!(&intent.action, Action::Publish(_)) {
-            return Ok(false);
+            return Ok(Abandon::Active);
         }
         if !self.recover_stage_if_missing(intent)? {
-            return Ok(false);
+            return Ok(Abandon::ConflictRecorded);
         }
         let Action::Publish(action) = &intent.action else {
             unreachable!("checked above");
@@ -734,8 +768,11 @@ impl Worker<'_> {
         if !action.abandoned {
             match publication::is_unapplied(self.vault, intent) {
                 Ok(true) => {}
-                Ok(false) => return Ok(false),
-                Err(error) if path_error(&error) => return Ok(false),
+                Ok(false) => return Ok(Abandon::Active),
+                Err(error) if path_error(&error) => {
+                    self.conflict(&intent.target, ConflictReason::UnsafePath, None)?;
+                    return Ok(Abandon::ConflictRecorded);
+                }
                 Err(error) => return Err(error.into()),
             }
             if let Action::Publish(action) = &mut intent.action {
@@ -764,7 +801,7 @@ impl Worker<'_> {
                 Ok(false) => None,
                 Err(error) if path_error(&error) => {
                     self.conflict(&intent.target, ConflictReason::UnsafePath, None)?;
-                    return Ok(false);
+                    return Ok(Abandon::ConflictRecorded);
                 }
                 Err(error) => return Err(error.into()),
             }
@@ -772,7 +809,13 @@ impl Worker<'_> {
             action.staged.as_ref()
         };
         if let Some(expected) = staged {
-            let owner = CaptureOwner::Note(action.desired.note.clone());
+            let owner = owner_override.unwrap_or_else(|| {
+                if action.purpose == PublishPurpose::Conversion {
+                    CaptureOwner::Conversion(action.desired.note.clone())
+                } else {
+                    CaptureOwner::Note(action.desired.note.clone())
+                }
+            });
             self.clean_captured(
                 intent.id,
                 &intent.target,
@@ -793,14 +836,14 @@ impl Worker<'_> {
                         ConflictReason::UnresolvedPublication,
                         Some(slot.clone()),
                     )?;
-                    return Ok(false);
+                    return Ok(Abandon::ConflictRecorded);
                 }
                 Ok(None) => {
                     self.clear_conflict(&slot)?;
                 }
                 Err(error) if path_error(&error) => {
                     self.conflict(&intent.target, ConflictReason::UnsafePath, None)?;
-                    return Ok(false);
+                    return Ok(Abandon::ConflictRecorded);
                 }
                 Err(error) => return Err(error.into()),
             }
@@ -817,13 +860,22 @@ impl Worker<'_> {
         // The destination may have received its only notification while
         // the name was reserved, even when the source disappeared later.
         self.retry_paths.insert(intent.target.clone());
-        Ok(true)
+        Ok(Abandon::Done)
     }
 
     fn finish_publication(
         &mut self,
         intent: Intent,
         captured: Option<CapturedFile>,
+    ) -> Result<(), VaultError> {
+        self.finish_publication_as(intent, captured, None)
+    }
+
+    fn finish_publication_as(
+        &mut self,
+        intent: Intent,
+        captured: Option<CapturedFile>,
+        owner_override: Option<CaptureOwner>,
     ) -> Result<(), VaultError> {
         let Action::Publish(action) = &intent.action else {
             unreachable!("publication requires a publication intent");
@@ -837,11 +889,13 @@ impl Worker<'_> {
             None
         };
         if let Some(captured) = captured {
-            let owner = if action.purpose == PublishPurpose::Conversion {
-                CaptureOwner::Conversion(note.clone())
-            } else {
-                CaptureOwner::Note(note.clone())
-            };
+            let owner = owner_override.unwrap_or_else(|| {
+                if action.purpose == PublishPurpose::Conversion {
+                    CaptureOwner::Conversion(note.clone())
+                } else {
+                    CaptureOwner::Note(note.clone())
+                }
+            });
             self.clean_captured(intent.id, &intent.target, captured, owner)?;
         }
         self.journal.finish_intent(&intent)?;
@@ -1003,6 +1057,9 @@ impl Worker<'_> {
 
     pub(super) fn has_pending_cleanup(&self, old: &NoteId, successor: &NoteId) -> bool {
         self.journal.intents_for_note(old).next().is_some()
+            || self.journal.intents_for_note(successor).any(|intent| {
+                matches!(&intent.action, Action::Publish(action) if action.purpose == PublishPurpose::Conversion)
+            })
             || self
                 .journal
                 .captures_for_note(old)
@@ -1479,85 +1536,53 @@ impl Worker<'_> {
         let mut desired = desired(&current, bytes.as_bytes());
         desired.conversion_path = note_path(&current.folders, &current.slug).ok();
         // The worker may have replaced the source just before the writer
-        // converted the previous binding, or a previous conversion intent
-        // may belong to a superseded revision or chained successor.
-        let installed = self.journal.intents_at(target).find(|intent| {
-            matches!(&intent.action, Action::Publish(action)
-                if action.purpose == PublishPurpose::Note && !action.abandoned
-                && action.desired.note == handoff.old_note
-                && action.expected.as_ref().is_some_and(|old| same_file(&handoff.observation.file, old)))
-        });
-        let current_conversion = self.journal.intents_at(target).find(|intent| {
-            matches!(&intent.action, Action::Publish(action)
-                if action.purpose == PublishPurpose::Conversion && !action.abandoned
-                && action.desired.same_revision_bytes(&desired))
-        });
-        let prior_conversion = self.journal.intents_at(target).find(|intent| {
-            matches!(&intent.action, Action::Publish(action)
-                if action.purpose == PublishPurpose::Conversion
-                && (action.abandoned || !action.desired.same_revision_bytes(&desired)))
-        });
-        let planned = current_conversion.is_some();
-        let mut transfer = None;
-        let mut supersede = None;
-        let expected = if let Some(intent) = installed
-            .or(prior_conversion)
-            .or(current_conversion)
+        // converted the previous binding, or previous conversion intents
+        // may belong to superseded revisions or chained successors.
+        let installed = self
+            .journal
+            .intents_at(target)
+            .find(|intent| {
+                matches!(&intent.action, Action::Publish(action)
+                    if action.purpose == PublishPurpose::Note && !action.abandoned
+                    && action.desired.note == handoff.old_note
+                    && action.expected.as_ref().is_some_and(|old| same_file(&handoff.observation.file, old)))
+            })
+            .cloned();
+        let current_conversion = self
+            .journal
+            .intents_at(target)
+            .find(|intent| {
+                matches!(&intent.action, Action::Publish(action)
+                    if action.purpose == PublishPurpose::Conversion && !action.abandoned
+                    && action.desired.same_revision_bytes(&desired))
+            })
+            .cloned();
+        let mut prior_conversions: Vec<Intent> = self
+            .journal
+            .intents_at(target)
+            .filter(|intent| {
+                matches!(&intent.action, Action::Publish(action)
+                    if action.purpose == PublishPurpose::Conversion
+                    && (action.abandoned || !action.desired.same_revision_bytes(&desired)))
+            })
             .cloned()
-        {
-            let Action::Publish(action) = &intent.action else {
-                unreachable!("selected a publication");
-            };
-            let mut expected = action.expected.clone();
-            if !action.abandoned {
-                match publication::recover_published(self.vault, &intent) {
-                    Ok(Some(Placement::Applied { stamp, captured })) => {
-                        if action.purpose == PublishPurpose::Conversion
-                            && &action.desired.note == successor
-                        {
-                            return self
-                                .finish_conversion_handoff(handoff, intent, stamp, captured)
-                                .await;
-                        }
-                        expected = Some(stamp);
-                        transfer = Some((intent, captured));
-                    }
-                    Ok(Some(Placement::Conflict(path))) => {
-                        self.conflict(target, ConflictReason::ChangedWhilePublishing, path)?;
-                        return Ok(ConversionPublication::Pending);
-                    }
-                    Ok(None) if action.purpose == PublishPurpose::Note => {
-                        self.conflict(target, ConflictReason::ChangedWhilePublishing, None)?;
-                        return Ok(ConversionPublication::Pending);
-                    }
-                    Ok(None) => {
-                        if action.purpose == PublishPurpose::Conversion
-                            && !action.desired.same_revision_bytes(&desired)
-                        {
-                            supersede = Some(intent);
-                        }
-                    }
-                    Err(error) if path_error(&error) => {
-                        self.conflict(target, ConflictReason::UnsafePath, None)?;
-                        return Ok(ConversionPublication::Pending);
-                    }
-                    Err(error) => return Err(error.into()),
+            .collect();
+        let planned = current_conversion.is_some();
+        let transfer_owner = CaptureOwner::Note(handoff.old_note.clone());
+        let mut transfer = None;
+        let mut applied_successor = None;
+        let expected = if let Some(intent) = installed {
+            match publication::recover_published(self.vault, &intent) {
+                Ok(Some(Placement::Applied { stamp, captured })) => {
+                    transfer = Some((intent, captured));
+                    Some(stamp)
                 }
-            } else if action.purpose == PublishPurpose::Conversion {
-                supersede = Some(intent);
-            }
-            expected
-        } else {
-            match self.read_disk(target) {
-                Ok(Some(file)) if same_file(&handoff.observation.file, &file.stamp) => {
-                    Some(file.stamp)
-                }
-                Ok(Some(_)) => {
-                    self.conflict(target, ConflictReason::ChangedWhilePublishing, None)?;
+                Ok(Some(Placement::Conflict(path))) => {
+                    self.conflict(target, ConflictReason::ChangedWhilePublishing, path)?;
                     return Ok(ConversionPublication::Pending);
                 }
                 Ok(None) => {
-                    self.conflict(target, ConflictReason::UnresolvedPublication, None)?;
+                    self.conflict(target, ConflictReason::ChangedWhilePublishing, None)?;
                     return Ok(ConversionPublication::Pending);
                 }
                 Err(error) if path_error(&error) => {
@@ -1566,48 +1591,127 @@ impl Worker<'_> {
                 }
                 Err(error) => return Err(error.into()),
             }
-        };
-        if let Some((prior, captured)) = transfer {
-            // A crash between these journal operations leaves both records.
-            // Reuse the conversion plan on replay before retiring the first.
-            if !planned {
-                publication::plan(
-                    &mut self.journal,
-                    target.to_owned(),
-                    expected.clone(),
-                    desired.clone(),
-                    PublishPurpose::Conversion,
-                    None,
-                )?;
-            }
-            // Both the original inode and its replacement belong to this
-            // conversion. A receipt replay must retry disposal of either.
-            self.finish_publication(prior, captured)?;
-        }
-        if let Some(mut prior) = supersede {
-            // Persist the successor conversion plan carrying the transferred
-            // expected stamp before retiring the superseded conversion intent.
-            if !planned {
-                publication::plan(
-                    &mut self.journal,
-                    target.to_owned(),
-                    expected.clone(),
-                    desired.clone(),
-                    PublishPurpose::Conversion,
-                    None,
-                )?;
-            }
-            if !self.abandon_preparation(&mut prior)? {
-                if matches!(&prior.action, Action::Publish(action) if !action.abandoned)
-                    && !self
-                        .journal
-                        .conflicts()
-                        .contains_key(target.to_string_lossy().as_ref())
-                {
-                    self.conflict(target, ConflictReason::UnresolvedPublication, None)?;
+        } else {
+            let mut applied_prior_idx = None;
+            let mut applied_prior = None;
+            for (idx, prior) in prior_conversions.iter().enumerate() {
+                let Action::Publish(action) = &prior.action else {
+                    unreachable!("selected a conversion publication");
+                };
+                if action.abandoned {
+                    continue;
                 }
-                return Ok(ConversionPublication::Pending);
+                match publication::recover_published(self.vault, prior) {
+                    Ok(Some(Placement::Applied { stamp, captured })) => {
+                        applied_prior_idx = Some(idx);
+                        applied_prior = Some((stamp, captured));
+                        break;
+                    }
+                    Ok(Some(Placement::Conflict(path))) => {
+                        self.conflict(target, ConflictReason::ChangedWhilePublishing, path)?;
+                        return Ok(ConversionPublication::Pending);
+                    }
+                    Ok(None) => {}
+                    Err(error) if path_error(&error) => {
+                        self.conflict(target, ConflictReason::UnsafePath, None)?;
+                        return Ok(ConversionPublication::Pending);
+                    }
+                    Err(error) => return Err(error.into()),
+                }
             }
+            if let (Some(idx), Some((stamp, captured))) = (applied_prior_idx, applied_prior) {
+                let prior = prior_conversions.remove(idx);
+                let Action::Publish(action) = &prior.action else {
+                    unreachable!("selected a conversion publication");
+                };
+                if &action.desired.note == successor {
+                    applied_successor = Some((prior, stamp, captured));
+                    None
+                } else {
+                    transfer = Some((prior, captured));
+                    Some(stamp)
+                }
+            } else if let Some(current) = current_conversion {
+                let Action::Publish(action) = &current.action else {
+                    unreachable!("selected a conversion publication");
+                };
+                let expected = action.expected.clone();
+                match publication::recover_published(self.vault, &current) {
+                    Ok(Some(Placement::Applied { stamp, captured })) => {
+                        applied_successor = Some((current, stamp, captured));
+                        None
+                    }
+                    Ok(Some(Placement::Conflict(path))) => {
+                        self.conflict(target, ConflictReason::ChangedWhilePublishing, path)?;
+                        return Ok(ConversionPublication::Pending);
+                    }
+                    Ok(None) => expected,
+                    Err(error) if path_error(&error) => {
+                        self.conflict(target, ConflictReason::UnsafePath, None)?;
+                        return Ok(ConversionPublication::Pending);
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            } else if let Some(prior) = prior_conversions.first() {
+                let Action::Publish(action) = &prior.action else {
+                    unreachable!("selected a conversion publication");
+                };
+                action.expected.clone()
+            } else {
+                match self.read_disk(target) {
+                    Ok(Some(file)) if same_file(&handoff.observation.file, &file.stamp) => {
+                        Some(file.stamp)
+                    }
+                    Ok(Some(_)) => {
+                        self.conflict(target, ConflictReason::ChangedWhilePublishing, None)?;
+                        return Ok(ConversionPublication::Pending);
+                    }
+                    Ok(None) => {
+                        self.conflict(target, ConflictReason::UnresolvedPublication, None)?;
+                        return Ok(ConversionPublication::Pending);
+                    }
+                    Err(error) if path_error(&error) => {
+                        self.conflict(target, ConflictReason::UnsafePath, None)?;
+                        return Ok(ConversionPublication::Pending);
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        };
+        if applied_successor.is_none()
+            && (transfer.is_some() || !prior_conversions.is_empty())
+            && !planned
+        {
+            // Persist the successor conversion plan carrying the transferred
+            // expected stamp before retiring any prior intent.
+            publication::plan(
+                &mut self.journal,
+                target.to_owned(),
+                expected.clone(),
+                desired.clone(),
+                PublishPurpose::Conversion,
+                None,
+            )?;
+        }
+        if let Some((prior, captured)) = transfer {
+            // Both the original inode and any chained replacement belong to
+            // handoff.old_note so cleanup tracking survives A -> B -> C.
+            self.finish_publication_as(prior, captured, Some(transfer_owner.clone()))?;
+        }
+        for mut prior in prior_conversions {
+            match self.abandon_preparation_as(&mut prior, Some(transfer_owner.clone()))? {
+                Abandon::Done => {}
+                Abandon::ConflictRecorded => return Ok(ConversionPublication::Pending),
+                Abandon::Active => {
+                    self.conflict(target, ConflictReason::UnresolvedPublication, None)?;
+                    return Ok(ConversionPublication::Pending);
+                }
+            }
+        }
+        if let Some((intent, stamp, captured)) = applied_successor {
+            return self
+                .finish_conversion_handoff(handoff, intent, stamp, captured)
+                .await;
         }
         let Some((intent, Placement::Applied { stamp, captured })) = self.place(
             target.to_owned(),
@@ -1737,12 +1841,11 @@ impl Worker<'_> {
             return Ok(true);
         }
         let slot = publication::slot(intent)?;
-        let displaced = VaultDir::displaced_slot(&slot)?;
         match publication::recover_installation(
             self.vault,
             stage.clone(),
             action.expected.as_ref(),
-            [&slot, &displaced],
+            &slot,
         ) {
             Ok(Placement::Applied { captured, .. }) => {
                 self.finish_publication(intent.clone(), captured)?;
@@ -1799,8 +1902,14 @@ impl Worker<'_> {
                                 &desired.note,
                             )
                             .await?;
-                        self.confirm_installation(intent, stamp, captured, expected)
-                            .await?;
+                        self.confirm_installation(
+                            intent,
+                            stamp,
+                            captured,
+                            expected,
+                            Some(handoffs),
+                        )
+                        .await?;
                         continue;
                     }
                     self.finish_publication(intent, captured)?;
@@ -1834,9 +1943,13 @@ impl Worker<'_> {
                     // once the current placement and room pin are known.
                     let latest = self
                         .store
-                        .read_vault_note(&self.config.context, &desired.note)
+                        .vault_note_head(&self.config.context, &desired.note)
                         .await?;
-                    if latest.is_none_or(|note| note.note.revision != desired.revision) {
+                    let orphan_conversion =
+                        action.purpose == PublishPurpose::Conversion && target_handoff.is_none();
+                    if orphan_conversion
+                        || latest.is_none_or(|head| head.revision != desired.revision)
+                    {
                         // A superseded or purged conversion intent may hold the
                         // only witness for a replaced plaintext file at target.
                         // Transfer that witness to a durable withdrawal first.
@@ -1848,7 +1961,13 @@ impl Worker<'_> {
                         {
                             self.plan_withdrawal(&intent.target, expected, &handoff.old_note)?;
                         }
-                        self.abandon_preparation(&mut intent)?;
+                        if self.abandon_preparation(&mut intent)? == Abandon::Active {
+                            self.conflict(
+                                &intent.target,
+                                ConflictReason::UnresolvedPublication,
+                                None,
+                            )?;
+                        }
                     } else if !self.recover_stage_if_missing(&mut intent)? {
                         continue;
                     }

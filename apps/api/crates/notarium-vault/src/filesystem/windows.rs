@@ -18,8 +18,8 @@ use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt, OpenOptionsMaybeD
 use cap_std::fs::{Dir, File, Metadata, MetadataExt, OpenOptions, OpenOptionsExt};
 use windows_sys::Win32::{
     Foundation::{
-        ERROR_NO_TOKEN, ERROR_SHARING_VIOLATION, GENERIC_READ, GENERIC_WRITE, HANDLE,
-        INVALID_HANDLE_VALUE, LocalFree,
+        ERROR_DELETE_PENDING, ERROR_NO_TOKEN, ERROR_SHARING_VIOLATION, GENERIC_READ, GENERIC_WRITE,
+        HANDLE, INVALID_HANDLE_VALUE, LocalFree,
     },
     Security::{
         ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, AclSizeInformation,
@@ -46,10 +46,7 @@ use windows_sys::Win32::{
 };
 use windows_sys::core::BOOL;
 
-use super::{
-    FileIdentity, FileStamp, SlotCleanup, conflict, invalid, observe_open, present,
-    same_file_content,
-};
+use super::{FileIdentity, FileStamp, conflict, invalid, observe_open, present, same_file_content};
 
 pub fn system_data_path() -> io::Result<PathBuf> {
     let mut next = null_mut();
@@ -518,26 +515,31 @@ pub fn check_conversion_parent(_parent: &Dir) -> io::Result<()> {
     ))
 }
 
+pub(super) fn is_delete_pending(error: &io::Error) -> bool {
+    error.raw_os_error() == Some(ERROR_DELETE_PENDING as i32)
+}
+
 pub(super) fn clean_slot(
     parent: &Dir,
     name: &OsStr,
     expected: &FileStamp,
     before_unlink: impl FnOnce() -> io::Result<()>,
-) -> io::Result<SlotCleanup> {
+) -> io::Result<bool> {
     let mut options = OpenOptions::new();
     options
         .read(true)
         .access_mode(GENERIC_READ | DELETE)
         // Classic disposition unlinks on the last close. Exclude readers
-        // as well so this function can confirm the name is gone on return.
+        // as well. A zero-access handle can still delay deletion.
         .share_mode(0)
         .follow(FollowSymlinks::No);
     let mut file = match parent.open_with(name, &options) {
         Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(SlotCleanup::Absent),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(error) if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) => {
-            return Ok(SlotCleanup::Retained);
+            return Ok(false);
         }
+        Err(error) if is_delete_pending(&error) => return Ok(false),
         Err(error) => return Err(error),
     };
     let metadata = file.metadata()?;
@@ -547,13 +549,13 @@ pub(super) fn clean_slot(
         || link_count(&file, &metadata)? != 1
         || metadata.len() != expected.size
     {
-        return Ok(SlotCleanup::Retained);
+        return Ok(false);
     }
     verify_private_file(&file)?;
     let max =
         usize::try_from(expected.size).map_err(|_| invalid("file size exceeds platform limit"))?;
     if !same_file_content(&observe_open(&mut file, max)?.stamp, expected) {
-        return Ok(SlotCleanup::Retained);
+        return Ok(false);
     }
 
     before_unlink()?;
@@ -569,8 +571,20 @@ pub(super) fn clean_slot(
         )
     })?;
     drop(file);
-    sync_dir(parent)?;
-    Ok(SlotCleanup::Removed)
+    match present(parent.symlink_metadata(name)) {
+        Ok(None) => {
+            // The final close can remove the name while this cleanup is running.
+            sync_dir(parent)?;
+            Ok(true)
+        }
+        Ok(Some(_)) => Ok(false),
+        Err(error)
+            if error.kind() == io::ErrorKind::PermissionDenied || is_delete_pending(&error) =>
+        {
+            Ok(false)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 fn final_path(handle: HANDLE, volume: u32) -> io::Result<PathBuf> {

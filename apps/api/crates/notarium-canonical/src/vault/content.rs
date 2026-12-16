@@ -16,7 +16,8 @@ use notarium_syntax::unicode::{PortableFilename, lookup_key};
 use serde::Serialize;
 
 use super::{
-    VaultBinding, VaultFileStamp, VaultImport, VaultNote, VaultObservation, VaultPath, VaultSchema,
+    VaultBinding, VaultFileStamp, VaultImport, VaultNote, VaultNoteHead, VaultObservation,
+    VaultPath, VaultSchema,
     storage::{
         active_binding_tx, check_actor, check_file, check_path, delete_observation_tx,
         guarded_candidate_tx, observation_changed, observation_for_key_tx, observation_for_note_tx,
@@ -279,18 +280,21 @@ impl CanonicalStore {
             .await
     }
 
-    /// Authorized document class for the current vault note.
-    pub async fn vault_note_class(
+    /// Authorized document class and current revision for a vault note without reading CAS.
+    pub async fn vault_note_head(
         &self,
         ctx: &SpaceContext,
         note: &NoteId,
-    ) -> Result<Option<DocClass>, PortError> {
+    ) -> Result<Option<VaultNoteHead>, PortError> {
         self.with_read_tx_budget(Some(&ctx.budget), |tx| {
             let ctx = ctx.clone();
             let note = note.clone();
             Box::pin(async move {
                 let meta = load_note_metadata_tx(tx, &ctx, &note, VaultRead::Document).await?;
-                Ok(meta.map(|m| m.class))
+                Ok(meta.map(|m| VaultNoteHead {
+                    class: m.class,
+                    revision: m.note.revision,
+                }))
             })
         })
         .await

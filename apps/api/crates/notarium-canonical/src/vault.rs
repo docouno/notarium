@@ -105,6 +105,12 @@ pub struct VaultNote {
     pub carrier_digest: ContentDigest,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VaultNoteHead {
+    pub class: DocClass,
+    pub revision: RevisionId,
+}
+
 /// A live canonical folder at a binding-relative sibling name.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct VaultFolder {

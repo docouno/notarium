@@ -12,7 +12,7 @@ use cap_fs_ext::{
 use cap_std::fs::{Dir, DirBuilder, DirBuilderExt, File, Metadata, OpenOptions, OpenOptionsExt};
 use rustix::fs::{RenameFlags, renameat_with};
 
-use super::{FileIdentity, FileStamp, SlotCleanup, conflict, invalid};
+use super::{FileIdentity, FileStamp, conflict, invalid};
 #[cfg(target_os = "linux")]
 use super::{observe_open, same_file_content};
 
@@ -154,20 +154,14 @@ pub fn same_read_metadata(before: &Metadata, after: &Metadata) -> io::Result<boo
 }
 
 pub fn still_names(parent: &Dir, name: &OsStr, file: &File) -> io::Result<bool> {
-    Ok(named_file_matches(parent, name, file)?.unwrap_or(false))
-}
-
-fn named_file_matches(parent: &Dir, name: &OsStr, file: &File) -> io::Result<Option<bool>> {
     let Some(actual) = super::present(parent.symlink_metadata(name))? else {
-        return Ok(None);
+        return Ok(false);
     };
     let opened = file.metadata()?;
-    Ok(Some(
-        actual.is_file()
-            && actual.nlink() == 1
-            && identity(&actual) == identity(&opened)
-            && same_read_metadata(&opened, &actual)?,
-    ))
+    Ok(actual.is_file()
+        && actual.nlink() == 1
+        && identity(&actual) == identity(&opened)
+        && same_read_metadata(&opened, &actual)?)
 }
 
 fn identity(metadata: &Metadata) -> FileIdentity {
@@ -431,19 +425,15 @@ pub fn probe_conversion(parent: &Dir, from: &OsStr, to: &OsStr) -> io::Result<()
 
 #[cfg(target_os = "macos")]
 pub(super) fn clean_slot(
-    parent: &Dir,
-    name: &OsStr,
+    _parent: &Dir,
+    _name: &OsStr,
     _expected: &FileStamp,
     _before_unlink: impl FnOnce() -> io::Result<()>,
-) -> io::Result<SlotCleanup> {
+) -> io::Result<bool> {
     // An ordinary process cannot acquire a Darwin file lease. An editor can
     // still hold the captured inode writable after the namespace exchange.
     // Keep that inode and the durable conflict until explicit resolution.
-    match parent.symlink_metadata(name) {
-        Ok(_) => Ok(SlotCleanup::Retained),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(SlotCleanup::Absent),
-        Err(error) => Err(error),
-    }
+    Ok(false)
 }
 
 #[cfg(target_os = "linux")]
@@ -452,28 +442,28 @@ pub(super) fn clean_slot(
     name: &OsStr,
     expected: &FileStamp,
     before_unlink: impl FnOnce() -> io::Result<()>,
-) -> io::Result<SlotCleanup> {
+) -> io::Result<bool> {
     // The caller has already relocated the inode into the verified private
     // recovery directory. The lease excludes users of the captured inode.
     let Some(before) = super::present(parent.symlink_metadata(name))? else {
-        return Ok(SlotCleanup::Absent);
+        return Ok(false);
     };
     if !before.is_file() || before.nlink() != 1 || identity(&before) != expected.identity {
-        return Ok(SlotCleanup::Retained);
+        return Ok(false);
     }
     let mut options = OpenOptions::new();
     options.read(true).nonblock(true).follow(FollowSymlinks::No);
     let mut file = match parent.open_with(name, &options) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(SlotCleanup::Absent),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
         result => result?,
     };
     let info = file.metadata()?;
     if !info.is_file() || identity(&info) != expected.identity || info.nlink() != 1 {
-        return Ok(SlotCleanup::Retained);
+        return Ok(false);
     }
 
     if !linux::try_read_lease(&file)? {
-        return Ok(SlotCleanup::Retained);
+        return Ok(false);
     }
 
     let max =
@@ -481,31 +471,21 @@ pub(super) fn clean_slot(
     if info.len() != expected.size
         || !same_file_content(&observe_open(&mut file, max)?.stamp, expected)
     {
-        return Ok(SlotCleanup::Retained);
+        return Ok(false);
     }
-    match named_file_matches(parent, name, &file)? {
-        None => return Ok(SlotCleanup::Absent),
-        Some(false) => return Ok(SlotCleanup::Retained),
-        Some(true) => {}
-    }
-    if !linux::read_lease_intact(&file)? {
-        return Ok(SlotCleanup::Retained);
+    if !still_names(parent, name, &file)? || !linux::read_lease_intact(&file)? {
+        return Ok(false);
     }
     before_unlink()?;
-    if !linux::read_lease_intact(&file)? {
-        return Ok(SlotCleanup::Retained);
-    }
-    match named_file_matches(parent, name, &file)? {
-        None => return Ok(SlotCleanup::Absent),
-        Some(false) => return Ok(SlotCleanup::Retained),
-        Some(true) => {}
+    if !linux::read_lease_intact(&file)? || !still_names(parent, name, &file)? {
+        return Ok(false);
     }
     match parent.remove_file(name) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(SlotCleanup::Absent),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
         result => result?,
     }
     sync_dir(parent)?;
-    Ok(SlotCleanup::Removed)
+    Ok(true)
 }
 
 #[cfg(target_os = "linux")]

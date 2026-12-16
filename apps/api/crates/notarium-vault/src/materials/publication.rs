@@ -520,7 +520,9 @@ impl ReservedMaterials {
         vault: &VaultDir,
         note: &NoteId,
     ) -> Result<(), MaterialError> {
-        self.update_ability(vault, note, None)
+        self.update_ability(vault, note, None)?;
+        self.invalid_paths.remove(note);
+        Ok(())
     }
 
     pub fn retain_abilities(
@@ -796,13 +798,10 @@ impl ReservedMaterials {
         mode: Option<PublishMode<'_>>,
     ) -> Result<(), MaterialError> {
         let path = record.target.path().to_owned();
-        let backup = VaultDir::displaced_slot(slot)?;
         let expected = record.current.as_ref().map(|item| &item.stamp);
         let desired = next.as_ref().map(|item| &item.stamp);
 
-        let before = vault.matches_stamp(&path, expected)?
-            && vault.matches_stamp(slot, desired)?
-            && vault.entry_kind(&backup)?.is_none();
+        let before = vault.matches_stamp(&path, expected)? && vault.matches_stamp(slot, desired)?;
         if before && mode.is_none() {
             // Startup may settle an applied swap. An unpublished stage has
             // no current authorization; the caller will re-read the tip.
@@ -818,18 +817,8 @@ impl ReservedMaterials {
         } else {
             Ok(())
         };
-        let stage_present = vault.entry_kind(slot)?.is_some();
-        let backup_present = vault.entry_kind(&backup)?.is_some();
-        let displaced = match (stage_present, backup_present) {
-            (true, false) => Some(slot),
-            (false, true) => Some(backup.as_path()),
-            _ => None,
-        };
-        let capture_accounted_for = if expected.is_some() {
-            displaced.is_some()
-        } else {
-            !stage_present && !backup_present
-        };
+        let slot_present = vault.entry_kind(slot)?.is_some();
+        let capture_accounted_for = slot_present == expected.is_some();
 
         let applied = capture_accounted_for
             && if let Some(desired) = desired {
@@ -842,7 +831,7 @@ impl ReservedMaterials {
             // Reestablish durability when replay observes an already applied
             // namespace change, including one whose original flush failed.
             vault.sync_parent(&path)?;
-            record.pending = expected.zip(displaced).map(|(old, slot)| Pending::Cleanup {
+            record.pending = expected.map(|old| Pending::Cleanup {
                 slot: slot.to_path_buf(),
                 displaced: old.clone(),
                 disposing: false,
@@ -855,11 +844,10 @@ impl ReservedMaterials {
             if let Err(error) = syscall
                 && vault.matches_stamp(&path, expected)?
                 && vault.matches_stamp(slot, desired)?
-                && vault.entry_kind(&backup)?.is_none()
             {
                 return Err(error.into());
             }
-            if stage_present {
+            if slot_present {
                 self.archive_slot(
                     vault,
                     slot.to_path_buf(),
@@ -867,14 +855,7 @@ impl ReservedMaterials {
                     None,
                 )?;
             }
-            if backup_present {
-                self.archive_slot(vault, backup, ReservedConflictKind::DisplacedChange, None)?;
-            }
-            if expected.is_some()
-                && !stage_present
-                && !backup_present
-                && !vault.matches_stamp(&path, expected)?
-            {
+            if expected.is_some() && !slot_present && !vault.matches_stamp(&path, expected)? {
                 // A missing shared slot does not prove that the displaced
                 // object was retired. Keep this evidence after unbinding.
                 self.archive_slot(
@@ -1106,6 +1087,26 @@ mod tests {
             cursor: SpaceSeq::ZERO,
         };
         (directory, roots, binding)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn withdrawing_an_ability_clears_its_invalid_path_conflict() {
+        let (_directory, roots, binding) = fixture();
+        let vault = roots.vault().unwrap();
+        let mut state = ReservedMaterials::open(roots.private_dir(), &binding).unwrap();
+        let note = NoteId::from_bytes([1; 16]);
+        let conflict = ReservedConflict {
+            path: ".abilities/nonportable?.md".into(),
+            kind: ReservedConflictKind::InvalidPath,
+            preserved_path: None,
+        };
+        state.invalid_paths.insert(note.clone(), conflict.clone());
+        assert_eq!(state.conflicts().next(), Some(&conflict));
+
+        state.withdraw_ability(vault, &note).unwrap();
+
+        assert!(state.conflicts().next().is_none());
     }
 
     #[cfg(unix)]

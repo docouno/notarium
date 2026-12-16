@@ -1022,12 +1022,12 @@ impl Worker<'_> {
         if !self.old_name_left(&old, relative)? {
             return Ok(None);
         }
-        let class = self
+        let head = self
             .store
-            .vault_note_class(&self.config.context, &old.note)
+            .vault_note_head(&self.config.context, &old.note)
             .await?;
-        Ok(class
-            .filter(|class| carrier.is_none_or(|c| *class == c.class))
+        Ok(head
+            .filter(|head| carrier.is_none_or(|c| head.class == c.class))
             .map(|_| old))
     }
 
