@@ -24,9 +24,10 @@ use serde::{Deserialize, Serialize};
 use super::{FIELDS_SCHEMA_PATH, no_access, schema_yaml};
 use crate::{
     filesystem::{
-        CaptureCleanup, FileStamp, PublishMode, VaultDir, path_error, random_digest, sync_dir,
+        CaptureCleanup, FileStamp, PublishMode, VaultDir, open_private_state_dir, path_error,
+        random_digest, sync_dir,
     },
-    journal::{open_or_create, read_records, write_record},
+    journal::{read_records, write_record},
     paths::{digest, file_identity, watcher_key},
 };
 
@@ -224,11 +225,11 @@ impl ReservedMaterials {
     /// Use a generation-specific journal and reject mismatched history or roots.
     /// The vault worker holds the private worker lock for the journal lifetime.
     pub fn open(private_root: &Dir, binding: &VaultBinding) -> Result<Self, MaterialError> {
-        let space_dir = open_or_create(
+        let space_dir = open_private_state_dir(
             private_root,
             &format!("vault-materials-{}", binding.scope.space_id),
         )?;
-        let state_dir = open_or_create(&space_dir, &binding.generation.to_hex())?;
+        let state_dir = open_private_state_dir(&space_dir, &binding.generation.to_hex())?;
         crate::journal::clear_unfinished_writes(&state_dir).map_err(MaterialError::Journal)?;
         let mut records = BTreeMap::new();
         for (name, record) in
@@ -462,6 +463,13 @@ impl ReservedMaterials {
                 {
                     self.flag_path_error(target, error)?;
                 }
+                if self
+                    .records
+                    .get(target)
+                    .is_some_and(|record| record.current.is_some())
+                {
+                    self.observe_record(vault, target)?;
+                }
             }
             // Cancel unpublished targets even if the next name is also
             // blocked. A pending operation or a real file still owns its path.
@@ -531,13 +539,6 @@ impl ReservedMaterials {
                 .get(&target)
                 .is_none_or(|record| record.conflict.is_some() || record.pending.is_some())
             {
-                // A failed rename keeps the former publications. Diagnose
-                // changes made there while the watcher was offline.
-                for prior in &stale {
-                    if self.records.contains_key(prior) {
-                        self.observe_reserved(vault, prior.path())?;
-                    }
-                }
                 return Ok(());
             }
         }
@@ -617,11 +618,9 @@ impl ReservedMaterials {
         let mut abilities = BTreeSet::new();
         let targets: Vec<_> = self.targets_under(path).cloned().collect();
         for target in targets {
-            let target_path = target.path().to_owned();
-            let mut record = self.record(&target);
             // A manual save may have won the name either before staging
             // or during publication. Both cases need a fresh authority check.
-            if record.conflict.is_some() {
+            if self.record(&target).conflict.is_some() {
                 match &target {
                     Target::Schema => {
                         self.blocked_schema = None;
@@ -631,32 +630,27 @@ impl ReservedMaterials {
                         abilities.insert(id.clone());
                     }
                 }
-                // Only the update can arbitrate an interrupted publication.
-                // Ordinary drift can also resolve at a former name while the
-                // new destination remains blocked.
-                if !record.external_change() || record.current.is_none() {
-                    continue;
-                }
             }
-            if record.pending.is_none() {
-                let expected = record.current.as_ref().map(|item| &item.stamp);
-                let matched = match vault.matches_stamp(&target_path, expected) {
-                    Ok(matched) => matched,
-                    Err(error) => {
-                        self.flag_path_error(&target, error.into())?;
-                        continue;
-                    }
-                };
-                if matched && record.external_change() {
-                    record.conflict = None;
-                    self.save(record)?;
-                } else if !matched {
-                    record.flag(ReservedConflictKind::ExternalChange);
-                    self.save(record)?;
-                }
-            }
+            self.observe_record(vault, &target)?;
         }
         Ok((schema, abilities))
+    }
+
+    fn observe_record(&mut self, vault: &VaultDir, target: &Target) -> Result<(), MaterialError> {
+        let mut record = self.record(target);
+        let expected = record.current.as_ref().map(|item| &item.stamp);
+        if record.pending.is_some() || (record.conflict.is_some() && expected.is_none()) {
+            return Ok(());
+        }
+        match vault.matches_stamp(target.path(), expected) {
+            Ok(true) if record.conflict.is_some() => record.conflict = None,
+            Ok(false) if record.conflict.is_none() => {
+                record.flag(ReservedConflictKind::ExternalChange)
+            }
+            Ok(_) => return Ok(()),
+            Err(error) => return self.flag_path_error(target, error.into()),
+        }
+        self.save(record)
     }
 
     fn update(
@@ -1761,6 +1755,55 @@ mod tests {
         assert_eq!(fs::read(root.join(path)).unwrap(), b"next");
         assert_eq!(fs::read(root.join(slot)).unwrap(), b"next");
         assert_eq!(fs::read(root.join("moved-skill.md")).unwrap(), b"first");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn restored_skill_witness_allows_respelling_after_interrupted_replacement() {
+        let (_directory, roots, binding) = fixture();
+        let vault = roots.vault().unwrap();
+        let mut state = ReservedMaterials::open(roots.private_dir(), &binding).unwrap();
+        let note = NoteId::from_bytes([1; 16]);
+        let old = PathBuf::from(".abilities/repair.md");
+        let new = PathBuf::from(".abilities/Repair.md");
+        let target = Target::Ability(note.clone(), old.clone());
+        let next = RevisionId::from_bytes([3; 16]);
+        state
+            .update(
+                vault,
+                target.clone(),
+                Some((
+                    Version::Ability(RevisionId::from_bytes([2; 16])),
+                    b"first".to_vec(),
+                )),
+            )
+            .unwrap();
+        let slot = VaultDir::operation_slot(&old, &random_digest().unwrap().to_hex()).unwrap();
+        let stamp = vault.stage(&old, &slot, b"next").unwrap();
+        let mut record = state.record(&target);
+        record.pending = Some(Pending::Ready {
+            slot: slot.clone(),
+            next: Some(Published {
+                version: Version::Ability(next.clone()),
+                stamp,
+            }),
+        });
+        state.save(record).unwrap();
+        drop(state);
+        let root = vault.path_for_watcher();
+        fs::write(root.join(&slot), b"editor").unwrap();
+        let mut state = ReservedMaterials::open(roots.private_dir(), &binding).unwrap();
+        state.recover(vault).unwrap();
+        assert_eq!(
+            state.record(&target).conflict.unwrap().kind,
+            ReservedConflictKind::PublicationUncertain
+        );
+        state
+            .update_ability(vault, &note, Some((new.clone(), next, b"next".to_vec())))
+            .unwrap();
+        assert!(!root.join(old).exists());
+        assert_eq!(fs::read(root.join(new)).unwrap(), b"next");
+        assert_eq!(fs::read(root.join(slot)).unwrap(), b"editor");
     }
 
     #[cfg(target_os = "linux")]

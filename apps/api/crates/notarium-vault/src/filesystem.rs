@@ -32,8 +32,14 @@ use unix as platform;
 use windows as platform;
 
 pub(crate) use recovery::CaptureCleanup;
-pub(crate) fn open_private_state_dir(parent: &Dir, name: &OsStr) -> io::Result<Dir> {
-    let dir = roots::open_or_create_private_dir(parent, name)?;
+pub(crate) fn open_private_state_dir(parent: &Dir, name: &str) -> io::Result<Dir> {
+    let dir = roots::open_or_create_private_dir(parent, OsStr::new(name))?;
+    platform::verify_private_dir(&dir)?;
+    Ok(dir)
+}
+pub(crate) fn open_existing_private_state_dir(parent: &Dir, name: &OsStr) -> io::Result<Dir> {
+    let dir = platform::open_child_dir(parent, name)?;
+    platform::require_same_mount(parent, &dir)?;
     platform::verify_private_dir(&dir)?;
     Ok(dir)
 }
@@ -251,8 +257,9 @@ macro_rules! slot_methods {
         /// Verify the exact selected volume can perform an atomic conversion before
         /// admitting a local Mint-and-Purge. Probe files contain only marker bytes.
         $visibility fn probe_conversion(&self, target: &Path) -> io::Result<()> {
-            let parent = self.conversion_parent(target)?;
-            self.recovery.probe(&parent)
+            self.validate_publication_path(target)?;
+            let (parent, name) = self.parent(target)?;
+            self.recovery.probe(&parent, name)
         }
     };
 }
@@ -513,13 +520,6 @@ impl VaultDir {
         Ok(())
     }
 
-    fn conversion_parent(&self, target: &Path) -> io::Result<Dir> {
-        self.validate_publication_path(target)?;
-        let (parent, name) = self.parent(target)?;
-        platform::check_conversion_target(&parent, name)?;
-        Ok(parent)
-    }
-
     pub(crate) fn matches_stamp(&self, path: &Path, stamp: Option<&FileStamp>) -> io::Result<bool> {
         let Some(stamp) = stamp else {
             return Ok(self.entry_kind(path)?.is_none());
@@ -589,7 +589,7 @@ impl VaultDir {
                     return Ok(Publication::Conflict);
                 }
                 if mode == PublishMode::Conversion {
-                    self.recovery.probe(&parent)?;
+                    self.recovery.probe(&parent, target_name)?;
                 }
                 before_namespace_change();
                 self.check_git()?;

@@ -353,10 +353,10 @@ fn native_watch(inbox: &Arc<Inbox>) -> notify::Result<RecommendedWatcher> {
 fn can_poll(error: &notify::Error, root: &Path) -> bool {
     matches!(error.kind, notify::ErrorKind::MaxFilesWatch)
         // inotify can lose a child between watch registration and its metadata
-        // lookup, returning ENOENT without attaching a path.
+        // lookup, returning an error without attaching a path.
         || (error.paths.is_empty()
             && matches!(&error.kind, notify::ErrorKind::Io(cause)
-                if cause.kind() == std::io::ErrorKind::NotFound)
+                if matches!(cause.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied))
             && root.read_dir().is_ok())
         || (matches!(error.kind, notify::ErrorKind::PathNotFound)
             || matches!(&error.kind, notify::ErrorKind::Io(error) if path_error(error)))
@@ -560,15 +560,20 @@ mod tests {
     }
 
     #[test]
-    fn pathless_enoent_falls_back_only_with_a_readable_root() {
+    fn pathless_child_errors_fall_back_only_with_a_readable_root() {
         let root = tempfile::tempdir().unwrap();
-        let gone = || notify::Error::io(std::io::ErrorKind::NotFound.into());
-        assert!(can_poll(&gone(), root.path()));
-        assert!(!can_poll(&gone(), &root.path().join("missing")));
-        assert!(!can_poll(
-            &gone().add_path(root.path().to_owned()),
-            root.path()
-        ));
+        for kind in [
+            std::io::ErrorKind::NotFound,
+            std::io::ErrorKind::PermissionDenied,
+        ] {
+            let gone = || notify::Error::io(kind.into());
+            assert!(can_poll(&gone(), root.path()));
+            assert!(!can_poll(&gone(), &root.path().join("missing")));
+            assert!(!can_poll(
+                &gone().add_path(root.path().to_owned()),
+                root.path()
+            ));
+        }
     }
 
     #[test]

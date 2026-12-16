@@ -992,6 +992,7 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
         indexes: &[
             "uq_vault_observations_path",
             "idx_vault_observations_note",
+            "idx_vault_observations_path_digest",
             "idx_vault_observations_identity",
             "idx_vault_observations_digest",
         ],
@@ -1019,6 +1020,7 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
             col("purge_seq", Int, false),
         ],
         indexes: &[
+            "idx_vault_handoffs_note",
             "idx_vault_handoffs_successor",
             "idx_vault_handoffs_path",
             "idx_vault_handoffs_identity",

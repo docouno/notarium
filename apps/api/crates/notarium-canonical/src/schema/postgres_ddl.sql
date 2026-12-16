@@ -1075,11 +1075,14 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_vault_observations_path
 CREATE INDEX IF NOT EXISTS idx_vault_observations_note
     ON vault_observations (space_id, note_id);
 
+CREATE INDEX IF NOT EXISTS idx_vault_observations_path_digest
+    ON vault_observations (space_id, path_key_blake3, binding_generation);
+
 CREATE INDEX IF NOT EXISTS idx_vault_observations_identity
-    ON vault_observations (space_id, binding_generation, disk_identity);
+    ON vault_observations (space_id, disk_identity, binding_generation);
 
 CREATE INDEX IF NOT EXISTS idx_vault_observations_digest
-    ON vault_observations (space_id, binding_generation, disk_digest);
+    ON vault_observations (space_id, disk_digest, binding_generation);
 
 CREATE TABLE IF NOT EXISTS vault_handoffs (
     space_id TEXT NOT NULL,
@@ -1103,17 +1106,20 @@ CREATE TABLE IF NOT EXISTS vault_handoffs (
     CHECK ((successor_note_id IS NULL) = (successor_revision IS NULL))
 );
 
+CREATE INDEX IF NOT EXISTS idx_vault_handoffs_note
+    ON vault_handoffs (space_id, note_id, binding_generation);
+
 CREATE INDEX IF NOT EXISTS idx_vault_handoffs_successor
     ON vault_handoffs (space_id, successor_note_id, binding_generation);
 
 CREATE INDEX IF NOT EXISTS idx_vault_handoffs_path
-    ON vault_handoffs (space_id, binding_generation, path_key_blake3);
+    ON vault_handoffs (space_id, path_key_blake3, binding_generation);
 
 CREATE INDEX IF NOT EXISTS idx_vault_handoffs_identity
-    ON vault_handoffs (space_id, binding_generation, disk_identity);
+    ON vault_handoffs (space_id, disk_identity, binding_generation);
 
 CREATE INDEX IF NOT EXISTS idx_vault_handoffs_digest
-    ON vault_handoffs (space_id, binding_generation, disk_digest);
+    ON vault_handoffs (space_id, disk_digest, binding_generation);
 
 -- Archive privacy invalidation function and triggers: share the commit of privacy mutations.
 CREATE OR REPLACE FUNCTION notarium_bump_archive_privacy()

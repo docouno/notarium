@@ -1165,7 +1165,13 @@ fn stage_note(
     (record, slot, staged)
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rename_seed_recognizes_the_same_ciphertext_saved_without_a_projected_id() {
+    reconcile_diverged_ciphertext(CopyName::SameHeadDuringRename).await;
+}
+
 enum CopyName {
+    SameHeadDuringRename,
     #[cfg(target_os = "linux")]
     PollRemoval,
     RemoveCopy {
@@ -1268,7 +1274,7 @@ async fn reconcile_diverged_ciphertext(name: CopyName) {
         let replacement = directory.with_file_name("identical.md");
         fs::copy(&main, &replacement).unwrap();
         fs::rename(replacement, &main).unwrap();
-    } else {
+    } else if !matches!(name, CopyName::SameHeadDuringRename) {
         fs::write(&main, &from_disk).unwrap();
     }
     let from_canonical = encrypted("Canonical edition", FIRST_ARMOR);
@@ -1300,6 +1306,24 @@ async fn reconcile_diverged_ciphertext(name: CopyName) {
         committed
     };
     let committed = advance(initial.value.revision, &from_canonical, 73).await;
+    if matches!(name, CopyName::SameHeadDuringRename) {
+        let through = fixture.rename(&note, "renamed", 74).await;
+        let gate = Arc::new(room_cases::PauseFirstPin::default());
+        let worker = fixture.start_with_collaboration(Some(gate.clone())).await;
+        // Inventory has finished. The seed has the new head, but has not read
+        // the old filename yet. An editor saves that head without its disk ID.
+        gate.wait().await;
+        fs::write(&main, &from_canonical).unwrap();
+        gate.release();
+        let target = directory.join("renamed.md");
+        let settled = ready(&mut worker.status(), |status| status.cursor >= through).await;
+        assert!(settled.conflicts.is_empty(), "{settled:?}");
+        assert_eq!(disk_id(&target), Some(note));
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), 1);
+        worker.shutdown().await.unwrap();
+        fixture.runtime.shutdown().await.unwrap();
+        return;
+    }
     let mut conflict = directory.join(
         carrier::conflict_filename("cipher", &committed.value.revision)
             .unwrap()

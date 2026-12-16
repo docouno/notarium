@@ -217,10 +217,10 @@ impl WalkedPath {
         Ok(())
     }
 
-    fn backing_path(&self) -> io::Result<PathBuf> {
-        let mut path = platform::backing_path(&self.dir, &self.reached)?;
+    fn backing_path(&self) -> io::Result<(u64, PathBuf)> {
+        let (device, mut path) = platform::backing_path(&self.dir, &self.reached)?;
         path.extend(&self.missing);
-        Ok(path)
+        Ok((device, path))
     }
 }
 
@@ -320,11 +320,12 @@ fn walk(path: &Path, verify_ancestors: bool) -> io::Result<WalkedPath> {
 fn disjoint(private: &WalkedPath, vault: &WalkedPath) -> io::Result<()> {
     if (private.missing.is_empty() && vault.ancestors.contains(&private.identity))
         || private.ancestors.contains(&vault.identity)
-        || (private.identity.volume == vault.identity.volume && {
-            let private = private.backing_path()?;
-            let vault = vault.backing_path()?;
-            private.starts_with(&vault) || vault.starts_with(&private)
-        })
+        || {
+            let (private_device, private) = private.backing_path()?;
+            let (vault_device, vault) = vault.backing_path()?;
+            private_device == vault_device
+                && (private.starts_with(&vault) || vault.starts_with(&private))
+        }
     {
         return Err(invalid(
             "private data and vault directories must be disjoint",

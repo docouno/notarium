@@ -6,7 +6,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
+use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::fs::{Dir, OpenOptions};
 use notarium_canonical::vault::VaultBinding;
 use notarium_core::{
@@ -16,7 +16,10 @@ use notarium_core::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    filesystem::{FileIdentity, FileStamp, open_private_state_dir, random_digest, sync_dir},
+    filesystem::{
+        FileIdentity, FileStamp, open_existing_private_state_dir, open_private_state_dir,
+        random_digest, sync_dir,
+    },
     paths::{digest, file_identity, watcher_key},
     sync::PendingMint,
 };
@@ -33,6 +36,21 @@ pub(crate) struct PendingMove {
     pub source: PathBuf,
     pub target: PathBuf,
     pub identity: ContentDigest,
+}
+
+impl PendingMove {
+    fn name(&self) -> String {
+        entry_name(
+            &format!(
+                "{}\n{}\n{}\n{}",
+                self.note,
+                self.source.display(),
+                self.target.display(),
+                self.identity.to_hex()
+            ),
+            "move",
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -229,27 +247,9 @@ pub(crate) struct Journal {
     captures_by_path: HashMap<PathBuf, BTreeSet<ContentDigest>>,
     captures_by_note: HashMap<NoteId, BTreeSet<ContentDigest>>,
     conflicts: BTreeMap<String, DiskConflict>,
-    pending_moves: HashMap<NoteId, PendingMove>,
+    pending_moves: HashMap<NoteId, BTreeMap<String, PendingMove>>,
     moves_by_path: HashMap<PathBuf, BTreeSet<NoteId>>,
     copies: BTreeMap<PathBuf, (PathBuf, DesiredFile)>,
-}
-
-pub(crate) fn open_or_create(parent: &Dir, name: &str) -> io::Result<Dir> {
-    match parent.open_dir_nofollow(name) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            match parent.create_dir(name) {
-                Ok(()) => sync(parent)?,
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(error) => return Err(error),
-            }
-            parent.open_dir_nofollow(name)
-        }
-        result => result,
-    }
-}
-
-fn sync(dir: &Dir) -> io::Result<()> {
-    sync_dir(dir)
 }
 
 // Only the worker holding the private data root's worker lock may open
@@ -269,35 +269,44 @@ pub(crate) fn clear_unfinished_writes(dir: &Dir) -> io::Result<()> {
         }
     }
     if removed {
-        sync(dir)?;
+        sync_dir(dir)?;
+    }
+    Ok(())
+}
+
+fn clear_unfinished_note_records(dir: &Dir) -> io::Result<()> {
+    clear_unfinished_writes(dir)?;
+    for entry in dir.entries()? {
+        let name = entry?.file_name();
+        let Some(key) = name
+            .to_str()
+            .and_then(|name| name.strip_suffix(".mint-carrier"))
+            .filter(|key| ContentDigest::parse_hex(key).is_ok())
+        else {
+            continue;
+        };
+        match dir.symlink_metadata(format!("{key}.mint")) {
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                // Make absence of the replay record durable before unlinking
+                // the carrier, including after interrupted clear_mint.
+                sync_dir(dir)?;
+                dir.remove_file(name)?;
+                sync_dir(dir)?;
+            }
+            Err(error) => return Err(error),
+        }
     }
     Ok(())
 }
 
 impl Journal {
     pub fn open(private: &Dir, binding: &VaultBinding) -> io::Result<Self> {
-        let space = open_or_create(private, &format!("vault-notes-{}", binding.scope.space_id))?;
-        let dir =
-            open_private_state_dir(&space, std::ffi::OsStr::new(&binding.generation.to_hex()))?;
+        let space =
+            open_private_state_dir(private, &format!("vault-notes-{}", binding.scope.space_id))?;
+        let dir = open_private_state_dir(&space, &binding.generation.to_hex())?;
         clear_unfinished_writes(private)?;
-        clear_unfinished_writes(&dir)?;
-        for entry in dir.entries()? {
-            let name = entry?.file_name();
-            if let Some(key) = name
-                .to_str()
-                .and_then(|name| name.strip_suffix(".mint-carrier"))
-            {
-                match dir.symlink_metadata(format!("{key}.mint")) {
-                    Ok(_) => {}
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                        sync_dir(&dir)?;
-                        dir.remove_file(name)?;
-                        sync_dir(&dir)?;
-                    }
-                    Err(error) => return Err(error),
-                }
-            }
-        }
+        clear_unfinished_note_records(&dir)?;
         let mut journal = Self {
             dir,
             binding: binding.clone(),
@@ -343,14 +352,18 @@ impl Journal {
             journal.conflicts.insert(issue.key().to_owned(), issue);
         }
         for (name, record) in read_records::<PendingMove>(&journal.dir, "move", MAX_ENTRY_BYTES)? {
-            if name != entry_name(record.note.as_str(), "move") {
+            if name != record.name() {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "vault move name mismatch",
                 ));
             }
             journal.index_move(&record, true);
-            journal.pending_moves.insert(record.note.clone(), record);
+            journal
+                .pending_moves
+                .entry(record.note.clone())
+                .or_default()
+                .insert(name, record);
         }
         for (name, (path, desired)) in
             read_records::<(PathBuf, DesiredFile)>(&journal.dir, "copy", MAX_ENTRY_BYTES)?
@@ -372,8 +385,8 @@ impl Journal {
     /// An ordinary publication can have installed a second copy before
     /// conversion took over. Its note must be checked against the purge fence.
     pub fn prior_displacements(&self, private: &Dir) -> io::Result<PriorDisplacements> {
-        let space =
-            private.open_dir_nofollow(format!("vault-notes-{}", self.binding.scope.space_id))?;
+        let space_name = format!("vault-notes-{}", self.binding.scope.space_id);
+        let space = open_existing_private_state_dir(private, std::ffi::OsStr::new(&space_name))?;
         let mut prior = PriorDisplacements::default();
         for entry in space.entries()? {
             let name = entry?.file_name();
@@ -384,8 +397,8 @@ impl Journal {
             if generation == self.binding.generation {
                 continue;
             }
-            let dir = space.open_dir_nofollow(name)?;
-            clear_unfinished_writes(&dir)?;
+            let dir = open_existing_private_state_dir(&space, &name)?;
+            clear_unfinished_note_records(&dir)?;
             for (_, capture) in read_records::<ArchivedCapture>(&dir, "capture", MAX_ENTRY_BYTES)? {
                 prior.record_owner(&capture.owner);
                 let owner = match capture.owner {
@@ -770,7 +783,9 @@ impl Journal {
             .iter()
             .flat_map(|path| self.moves_by_path.get(path).into_iter().flatten())
             .collect();
-        notes.into_iter().map(|note| &self.pending_moves[note])
+        notes
+            .into_iter()
+            .flat_map(|note| self.pending_moves[note].values())
     }
 
     fn index_move(&mut self, record: &PendingMove, insert: bool) {
@@ -785,22 +800,32 @@ impl Journal {
     }
 
     pub fn save_move(&mut self, record: &PendingMove) -> io::Result<()> {
-        if self.pending_moves.get(&record.note) != Some(record) {
-            self.write(&entry_name(record.note.as_str(), "move"), record)?;
-            if let Some(old) = self.pending_moves.remove(&record.note) {
-                self.index_move(&old, false);
-            }
+        let name = record.name();
+        if !self
+            .pending_moves
+            .get(&record.note)
+            .is_some_and(|records| records.contains_key(&name))
+        {
+            self.write(&name, record)?;
             self.index_move(record, true);
             self.pending_moves
-                .insert(record.note.clone(), record.clone());
+                .entry(record.note.clone())
+                .or_default()
+                .insert(name, record.clone());
         }
         Ok(())
     }
 
     pub fn clear_move(&mut self, note: &NoteId) -> io::Result<()> {
-        self.remove(&entry_name(note.as_str(), "move"))?;
-        if let Some(old) = self.pending_moves.remove(note) {
-            self.index_move(&old, false);
+        if let Some(records) = self.pending_moves.get(note) {
+            for name in records.keys() {
+                self.remove(name)?;
+            }
+        }
+        if let Some(records) = self.pending_moves.remove(note) {
+            for record in records.values() {
+                self.index_move(record, false);
+            }
         }
         Ok(())
     }
@@ -988,7 +1013,7 @@ impl Journal {
 
     fn remove(&self, name: &str) -> io::Result<()> {
         match self.dir.remove_file(name) {
-            Ok(()) => sync(&self.dir),
+            Ok(()) => sync_dir(&self.dir),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(error),
         }
@@ -1068,7 +1093,7 @@ fn write_bytes(dir: &Dir, name: &str, bytes: &[u8]) -> io::Result<()> {
         file.sync_all()?;
         drop(file);
         dir.rename(&temporary, dir, name)?;
-        sync(dir)
+        sync_dir(dir)
     })();
     if result.is_err() {
         let _ = dir.remove_file(&temporary);
@@ -1243,6 +1268,19 @@ mod tests {
 
         let temporary = format!(".vault-{}.tmp", random_digest().unwrap().to_hex());
         reopened.dir.write(&temporary, b"prior ciphertext").unwrap();
+        let orphan = format!("{}.mint-carrier", random_digest().unwrap().to_hex());
+        let saved = random_digest().unwrap().to_hex();
+        let paired = format!("{saved}.mint-carrier");
+        reopened.dir.write(&orphan, b"uncommitted").unwrap();
+        reopened.dir.write(&paired, b"required").unwrap();
+        reopened
+            .dir
+            .write(format!("{saved}.mint"), b"pending")
+            .unwrap();
+        reopened
+            .dir
+            .write("other.mint-carrier", b"unrelated")
+            .unwrap();
         let rebound = VaultBinding {
             generation: random_digest().unwrap(),
             ..binding
@@ -1252,6 +1290,12 @@ mod tests {
             .prior_displacements(&private)
             .unwrap();
         assert!(!reopened.dir.exists(temporary));
+        assert!(!reopened.dir.exists(orphan));
+        assert_eq!(reopened.dir.read(paired).unwrap(), b"required");
+        assert_eq!(
+            reopened.dir.read("other.mint-carrier").unwrap(),
+            b"unrelated"
+        );
         assert_eq!(reopened.dir.read(".unknown.tmp").unwrap(), b"unrelated");
     }
 

@@ -234,6 +234,32 @@ shutdown path with live canonical SQLite and CAS. Run the tests with
 Use an isolated private data root when running that example. It creates test
 notes and serves fixture-only endpoints.
 
+To exercise the packaged renderer on Linux x86_64, use a graphical session
+with the Electron runtime libraries and Chromium sandbox support. After
+`make setup`, run the following from the repository root. Only the staged
+copy uses the test child.
+
+```sh
+make package-desktop
+make exec app=api command='cargo build --locked --offline -p notarium-vault --example sidecar_fixture'
+(
+  set -eu
+  mkdir -p .artifacts/desktop
+  stage=$(mktemp -d "$PWD/.artifacts/desktop/fixture-XXXXXX")
+  cp -a apps/desktop/release/linux-unpacked "$stage/app"
+  install -m 755 apps/api/target/debug/examples/sidecar_fixture \
+    "$stage/app/resources/notarium-sidecar"
+  unset DEVKIT_API_TARGET
+  export NOTARIUM_SIDECAR_FIXTURE_DATA_ROOT="$stage/data"
+  "$stage/app/notarium" --user-data-dir="$stage/profile"
+)
+```
+
+Enter `Test` and select **Ask API**. The API connection panel should show
+`Hello, Test!` from the local child. Close the window and check that the
+launcher exits successfully. The private fixture data stays in the staging
+directory. This check covers the packaged client and the fixture protocol.
+
 Native data defaults to `$XDG_DATA_HOME/notarium` (or
 `$HOME/.local/share/notarium`) on Linux, `~/Library/Application Support/ai.notarium.desktop`
 on macOS, and `%LOCALAPPDATA%\Notarium` on Windows. The startup adapter checks

@@ -310,8 +310,11 @@ fn check_volume(parent: FileIdentity, child: FileIdentity) -> io::Result<()> {
     Ok(())
 }
 
-pub fn backing_path(dir: &Dir, _path: &Path) -> io::Result<PathBuf> {
-    final_path(dir.as_raw_handle(), VOLUME_NAME_GUID)
+pub fn backing_path(dir: &Dir, _path: &Path) -> io::Result<(u64, PathBuf)> {
+    Ok((
+        directory_identity(dir)?.volume,
+        final_path(dir.as_raw_handle(), VOLUME_NAME_GUID)?,
+    ))
 }
 
 pub fn verify_name(file: &File, name: &OsStr) -> io::Result<()> {

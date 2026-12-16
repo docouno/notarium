@@ -333,6 +333,10 @@ A replay reports outstanding work there without touching that directory.
 Before submitting an uncommitted conversion, the worker probes the recovery
 volume again, including on restart. In a sticky Unix directory the
 worker requires ownership of the directory or the target entry.
+On Linux the worker also checks the source, target and private recovery
+directory for immutable or append-only flags and incompatible inherited
+project IDs. Conversion requires a filesystem that exposes these attributes
+and permits renames between the two directories.
 The journal preserves a request with an unknown commit outcome for replay.
 The replay carrier is stored alongside its record in the private data root.
 Portable paths are limited to 32,760 UTF-8 bytes and the local filesystem

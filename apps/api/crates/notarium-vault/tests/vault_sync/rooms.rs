@@ -553,15 +553,19 @@ async fn observed_rename_is_durable_before_the_room_pin_returns() {
     pin.wait().await;
     let ctx = context(&fixture.scope);
     let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
-    let hash = blake3::hash(note.as_str().as_bytes()).to_hex();
-    let record = fixture
+    let directory = fixture
         .roots
         .data_root()
         .root()
         .join(format!("vault-notes-{}", binding.scope.space_id))
-        .join(binding.generation.to_hex())
-        .join(format!("{hash}.move"));
+        .join(binding.generation.to_hex());
+    let record = fs::read_dir(directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "move"))
+        .unwrap();
     let evidence: serde_json::Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+    assert_eq!(evidence["note"], note.as_str());
     assert_eq!(evidence["source"], "source.md");
     assert_eq!(evidence["target"], "target.md");
     pin.release();
@@ -1719,6 +1723,68 @@ async fn check_unreadable_rename(replace: bool) {
         assert_eq!(owner, note);
     }
     assert!(fs::read_to_string(&target).unwrap().contains("# Edited"));
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inaccessible_move_survives_another_rename_and_source_reuse() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if rustix::process::geteuid().as_raw() == 0 {
+        return;
+    }
+    let fixture = Fixture::open().await;
+    let note = fixture.create("source", 101).await;
+    let source = fixture.root.join("source.md");
+    let middle = fixture.root.join("middle.md");
+    let target = fixture.root.join("final.md");
+    let other = fixture.root.join("other.md");
+    let worker = fixture.start().await;
+    let mut status = worker.status();
+    ready(&mut status, |_| disk_id(&source).as_ref() == Some(&note)).await;
+    let lock = hold_git_lock(&fixture, &mut status).await;
+    fs::rename(&source, &middle).unwrap();
+    fs::write(&middle, "# Original\n").unwrap();
+    fs::set_permissions(&middle, fs::Permissions::from_mode(0)).unwrap();
+    fs::remove_file(&lock).unwrap();
+    ready(&mut status, |state| {
+        state
+            .conflicts
+            .iter()
+            .any(|issue| issue.path == "middle.md")
+    })
+    .await;
+
+    fs::write(&lock, "").unwrap();
+    status
+        .wait_for(|state| state.phase == SyncPhase::WaitingForGit)
+        .await
+        .unwrap();
+    fs::rename(&middle, &target).unwrap();
+    fs::write(&source, "# Different inode\n").unwrap();
+    fs::set_permissions(&source, fs::Permissions::from_mode(0)).unwrap();
+    fs::rename(&source, &other).unwrap();
+    fs::remove_file(&lock).unwrap();
+    ready(&mut status, |state| {
+        ["final.md", "other.md"]
+            .iter()
+            .all(|path| state.conflicts.iter().any(|issue| issue.path == *path))
+    })
+    .await;
+    worker.shutdown().await.unwrap();
+
+    for file in [&target, &other] {
+        fs::set_permissions(file, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let worker = fixture.start().await;
+    ready(&mut worker.status(), |_| {
+        disk_id(&target).is_some() && disk_id(&other).is_some()
+    })
+    .await;
+    assert_eq!(disk_id(&target), Some(note.clone()));
+    assert_ne!(disk_id(&other), Some(note));
     worker.shutdown().await.unwrap();
     fixture.runtime.shutdown().await.unwrap();
 }

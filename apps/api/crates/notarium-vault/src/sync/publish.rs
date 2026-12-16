@@ -282,9 +282,16 @@ impl Worker<'_> {
                     let Ok(source) = super::disk::markdown(&observed) else {
                         return self.conflict(&old_path, ConflictReason::InvalidCarrier, None);
                     };
-                    return self
-                        .diverged(&old_path, old, &observed.stamp, source, &current)
-                        .await;
+                    let matches_head =
+                        carrier::for_observation(source, &current.carrier, current.class, id)
+                            .is_ok_and(|normalized| {
+                                digest(normalized.as_bytes()) == current.carrier_digest
+                            });
+                    if !matches_head {
+                        return self
+                            .diverged(&old_path, old, &observed.stamp, source, &current)
+                            .await;
+                    }
                 }
                 // Returning to either the published base or the current
                 // head cancels the need for a copy, even on a rename.

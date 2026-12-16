@@ -77,8 +77,11 @@ impl RecoveryRoot {
 
     /// Exercise the same mounted filesystem using only private probe names.
     /// A marker must never require an unlink-by-name in the shared vault.
-    pub(super) fn probe(&self, source: &Dir) -> io::Result<()> {
+    pub(super) fn probe(&self, source: &Dir, name: &OsStr) -> io::Result<()> {
+        platform::check_conversion_target(source, name)?;
         let recovery = &self.for_conversion(source)?;
+        #[cfg(target_os = "linux")]
+        platform::check_conversion(source, name, recovery)?;
         let probe = roots::open_or_create_private_dir(recovery, OsStr::new(".probe"))?;
         platform::verify_private_dir(&probe)?;
         // A crash can strand a marker. A retry of the same durable intent

@@ -102,7 +102,7 @@ pub(super) fn index_handoffs(handoffs: &[VaultHandoff]) -> HandoffIndex {
 pub(super) struct MoveClaims {
     pub(super) previous: PathBuf,
     targets: HashSet<PathBuf>,
-    paired: Option<PendingMove>,
+    paired: bool,
 }
 
 #[derive(Debug)]
@@ -442,7 +442,7 @@ impl Worker<'_> {
             .or_insert_with(|| MoveClaims {
                 previous: PathBuf::from(&old.path.relative),
                 targets: HashSet::new(),
-                paired: None,
+                paired: false,
             });
         claims.targets.insert(relative.to_owned());
         claims
@@ -456,7 +456,7 @@ impl Worker<'_> {
             identity: old.file.identity,
         };
         self.journal.save_move(&record)?;
-        self.claim_move(old, relative).paired = Some(record);
+        self.claim_move(old, relative).paired = true;
         Ok(())
     }
 
@@ -600,6 +600,16 @@ impl Worker<'_> {
         renames: Vec<(PathBuf, PathBuf)>,
         allow_delete: bool,
     ) -> Result<(), VaultError> {
+        let mut matched_notes = BTreeSet::new();
+        let previous_targets: Vec<_> = self
+            .journal
+            .moves_at(&paths)
+            .map(|record| {
+                matched_notes.insert(record.note.clone());
+                record.target.clone()
+            })
+            .collect();
+        paths.extend(previous_targets);
         if !renames.is_empty() {
             // Project the known source paths through the event history. An
             // inaccessible destination may have contributed no inventory.
@@ -620,25 +630,16 @@ impl Worker<'_> {
         if paths.is_empty() {
             return Ok(());
         }
-        let matches: Vec<_> = self
-            .journal
-            .moves_at(&paths)
-            .map(|record| (record.note.clone(), record.target.clone()))
-            .collect();
-        paths.extend(matches.iter().map(|(_, target)| target.clone()));
         let result = self.admit_paths(paths, renames, allow_delete).await;
         if result.is_ok() && !self.inventory_incomplete {
-            let resolved: Vec<_> = matches
-                .into_iter()
-                .map(|(note, _)| note)
-                .filter(|note| {
-                    self.unresolved_moves
-                        .get(note)
-                        .is_none_or(|claims| claims.paired.is_none())
-                })
-                .collect();
-            for note in resolved {
-                self.journal.clear_move(&note)?;
+            for note in matched_notes {
+                if self
+                    .unresolved_moves
+                    .get(&note)
+                    .is_none_or(|claims| !claims.paired)
+                {
+                    self.journal.clear_move(&note)?;
+                }
             }
         }
         result

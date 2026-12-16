@@ -195,7 +195,7 @@ pub fn require_file_mount(parent: &Dir, file: &File) -> io::Result<()> {
     Ok(())
 }
 
-pub fn backing_path(dir: &Dir, path: &Path) -> io::Result<PathBuf> {
+pub fn backing_path(dir: &Dir, path: &Path) -> io::Result<(u64, PathBuf)> {
     #[cfg(target_os = "linux")]
     {
         let _ = path;
@@ -203,8 +203,7 @@ pub fn backing_path(dir: &Dir, path: &Path) -> io::Result<PathBuf> {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = dir;
-        Ok(path.to_owned())
+        Ok((directory_identity(dir)?.volume, path.to_owned()))
     }
 }
 
@@ -540,6 +539,9 @@ pub(super) fn clean_slot(
 }
 
 #[cfg(target_os = "linux")]
+pub(super) use linux::check_conversion;
+
+#[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
 mod linux {
     use super::*;
@@ -551,6 +553,107 @@ mod linux {
         ffi::OsString,
         os::{fd::AsRawFd, unix::ffi::OsStringExt},
     };
+
+    // Linux UAPI <linux/fs.h>, FS_IOC_FSGETXATTR. Use the same inode
+    // attributes for the exchange and the subsequent cross-directory rename.
+    #[derive(Default)]
+    #[repr(C)]
+    struct FsXAttr {
+        flags: u32,
+        extent_size: u32,
+        nextents: u32,
+        project: u32,
+        cow_extent_size: u32,
+        pad: [u8; 8],
+    }
+
+    impl FsXAttr {
+        fn read(file: &File) -> io::Result<Self> {
+            const GET: libc::Ioctl = libc::_IOR::<FsXAttr>(b'X' as u32, 31);
+            let mut attrs = Self::default();
+            // SAFETY: GET fills one repr(C) fsxattr through a live, writable
+            // pointer. Neither the descriptor nor the pointer is retained.
+            if unsafe { libc::ioctl(file.as_raw_fd(), GET, &mut attrs) } < 0 {
+                let error = io::Error::last_os_error();
+                return Err(match error.raw_os_error() {
+                    Some(libc::ENOTTY | libc::EOPNOTSUPP) => io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "cannot verify conversion inode attributes",
+                    ),
+                    _ => error,
+                });
+            }
+            attrs.check_flags()?;
+            Ok(attrs)
+        }
+
+        fn check_flags(&self) -> io::Result<()> {
+            const IMMUTABLE: u32 = 0x08;
+            const APPEND: u32 = 0x10;
+            if self.flags & (IMMUTABLE | APPEND) != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "conversion requires mutable files and directories",
+                ));
+            }
+            Ok(())
+        }
+
+        fn accepts(&self, file: &Self) -> io::Result<()> {
+            const PROJECT_INHERIT: u32 = 0x200;
+            if self.flags & PROJECT_INHERIT != 0 && self.project != file.project {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "conversion would cross an inherited project boundary",
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn conversion_requires_a_moveable_target_in_both_projects() {
+        let mut target = FsXAttr::default();
+        for flags in [0x08, 0x10] {
+            target.flags = flags;
+            assert_eq!(
+                target.check_flags().unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied
+            );
+        }
+        target.flags = 0;
+        let mut parent = FsXAttr {
+            project: 7,
+            ..Default::default()
+        };
+        parent.accepts(&target).unwrap();
+        parent.flags = 0x200;
+        assert_eq!(
+            parent.accepts(&target).unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
+        target.project = 7;
+        parent.accepts(&target).unwrap();
+    }
+
+    pub(in crate::filesystem) fn check_conversion(
+        source: &Dir,
+        name: &OsStr,
+        recovery: &Dir,
+    ) -> io::Result<()> {
+        let directory = |dir: &Dir| {
+            FsXAttr::read(&dir.open_with(".", OpenOptions::new().read(true).maybe_dir(true))?)
+        };
+        let source_attrs = directory(source)?;
+        let recovery_attrs = directory(recovery)?;
+        if let Some(file) = open_observed_file(source, name)? {
+            verify_name(&file, name)?;
+            let target = FsXAttr::read(&file)?;
+            source_attrs.accepts(&target)?;
+            recovery_attrs.accepts(&target)?;
+        }
+        Ok(())
+    }
 
     pub fn mount_id(descriptor: impl AsFd) -> io::Result<u64> {
         match statx(&descriptor, "", AtFlags::EMPTY_PATH, StatxFlags::MNT_ID) {
@@ -576,10 +679,14 @@ mod linux {
         std::fs::read_link(format!("/proc/self/fd/{}", descriptor.as_raw_fd()))
     }
 
-    pub fn backing_path(dir: &Dir) -> io::Result<PathBuf> {
+    pub fn backing_path(dir: &Dir) -> io::Result<(u64, PathBuf)> {
         let mount = mount_id(dir)?.to_string();
         let current = physical_path(dir)?;
         let mount_info = std::fs::read("/proc/self/mountinfo")?;
+        resolve_mount(&mount_info, &mount, &current)
+    }
+
+    fn resolve_mount(mount_info: &[u8], mount: &str, current: &Path) -> io::Result<(u64, PathBuf)> {
         for line in mount_info.split(|byte| *byte == b'\n') {
             let mut fields = line.split(|byte| *byte == b' ');
             if fields.next() != Some(mount.as_bytes()) {
@@ -587,14 +694,34 @@ mod linux {
             }
             // mountinfo exposes the volume-relative mount root, including bind
             // mount aliases that do not appear in lexical path components.
-            let mount_root = decode(fields.nth(2).ok_or_else(incomplete_mount_info)?)?;
+            // st_dev can name an individual Btrfs subvolume. Compare the
+            // two paths in the superblock namespace used by mountinfo.
+            let (major, minor) = fields
+                .nth(1)
+                .and_then(|field| std::str::from_utf8(field).ok())
+                .and_then(|dev| dev.split_once(':'))
+                .and_then(|(major, minor)| Some((major.parse().ok()?, minor.parse().ok()?)))
+                .ok_or_else(incomplete_mount_info)?;
+            let device = rustix::fs::makedev(major, minor);
+            let mount_root = decode(fields.next().ok_or_else(incomplete_mount_info)?)?;
             let mount_point = decode(fields.next().ok_or_else(incomplete_mount_info)?)?;
             let relative = current
                 .strip_prefix(mount_point)
                 .map_err(|_| incomplete_mount_info())?;
-            return Ok(PathBuf::from(mount_root).join(relative));
+            return Ok((device, PathBuf::from(mount_root).join(relative)));
         }
         Err(incomplete_mount_info())
+    }
+
+    #[test]
+    fn separate_mounts_can_name_nested_subvolumes_of_one_filesystem() {
+        let mounts = b"8 1 0:42 /home /a rw - btrfs x rw\n9 1 0:42 /home/vault/sub /b rw - btrfs x rw\n10 1 0:43 /home /c rw - btrfs y rw";
+        let (a, outer) = resolve_mount(mounts, "8", Path::new("/a/vault")).unwrap();
+        let (b, inner) = resolve_mount(mounts, "9", Path::new("/b/data")).unwrap();
+        let (c, _) = resolve_mount(mounts, "10", Path::new("/c/vault")).unwrap();
+        assert_eq!(a, b);
+        assert!(inner.starts_with(outer));
+        assert_ne!(b, c);
     }
 
     fn decode(raw: &[u8]) -> io::Result<OsString> {

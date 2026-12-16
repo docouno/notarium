@@ -694,15 +694,14 @@ impl CanonicalStore {
                 let found: Option<i64> = query!(
                     tx,
                     query_scalar,
-                    "SELECT CAST(1 AS BIGINT) FROM vault_bindings b
-                     WHERE b.space_id = $1 AND b.binding_generation <> $2
-                       AND b.history_incarnation = $3
-                       AND (EXISTS (SELECT 1 FROM vault_handoffs h
-                                    WHERE h.space_id = b.space_id AND h.binding_generation = b.binding_generation
-                                      AND h.note_id = $4)
-                         OR EXISTS (SELECT 1 FROM vault_handoffs h
-                                    WHERE h.space_id = b.space_id AND h.binding_generation = b.binding_generation
-                                      AND h.successor_note_id = $5))
+                    "WITH witnesses (generation) AS (
+                         SELECT binding_generation FROM vault_handoffs WHERE space_id = $1 AND note_id = $4
+                         UNION ALL
+                         SELECT binding_generation FROM vault_handoffs WHERE space_id = $1 AND successor_note_id = $5
+                     )
+                     SELECT CAST(1 AS BIGINT) FROM witnesses w CROSS JOIN vault_bindings b
+                     WHERE w.generation <> $2 AND b.space_id = $1
+                       AND b.binding_generation = w.generation AND b.history_incarnation = $3
                      LIMIT 1",
                     fetch_optional,
                     binding.scope.space_id.as_str(),
@@ -1157,42 +1156,43 @@ pub(super) async fn guarded_candidate_tx(
         false
     };
     let result: Option<i64> = query!(
-        tx, query_scalar,
-        "SELECT CAST(1 AS BIGINT) FROM vault_bindings b
-         WHERE b.space_id = $1 AND (
-             EXISTS (SELECT 1 FROM vault_handoffs h
-                     WHERE h.space_id = b.space_id AND h.binding_generation = b.binding_generation
-                       AND h.disk_identity = $4)
-             OR (b.root_identity = $2 AND (
-                 EXISTS (SELECT 1 FROM vault_handoffs h
-                         WHERE h.space_id = b.space_id AND h.binding_generation = b.binding_generation
-                           AND h.path_key = $3 AND h.path_key_blake3 = $9
-                           AND (b.binding_generation = $7 OR $8 = 0))
-                 OR ($5 = 1 AND EXISTS (SELECT 1 FROM vault_handoffs h
-                         WHERE h.space_id = b.space_id AND h.binding_generation = b.binding_generation
-                           AND h.disk_digest = $6))
-             ))
-             OR (b.binding_generation <> $7 AND (
-                 EXISTS (SELECT 1 FROM vault_observations o
-                         WHERE o.space_id = b.space_id AND o.binding_generation = b.binding_generation
-                           AND o.disk_identity = $4)
-                 OR (b.root_identity = $2 AND (
-                     EXISTS (SELECT 1 FROM vault_observations o
-                             WHERE o.space_id = b.space_id AND o.binding_generation = b.binding_generation
-                               AND o.path_key = $3 AND o.path_key_blake3 = $9
-                               AND substr(o.path_key, 1, 512) = substr($3, 1, 512)
-                               AND $8 = 0)
-                     OR ($5 = 1 AND EXISTS (SELECT 1 FROM vault_observations o
-                             WHERE o.space_id = b.space_id AND o.binding_generation = b.binding_generation
-                               AND o.disk_digest = $6))
-                 ))
-             ))
+        tx,
+        query_scalar,
+        "WITH witnesses (generation, needs_same_root) AS (
+             SELECT binding_generation, 0 FROM vault_handoffs
+             WHERE space_id = $1 AND disk_identity = $4
+             UNION ALL
+             SELECT binding_generation, 1 FROM vault_handoffs
+             WHERE space_id = $1 AND path_key_blake3 = $9 AND path_key = $3
+               AND (binding_generation = $7 OR $8 = 0)
+             UNION ALL
+             SELECT binding_generation, 1 FROM vault_handoffs
+             WHERE space_id = $1 AND $5 = 1 AND disk_digest = $6
+             UNION ALL
+             SELECT binding_generation, 0 FROM vault_observations
+             WHERE space_id = $1 AND binding_generation <> $7 AND disk_identity = $4
+             UNION ALL
+             SELECT binding_generation, 1 FROM vault_observations
+             WHERE space_id = $1 AND binding_generation <> $7 AND $8 = 0
+               AND path_key_blake3 = $9 AND path_key = $3
+             UNION ALL
+             SELECT binding_generation, 1 FROM vault_observations
+             WHERE space_id = $1 AND binding_generation <> $7 AND $5 = 1 AND disk_digest = $6
          )
+         SELECT CAST(1 AS BIGINT) FROM witnesses w CROSS JOIN vault_bindings b
+         WHERE b.space_id = $1 AND b.binding_generation = w.generation
+           AND (w.needs_same_root = 0 OR b.root_identity = $2)
          LIMIT 1",
-        fetch_optional, binding.scope.space_id.as_str(), binding.root_identity.as_bytes().as_slice(),
-        &path.key, file.identity.as_bytes().as_slice(), i32::from(claimed.is_none()),
-        file.digest.as_bytes().as_slice(), binding.generation.as_bytes().as_slice(),
-        i32::from(live_owns_candidate), digest.as_bytes().as_slice()
+        fetch_optional,
+        binding.scope.space_id.as_str(),
+        binding.root_identity.as_bytes().as_slice(),
+        &path.key,
+        file.identity.as_bytes().as_slice(),
+        i32::from(claimed.is_none()),
+        file.digest.as_bytes().as_slice(),
+        binding.generation.as_bytes().as_slice(),
+        i32::from(live_owns_candidate),
+        digest.as_bytes().as_slice()
     )?;
     if result.is_some() {
         return Err(DomainError::ResourceNotFound.into());
