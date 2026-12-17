@@ -219,6 +219,36 @@ async fn project_paths(
         .structured_content;
     assert_eq!(actual["path"], "Team/Docs/Docs/Live/relative.md");
 
+    // The preview hides Team from the provider, but both Team and Docs
+    // count against the physical depth limit. Check each draft separately.
+    let limit = std::iter::repeat_n("x", 254).collect::<Vec<_>>().join("/");
+    let (batch, display) = pending_note_action_in(
+        fixture,
+        project,
+        provider,
+        model,
+        22,
+        "create_notes",
+        json!({"project":docs, "notes":[
+            {"title":"At the limit", "body":"Allowed.", "path":limit},
+            {"title":"Beyond the limit", "body":"Rejected.", "path":format!("{limit}/extra")},
+        ]}),
+    )
+    .await;
+    check_provider_display(&display);
+    let preview = fixture
+        .registry
+        .preview_proposed_diff(owner.clone(), batch)
+        .await
+        .unwrap();
+    let drafts = &preview.change.as_ref().unwrap()["notes"];
+    assert_eq!(
+        drafts[0]["destination"]["folderPath"],
+        format!("Docs/{limit}")
+    );
+    assert_eq!(drafts[1]["error"], "validation_failed");
+    assert!(drafts[1].get("destination").is_none());
+
     let root = call(
         fixture,
         owner,
