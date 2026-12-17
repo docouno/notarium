@@ -57,6 +57,8 @@ The root's `.abilities/` tree, profiles, user memory and unbound
 own bound memory and `.project-abilities/` belong to that project.
 `check_space_wide_read` requires a whole-Space grant for Space metadata and
 the Space project inventory. A project pin can still read its own project.
+Authorizing a write to the entire physical root subtree requires a Space-wide
+grant, including when rechecking a settled command.
 
 Paths in storage, indexes and origin digests are relative to the Space. The
 delivery boundary clips paths and leaf-first ancestor IDs and revisions at the

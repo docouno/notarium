@@ -464,7 +464,7 @@ impl ControlCatalogPort for CanonicalStore {
                     ctx.auth().authorize_direct_write(&facts, &facts)?;
                     crate::domain::folders::authorize_folder_subtree_tx(
                         tx,
-                        &space.space.id,
+                        &space,
                         &folder,
                         ctx.auth(),
                         true,

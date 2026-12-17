@@ -621,8 +621,7 @@ async fn authorize_folder_tx(
     auth.can_view_folder(&srec.space, ancestry.project.as_ref())?;
     auth.authorize_direct_write(&facts, &facts)?;
     if subtree {
-        crate::domain::folders::authorize_folder_subtree_tx(tx, &srec.space.id, folder, auth, true)
-            .await?;
+        crate::domain::folders::authorize_folder_subtree_tx(tx, srec, folder, auth, true).await?;
     }
     Ok(())
 }

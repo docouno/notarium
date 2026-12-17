@@ -588,6 +588,7 @@ pub trait ControlCatalogPort: Send + Sync {
     /// Check current ancestry, nested projects, locks, classes, and abilities
     /// in one read. Live operations also require an active folder at the
     /// expected revision. Replay only authorizes a previously settled result.
+    /// The physical root subtree always requires a Space-wide grant.
     fn authorize_folder_subtree_write(
         &self,
         ctx: SpaceContext,

@@ -2,7 +2,7 @@ use super::*;
 use notarium_canonical::codec::RevisionMetadataPayload;
 use notarium_core::{
     model::Lifecycle,
-    ports::{FolderSnapshot, MarkProject, SetProjectArchived},
+    ports::{FolderSnapshot, FolderWriteCheck, MarkProject, SetProjectArchived},
 };
 
 #[tokio::test]
@@ -262,6 +262,34 @@ async fn root_commands(store: &CanonicalStore, ctx: &SpaceContext, root: &Folder
     assert!(info.is_root && !info.archived && info.path.is_empty());
     assert_eq!(info.name, "main-space");
     assert_eq!(info.revision, committed.value.revision);
+    // A grant on the root project can read the project itself. It cannot
+    // authorize a write to the whole Space tree, even without child projects.
+    assert_eq!(
+        store.root_project(root_only.clone()).await.unwrap().folder,
+        info.folder
+    );
+    for check in [
+        FolderWriteCheck::Live(info.revision.clone()),
+        FolderWriteCheck::Replay,
+    ] {
+        assert_eq!(
+            store
+                .authorize_folder_subtree_write(root_only.clone(), root.clone(), check.clone())
+                .await,
+            Err(DomainError::ResourceNotFound.into())
+        );
+        store
+            .authorize_folder_subtree_write(ctx.clone(), root.clone(), check)
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        store
+            .set_folder_write_lock(root_only.clone(), root.clone(), true)
+            .await
+            .unwrap_err(),
+        PortError::Domain(DomainError::ResourceNotFound)
+    );
     let already = mark(ctx, root, info.revision.clone(), "other");
     assert_validation_err(
         &store.mark_project(ctx.clone(), already).await,
@@ -994,7 +1022,6 @@ async fn hidden_profile(store: &CanonicalStore, ctx: &SpaceContext, root: &Folde
 }
 
 async fn mixed_classes(store: &CanonicalStore, ctx: &SpaceContext) {
-    use notarium_core::ports::FolderWriteCheck;
     let (parent, _, _) = store
         .create_folder(folder(ctx, 55, None, "mixed"))
         .await

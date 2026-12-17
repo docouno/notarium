@@ -251,7 +251,7 @@ async fn apply_change(
         auth.authorize_direct_write(&facts, &next)?;
         None
     };
-    let subtree = authorize_folder_subtree_tx(tx, &space.id, folder, auth, true).await?;
+    let subtree = authorize_folder_subtree_tx(tx, live, folder, auth, true).await?;
     if let Some(revision) = expected
         && revision != before.head_rev_id
     {
@@ -1134,9 +1134,6 @@ pub(crate) async fn set_folder_write_lock_impl(
                 }
                 let anc = load_folder_ancestry_tx(tx, &scope.space_id, &folder_cl, true).await?;
                 auth.can_view_folder(&live_space.space, anc.project.as_ref())?;
-                if folder_row.is_root && !auth.can_access_space_wide(&scope.space_id) {
-                    return Err(DomainError::ResourceNotFound.into());
-                }
                 let strict_ancestor_locked = if let Some(parent_id) = &folder_row.parent_folder_id {
                     load_folder_ancestry_tx(tx, &scope.space_id, parent_id, true)
                         .await?
@@ -1152,7 +1149,7 @@ pub(crate) async fn set_folder_write_lock_impl(
                 if !auth.is_external_principal() {
                     return Err(DomainError::SpaceReadOnly.into());
                 }
-                authorize_folder_subtree_tx(tx, &scope.space_id, &folder_cl, &auth, false).await?;
+                authorize_folder_subtree_tx(tx, &live_space, &folder_cl, &auth, false).await?;
 
                 let lock_json: Option<&str> = if locked {
                     Some("{\"locked\":true}")
@@ -1350,15 +1347,20 @@ pub(crate) struct SubtreeFacts {
 /// Measure height in the same pass so a move never walks the branch twice for depth.
 pub(crate) async fn authorize_folder_subtree_tx(
     tx: &mut BackendConn<'_>,
-    space_id: &SpaceId,
+    space: &SpaceRecord,
     root_folder: &FolderId,
     auth: &EngineAuthContext,
     include_root_lock: bool,
 ) -> Result<SubtreeFacts, PortError> {
+    let space_id = &space.space.id;
     let grant = auth
         .spaces()
         .get(space_id)
         .ok_or(DomainError::ResourceNotFound)?;
+    // The physical root covers Space services even if no nested project exists.
+    if root_folder == &space.root_folder_id && grant.project_root.is_some() {
+        return Err(DomainError::ResourceNotFound.into());
+    }
     let (locked, contains_project, nested_project, height): (i32, i32, i32, i32) = {
         #[cfg(feature = "test-support")]
         let _timer = measurements::Guard::Folders.start();
