@@ -1519,7 +1519,28 @@ impl crate::CanonicalStore {
             }
         }
 
-        let unique_stagings = DeferredLocalStaging::dedup_unique(remaining);
+        // A bulk command can contain thousands of files. Close each window
+        // after fdatasync while retaining the pinned directories and cleanup
+        // guards. Publication still starts only after the entire batch syncs.
+        const OPEN_WINDOW: usize = 128;
+        let mut unique = DeferredLocalStaging::dedup_unique(remaining);
+        if unique.len() + preopened.len() <= OPEN_WINDOW {
+            return self.sync_staging_window(unique, preopened).await;
+        }
+
+        let mut synced = self.sync_staging_window(Vec::new(), preopened).await?;
+        while !unique.is_empty() {
+            let window = unique.split_off(unique.len().saturating_sub(OPEN_WINDOW));
+            synced.extend(self.sync_staging_window(window, Vec::new()).await?);
+        }
+        Ok(synced)
+    }
+
+    async fn sync_staging_window(
+        &self,
+        unique_stagings: Vec<DeferredLocalStaging>,
+        preopened: Vec<PreparedLocalStagingEntry>,
+    ) -> Result<Vec<PreparedLocalStagingEntry>, PortError> {
         let mut entries = if unique_stagings.is_empty() {
             preopened
         } else if unique_stagings.len() <= 8 {
@@ -5770,6 +5791,50 @@ mod zero_ref_tests {
         }
         assert_eq!(seen, expected);
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn bulk_staging_closes_files_without_publishing_partial_windows() {
+    use crate::{CanonicalConfig, CanonicalRuntime};
+    use notarium_core::{epoch::DataRoot, ids::InstallationId};
+
+    let path = std::env::temp_dir().join(new_prefixed_hex_id("cas-bulk-").unwrap());
+    let root = DataRoot::new(&path);
+    let config = CanonicalConfig::local_default(InstallationId::from_bytes([7; 16]), root.clone());
+    let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
+    let local = store.local_store_arc().unwrap();
+    let space = SpaceId::from_bytes([8; 16]);
+    let frame: Arc<[u8]> = encode_zstd_level3(b"batch").unwrap().into();
+    let staging = path.join("blobs/.staging");
+    // More publications than the standard 1,024 open-file limit, plus
+    // a duplicate ticket and a final partial window.
+    let mut batch: Vec<_> = (0..1_025)
+        .map(|i| {
+            DeferredLocalStaging::new(
+                Arc::clone(&local),
+                space.clone(),
+                format!("pub_{i:032x}"),
+                Arc::clone(&frame),
+            )
+        })
+        .collect();
+    batch.push(batch[0].clone());
+    let entries = store
+        .prepare_and_sync_local_stagings_async(batch)
+        .await
+        .unwrap();
+    assert_eq!(entries.len(), 1_025);
+    assert_eq!(std::fs::read_dir(&staging).unwrap().count(), entries.len());
+    assert!(local.list_all_publications().unwrap().is_empty());
+    assert!(local.list_inflight_publications().unwrap().is_empty());
+
+    // A rollback before publication must remove every staged file.
+    drop(entries);
+    assert_eq!(std::fs::read_dir(staging).unwrap().count(), 0);
+    runtime.shutdown().await.unwrap();
+    drop((local, store));
+    std::fs::remove_dir_all(path).unwrap();
 }
 
 #[cfg(test)]

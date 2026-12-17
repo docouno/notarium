@@ -393,8 +393,10 @@ unique `publication_id` under `blobs/<space_id>/<shard>/<publication_id>.zst`
 accessed strictly through capability-confined `cap-std` directory handles
 (`O_NOFOLLOW` / symlink rejection on every component):
 
-1. Stage compressed frame into same-filesystem `blobs/.staging/*.tmp` and flush
-   file data (`fdatasync` / `F_FULLFSYNC`).
+1. Stage each compressed frame in a same-filesystem `blobs/.staging/*.tmp`
+   file and flush its data (`fdatasync` / `F_FULLFSYNC`). For bulk writes,
+   the writer opens deferred files in groups of up to 128 and closes them
+   after each flush. Publication waits for every group to finish.
 2. Create a session-scoped crash-intent marker
    `blobs/.staging/pub.<space_id>.<publication_id>.inflight` recording the
    opened SQLite database's `schema_meta.open_session_id`. Sync the marker file
