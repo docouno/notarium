@@ -25,7 +25,9 @@ use notarium_core::{
     ports::CallBudget,
     value::Timestamp,
 };
-use notarium_syntax::ability::{FolderName, is_reserved_folder, project_slug_key};
+use notarium_syntax::ability::{
+    FolderName, is_reserved_folder, project_slug_key, validate_project_display_name,
+};
 use sqlx::{Connection, Row, SqlitePool};
 use tokio::sync::Mutex;
 
@@ -2372,6 +2374,7 @@ impl CanonicalStore {
         self.inner
             .check_writer_epoch(&spec.scope.space_id, spec.active_epoch)?;
         let slug_fold = normalize_slug_key(&spec.slug)?;
+        validate_project_display_name(&spec.display_name)?;
         if spec.is_project && is_reserved_folder(&slug_fold) {
             return Err(DomainError::validation(ValidationReason::InvalidPathComponent).into());
         }

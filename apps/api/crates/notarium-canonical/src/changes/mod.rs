@@ -8,7 +8,7 @@ use std::{
 
 use notarium_core::{
     DomainError, DomainResult,
-    auth::{ResourceFacts, SpaceLifecycle},
+    auth::{EngineAuthContext, ResourceFacts, SpaceLifecycle},
     classes::{ClassifiedDocument, DocClass},
     error::{PortError, ValidationReason},
     ids::{
@@ -39,8 +39,12 @@ use crate::{
         decode_msgpack_bounded, doc_class_from_db, encode_msgpack, encode_msgpack_bounded,
         i64_to_space_seq, internal_not_committed, lifecycle_from_db,
     },
+    domain::common::{
+        FolderAncestryCache, FolderAncestryFacts, HistoricalFolderCache, combine_lifecycle,
+    },
     runtime::{
-        CanonicalStore, load_space_record, read_immutable_revision_tx, validate_snapshot_cutoff_tx,
+        CanonicalStore, SpaceRecord, load_space_record, read_immutable_revision_tx,
+        validate_snapshot_cutoff_tx,
     },
     sql_exec::BackendConn,
     writer::ChangePayloadDraft,
@@ -1190,7 +1194,7 @@ impl CanonicalStore {
                                 kind,
                                 project_boundary_changed: matches!(
                                     row.folder_command.as_deref(),
-                                    Some("mark_project" | "rollback_agent_run")
+                                    Some("mark_project")
                                 ),
                                 revision,
                                 lifecycle,
@@ -1419,14 +1423,13 @@ impl CanonicalStore {
                             };
 
                         let mut next_seed_pos: Option<SeedPosition> = None;
-                        let mut folder_cache =
-                            crate::domain::common::FolderAncestryCache::default();
-                        let mut historical = crate::domain::common::FolderAncestryCache::at_cut(
-                            &scope_in,
-                            valid_cutoff,
-                        );
-
                         if in_notes_phase {
+                            let mut visibility = SeedNoteVisibility {
+                                cutoff: valid_cutoff,
+                                snapshot: FolderAncestryCache::at_cut(&scope_in, valid_cutoff),
+                                live: FolderAncestryCache::default(),
+                                recorded: HistoricalFolderCache::default(),
+                            };
                             let batch_size = (max_items + 16) as i64;
                             'notes_scan: loop {
                                 let candidates = list_note_keys_at_or_below_cutoff_tx(
@@ -1485,48 +1488,24 @@ impl CanonicalStore {
                                         continue;
                                     }
 
-                                    // Current live fence check: if currently purged -> CursorStale;
-                                    // if SpaceContext caller, enforce BOTH current live fence AND snapshot facts!
-                                    let Some((live_facts, _)) = folder_cache
-                                        .live_note_facts(
+                                    let Some(VisibleSeedNote {
+                                        facts: snap_facts,
+                                        ancestry,
+                                        lifecycle: recorded_lifecycle,
+                                        requires_head,
+                                    }) = visibility
+                                        .resolve_tx(
                                             tx,
-                                            &space_rec.space,
-                                            &note_meta.note_id,
-                                            false,
+                                            &space_rec,
+                                            auth_in.as_ref(),
+                                            &note_meta,
+                                            &rev_rec.revision_id,
+                                            rev_rec.visibility_seq,
                                         )
                                         .await?
                                     else {
-                                        return Err(DomainError::validation(
-                                            ValidationReason::CursorStale,
-                                        )
-                                        .into());
+                                        continue;
                                     };
-                                    let (snap_facts, ancestry) = historical
-                                        .build_resource_facts_tx(
-                                            tx,
-                                            &space_rec.space,
-                                            &note_meta.parent_folder_id,
-                                            note_meta.doc_class,
-                                            note_meta.memory_slot.as_ref(),
-                                            Some(note_meta.note_id.clone()),
-                                            false,
-                                        )
-                                        .await?;
-                                    let recorded_lifecycle =
-                                        crate::domain::common::combine_lifecycle(
-                                            note_meta.lifecycle,
-                                            ancestry.folder_lifecycle,
-                                        );
-                                    if recorded_lifecycle == Lifecycle::Purged {
-                                        continue;
-                                    }
-
-                                    if let Some(auth) = &auth_in
-                                        && (auth.can_view_resource(&live_facts).is_err()
-                                            || auth.can_view_resource(&snap_facts).is_err())
-                                    {
-                                        continue;
-                                    }
 
                                     if collected_notes.len() == max_items {
                                         let last_id = collected_notes
@@ -1574,6 +1553,7 @@ impl CanonicalStore {
                                             .then_some(note_meta.parent_folder_id),
                                         facts: snap_facts,
                                         recorded_lifecycle,
+                                        requires_head,
                                         byte_size,
                                         fields: evaluated_fields,
                                         diagnostics,
@@ -1728,6 +1708,7 @@ impl CanonicalStore {
         let post_res: Result<(ChangeSeed, notarium_core::auth::PendingTaint), PortError> = async {
             // Hydrate verified CAS carriers outside the SQL read transaction!
             let mut hydrated_notes = Vec::with_capacity(note_items.len());
+            let mut requires_head = Vec::with_capacity(note_items.len());
             for pending in note_items {
                 budget.remaining = deadline.remaining(&budget)?;
                 let raw_bytes = match store_cl
@@ -1760,6 +1741,7 @@ impl CanonicalStore {
                     pending.digest,
                 )?;
 
+                requires_head.push(pending.requires_head);
                 hydrated_notes.push(NoteSnapshot {
                     document: doc,
                     parent: pending.parent,
@@ -1793,8 +1775,8 @@ impl CanonicalStore {
                     }
                     let mut current = crate::domain::common::FolderAncestryCache::default();
                     let mut extra_taint = notarium_core::auth::PendingTaint::CLEAN;
-                    for note in &mut hydrated_notes {
-                        let (facts, lifecycle) = current
+                    for (note, requires_head) in hydrated_notes.iter_mut().zip(requires_head) {
+                        let (facts, lifecycle, live_revision) = current
                             .live_note_facts(
                                 tx,
                                 &space.space,
@@ -1805,6 +1787,12 @@ impl CanonicalStore {
                             .ok_or_else(|| {
                                 DomainError::validation(ValidationReason::CursorStale)
                             })?;
+                        // A head can become historical while its bytes are read outside SQL.
+                        if requires_head && note.document.revision() != &live_revision {
+                            return Err(
+                                DomainError::validation(ValidationReason::CursorStale).into()
+                            );
+                        }
                         if let Some(auth) = &space_auth {
                             extra_taint.merge(auth.check_read(&facts)?);
                         }
@@ -1937,7 +1925,104 @@ async fn load_folder_cuts_tx(
     }
 }
 
+struct SeedNoteVisibility {
+    cutoff: SpaceSeq,
+    snapshot: FolderAncestryCache,
+    live: FolderAncestryCache,
+    recorded: HistoricalFolderCache,
+}
+
+struct VisibleSeedNote {
+    facts: ResourceFacts,
+    ancestry: FolderAncestryFacts,
+    lifecycle: Lifecycle,
+    requires_head: bool,
+}
+
+impl SeedNoteVisibility {
+    async fn resolve_tx(
+        &mut self,
+        tx: &mut BackendConn<'_>,
+        space: &SpaceRecord,
+        auth: Option<&EngineAuthContext>,
+        note: &NoteRevisionMetadata,
+        revision: &RevisionId,
+        recorded_at: SpaceSeq,
+    ) -> Result<Option<VisibleSeedNote>, PortError> {
+        let (live, _, live_revision) = self
+            .live
+            .live_note_facts(tx, &space.space, &note.note_id, false)
+            .await?
+            .ok_or_else(|| DomainError::validation(ValidationReason::CursorStale))?;
+        let (facts, ancestry) = self
+            .snapshot
+            .build_resource_facts_tx(
+                tx,
+                &space.space,
+                &note.parent_folder_id,
+                note.doc_class,
+                note.memory_slot.as_ref(),
+                Some(note.note_id.clone()),
+                false,
+            )
+            .await?;
+        let lifecycle = combine_lifecycle(note.lifecycle, ancestry.folder_lifecycle);
+        if lifecycle == Lifecycle::Purged {
+            return Ok(None);
+        }
+        let mut requires_head = false;
+        if let Some(auth) = auth {
+            if auth.can_view_resource(&live).is_err() || auth.can_view_resource(&facts).is_err() {
+                return Ok(None);
+            }
+            // Moving an ancestor changes the project without creating a note revision.
+            // A historical revision needs its original assignment as well as the cut
+            // and live assignments. For a live head the original assignment is immaterial.
+            if recorded_at != self.cutoff && !auth.can_access_space_wide(&space.space.id) {
+                if revision == &live_revision {
+                    requires_head = true;
+                } else {
+                    let (original, path) = match self
+                        .recorded
+                        .build_resource_facts_at_cut_tx(
+                            tx,
+                            &space.scope,
+                            &space.space,
+                            recorded_at,
+                            &self.live,
+                            &note.parent_folder_id,
+                            note.doc_class,
+                            note.memory_slot.as_ref(),
+                            Some(note.note_id.clone()),
+                            false,
+                        )
+                        .await
+                    {
+                        Ok(found) => found,
+                        Err(PortError::Domain(
+                            DomainError::ResourceNotFound | DomainError::AccessDenied,
+                        )) => return Ok(None),
+                        Err(err) => return Err(err),
+                    };
+                    if path.folder_lifecycle == Lifecycle::Purged
+                        || auth.can_view_resource(&original).is_err()
+                    {
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+        Ok(Some(VisibleSeedNote {
+            facts,
+            ancestry,
+            lifecycle,
+            requires_head,
+        }))
+    }
+}
+
 struct PendingSeedNote {
+    requires_head: bool,
     parent: Option<FolderId>,
     note_id: NoteId,
     revision_id: RevisionId,

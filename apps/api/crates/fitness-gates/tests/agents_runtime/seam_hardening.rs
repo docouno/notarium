@@ -9526,7 +9526,7 @@ async fn staged_taint_list_notes_cursor_and_proposal_preflight_probes(
     //     both the succeeding cross-Space page 1 call AND a post-boundary
     //     `CursorStale` observing a foreign Space folder mutation MUST commit
     //     external read taint (closing the 1-bit cross-Space mutation oracle).
-    //     With 1 note + 2 child folders and limit=1, page 1 opens `folders_cut`
+    //     With 1 note + 2 child folders and limit=1, page 1 opens `folders.cut_seq`
     //     (leaving `child-b` for page 2).
     let (open_auth, open_acc) = make_run(1);
     let p1_handle = format!("{}/consented-p1", shared.slug);
@@ -9570,7 +9570,7 @@ async fn staged_taint_list_notes_cursor_and_proposal_preflight_probes(
         !mismatch_auth.taint().is_tainted(),
         "pre-boundary Stage 1 CursorScopeMismatch must leave BranchTaint untainted"
     );
-    // Create a 3rd sibling child folder under p1 to invalidate `folders_cut`.
+    // Create a 3rd sibling child folder under p1 to invalidate `folders.cut_seq`.
     fixture
         .canonical
         .create_folder(CreateFolderSpec {
@@ -19338,10 +19338,11 @@ async fn folder_move_large_view_and_session_rotation_seams(
         .canonical
         .list_child_folders(
             s2_sc.clone(),
-            Some(s2_p3_id.clone()),
-            None,
-            None,
-            PageLimit::new(1).unwrap(),
+            ChildFoldersRequest::Open {
+                folder: Some(s2_p3_id.clone()),
+                content: ChildFolderContent::All,
+                limit: PageLimit::new(1).unwrap(),
+            },
         )
         .await
         .unwrap();
@@ -19386,10 +19387,10 @@ async fn folder_move_large_view_and_session_rotation_seams(
         .canonical
         .list_child_folders(
             s2_sc.clone(),
-            Some(s2_p3_id.clone()),
-            Some(cf_next),
-            Some(cf_p1.cut_seq),
-            PageLimit::new(1).unwrap(),
+            ChildFoldersRequest::Continue {
+                cursor: cf_next,
+                limit: PageLimit::new(1).unwrap(),
+            },
         )
         .await;
     assert!(

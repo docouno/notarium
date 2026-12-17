@@ -1614,6 +1614,11 @@ impl Partition<'_> {
                 let space = r.text(const { col("revision_purge_fences", "space_id") })?;
                 let note = r.text(const { col("revision_purge_fences", "note_id") })?;
                 self.domain_key("note_purge", &[space, note], &[], PRESENT | EXACT);
+                match r.int(const { col("revision_purge_fences", "was_project_memory") })? {
+                    0 => {}
+                    1 => self.domain_key("purged_memory", &[space, note], &[], REQUIRED),
+                    _ => return Err(invalid(ValidationReason::InvalidArchive)),
+                }
             }
             "note_heads" => {
                 let space = r.text(const { col("note_heads", "space_id") })?;
@@ -1626,6 +1631,9 @@ impl Partition<'_> {
                 let lifecycle = r.text(const { col("note_heads", "lifecycle_state") })?;
                 if lifecycle == "purged" {
                     self.domain_key("note_purge", &[space, note], &[], REQUIRED);
+                    if doc_class == "agent-memory" {
+                        self.domain_key("purged_memory", &[space, note], &[], PRESENT);
+                    }
                 } else {
                     if doc_class == "user-doc" {
                         self.domain_key("collab_note", &[space, note], &[], PRESENT);

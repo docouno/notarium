@@ -106,9 +106,37 @@ pub struct FolderSnapshot {
     pub cover_note: Option<NoteId>,
 }
 #[derive(Clone, Debug)]
+pub enum ChildFoldersRequest {
+    Open {
+        folder: Option<FolderId>,
+        content: ChildFolderContent,
+        limit: PageLimit,
+    },
+    Continue {
+        cursor: ChildFoldersCursor,
+        limit: PageLimit,
+    },
+}
+/// Selection is independent from authority: both modes enforce current grants.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ChildFolderContent {
+    All,
+    /// Exclude Space service folders, including direct reads inside them.
+    Project,
+}
+/// A continuation retains the opening folder, selection and canonical cut.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ChildFoldersCursor {
+    pub scope: HistoryScope,
+    pub folder: FolderId,
+    pub content: ChildFolderContent,
+    pub after: FolderId,
+    pub cut_seq: SpaceSeq,
+}
+#[derive(Clone, Debug)]
 pub struct ChildFolders {
     pub items: Vec<FolderSnapshot>,
-    pub next: Option<FolderId>,
+    pub next: Option<ChildFoldersCursor>,
     pub cut_seq: SpaceSeq,
 }
 /// One canonical read transaction. A missing child page signals a metadata
@@ -645,6 +673,9 @@ pub struct NoteBucketEgressWitness {
     pub class: DocClass,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<FolderId>,
+    /// True only when canonical placement verified every member as a Space
+    /// service. Mixed groups retain ordinary structural invalidation.
+    pub all_space_service: bool,
     pub verified_incarnation: HistoryIncarnation,
     pub verified_at_seq: SpaceSeq,
 }
@@ -840,15 +871,42 @@ impl BranchEgressScope {
             .cloned()
         {
             let min_seq = existing.verified_at_seq.min(bucket.verified_at_seq);
-            if min_seq != existing.verified_at_seq {
+            let all_space_service = existing.all_space_service && bucket.all_space_service;
+            if min_seq != existing.verified_at_seq
+                || all_space_service != existing.all_space_service
+            {
                 self.note_buckets.remove(&existing);
                 let mut updated = existing;
                 updated.verified_at_seq = min_seq;
+                updated.all_space_service = all_space_service;
                 self.note_buckets.insert(updated);
             }
         } else {
             self.note_buckets.insert(bucket);
         }
+    }
+
+    /// Absorb live placement of newly covered exact notes. A group can lose
+    /// its service exemption, but later service members cannot restore it.
+    /// Returns whether a new persisted anchor is required.
+    pub fn absorb_note_bucket_services(
+        &mut self,
+        verified: &BTreeMap<NoteBucketKey, bool>,
+    ) -> bool {
+        let changed: Vec<_> = self
+            .note_buckets
+            .iter()
+            .filter(|bucket| {
+                bucket.all_space_service && verified.get(&bucket.key()) == Some(&false)
+            })
+            .cloned()
+            .collect();
+        let changed_any = !changed.is_empty();
+        for mut bucket in changed {
+            bucket.all_space_service = false;
+            self.insert_note_bucket(bucket);
+        }
+        changed_any
     }
 
     pub fn insert_folder_bucket(&mut self, bucket: FolderBucketEgressWitness) {
@@ -1039,13 +1097,19 @@ impl BranchEgressScope {
     pub fn collapse_oversized_buckets_with_watermarks(
         &mut self,
         watermarks: &BTreeMap<SpaceId, (HistoryIncarnation, SpaceSeq)>,
+        note_bucket_services: &BTreeMap<NoteBucketKey, bool>,
     ) -> DomainResult<()> {
-        self.collapse_oversized_buckets_with_watermarks_and_options(watermarks, false)
+        self.collapse_oversized_buckets_with_watermarks_and_options(
+            watermarks,
+            note_bucket_services,
+            false,
+        )
     }
 
     pub fn collapse_oversized_buckets_with_watermarks_and_options(
         &mut self,
         watermarks: &BTreeMap<SpaceId, (HistoryIncarnation, SpaceSeq)>,
+        note_bucket_services: &BTreeMap<NoteBucketKey, bool>,
         preserve_exact_skills: bool,
     ) -> DomainResult<()> {
         self.check_bucket_incarnations(watermarks)?;
@@ -1058,6 +1122,9 @@ impl BranchEgressScope {
                 space_id: key.space_id.clone(),
                 class: key.class,
                 project: key.project.clone(),
+                all_space_service: *note_bucket_services
+                    .get(key)
+                    .ok_or_else(|| DomainError::validation(ValidationReason::SourceMismatch))?,
                 verified_incarnation: *incarnation,
                 verified_at_seq: *seq,
             });
@@ -1093,6 +1160,7 @@ impl BranchEgressScope {
             && other.note_buckets.iter().all(|b| {
                 self.note_buckets.iter().any(|sb| {
                     sb.key() == b.key()
+                        && (!sb.all_space_service || b.all_space_service)
                         && sb.verified_incarnation == b.verified_incarnation
                         && sb.verified_at_seq <= b.verified_at_seq
                 })
@@ -1154,7 +1222,9 @@ impl BranchEgressScope {
         }
         let mut seen_note_buckets = BTreeSet::new();
         for bucket in &self.note_buckets {
-            if !seen_note_buckets.insert(bucket.key()) {
+            if (bucket.all_space_service && bucket.project.is_some())
+                || !seen_note_buckets.insert(bucket.key())
+            {
                 return Err(DomainError::validation(ValidationReason::InvalidQuery));
             }
         }

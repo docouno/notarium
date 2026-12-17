@@ -2484,10 +2484,11 @@ async fn contract_and_seams_regressions(fixture: &RuntimeFixture, personal: &Spa
         .canonical
         .list_child_folders(
             personal.clone(),
-            Some(cut_parent.reference.folder_id.clone()),
-            None,
-            None,
-            PageLimit::new(1).unwrap(),
+            ChildFoldersRequest::Open {
+                folder: Some(cut_parent.reference.folder_id.clone()),
+                content: ChildFolderContent::All,
+                limit: PageLimit::new(1).unwrap(),
+            },
         )
         .await
         .unwrap();
@@ -2499,10 +2500,10 @@ async fn contract_and_seams_regressions(fixture: &RuntimeFixture, personal: &Spa
         .canonical
         .list_child_folders(
             personal.clone(),
-            Some(cut_parent.reference.folder_id.clone()),
-            Some(after1.clone()),
-            Some(page1.cut_seq),
-            PageLimit::new(1).unwrap(),
+            ChildFoldersRequest::Continue {
+                cursor: after1.clone(),
+                limit: PageLimit::new(1).unwrap(),
+            },
         )
         .await
         .unwrap();
@@ -2529,10 +2530,10 @@ async fn contract_and_seams_regressions(fixture: &RuntimeFixture, personal: &Spa
         .canonical
         .list_child_folders(
             personal.clone(),
-            Some(cut_parent.reference.folder_id.clone()),
-            Some(after1),
-            Some(page1.cut_seq),
-            PageLimit::new(1).unwrap(),
+            ChildFoldersRequest::Continue {
+                cursor: after1,
+                limit: PageLimit::new(1).unwrap(),
+            },
         )
         .await
         .map(|_| ());

@@ -21,10 +21,7 @@ pub trait NoteReadPort: Send + Sync {
     fn list_child_folders(
         &self,
         ctx: SpaceContext,
-        base: Option<FolderId>,
-        after: Option<FolderId>,
-        at_seq: Option<SpaceSeq>,
-        limit: PageLimit,
+        request: ChildFoldersRequest,
     ) -> PortFuture<'_, ChildFolders>;
     /// Returns `true` when `authored_name` matches any of `note`'s own wikilink
     /// keys (live filename slug, live title, frontmatter `slug`/`aliases`, or

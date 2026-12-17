@@ -10,7 +10,7 @@ use notarium_core::{
     patch::{BodyPatchPlan, HeaderMutation},
     ports::{
         CallBudget, EditNote, ExternalObservationResult, InterceptedMutation, InterceptedOutcome,
-        InterceptedPayload, InterceptionResult,
+        InterceptedPayload, InterceptionResult, SpaceContext,
     },
     value::YamlValue,
 };
@@ -18,7 +18,7 @@ use notarium_syntax::live::{RoomCarrierState as HeaderState, merge_raw_header};
 
 use crate::{
     carrier::{AppliedFm, AppliedFmEntry, authorize_collab_key, project_body},
-    hub::{operation_error, unknown},
+    hub::{cancelled_error, deadline_error, operation_error, unknown},
     wire::encode_update,
 };
 
@@ -191,7 +191,8 @@ impl Room {
                 &mut live_changed_cache,
             )?
         {
-            self.checkpoint_for_command(fatal).await?;
+            self.checkpoint_for_command(&request.context, request_start, fatal)
+                .await?;
             return Err(self.conflict().into());
         }
         let body_mismatch = body.is_some_and(|body| {
@@ -199,7 +200,8 @@ impl Room {
         });
         if body_mismatch || header_conflict(header, board_fields, &pending) {
             let before_rev = self.carrier.carrier_rev_id.clone();
-            self.checkpoint_for_command(fatal).await?;
+            self.checkpoint_for_command(&request.context, request_start, fatal)
+                .await?;
             live_changed_cache = None;
             // If checkpoint was a no-op (for example, a peer set and reverted
             // an override back to the base value), re-evaluate pending fields
@@ -226,7 +228,8 @@ impl Room {
                 &mut live_changed_cache,
             )?
         {
-            self.checkpoint_for_command(fatal).await?;
+            self.checkpoint_for_command(&request.context, request_start, fatal)
+                .await?;
             if request.preconditions.revision.is_some() || entity_revision.is_some() {
                 return Err(self.conflict().into());
             }
@@ -333,10 +336,12 @@ impl Room {
 
     async fn checkpoint_for_command(
         &mut self,
+        context: &SpaceContext,
+        request_start: tokio::time::Instant,
         fatal: &mut Option<PortError>,
     ) -> Result<(), PortError> {
         match self.checkpoint(&self.budget()).await {
-            Ok(()) => Ok(()),
+            Ok(()) => {}
             Err(error) => {
                 if is_fatal_room_error(&error) {
                     *fatal = Some(error.clone());
@@ -349,9 +354,22 @@ impl Room {
                         },
                     ));
                 }
-                Err(error)
+                return Err(error);
             }
         }
+        // Accepted peer edits settle under the room budget. Recheck the
+        // command separately before disclosing the resulting revision.
+        // A move or project mark can change access during checkpoint.
+        let budget = command_budget(context, request_start)?;
+        let facts = self.refresh_metadata(&budget).await.inspect_err(|error| {
+            if is_fatal_room_metadata_error(error) {
+                *fatal = Some(error.clone());
+            }
+        })?;
+        command_budget(context, request_start)?;
+        self.recheck_peer_access(&facts);
+        context.auth().authorize_direct_write(&facts, &facts)?;
+        Ok(())
     }
 
     fn conflict(&self) -> DomainError {
@@ -431,6 +449,24 @@ impl Room {
             raw_carrier,
         })
     }
+}
+
+fn command_budget(
+    context: &SpaceContext,
+    request_start: tokio::time::Instant,
+) -> Result<CallBudget, PortError> {
+    if let Some(guard) = context.canonical_effect() {
+        guard.check()?;
+    }
+    let mut budget = context.budget.clone();
+    if budget.cancellation.is_cancelled() {
+        return Err(cancelled_error(b"collab_command_recheck"));
+    }
+    budget.remaining = budget.remaining.saturating_sub(request_start.elapsed());
+    if budget.remaining.is_zero() {
+        return Err(deadline_error(b"collab_command_recheck"));
+    }
+    Ok(budget)
 }
 
 pub(crate) fn is_fatal_room_metadata_error(error: &PortError) -> bool {
@@ -585,6 +621,9 @@ async fn commit(
         }
     }
 }
+
+#[cfg(test)]
+mod checkpoint_tests;
 
 #[cfg(test)]
 mod tests {

@@ -22,7 +22,7 @@ macro_rules! reject {
 impl NoteReadPort for RejectingPorts {
     reject! {
     fn resolve_folder_path(&self, ctx: SpaceContext, base: Option<FolderId>, path: String) -> PortFuture<'_, Option<FolderSnapshot>>;
-    fn list_child_folders(&self, ctx: SpaceContext, base: Option<FolderId>, after: Option<FolderId>, at_seq: Option<SpaceSeq>, limit: PageLimit) -> PortFuture<'_, ChildFolders>;
+    fn list_child_folders(&self, ctx: SpaceContext, request: ChildFoldersRequest) -> PortFuture<'_, ChildFolders>;
     fn note_claims_authored_link(&self, ctx: SpaceContext, note: NoteId, revision: Option<RevisionId>, authored_name: String) -> PortFuture<'_, bool>;
     fn space_schema_snapshot(&self, ctx: SpaceContext, revision: Option<RevisionId>) -> PortFuture<'_, SpaceSchemaSnapshot>;
     fn project_bootstrap_snapshot(&self, ctx: SpaceContext, project: FolderRef, children_limit: PageLimit) -> PortFuture<'_, ProjectBootstrapSnapshot>;

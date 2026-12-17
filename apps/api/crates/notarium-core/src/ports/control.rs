@@ -134,6 +134,9 @@ pub struct SpaceLifecycleChange {
     pub expected: ControlRevision,
 }
 
+/// Upper bound for project names stored by the catalog, in UTF-8 bytes.
+pub const MAX_PROJECT_DISPLAY_NAME_BYTES: usize = 4096;
+
 /// Maximum number of active `DocClass::Skill` notes admitted in one ability
 /// folder (enforced atomically at write time and matched by catalog readers).
 pub const MAX_ABILITIES_PER_FOLDER: usize = 512;

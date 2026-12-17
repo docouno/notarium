@@ -230,20 +230,20 @@ async fn sqlite_recovers_an_older_generation_and_keeps_held_files() {
     assert!(!root.derived(next).exists());
     {
         let db = rusqlite::Connection::open(&old_db).unwrap();
-        // A pinned generation can require erasure even if the current note
-        // and candidate columns are unavailable for reads.
+        // The current erasure SQL must never inspect an incompatible layout.
         db.execute_batch(
-            "ALTER TABLE projected_notes DROP COLUMN memory_slot;
-             ALTER TABLE candidate_lookup_keys RENAME TO new_candidates;
-             CREATE TABLE candidate_lookup_keys AS
-               SELECT space_id, tier, scope_folder_dense_id, leaf_norm_key, target_dense_id,
-                      target_note_id, created_at_sec, created_at_nsec FROM new_candidates;
-             DROP TABLE new_candidates;
-             UPDATE derived_schema_meta SET schema_version = 5;",
+            "ALTER TABLE projected_folders DROP COLUMN active_note_count;
+             DROP TABLE projection_space_guard;
+             UPDATE derived_schema_meta SET schema_version = 6;",
         )
         .unwrap();
         assert!(contains_victim(&db));
     }
+    let error = DerivedStore::open_sqlite(&root, initial)
+        .await
+        .err()
+        .expect("an obsolete generation cannot be opened for reads");
+    assert!(incompatible(&error, ValidationReason::GenerationMismatch));
     let prepared = DerivedStore::open_sqlite(&root, next).await.unwrap();
     let abandoned = prepare_abandoned_candidate(&prepared, &control, &old_descriptor).await;
     let candidate_db = root.derived(next);
@@ -325,16 +325,18 @@ async fn sqlite_recovers_an_older_generation_and_keeps_held_files() {
     assert!(old_db.exists(), "the held snapshot pins its old files");
     {
         let db = rusqlite::Connection::open(&old_db).unwrap();
-        assert!(!contains_victim(&db));
-        let remaining: i64 = db
-            .query_row(
-                "SELECT count(*) FROM candidate_lookup_keys WHERE target_note_id = ?",
-                [victim.note.as_str()],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(remaining, 0);
+        assert!(
+            contains_victim(&db),
+            "incompatible tables are never scrubbed in place"
+        );
     }
+    drop(current);
+    runtime.shutdown().await.unwrap();
+    let runtime = start().await.unwrap();
+    assert!(
+        old_db.exists(),
+        "restart preserves the retained generation lease"
+    );
     drop(old);
     tokio::time::timeout(Duration::from_secs(4), async {
         while old_db.exists() {
@@ -342,8 +344,7 @@ async fn sqlite_recovers_an_older_generation_and_keeps_held_files() {
         }
     })
     .await
-    .expect("obsolete files reclaimed after the held snapshot drops");
-    drop(current);
+    .expect("obsolete files reclaimed after restart and the held snapshot drops");
     runtime.shutdown().await.unwrap();
     canonical_runtime.shutdown().await.unwrap();
 }
@@ -573,6 +574,12 @@ async fn postgres_recovers_obsolete_format_and_resets_obsolete_candidate() {
         .acquire_snapshot(owner_a.clone(), causal.clone())
         .await
         .unwrap();
+    let held_b = runtime
+        .engine()
+        .acquire_snapshot(owner_b.clone(), causal.clone())
+        .await
+        .unwrap();
+    assert!(held_b.lookup(&victim_b.note).unwrap().is_some());
     let old_head = store.read_space(&scope_b.space_id).await.unwrap().last_seq;
     let obsolete_file =
         find_checkpoint_file(&cache.root(), initial, &scope_b.space_id, old_head).unwrap();
@@ -580,12 +587,19 @@ async fn postgres_recovers_obsolete_format_and_resets_obsolete_candidate() {
 
     purge(&store, &owner_b, &victim_b.note).await;
     assert!(obsolete_file.is_file());
-    let obsolete = format!("UPDATE {old_schema}.derived_schema_meta SET mmap_format_ver = 0");
-    let stamped = sqlx::query(sqlx::AssertSqlSafe(obsolete))
-        .execute(&pool)
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "ALTER TABLE {old_schema}.projected_folders DROP COLUMN active_note_count;
+         DROP TABLE {old_schema}.projection_space_guard;
+         UPDATE {old_schema}.derived_schema_meta SET schema_version = 6, mmap_format_ver = 0;"
+    )))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let error = DerivedStore::open_postgres(pool.clone(), &derived_schema, initial)
         .await
-        .unwrap();
-    assert_eq!(stamped.rows_affected(), 1);
+        .err()
+        .expect("an obsolete generation cannot be opened for reads");
+    assert!(incompatible(&error, ValidationReason::GenerationMismatch));
 
     // An existing future-version candidate schema must be left untouched.
     let prepared = DerivedStore::open_postgres(pool.clone(), &derived_schema, next)
@@ -706,9 +720,7 @@ async fn postgres_recovers_obsolete_format_and_resets_obsolete_candidate() {
     assert!(snapshot_b.lookup(&victim_b.note).unwrap().is_none());
     assert!(!obsolete_file.exists());
     assert!(old_files_a.is_dir());
-    // The old index format does not change the layout of projected_notes.
-    // Check both schemas before releasing the pin on the old generation.
-    for schema in [&old_schema, &new_schema] {
+    for (schema, expected) in [(&old_schema, true), (&new_schema, false)] {
         let victim_query = format!(
             "SELECT EXISTS (SELECT 1 FROM {schema}.projected_notes WHERE space_id = $1 AND note_id = $2)"
         );
@@ -718,9 +730,21 @@ async fn postgres_recovers_obsolete_format_and_resets_obsolete_candidate() {
             .fetch_one(&pool)
             .await
             .unwrap();
-        assert!(!victim_exists);
+        assert_eq!(
+            victim_exists, expected,
+            "incompatible tables are never scrubbed in place"
+        );
     }
-    drop(held);
+    assert!(matches!(
+        held_b.lookup(&victim_b.note),
+        Err(DomainError::ValidationFailed { diagnostic })
+            if diagnostic.reason == ValidationReason::CursorStale
+    ));
+    assert!(matches!(
+        held_b.lookup(&note_b.note),
+        Err(DomainError::ValidationFailed { diagnostic })
+            if diagnostic.reason == ValidationReason::CursorStale
+    ));
     assert!(!contains_abandoned().await);
     assert!(
         find_checkpoint_file(&cache.root(), next, &scope_a.space_id, head_a)
@@ -731,6 +755,15 @@ async fn postgres_recovers_obsolete_format_and_resets_obsolete_candidate() {
             .is_some_and(|path| path.is_file())
     );
     drop((snapshot_a, snapshot_b));
+    runtime.shutdown().await.unwrap();
+    let runtime = start(store.clone(), pool.clone(), derived_schema.clone(), local)
+        .await
+        .unwrap();
+    assert!(
+        old_files_a.is_dir(),
+        "restart preserves the retained generation lease"
+    );
+    drop((held, held_b));
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let old_schema_exists: bool =

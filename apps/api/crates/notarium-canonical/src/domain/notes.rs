@@ -981,6 +981,19 @@ fn build_create_note_core_intent(
             Box::pin(async move {
                 let live_space = load_space_record(tx, &scope_cl.space_id).await?;
                 auth.authorize_space_write(&live_space.space)?;
+                if let Some(step) = &confirmed {
+                    let mut folders = FolderAncestryCache::default();
+                    for (target, project) in step.create_link_targets() {
+                        let (facts, _, _) = folders
+                            .live_note_facts(tx, &live_space.space, target, true)
+                            .await?
+                            .ok_or(DomainError::ResourceNotFound)?;
+                        if &facts.project != project {
+                            return Err(DomainError::ResourceNotFound.into());
+                        }
+                        auth.check_read(&facts)?.commit(&auth);
+                    }
+                }
                 let resolved = match input.target {
                     CreateTarget::Existing(parent) => {
                         super::folder_paths::ResolvedNoteDestination::Existing(
@@ -5195,27 +5208,14 @@ async fn authorize_link_target_tx(
     };
     match target {
         LinkTarget::Note(target_nid) => {
-            if is_note_purge_fenced_tx(tx, &space.scope.space_id, target_nid.as_str()).await? {
-                return Err(DomainError::ResourceNotFound.into());
-            }
-            let target_head = load_note_head_row_tx(tx, &space.scope.space_id, target_nid).await?;
-            if target_head.lifecycle != Lifecycle::Active {
-                return Err(DomainError::ResourceNotFound.into());
-            }
-            let (tfacts, _) = build_resource_facts_tx(
-                tx,
-                &space.space,
-                &target_head.parent_folder_id,
-                target_head.doc_class,
-                target_head.memory_slot.as_ref(),
-                Some(target_head.note_id.clone()),
-                true,
-            )
-            .await?;
+            let (tfacts, _, _) = FolderAncestryCache::default()
+                .live_note_facts(tx, &space.space, target_nid, true)
+                .await?
+                .ok_or(DomainError::ResourceNotFound)?;
             check_project(&tfacts)?;
             let target_taint = auth.check_read(&tfacts)?;
             if has_target_title {
-                if target_head.doc_class != source_class {
+                if tfacts.class != source_class {
                     target_taint.discard();
                     return Err(
                         DomainError::validation(ValidationReason::ClassEgressForbidden).into(),
@@ -8484,7 +8484,7 @@ pub(crate) async fn recheck_note_read(
                     return Err(DomainError::ResourceNotFound.into());
                 }
                 let mut cache = FolderAncestryCache::default();
-                let (facts, lifecycle) = cache
+                let (facts, lifecycle, _) = cache
                     .live_note_facts(tx, &space.space, &note, active_only)
                     .await?
                     .ok_or(DomainError::ResourceNotFound)?;

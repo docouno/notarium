@@ -293,7 +293,7 @@ impl ControlService {
         self.check_project_grant(ctx, project)?;
         let scoped = SpaceContext::new(ctx.auth().clone(), history.clone(), ctx.budget.clone())?;
         let value = self.catalog.project(scoped, project.clone()).await?;
-        if value.folder != *project || value.name.len() > 4096 {
+        if value.folder != *project || value.name.len() > MAX_PROJECT_DISPLAY_NAME_BYTES {
             return Err(invalid(ValidationReason::InvalidState));
         }
         Ok(value)
@@ -501,7 +501,7 @@ impl ControlService {
             }
             for project in result.items {
                 if project.folder.space_id != *space
-                    || project.name.len() > 4096
+                    || project.name.len() > MAX_PROJECT_DISPLAY_NAME_BYTES
                     || !visibility.includes(project.archived)
                 {
                     return Err(invalid(ValidationReason::InvalidState));

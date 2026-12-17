@@ -8,6 +8,7 @@ use crate::{
     receipt::CommandIdentity,
 };
 use std::{
+    collections::BTreeMap,
     fmt,
     future::Future,
     pin::Pin,
@@ -436,11 +437,28 @@ impl SpaceContext {
             destination: None,
             source_project: None,
             link_target_project: None,
+            create_link_targets: BTreeMap::new(),
         }));
         Ok(self)
     }
     pub fn confirmed_chat_step(&self) -> Option<&Arc<ConfirmedChatStep>> {
         self.confirmed_chat_step.as_ref()
+    }
+    /// Keep explicit create-link targets in the confirmed plan, including
+    /// the observed absence of a project. Authored title links are unbound.
+    pub fn with_confirmed_create_link_targets(
+        mut self,
+        targets: BTreeMap<NoteId, Option<FolderId>>,
+    ) -> DomainResult<Self> {
+        let step = self
+            .confirmed_chat_step
+            .as_mut()
+            .ok_or_else(|| DomainError::validation(ValidationReason::InvalidAuthority))?;
+        if !step.witness.effect_kind().is_create() || !step.create_link_targets.is_empty() {
+            return Err(DomainError::validation(ValidationReason::InvalidAuthority));
+        }
+        Arc::make_mut(step).create_link_targets = targets;
+        Ok(self)
     }
     /// Bind the exact project assignments observed for a source note and
     /// an optional stable link target. An unassigned note is a real observation.
@@ -649,6 +667,7 @@ pub struct ConfirmedChatStep {
     destination: Option<ConfirmedNoteDestination>,
     source_project: Option<Option<FolderId>>,
     link_target_project: Option<Option<FolderId>>,
+    create_link_targets: BTreeMap<NoteId, Option<FolderId>>,
 }
 impl ConfirmedChatStep {
     pub fn witness(&self) -> &ChatProposalWitness {
@@ -672,6 +691,9 @@ impl ConfirmedChatStep {
     /// The outer option is absent for authored names without a stable target.
     pub fn link_target_project(&self) -> Option<&Option<FolderId>> {
         self.link_target_project.as_ref()
+    }
+    pub fn create_link_targets(&self) -> &BTreeMap<NoteId, Option<FolderId>> {
+        &self.create_link_targets
     }
 }
 

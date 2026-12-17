@@ -121,13 +121,67 @@ async fn mark_root(store: &CanonicalStore, space: &SpaceRecord, ctx: &SpaceConte
             .all(|f| f.path != ".abilities")
     );
     let all = store
-        .list_child_folders(ctx.clone(), None, None, None, limit)
+        .list_child_folders(
+            ctx.clone(),
+            ChildFoldersRequest::Open {
+                folder: None,
+                content: ChildFolderContent::All,
+                limit,
+            },
+        )
         .await
         .unwrap();
     assert!(
         all.items
             .iter()
             .any(|f| f.path == ".abilities" && f.project.is_none())
+    );
+
+    let expected = all
+        .items
+        .iter()
+        .filter(|folder| folder.path != ".abilities")
+        .map(|folder| folder.reference.clone())
+        .collect::<Vec<_>>();
+    let mut page = store
+        .project_bootstrap_snapshot(ctx.clone(), info.folder.clone(), PageLimit::new(1).unwrap())
+        .await
+        .unwrap()
+        .children
+        .unwrap();
+    assert!(page.next.is_some());
+    let mut actual = Vec::new();
+    loop {
+        actual.extend(page.items.into_iter().map(|folder| folder.reference));
+        let Some(cursor) = page.next else { break };
+        page = store
+            .list_child_folders(
+                ctx.clone(),
+                ChildFoldersRequest::Continue {
+                    cursor,
+                    limit: PageLimit::new(2).unwrap(),
+                },
+            )
+            .await
+            .unwrap();
+    }
+    assert_eq!(actual, expected);
+    let service = all
+        .items
+        .iter()
+        .find(|folder| folder.path == ".abilities")
+        .unwrap();
+    hidden(
+        store
+            .list_child_folders(
+                ctx.clone(),
+                ChildFoldersRequest::Open {
+                    folder: Some(service.reference.folder_id.clone()),
+                    content: ChildFolderContent::Project,
+                    limit,
+                },
+            )
+            .await,
     );
 
     let limited = pinned(ctx, &space.root_folder_id);
@@ -139,7 +193,14 @@ async fn mark_root(store: &CanonicalStore, space: &SpaceRecord, ctx: &SpaceConte
     )
     .await;
     let children = store
-        .list_child_folders(limited.clone(), None, None, None, limit)
+        .list_child_folders(
+            limited.clone(),
+            ChildFoldersRequest::Open {
+                folder: None,
+                content: ChildFolderContent::All,
+                limit,
+            },
+        )
         .await
         .unwrap();
     assert!(
@@ -194,19 +255,29 @@ async fn private_paths(
     let limit = PageLimit::new(1).unwrap();
     // Two ordinary children interleaved with three separate nested projects.
     let first = store
-        .list_child_folders(team.clone(), Some(id(1)), None, None, limit)
+        .list_child_folders(
+            team.clone(),
+            ChildFoldersRequest::Open {
+                folder: Some(id(1)),
+                content: ChildFolderContent::All,
+                limit,
+            },
+        )
         .await
         .unwrap();
     assert_eq!(first.items.len(), 1);
     assert_eq!(first.items[0].reference.folder_id, id(31));
-    assert_eq!(first.next, Some(id(31)));
+    assert_eq!(
+        first.next.as_ref().map(|cursor| &cursor.after),
+        Some(&id(31))
+    );
     let second = store
         .list_child_folders(
             team.clone(),
-            Some(id(1)),
-            first.next,
-            Some(first.cut_seq),
-            limit,
+            ChildFoldersRequest::Continue {
+                cursor: first.next.clone().unwrap(),
+                limit,
+            },
         )
         .await
         .unwrap();
@@ -282,7 +353,13 @@ async fn private_paths(
         .unwrap();
     stale(
         store
-            .list_child_folders(team, Some(id(1)), Some(id(31)), Some(first.cut_seq), limit)
+            .list_child_folders(
+                team,
+                ChildFoldersRequest::Continue {
+                    cursor: first.next.clone().unwrap(),
+                    limit,
+                },
+            )
             .await,
     );
     let snapshot = store
@@ -662,4 +739,98 @@ async fn rename(store: &CanonicalStore, ctx: &SpaceContext, key: u8, tag: u8, na
         )
         .await
         .unwrap();
+}
+
+pub(super) async fn display_names(
+    store: &CanonicalStore,
+    control: &ControlService,
+    space: &SpaceRecord,
+    ctx: &SpaceContext,
+) {
+    for (key, folder, max_bytes) in [(210, id(1), 4096), (220, space.root_folder_id.clone(), 256)] {
+        let reference = FolderRef {
+            space_id: space.space.id.clone(),
+            folder_id: folder.clone(),
+        };
+        let before = store.project(ctx.clone(), reference.clone()).await.unwrap();
+        // Unicode names are bounded by encoded bytes, independently of the slug.
+        let name = "🗂".repeat(max_bytes / 4);
+        let mut request = mutation(
+            ctx,
+            key,
+            RenameProject {
+                folder: folder.clone(),
+                name: before.project_slug.clone(),
+                display_name: Some(name.clone()),
+            },
+        );
+        request.preconditions.revision = Some(before.revision);
+        let committed = store.rename_project(ctx.clone(), request).await.unwrap();
+        let current = store.project(ctx.clone(), reference.clone()).await.unwrap();
+        assert_eq!(current.name, name);
+        assert_eq!(current.path, before.path);
+        assert_eq!(current.project_slug, before.project_slug);
+        assert_eq!(current.revision, committed.value.revision);
+        let listed = control
+            .list_projects(
+                account(ctx),
+                ProjectVisibility::IncludeArchived,
+                ControlPageRequest::new(100, None).unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            listed
+                .items
+                .iter()
+                .find(|p| p.folder == reference)
+                .unwrap()
+                .name,
+            name
+        );
+        let seq = store.read_space(&space.space.id).await.unwrap().last_seq;
+        for invalid in [format!("{name}x"), "x".repeat(max_bytes + 1), " \t ".into()] {
+            let mut request = mutation(
+                ctx,
+                key + 1,
+                RenameProject {
+                    folder: folder.clone(),
+                    name: before.project_slug.clone(),
+                    display_name: Some(invalid),
+                },
+            );
+            request.preconditions.revision = Some(current.revision.clone());
+            assert_eq!(
+                store
+                    .rename_project(ctx.clone(), request)
+                    .await
+                    .unwrap_err(),
+                PortError::Domain(DomainError::validation(
+                    ValidationReason::InvalidPathComponent
+                ))
+            );
+            let unchanged = store.project(ctx.clone(), reference.clone()).await.unwrap();
+            assert_eq!(unchanged.name, name);
+            assert_eq!(unchanged.revision, current.revision);
+            assert_eq!(
+                store.read_space(&space.space.id).await.unwrap().last_seq,
+                seq
+            );
+        }
+    }
+    for project_slug in [None, Some("named")] {
+        let mut spec = folder(space, 240, &space.root_folder_id, "Named", project_slug);
+        spec.display_name = "x".repeat(4097);
+        let seq = store.read_space(&space.space.id).await.unwrap().last_seq;
+        assert_eq!(
+            store.create_folder(spec).await.unwrap_err(),
+            PortError::Domain(DomainError::validation(
+                ValidationReason::InvalidPathComponent
+            ))
+        );
+        assert_eq!(
+            store.read_space(&space.space.id).await.unwrap().last_seq,
+            seq
+        );
+    }
 }

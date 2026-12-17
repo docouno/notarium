@@ -12,7 +12,7 @@ use tokio::{net::TcpListener, time::timeout};
 use super::{
     moved_folder_cases::wait_idle,
     project_tree::{ProjectTree, change, mutation, owner, shared_history},
-    real_reads::ProjectorHarness,
+    real_reads::{ProjectorHarness, wait_projected},
     runtime_ability_cases::{
         LoopbackProvider, approve_disclosure, identity, loopback_provider, read_request,
         send_ollama,
@@ -81,24 +81,6 @@ async fn exercise(pg: bool) {
     search.shutdown().await;
     harness.shutdown().await;
     fixture.close().await;
-}
-
-async fn wait_projected(fixture: &RuntimeFixture, ctx: &SpaceContext) {
-    let head = fixture
-        .canonical
-        .space(budget(), ctx.scope().space_id.clone())
-        .await
-        .unwrap()
-        .last_seq;
-    fixture
-        .projections
-        .real
-        .get()
-        .unwrap()
-        .projection
-        .wait_for_projected(ctx.scope(), head, &budget())
-        .await
-        .unwrap();
 }
 
 fn pin(account: &AccountContext, project: &FolderRef) -> AccountContext {

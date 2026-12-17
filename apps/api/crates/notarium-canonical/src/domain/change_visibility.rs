@@ -145,7 +145,7 @@ impl<'a> ChangeVisibility<'a> {
             } else {
                 false
             }
-        } else if let Some((facts, _)) = self
+        } else if let Some((facts, _, _)) = self
             .live
             .live_note_facts(tx, &self.space.space, note, false)
             .await?

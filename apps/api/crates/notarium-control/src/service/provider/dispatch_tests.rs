@@ -644,6 +644,7 @@ async fn compacted_history_dispatches_only_with_its_transitive_proof(setup: &Set
             space_id: space_obj.id.clone(),
             class: DocClass::Skill,
             project: None,
+            all_space_service: false,
             verified_incarnation: HistoryIncarnation::from_bytes([0x55; 16]),
             verified_at_seq: SpaceSeq::new(1).unwrap(),
         });
@@ -654,6 +655,7 @@ async fn compacted_history_dispatches_only_with_its_transitive_proof(setup: &Set
             space_id: space_obj.id.clone(),
             class: DocClass::UserDoc,
             project: None,
+            all_space_service: false,
             verified_incarnation: HistoryIncarnation::from_bytes([0x55; 16]),
             verified_at_seq: SpaceSeq::new(1).unwrap(),
         });

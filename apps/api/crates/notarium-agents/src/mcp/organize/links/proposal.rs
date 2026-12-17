@@ -520,25 +520,27 @@ pub(in crate::mcp) async fn describe_links(
                 continue;
             }
         };
-        let checked = async {
-            let scope = call.space(plan.scope.clone())?;
-            super::super::super::note_tools::authorize_proposal_note_class(
-                authorize(call, &scope, plan, false).await?,
-            )
-        }
-        .await;
-        match checked {
-            Ok(()) => (),
-            Err(PortError::Domain(error))
-                if !matches!(
-                    error,
-                    DomainError::AuthenticationFailed | DomainError::RateLimited { .. }
-                ) =>
-            {
-                output.push(json!({"index": index, "ok": false, "error": error.code()}));
-                continue;
+        // A ready step remains executable in the persisted plan. A failed
+        // recheck must stop preview, never display it as a rejected step.
+        let scope = call.space(plan.scope.clone())?;
+        super::super::super::note_tools::authorize_proposal_note_class(
+            authorize(call, &scope, plan, false).await?,
+        )?;
+        let source = metadata_snapshot(
+            call,
+            &scope,
+            &plan.source,
+            None,
+            ReceiptSet::default(),
+            false,
+        )
+        .await?;
+        if plan.expected_revision.as_ref() != Some(source.metadata.revision()) {
+            return Err(DomainError::RevisionConflict {
+                current: source.metadata.revision().clone(),
+                lineage: None,
             }
-            Err(error) => return Err(error),
+            .into());
         }
         let target = match &plan.target {
             Target::Stable {

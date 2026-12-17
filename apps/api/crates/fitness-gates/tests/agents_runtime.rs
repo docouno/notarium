@@ -9,6 +9,8 @@ mod boundary_invariants;
 mod compaction_cases;
 #[path = "agents_runtime/content.rs"]
 mod content_cases;
+#[path = "agents_runtime/directory_contracts.rs"]
+mod directory_contracts;
 #[path = "agents_runtime/engine.rs"]
 mod engine;
 #[path = "agents_runtime/group_wire.rs"]

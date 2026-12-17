@@ -18,7 +18,10 @@ use notarium_core::{
     ports::ChatThreadKind,
 };
 use notarium_syntax::{
-    ability::{is_reserved_folder, project_slug_key, validate_root_project_display_name},
+    ability::{
+        is_reserved_folder, project_slug_key, validate_project_display_name,
+        validate_root_project_display_name,
+    },
     unicode::PortableFilename,
 };
 use projects::{FolderTree, SlotColumns, check_folder_revision, check_memory_revision};
@@ -42,6 +45,7 @@ pub(super) fn metadata(
             f.folder_id.as_str() == owner
                 && f.is_root == f.parent_folder_id.is_none()
                 && f.is_project == f.project_slug.is_some()
+                && validate_project_display_name(&f.display_name).is_ok()
                 && (!f.project_archived || f.is_project)
                 && f.root_project_display_name.as_deref().is_none_or(|name| {
                     f.is_root && f.is_project && validate_root_project_display_name(name).is_ok()
@@ -126,6 +130,10 @@ impl<'a> From<&'a FolderRevisionMetadata> for FolderFields<'a> {
 
 impl FolderFields<'_> {
     fn check_paths(&self, project_fold: Option<&str>) -> Result<(), PortError> {
+        validate_project_display_name(self.display_name).map_err(|_| invalid_history())?;
+        if let Some(name) = self.root_project_display_name {
+            validate_root_project_display_name(name).map_err(|_| invalid_history())?;
+        }
         // A logical project handle can be a reserved device name on disk.
         let project_key = self
             .project_slug
@@ -519,7 +527,8 @@ pub(super) fn sqlite_optional_text(value: ValueRef<'_>) -> Result<Option<&str>, 
 fn sqlite_note_heads(db: &Connection, cancellation: &Cancellation) -> Result<(), PortError> {
     let bad: bool = db.query_row(
         "SELECT EXISTS (SELECT 1 FROM revision_purge_fences p WHERE NOT EXISTS(
-             SELECT 1 FROM note_heads n WHERE n.space_id=p.space_id AND n.note_id=p.note_id AND n.lifecycle_state='purged'))",
+             SELECT 1 FROM note_heads n WHERE n.space_id=p.space_id AND n.note_id=p.note_id AND n.lifecycle_state='purged'
+              AND (p.was_project_memory=0 OR (p.was_project_memory=1 AND n.doc_class='agent-memory'))))",
         [], |r| r.get(0)).map_err(sql_error)?;
     if bad {
         return Err(invalid_history());
@@ -2098,6 +2107,45 @@ mod tests {
         check("x".repeat(1024 * 1024 + 1)).unwrap();
         assert!(check("  \t".into()).is_err());
         assert!(check("visible\0suffix".into()).is_err());
+    }
+
+    #[test]
+    fn project_display_names_keep_the_same_limits_in_heads_and_history() {
+        for (is_root, max_bytes) in [(false, 4096), (true, 256)] {
+            for (name, valid) in [
+                ("🗂".repeat(max_bytes / 4), true),
+                ("x".repeat(max_bytes), true),
+                (format!("{}x", "🗂".repeat(max_bytes / 4)), false),
+                ("x".repeat(max_bytes + 1), false),
+                ("  ".into(), false),
+                ("Visible\nname".into(), false),
+            ] {
+                let revision = FolderRevisionMetadata {
+                    confirmation: None,
+                    folder_id: FolderId::from_bytes([1; 16]),
+                    parent_folder_id: (!is_root).then(|| FolderId::from_bytes([2; 16])),
+                    is_root,
+                    slug: "root".into(),
+                    slug_fold: "root".into(),
+                    display_name: if is_root { "/".into() } else { name.clone() },
+                    is_project: true,
+                    project_slug: Some("con".into()),
+                    project_archived: false,
+                    root_project_display_name: is_root.then_some(name),
+                    description: None,
+                    cover_note_id: None,
+                    write_locked: false,
+                    lifecycle: Lifecycle::Active,
+                };
+                let fields = FolderFields::from(&revision);
+                assert_eq!(fields.check_paths(Some("con")).is_ok(), valid);
+                let owner = revision.folder_id.clone();
+                let raw = RevisionMetadataEnvelope::v1(RevisionMetadataPayload::Folder(revision))
+                    .encode()
+                    .unwrap();
+                assert_eq!(metadata("folder", owner.as_str(), &raw).is_ok(), valid);
+            }
+        }
     }
 
     #[test]

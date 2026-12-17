@@ -1454,6 +1454,26 @@ async fn drive_pending_purge_steps_2_and_3(
     Ok(())
 }
 
+pub(crate) async fn was_project_memory_tx(
+    tx: &mut BackendConn<'_>,
+    space: &SpaceId,
+    note: &NoteId,
+) -> Result<bool, PortError> {
+    let flag: Option<i32> = on_backend!(tx, |conn| sqlx::query_scalar(
+        "SELECT was_project_memory FROM revision_purge_fences WHERE space_id=$1 AND note_id=$2",
+    )
+    .bind(space.as_str())
+    .bind(note.as_str())
+    .fetch_optional(&mut **conn)
+    .await)
+    .map_err(|err| crate::codec::sql_not_committed("read_purge_memory_scope", err))?;
+    match flag {
+        Some(0) => Ok(false),
+        Some(1) => Ok(true),
+        _ => Err(DomainError::ResourceNotFound.into()),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn execute_sql_erasure_for_old_note_tx(
     tx: &mut BackendConn<'_>,
@@ -1473,47 +1493,31 @@ async fn execute_sql_erasure_for_old_note_tx(
     let old_id_str = old_head.note_id.as_str();
     let succ_str = successor_note_id.map(NoteId::as_str);
 
-    // 1. Permanent `revision_purge_fences` row!
-    match tx {
-        BackendConn::Sqlite(conn) => {
-            sqlx::query(
-                "INSERT INTO revision_purge_fences (
-                    space_id, history_incarnation, note_id, purge_seq,
-                    old_identity_state, successor_note_id, created_at_sec, created_at_nsec
-                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            )
-            .bind(scope.space_id.as_str())
-            .bind(scope.incarnation.as_bytes().as_slice())
-            .bind(old_id_str)
-            .bind(pseq_i64)
-            .bind(old_lc_str)
-            .bind(succ_str)
-            .bind(sec)
-            .bind(nsec)
-            .execute(&mut **conn)
-            .await
-            .map_err(|err| internal_not_committed("sqlite_insert_purge_fence", err.to_string()))?;
-        }
-        BackendConn::Postgres(conn) => {
-            sqlx::query(
-                "INSERT INTO revision_purge_fences (
-                    space_id, history_incarnation, note_id, purge_seq,
-                    old_identity_state, successor_note_id, created_at_sec, created_at_nsec
-                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
-            )
-            .bind(scope.space_id.as_str())
-            .bind(scope.incarnation.as_bytes().as_slice())
-            .bind(old_id_str)
-            .bind(pseq_i64)
-            .bind(old_lc_str)
-            .bind(succ_str)
-            .bind(sec)
-            .bind(nsec)
-            .execute(&mut **conn)
-            .await
-            .map_err(|err| internal_not_committed("pg_insert_purge_fence", err.to_string()))?;
-        }
-    }
+    // A replay still needs to distinguish project memory from account memory
+    // at the root. The fence never retains the slot owner or category.
+    let was_project_memory = old_head
+        .memory_slot
+        .as_ref()
+        .is_some_and(|s| s.is_project());
+    on_backend!(tx, |conn| sqlx::query(
+        "INSERT INTO revision_purge_fences (
+            space_id, history_incarnation, note_id, purge_seq,
+            old_identity_state, successor_note_id, created_at_sec, created_at_nsec, was_project_memory
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+    )
+    .bind(scope.space_id.as_str())
+    .bind(scope.incarnation.as_bytes().as_slice())
+    .bind(old_id_str)
+    .bind(pseq_i64)
+    .bind(old_lc_str)
+    .bind(succ_str)
+    .bind(sec)
+    .bind(nsec)
+    .bind(i32::from(was_project_memory))
+    .execute(&mut **conn)
+    .await
+    .map(|_| ()))
+    .map_err(|err| crate::codec::sql_not_committed("insert_purge_fence", err))?;
 
     // 2. Clear overlays, rank revisions, note aliases, observations, collab sessions/logs, and note revisions!
     //    Use separate indexed DELETEs on PK (`view_rank_overlays`), `idx_view_rank_overlays_target`,

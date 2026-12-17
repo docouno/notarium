@@ -1943,13 +1943,27 @@ impl FolderAncestryFacts {
     /// Apply document-specific boundaries on a copy of the folder facts. Two
     /// notes in the same root folder can have different authorization scopes.
     pub(crate) fn for_resource(
-        mut self,
+        self,
         space: &Space,
         class: DocClass,
         memory_slot: Option<&MemorySlotBinding>,
         note: Option<NoteId>,
     ) -> (ResourceFacts, Self) {
-        let project_memory = memory_slot.is_some_and(MemorySlotBinding::is_project);
+        self.for_resource_scope(
+            space,
+            class,
+            memory_slot.is_some_and(MemorySlotBinding::is_project),
+            note,
+        )
+    }
+
+    pub(crate) fn for_resource_scope(
+        mut self,
+        space: &Space,
+        class: DocClass,
+        project_memory: bool,
+        note: Option<NoteId>,
+    ) -> (ResourceFacts, Self) {
         self.space_service |= class.is_space_service(self.is_root_child, project_memory);
         if self.space_service {
             self.project = None;
@@ -2599,7 +2613,7 @@ impl FolderAncestryCache {
         space: &Space,
         note: &NoteId,
         active_only: bool,
-    ) -> Result<Option<(ResourceFacts, Lifecycle)>, PortError> {
+    ) -> Result<Option<(ResourceFacts, Lifecycle, RevisionId)>, PortError> {
         if crate::runtime::is_note_purge_fenced_tx(tx, &space.id, note.as_str()).await? {
             return Ok(None);
         }
@@ -2626,7 +2640,7 @@ impl FolderAncestryCache {
         if effective == Lifecycle::Purged || (active_only && effective != Lifecycle::Active) {
             return Ok(None);
         }
-        Ok(Some((facts, effective)))
+        Ok(Some((facts, effective, head.head_rev_id)))
     }
 
     #[allow(clippy::too_many_arguments)]

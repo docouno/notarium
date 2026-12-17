@@ -1,6 +1,6 @@
 //! Both engines must reject edited project facts before installing a paired archive.
 use super::{
-    ability_history::mutation,
+    ability_history::{disposition, mutation},
     revision_integrity::{
         assert_uninstalled, change_postgres_revisions, change_table, column_index, reject_archive,
     },
@@ -14,6 +14,7 @@ use notarium_canonical::{
 pub(super) struct Project {
     archived: FolderRevision,
     memory: NoteRevision,
+    nested: FolderRevision,
 }
 
 impl Project {
@@ -27,9 +28,32 @@ impl Project {
         assert_eq!(project.revision, self.archived.revision);
         assert_eq!(project.project_slug, "home");
         assert_eq!(project.name, "My library");
+        let nested = store
+            .project_by_slug(ctx.clone(), "long-display-name".into())
+            .await
+            .unwrap();
+        assert_eq!(nested.folder, self.nested.folder);
+        assert_eq!(nested.revision, self.nested.revision);
+        assert_eq!(nested.name, "🗂".repeat(1024));
+        assert_eq!(nested.path, "Named");
         let slot = project_slot(store, ctx, &self.archived).await;
         assert_eq!(slot.resolved.note.note_id, self.memory.note);
         assert_eq!(slot.revision.as_ref(), Some(&self.memory.revision));
+        let purged = store
+            .inspect_memory_target(
+                AccountContext::new(ctx.auth().clone(), budget()),
+                MemoryTarget::Project {
+                    folder: self.archived.folder.clone(),
+                },
+                "obsolete".into(),
+            )
+            .await;
+        assert!(matches!(
+            purged,
+            Err(notarium_core::error::PortError::Domain(
+                notarium_core::DomainError::ResourceNotFound
+            ))
+        ));
     }
 }
 
@@ -116,7 +140,64 @@ pub(super) async fn exercise(
         .unwrap()
         .value
         .revision;
-    let project = Project { archived, memory };
+    let obsolete = store
+        .resolve_or_ensure_memory_target(
+            AccountContext::new(ctx.auth().clone(), budget()),
+            MemoryTarget::Project {
+                folder: archived.folder.clone(),
+            },
+            "obsolete".into(),
+        )
+        .await
+        .unwrap();
+    disposition(store, ctx, &obsolete.note.note_id, DeleteDisposition::Purge).await;
+    store
+        .ensure_folder_path(
+            ctx.clone(),
+            mutation(
+                ctx,
+                EnsureFolderPath {
+                    base: None,
+                    path: "Named".into(),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let nested = store
+        .resolve_folder_path(ctx.clone(), None, "Named".into())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut mark = mutation(
+        ctx,
+        MarkProject {
+            folder: nested.reference.folder_id,
+            project_slug: "long-display-name".into(),
+            display_name: None,
+        },
+    );
+    mark.preconditions.revision = Some(nested.revision);
+    let nested = store.mark_project(ctx.clone(), mark).await.unwrap().value;
+    let mut rename = mutation(
+        ctx,
+        RenameProject {
+            folder: nested.folder.folder_id,
+            name: "long-display-name".into(),
+            display_name: Some("🗂".repeat(1024)),
+        },
+    );
+    rename.preconditions.revision = Some(nested.revision);
+    let nested = store
+        .rename_project(ctx.clone(), rename)
+        .await
+        .unwrap()
+        .value;
+    let project = Project {
+        archived,
+        memory,
+        nested,
+    };
     project.check(store, ctx).await;
 
     let path = scratch.join("project-history.zip");
@@ -135,7 +216,7 @@ pub(super) async fn exercise(
         &project.archived.revision,
     )
     .await;
-    reject_purged_binding(&path, scratch, target, ctx.auth().principal()).await;
+    reject_purged_binding(&path, scratch, target).await;
     assert_uninstalled(target).await;
     project
 }
@@ -289,20 +370,14 @@ async fn reject_root_revisions(
     reject_archive(target, linked, "initial root with a parent revision").await;
 }
 
-async fn reject_purged_binding(
-    path: &Path,
-    scratch: &Path,
-    target: &RestoreTarget,
-    owner: &PrincipalId,
-) {
+async fn reject_purged_binding(path: &Path, scratch: &Path, target: &RestoreTarget) {
     let purged = match target {
         RestoreTarget::Local { .. } => {
             change_sqlite_archive_unchecked(path, scratch, "canonical", |db| {
-                let sql = "UPDATE note_heads SET doc_class='agent-memory',memory_slot_kind='user',
-                               memory_slot_owner=?1,memory_slot_category='old'
-                           WHERE note_id=(SELECT note_id FROM note_heads
-                                          WHERE lifecycle_state='purged' LIMIT 1)";
-                assert_eq!(db.execute(sql, [owner.as_str()]).unwrap(), 1);
+                let sql = "UPDATE note_heads SET memory_slot_kind='project',
+                               memory_slot_owner=parent_folder_id,memory_slot_category='obsolete'
+                           WHERE lifecycle_state='purged' AND doc_class='agent-memory'";
+                assert_eq!(db.execute(sql, []).unwrap(), 1);
             })
         }
         RestoreTarget::Cloud(_) => repackage_database(path, "canonical", |spool| {
@@ -310,12 +385,14 @@ async fn reject_purged_binding(
                 let col = |c| column_index("note_heads", c);
                 let row = rows
                     .iter_mut()
-                    .find(|r| matches!(&r[col("lifecycle_state")], Text(s) if s == "purged"))
+                    .find(|r| {
+                        matches!(&r[col("lifecycle_state")], Text(s) if s == "purged")
+                            && matches!(&r[col("doc_class")], Text(s) if s == "agent-memory")
+                    })
                     .unwrap();
-                row[col("doc_class")] = Text("agent-memory".into());
-                row[col("memory_slot_kind")] = Text("user".into());
-                row[col("memory_slot_owner")] = Text(owner.to_string());
-                row[col("memory_slot_category")] = Text("old".into());
+                row[col("memory_slot_kind")] = Text("project".into());
+                row[col("memory_slot_owner")] = row[col("parent_folder_id")].clone();
+                row[col("memory_slot_category")] = Text("obsolete".into());
             });
         }),
     };

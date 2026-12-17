@@ -1,5 +1,6 @@
 use super::*;
 use notarium_core::ports::EnsureFolderPath;
+use notarium_core::ports::{ChildFolderContent, ChildFoldersRequest};
 
 pub(super) async fn check(
     store: &CanonicalStore,
@@ -416,10 +417,11 @@ pub(super) async fn check(
     let listed = store
         .list_child_folders(
             ctx.clone(),
-            Some(batch_parent.folder_id.clone()),
-            None,
-            None,
-            PageLimit::new(100).unwrap(),
+            ChildFoldersRequest::Open {
+                folder: Some(batch_parent.folder_id.clone()),
+                content: ChildFolderContent::All,
+                limit: PageLimit::new(100).unwrap(),
+            },
         )
         .await
         .unwrap();

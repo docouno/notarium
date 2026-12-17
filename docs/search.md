@@ -111,10 +111,10 @@ terms and fast fields without stored note or chat text. A durable folder
 dictionary assigns stable ordinals. Moving a folder or marking it as a
 project advances the lexical watermark without rewriting postings. Both
 operations can change the nearest project of an existing note. A remote
-index worker rechecks vector membership in the background on moves, restores
-and project boundary changes, including structural rollback. Changing a
-project's name, cover or archive flag preserves its boundary and skips this
-repair.
+index worker rechecks vector membership in the background on folder moves,
+restores and project marks. Renaming a project, changing its archive flag
+or updating a cover (including a rollback) preserves the boundary and skips
+this repair.
 
 A manifest identifies the active lexical generation and the vector
 checkpoint. After an edit the worker masks old vector slots before

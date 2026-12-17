@@ -1,10 +1,12 @@
+use std::collections::BTreeMap;
+
 use notarium_core::{
     classes::DocClass,
     error::{PortError, ValidationReason},
-    ids::{ContentDigest, NoteId},
+    ids::{ContentDigest, FolderId, NoteId},
     model::HistoryScope,
     patch::CarrierPatchPlan,
-    ports::{Mutation, Preconditions},
+    ports::{LinkTarget, Mutation, Preconditions},
     receipt::{CausalBasis, ReceiptSet},
 };
 use serde::{Deserialize, Serialize};
@@ -12,7 +14,7 @@ use serde_json::{Value, json};
 
 use super::{
     BatchInput, CreateInput, PreparedDraft, ProjectRoute, ToolCallContext, batch_operational_error,
-    decode, invalid, prepare_links, project_placement, receipt_result,
+    decode, invalid, project_placement, receipt_result, resolve_draft_targets,
 };
 use crate::mcp::{
     ToolName, corpus,
@@ -48,6 +50,7 @@ struct ProposedDraft {
     slug: String,
     folder_page: bool,
     carrier: String,
+    link_targets: BTreeMap<NoteId, Option<FolderId>>,
     body_bytes: usize,
     body_hash: ContentDigest,
 }
@@ -75,14 +78,27 @@ pub(in crate::mcp::note_tools) async fn describe(
     for (index, step) in plan.steps.iter().enumerate() {
         let detail = match step {
             CreateStep::Ready(draft) => {
+                for (target, project) in &draft.link_targets {
+                    let current =
+                        corpus::note_in_space(reviewer, &placement.read_scope, target).await?;
+                    if &current.facts.project != project {
+                        return Err(notarium_core::DomainError::ResourceNotFound.into());
+                    }
+                }
                 let destination = draft
                     .destination
                     .describe(reviewer, &placement.write_scope, DocClass::UserDoc)
                     .await?;
+                let link_targets: Vec<_> = draft
+                    .link_targets
+                    .iter()
+                    .map(|(note, project)| json!({"noteId": note, "projectFolder": project}))
+                    .collect();
                 json!({
                     "index":index, "noteId":draft.note, "destination":destination,
                     "fileName":format!("{}.md", draft.slug), "folderPage":draft.folder_page,
                     "content":draft.carrier,
+                    "linkTargets":link_targets,
                 })
             }
             CreateStep::Invalid { code } => json!({ "index":index, "error":code }),
@@ -216,10 +232,20 @@ pub(in crate::mcp::note_tools) async fn prepare(
             let (anchor, tail) = resolve_destination(
                 owner,
                 provider,
-                &place.write_scope,
+                &place.read_scope,
                 &provider_scope,
                 Some(place.project.reference.folder_id.clone()),
                 &relative_path,
+                DocClass::UserDoc,
+            )
+            .await?;
+            // Store the anchor in the writer's original read scope so explicit
+            // links to other readable projects keep their authority. Creation
+            // itself must still stay inside the selected project.
+            corpus::authorize_folder_direct_write(
+                owner,
+                &place.write_scope,
+                &anchor.reference,
                 DocClass::UserDoc,
             )
             .await?;
@@ -238,7 +264,7 @@ pub(in crate::mcp::note_tools) async fn prepare(
             let (draft, destination) = plan?;
             // Approval governs these exact create bytes. A title reference
             // stays authored until the target is known to exist.
-            prepare_links(
+            let targets = resolve_draft_targets(
                 owner,
                 Some(provider),
                 &place.read_scope,
@@ -246,12 +272,22 @@ pub(in crate::mcp::note_tools) async fn prepare(
                 &draft,
             )
             .await?;
+            let mut link_targets = BTreeMap::new();
+            for (target, project) in targets {
+                if let LinkTarget::Note(note) = target
+                    && let Some(previous) = link_targets.insert(note, project.clone())
+                    && previous != project
+                {
+                    return Err(notarium_core::DomainError::ResourceNotFound.into());
+                }
+            }
             Ok::<_, PortError>(ProposedDraft {
                 note: draft.note,
                 destination,
                 slug: draft.slug,
                 folder_page: draft.folder_page,
                 carrier: draft.carrier,
+                link_targets,
                 body_bytes: draft.draft.body.len(),
                 body_hash: notarium_syntax::content_digest(&draft.draft.body),
             })
@@ -348,7 +384,7 @@ async fn apply_one(
 ) -> Result<Value, PortError> {
     const LABEL: &str = "notarium.mcp.confirmed-create-notes-batch.v1";
     let (write_ctx, identity) = step(&project.scope, "create_note", index)?;
-    let scope = write_ctx.restrict_to_project(&project.reference)?;
+    let scope = write_ctx.with_confirmed_create_link_targets(draft.link_targets.clone())?;
     let bound = draft.destination.bind(scope.clone(), None)?;
     let leased = owner.fence_confirmed_effect(bound).await?;
     let check_scope = leased.clone();

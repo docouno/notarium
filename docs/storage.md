@@ -119,7 +119,9 @@ The physical root always has path `""`, display name `/` and no parent.
 Use the short handle `space` for a marked root. Both the root and a nested
 project accept `space/project-slug`. Display names and path components can
 repeat across branches. The root project's own display name defaults to
-the current Space slug. Renaming that project changes only logical metadata.
+the current Space slug. Explicit root project names can use up to 256 UTF-8
+bytes. Non-root project names can use up to 4096 UTF-8 bytes. Renaming the
+root project changes only logical metadata.
 A non-root project follows a change of logical slug with a physical rename
 only when its previous slug matched the folder leaf. A display-only edit
 leaves the leaf unchanged. `project_aliases` records previous logical keys
@@ -285,7 +287,9 @@ revision. Account memory and root-project memory can share a parent. Their
 default file stems are `memory-<category>` and `project-memory-<category>`,
 respectively. Renaming a file preserves the binding. Moving a bound note
 to another folder is rejected. Hard purge clears the slot fields and leaves
-the stable ID fenced against recreation.
+the stable ID fenced against recreation. The purge fence records one bit
+indicating whether the note held project memory. This lets a retried purge
+check the current project grant without retaining the slot owner or category.
 Inspecting a memory category returns its current revision or observed absence.
 Appending an observation can create the category and set its optional summary
 in the same canonical command. An append that omits the summary preserves it.

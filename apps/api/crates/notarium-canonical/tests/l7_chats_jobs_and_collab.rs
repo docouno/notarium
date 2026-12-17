@@ -6123,6 +6123,7 @@ async fn run_compaction_cas_human_and_egress_bucket_collapse_suite(store: &Canon
         space_id: scope.space_id.clone(),
         class: DocClass::UserDoc,
         project: None,
+        all_space_service: false,
         verified_incarnation: scope.incarnation,
         verified_at_seq: SpaceSeq::new(1).unwrap(),
     });

@@ -477,17 +477,17 @@ struct PreparedLink {
     target: LinkTarget,
 }
 
-async fn prepare_links(
+async fn resolve_draft_targets(
     call: &ToolCallContext<'_>,
     provider: Option<&ToolCallContext<'_>>,
     scope: &SpaceContext,
     source_project: Option<&FolderId>,
     draft: &PreparedDraft,
-) -> Result<Vec<PreparedLink>, PortError> {
-    let mut links = Vec::with_capacity(draft.draft.links.len());
+) -> Result<Vec<(LinkTarget, Option<FolderId>)>, PortError> {
+    let mut targets = Vec::with_capacity(draft.draft.links.len());
     for link in &draft.draft.links {
         let refreshed_scope = call.refresh_space(scope)?;
-        let (target, _) = organize::resolve_target(
+        let resolved = organize::resolve_target(
             call,
             provider,
             &refreshed_scope,
@@ -497,12 +497,9 @@ async fn prepare_links(
             link.to_title.as_deref(),
         )
         .await?;
-        links.push(PreparedLink {
-            relation: link.relation.clone(),
-            target,
-        });
+        targets.push(resolved);
     }
-    Ok(links)
+    Ok(targets)
 }
 
 fn link_lines(
@@ -566,7 +563,15 @@ async fn prepare_links_journaled(
     let source_project = Some(&placement.project.reference.folder_id);
     if !draft.draft.links.iter().any(|link| link.to.is_some()) {
         let scope = call.refresh_space(&placement.read_scope)?;
-        return prepare_links(call, None, &scope, source_project, draft).await;
+        let targets = resolve_draft_targets(call, None, &scope, source_project, draft).await?;
+        return Ok(targets
+            .into_iter()
+            .zip(&draft.draft.links)
+            .map(|((target, _), link)| PreparedLink {
+                relation: link.relation.clone(),
+                target,
+            })
+            .collect());
     }
     let (targets, replayed): (Vec<NoteId>, bool) = call
         .journal_plan_with_key(
@@ -593,10 +598,10 @@ async fn prepare_links_journaled(
                 )
                 .await?;
                 let resolved =
-                    prepare_links(call, None, &read_scope, source_project, draft).await?;
+                    resolve_draft_targets(call, None, &read_scope, source_project, draft).await?;
                 Ok(resolved
                     .into_iter()
-                    .filter_map(|link| match link.target {
+                    .filter_map(|(target, _)| match target {
                         LinkTarget::Note(note) => Some(note),
                         LinkTarget::AuthoredName(_) | LinkTarget::Folder(_) => None,
                     })

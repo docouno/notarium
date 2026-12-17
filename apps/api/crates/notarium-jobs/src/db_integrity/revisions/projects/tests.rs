@@ -210,12 +210,19 @@ fn separate_ability_limits_use_active_skills_in_each_structural_directory() {
              created_at_sec,created_at_nsec,updated_at_sec,updated_at_nsec,last_actor_id)
          VALUES('s','extraSkill01','directory003','purged-extraSkill01','purged-extraSkill01','','','skill',
                 'revision0002',NULL,0,'purged',1,1,0,0,0,0,'principal001');
-         INSERT INTO revision_purge_fences VALUES('s',zeroblob(16),'extraSkill01',1,'purged',NULL,0,0);"
+         INSERT INTO revision_purge_fences VALUES('s',zeroblob(16),'extraSkill01',1,'purged',NULL,0,0,0);"
     ).unwrap();
     check_both(
         &db,
         true,
         "512 active in each directory and one purged skill",
+    );
+    db.execute("UPDATE revision_purge_fences SET was_project_memory=1", [])
+        .unwrap();
+    check_both(
+        &db,
+        false,
+        "a purged skill cannot carry a project memory fence",
     );
     db.execute_batch(
         "DELETE FROM revision_purge_fences;

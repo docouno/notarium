@@ -1027,8 +1027,10 @@ fn integer(min: i64, max: i64) -> Input {
 fn key() -> Input {
     string(1, 1024)
 }
+pub(super) const MAX_PATH_BYTES: usize = 4096;
+
 fn path() -> Input {
-    byte_string(0, 4096)
+    byte_string(0, MAX_PATH_BYTES)
 }
 fn cursor() -> Input {
     string(1, 4096)

@@ -1,8 +1,9 @@
 use super::super::pagination::ContinuationStore;
 use notarium_core::{
     error::PortError,
-    ids::{ContentDigest, FolderId, PrincipalId, SpaceSeq},
+    ids::{ContentDigest, PrincipalId},
     model::{FolderRef, HistoryScope},
+    ports::ChildFoldersCursor,
     query::KeysetCursor,
 };
 
@@ -31,8 +32,7 @@ pub(super) struct NoteContinuation {
     pub static_fingerprint: ContentDigest,
     pub fingerprint: ContentDigest,
     pub notes: Option<KeysetCursor>,
-    pub folders: Option<FolderId>,
-    pub folders_cut: Option<SpaceSeq>,
+    pub folders: Option<ChildFoldersCursor>,
     pub total: Option<u64>,
 }
 
@@ -59,7 +59,8 @@ mod tests {
     use super::*;
     use notarium_core::{
         error::ValidationReason,
-        ids::{HistoryIncarnation, SpaceId},
+        ids::{FolderId, HistoryIncarnation, SpaceId, SpaceSeq},
+        ports::ChildFolderContent,
     };
 
     #[test]
@@ -85,8 +86,13 @@ mod tests {
                     static_fingerprint: ContentDigest::from_bytes([4; 32]),
                     fingerprint: ContentDigest::from_bytes([5; 32]),
                     notes: None,
-                    folders: Some(child.clone()),
-                    folders_cut: None,
+                    folders: Some(ChildFoldersCursor {
+                        scope: scope.clone(),
+                        folder: folder.folder_id.clone(),
+                        content: ChildFolderContent::Project,
+                        after: child.clone(),
+                        cut_seq: SpaceSeq::new(1).unwrap(),
+                    }),
                     total: None,
                 },
             )
@@ -98,7 +104,10 @@ mod tests {
         for _ in 0..2 {
             let cursor = cursors.open(&principal, &token).unwrap();
             assert_eq!(cursor.folder, folder);
-            assert_eq!(cursor.folders.as_ref(), Some(&child));
+            assert_eq!(
+                cursor.folders.as_ref().map(|cursor| &cursor.after),
+                Some(&child)
+            );
         }
 
         // Per-principal quota prevents one noisy principal from evicting another,
@@ -122,7 +131,6 @@ mod tests {
                         fingerprint: ContentDigest::from_bytes([6; 32]),
                         notes: None,
                         folders: None,
-                        folders_cut: None,
                         total: None,
                     },
                 )

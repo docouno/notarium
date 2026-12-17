@@ -99,6 +99,10 @@ callers retry with the same key; a `linkError` on a successful item reports a
 deterministic domain failure of the link upgrade. This includes a replacement
 that Markdown would hide, in which case the original title links remain.
 Confirmed creation proposals persist the title links shown during review.
+Explicit note targets also retain their observed project assignments. Preview
+shows these as `linkTargets`. Each new write verifies the assignments and
+checks the caller's access to the targets. Receipt replay checks current
+readability without rewriting the approved content.
 Creation and move proposals check the full destination depth after resolving
 an optional project prefix. The 256-folder limit includes the project and
 its ancestors below the Space root.
@@ -127,7 +131,8 @@ additional abilities can be paged through `list_abilities`. Pass the returned
 Folder listing, moves and renames resolve relative paths using the explicit
 project, then the project bound to the session. A missing cover's
 `folderPage.createWith` identifies the nearest writable project by its
-current handle and supplies a path relative to it.
+current handle and supplies a path relative to it. This hint is omitted when
+the canonical path exceeds the tool input limit of 4096 UTF-8 bytes.
 
 Opening the selected project with `list_notes` lists its immediate folders
 and user documents across its visible subtree. Project searches and counts
@@ -139,7 +144,9 @@ Ordinary folder browsing lists direct children. Project listings and
 counts omit folder covers, which have a separate `folderPage` entry. Covers
 remain searchable. Profile notes belong to the Space wherever they live.
 Root project queries also exclude personal memory, unbound root memory and
-Space abilities, even for a Space-wide reader.
+Space abilities, even for a Space-wide reader. The folder selection excludes
+Space abilities on every page and when an explicit path names that service
+directory or one of its descendants. Ordinary Space browsing keeps those folders.
 
 `list_notes` and `list_abilities` share bounded per-instance server-side opaque
 continuation stores with per-principal quotas inside the global cap
@@ -308,8 +315,11 @@ returns `PathConflict`.
 
 For `link` and `link_many`, the preview identifies the source revision and
 the intended target from metadata. Preparing a batch does not require
-parsing up to 100 source documents for link placement. At confirmation,
-Canonical checks that the inserted link would be visible in the Markdown.
+parsing up to 100 source documents for link placement. If a ready step no
+longer matches its source revision or project assignments, the whole preview
+fails. Only items rejected while preparing the plan appear as rejected items.
+At confirmation, Canonical checks that the inserted link would be visible in
+the Markdown.
 For example, an unclosed code fence can cause `validation_failed` and leave
 the source unchanged. A batch reports this failure on the affected item.
 

@@ -79,7 +79,13 @@ See [project mutations](storage.md#projects-in-the-folder-tree) for revision,
 rename and archive rules.
 
 `project_bootstrap_snapshot` reads the project, folder, child page and cover
-metadata together. `children = None` signals a metadata budget limit. Use its
+metadata together. Its child page uses `ChildFolderContent::Project`, excluding
+Space service folders. `list_child_folders` opens a `ChildFoldersRequest` with
+an explicit `All` or `Project` selection. Continue with the returned
+`ChildFoldersCursor`, which retains the folder, selection, history and cut.
+The page limit may change between calls. Project selection
+also excludes direct reads inside Space service folders.
+`children = None` signals a metadata budget limit. Use its
 `cut_seq` as the expected folder cut for `project_note_counts`. A later
 structural change returns `CursorStale` so clients can omit counts or refresh
 the snapshot. Counts cover each visible ordinary note once and omit all
@@ -152,11 +158,16 @@ recorded and current cuts. Each derived chat entry records its branch's monotoni
 note/folder egress witnesses) alongside `compacts_through` on compaction
 summaries and temporal redaction checks comparing `chat_entries.redacted_at_seq`
 against each derived entry's `created_space_seq`. When exact witnesses in a
-single class/project bucket exceed `BUCKET_COLLAPSE_THRESHOLD`, the canonical
+single class/project bucket reach `BUCKET_COLLAPSE_THRESHOLD`, the canonical
 store rejects caller-supplied buckets and performs server-owned bucket collapse
 after live verification, stamping a per-Space `(verified_incarnation, verified_at_seq)`
 watermark that fails closed (`SourceMismatch`) if any subsequent egress-relevant
 mutation appears in `idx_change_log_egress_fence`.
+Each note bucket also retains whether every member was verified as a Space
+service by canonical placement. Only these groups survive marking the Space
+root as a project. Adding an ordinary member clears that exemption, including
+when the member is absorbed into an existing bucket. Documents of the same
+class can have different placements.
 `ClassEgressFence::revalidate` checks the exact source and current provider
 disclosure before dispatch. The metadata port carries identities, placement,
 lifecycle and proofs.
@@ -275,8 +286,9 @@ use wait-only catch-up for the entire causal read. One receipt changing 100 note
 cannot use a `LIMIT + 8` candidate window. The result is a caught-up snapshot or
 an explicit deadline/stale error, never a partial result labelled causal success.
 Consumers of folder events check both moves and `Change.project_boundary_changed`.
-The flag signals a possible reassignment on mark or rollback, including events
-without a payload. Descendant note revisions remain unchanged.
+The flag signals a project mark, including events without a payload. A
+rollback that updates a cover leaves the assignment unchanged. Neither
+operation revises the project's descendant notes to record their assignment.
 
 Pagination binds an `EffectiveReadId` to the immutable base cut and exact overlay
 row/rank versions. `OpenRead` accepts the causal basis; `ContinueRead` uses that
@@ -293,7 +305,11 @@ Keysets carry the paginated entity's branded identity: note reads use NoteId,
 job reads use JobId. Cold change seeds enumerate notes before chat threads with
 a typed `SeedPosition`. `ContinueSeed` retains the original history, cutoff and
 page limit, including when the snapshot contains only threads. Completion returns
-the cutoff from which durable change-log consumption resumes.
+the cutoff from which durable change-log consumption resumes. Each note must be
+visible at the cutoff and at delivery. If the selected revision has become
+historical, its project at recording time must also be visible. A move alone
+does not turn a live head into history. If a head changes during hydration
+and needs that additional check, the reader must restart the seed.
 Projector acknowledgements advance only through complete, durable applied
 commands within the current subscription's delivered ceiling. Interrupted pages
 resume from the last applied command boundary.
@@ -389,8 +405,14 @@ sources and to every note named in the stored result.
 The live interceptor receives a typed mutation with the original authorization,
 history, command identity and preconditions. `MoveBoardCard` preserves its view
 identity, target group, neighbour rank references, field changes and expected
-note/view/rank revisions. Equal field changes with different neighbours remain
+note/view/rank revisions. The command rejects ability and schema preconditions
+before receipt lookup. Equal field changes with different neighbours remain
 different commands.
+
+A room can settle accepted peer edits while handling a command. After this
+checkpoint the room checks the command's remaining budget, current folder
+assignment and write grant again before returning a revision conflict.
+A change of access during the checkpoint preserves the accepted peer edits.
 
 `SettleCarrier` lets an active room owner accept an edit or external observation
 and supply its lease, lineage and checkpoint or close details. The canonical

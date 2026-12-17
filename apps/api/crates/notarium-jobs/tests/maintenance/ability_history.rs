@@ -51,7 +51,7 @@ async fn skill(store: &CanonicalStore, ctx: &SpaceContext, slug: &str) -> NoteRe
         .note_revision()
 }
 
-async fn disposition(
+pub(super) async fn disposition(
     store: &CanonicalStore,
     ctx: &SpaceContext,
     note: &NoteId,

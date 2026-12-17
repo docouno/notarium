@@ -743,8 +743,8 @@ impl CanonicalStore {
                             sqlx::query(
                                 "INSERT INTO revision_purge_fences (
                                     space_id, history_incarnation, note_id, purge_seq,
-                                    old_identity_state, successor_note_id, created_at_sec, created_at_nsec
-                                ) VALUES (?, ?, ?, ?, 'purged', NULL, ?, ?)",
+                                    old_identity_state, successor_note_id, created_at_sec, created_at_nsec, was_project_memory
+                                ) VALUES (?, ?, ?, ?, 'purged', NULL, ?, ?, 0)",
                             )
                             .bind(ctx.scope.space_id.as_str())
                             .bind(ctx.scope.incarnation.as_bytes().as_slice())
@@ -803,8 +803,8 @@ impl CanonicalStore {
                             sqlx::query(
                                 "INSERT INTO revision_purge_fences (
                                     space_id, history_incarnation, note_id, purge_seq,
-                                    old_identity_state, successor_note_id, created_at_sec, created_at_nsec
-                                ) VALUES ($1, $2, $3, $4, 'purged', NULL, $5, $6)",
+                                    old_identity_state, successor_note_id, created_at_sec, created_at_nsec, was_project_memory
+                                ) VALUES ($1, $2, $3, $4, 'purged', NULL, $5, $6, 0)",
                             )
                             .bind(ctx.scope.space_id.as_str())
                             .bind(ctx.scope.incarnation.as_bytes().as_slice())

@@ -10,6 +10,8 @@ mod historical_deadline;
 mod note_states;
 #[path = "l6_board_pma_and_rollback/pg_deadline.rs"]
 mod pg_deadline;
+#[path = "l6_board_pma_and_rollback/project_boundary.rs"]
+mod project_boundary;
 #[path = "l6_board_pma_and_rollback/projection_rank_history.rs"]
 mod projection_rank_history;
 #[path = "l6_board_pma_and_rollback/rollback_deadline.rs"]
@@ -70,21 +72,24 @@ fn make_budget() -> CallBudget {
     }
 }
 
-fn owner_ctx(scope: &HistoryScope, principal: PrincipalId) -> SpaceContext {
+fn verified_owner(scope: &HistoryScope, principal: PrincipalId) -> VerifiedHuman {
     let grant = SpaceGrant {
         role: SpaceRole::Owner,
         read_classes: DocClass::all(),
         write_classes: DocClass::all(),
         project_root: None,
     };
-    let verified = VerifiedHuman::attest(
+    VerifiedHuman::attest(
         principal,
         GrantId::from_bytes([8u8; 16]),
         BTreeMap::from([(scope.space_id.clone(), grant)]),
         true,
-    );
+    )
+}
+
+fn owner_ctx(scope: &HistoryScope, principal: PrincipalId) -> SpaceContext {
     SpaceContext::new(
-        EngineAuthContext::for_human(verified),
+        EngineAuthContext::for_human(verified_owner(scope, principal)),
         scope.clone(),
         make_budget(),
     )
@@ -2600,6 +2605,8 @@ async fn check_zero_note_run_rollback_isolation(
         .await
         .expect("space-wide owner rolls back zero-note run");
     assert!(committed.value.restored.is_empty() && committed.value.trashed.is_empty());
+    project_boundary::assert_folder_boundary(store, scope, before, committed.receipt.seq(), false)
+        .await;
     assert!(matches!(
         store.rollback_agent_run_by_id(pinned, cmd.clone()).await,
         Err(PortError::Domain(DomainError::ResourceNotFound))
@@ -2997,6 +3004,7 @@ async fn run_note_only_rollback_suite(
     check_rollback_with_dirty_room(store, &scope, &owner).await;
     check_self_trashed_agent_memory_rollback_reopens_slot(store, &scope, &owner).await;
     check_zero_note_run_rollback_isolation(store, &scope, &owner).await;
+    project_boundary::check_cover_rollback(store, &scope, &owner).await;
     let got = store
         .get_note(
             human_ctx.clone(),

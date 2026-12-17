@@ -51,12 +51,13 @@ impl DerivedStore {
                             )
                             .await?;
                         }
-                        // A retained cut can pin an obsolete generation. Use
-                        // the same guarded erasure for every verified store.
-                        // If it cannot be scrubbed, fail before admitting reads.
+                        // Only the current format can use guarded erasure SQL.
+                        // Obsolete generations cannot be opened for reads and
+                        // are reclaimed whole after promotion releases their
+                        // durable selection and the last retained lease closes.
                         if !metadata_present(&mut tx).await?
                             || metadata_state(&mut tx, "derived_schema_meta", generation).await?
-                                == MetadataState::Empty
+                                != MetadataState::Current
                         {
                             return Ok(((), false));
                         }

@@ -10,6 +10,24 @@ use notarium_search::{
     config::{SearchConfig, VectorMode},
 };
 
+pub(super) async fn wait_projected(fixture: &RuntimeFixture, ctx: &SpaceContext) {
+    let head = fixture
+        .canonical
+        .space(budget(), ctx.scope().space_id.clone())
+        .await
+        .unwrap()
+        .last_seq;
+    fixture
+        .projections
+        .real
+        .get()
+        .unwrap()
+        .projection
+        .wait_for_projected(ctx.scope(), head, &budget())
+        .await
+        .unwrap();
+}
+
 pub(super) struct DerivedReads {
     pub projection_calls: std::sync::Mutex<Vec<(std::time::Duration, Option<SpaceSeq>)>>,
     pub notes: ProjectedNoteReadPort,

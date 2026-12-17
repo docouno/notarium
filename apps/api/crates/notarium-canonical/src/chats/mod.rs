@@ -2565,7 +2565,7 @@ async fn compute_entry_egress_tx(
         let (covered_notes, covered_folders) = merged.witnesses_covered_by_buckets(delta);
         let mut collapse_taint = notarium_core::auth::PendingTaint::CLEAN;
         if !covered_notes.is_empty() || !covered_folders.is_empty() {
-            let (watermarks, taint) = crate::catalog::egress::verify_witnesses_for_collapse_tx(
+            let verified = crate::catalog::egress::verify_witnesses_for_collapse_tx(
                 tx,
                 auth,
                 space_id,
@@ -2575,8 +2575,12 @@ async fn compute_entry_egress_tx(
                 boundary,
             )
             .await?;
-            merged.check_bucket_incarnations(&watermarks)?;
-            collapse_taint.merge(taint);
+            merged.check_bucket_incarnations(&verified.watermarks)?;
+            collapse_taint.merge(verified.taint);
+            if merged.absorb_note_bucket_services(&verified.note_bucket_services) {
+                let encoded = content::encode_egress_scope(&merged)?;
+                return Ok((Some(encoded), Some(entry_seq), collapse_taint));
+            }
         }
         return Ok((None, inherited_anchor, collapse_taint));
     }
@@ -2588,7 +2592,7 @@ async fn compute_entry_egress_tx(
         merged.plan_bucket_collapse_with_options(preserve_exact_skills);
     let mut collapse_taint = notarium_core::auth::PendingTaint::CLEAN;
     if !collapse_notes.is_empty() || !collapse_folders.is_empty() {
-        let (watermarks, taint) = crate::catalog::egress::verify_witnesses_for_collapse_tx(
+        let verified = crate::catalog::egress::verify_witnesses_for_collapse_tx(
             tx,
             auth,
             space_id,
@@ -2599,10 +2603,11 @@ async fn compute_entry_egress_tx(
         )
         .await?;
         merged.collapse_oversized_buckets_with_watermarks_and_options(
-            &watermarks,
+            &verified.watermarks,
+            &verified.note_bucket_services,
             preserve_exact_skills,
         )?;
-        collapse_taint.merge(taint);
+        collapse_taint.merge(verified.taint);
     }
     let encoded = content::encode_egress_scope(&merged)?;
     Ok((Some(encoded), Some(entry_seq), collapse_taint))

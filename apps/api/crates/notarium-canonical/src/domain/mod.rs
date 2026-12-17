@@ -3,7 +3,7 @@ use std::sync::Arc;
 use notarium_core::{
     DomainError,
     error::{PortError, ValidationReason},
-    ids::{AgentRunId, FolderId, NoteId, SpaceSeq},
+    ids::{AgentRunId, FolderId, NoteId},
     model::{FolderRef, SnapshotCut},
     ports::{
         AcceptBatch, AppendMemory, BatchResult, BoardMoveResult, BoardMutationFactsProvider,
@@ -12,8 +12,8 @@ use notarium_core::{
         ExternalObservation, ExternalObservationResult, FolderRevision, FolderSnapshot, GetNote,
         Link, LinkBatch, LiveCollabInterceptor, MarkProject, MemoryAppendResult, MintAndPurge,
         MintAndPurgeResult, MoveBoardCard, MoveFolder, MoveNote, MoveNoteTo, Mutation, NoteCard,
-        NotePlacement, NoteRevision, NoteSnapshot, NoteWritePort, PageLimit, PortFuture,
-        RenameFolder, RenameNote, RenameProject, RollbackResult, SetProjectArchived, SpaceContext,
+        NotePlacement, NoteRevision, NoteSnapshot, NoteWritePort, PortFuture, RenameFolder,
+        RenameNote, RenameProject, RollbackResult, SetProjectArchived, SpaceContext,
     },
 };
 
@@ -227,12 +227,9 @@ impl CanonicalStore {
     pub async fn list_child_folders(
         &self,
         ctx: SpaceContext,
-        base: Option<FolderId>,
-        after: Option<FolderId>,
-        at_seq: Option<SpaceSeq>,
-        limit: PageLimit,
+        request: notarium_core::ports::ChildFoldersRequest,
     ) -> Result<ChildFolders, PortError> {
-        folder_paths::list_children(self, ctx, base, after, at_seq, limit).await
+        folder_paths::list_children(self, ctx, request).await
     }
 
     pub async fn note_claims_authored_link(

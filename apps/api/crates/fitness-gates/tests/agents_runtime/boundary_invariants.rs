@@ -1568,10 +1568,11 @@ async fn exercise_two_phase_space_boundary_reads(pg: bool) {
             .canonical
             .list_child_folders(
                 SpaceContext::new(auth_children.clone(), scope.clone(), budget()).unwrap(),
-                None,
-                None,
-                None,
-                PageLimit::new(10).unwrap(),
+                ChildFoldersRequest::Open {
+                    folder: None,
+                    content: ChildFolderContent::All,
+                    limit: PageLimit::new(10).unwrap(),
+                },
             )
             .await
             .unwrap();
@@ -1587,10 +1588,21 @@ async fn exercise_two_phase_space_boundary_reads(pg: bool) {
             .canonical
             .list_child_folders(
                 SpaceContext::new(auth_children_stale.clone(), scope.clone(), budget()).unwrap(),
-                None,
-                None,
-                Some(SpaceSeq::new(999_999).unwrap()),
-                PageLimit::new(10).unwrap(),
+                ChildFoldersRequest::Continue {
+                    cursor: ChildFoldersCursor {
+                        scope: scope.clone(),
+                        folder: fixture
+                            .canonical
+                            .read_space(&scope.space_id)
+                            .await
+                            .unwrap()
+                            .root_folder_id,
+                        content: ChildFolderContent::All,
+                        after: FolderId::from_bytes([0; 16]),
+                        cut_seq: SpaceSeq::new(999_999).unwrap(),
+                    },
+                    limit: PageLimit::new(10).unwrap(),
+                },
             )
             .await;
         assert!(

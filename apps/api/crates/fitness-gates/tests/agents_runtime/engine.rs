@@ -876,15 +876,12 @@ impl NoteReadPort for TestEngine {
     fn list_child_folders(
         &self,
         ctx: SpaceContext,
-        base: Option<FolderId>,
-        after: Option<FolderId>,
-        at_seq: Option<SpaceSeq>,
-        limit: PageLimit,
+        request: notarium_core::ports::ChildFoldersRequest,
     ) -> PortFuture<'_, ChildFolders> {
         if let Some(error) = self.1.fail_next_child_folders.lock().unwrap().take() {
             return Box::pin(async move { Err(error.into()) });
         }
-        Box::pin(self.0.list_child_folders(ctx, base, after, at_seq, limit))
+        Box::pin(self.0.list_child_folders(ctx, request))
     }
 
     fn note_claims_authored_link(

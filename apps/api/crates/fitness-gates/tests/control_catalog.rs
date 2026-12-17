@@ -505,6 +505,7 @@ async fn exercise(pg: bool) {
     assert_eq!(visible_names, vec!["visible-10", "visible-9"]);
     assert!(!account.auth().taint().is_tainted());
     projects::exercise(&canonical, &first, &scoped).await;
+    projects::display_names(&canonical, &control, &first, &scoped).await;
 
     // Model an existing catalog entry whose legacy ID must retain its spelling.
     let shared = SpaceId::parse("abcdef123456").unwrap();

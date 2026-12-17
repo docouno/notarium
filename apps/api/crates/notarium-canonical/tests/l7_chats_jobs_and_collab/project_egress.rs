@@ -228,7 +228,251 @@ async fn collapsed(
     let witnesses = current.egress_scope().unwrap();
     assert!(witnesses.notes.is_empty());
     assert_eq!(witnesses.note_buckets.len(), 1);
+    assert_eq!(
+        witnesses.note_buckets.first().unwrap().all_space_service,
+        class == DocClass::AgentMemory,
+    );
     source
+}
+
+async fn memory_group(
+    store: &CanonicalStore,
+    ctx: &SpaceContext,
+    folder: &FolderRef,
+    seed: u8,
+    count: usize,
+) -> BranchEgressScope {
+    let items = (0..count)
+        .map(|offset| {
+            command(
+                ctx,
+                BatchItem::Create(note_input(
+                    &folder.folder_id,
+                    seed + offset as u8,
+                    DocClass::AgentMemory,
+                )),
+            )
+        })
+        .collect();
+    let batch = store
+        .accept_batch(ctx.clone(), AcceptBatch { items })
+        .await
+        .unwrap();
+    let mut delta = BranchEgressScope::default();
+    for row in batch.items {
+        let revision = row.unwrap().value;
+        let metadata = store
+            .get_note_metadata(
+                ctx.clone(),
+                GetNote {
+                    note: revision.note,
+                    revision: Some(revision.revision),
+                    causal: CausalBasis::Exact(ReceiptSet::default()),
+                },
+            )
+            .await
+            .unwrap();
+        delta.record_note_metadata(&metadata.metadata);
+    }
+    delta
+}
+
+async fn extend_model_origin(
+    store: &CanonicalStore,
+    ctx: &SpaceContext,
+    previous: &ProviderOrigin,
+    delta: BranchEgressScope,
+) -> ProviderOrigin {
+    let ProviderOrigin::Chat {
+        thread,
+        entry: parent,
+        ..
+    } = previous
+    else {
+        panic!("expected chat origin")
+    };
+    let human = store
+        .append_chat(
+            ctx.clone(),
+            command(
+                ctx,
+                AppendChat {
+                    parent: *parent,
+                    ..entry(thread)
+                },
+            ),
+        )
+        .await
+        .unwrap()
+        .value;
+    let (model, _) = append_as_run(
+        store,
+        ctx.clone(),
+        ChatAudience::Personal,
+        command(
+            ctx,
+            AppendChat {
+                parent: human.seq,
+                kind: ChatEntryKind::Model,
+                egress_delta: Some(delta),
+                ..entry(thread)
+            },
+        ),
+    )
+    .await;
+    store
+        .read_chat_contents(
+            ctx.clone(),
+            ChatContentRead {
+                thread: thread.clone(),
+                leaf: model.value.seq,
+                entries: vec![model.value.seq],
+            },
+        )
+        .await
+        .unwrap()[0]
+        .content
+        .origin()
+}
+
+async fn memory_bucket_assignments(store: &CanonicalStore, ctx: &SpaceContext, root: &FolderRef) {
+    let loose = FolderRef {
+        space_id: root.space_id.clone(),
+        folder_id: sample_folder_id(202),
+    };
+    let project = FolderRef {
+        space_id: root.space_id.clone(),
+        folder_id: sample_folder_id(203),
+    };
+    for (folder, slug) in [(&loose, "Loose"), (&project, "Project")] {
+        store
+            .create_folder(CreateFolderSpec {
+                scope: ctx.scope().clone(),
+                active_epoch: LeaseEpoch::new(1).unwrap(),
+                folder_id: folder.folder_id.clone(),
+                parent: Some(root.folder_id.clone()),
+                slug: slug.into(),
+                display_name: slug.into(),
+                is_project: false,
+                project_slug: None,
+                actor: ctx.auth().principal().clone(),
+                timestamp: None,
+            })
+            .await
+            .unwrap();
+    }
+    mark(store, ctx, &project, "memory-project").await;
+    let threshold = BranchEgressScope::BUCKET_COLLAPSE_THRESHOLD;
+    let services = memory_group(store, ctx, root, 1, threshold).await;
+    let ordinary = memory_group(store, ctx, &loose, 65, threshold).await;
+    let project_memory = memory_group(store, ctx, &project, 129, threshold).await;
+    let extra_services = memory_group(store, ctx, root, 193, 1).await;
+
+    let mut before_threshold = services.clone();
+    let last = before_threshold.notes.pop_first().unwrap();
+    let initial = model_origin(store, ctx, 10, None, before_threshold).await;
+    let current = admit(store, ctx, initial.clone(), None).await.unwrap();
+    assert_eq!(current.egress_scope().unwrap().notes.len(), threshold - 1);
+    assert!(current.egress_scope().unwrap().note_buckets.is_empty());
+    let service_origin = extend_model_origin(
+        store,
+        ctx,
+        &initial,
+        BranchEgressScope {
+            notes: BTreeSet::from([last]),
+            ..Default::default()
+        },
+    )
+    .await;
+    let ordinary_origin = model_origin(store, ctx, 11, None, ordinary.clone()).await;
+    let project_origin = model_origin(store, ctx, 12, Some(&project), project_memory.clone()).await;
+    let mut mixed = services.clone();
+    mixed.notes.pop_first();
+    mixed.notes.insert(ordinary.notes.first().unwrap().clone());
+    let mixed_origin = model_origin(store, ctx, 13, None, mixed).await;
+    for (source, service, assignment) in [
+        (&service_origin, true, None),
+        (&ordinary_origin, false, None),
+        (&project_origin, false, Some(&project)),
+        (&mixed_origin, false, None),
+    ] {
+        let current = admit(store, ctx, source.clone(), assignment).await.unwrap();
+        let scope = current.egress_scope().unwrap();
+        assert!(scope.notes.is_empty());
+        assert_eq!(scope.note_buckets.len(), 1);
+        let bucket = scope.note_buckets.first().unwrap();
+        assert_eq!(bucket.all_space_service, service);
+        assert_eq!(bucket.project.as_ref(), assignment.map(|p| &p.folder_id));
+    }
+    admit(
+        store,
+        &pinned(ctx, &project),
+        project_origin,
+        Some(&project),
+    )
+    .await
+    .unwrap();
+
+    // Both paths retain the same class and project tuple. Their live document
+    // placement decides whether an existing bucket remains entirely service-owned.
+    let still_service =
+        extend_model_origin(store, ctx, &service_origin, extra_services.clone()).await;
+    let current = admit(store, ctx, still_service.clone(), None)
+        .await
+        .unwrap();
+    assert!(
+        current
+            .egress_scope()
+            .unwrap()
+            .note_buckets
+            .first()
+            .unwrap()
+            .all_space_service
+    );
+    let added_ordinary = extend_model_origin(store, ctx, &still_service, ordinary.clone()).await;
+    let current = admit(store, ctx, added_ordinary.clone(), None)
+        .await
+        .unwrap();
+    assert!(
+        !current
+            .egress_scope()
+            .unwrap()
+            .note_buckets
+            .first()
+            .unwrap()
+            .all_space_service
+    );
+    let added_service = extend_model_origin(store, ctx, &added_ordinary, extra_services).await;
+    let current = admit(store, ctx, added_service, None).await.unwrap();
+    assert!(
+        !current
+            .egress_scope()
+            .unwrap()
+            .note_buckets
+            .first()
+            .unwrap()
+            .all_space_service
+    );
+
+    // A delta that adds a second bucket takes the full merge path and still
+    // retains the mixed placement of the first bucket.
+    let mut larger_delta = ordinary;
+    larger_delta.merge_from(&project_memory);
+    let expanded = extend_model_origin(store, ctx, &service_origin, larger_delta).await;
+    let current = admit(store, ctx, expanded, None).await.unwrap();
+    assert_eq!(current.egress_scope().unwrap().note_buckets.len(), 2);
+    assert!(current.egress_scope().unwrap().notes.is_empty());
+    assert!(
+        current
+            .egress_scope()
+            .unwrap()
+            .note_buckets
+            .iter()
+            .all(|b| !b.all_space_service)
+    );
+
+    mark(store, ctx, root, "memory-home").await;
+    admit(store, ctx, still_service, None).await.unwrap();
 }
 
 async fn mark(
@@ -771,18 +1015,18 @@ async fn nested(store: &CanonicalStore, ctx: &SpaceContext, root: &FolderRef) {
     assert_eq!(project_listing(store, ctx).await.1, serde_json::json!([]));
 }
 
-async fn check(store: &CanonicalStore) {
-    let owner = sample_principal_id(201);
+async fn context(store: &CanonicalStore, seed: u8) -> (SpaceContext, FolderRef) {
+    let owner = sample_principal_id(seed);
     let root = FolderRef {
-        space_id: sample_space_id(201),
+        space_id: sample_space_id(seed),
         folder_id: sample_folder_id(201),
     };
     let scope = store
         .create_space(CreateSpaceSpec {
             space_id: root.space_id.clone(),
-            incarnation: sample_incarnation(201),
+            incarnation: sample_incarnation(seed),
             root_folder_id: root.folder_id.clone(),
-            slug: "egress-projects".into(),
+            slug: format!("egress-projects-{seed}"),
             kind: SpaceKind::Personal,
             owner: owner.clone(),
             active_epoch: LeaseEpoch::new(1).unwrap(),
@@ -797,8 +1041,15 @@ async fn check(store: &CanonicalStore) {
         .with_human_management(true);
     let ctx =
         SpaceContext::new(EngineAuthContext::for_human(manager), scope, make_budget()).unwrap();
+    (ctx, root)
+}
+
+async fn check(store: &CanonicalStore) {
+    let (ctx, root) = context(store, 201).await;
     Box::pin(root_and_space(store, &ctx, &root)).await;
     Box::pin(nested(store, &ctx, &root)).await;
+    let (ctx, root) = context(store, 202).await;
+    Box::pin(memory_bucket_assignments(store, &ctx, &root)).await;
 }
 
 #[tokio::test]

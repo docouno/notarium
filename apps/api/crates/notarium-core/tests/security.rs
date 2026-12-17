@@ -1944,14 +1944,18 @@ fn branch_egress_scope_collapses_dense_buckets_without_losing_security_bounds() 
     assert!(to_verify_folders.is_empty());
     // Missing watermark fails closed.
     assert_eq!(
-        scope.collapse_oversized_buckets_with_watermarks(&BTreeMap::new()),
+        scope.collapse_oversized_buckets_with_watermarks(&BTreeMap::new(), &BTreeMap::new()),
         Err(DomainError::validation(ValidationReason::SourceMismatch))
     );
     let inc1 = HistoryIncarnation::from_bytes([0x11; 16]);
     let inc2 = HistoryIncarnation::from_bytes([0x22; 16]);
     let watermarks = BTreeMap::from([(secondary.clone(), (inc1, SpaceSeq::new(42).unwrap()))]);
+    let services = to_verify_notes
+        .iter()
+        .map(|note| (note.bucket_key(), false))
+        .collect();
     scope
-        .collapse_oversized_buckets_with_watermarks(&watermarks)
+        .collapse_oversized_buckets_with_watermarks(&watermarks, &services)
         .unwrap();
     assert!(
         scope.notes.is_empty(),
@@ -1996,6 +2000,7 @@ fn branch_egress_scope_collapses_dense_buckets_without_losing_security_bounds() 
         space_id: secondary.clone(),
         class: DocClass::UserDoc,
         project: Some(proj.clone()),
+        all_space_service: false,
         verified_incarnation: inc1,
         verified_at_seq: SpaceSeq::new(99).unwrap(),
     });
@@ -2011,6 +2016,7 @@ fn branch_egress_scope_collapses_dense_buckets_without_losing_security_bounds() 
         space_id: secondary.clone(),
         class: DocClass::UserDoc,
         project: Some(proj.clone()),
+        all_space_service: false,
         verified_incarnation: inc1,
         verified_at_seq: SpaceSeq::new(17).unwrap(),
     });
@@ -2026,6 +2032,7 @@ fn branch_egress_scope_collapses_dense_buckets_without_losing_security_bounds() 
         space_id: secondary.clone(),
         class: DocClass::UserDoc,
         project: Some(proj),
+        all_space_service: false,
         verified_incarnation: inc2,
         verified_at_seq: SpaceSeq::new(99).unwrap(),
     });
@@ -2036,6 +2043,7 @@ fn branch_egress_scope_collapses_dense_buckets_without_losing_security_bounds() 
         space_id: secondary,
         class: DocClass::EncryptedNote,
         project: None,
+        all_space_service: false,
         verified_incarnation: inc1,
         verified_at_seq: SpaceSeq::new(1).unwrap(),
     });
@@ -3561,6 +3569,7 @@ fn in_app_provider_revokes_management_and_enforces_shared_profile_strip() {
         space_id: primary_id.clone(),
         class: DocClass::UserDoc,
         project: Some(proj_b.clone()),
+        all_space_service: false,
         verified_incarnation: inc,
         verified_at_seq: SpaceSeq::ZERO,
     };
@@ -3568,6 +3577,7 @@ fn in_app_provider_revokes_management_and_enforces_shared_profile_strip() {
         space_id: primary_id.clone(),
         class: DocClass::Skill,
         project: Some(proj_a.clone()),
+        all_space_service: false,
         verified_incarnation: inc,
         verified_at_seq: SpaceSeq::ZERO,
     };

@@ -1054,7 +1054,7 @@ async fn live_search_facts(
     Ok(live
         .live_note_facts(tx, &space.space, note, false)
         .await?
-        .and_then(|(facts, lifecycle)| {
+        .and_then(|(facts, lifecycle, _)| {
             (lifecycle == Lifecycle::Active
                 && facts.class != DocClass::EncryptedNote
                 && live.all_active(&space.space.id, &facts.ancestor_folders))

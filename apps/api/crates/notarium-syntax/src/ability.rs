@@ -5,7 +5,9 @@ use notarium_core::{
     classes::AbilityKind,
     error::ValidationReason,
     ids::{NoteId, SpaceId},
-    ports::{AbilityIdentity, AbilitySkillLink, MAX_ATTACHED_SKILLS},
+    ports::{
+        AbilityIdentity, AbilitySkillLink, MAX_ATTACHED_SKILLS, MAX_PROJECT_DISPLAY_NAME_BYTES,
+    },
     value::YamlValue,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -77,13 +79,27 @@ pub fn project_slug_key(raw: &str) -> DomainResult<String> {
     Ok(key)
 }
 
-pub fn validate_root_project_display_name(raw: &str) -> DomainResult<()> {
-    if raw.len() > 256 || raw.trim().is_empty() || raw.chars().any(char::is_control) {
+/// A public name is independent of the project's logical and physical slugs.
+pub fn validate_project_display_name(raw: &str) -> DomainResult<()> {
+    if raw.len() > MAX_PROJECT_DISPLAY_NAME_BYTES
+        || raw.trim().is_empty()
+        || raw.chars().any(char::is_control)
+    {
         return Err(DomainError::validation(
             ValidationReason::InvalidPathComponent,
         ));
     }
     Ok(())
+}
+
+/// Root names must also fit the archive's short inline column budget.
+pub fn validate_root_project_display_name(raw: &str) -> DomainResult<()> {
+    if raw.len() > 256 {
+        return Err(DomainError::validation(
+            ValidationReason::InvalidPathComponent,
+        ));
+    }
+    validate_project_display_name(raw)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

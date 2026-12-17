@@ -5,6 +5,7 @@ use notarium_core::classes::{
     CanonicalMetadataContent, ClassEgressFence, ClassifiedMetadata, ProviderCurrentContent,
     ProviderOrigin,
 };
+use notarium_core::ports::NoteBucketKey;
 use tokio::time::Instant;
 
 use super::*;
@@ -1376,12 +1377,7 @@ async fn verify_chat_branch_egress_scopes_tx(
             {
                 return Err(mismatch());
             }
-            let exempt_root = (bucket.project.is_none()
-                && matches!(
-                    bucket.class,
-                    DocClass::Skill | DocClass::Profile | DocClass::AgentMemory
-                ))
-            .then_some(&record.root_folder_id);
+            let exempt_root = bucket.all_space_service.then_some(&record.root_folder_id);
             min_verified_by_space
                 .entry((&bucket.space_id, exempt_root))
                 .and_modify(|seq: &mut SpaceSeq| *seq = (*seq).min(bucket.verified_at_seq))
@@ -1479,9 +1475,15 @@ async fn verify_chat_branch_egress_scopes_tx(
     Ok(())
 }
 
-/// Live-verify exact note and folder witnesses before collapsing or absorbing
-/// them into a conservative bucket during `append_chat_tx`, returning the
-/// pre-read `(HistoryIncarnation, SpaceSeq)` watermark for every involved Space.
+/// Placement and pre-read watermarks from one live witness verification.
+pub(crate) struct WitnessVerification {
+    pub watermarks: BTreeMap<SpaceId, (notarium_core::ids::HistoryIncarnation, SpaceSeq)>,
+    pub note_bucket_services: BTreeMap<NoteBucketKey, bool>,
+    pub taint: notarium_core::auth::PendingTaint,
+}
+
+/// Verify exact witnesses before collapsing or absorbing them, including the
+/// actual placement of every note represented by a bucket.
 pub(crate) async fn verify_witnesses_for_collapse_tx(
     tx: &mut BackendConn<'_>,
     auth: &EngineAuthContext,
@@ -1490,13 +1492,7 @@ pub(crate) async fn verify_witnesses_for_collapse_tx(
     notes: &[notarium_core::ports::NoteEgressWitness],
     folders: &[notarium_core::ports::FolderEgressWitness],
     boundary: &BoundaryTaint,
-) -> Result<
-    (
-        BTreeMap<SpaceId, (notarium_core::ids::HistoryIncarnation, SpaceSeq)>,
-        notarium_core::auth::PendingTaint,
-    ),
-    PortError,
-> {
+) -> Result<WitnessVerification, PortError> {
     let mut all_spaces = BTreeSet::new();
     for note in notes {
         all_spaces.insert(note.reference.space_id.clone());
@@ -1551,7 +1547,7 @@ pub(crate) async fn verify_witnesses_for_collapse_tx(
     let mut taint = notarium_core::auth::TaintScope::new(auth);
     let mut live_ancestry = FolderAncestryCache::default();
     let disclosure = DisclosureSpaces(records);
-    verify_exact_witnesses_live_tx(
+    let note_bucket_services = verify_exact_witnesses_live_tx(
         tx,
         auth,
         &disclosure,
@@ -1561,7 +1557,11 @@ pub(crate) async fn verify_witnesses_for_collapse_tx(
         &mut taint,
     )
     .await?;
-    Ok((watermarks, taint.into_pending()))
+    Ok(WitnessVerification {
+        watermarks,
+        note_bucket_services,
+        taint: taint.into_pending(),
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1573,7 +1573,7 @@ async fn verify_exact_witnesses_live_tx(
     folders: &BTreeSet<&notarium_core::ports::FolderEgressWitness>,
     live_ancestry: &mut FolderAncestryCache,
     taint: &mut notarium_core::auth::TaintScope<'_>,
-) -> Result<(), PortError> {
+) -> Result<BTreeMap<NoteBucketKey, bool>, PortError> {
     use notarium_core::classes::DocClass;
     let mismatch = || PortError::from(DomainError::validation(ValidationReason::SourceMismatch));
 
@@ -1619,12 +1619,16 @@ async fn verify_exact_witnesses_live_tx(
             .await?;
     }
 
-    let mut note_facts_cache = BTreeMap::<&NoteRef, notarium_core::auth::ResourceFacts>::new();
+    let mut note_facts_cache =
+        BTreeMap::<&NoteRef, (notarium_core::auth::ResourceFacts, bool)>::new();
+    let mut note_bucket_services = BTreeMap::<NoteBucketKey, bool>::new();
     for witness in notes {
         let record = records
             .get(&witness.reference.space_id)
             .ok_or_else(mismatch)?;
-        let live_facts = if let Some(cached) = note_facts_cache.get(&witness.reference) {
+        let (live_facts, space_service) = if let Some(cached) =
+            note_facts_cache.get(&witness.reference)
+        {
             cached
         } else {
             let live_row = witness_heads
@@ -1636,7 +1640,7 @@ async fn verify_exact_witnesses_live_tx(
             if live_row.lifecycle != Lifecycle::Active {
                 return Err(DomainError::ResourceNotFound.into());
             }
-            let (facts, _) = live_ancestry
+            let (facts, placement) = live_ancestry
                 .build_resource_facts_tx(
                     tx,
                     &record.space,
@@ -1657,7 +1661,7 @@ async fn verify_exact_witnesses_live_tx(
                 return Err(mismatch());
             }
             taint.stage(read_taint);
-            note_facts_cache.insert(&witness.reference, facts);
+            note_facts_cache.insert(&witness.reference, (facts, placement.space_service));
             note_facts_cache
                 .get(&witness.reference)
                 .expect("inserted live facts")
@@ -1665,6 +1669,10 @@ async fn verify_exact_witnesses_live_tx(
         if live_facts.class != witness.class || live_facts.project != witness.project {
             return Err(mismatch());
         }
+        note_bucket_services
+            .entry(witness.bucket_key())
+            .and_modify(|all| *all &= *space_service)
+            .or_insert(*space_service);
     }
 
     let mut folder_cache = BTreeMap::<&FolderRef, Option<FolderId>>::new();
@@ -1698,7 +1706,7 @@ async fn verify_exact_witnesses_live_tx(
             return Err(mismatch());
         }
     }
-    Ok(())
+    Ok(note_bucket_services)
 }
 
 async fn has_structural_egress_change_after_tx(

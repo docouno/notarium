@@ -898,8 +898,8 @@ async fn verify_sqlite_mid_command_and_purge_fence(store: &CanonicalStore, temp:
         .await
         .unwrap();
         sqlx::query(
-            "INSERT INTO revision_purge_fences (space_id, history_incarnation, note_id, purge_seq, old_identity_state, successor_note_id, created_at_sec, created_at_nsec)
-             VALUES (?, ?, ?, 7, 'purged', NULL, 1000, 0)",
+            "INSERT INTO revision_purge_fences (space_id, history_incarnation, note_id, purge_seq, old_identity_state, successor_note_id, created_at_sec, created_at_nsec, was_project_memory)
+             VALUES (?, ?, ?, 7, 'purged', NULL, 1000, 0, 0)",
         )
         .bind(space_a.as_str())
         .bind(inc_a.as_bytes().as_slice())
@@ -980,8 +980,8 @@ async fn verify_postgres_mid_command_and_purge_fence(
         .await
         .unwrap();
         sqlx::query(
-            "INSERT INTO revision_purge_fences (space_id, history_incarnation, note_id, purge_seq, old_identity_state, successor_note_id, created_at_sec, created_at_nsec)
-             VALUES ($1, $2, $3, 7, 'purged', NULL, 1000, 0)",
+            "INSERT INTO revision_purge_fences (space_id, history_incarnation, note_id, purge_seq, old_identity_state, successor_note_id, created_at_sec, created_at_nsec, was_project_memory)
+             VALUES ($1, $2, $3, 7, 'purged', NULL, 1000, 0, 0)",
         )
         .bind(space_a.as_str())
         .bind(inc_a.as_bytes().as_slice())

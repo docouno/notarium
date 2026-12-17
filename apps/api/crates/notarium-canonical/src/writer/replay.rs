@@ -339,6 +339,17 @@ impl CommandIdentitySpec {
         let srec = load_space_record(tx, &scope.space_id).await?;
         srec.scope.check(scope)?;
         let mut taint_bits = 0u32;
+        if let Some(step) = self.confirmed_chat_step() {
+            // A completed create keeps its original bytes. As with link
+            // receipts, replay checks live readability (including trash)
+            // without treating the old target assignment as a fresh write.
+            for note in step.create_link_targets().keys() {
+                taint_bits |= take_pending_bits(
+                    authorize_resource(tx, &srec, auth, &ReplayResource::Read(note.clone()), None)
+                        .await?,
+                );
+            }
+        }
         match policy {
             ReplayPolicy::ManageProject(folder) => {
                 crate::domain::folders::authorize_project_management(auth, &srec.space)?;
@@ -701,16 +712,24 @@ async fn authorize_resource(
         auth.authorize_direct_write(&facts, &facts)?;
     }
     if let Some(head) = head {
-        let (facts, ancestry) = build_resource_facts_tx(
-            tx,
+        let ancestry =
+            load_folder_ancestry_tx(tx, &srec.space.id, &head.parent_folder_id, false).await?;
+        let project_memory = if head.lifecycle == notarium_core::model::Lifecycle::Purged
+            && head.doc_class == DocClass::AgentMemory
+            && head.parent_folder_id == srec.root_folder_id
+        {
+            crate::domain::purge::was_project_memory_tx(tx, &srec.space.id, note).await?
+        } else {
+            head.memory_slot
+                .as_ref()
+                .is_some_and(|slot| slot.is_project())
+        };
+        let (facts, ancestry) = ancestry.for_resource_scope(
             &srec.space,
-            &head.parent_folder_id,
             head.doc_class,
-            head.memory_slot.as_ref(),
+            project_memory,
             Some(head.note_id.clone()),
-            false,
-        )
-        .await?;
+        );
         if ancestry.folder_lifecycle == notarium_core::model::Lifecycle::Purged {
             return Err(DomainError::ResourceNotFound.into());
         }

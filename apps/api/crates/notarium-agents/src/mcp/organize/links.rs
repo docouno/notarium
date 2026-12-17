@@ -313,8 +313,8 @@ pub(in super::super) async fn resolve_target(
     source_project: Option<&FolderId>,
     to: Option<&str>,
     to_title: Option<&str>,
-) -> Result<(LinkTarget, Option<String>), PortError> {
-    Ok(resolve(
+) -> Result<(LinkTarget, Option<FolderId>), PortError> {
+    let target = resolve(
         call,
         provider,
         scope,
@@ -323,8 +323,11 @@ pub(in super::super) async fn resolve_target(
         to,
         to_title,
     )
-    .await?
-    .link_parts())
+    .await?;
+    Ok(match target {
+        Target::Stable { note, project, .. } => (LinkTarget::Note(note), project),
+        Target::Authored { name } => (LinkTarget::AuthoredName(name), None),
+    })
 }
 
 pub(super) fn validate_single_link(source: &NoteId, edge: &LinkArgs) -> Result<(), PortError> {

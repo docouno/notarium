@@ -545,13 +545,14 @@ impl HistoryCase {
                 db.execute_batch(
                     "PRAGMA foreign_keys=ON;
                      INSERT INTO revision_purge_fences
-                     SELECT n.space_id,s.history_incarnation,n.note_id,s.last_seq,n.lifecycle_state,NULL,0,0
+                     SELECT n.space_id,s.history_incarnation,n.note_id,s.last_seq,n.lifecycle_state,NULL,0,0,0
                      FROM note_heads n JOIN spaces s ON s.space_id=n.space_id WHERE n.slug='restored';",
                 ).unwrap();
                 assert_eq!(db.execute(
                     "UPDATE note_heads SET lifecycle_state='purged',content_blake3=NULL,byte_size=0,
                         title='',title_fold='',slug='purged-'||note_id,slug_fold='purged-'||note_id,
-                        head_rev_id=?1,updated_seq=(SELECT purge_seq FROM revision_purge_fences)
+                        head_rev_id=?1,updated_seq=(SELECT purge_seq FROM revision_purge_fences p
+                            WHERE p.space_id=note_heads.space_id AND p.note_id=note_heads.note_id)
                      WHERE slug='restored'",
                     [RevisionId::from_bytes([0x92; 16]).as_str()],
                 ).unwrap(), 1);
@@ -1000,6 +1001,7 @@ impl HistoryCase {
                     scope[9].clone(),
                     head[11].clone(),
                     Null,
+                    Int(0),
                     Int(0),
                     Int(0),
                 ]);
@@ -1493,7 +1495,7 @@ pub(super) async fn reject_corrupt_history(path: &Path, scratch: &Path, target: 
         RestoreTarget::Local { .. } => change_sqlite_archive(path, scratch, "canonical", |db| {
             assert_eq!(
                 db.execute(
-                    "UPDATE note_heads SET head_rev_id='' WHERE lifecycle_state='purged'",
+                    "UPDATE note_heads SET head_rev_id='' WHERE lifecycle_state='purged' AND doc_class='skill'",
                     []
                 )
                 .unwrap(),
@@ -1504,7 +1506,8 @@ pub(super) async fn reject_corrupt_history(path: &Path, scratch: &Path, target: 
             change_table(spool, "note_heads", |rows| {
                 let purged = rows
                     .iter_mut()
-                    .find(|row| matches!(&row[11], Text(state) if state == "purged"))
+                    .find(|row| matches!(&row[11], Text(state) if state == "purged")
+                        && matches!(&row[column_index("note_heads", "doc_class")], Text(class) if class == "skill"))
                     .unwrap();
                 purged[8] = Text(String::new());
             });
@@ -1726,7 +1729,10 @@ pub(super) async fn reject_corrupt_history(path: &Path, scratch: &Path, target: 
             change_sqlite_archive_unchecked(path, scratch, "canonical", |db| {
                 assert_eq!(
                     db.execute(
-                        "UPDATE folder_heads SET parent_folder_id=folder_id WHERE is_root=0",
+                        "UPDATE folder_heads SET parent_folder_id=folder_id
+                         WHERE (space_id, folder_id) = (
+                             SELECT space_id, folder_id FROM folder_heads WHERE is_root=0 LIMIT 1
+                         )",
                         []
                     )
                     .unwrap(),

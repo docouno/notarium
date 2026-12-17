@@ -284,6 +284,99 @@ async fn project_paths(
         denied,
         Err(PortError::Domain(DomainError::ResourceNotFound))
     ));
+
+    // Choosing a create project limits placement, while a Space-wide owner
+    // can still approve an explicit link to another readable project.
+    let cross_target = call(
+        fixture,
+        owner,
+        92,
+        "create_note",
+        json!({
+            "project":format!("{slug}/other"), "title":"Reference target", "body":"Target."
+        }),
+    )
+    .await
+    .unwrap()
+    .structured_content["noteId"]
+        .clone();
+    let (cross_project, _) = pending_note_action(
+        fixture,
+        ctx,
+        provider,
+        model,
+        110,
+        "create_note",
+        json!({"project":docs, "title":"Cross project reference", "body":"Approved reference.",
+            "links":[{"relation":"related", "to":cross_target}]}),
+    )
+    .await;
+    let preview = fixture
+        .registry
+        .preview_proposed_diff(owner.clone(), cross_project.clone())
+        .await
+        .unwrap();
+    let approved = preview.change.unwrap()["notes"][0]["content"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let created = fixture
+        .registry
+        .apply_proposed_diff(owner.clone(), cross_project.clone())
+        .await
+        .unwrap();
+    call(
+        fixture,
+        owner,
+        93,
+        "delete_note",
+        json!({"ref":cross_target}),
+    )
+    .await
+    .unwrap();
+    let replayed = fixture
+        .registry
+        .apply_proposed_diff(owner.clone(), cross_project)
+        .await
+        .unwrap();
+    assert_eq!(created.result, replayed.result);
+    let current = get(90, created.result["noteId"].clone()).await.unwrap();
+    assert_eq!(current.structured_content["content"], approved);
+
+    let (source_changed, _) = pending_note_action(
+        fixture,
+        ctx,
+        provider,
+        model,
+        114,
+        "link",
+        json!({"from":created.result["noteId"], "to":tree.notes[3], "relation":"related"}),
+    )
+    .await;
+    fixture
+        .registry
+        .preview_proposed_diff(owner.clone(), source_changed.clone())
+        .await
+        .unwrap();
+    call(
+        fixture,
+        owner,
+        91,
+        "edit_note",
+        json!({"ref":created.result["noteId"],
+        "operation":"append", "content":"Later author edit."}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        fixture
+            .registry
+            .preview_proposed_diff(owner.clone(), source_changed)
+            .await
+            .unwrap_err()
+            .code(),
+        "revision_conflict"
+    );
 }
 
 async fn stale_assignments(
@@ -343,6 +436,12 @@ async fn stale_assignments(
             "link",
             json!({"from":other, "to":loose, "relation":"related"}),
         ),
+        (
+            "create_note",
+            json!({"project":format!("{slug}/team"), "title":"Explicit target",
+                "body":"Keep the approved link target.", "path":"StableLinkFuture",
+                "links":[{"relation":"related", "to":loose}]}),
+        ),
     ];
     let mut pending = Vec::new();
     let mut source_move = None;
@@ -377,6 +476,7 @@ async fn stale_assignments(
                 }
             }
             "move_note" if change["noteId"] == json!(other) => &change["destination"],
+            "create_note" => &change["notes"][0]["linkTargets"][0],
             _ => &change,
         };
         assert_eq!(target["projectFolder"], json!(tree.team.folder_id));
@@ -384,7 +484,7 @@ async fn stale_assignments(
             source_move = Some(confirm);
             continue;
         }
-        let expected = if target_changed {
+        let expected = if target_changed || name == "create_note" {
             "resource_not_found"
         } else {
             "revision_conflict"
@@ -392,8 +492,30 @@ async fn stale_assignments(
         pending.push((confirm, expected, name));
     }
 
-    // Lose the first acknowledgement of a two-step proposal. The first
-    // draft is in Team itself, the next is below the future boundary.
+    let (link_batch, _) = pending_note_action(
+        fixture,
+        ctx,
+        &local.resource.id,
+        &local.model,
+        96,
+        "link_many",
+        json!({"links":[
+            {"from":other, "to":other, "relation":"related"},
+            {"from":other, "to":loose, "relation":"related"},
+        ]}),
+    )
+    .await;
+    let batch_preview = fixture
+        .registry
+        .preview_proposed_diff(owner.clone(), link_batch.clone())
+        .await
+        .unwrap();
+    let links = &batch_preview.change.as_ref().unwrap()["links"];
+    assert_eq!(links[0]["ok"], false);
+    assert_eq!(links[1]["ok"], true);
+
+    // Lose the first acknowledgement of a batch. Later steps depend on the
+    // future boundary through their destination or an explicit link target.
     let (batch, _) = pending_note_action_in(
         fixture,
         (ctx, Some(&tree.team)),
@@ -402,8 +524,11 @@ async fn stale_assignments(
         72,
         "create_notes",
         json!({"project":format!("{slug}/team"), "notes":[
-            {"title":"Committed in Team", "body":"First."},
+            {"title":"Committed in Team", "body":"First.",
+                "links":[{"relation":"related", "to":loose}]},
             {"title":"Pending in Loose", "body":"Second.", "path":"Loose/Shelf/Batch"},
+            {"title":"Pending link in Team", "body":"Third.", "path":"LinkDrafts",
+                "links":[{"relation":"related", "to":loose}]},
         ]}),
     )
     .await;
@@ -415,6 +540,7 @@ async fn stale_assignments(
     let drafts = &preview.change.as_ref().unwrap()["notes"];
     let first = NoteId::parse(drafts[0]["noteId"].as_str().unwrap()).unwrap();
     let second = NoteId::parse(drafts[1]["noteId"].as_str().unwrap()).unwrap();
+    let third = NoteId::parse(drafts[2]["noteId"].as_str().unwrap()).unwrap();
     assert_eq!(
         drafts[1]["destination"]["projectFolder"],
         json!(tree.team.folder_id)
@@ -457,7 +583,25 @@ async fn stale_assignments(
     let live = metadata(loose).await.unwrap().metadata;
     assert_eq!(live.revision(), before.revision());
     assert_eq!(live.current_project().as_ref(), Some(&tree.loose));
+    assert!(
+        fixture
+            .registry
+            .preview_proposed_diff(owner.clone(), link_batch)
+            .await
+            .is_err(),
+        "a changed ready batch item must stop preview"
+    );
     for (confirm, expected, name) in pending {
+        if matches!(name, "link" | "create_note") {
+            assert!(
+                fixture
+                    .registry
+                    .preview_proposed_diff(owner.clone(), confirm.clone())
+                    .await
+                    .is_err(),
+                "a changed ready {name} must stop preview"
+            );
+        }
         let error = fixture
             .registry
             .apply_proposed_diff(owner.clone(), confirm)
@@ -481,7 +625,7 @@ async fn stale_assignments(
         .await
         .unwrap();
     let steps = resumed.result["results"].as_array().unwrap();
-    assert_eq!(steps.len(), 2);
+    assert_eq!(steps.len(), 3);
     assert_eq!(steps[0]["ok"], true);
     assert_eq!(steps[0]["noteId"], json!(first));
     assert_eq!(
@@ -490,14 +634,22 @@ async fn stale_assignments(
     );
     assert_eq!(steps[1]["ok"], false);
     assert_eq!(steps[1]["error"], "resource_not_found");
+    assert_eq!(steps[2]["ok"], false);
+    assert_eq!(steps[2]["error"], "resource_not_found");
     assert!(matches!(
         metadata(&second).await,
+        Err(PortError::Domain(DomainError::ResourceNotFound))
+    ));
+    assert!(matches!(
+        metadata(&third).await,
         Err(PortError::Domain(DomainError::ResourceNotFound))
     ));
     for path in [
         "Other/New",
         "Team/Loose/Shelf/New",
         "Team/Loose/Shelf/Batch",
+        "Team/StableLinkFuture",
+        "Team/LinkDrafts",
     ] {
         assert!(
             store

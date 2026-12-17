@@ -151,12 +151,9 @@ impl NoteReadPort for ReadFixture {
     fn list_child_folders(
         &self,
         ctx: SpaceContext,
-        base: Option<FolderId>,
-        after: Option<FolderId>,
-        at_seq: Option<SpaceSeq>,
-        limit: PageLimit,
+        request: notarium_core::ports::ChildFoldersRequest,
     ) -> PortFuture<'_, ChildFolders> {
-        support::RejectingPorts.list_child_folders(ctx, base, after, at_seq, limit)
+        support::RejectingPorts.list_child_folders(ctx, request)
     }
     fn note_claims_authored_link(
         &self,
@@ -2080,8 +2077,12 @@ fn branch_egress_scope_preserves_exact_skills_for_keepers() {
             SpaceSeq::new(10).unwrap(),
         ),
     )]);
+    let services = plan_notes
+        .iter()
+        .map(|note| (note.bucket_key(), false))
+        .collect();
     scope
-        .collapse_oversized_buckets_with_watermarks_and_options(&watermarks, true)
+        .collapse_oversized_buckets_with_watermarks_and_options(&watermarks, &services, true)
         .unwrap();
     assert!(
         !scope

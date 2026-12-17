@@ -13,7 +13,10 @@ use notarium_core::{
     error::{PortError, ValidationReason},
     ids::{ContentDigest, EpisodeId, SpaceId},
     model::{Lifecycle, LifecycleMask},
-    ports::{FolderSnapshot, GetNote, NoteQuery, PageLimit, SpaceContext},
+    ports::{
+        ChildFolderContent, ChildFoldersRequest, FolderSnapshot, GetNote, NoteQuery, PageLimit,
+        SpaceContext,
+    },
     query::{ReadRequest, SortSpec},
     receipt::CausalBasis,
 };
@@ -242,8 +245,8 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
             }
         }
         let folder = match directory(call, &target, &scope, &cleaned_path).await? {
-            Some(folder) => folder,
-            None => {
+            Some(folder) if target.project.is_none() || folder.project.is_some() => folder,
+            _ => {
                 if has_previous {
                     return Err(invalid(ValidationReason::CursorStale));
                 }
@@ -470,37 +473,42 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
 
         let mut folders = Vec::new();
         let mut next_folders = None;
-        let mut folders_cut = None;
         if previous
             .as_ref()
             .is_none_or(|cursor| cursor.folders.is_some())
         {
-            let (after, at_seq) = match previous {
-                Some(cursor) => (cursor.folders, cursor.folders_cut),
-                None => (None, None),
+            let after = previous.and_then(|cursor| cursor.folders);
+            let request = match &after {
+                Some(cursor) => ChildFoldersRequest::Continue {
+                    cursor: cursor.clone(),
+                    limit,
+                },
+                None => ChildFoldersRequest::Open {
+                    folder: Some(folder.reference.folder_id.clone()),
+                    content: if target.project.is_some() {
+                        ChildFolderContent::Project
+                    } else {
+                        ChildFolderContent::All
+                    },
+                    limit,
+                },
             };
             let refreshed_scope = call.refresh_space(&scope)?;
             let page = call
                 .registry
                 .engine
-                .list_child_folders(
-                    refreshed_scope,
-                    Some(folder.reference.folder_id.clone()),
-                    after.clone(),
-                    at_seq,
-                    limit,
-                )
+                .list_child_folders(refreshed_scope, request)
                 .await?;
             if page.items.len() > usize::from(limit.get())
-                || page
-                    .next
-                    .as_ref()
-                    .is_some_and(|next| after.as_ref().is_some_and(|after| next <= after))
+                || page.next.as_ref().is_some_and(|next| {
+                    after
+                        .as_ref()
+                        .is_some_and(|after| next.after <= after.after)
+                })
             {
                 return Err(invalid(ValidationReason::InvalidState));
             }
             next_folders = page.next;
-            folders_cut = next_folders.as_ref().map(|_| page.cut_seq);
             for child in &page.items {
                 if child.history != folder.history
                     || child.parent.as_ref() != Some(&folder.reference.folder_id)
@@ -518,14 +526,17 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
                     .engine
                     .list_child_folders(
                         refreshed_scope,
-                        Some(folder.reference.folder_id.clone()),
-                        Some(peek_after.clone()),
-                        folders_cut,
-                        peek_limit,
+                        ChildFoldersRequest::Continue {
+                            cursor: peek_after.clone(),
+                            limit: peek_limit,
+                        },
                     )
                     .await?;
                 if peek.items.len() > MAX_OVERFLOW_PEEK_FOLDERS
-                    || peek.next.as_ref().is_some_and(|next| next <= &peek_after)
+                    || peek
+                        .next
+                        .as_ref()
+                        .is_some_and(|next| next.after <= peek_after.after)
                 {
                     return Err(invalid(ValidationReason::InvalidState));
                 }
@@ -534,7 +545,7 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
                 for child in &peek.items {
                     if child.history != folder.history
                         || child.parent.as_ref() != Some(&folder.reference.folder_id)
-                        || child.reference.folder_id <= prev_cursor
+                        || child.reference.folder_id <= prev_cursor.after
                     {
                         return Err(invalid(ValidationReason::InvalidState));
                     }
@@ -544,7 +555,7 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
                             break;
                         }
                         Err(error) if corpus::hidden(&error) => {
-                            prev_cursor = child.reference.folder_id.clone();
+                            prev_cursor.after = child.reference.folder_id.clone();
                         }
                         Err(error) => return Err(error),
                     }
@@ -553,9 +564,6 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
                     return Err(invalid(ValidationReason::BudgetExceeded));
                 }
                 next_folders = admitted_after;
-                if next_folders.is_none() {
-                    folders_cut = None;
-                }
             }
         }
         let mut output = json!({ "items": items, "folders": folders });
@@ -582,7 +590,6 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
                     fingerprint,
                     notes: next_notes,
                     folders: next_folders,
-                    folders_cut,
                     total,
                 },
             )?;
@@ -830,6 +837,9 @@ async fn folder_page(
             let Some(create_path) = corpus::strip_folder_prefix(&folder.path, base_path) else {
                 return Ok(Some(page));
             };
+            if create_path.len() > super::super::schema::MAX_PATH_BYTES {
+                return Ok(Some(page));
+            }
             call.mark_disclosed_write_capability();
             page["createWith"] =
                 json!({ "project": handle, "path": create_path, "folderPage": true });

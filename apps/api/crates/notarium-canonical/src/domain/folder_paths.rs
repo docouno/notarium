@@ -10,8 +10,9 @@ use notarium_core::{
     ids::{ContentDigest, FolderId, NoteId, RevisionId, SpaceSeq},
     model::{FolderRef, Lifecycle, PathTarget},
     ports::{
-        ChildFolders, CommandSeqRange, ConfirmedChatStep, ConfirmedMoveSource, EnsureFolderPath,
-        FolderSnapshot, GetNote, Mutation, PageLimit, ProjectBootstrapSnapshot, SpaceContext,
+        ChildFolderContent, ChildFolders, ChildFoldersCursor, ChildFoldersRequest, CommandSeqRange,
+        ConfirmedChatStep, ConfirmedMoveSource, EnsureFolderPath, FolderSnapshot, GetNote,
+        Mutation, PageLimit, ProjectBootstrapSnapshot, SpaceContext,
     },
     receipt::{CausalBasis, MutationReceiptToken},
     value::Timestamp,
@@ -194,10 +195,7 @@ pub(super) async fn resolve(
 pub(super) async fn list_children(
     store: &CanonicalStore,
     ctx: SpaceContext,
-    base: Option<FolderId>,
-    after: Option<FolderId>,
-    at_seq: Option<SpaceSeq>,
-    limit: PageLimit,
+    request: ChildFoldersRequest,
 ) -> Result<ChildFolders, PortError> {
     let scope = ctx.scope().clone();
     let auth = ctx.auth().clone();
@@ -207,20 +205,46 @@ pub(super) async fn list_children(
                 let space = load_space_record(tx, &scope.space_id).await?;
                 space.scope.check(&scope)?;
                 let mut boundary = auth.check_space_boundary(&space.space)?;
-                let result = children_tx(
-                    tx,
-                    &space,
-                    &auth,
-                    &mut FolderAncestryCache::default(),
-                    ChildWindow {
-                        base: base.as_ref().unwrap_or(&space.root_folder_id),
-                        after: after.as_ref(),
-                        at_seq,
-                        limit,
-                        project_index: false,
-                    },
-                    &mut boundary,
-                )
+                let result = async {
+                    let (base, content, after, at_seq, limit) = match request {
+                        ChildFoldersRequest::Open {
+                            folder,
+                            content,
+                            limit,
+                        } => (
+                            folder.unwrap_or_else(|| space.root_folder_id.clone()),
+                            content,
+                            None,
+                            None,
+                            limit,
+                        ),
+                        ChildFoldersRequest::Continue { cursor, limit } => {
+                            space.scope.check(&cursor.scope)?;
+                            (
+                                cursor.folder,
+                                cursor.content,
+                                Some(cursor.after),
+                                Some(cursor.cut_seq),
+                                limit,
+                            )
+                        }
+                    };
+                    children_tx(
+                        tx,
+                        &space,
+                        &auth,
+                        &mut FolderAncestryCache::default(),
+                        ChildWindow {
+                            base: &base,
+                            after: after.as_ref(),
+                            at_seq,
+                            limit,
+                            content,
+                        },
+                        &mut boundary,
+                    )
+                    .await
+                }
                 .await;
                 Ok((result, boundary))
             })
@@ -266,7 +290,7 @@ impl CanonicalStore {
                                 after: None,
                                 at_seq: None,
                                 limit: children_limit,
-                                project_index: true,
+                                content: ChildFolderContent::Project,
                             },
                             &mut boundary,
                         )
@@ -373,7 +397,7 @@ struct ChildWindow<'a> {
     after: Option<&'a FolderId>,
     at_seq: Option<SpaceSeq>,
     limit: PageLimit,
-    project_index: bool,
+    content: ChildFolderContent,
 }
 
 async fn children_tx(
@@ -389,13 +413,16 @@ async fn children_tx(
         after,
         at_seq,
         limit,
-        project_index,
+        content,
     } = window;
     let scope = &space.scope;
     let ancestry = folders
         .load_ancestry_tx(tx, &space.space.id, base, true)
         .await?;
     boundary.merge(auth.check_folder_read(&space.space, ancestry.project.as_ref())?);
+    if content == ChildFolderContent::Project && ancestry.space_service {
+        return Err(DomainError::ResourceNotFound.into());
+    }
     let cut_seq = at_seq.unwrap_or(space.last_seq);
     if cut_seq > space.last_seq {
         return Err(DomainError::validation(ValidationReason::CursorStale).into());
@@ -430,7 +457,7 @@ async fn children_tx(
     // assignment one edge below an admitted parent. Filter before lookahead.
     let include_projects = auth.can_access_space_wide(&scope.space_id);
     let include_space_abilities =
-        base != &space.root_folder_id || (include_projects && !project_index);
+        base != &space.root_folder_id || (include_projects && content == ChildFolderContent::All);
     let sql_sqlite = "SELECT folder_id, parent_folder_id, is_root, slug, slug_fold, display_name,
             is_project, project_slug, project_slug_fold, project_archived, root_project_display_name,
             description, cover_note_id, write_lock_json, lifecycle_state, head_rev_id, updated_seq
@@ -498,7 +525,13 @@ async fn children_tx(
         items.push(child);
     }
     let next = if has_more {
-        items.last().map(|last| last.reference.folder_id.clone())
+        items.last().map(|last| ChildFoldersCursor {
+            scope: scope.clone(),
+            folder: base.clone(),
+            content,
+            after: last.reference.folder_id.clone(),
+            cut_seq,
+        })
     } else {
         None
     };
@@ -1309,6 +1342,11 @@ async fn confirmed_prefix_tx(
         .load_ancestry_tx(tx, &space.space.id, id, true)
         .await?;
     auth.can_view_folder(&space.space, ancestry.project.as_ref())?;
+    // Create links use the owner's full read authority, but placement remains
+    // limited to the project selected when the draft was prepared.
+    if step.witness().effect_kind().is_create() && ancestry.project != approved.anchor_project {
+        return Err(DomainError::ResourceNotFound.into());
+    }
     let visible = auth.visible_ancestor_count(&space.space.id, &ancestry.ancestors)?;
     let path =
         auth.visible_folder_path(&space.space.id, &ancestry.ancestors, &ancestry.folder_path)?;

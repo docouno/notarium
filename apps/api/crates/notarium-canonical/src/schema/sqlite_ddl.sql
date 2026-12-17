@@ -328,6 +328,7 @@ CREATE TABLE IF NOT EXISTS revision_purge_fences (
     successor_note_id TEXT,
     created_at_sec INTEGER NOT NULL,
     created_at_nsec INTEGER NOT NULL CHECK (created_at_nsec >= 0 AND created_at_nsec < 1000000000),
+    was_project_memory INTEGER NOT NULL CHECK (was_project_memory IN (0, 1)),
     PRIMARY KEY (space_id, note_id),
     FOREIGN KEY (space_id) REFERENCES spaces (space_id)
 );

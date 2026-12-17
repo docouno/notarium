@@ -1161,7 +1161,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(read(), vec![("agent-memory".into(), 1)]);
-        db.execute("INSERT INTO revision_purge_fences VALUES('space',zeroblob(16),'f1',2,'active',NULL,0,0)", []).unwrap();
+        db.execute("INSERT INTO revision_purge_fences VALUES('space',zeroblob(16),'f1',2,'active',NULL,0,0,0)", []).unwrap();
         assert!(read().is_empty());
     }
 

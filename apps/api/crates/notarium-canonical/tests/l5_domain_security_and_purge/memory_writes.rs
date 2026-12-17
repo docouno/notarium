@@ -420,6 +420,18 @@ async fn check_root_slots(
                 .append_memory(root_ctx.clone(), append(&root_ctx, &slot))
                 .await,
         );
+        let purge = command(
+            ctx,
+            DeleteNote {
+                note: slot.note.note_id,
+                disposition: DeleteDisposition::Purge,
+            },
+        );
+        let removed = store.delete_note(ctx.clone(), purge.clone()).await.unwrap();
+        assert_hidden(store.delete_note(root_ctx.clone(), purge.clone()).await);
+        let retry = store.delete_note(ctx.clone(), purge).await.unwrap();
+        assert!(retry.replayed);
+        assert_eq!(removed.receipt, retry.receipt);
     }
 
     if !personal {
@@ -504,19 +516,20 @@ async fn check_root_slots(
         );
         Box::pin(check_moving_boundary(store, ctx, &root_ctx, &add)).await;
     }
-    store
-        .delete_note(
-            ctx.clone(),
-            command(
-                ctx,
-                DeleteNote {
-                    note: project_note.clone(),
-                    disposition: DeleteDisposition::Purge,
-                },
-            ),
-        )
+    let purge = command(
+        &root_ctx,
+        DeleteNote {
+            note: project_note.clone(),
+            disposition: DeleteDisposition::Purge,
+        },
+    );
+    let removed = store
+        .delete_note(root_ctx.clone(), purge.clone())
         .await
         .unwrap();
+    let repeated = store.delete_note(root_ctx.clone(), purge).await.unwrap();
+    assert!(repeated.replayed);
+    assert_eq!(removed.receipt, repeated.receipt);
     assert_hidden(
         store
             .inspect_memory_target(account(ctx), project, category.into())
@@ -778,7 +791,7 @@ async fn check_move_history(
         .get_note(team_ctx.clone(), head.clone())
         .await
         .unwrap();
-    store
+    let movement = store
         .move_folder(
             ctx.clone(),
             command(
@@ -792,6 +805,25 @@ async fn check_move_history(
         .await
         .unwrap();
 
+    let seeded = |reader: SpaceContext| {
+        let request = ChangeRead::Seed {
+            scope: ctx.scope().clone(),
+            cutoff: Some(movement.receipt.seq()),
+            limit: PageLimit::new(200).unwrap(),
+        };
+        let id = note.clone();
+        async move {
+            let ChangeReadResult::Seed(seed) = store.read_changes(reader, request).await.unwrap()
+            else {
+                panic!("expected seed")
+            };
+            seed.notes
+                .into_iter()
+                .find(|row| row.document.reference().note_id == id)
+                .map(|row| row.document.revision().clone())
+        }
+    };
+    assert_eq!(seeded(nested_ctx.clone()).await, head.revision);
     let read = store
         .get_note(nested_ctx.clone(), head.clone())
         .await
@@ -820,7 +852,7 @@ async fn check_move_history(
         .await
         .unwrap();
     assert!(batch[0].is_some() && batch[1].is_none());
-    assert_hidden(store.get_note(team_ctx.clone(), head).await);
+    assert_hidden(store.get_note(team_ctx.clone(), head.clone()).await);
     assert_hidden(store.get_note(nested_ctx.clone(), old.clone()).await);
     assert_hidden(
         store
@@ -846,6 +878,10 @@ async fn check_move_history(
         .rollback_agent_run_by_id(ctx.clone(), command(ctx, run))
         .await
         .unwrap();
+    // The pinned cut is unchanged, but this revision now belongs to history.
+    assert_eq!(seeded(ctx.clone()).await, head.revision);
+    assert_eq!(seeded(nested_ctx.clone()).await, None);
+    assert_hidden(store.get_note(nested_ctx.clone(), head).await);
     let old_meta = store.get_note_metadata(ctx.clone(), old).await.unwrap();
     assert_eq!(old_meta.provenance.unwrap().project.as_ref(), Some(&team));
 
@@ -942,7 +978,7 @@ async fn memory_slots_and_moving_boundaries_sqlite() {
         .fetch_one(&mut root.open_raw_sqlite().await)
         .await
         .unwrap();
-    assert_eq!(count, 2);
+    assert_eq!(count, 3);
 }
 
 #[tokio::test]
@@ -966,6 +1002,6 @@ async fn memory_slots_and_moving_boundaries_postgres() {
         .fetch_one(&mut pg)
         .await
         .unwrap();
-    assert_eq!(count, 2);
+    assert_eq!(count, 3);
     fixtures.drop_pg_schema(&schema).await;
 }

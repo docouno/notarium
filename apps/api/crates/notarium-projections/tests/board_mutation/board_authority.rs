@@ -28,6 +28,7 @@ use super::{CanonicalStore, ProjectorRuntime, budget, mutation, open_space, rand
 mod project_reads;
 
 pub(super) async fn exercise(store: &CanonicalStore, runtime: &ProjectorRuntime) {
+    board_move_envelope_validates_before_receipts(store, runtime).await;
     implicit_root_source(store, runtime).await;
     for recursive in [false, true] {
         stale_board_aggregate(store, runtime, recursive).await;
@@ -51,6 +52,141 @@ pub(super) async fn exercise(store: &CanonicalStore, runtime: &ProjectorRuntime)
     Box::pin(keeper_readonly_abilities_isolation_on_changes_events_and_graph(store, runtime)).await;
     Box::pin(hard_purge_of_current_schema_clears_without_resurrecting_superseded(store, runtime))
         .await;
+}
+
+async fn board_move_envelope_validates_before_receipts(
+    store: &CanonicalStore,
+    runtime: &ProjectorRuntime,
+) {
+    use notarium_core::{
+        ids::{LineageEpoch, PrincipalId},
+        ports::{AbilityScope, Preconditions},
+    };
+
+    let (scope, owner) = open_space(store).await;
+    let project = folder(store, &owner, None, "envelope-project", true)
+        .await
+        .unwrap();
+    let (view, carrier) = create_view(
+        store,
+        &owner,
+        &project,
+        "envelope-board",
+        "board",
+        "{scope: project}",
+        "group_by: status\nfilter: {exists: status}\n",
+    )
+    .await;
+    let card = create_note(
+        store,
+        &owner,
+        Some(project),
+        "envelope-card",
+        "---\nstatus: todo\n---\n".into(),
+    )
+    .await;
+    sync(store, runtime, &scope).await;
+    let mut request = mutation(
+        &owner,
+        MoveBoardCard {
+            view,
+            note: card.note,
+            group: group("done"),
+            before: None,
+            after: None,
+            fields: BTreeMap::from([("status".into(), Some(YamlValue::String("done".into())))]),
+            expected_note: card.revision.clone(),
+            expected_view: carrier.revision.clone(),
+            expected_rank: RankExpectation::Absent,
+        },
+    );
+    request.preconditions = Preconditions {
+        revision: Some(card.revision),
+        lease: Some(LeaseEpoch::ZERO),
+        lineage: Some(LineageEpoch::ZERO),
+        ..Default::default()
+    };
+    let unsupported = [
+        Preconditions {
+            ability_scope: Some(AbilityScope::Space(scope.space_id.clone())),
+            ..request.preconditions.clone()
+        },
+        Preconditions {
+            schema_revision: Some(None),
+            ..request.preconditions.clone()
+        },
+        Preconditions {
+            schema_revision: Some(Some(carrier.revision)),
+            ..request.preconditions.clone()
+        },
+    ];
+    let before = store.read_space(&scope.space_id).await.unwrap().last_seq;
+    for preconditions in &unsupported {
+        let mut invalid = request.clone();
+        invalid.preconditions = preconditions.clone();
+        let mut wrong_identity = invalid.clone();
+        wrong_identity.identity.actor = PrincipalId::from_bytes(random_bytes());
+        assert!(matches!(
+            store.move_board_card(owner.clone(), wrong_identity).await,
+            Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+                if diagnostic.reason == ValidationReason::InvalidAuthority
+        ));
+        for resources_exist in [true, false] {
+            if !resources_exist {
+                invalid.input.note = NoteId::from_bytes(random_bytes());
+                invalid.input.view.note = NoteId::from_bytes(random_bytes());
+            }
+            for _ in 0..2 {
+                let error = store
+                    .move_board_card(owner.clone(), invalid.clone())
+                    .await
+                    .unwrap_err();
+                assert!(
+                    matches!(&error, PortError::Domain(DomainError::ValidationFailed { diagnostic })
+                        if diagnostic.reason == ValidationReason::InvalidState),
+                    "unsupported board envelope must fail before resource lookup: {error:?}"
+                );
+            }
+        }
+    }
+    assert_eq!(
+        store.read_space(&scope.space_id).await.unwrap().last_seq,
+        before
+    );
+
+    // The rejected attempts must leave the key available for a valid board move.
+    let committed = store
+        .move_board_card(owner.clone(), request.clone())
+        .await
+        .unwrap();
+    assert!(!committed.replayed);
+    let replayed = store
+        .move_board_card(owner.clone(), request.clone())
+        .await
+        .unwrap();
+    assert!(replayed.replayed);
+    assert_eq!(replayed.receipt, committed.receipt);
+    assert_eq!(
+        replayed.value.revision.revision,
+        committed.value.revision.revision
+    );
+    for preconditions in unsupported {
+        let mut invalid = request.clone();
+        invalid.preconditions = preconditions;
+        let error = store
+            .move_board_card(owner.clone(), invalid)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, PortError::Domain(DomainError::ValidationFailed { diagnostic })
+                if diagnostic.reason == ValidationReason::InvalidState),
+            "unsupported board envelope must fail before receipt lookup: {error:?}"
+        );
+    }
+    assert_eq!(
+        store.read_space(&scope.space_id).await.unwrap().last_seq,
+        committed.receipt.seq()
+    );
 }
 
 async fn ack_retry_delivers_the_published_change(

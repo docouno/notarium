@@ -17,7 +17,7 @@ use notarium_core::{
 use notarium_syntax::{
     ability::{
         FolderName, is_reserved_folder, project_abilities_folder_slug, project_slug_key,
-        validate_root_project_display_name,
+        validate_project_display_name, validate_root_project_display_name,
     },
     unicode::lookup_key,
 };
@@ -302,6 +302,9 @@ async fn apply_change(
             if let Some(name) = &m.display_name {
                 validate_root_project_display_name(name)?;
             }
+            if !after.is_root {
+                validate_project_display_name(&after.display_name)?;
+            }
             after.project_slug_fold = Some(project_slug_key(&m.project_slug)?);
             check_mark_ability_directory(tx, live, &after).await?;
             after.is_project = true;
@@ -370,9 +373,7 @@ fn rename_project(row: &mut FolderHeadRow, request: RenameProject) -> Result<(),
         if let Some(name) = request.display_name {
             row.display_name = name;
         }
-        if row.display_name.trim().is_empty() || row.display_name.chars().any(char::is_control) {
-            return Err(DomainError::validation(ValidationReason::InvalidPathComponent).into());
-        }
+        validate_project_display_name(&row.display_name)?;
     }
     Ok(())
 }
