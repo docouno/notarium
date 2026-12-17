@@ -613,6 +613,14 @@ impl Journal {
         (false, 0)
     }
 
+    pub fn retiring_intents_for_key(&self, path: &Path) -> impl Iterator<Item = &Intent> {
+        self.retiring_keys
+            .get(&watcher_key(path))
+            .into_iter()
+            .flatten()
+            .map(|id| &self.intents[id])
+    }
+
     pub fn blocks_input(&self, path: &Path) -> bool {
         self.intents_for_key(path).next().is_some()
             || self.retiring_keys.contains_key(&watcher_key(path))

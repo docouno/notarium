@@ -421,7 +421,7 @@ impl Worker<'_> {
                 || self.deferred_disk.contains_key(id)
                 || self.handoffs.conversion_sources.contains_key(id)
                 || self.handoffs.purge_paths.contains(key)
-                || self.journal.intents_for_key(path).next().is_some()
+                || self.journal.blocks_input(path)
                 || self.journal.conflicts_for_key(path).next().is_some()
             {
                 return Ok(());
@@ -552,6 +552,13 @@ impl Worker<'_> {
                     Action::Publish(action) => action.desired.note != *note,
                     Action::Withdraw { .. } => true,
                 })
+            || self.journal.retiring_intents_for_key(target).any(|intent| {
+                intent.target != target
+                    || !matches!(
+                        &intent.action,
+                        Action::Publish(action) if action.desired.note == *note
+                    )
+            })
     }
 
     // A room may be opening locally while its SQL lease is still absent.
@@ -739,6 +746,7 @@ impl Worker<'_> {
         if self
             .journal
             .intents_for_key(&target)
+            .chain(self.journal.retiring_intents_for_key(&target))
             .any(|intent| intent.target != target)
         {
             self.conflict(&target, ConflictReason::UnresolvedPublication, None)?;
@@ -1169,10 +1177,24 @@ impl Worker<'_> {
         self.finish_intent(intent)
     }
 
-    fn finish_intent(&mut self, intent: &Intent) -> Result<(), VaultError> {
+    pub(super) fn finish_intent(&mut self, intent: &Intent) -> Result<(), VaultError> {
         self.journal.finish_intent(intent)?;
         if self.journal.intents_at(&intent.target).next().is_none() {
             self.clear_conflict(&intent.target)?;
+        }
+        if !self.journal.blocks_input(&intent.target)
+            && let Ok(portable) = vault_path(&intent.target)
+        {
+            let notes = self.release_waiters(&portable.key);
+            self.deferred.extend(notes);
+        }
+        if let Action::Publish(action) = &intent.action
+            && let Some((retire_path, _)) = &action.retire
+            && !self.journal.blocks_input(retire_path)
+            && let Ok(portable) = vault_path(retire_path)
+        {
+            let notes = self.release_waiters(&portable.key);
+            self.deferred.extend(notes);
         }
         Ok(())
     }
@@ -1615,7 +1637,7 @@ impl Worker<'_> {
         Ok(converted)
     }
 
-    async fn displaced_owners(
+    pub(super) async fn displaced_owners(
         &self,
         stamp: &FileStamp,
     ) -> Result<Option<BTreeSet<NoteId>>, VaultError> {

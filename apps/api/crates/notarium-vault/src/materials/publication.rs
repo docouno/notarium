@@ -514,9 +514,8 @@ impl ReservedMaterials {
                 if self
                     .records
                     .get(target)
-                    .is_some_and(|record| record.current.is_some() && record.pending.is_none())
+                    .is_some_and(|record| record.current.is_some())
                 {
-                    self.path_error_targets.remove(target);
                     self.observe_record(vault, target)?;
                 }
             }
@@ -556,16 +555,19 @@ impl ReservedMaterials {
             let retiring_alias = match vault.matches_retiring_alias(&path, mode) {
                 Ok(alias) => alias,
                 Err(error) => {
+                    self.refresh_stale_path_errors(vault, &stale, None)?;
                     return self
                         .flag_path_error(&Target::Ability(note.clone(), path), error.into());
                 }
             };
+            let mut retired_alias = None;
             if retiring_alias {
                 // Both spellings refer to the same bound object on this
                 // volume. Its old record owns the withdrawal and recovery.
                 let PublishMode::Retiring(old_path, _) = mode else {
                     unreachable!()
                 };
+                retired_alias = Some(old_path.to_owned());
                 self.update(
                     vault,
                     Target::Ability(note.clone(), old_path.to_owned()),
@@ -588,11 +590,34 @@ impl ReservedMaterials {
                 .get(&target)
                 .is_none_or(|record| record.conflict.is_some() || record.pending.is_some())
             {
+                self.refresh_stale_path_errors(vault, &stale, retired_alias.as_deref())?;
                 return Ok(());
             }
         }
         for target in stale {
             self.update(vault, target, None)?;
+        }
+        Ok(())
+    }
+
+    fn refresh_stale_path_errors(
+        &mut self,
+        vault: &VaultDir,
+        stale: &[Target],
+        skip: Option<&Path>,
+    ) -> Result<(), MaterialError> {
+        for target in stale {
+            if skip.is_some_and(|path| target.path() == path) {
+                continue;
+            }
+            if self
+                .records
+                .get(target)
+                .is_some_and(|record| record.current.is_some() && record.pending.is_none())
+                && self.path_error_targets.remove(target)
+            {
+                self.observe_record(vault, target)?;
+            }
         }
         Ok(())
     }
@@ -945,6 +970,7 @@ impl ReservedMaterials {
                 if vault.entry_kind(&slot)?.is_some() {
                     self.archive_slot(vault, slot, ReservedConflictKind::IncompleteStage, None)?;
                 }
+                self.path_error_targets.remove(&record.target);
                 record.pending = None;
             }
             Some(Pending::Ready { slot, next }) => {
@@ -1002,6 +1028,7 @@ impl ReservedMaterials {
                         preserved,
                     )?;
                 }
+                self.path_error_targets.remove(&record.target);
                 record.pending = None;
             }
         }
@@ -1044,6 +1071,7 @@ impl ReservedMaterials {
         if before && mode.is_none() {
             // Startup may settle an applied swap. An unpublished stage has
             // no current authorization; the caller will re-read the tip.
+            self.path_error_targets.remove(&record.target);
             record.pending = next.map(|value| Pending::Cleanup {
                 slot: slot.to_path_buf(),
                 displaced: value.stamp,
@@ -2104,6 +2132,7 @@ mod tests {
         assert!(vault.read(path, 100).unwrap().is_none());
     }
 
+    #[cfg(unix)]
     #[test]
     fn first_update_after_interrupted_replacement_publishes_the_new_revision() {
         let (_directory, roots, binding) = fixture();
@@ -2514,6 +2543,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn withdrawing_unpublished_ability_clears_publication_uncertain_and_keeps_slot() {
         let (_directory, roots, binding) = fixture();
@@ -2565,6 +2595,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn new_skill_revision_can_publish_after_a_manual_edit_moves_away() {
         let (_directory, roots, binding) = fixture();
@@ -2602,6 +2633,7 @@ mod tests {
         assert!(state.conflicts().next().is_none());
     }
 
+    #[cfg(unix)]
     #[test]
     fn offline_skill_revision_uses_the_vacated_path_on_first_sync() {
         let (_directory, roots, binding) = fixture();
@@ -2629,6 +2661,7 @@ mod tests {
         assert_eq!(fs::read(saved).unwrap(), b"manual");
     }
 
+    #[cfg(unix)]
     #[test]
     fn blocked_skill_rename_still_checks_the_old_publication_for_drift() {
         let (_directory, roots, binding) = fixture();
@@ -2656,6 +2689,7 @@ mod tests {
         assert_eq!(fs::read(file).unwrap(), b"manual");
     }
 
+    #[cfg(unix)]
     #[test]
     fn blocked_skill_rename_releases_its_unpublished_old_path() {
         let (_directory, roots, binding) = fixture();
@@ -2683,6 +2717,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn schema_path_stays_indexed_with_existing_skills_and_case_varied_dir() {
         let (_directory, roots, binding) = fixture();
@@ -3667,7 +3702,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn polling_a_read_only_parent_directory_causes_no_journal_churn_and_recovers_on_chmod() {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        use std::os::unix::fs::MetadataExt;
 
         if rustix::process::geteuid().as_raw() == 0 {
             return;
@@ -3730,7 +3765,7 @@ mod tests {
                 (None, None),
             ];
             for (desired, expected_bytes) in phases {
-                fs::set_permissions(&parent_abs, fs::Permissions::from_mode(0o555)).unwrap();
+                let guard = ModeGuard::new(&parent_abs, 0o555);
                 state
                     .update(vault, target.clone(), desired.clone())
                     .unwrap();
@@ -3755,7 +3790,7 @@ mod tests {
                     assert!(!has_stage());
                 }
 
-                fs::set_permissions(&parent_abs, fs::Permissions::from_mode(0o700)).unwrap();
+                drop(guard);
                 assert_eq!(
                     state.observe_reserved(vault, &path).unwrap(),
                     expected_retry
@@ -4260,11 +4295,29 @@ mod tests {
         assert!(state.record(&target).conflict.is_none());
     }
 
+    #[cfg(unix)]
+    struct ModeGuard(PathBuf);
+
+    #[cfg(unix)]
+    impl ModeGuard {
+        fn new(path: &Path, mode: u32) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+            Self(path.to_path_buf())
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for ModeGuard {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
+        }
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn chmod_0000_on_old_skill_clears_after_chmod_0700_while_new_path_is_blocked() {
-        use std::os::unix::fs::PermissionsExt;
-
         if rustix::process::geteuid().as_raw() == 0 {
             return;
         }
@@ -4289,19 +4342,16 @@ mod tests {
         fs::write(root.join("beta"), b"blocked").unwrap();
 
         let old_dir = root.join("alpha/.abilities");
-        fs::set_permissions(&old_dir, fs::Permissions::from_mode(0o000)).unwrap();
-        let result =
-            state.update_ability(vault, &note, Some((new_path, rev, b"canonical".to_vec())));
-        if result.is_err() {
-            let _ = fs::set_permissions(&old_dir, fs::Permissions::from_mode(0o700));
-        }
-        result.unwrap();
+        let guard = ModeGuard::new(&old_dir, 0o000);
+        state
+            .update_ability(vault, &note, Some((new_path, rev, b"canonical".to_vec())))
+            .unwrap();
 
         assert!(state.record(&old_target).external_change());
         assert!(!state.path_error_targets.contains(&old_target));
         assert!(state.record(&new_target).external_change());
 
-        fs::set_permissions(&old_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        drop(guard);
         state.observe_reserved(vault, &old_path).unwrap();
         assert!(state.record(&old_target).conflict.is_none());
         assert!(state.record(&new_target).external_change());
@@ -4310,8 +4360,6 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn stale_ability_flagged_path_error_clears_when_new_path_is_blocked() {
-        use std::os::unix::fs::PermissionsExt;
-
         if rustix::process::geteuid().as_raw() == 0 {
             return;
         }
@@ -4332,22 +4380,20 @@ mod tests {
             .unwrap();
         let old_dir = root.join("alpha/.abilities");
         // Flag a path error on old_target BEFORE the rename so it enters path_error_targets.
-        fs::set_permissions(&old_dir, fs::Permissions::from_mode(0o555)).unwrap();
-        let res = state.update_ability(
-            vault,
-            &note,
-            Some((old_path.clone(), rev2.clone(), b"v2".to_vec())),
-        );
-        if res.is_err() {
-            let _ = fs::set_permissions(&old_dir, fs::Permissions::from_mode(0o700));
-        }
-        res.unwrap();
+        let guard = ModeGuard::new(&old_dir, 0o555);
+        state
+            .update_ability(
+                vault,
+                &note,
+                Some((old_path.clone(), rev2.clone(), b"v2".to_vec())),
+            )
+            .unwrap();
         assert!(state.record(&old_target).external_change());
         assert!(state.path_error_targets.contains(&old_target));
 
         // Block beta, restore alpha/.abilities to 0700, and rename to beta/.abilities/audit.md.
         fs::write(root.join("beta"), b"blocked").unwrap();
-        fs::set_permissions(&old_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        drop(guard);
         state
             .update_ability(vault, &note, Some((new_path, rev2, b"v2".to_vec())))
             .unwrap();
@@ -4355,6 +4401,98 @@ mod tests {
         assert!(!state.path_error_targets.contains(&old_target));
         assert!(state.record(&old_target).conflict.is_none());
         assert!(state.record(&new_target).external_change());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn polling_read_only_stale_skill_after_successful_rename_does_not_churn_journal() {
+        use cap_std::fs::MetadataExt;
+
+        if rustix::process::geteuid().as_raw() == 0 {
+            return;
+        }
+        let (_directory, roots, binding) = fixture();
+        let vault = roots.vault().unwrap();
+        let root = vault.path_for_watcher();
+        let mut state = ReservedMaterials::open(roots.private_dir(), &binding).unwrap();
+        let note = NoteId::from_bytes([73; 16]);
+        let old_path = PathBuf::from("alpha/.abilities/audit.md");
+        let new_path = PathBuf::from("beta/.abilities/audit.md");
+        let old_target = Target::Ability(note.clone(), old_path.clone());
+        let new_target = Target::Ability(note.clone(), new_path.clone());
+        let rev1 = RevisionId::from_bytes([73; 16]);
+        let rev2 = RevisionId::from_bytes([74; 16]);
+
+        state
+            .update_ability(vault, &note, Some((old_path.clone(), rev1, b"v1".to_vec())))
+            .unwrap();
+        let old_dir = root.join("alpha/.abilities");
+        let guard = ModeGuard::new(&old_dir, 0o555);
+        state
+            .update_ability(
+                vault,
+                &note,
+                Some((new_path.clone(), rev2.clone(), b"v2".to_vec())),
+            )
+            .unwrap();
+        assert!(state.record(&new_target).conflict.is_none());
+        assert!(state.record(&old_target).external_change());
+        assert!(state.path_error_targets.contains(&old_target));
+        let ino_before = state.state_dir.metadata(old_target.name()).unwrap().ino();
+
+        for _ in 0..3 {
+            let (_, abilities) = state.observe_reserved(vault, &old_path).unwrap();
+            assert!(abilities.contains(&note));
+            state
+                .update_ability(
+                    vault,
+                    &note,
+                    Some((new_path.clone(), rev2.clone(), b"v2".to_vec())),
+                )
+                .unwrap();
+            assert_eq!(
+                state.state_dir.metadata(old_target.name()).unwrap().ino(),
+                ino_before,
+                "polling a read-only stale ability directory must not rewrite the journal"
+            );
+        }
+
+        drop(guard);
+        state
+            .update_ability(vault, &note, Some((new_path, rev2, b"v2".to_vec())))
+            .unwrap();
+        assert!(!state.records.contains_key(&old_target));
+        assert!(!state.path_error_targets.contains(&old_target));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recover_completing_staging_or_cleanup_clears_stale_path_error_targets() {
+        let (_directory, roots, binding) = fixture();
+        let vault = roots.vault().unwrap();
+        let mut state = ReservedMaterials::open(roots.private_dir(), &binding).unwrap();
+        let schema = Target::Schema;
+        let schema_path = schema.path().to_owned();
+        state
+            .update(
+                vault,
+                schema.clone(),
+                Some((Version::Schema(digest(b"first")), b"first".to_vec())),
+            )
+            .unwrap();
+        let slot =
+            VaultDir::operation_slot(&schema_path, &random_digest().unwrap().to_hex()).unwrap();
+        let mut record = state.record(&schema);
+        record.pending = Some(Pending::Staging { slot });
+        record.flag(ReservedConflictKind::ExternalChange);
+        state.save(record).unwrap();
+        state.path_error_targets.insert(schema.clone());
+
+        state.recover(vault).unwrap();
+        assert!(state.record(&schema).pending.is_none());
+        assert!(!state.path_error_targets.contains(&schema));
+        state.observe_reserved(vault, &schema_path).unwrap();
+        assert!(state.record(&schema).conflict.is_none());
     }
 
     #[cfg(unix)]

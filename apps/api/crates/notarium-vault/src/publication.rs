@@ -148,10 +148,16 @@ pub(crate) fn recover_stage_stamp(
     if vault.recovered_capture(&stage)?.is_some() {
         return Ok(None);
     }
-    Ok(vault
-        .read_durable_stage(&stage, MAX_NOTE_BYTES)?
-        .filter(|file| file.stamp.digest == action.desired.disk_digest)
-        .map(|file| file.stamp))
+    if vault.entry_kind(&stage)?.is_none() {
+        return Ok(None);
+    }
+    match vault.read_durable_stage(&stage, MAX_NOTE_BYTES) {
+        Ok(file) => Ok(file
+            .filter(|file| file.stamp.digest == action.desired.disk_digest)
+            .map(|file| file.stamp)),
+        Err(error) if path_error(&error) => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 /// A no-replace preparation without any remaining file can be staged again.
@@ -225,7 +231,7 @@ fn already_published(
     expected: Option<&FileStamp>,
     slot: &Path,
 ) -> io::Result<Option<Placement>> {
-    let Some(current) = vault.read(target, MAX_NOTE_BYTES)? else {
+    let SlotRead::File(current) = read_slot(vault, target)? else {
         return Ok(None);
     };
     if !same_file_content(&current.stamp, staged) {
@@ -464,8 +470,8 @@ mod tests {
                 _ => unreachable!(),
             }
 
-            // capture_if_changed, recover_installation, and is_unapplied must preserve op_slot
-            // instead of returning Err(path_error).
+            // capture_if_changed, recover_installation, is_unapplied, and place must preserve
+            // op_slot instead of returning Err(path_error), including for mode000 slots.
             let captured = capture_if_changed(vault, &op_slot, &staged_stamp).unwrap();
             assert_eq!(captured, Some(op_slot.clone()), "case={case}");
             let recovered =
@@ -476,6 +482,52 @@ mod tests {
                 "case={case}"
             );
             assert!(!is_unapplied(vault, &intent).unwrap(), "case={case}");
+            let placed = place(vault, &mut journal, &mut intent, new_bytes).unwrap();
+            assert!(
+                matches!(placed, Placement::Conflict(Some(ref p)) if p == &op_slot),
+                "case={case}"
+            );
+
+            // An unstamped intent whose slot holds an unreadable/special object must return
+            // Ok(None) from recover_stage_stamp instead of Err(path_error).
+            let mut unstamped = intent.clone();
+            if let Action::Publish(action) = &mut unstamped.action {
+                action.staged = None;
+            }
+            assert!(
+                recover_stage_stamp(vault, &unstamped).unwrap().is_none(),
+                "case={case}"
+            );
+
+            // already_published must return Ok(None) (not Err(path_error)) when target itself
+            // is replaced by a dir/symlink/oversized/mode000 object.
+            let bad_target = PathBuf::from(format!("bad-target-{case}.md"));
+            let abs_bad_target = vault_root.join(&bad_target);
+            match case {
+                "dir" => fs::create_dir(&abs_bad_target).unwrap(),
+                "symlink" => symlink(vault_root.join("outside.txt"), &abs_bad_target).unwrap(),
+                "oversized" => {
+                    let f = fs::File::create(&abs_bad_target).unwrap();
+                    f.set_len((MAX_NOTE_BYTES + 1) as u64).unwrap();
+                }
+                "mode000" => {
+                    fs::write(&abs_bad_target, b"unreadable-target").unwrap();
+                    fs::set_permissions(&abs_bad_target, fs::Permissions::from_mode(0o000))
+                        .unwrap();
+                }
+                _ => unreachable!(),
+            }
+            let already = already_published(
+                vault,
+                &bad_target,
+                &staged_stamp,
+                Some(&old_stamp),
+                &op_slot,
+            );
+            if case == "mode000" {
+                let _ = fs::set_permissions(&abs_bad_target, fs::Permissions::from_mode(0o600));
+            }
+            assert!(already.unwrap().is_none(), "case={case}");
 
             // Removal recovery must also preserve the unreadable captured slot.
             let withdraw = journal

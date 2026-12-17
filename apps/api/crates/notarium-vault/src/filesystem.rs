@@ -711,7 +711,7 @@ impl VaultDir {
         before_namespace_change: impl FnOnce(),
     ) -> io::Result<Publication> {
         let (parent, target_name, stage_name) = self.publication_names(target, slot)?;
-        if !matches_stamp(&parent, stage_name, staged)? {
+        if read_slot_or_post_mutation_stamp(&parent, stage_name, staged)?.is_none() {
             return Ok(Publication::Conflict);
         }
         match expected {
@@ -742,11 +742,13 @@ impl VaultDir {
             }
         }
         sync_dir(&parent)?;
-        let Some(published) = read_post_mutation_stamp(&parent, target_name, staged)? else {
+        let Some(published) = read_slot_or_post_mutation_stamp(&parent, target_name, staged)?
+        else {
             return Ok(Publication::Conflict);
         };
         let displaced = if let Some(expected) = expected {
-            let Some(stamp) = read_post_mutation_stamp(&parent, stage_name, expected)? else {
+            let Some(stamp) = read_slot_or_post_mutation_stamp(&parent, stage_name, expected)?
+            else {
                 return Ok(Publication::Conflict);
             };
             Some(CapturedFile {
@@ -785,7 +787,7 @@ impl VaultDir {
         self.check_git()?;
         platform::rename_no_replace(&parent, target_name, slot_name)?;
         sync_dir(&parent)?;
-        let Some(stamp) = read_post_mutation_stamp(&parent, slot_name, expected)? else {
+        let Some(stamp) = read_slot_or_post_mutation_stamp(&parent, slot_name, expected)? else {
             return Ok(Withdrawal::CapturedConflict);
         };
         Ok(Withdrawal::Captured(CapturedFile {
@@ -1112,14 +1114,15 @@ fn read_matching_stamp(
     read_stamp_matching(parent, name, stamp, false)
 }
 
-fn read_post_mutation_stamp(
+fn read_slot_or_post_mutation_stamp(
     parent: &Dir,
     name: &OsStr,
     stamp: &FileStamp,
 ) -> io::Result<Option<FileStamp>> {
-    // After a rename/exchange + sync_dir succeeded, an unreadable captured
-    // entry (e.g. a raced chmod 0000 file) cannot match the expected stamp
-    // and must be reported as a conflict rather than an error that hides it.
+    // For an operation slot or any post-mutation check after rename/exchange +
+    // sync_dir succeeded, an unreadable entry (e.g. chmod 0000, symlink, dir,
+    // ELOOP, or sharing violation) cannot match the expected stamp and must be
+    // reported as a conflict rather than an error that hides the slot.
     read_stamp_matching(parent, name, stamp, true)
 }
 
@@ -1127,8 +1130,11 @@ fn read_stamp_matching(
     parent: &Dir,
     name: &OsStr,
     stamp: &FileStamp,
-    post_mutation: bool,
+    allow_unreadable_entry: bool,
 ) -> io::Result<Option<FileStamp>> {
+    if allow_unreadable_entry && present(parent.symlink_metadata(name))?.is_none() {
+        return Ok(None);
+    }
     let max =
         usize::try_from(stamp.size).map_err(|_| invalid("file size exceeds platform limit"))?;
     match observe(parent, name, max) {
@@ -1138,7 +1144,7 @@ fn read_stamp_matching(
             if matches!(
                 error.kind(),
                 io::ErrorKind::InvalidInput | io::ErrorKind::AlreadyExists
-            ) || (post_mutation && error.kind() == io::ErrorKind::PermissionDenied) =>
+            ) || (allow_unreadable_entry && path_error(&error)) =>
         {
             Ok(None)
         }

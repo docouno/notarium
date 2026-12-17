@@ -65,26 +65,40 @@ impl Claims {
 }
 
 #[derive(Default)]
-pub(super) struct HandoffIndex(HashMap<Witness, Claims>);
+pub(super) struct HandoffIndex {
+    witnesses: HashMap<Witness, Claims>,
+    has_purge: bool,
+}
 
 impl HandoffIndex {
     pub(super) fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.witnesses.is_empty()
     }
 
     pub(super) fn has_note(&self, note: &NoteId) -> bool {
-        self.0.contains_key(&Witness::Note(note.clone()))
+        self.witnesses.contains_key(&Witness::Note(note.clone()))
+    }
+
+    pub(super) fn has_purge(&self) -> bool {
+        self.has_purge
+    }
+
+    fn get(&self, key: &Witness) -> Option<&Claims> {
+        self.witnesses.get(key)
     }
 }
 
 pub(super) fn index_handoffs(handoffs: &[VaultHandoff]) -> HandoffIndex {
-    let mut index = HashMap::new();
+    let mut witnesses = HashMap::new();
+    let mut has_purge = false;
     for handoff in handoffs {
         let old = &handoff.observation;
+        let purge = handoff.new_note.is_none();
+        has_purge |= purge;
         let claims = Claims {
             first: Some(Arc::new(handoff.clone())),
             ambiguous: false,
-            purge: handoff.new_note.is_none(),
+            purge,
         };
         for key in [
             Witness::Path(old.path.key.clone()),
@@ -92,13 +106,16 @@ pub(super) fn index_handoffs(handoffs: &[VaultHandoff]) -> HandoffIndex {
             Witness::Digest(old.file.digest),
             Witness::Note(handoff.old_note.clone()),
         ] {
-            index
+            witnesses
                 .entry(key)
                 .or_insert_with(Claims::default)
                 .include(&claims);
         }
     }
-    HandoffIndex(index)
+    HandoffIndex {
+        witnesses,
+        has_purge,
+    }
 }
 
 pub(super) struct MoveClaims {
@@ -184,18 +201,22 @@ impl Worker<'_> {
     // only source of former paths for blocked, unbound files.
     pub(super) fn include_prior_conflicts(&self, paths: &mut HashSet<PathBuf>, directory: &Path) {
         for issue in self.journal.conflicts_in_subtree(directory) {
+            let issue_path = Path::new(&issue.path);
+            let portable_unsafe =
+                issue.reason == ConflictReason::UnsafePath && vault_path(issue_path).is_ok();
             if issue.preserved_path.is_none()
-                && matches!(
-                    issue.reason,
-                    ConflictReason::NameCollision
-                        | ConflictReason::InvalidCarrier
-                        | ConflictReason::CanonicalDiverged
-                        | ConflictReason::ClaimedPurgedIdentity
-                        | ConflictReason::ChangedWhilePublishing
-                )
-                && is_note(Path::new(&issue.path))
+                && (portable_unsafe
+                    || matches!(
+                        issue.reason,
+                        ConflictReason::NameCollision
+                            | ConflictReason::InvalidCarrier
+                            | ConflictReason::CanonicalDiverged
+                            | ConflictReason::ClaimedPurgedIdentity
+                            | ConflictReason::ChangedWhilePublishing
+                    ))
+                && is_note(issue_path)
             {
-                paths.insert(PathBuf::from(&issue.path));
+                paths.insert(issue_path.to_owned());
             }
         }
     }
@@ -552,7 +573,17 @@ impl Worker<'_> {
                 break;
             }
         }
-        self.release_move_waiters(released_targets);
+        // Route released arrivals straight into this pass's `paths` instead of
+        // `self.retry_paths` (which `process_dirty` already drained), avoiding a
+        // 4 Hz livelock when a move still encounters PathConflict.
+        for target in released_targets {
+            if let Ok(portable) = vault_path(&target)
+                && let Some(waiting) = self.waiting_for_path.remove(&portable.key)
+            {
+                paths.extend(waiting.arrivals);
+                self.deferred.extend(waiting.publication);
+            }
+        }
     }
 
     pub(super) fn claim_move(
@@ -803,6 +834,7 @@ impl Worker<'_> {
         let mut missing = Vec::new();
         let mut candidates = Vec::new();
         let mut spelling = HashMap::new();
+        let mut unsafe_spellings = HashSet::new();
         let mut collisions = HashSet::new();
         for relative in file_paths {
             self.check_stop()?;
@@ -866,6 +898,15 @@ impl Worker<'_> {
                                 self.remember_pair(old, &relative, false, false)?;
                             }
                         }
+                        if let Some(previous) = spelling.insert(path.key.clone(), relative.clone())
+                        {
+                            self.inventory_incomplete = true;
+                            if !unsafe_spellings.contains(&previous) {
+                                self.conflict(&previous, ConflictReason::NameCollision, None)?;
+                            }
+                            collisions.insert(path.key.clone());
+                        }
+                        unsafe_spellings.insert(relative.clone());
                         self.conflict(&relative, ConflictReason::UnsafePath, None)?;
                         continue;
                     }
@@ -873,12 +914,10 @@ impl Worker<'_> {
             let duplicate = spelling.insert(path.key.clone(), relative.clone());
             if let Some(previous) = &duplicate {
                 self.inventory_incomplete = true;
-                if !self.has_blocking_conflict(previous) {
+                if !unsafe_spellings.contains(previous) {
                     self.conflict(previous, ConflictReason::NameCollision, None)?;
                 }
-                if !self.has_blocking_conflict(&relative) {
-                    self.conflict(&relative, ConflictReason::NameCollision, None)?;
-                }
+                self.conflict(&relative, ConflictReason::NameCollision, None)?;
                 collisions.insert(path.key.clone());
             }
             let (binding, renamed_alias) = match binding {
@@ -891,7 +930,7 @@ impl Worker<'_> {
             }
             let mut claims = Claims::default();
             let mut by_digest = Claims::default();
-            let index = &self.handoffs.index.0;
+            let index = &self.handoffs.index;
             if !index.is_empty() {
                 let stamp = &observed.stamp;
                 for key in [
@@ -991,7 +1030,7 @@ impl Worker<'_> {
             }
             let mut note_handoff_claim = false;
             if let Some(note) = observed_carrier.and_then(|c| c.asserted_id.as_ref()) {
-                if let Some(found) = self.handoffs.index.0.get(&Witness::Note(note.clone())) {
+                if let Some(found) = self.handoffs.index.get(&Witness::Note(note.clone())) {
                     claims.include(found);
                     note_handoff_claim = true;
                 }
@@ -999,10 +1038,36 @@ impl Worker<'_> {
                 claims.include(&by_digest);
             }
             let Some(carrier) = carrier else {
-                if claims.purge || by_digest.purge {
+                let asserted_id = observed_carrier.and_then(|c| c.asserted_id.as_ref());
+                let mut purged_claim = note_handoff_claim
+                    || claims.first.is_some()
+                    || self.journal.has_capture_identity(observed.stamp.identity)
+                    || self.displaced_owners(&observed.stamp).await?.is_none();
+                if !purged_claim && let Some(note) = asserted_id {
+                    purged_claim = self
+                        .store
+                        .vault_is_purge_fenced(&self.config.context, &self.binding, note)
+                        .await?;
+                }
+                if !purged_claim && self.has_prior_bindings {
+                    purged_claim = self
+                        .store
+                        .vault_candidate_is_quarantined(
+                            &self.config.context,
+                            &self.binding,
+                            &path,
+                            &file_stamp(&observed.stamp),
+                            asserted_id,
+                        )
+                        .await?;
+                }
+                if claims.purge
+                    || by_digest.purge
+                    || (quarantined && self.handoffs.index.has_purge())
+                {
                     self.inventory_incomplete = true;
                 }
-                let reason = if note_handoff_claim {
+                let reason = if purged_claim {
                     ConflictReason::ClaimedPurgedIdentity
                 } else {
                     ConflictReason::InvalidCarrier
@@ -1054,6 +1119,11 @@ impl Worker<'_> {
             // clear the conflict only when a new note actually commits.
             let retry_quarantined_import = quarantined && binding.is_none() && source.is_none();
             if self.blocks_ordinary_input(&relative, retry_quarantined_import) {
+                self.waiting_for_path
+                    .entry(path.key)
+                    .or_default()
+                    .arrivals
+                    .insert(relative);
                 continue;
             }
             if let Some(old) = renamed_alias
@@ -1169,13 +1239,6 @@ impl Worker<'_> {
             self.clear_conflict(relative)?;
         }
         Ok(resolved)
-    }
-
-    fn has_blocking_conflict(&self, relative: &Path) -> bool {
-        self.journal
-            .conflicts()
-            .get(relative.to_string_lossy().as_ref())
-            .is_some_and(|issue| is_blocking_conflict(issue.reason))
     }
 
     pub(super) fn blocks_ordinary_input(
@@ -1954,8 +2017,15 @@ impl Worker<'_> {
         }
         if !matches!(self.note_entry(path), Ok(None))
             || !self.release_changed_source(&old.note, path, None)?
-            || self.blocks_ordinary_input(path, false)
         {
+            return Ok(());
+        }
+        if self.blocks_ordinary_input(path, false) {
+            self.waiting_for_path
+                .entry(old.path.key)
+                .or_default()
+                .arrivals
+                .insert(path.to_owned());
             return Ok(());
         }
         let identity = self.command(
@@ -2232,7 +2302,7 @@ fn classify_file(
     }
 }
 
-fn is_blocking_conflict(reason: ConflictReason) -> bool {
+pub(super) fn is_blocking_conflict(reason: ConflictReason) -> bool {
     matches!(
         reason,
         ConflictReason::ClaimedPurgedIdentity

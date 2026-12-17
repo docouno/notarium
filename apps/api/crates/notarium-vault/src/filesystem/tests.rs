@@ -720,6 +720,46 @@ fn publishing_over_a_raced_unreadable_file_reports_conflict_and_preserves_slot()
     );
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn cleaning_an_in_place_chmod_0000_capture_retains_it_in_private_recovery() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if rustix::process::geteuid().as_raw() == 0 {
+        return;
+    }
+    let fixture = Fixture::new();
+    let roots = fixture.open();
+    let vault = roots.vault().unwrap();
+    fixture.write(NOTE, b"original");
+    let expected = vault.read(path(), 32).unwrap().unwrap().stamp;
+    let abs_note = fixture.vault.join(NOTE);
+    let abs_slot = fixture.vault.join(slot());
+    let parked_path = fixture.data.root().join("vault-recovery").join(slot());
+
+    // Edit in place (preserving inode) and chmod 0000 between precheck and rename.
+    let outcome = vault.withdraw_after_check(path(), &slot(), &expected, || {
+        fs::write(&abs_note, b"in-place-secret").unwrap();
+        fs::set_permissions(&abs_note, fs::Permissions::from_mode(0o000)).unwrap();
+    });
+    assert!(matches!(outcome.unwrap(), Withdrawal::CapturedConflict));
+
+    // clean_capture_durable must park the unreadable same-inode capture into
+    // vault-recovery and return Retained { parked: true } instead of Err(PermissionDenied).
+    let cleanup = vault.clean_capture_durable(&slot(), &expected, false, || Ok(()));
+    let _ = fs::set_permissions(&parked_path, fs::Permissions::from_mode(0o600));
+    let _ = fs::set_permissions(&abs_slot, fs::Permissions::from_mode(0o600));
+    let _ = fs::set_permissions(&abs_note, fs::Permissions::from_mode(0o600));
+    assert!(
+        matches!(
+            cleanup.unwrap(),
+            CaptureCleanup::Retained { parked: true, .. }
+        ),
+        "expected parked Retained capture"
+    );
+    assert_eq!(fs::read(&parked_path).unwrap(), b"in-place-secret");
+}
+
 #[cfg(unix)]
 #[test]
 fn cleanup_retains_an_inode_with_an_open_editor_writer() {

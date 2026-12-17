@@ -812,7 +812,7 @@ async fn removing_an_invalid_purge_carrier_releases_the_handoff_and_resumes_tras
     assert!(conflict_at(
         &blocked,
         "purged.md",
-        ConflictReason::InvalidCarrier
+        ConflictReason::ClaimedPurgedIdentity
     ));
     assert_eq!(fs::read(&path).unwrap(), [0xff, 0x80]);
     let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();

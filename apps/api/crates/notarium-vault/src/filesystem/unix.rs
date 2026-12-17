@@ -577,7 +577,14 @@ pub(super) fn clean_slot(
     let mut options = OpenOptions::new();
     options.read(true).nonblock(true).follow(FollowSymlinks::No);
     let mut file = match parent.open_with(name, &options) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(SlotCleanup::Retained),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            return Ok(SlotCleanup::Retained);
+        }
         result => result?,
     };
     let info = file.metadata()?;

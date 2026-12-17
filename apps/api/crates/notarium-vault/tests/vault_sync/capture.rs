@@ -4874,7 +4874,7 @@ async fn clearing_unsafe_path_on_moved_note_intent_unblocks_live_conversion() {
     let note_a = fixture.create("obst-before", 185).await;
     let worker = fixture.start().await;
     let before = Path::new("obst-before.md");
-    let after = Path::new("obst-after.md");
+    let after = Path::new("obst-dir/obst-after.md");
     let before_file = fixture.root.join(before);
     ready(&mut worker.status(), |_| {
         disk_id(&before_file) == Some(note_a.clone())
@@ -4893,16 +4893,19 @@ async fn clearing_unsafe_path_on_moved_note_intent_unblocks_live_conversion() {
         .unwrap()
         .unwrap();
 
-    // Stage an unapplied moved Publish(Note) intent at obst-after.md, then obstruct
-    // obst-after.md with a directory so resolve_moved_note_intents records UnsafePath
-    // while inventory_incomplete stays false.
+    // Stage an unapplied moved Publish(Note) intent at obst-dir/obst-after.md, then replace
+    // parent obst-dir with a regular non-note file so vault.entry_kind fails with path_error
+    // (recording UnsafePath in resolve_moved_note_intents while inventory_incomplete stays false).
     let op_move = ContentDigest::from_bytes([0x94; 32]);
     let slot = VaultDir::operation_slot(after, &op_move.to_hex()).unwrap();
     let staged_body =
         carrier::materialize("# Unapplied moved stage of A\n", DocClass::UserDoc, &note_a).unwrap();
+    fs::create_dir(fixture.root.join("obst-dir")).unwrap();
     let staged = vault.stage(after, &slot, staged_body.as_bytes()).unwrap();
-    let obstructing_dir = fixture.root.join(after);
-    fs::create_dir(&obstructing_dir).unwrap();
+    let obst_dir = fixture.root.join("obst-dir");
+    let obst_saved = fixture.root.join("obst-dir-saved");
+    fs::rename(&obst_dir, &obst_saved).unwrap();
+    fs::write(&obst_dir, b"not a directory").unwrap();
 
     let journal_dir = fixture
         .roots
@@ -4960,7 +4963,7 @@ async fn clearing_unsafe_path_on_moved_note_intent_unblocks_live_conversion() {
         Duration::from_secs(10),
         ready(&mut status, |state| {
             state.conflicts.iter().any(|issue| {
-                issue.path == "obst-after.md" && issue.reason == ConflictReason::UnsafePath
+                issue.path == "obst-dir/obst-after.md" && issue.reason == ConflictReason::UnsafePath
             })
         }),
     )
@@ -4974,9 +4977,10 @@ async fn clearing_unsafe_path_on_moved_note_intent_unblocks_live_conversion() {
     });
     assert_eq!(disk_id(&before_file), Some(note_a), "{blocked:?}");
 
-    // Removing the obstructing directory live (no restart, no manual reconcile)
-    // must wake apply_handoffs, clean the moved intent, and complete A -> B.
-    fs::remove_dir(&obstructing_dir).unwrap();
+    // Removing the obstructing file and restoring obst-dir live (no restart, no manual
+    // reconcile) must wake apply_handoffs, clean the moved intent, and complete A -> B.
+    fs::remove_file(&obst_dir).unwrap();
+    fs::rename(&obst_saved, &obst_dir).unwrap();
     let settled = tokio::time::timeout(
         Duration::from_secs(10),
         ready(&mut status, |state| {
@@ -5250,19 +5254,22 @@ async fn conversion_source_under_symlink_parent_keeps_unsafe_path_conflict() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn withdraw_handoff_preserves_unsafe_path_and_recovers_orphan_conversion_on_rmdir() {
     let fixture = Fixture::open().await;
-    let note_a = fixture.create("purge-dir", 175).await;
+    let ctx = context(&fixture.scope);
     let sibling = fixture.create("sibling-trash", 176).await;
-    let worker = fixture.start().await;
-    let target = Path::new("purge-dir.md");
+    let parent_dir = fixture.root.join("purge-sub");
+    fs::create_dir(&parent_dir).unwrap();
+    let target = Path::new("purge-sub/purge-dir.md");
     let file = fixture.root.join(target);
+    fs::write(&file, "# Purged in subdir\n").unwrap();
+    let worker = fixture.start().await;
     let sibling_file = fixture.root.join("sibling-trash.md");
     ready(&mut worker.status(), |_| {
-        disk_id(&file) == Some(note_a.clone()) && disk_id(&sibling_file) == Some(sibling.clone())
+        disk_id(&file).is_some() && disk_id(&sibling_file) == Some(sibling.clone())
     })
     .await;
+    let note_a = disk_id(&file).unwrap();
     worker.shutdown().await.unwrap();
 
-    let ctx = context(&fixture.scope);
     let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
     let vault = fixture.roots.vault().unwrap();
     let s0 = vault.read(target, 8192).unwrap().unwrap();
@@ -5291,16 +5298,19 @@ async fn withdraw_handoff_preserves_unsafe_path_and_recovers_orphan_conversion_o
         .await
         .unwrap();
 
-    // Replace the purged file with a readable directory and seed a staged
-    // orphan Publish(Conversion) intent on the same path with its real stage file.
+    // Seed a staged orphan Publish(Conversion) intent under purge-sub, then replace
+    // purge-sub with a regular non-note file so recover_published records UnsafePath
+    // while read_retired_file treats purge-sub/purge-dir.md as absent (Ok(None)).
     use notarium_vault::filesystem::VaultDir;
     fs::remove_file(&file).unwrap();
-    fs::create_dir(&file).unwrap();
     let op_orphan = ContentDigest::from_bytes([0x96; 32]);
     let stage_slot = VaultDir::operation_slot(target, &op_orphan.to_hex()).unwrap();
     let stage_stamp = vault
         .stage(target, &stage_slot, b"staged-orphan-conversion")
         .unwrap();
+    let saved_dir = fixture.root.join("purge-sub-saved");
+    fs::rename(&parent_dir, &saved_dir).unwrap();
+    fs::write(&parent_dir, b"obstructing parent file").unwrap();
     let journal_dir = fixture
         .roots
         .data_root()
@@ -5328,18 +5338,18 @@ async fn withdraw_handoff_preserves_unsafe_path_and_recovers_orphan_conversion_o
     let mut status = worker.status();
     let blocked = ready(&mut status, |_| true).await;
     assert!(
-        blocked
-            .conflicts
-            .iter()
-            .any(|issue| issue.path == "purge-dir.md" && issue.reason == ConflictReason::UnsafePath),
+        blocked.conflicts.iter().any(|issue| {
+            issue.path == "purge-sub/purge-dir.md" && issue.reason == ConflictReason::UnsafePath
+        }),
         "withdraw_handoff must preserve UnsafePath while an intent blocks the path: {blocked:?}"
     );
     assert!(intent_path.exists());
 
-    // Removing the directory under native watch must trigger publication
-    // recovery, clear UnsafePath, finish the purge handoff, and restore full
-    // inventory coverage so subsequent deletions move notes to Trash.
-    fs::remove_dir(&file).unwrap();
+    // Removing the obstructing file and restoring purge-sub under native watch must
+    // trigger publication recovery, clear UnsafePath, finish the purge handoff, and
+    // restore full inventory coverage so subsequent deletions move notes to Trash.
+    fs::remove_file(&parent_dir).unwrap();
+    fs::rename(&saved_dir, &parent_dir).unwrap();
     let after_rmdir = tokio::time::timeout(
         Duration::from_secs(10),
         ready(&mut status, |state| {
@@ -5347,11 +5357,11 @@ async fn withdraw_handoff_preserves_unsafe_path_and_recovers_orphan_conversion_o
                 && !state
                     .conflicts
                     .iter()
-                    .any(|issue| issue.path == "purge-dir.md")
+                    .any(|issue| issue.path == "purge-sub/purge-dir.md")
         }),
     )
     .await
-    .expect("rmdir must recover orphan conversion intent and clear UnsafePath");
+    .expect("restoring parent dir must recover orphan conversion intent and clear UnsafePath");
 
     let remaining = fixture
         .store

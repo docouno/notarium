@@ -521,13 +521,12 @@ impl<'a> Worker<'a> {
         preserved_path: Option<PathBuf>,
     ) -> Result<(), VaultError> {
         let path = path.to_string_lossy().into_owned();
-        // An inventory can also classify this path as quarantined. Keep
-        // the actionable location until publication resolves the dispute.
+        // Never downgrade a blocking conflict to a non-blocking diagnostic or
+        // drop an actionable preserved capture path without explicit resolution.
         if preserved_path.is_none()
-            && self.journal.conflicts().get(&path).is_some_and(|prior| {
-                prior.reason == ConflictReason::ChangedWhilePublishing
-                    && prior.preserved_path.is_some()
-            })
+            && let Some(prior) = self.journal.conflicts().get(&path)
+            && disk::is_blocking_conflict(prior.reason)
+            && (prior.preserved_path.is_some() || !disk::is_blocking_conflict(reason))
         {
             return Ok(());
         }
@@ -2428,6 +2427,291 @@ mod tests {
                 .is_some(),
             "ordinary purge handoff must not complete while a corrupted file claims its notarium-id"
         );
+
+        // Once the copied file is removed and the ordinary purge handoff completes, a later
+        // corrupted encrypted note claiming the permanently purge-fenced ID must STILL be
+        // classified as ClaimedPurgedIdentity (not InvalidCarrier).
+        fs::remove_file(env.root.join("copied-corrupt.md")).unwrap();
+        let mut dirty = Dirty::default();
+        assert!(worker.reconcile_all(&mut dirty).await.unwrap());
+        assert!(
+            env.store
+                .vault_handoff_for(&ctx, &worker.binding, &secret_id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        fs::write(
+            env.root.join("permanent-corrupt.md"),
+            format!(
+                "---\nclass: encrypted-note\nnotarium-id: {secret_id}\n---\n\nplaintext outside age block\n"
+            ),
+        )
+        .unwrap();
+        worker
+            .process_dirty(Dirty {
+                paths: HashSet::from([PathBuf::from("permanent-corrupt.md")]),
+                ..Dirty::default()
+            })
+            .await
+            .unwrap();
+        assert!(
+            worker
+                .journal
+                .conflicts()
+                .get("permanent-corrupt.md")
+                .is_some_and(|issue| issue.reason == ConflictReason::ClaimedPurgedIdentity),
+            "permanently purge-fenced corrupted encrypted note must report ClaimedPurgedIdentity"
+        );
+
+        drop(worker);
+        env.runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn include_move_claims_with_path_conflict_does_not_livelock_retry_paths() {
+        let env = TestEnv::open().await;
+        let a_id = env.create("a", 130, "# Note A\n").await;
+        let mut worker = env.open_worker().await;
+        let mut dirty = Dirty::default();
+        assert!(worker.reconcile_all(&mut dirty).await.unwrap());
+
+        // Create an unpublished canonical note occupying slug "b" so moving a.md -> b.md hits
+        // PathConflict and registers b.md in waiting_for_path["b.md"].arrivals.
+        let _b_id = env.create("b", 131, "# Canonical B\n").await;
+        fs::rename(env.root.join("a.md"), env.root.join("b.md")).unwrap();
+        worker
+            .process_dirty(Dirty {
+                paths: HashSet::from([PathBuf::from("a.md"), PathBuf::from("b.md")]),
+                ..Dirty::default()
+            })
+            .await
+            .unwrap();
+        assert!(worker.unresolved_moves.contains_key(&a_id));
+        assert!(
+            worker
+                .waiting_for_path
+                .get("b.md")
+                .is_some_and(|waiting| waiting.arrivals.contains(Path::new("b.md")))
+        );
+        assert!(worker.retry_paths.is_empty());
+
+        // Re-processing an event on b.md exercises include_move_claims -> waiting_for_path;
+        // retry_paths must remain empty so the idle worker does not enter a 4 Hz livelock.
+        worker
+            .process_dirty(Dirty {
+                paths: HashSet::from([PathBuf::from("b.md")]),
+                ..Dirty::default()
+            })
+            .await
+            .unwrap();
+        assert!(
+            worker.retry_paths.is_empty(),
+            "include_move_claims must not push PathConflict arrivals back into retry_paths: {:?}",
+            worker.retry_paths
+        );
+
+        drop(worker);
+        env.runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn blocking_conflicts_resist_downgrade_and_unsafe_alias_blocks_sibling_import() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let env = TestEnv::open().await;
+        let mut worker = env.open_worker().await;
+        let mut dirty = Dirty::default();
+        assert!(worker.reconcile_all(&mut dirty).await.unwrap());
+
+        // Worker::conflict must never downgrade blocking conflicts with preserved_path: None
+        // to non-blocking diagnostics.
+        for (name, blocking) in [
+            ("draft.md", ConflictReason::ChangedWhilePublishing),
+            ("pending.md", ConflictReason::UnresolvedPublication),
+            ("purged.md", ConflictReason::ClaimedPurgedIdentity),
+        ] {
+            let p = Path::new(name);
+            worker.conflict(p, blocking, None).unwrap();
+            for non_blocking in [
+                ConflictReason::InvalidCarrier,
+                ConflictReason::UnsafePath,
+                ConflictReason::NameCollision,
+                ConflictReason::CanonicalDiverged,
+            ] {
+                worker.conflict(p, non_blocking, None).unwrap();
+                assert_eq!(worker.journal.conflicts()[name].reason, blocking);
+            }
+            worker.clear_conflict(p).unwrap();
+        }
+
+        // An unreadable chmod 0000 alias "Note.md" must block importing sibling "note.md"
+        // without downgrading its conflict.
+        if rustix::process::geteuid().as_raw() != 0 {
+            let upper = env.root.join("Note.md");
+            let lower = env.root.join("note.md");
+            fs::write(&upper, "# Upper\n").unwrap();
+            fs::set_permissions(&upper, fs::Permissions::from_mode(0o000)).unwrap();
+            let res = worker
+                .process_dirty(Dirty {
+                    paths: HashSet::from([PathBuf::from("Note.md")]),
+                    ..Dirty::default()
+                })
+                .await;
+            if res.is_err() {
+                let _ = fs::set_permissions(&upper, fs::Permissions::from_mode(0o600));
+            }
+            res.unwrap();
+            assert_eq!(
+                worker.journal.conflicts()["Note.md"].reason,
+                ConflictReason::UnsafePath
+            );
+
+            fs::write(&lower, "# Lower sibling\n").unwrap();
+            let cursor_before = worker
+                .store
+                .vault_head(&test_context(&env.scope))
+                .await
+                .unwrap();
+            let res = worker
+                .process_dirty(Dirty {
+                    paths: HashSet::from([PathBuf::from("note.md")]),
+                    ..Dirty::default()
+                })
+                .await;
+            let _ = fs::set_permissions(&upper, fs::Permissions::from_mode(0o600));
+            res.unwrap();
+            assert_eq!(
+                worker
+                    .store
+                    .vault_head(&test_context(&env.scope))
+                    .await
+                    .unwrap(),
+                cursor_before,
+                "sibling note.md must not be imported while unsafe alias Note.md exists"
+            );
+            assert_eq!(
+                worker.journal.conflicts()["Note.md"].reason,
+                ConflictReason::UnsafePath
+            );
+            assert_eq!(
+                worker.journal.conflicts()["note.md"].reason,
+                ConflictReason::NameCollision
+            );
+        }
+
+        drop(worker);
+        env.runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn retiring_keys_block_publication_and_waken_waiters_across_aliases() {
+        let env = TestEnv::open().await;
+        let a_id = env.create("old", 140, "# Note A\n").await;
+        let b_id = env.create("other", 141, "# Note B\n").await;
+        let mut worker = env.open_worker().await;
+        let mut dirty = Dirty::default();
+        assert!(worker.reconcile_all(&mut dirty).await.unwrap());
+        let old_stamp = worker
+            .read_disk(Path::new("old.md"))
+            .unwrap()
+            .unwrap()
+            .stamp;
+
+        // Active Publish intent on New.md with retire = Some("Old.md") must block publication
+        // and direct Worker::place on "old.md" / "Old.md", and wake waiters on finish_intent.
+        let retire_intent = worker
+            .journal
+            .plan_intent(
+                PathBuf::from("New.md"),
+                Action::Publish(Box::new(crate::journal::PublishAction {
+                    desired: crate::journal::DesiredFile {
+                        note: a_id.clone(),
+                        revision: RevisionId::from_bytes([142; 16]),
+                        carrier_digest: ContentDigest::from_bytes([142; 32]),
+                        disk_digest: ContentDigest::from_bytes([143; 32]),
+                        conversion_path: None,
+                    },
+                    purpose: PublishPurpose::Note,
+                    expected: None,
+                    staged: None,
+                    retire: Some((PathBuf::from("Old.md"), old_stamp)),
+                    abandoned: false,
+                })),
+            )
+            .unwrap();
+        assert!(worker.blocks_publication(Path::new("old.md"), &b_id));
+        assert!(worker.blocks_publication(Path::new("Old.md"), &a_id));
+        let body = b"# Direct place on retiring key\n";
+        let placed = worker
+            .place(
+                PathBuf::from("old.md"),
+                None,
+                crate::journal::DesiredFile {
+                    note: b_id.clone(),
+                    revision: RevisionId::from_bytes([144; 16]),
+                    carrier_digest: crate::paths::digest(body),
+                    disk_digest: crate::paths::digest(body),
+                    conversion_path: None,
+                },
+                PublishPurpose::ConflictCopy,
+                None,
+                body,
+            )
+            .unwrap();
+        assert!(placed.is_none());
+        assert_eq!(
+            worker.journal.conflicts()["old.md"].reason,
+            ConflictReason::UnresolvedPublication
+        );
+        worker.clear_conflict(Path::new("old.md")).unwrap();
+
+        worker
+            .waiting_for_path
+            .entry("old.md".into())
+            .or_default()
+            .publication
+            .insert(b_id.clone());
+        worker.finish_intent(&retire_intent).unwrap();
+        assert!(!worker.waiting_for_path.contains_key("old.md"));
+        assert!(worker.deferred.contains(&b_id));
+
+        // When "Alpha.md" is sorted before "alpha.md" ('A' < 'a') while "alpha.md" holds
+        // ChangedWhilePublishing and is removed in the same batch, "Alpha.md" must be queued
+        // via waiting_for_path -> retry_paths and imported on the next pass without stalling.
+        worker
+            .conflict(
+                Path::new("alpha.md"),
+                ConflictReason::ChangedWhilePublishing,
+                None,
+            )
+            .unwrap();
+        fs::write(env.root.join("Alpha.md"), "# Replacement Alpha\n").unwrap();
+        let cursor_before = worker
+            .store
+            .vault_head(&test_context(&env.scope))
+            .await
+            .unwrap();
+        worker
+            .process_dirty(Dirty {
+                paths: HashSet::from([PathBuf::from("Alpha.md"), PathBuf::from("alpha.md")]),
+                ..Dirty::default()
+            })
+            .await
+            .unwrap();
+        assert!(!worker.journal.conflicts().contains_key("alpha.md"));
+        assert!(worker.retry_paths.contains(Path::new("Alpha.md")));
+        worker.process_dirty(Dirty::default()).await.unwrap();
+        assert!(
+            worker
+                .store
+                .vault_head(&test_context(&env.scope))
+                .await
+                .unwrap()
+                > cursor_before,
+            "Alpha.md must be imported once alpha.md's blocking conflict clears"
+        );
+        assert!(worker.journal.conflicts().is_empty());
 
         drop(worker);
         env.runtime.shutdown().await.unwrap();
