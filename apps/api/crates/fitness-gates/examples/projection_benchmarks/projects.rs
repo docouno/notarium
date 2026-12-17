@@ -34,7 +34,7 @@ use super::{
         CORPUS_FOLDERS, CORPUS_NOTES, CountProfile, MINIMUM_SAMPLES, ProjectMeasurements,
         StructuralChange, Timing, direct_notes,
     },
-    workloads::{PHASE_WAIT, time_ns, wait},
+    workloads::{PHASE_WAIT, time_ns, wait, wait_for_graph},
 };
 
 struct Workload<'a> {
@@ -129,6 +129,9 @@ pub(crate) async fn run(
     run.wait_for_search().await;
     run.verify_hits(work, false, EDIT_MARKER, &[]).await;
     run.search.shutdown().await;
+    // Reverting the control link changed the graph again. Finish that
+    // work before the next workload evicts the checkpoint for cold reads.
+    wait_for_graph(derived, fixture, run.head).await;
 
     ProjectMeasurements {
         single_note,

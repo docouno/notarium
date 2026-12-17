@@ -103,6 +103,27 @@ pub(super) async fn wait(engine: &ProjectionEngine, fixture: &Corpus, seq: Space
     assert!(cut.projected_seq >= seq);
 }
 
+// A projected graph change can still have a scheduled settlement. Wait
+// outside the timed interval so it cannot pin or reopen a cold mapping.
+pub(super) async fn wait_for_graph(derived: &DerivedStore, fixture: &Corpus, seq: SpaceSeq) {
+    tokio::time::timeout(PHASE_WAIT, async {
+        loop {
+            let watermark = derived
+                .watermarks(&fixture.space.scope.space_id)
+                .await
+                .expect("read graph watermark")
+                .expect("projected Space watermark");
+            if watermark.graph_settled_seq == seq {
+                assert_eq!(watermark.snapshot_seq, seq);
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("settle the benchmark graph at {seq:?}"));
+}
+
 async fn reopen(
     backend: Backend,
     path: &Path,
@@ -189,6 +210,7 @@ pub(crate) async fn backend_profile(
     }
     let cold_board = Timing::from_samples(cold_board_samples);
     report_timing(backend, "cold board", &cold_board);
+    drop(checkpoint);
 
     eprintln!("projection benchmark {backend:?}: measuring project counts, search and movement");
     let projects = projects::run(&fixture, &store, &engine, &derived, &watched, &cache).await;
@@ -203,31 +225,12 @@ pub(crate) async fn backend_profile(
     eprintln!(
         "projection benchmark {backend:?} receipt updates: {stale_frames} stale frames of {ryow_frames}"
     );
-    drop(checkpoint);
-
     eprintln!("projection benchmark {backend:?}: recovering the durable projection tail");
     let base = engine
         .checkpoint_for_test(&fixture.space.scope, imported)
         .await
         .expect("checkpoint the completed import before producing a replay tail");
-    // The import may have checkpointed structural rows ahead of the graph.
-    // Let its scheduled settlement finish before making a graph-neutral tail.
-    tokio::time::timeout(PHASE_WAIT, async {
-        loop {
-            let watermark = derived
-                .watermarks(&fixture.space.scope.space_id)
-                .await
-                .expect("read replay fixture watermark")
-                .expect("projected Space watermark");
-            if watermark.graph_settled_seq == imported {
-                assert_eq!(watermark.snapshot_seq, imported);
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    })
-    .await
-    .expect("settle the import graph before measuring replay");
+    wait_for_graph(&derived, &fixture, imported).await;
     let final_notes = CORPUS_NOTES + LAGGED_BATCH_NOTES;
     let first_tail_note = final_notes - TAIL_NOTES;
     // One new tag tests recovered metadata without changing the benchmark
