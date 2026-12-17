@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use notarium_core::{
     DomainError,
     classes::DocClass,
@@ -11,7 +13,7 @@ use super::{
     CandidateLookupKey, DerivedStore, ProjectedCluster, ProjectedLink, ProjectedNoteAlias,
     invalid_row, not_ready,
     read::{assert_cut, watermark},
-    sql::{Kind, SqlColumn, SqlRecord, SqlValue, value},
+    sql::{Kind, SqlColumn, SqlRecord, SqlValue, pad_sqlite_in, placeholders, value},
 };
 use crate::links::{
     AliasKey, CandidatePosition, CandidateQuery, NoteAliasPosition, ResolutionIndex,
@@ -256,29 +258,48 @@ impl DerivedStore {
             .await
     }
 
-    pub(crate) async fn is_link_source_active(
+    /// Rechecking a moved path can touch many sources. Resolve their eligibility
+    /// once per bounded link page, including trashed and unresolved links.
+    pub(crate) async fn active_link_sources(
         &self,
         space: &SpaceId,
-        source: u32,
-    ) -> Result<bool, PortError> {
-        let params = vec![
+        links: &[ProjectedLink],
+    ) -> Result<BTreeSet<u32>, PortError> {
+        if links.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        PageLimit::new(u16::try_from(links.len()).unwrap_or(u16::MAX))?;
+        let mut ids: Vec<_> = links
+            .iter()
+            .map(|link| i64::from(link.src_dense_id))
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        let mut params = vec![
             value(space),
-            value(&source),
             value(&Lifecycle::Active),
             value(&DocClass::EncryptedNote),
         ];
         self.database
             .read(move |mut tx| {
                 Box::pin(async move {
-                    let rows = tx
-                        .select(
-                            "SELECT dense_id FROM projected_notes \
-                 WHERE space_id = ? AND dense_id = ? AND lifecycle = ? AND doc_class <> ?",
-                            params,
-                            &[Kind::Integer],
-                        )
-                        .await?;
-                    Ok(!rows.is_empty())
+                    let predicate = if tx.postgres() {
+                        params.push(SqlValue::IntArray(ids));
+                        "dense_id = ANY(?)".to_owned()
+                    } else {
+                        let padded = pad_sqlite_in(&ids);
+                        params.extend(padded.iter().map(value));
+                        format!("dense_id IN ({})", placeholders(padded.len()))
+                    };
+                    let sql = format!(
+                        "SELECT dense_id FROM projected_notes
+                         WHERE space_id = ? AND lifecycle = ? AND doc_class <> ? AND {predicate}"
+                    );
+                    tx.select(&sql, params, &[Kind::Integer])
+                        .await?
+                        .into_iter()
+                        .map(|mut row| u32::read(row.pop().ok_or_else(invalid_row)?))
+                        .collect()
                 })
             })
             .await

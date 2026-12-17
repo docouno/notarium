@@ -496,6 +496,63 @@ async fn test_notes_page_byte_budget(store: &DerivedStore) {
     }
 }
 
+async fn test_link_source_batch(store: &DerivedStore) {
+    let history = scope(0x99, 0x9a);
+    assert!(store.watermarks(&history.space_id).await.unwrap().is_none());
+    let mut watermark = water(&history, seq(1));
+    watermark.next_dense_id = 5;
+    let mut mutations = vec![DerivedMutation::UpsertFolder(folder(&history, None))];
+    for id in 1u8..=4 {
+        let mut row = note(&history, "source", 1);
+        row.dense_id = u32::from(id);
+        row.note_id = NoteId::from_bytes([id; 16]);
+        row.slug = format!("source-{id}");
+        row.slug_fold.clone_from(&row.slug);
+        match id {
+            2 => row.lifecycle = Lifecycle::Trashed,
+            3 => {
+                row.doc_class = DocClass::EncryptedNote;
+                row.title.clear();
+                row.title_fold.clear();
+                row.preview.clear();
+            }
+            _ => (),
+        }
+        mutations.push(DerivedMutation::UpsertNote(Box::new(row)));
+    }
+    store
+        .apply(&SpaceApply {
+            expected: None,
+            watermark,
+            mutations,
+        })
+        .await
+        .unwrap();
+
+    let space = &history.space_id;
+    // A moved path can be referenced by active, hidden and missing sources.
+    let links: Vec<_> = (0..200)
+        .map(|i| ProjectedLink {
+            space_id: space.clone(),
+            src_dense_id: 1 + i / 40,
+            link_ord: i % 40,
+            src_folder_id: root_folder(),
+            raw_target: "/move/target".to_owned(),
+            target_kind_tag: 0,
+            dir_norm_prefix: "move".to_owned(),
+            leaf_norm_key: "target".to_owned(),
+            uses_relative_prefix: false,
+            resolved_dense_id: None,
+            resolved_tier: None,
+        })
+        .collect();
+    let (active, work) =
+        crate::measurement::measure(store.active_link_sources(space, &links)).await;
+    assert_eq!(active.unwrap(), [1, 4].into());
+    assert_eq!(work.aggregate.selects, 1);
+    assert_eq!(work.aggregate.rows, 2);
+}
+
 async fn test_replay_link_page_byte_budget(store: &DerivedStore) {
     let history = scope(0x93, 0x94);
     let mut mutations = Vec::new();
@@ -1209,6 +1266,7 @@ async fn sqlite_projection_state_and_short_reads() {
     test_list_card_byte_budget(&store).await;
     test_preview_card_byte_budget(&store).await;
     test_notes_page_byte_budget(&store).await;
+    test_link_source_batch(&store).await;
     test_replay_link_page_byte_budget(&store).await;
     test_replay_publication(&store).await;
     test_short_reads(&store).await;
@@ -1295,6 +1353,7 @@ async fn postgres_projection_state_and_short_reads() {
     test_list_card_byte_budget(&store).await;
     test_preview_card_byte_budget(&store).await;
     test_notes_page_byte_budget(&store).await;
+    test_link_source_batch(&store).await;
     test_replay_link_page_byte_budget(&store).await;
     test_replay_publication(&store).await;
     test_short_reads(&store).await;

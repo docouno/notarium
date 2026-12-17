@@ -254,8 +254,10 @@ During replay and purge recovery, the projector measures link rows before
 reading their targets. A page can hold 16 MiB or one larger row. The next
 page starts after the last returned link, even when the page is short.
 
-A folder move updates matching path references and keeps the unqualified
-title candidates. For a subtree moving between active ancestors, the projector
+A folder move rechecks matching path references. The projector checks source
+eligibility in one query per page of up to 200 links. Resolving each path
+can require additional lookups of candidates and aliases. For a subtree
+moving between active ancestors, the projector
 shifts the subtree membership bitmap and active note count across the affected
 ancestor chains. The projector also updates nearest-project membership when a
 folder moves or becomes a project. Nested projects retain their own membership.

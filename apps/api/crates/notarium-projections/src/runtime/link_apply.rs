@@ -696,7 +696,10 @@ impl<'a> LinkStage<'a> {
                 return Ok(());
             };
             after = Some(LinkPosition::from(last));
-            let mut previous = None;
+            let active = self
+                .store
+                .active_link_sources(&self.scope.space_id, &links)
+                .await?;
             for old in links {
                 if self
                     .scratch
@@ -715,16 +718,7 @@ impl<'a> LinkStage<'a> {
                 {
                     continue;
                 }
-                let may_emit = match previous {
-                    Some((dense, active)) if dense == old.src_dense_id => active,
-                    _ => {
-                        self.store
-                            .is_link_source_active(&self.scope.space_id, old.src_dense_id)
-                            .await?
-                    }
-                };
-                previous = Some((old.src_dense_id, may_emit));
-                let new = if may_emit {
+                let new = if active.contains(&old.src_dense_id) {
                     let mut row = old.clone();
                     resolve_link(&mut row, self.folders, &self.scratch).await?;
                     row

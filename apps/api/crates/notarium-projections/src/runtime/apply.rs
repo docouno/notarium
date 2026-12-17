@@ -286,7 +286,6 @@ async fn try_incremental_purge_recovery(
     let first_seq = after_seq.checked_next()?;
     let mut sink = CommandSink::new(store, scope, first_seq, purge_floor);
     let mut cursor: Option<LinkPosition> = None;
-    let mut source_active: BTreeMap<u32, bool> = BTreeMap::new();
     loop {
         check_stop(stop)?;
         let rows = store
@@ -297,21 +296,12 @@ async fn try_incremental_purge_recovery(
         };
         cursor = Some(LinkPosition::from(last));
         let mut updates = Vec::new();
+        let active = store.active_link_sources(&scope.space_id, &rows).await?;
         for row in rows {
-            let active = match source_active.get(&row.src_dense_id).copied() {
-                Some(active) => active,
-                None => {
-                    let active = store
-                        .is_link_source_active(&scope.space_id, row.src_dense_id)
-                        .await?;
-                    source_active.insert(row.src_dense_id, active);
-                    active
-                }
-            };
             let mut next_row = row.clone();
             next_row.resolved_dense_id = None;
             next_row.resolved_tier = None;
-            if active && topology.is_active(&next_row.src_folder_id) {
+            if active.contains(&row.src_dense_id) && topology.is_active(&next_row.src_folder_id) {
                 crate::links::resolve_link(&mut next_row, &topology, store).await?;
             }
             if next_row != row {
