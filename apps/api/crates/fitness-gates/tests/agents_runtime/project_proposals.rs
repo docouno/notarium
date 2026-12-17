@@ -60,6 +60,26 @@ async fn project_paths(
     let owner = &fixture.human;
     let docs = format!("{slug}/team-docs");
     let project = (ctx, Some(&tree.docs));
+    let hidden = fixture
+        .canonical
+        .resolve_folder_path(
+            ctx.clone(),
+            Some(tree.team.folder_id.clone()),
+            String::new(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let check_provider_display = |display: &Value| {
+        let wire = display.to_string();
+        assert!(!wire.contains("Team/"));
+        for id in &hidden.ancestor_folders {
+            assert!(!wire.contains(id.as_str()));
+        }
+        for revision in &hidden.ancestor_revisions {
+            assert!(!wire.contains(revision.as_str()));
+        }
+    };
     let provider = &local.resource.id;
     let model = &local.model;
     let get = |key, note: Value| {
@@ -105,7 +125,7 @@ async fn project_paths(
         }),
     )
     .await;
-    assert!(!display.to_string().contains("Team/"));
+    check_provider_display(&display);
     let preview = fixture
         .registry
         .preview_proposed_diff(owner.clone(), create.clone())
@@ -138,7 +158,7 @@ async fn project_paths(
         json!({"ref":id, "toFolder":"Docs/Published"}),
     )
     .await;
-    assert!(!display.to_string().contains("Team/"));
+    check_provider_display(&display);
     let moved = fixture
         .registry
         .preview_proposed_diff(owner.clone(), move_note.clone())

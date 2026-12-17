@@ -193,7 +193,7 @@ pub(crate) async fn backend_profile(
     eprintln!("projection benchmark {backend:?}: measuring project counts, search and movement");
     let projects = projects::run(&fixture, &store, &engine, &derived, &watched, &cache).await;
     eprintln!("projection benchmark {backend:?} projects: {projects:?}");
-    drop(watched);
+    watched.finish_folder_move().await;
 
     eprintln!("projection benchmark {backend:?}: checking exact reads during the import");
     let (warm_ranked_board, cold_ranked_board, first_done) =

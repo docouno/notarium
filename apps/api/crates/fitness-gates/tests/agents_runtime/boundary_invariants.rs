@@ -31,8 +31,7 @@ use notarium_core::{
         ChatPort, ChatRead, ChatRunRequest, ChatThreadKind, CreateChat, CreateNote, CreateSpace,
         EventBusPort, FinishChatRunOutcome, ForkChat, GetNote, JobQuery, Link, LinkBatch,
         LinkTarget, Mutation, NoteWritePort, PageLimit, Preconditions, ProviderAttachmentTarget,
-        ProviderEgressRequest, RenameFolder, RenameNote, SearchQuery, SubmitUserChatInput,
-        SubmitUserChatOutcome,
+        ProviderEgressRequest, RenameNote, SearchQuery, SubmitUserChatInput, SubmitUserChatOutcome,
     },
     query::{FieldFilterAstV1, Predicate, ReadRequest},
     receipt::{AwaitWatermarks, ChangeCursor},
@@ -1806,7 +1805,7 @@ async fn exercise_egress_approved_abilities_isolation_and_batch_queries(pg: bool
         .await
         .unwrap();
     let personal_ab_dir = FolderId::from_bytes([0xC2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
-    fixture
+    let (_, abilities_revision, _) = fixture
         .canonical
         .create_folder(CreateFolderSpec {
             scope: personal_scope.scope().clone(),
@@ -2364,30 +2363,22 @@ async fn exercise_egress_approved_abilities_isolation_and_batch_queries(pg: bool
         human_ab_err.err()
     );
 
-    // 4. Renaming `.abilities` invalidates the 20-ability batch atomically.
+    // 4. Trashing the Space catalog invalidates the entire batch even
+    // though all 20 notes keep their original revisions.
     fixture
         .canonical
-        .rename_folder(
-            personal_scope.clone(),
-            Mutation {
-                identity: CommandIdentity {
-                    scope: personal_scope.scope().clone(),
-                    actor: owner_id,
-                    key: CommandKey::from_bytes([
-                        0xC9, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
-                    ]),
-                    hash: ContentDigest::from_bytes([0xC9; 32]),
-                },
-                preconditions: Preconditions::default(),
-                input: RenameFolder {
-                    folder: personal_ab_dir,
-                    name: "archived-abilities".into(),
-                },
-            },
+        .set_folder_lifecycle(
+            personal_scope.scope(),
+            personal_rec.active_epoch,
+            &personal_ab_dir,
+            &abilities_revision,
+            notarium_core::model::Lifecycle::Trashed,
+            &owner_id,
+            None,
         )
         .await
         .unwrap();
-    let renamed_batch_err = fixture
+    let trashed_batch_err = fixture
         .canonical
         .acquire_egress(
             AccountContext::new(skill_stripped_keeper, budget()),
@@ -2408,11 +2399,11 @@ async fn exercise_egress_approved_abilities_isolation_and_batch_queries(pg: bool
         .await;
     assert!(
         matches!(
-            renamed_batch_err,
+            trashed_batch_err,
             Err(PortError::Domain(DomainError::ResourceNotFound))
         ),
-        "pg={pg}: renaming .abilities must fail closed in batch acquire_egress, got {:?}",
-        renamed_batch_err.err()
+        "pg={pg}: trashing .abilities must fail closed in batch acquire_egress, got {:?}",
+        trashed_batch_err.err()
     );
 
     fixture.close().await;

@@ -173,6 +173,42 @@ impl Observer {
         }
     }
 
+    /// The later board, import and replay measurements must not pay for
+    /// updating the structural write counters on every link and candidate.
+    pub async fn finish_folder_move(self) {
+        match self {
+            Self::Sqlite(pool) => {
+                sqlx::raw_sql(
+                    "DROP TRIGGER measure_paths;
+                     DROP TRIGGER measure_link_INSERT;
+                     DROP TRIGGER measure_link_UPDATE;
+                     DROP TRIGGER measure_link_DELETE;
+                     DROP TRIGGER measure_candidates_INSERT;
+                     DROP TRIGGER measure_candidates_UPDATE;
+                     DROP TRIGGER measure_candidates_DELETE;
+                     DROP TABLE benchmark_move_touches;",
+                )
+                .execute(&pool)
+                .await
+                .unwrap();
+                pool.close().await;
+            }
+            Self::Postgres(pool) => {
+                let sql = format!(
+                    "DROP TRIGGER measure_paths ON {PG_SCHEMA}.projected_folders;
+                     DROP TRIGGER measure_link_move ON {PG_SCHEMA}.projected_note_links;
+                     DROP TRIGGER measure_candidate_move ON {PG_SCHEMA}.candidate_lookup_keys;
+                     DROP FUNCTION {PG_SCHEMA}.measure_projection_move();
+                     DROP TABLE {PG_SCHEMA}.benchmark_move_touches;",
+                );
+                sqlx::raw_sql(AssertSqlSafe(sql))
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
+        }
+    }
+
     pub async fn folder_move_touches(&self) -> (usize, usize, usize) {
         let sql = format!(
             "SELECT links, candidates, paths FROM {}benchmark_move_touches",

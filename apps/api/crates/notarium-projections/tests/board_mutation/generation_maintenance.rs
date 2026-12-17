@@ -239,7 +239,7 @@ async fn sqlite_recovers_an_older_generation_and_keeps_held_files() {
                SELECT space_id, tier, scope_folder_dense_id, leaf_norm_key, target_dense_id,
                       target_note_id, created_at_sec, created_at_nsec FROM new_candidates;
              DROP TABLE new_candidates;
-             UPDATE derived_schema_meta SET schema_version = schema_version - 1;",
+             UPDATE derived_schema_meta SET schema_version = 5;",
         )
         .unwrap();
         assert!(contains_victim(&db));

@@ -25,12 +25,13 @@ use notarium_projections::ProjectionEngine;
 
 use super::{CanonicalStore, ProjectorRuntime, budget, mutation, open_space, random_bytes, sync};
 
-#[path = "project_reads.rs"]
 mod project_reads;
 
 pub(super) async fn exercise(store: &CanonicalStore, runtime: &ProjectorRuntime) {
     implicit_root_source(store, runtime).await;
-    stale_board_aggregate(store, runtime).await;
+    for recursive in [false, true] {
+        stale_board_aggregate(store, runtime, recursive).await;
+    }
     hidden_stale_board_aggregate(store, runtime).await;
     hidden_board_overflow(store, runtime).await;
     graph_settlement_requires_full_space_access(store, runtime).await;
@@ -406,7 +407,11 @@ async fn implicit_root_source(store: &CanonicalStore, runtime: &ProjectorRuntime
     }
 }
 
-async fn stale_board_aggregate(store: &CanonicalStore, runtime: &ProjectorRuntime) {
+async fn stale_board_aggregate(
+    store: &CanonicalStore,
+    runtime: &ProjectorRuntime,
+    recursive: bool,
+) {
     let (scope, owner) = open_space(store).await;
     let project = folder(store, &owner, None, "project", true).await.unwrap();
     let (view, _) = create_view(
@@ -415,7 +420,11 @@ async fn stale_board_aggregate(store: &CanonicalStore, runtime: &ProjectorRuntim
         &project,
         "event-board",
         "board",
-        "{scope: project}",
+        if recursive {
+            "{scope: project}"
+        } else {
+            "{scope: project, recursive: false}"
+        },
         "group_by: status\n",
     )
     .await;
@@ -555,10 +564,10 @@ async fn stale_board_aggregate(store: &CanonicalStore, runtime: &ProjectorRuntim
     })
     .await
     .expect("receive the marker without a stale BoardDelta");
-    assert!(
-        resync,
-        "a new receive still yields the payload-free refresh"
-    );
+    // A project grant covers the whole direct source, so a cancelled
+    // receive must retain its refresh. A recursive source is scoped and
+    // the subscriber no longer has access to the affected card.
+    assert_eq!(resync, !recursive);
 }
 
 async fn hidden_stale_board_aggregate(store: &CanonicalStore, runtime: &ProjectorRuntime) {

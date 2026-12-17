@@ -11,10 +11,11 @@ use tokio::{net::TcpListener, time::timeout};
 
 use super::{
     moved_folder_cases::wait_idle,
-    project_tree::{ProjectTree, change, mutation},
+    project_tree::{ProjectTree, change, mutation, owner, shared_history},
     real_reads::ProjectorHarness,
     runtime_ability_cases::{
-        approve_disclosure, identity, loopback_provider, read_request, send_ollama,
+        LoopbackProvider, approve_disclosure, identity, loopback_provider, read_request,
+        send_ollama,
     },
     *,
 };
@@ -383,14 +384,20 @@ async fn chat_projects(
         );
     }
     let supervisor = AgentRunSupervisor::new_local(
-        local.registry,
+        local.registry.clone(),
         fixture.revocations.clone(),
         ExclusiveDataRoot::attest_open_writer(),
     );
     let options = ChatRunOptions {
-        provider: Some(local.resource.id),
-        model: Some(local.model),
+        provider: Some(local.resource.id.clone()),
+        model: Some(local.model.clone()),
         ..ChatRunOptions::default()
+    };
+    let chat = ProjectChat {
+        fixture,
+        listener,
+        supervisor,
+        options,
     };
     for (tag, project, name) in [
         (201, None, "get_my_projects"),
@@ -398,63 +405,7 @@ async fn chat_projects(
         (203, Some(&tree.docs), "list_notes"),
         (204, Some(&tree.team), "list_notes"),
     ] {
-        let thread = ChatThreadId::from_bytes([tag; 16]);
-        fixture
-            .canonical
-            .create_chat(
-                ctx.clone(),
-                mutation(
-                    ctx,
-                    CreateChat {
-                        thread: thread.clone(),
-                        kind: ChatThreadKind::Personal,
-                        owner: owner.clone(),
-                        project_folder: project.map(|p| p.folder_id.clone()),
-                        title: "Browse the selected project".into(),
-                    },
-                ),
-            )
-            .await
-            .unwrap();
-        let submission = supervisor
-            .enqueue_input(
-                fixture.human.clone(),
-                SubmitUserChatInput {
-                    identity: mutation(ctx, ()).identity,
-                    thread: thread.clone(),
-                    id: PendingInputId::from_bytes([tag; 16]),
-                    expected_leaf: ThreadEntrySeq::ZERO,
-                    body: "Which resources can I see?".into(),
-                    mentions_agent: false,
-                },
-                options.clone(),
-            )
-            .await
-            .unwrap();
-        assert!(submission.run.is_some());
-        let (mut socket, _) = timeout(Duration::from_secs(15), read_request(&listener))
-            .await
-            .unwrap();
-        send_ollama(
-            &mut socket,
-            json!({"role":"assistant","tool_calls":[{"function":{
-                "index":0,"name":name,"arguments":{}
-            }}]}),
-            "tool_calls",
-        )
-        .await;
-        drop(socket);
-        let (mut socket, wire) = timeout(Duration::from_secs(15), read_request(&listener))
-            .await
-            .unwrap();
-        let tool = wire["messages"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|row| row["role"] == "tool")
-            .unwrap()["content"]
-            .as_str()
-            .unwrap();
+        let (tool, _, _) = chat.turn(ctx, tag, project, name, json!({})).await;
         if name == "get_my_projects" {
             assert!(tool.contains(tree.root.folder_id.as_str()), "{tool}");
             assert!(tool.contains("Workspace"), "{tool}");
@@ -489,6 +440,99 @@ async fn chat_projects(
                 assert!(!tool.contains(tree.docs.folder_id.as_str()), "{tool}");
             }
         }
+    }
+    Box::pin(chat.shared_transitions(&local)).await;
+    chat.supervisor.shutdown();
+}
+
+struct ProjectChat<'a> {
+    fixture: &'a RuntimeFixture,
+    listener: TcpListener,
+    supervisor: AgentRunSupervisor,
+    options: ChatRunOptions,
+}
+
+impl ProjectChat<'_> {
+    async fn submit(
+        &self,
+        ctx: &SpaceContext,
+        thread: &ChatThreadId,
+        tag: u8,
+        head: ThreadEntrySeq,
+    ) -> ThreadEntrySeq {
+        let submission = self
+            .supervisor
+            .enqueue_input(
+                AccountContext::new(ctx.auth().clone(), budget()),
+                SubmitUserChatInput {
+                    identity: mutation(ctx, ()).identity,
+                    thread: thread.clone(),
+                    id: PendingInputId::from_bytes([tag; 16]),
+                    expected_leaf: head,
+                    body: "Which resources can I see?".into(),
+                    mentions_agent: false,
+                },
+                self.options.clone(),
+            )
+            .await
+            .unwrap();
+        assert!(submission.run.is_some());
+        let SubmitUserChatOutcome::Appended(input) = submission.outcome else {
+            panic!("expected an appended user entry")
+        };
+        input.value.seq
+    }
+
+    async fn turn(
+        &self,
+        ctx: &SpaceContext,
+        tag: u8,
+        project: Option<&FolderRef>,
+        name: &str,
+        args: Value,
+    ) -> (String, ChatThreadId, ThreadEntrySeq) {
+        let thread = ChatThreadId::from_bytes([tag; 16]);
+        self.fixture
+            .canonical
+            .create_chat(
+                ctx.clone(),
+                mutation(
+                    ctx,
+                    CreateChat {
+                        thread: thread.clone(),
+                        kind: ChatThreadKind::Personal,
+                        owner: ctx.auth().principal().clone(),
+                        project_folder: project.map(|p| p.folder_id.clone()),
+                        title: "Browse the selected project".into(),
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+        self.submit(ctx, &thread, tag, ThreadEntrySeq::ZERO).await;
+        let (mut socket, _) = timeout(Duration::from_secs(15), read_request(&self.listener))
+            .await
+            .unwrap();
+        send_ollama(
+            &mut socket,
+            json!({"role":"assistant","tool_calls":[{"function":{
+                "index":0,"name":name,"arguments":args
+            }}]}),
+            "tool_calls",
+        )
+        .await;
+        drop(socket);
+        let (mut socket, wire) = timeout(Duration::from_secs(15), read_request(&self.listener))
+            .await
+            .unwrap();
+        let tool = wire["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["role"] == "tool")
+            .unwrap()["content"]
+            .as_str()
+            .unwrap();
         send_ollama(
             &mut socket,
             json!({"role":"assistant","content":"Done."}),
@@ -496,9 +540,176 @@ async fn chat_projects(
         )
         .await;
         drop(socket);
-        wait_idle(fixture, ctx, &thread).await;
+        let head = wait_idle(self.fixture, ctx, &thread).await;
+        (tool.to_owned(), thread, head)
     }
-    supervisor.shutdown();
+
+    async fn shared_transitions(&self, local: &LoopbackProvider) {
+        // Only a Shared Space can require a project attachment as well as
+        // personal consent. Keep this tree independent of the bootstrap race.
+        let history = shared_history(self.fixture).await;
+        let reads = self.fixture.projections.real.get().unwrap();
+        reads.search.start_space(history.clone()).unwrap();
+        let ctx = owner(&self.fixture.control, history).await;
+        let store = &self.fixture.canonical;
+        let tree = ProjectTree::create(store, &ctx).await;
+        let human = AccountContext::new(ctx.auth().clone(), budget());
+        assert!(human.auth().can_access_space_wide(&tree.team.space_id));
+        let approve = |tag, target| {
+            approve_disclosure(
+                self.fixture,
+                &human,
+                local,
+                tag,
+                target,
+                [DocClass::UserDoc].into(),
+            )
+        };
+        approve(
+            161,
+            ProviderAttachmentTarget::Personal {
+                owner: human.auth().principal().clone(),
+                space: tree.team.space_id.clone(),
+            },
+        )
+        .await;
+        let [_, team, docs, _, _, loose] = &tree.notes;
+        let original = store
+            .get_note(
+                ctx.clone(),
+                GetNote {
+                    note: loose.clone(),
+                    revision: None,
+                    causal: CausalBasis::Await(Default::default()),
+                },
+            )
+            .await
+            .unwrap();
+        let revision = original.document.revision();
+        assert_eq!(
+            original.provenance.unwrap().project.as_ref(),
+            Some(&tree.team.folder_id)
+        );
+        approve(165, ProviderAttachmentTarget::Project(tree.team.clone())).await;
+        let selection = local
+            .provider
+            .select_provider(
+                ctx.clone(),
+                SelectProvider {
+                    kind: PreferenceModelKind::Completion,
+                    resource: self.options.provider.clone(),
+                    model: self.options.model.clone(),
+                    project: Some(tree.team.clone()),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(selection.project_only.as_ref(), Some(&tree.team));
+        wait_projected(self.fixture, &ctx).await;
+        let (listing, mut thread, mut head) = self
+            .turn(&ctx, 211, Some(&tree.team), "list_notes", json!({}))
+            .await;
+        assert!(listing.contains(team.as_str()), "{listing}");
+        assert!(listing.contains(loose.as_str()), "{listing}");
+        assert!(!listing.contains(docs.as_str()), "{listing}");
+        assert!(!listing.contains(tree.docs.folder_id.as_str()), "{listing}");
+
+        for (tag, from, to) in [
+            (215, &tree.team, &tree.other),
+            (220, &tree.other, &tree.loose),
+        ] {
+            if to == &tree.other {
+                tree.move_loose(store, &ctx).await;
+            } else {
+                let input = MarkProject {
+                    folder: tree.loose.folder_id.clone(),
+                    project_slug: "loose".into(),
+                    display_name: None,
+                };
+                let request = change(store, &ctx, &tree.loose, input).await;
+                store.mark_project(ctx.clone(), request).await.unwrap();
+            }
+            // Reading the original head explicitly must use the live boundary,
+            // even before the projector observes the structural change.
+            let exact = |project: &FolderRef| {
+                store.get_note(
+                    ctx.clone().restrict_to_project(project).unwrap(),
+                    GetNote {
+                        note: loose.clone(),
+                        revision: Some(revision.clone()),
+                        causal: CausalBasis::Await(Default::default()),
+                    },
+                )
+            };
+            assert!(matches!(
+                exact(from).await,
+                Err(PortError::Domain(DomainError::ResourceNotFound))
+            ));
+            assert_eq!(
+                exact(to)
+                    .await
+                    .unwrap()
+                    .provenance
+                    .unwrap()
+                    .project
+                    .as_ref(),
+                Some(&to.folder_id)
+            );
+            // The old consent is still live. Neither a saved branch nor a
+            // fresh tool call from that project may send the old content.
+            self.blocked_resend(&ctx, tag, &thread, head).await;
+            let args = json!({"ref": loose, "responseFormat": "concise"});
+            let (denied, _, _) = self
+                .turn(&ctx, tag + 1, Some(from), "get_note", args.clone())
+                .await;
+            assert!(denied.contains("resource_not_found"), "{denied}");
+            assert!(!denied.contains("Unicornword"), "{denied}");
+            assert!(!denied.contains(revision.as_str()), "{denied}");
+
+            approve(tag, ProviderAttachmentTarget::Project(to.clone())).await;
+            let (message, current_thread, leaf) =
+                self.turn(&ctx, tag + 2, Some(to), "get_note", args).await;
+            assert!(
+                message.contains("Unicornword loose field notes."),
+                "{message}"
+            );
+            assert!(message.contains(revision.as_str()), "{message}");
+            assert!(message.contains(to.folder_id.as_str()), "{message}");
+            assert!(!message.contains(from.folder_id.as_str()), "{message}");
+            thread = current_thread;
+            head = leaf;
+            let saved = store
+                .read_chat_contents(
+                    ctx.clone(),
+                    ChatContentRead {
+                        thread: thread.clone(),
+                        leaf: head,
+                        entries: vec![head],
+                    },
+                )
+                .await
+                .unwrap();
+            let egress = saved[0].content.egress_scope().unwrap();
+            assert!(egress.notes.iter().any(|witness| {
+                witness.reference.note_id == *loose && witness.matches_project(to)
+            }));
+            assert!(egress.space_metadata.is_empty());
+        }
+    }
+
+    async fn blocked_resend(
+        &self,
+        ctx: &SpaceContext,
+        tag: u8,
+        thread: &ChatThreadId,
+        head: ThreadEntrySeq,
+    ) {
+        let entry = self.submit(ctx, thread, tag, head).await;
+        tokio::select! {
+            _ = self.listener.accept() => panic!("a stale branch reached the provider"),
+            settled = wait_idle(self.fixture, ctx, thread) => assert_eq!(settled, entry),
+        }
+    }
 }
 
 /// Freeze a real start between its single canonical snapshot and the projection
