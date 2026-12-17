@@ -30,6 +30,8 @@ pub mod runtime;
 pub mod schema;
 pub(crate) mod sql_exec;
 pub(crate) mod sqlite_fast;
+pub mod vault;
+
 #[cfg(test)]
 #[path = "../tests/support/mod.rs"]
 mod support;

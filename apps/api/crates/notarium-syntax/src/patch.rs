@@ -153,7 +153,9 @@ pub fn apply(source: &str, plan: &CarrierPatchPlan) -> DomainResult<String> {
     Ok(result)
 }
 
-fn validate(source: &str, plan: &CarrierPatchPlan) -> DomainResult<usize> {
+/// Validate the patch and return the resulting byte length without allocating
+/// the patched document. Applies the same blob limit as [`apply`].
+pub fn validate(source: &str, plan: &CarrierPatchPlan) -> DomainResult<usize> {
     if content_digest(source) != plan.base_content_hash {
         return Err(DomainError::validation(ValidationReason::SourceMismatch));
     }

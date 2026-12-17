@@ -242,6 +242,122 @@ The caller can replay a pending control operation after losing the canonical
 response. Reusing the key with a different payload is rejected. Rebinding a
 Space's history invalidates receipts issued for its earlier incarnation.
 
+The baseline includes private Desktop binding generations, path-indexed
+observations, and durable purge handoffs. The writer checks the current
+history, binding, canonical revision, and observed path while accepting a
+filesystem mutation. A purge records its pending filesystem work in the same
+transaction as the permanent purge fence. A restored history invalidates the
+authority of old path stamps. The binding keeps its original history until
+the desktop explicitly rebinds the directory.
+A worker holds an exclusive lock in the private data root from before
+binding selection through shutdown. Stop it before changing vaults.
+
+The private journal groups binding generations by Space. It tracks the
+original owner and both file identities through a move or replacement,
+including any pending withdrawal. If a file matches an unresolved operation,
+the worker checks each matching owner's purge fence. The import transaction
+rechecks these owners alongside the file's claimed ID and the new note ID.
+This also protects displaced plaintext after a rebind or a save that removes
+the identity header. Only the current generation can resume file operations.
+Opening the journal discards unfinished temporary writes. A full seed
+reclaims move and conversion names once their owners are absent from
+observations, active conversions and pending operations.
+
+SQLite indexes the complete portable path key. PostgreSQL uses a bounded
+prefix and a BLAKE3 digest to keep long keys within the B-tree entry limit.
+Both backends compare the complete key for ownership and page ordering.
+
+The vault reads individual Markdown files up to the canonical 64 MiB limit,
+including the projected identity header. Imports and edits that cannot fit
+the identity within the YAML or document limits produce a local conflict.
+The file stays on disk and the previous revision remains current until a
+valid save. Other notes keep syncing. When several files claim the identity of a
+missing note, the original binding stays in place until the move is unambiguous.
+An active collaboration room holds the published filename. The synchronizer
+checks the pin on startup. If a room blocks a disk edit, move or deletion
+before commit, the worker retries that path after release while other notes
+continue syncing. For a file without an identity header, a
+sequence of paired rename events must lead back to the same file identity
+and the current database binding. The canonical writer resolves or creates each folder under that binding in one command. The vault reuses resolved folders during the current pass.
+If the original directory cannot be inspected, the worker defers the
+possible move until it can distinguish a move from a copy.
+The private journal also keeps a rename pair across restarts if the
+destination cannot be read yet. If several moves reuse a destination,
+the worker checks the file identity against each possible source before
+admitting a headerless move. It retires obsolete intermediate names once
+the continuation has been recorded.
+When a folder's spelling changes on Linux, each confirmed file moves
+individually. The previous directory and unrelated files stay in place.
+If canonical renames exchange multiple occupied names while offline, the
+worker checks all bindings and file stamps before freeing one name through
+the withdrawal journal. An external edit or a room pin pauses the exchange.
+
+An unreadable or nonportable Markdown name or folder makes the inventory
+incomplete. The worker continues syncing accessible files and waits for
+complete coverage before inferring deletions. A blocked conversion retries
+when the affected path or canonical state changes, or on reconciliation.
+The worker reuses the pending file evidence between polls. A new purge fence,
+a change to the affected path or successor, and a full reconciliation refresh
+that evidence. The writer validates each admission against current SQL state.
+During reconciliation the worker pages through the IDs of readable candidates
+and prior publications. It reads one current, authorized carrier at a time
+and replays changes from the sequence recorded before the scan.
+
+Desktop publishes ordinary and encrypted notes as Markdown. The accepted
+field schema at `.notarium/fields/schema.yaml` and explicitly bound, readable
+Skill notes at `.abilities/<slug>.md` in a Space or project are one-way
+outputs. Manual edits to these files remain on disk and surface as conflicts.
+They cannot modify the schema or authorize a Skill write. Moving a manual
+edit aside frees its name for a newer authorized revision, including
+on the first sync after an offline change. A blocked rename keeps the
+former publication under observation.
+
+The materializer publishes new files exclusively and uses an atomic namespace
+operation for replacements. Each new name requires a fresh check for case and
+Unicode aliases in its parent directory. These checks are separate from the
+worker's inventory counter. The chosen Markdown vault and private data root
+remain separate. A displaced file with uncertain ownership or stability stays
+available for recovery without holding the live path open. On Linux and macOS,
+the adapter parks it in private recovery when the roots support an atomic
+same-volume move. Windows private directory creation, existing-file replacement
+and conversion fail closed with `Unsupported` until native Windows support is
+implemented. When an earlier
+shared capture can no longer be found at its exact path, the vault retains its
+recovery record and reports the capture without a confirmed location. On macOS,
+an atomic exchange publishes the replacement while the private archive
+retains the displaced inode. Ordinary replacements report retained captures in
+vault status. Conversions return
+`CleanupPending` while disposal is unconfirmed, including when a displaced
+file disappears during recovery. The archive writes no plaintext copy.
+`Complete` requires safe retirement of the displaced inode.
+Rebinding does not certify publication or cleanup in the previous directory.
+A replay reports outstanding work there without touching that directory.
+Before submitting an uncommitted conversion, the worker probes the recovery
+volume again, including on restart. In a sticky Unix directory the
+worker requires ownership of the directory or the target entry.
+On Linux the worker also checks the source, target and private recovery
+directory for immutable or append-only flags and incompatible inherited
+project IDs. An encrypted fscrypt recovery directory requires the same
+encryption policy on the displaced file. Conversion requires a filesystem
+that exposes these attributes and permits renames between the two directories.
+The journal preserves a request with an unknown commit outcome for replay.
+The replay carrier is stored alongside its record in the private data root.
+Portable paths are limited to 32,760 UTF-8 bytes and the local filesystem
+limit also applies. Journal records are bounded to 96 KiB.
+A definitive rejection ends the request, even if a conflicting name later
+becomes available.
+
+After a backend event loss, the worker reinstalls its recursive watch before
+reconciling. Linux also refreshes the watch on a changed directory before
+scanning it, since it may have been inaccessible at creation time.
+If watch limits or an inaccessible subtree prevent coverage, the worker
+polls through the vault root until it restores the native watch. Each pass
+checks accessible Markdown files, pending destinations, published Skills
+and the field schema, even when size and modification time are unchanged.
+Inferred Trash and ordinary purge acknowledgement
+wait for a complete inventory with native notifications. Imports and
+publications at accessible paths continue.
+
 Catalog reads use current grants and canonical folder ancestry. Keyset cursors
 bind the catalog revision and filters. Account and project memory categories
 identify stable AgentMemory notes in the personal root or project folder.
@@ -439,10 +555,13 @@ Irreversible erasure executes as a crash-recoverable 3-phase protocol:
    `spaces.erasure_batch_seq` before permitting delivery.
 2. Physically erase owned rows and blobs across `revisions`, `note_aliases`,
    `collab_sessions`, `collab_update_log`, note-derived `content_jobs`,
-   `materialized_observations`, `change_payloads` (`erased_by_purge = 1`, which
-   surfaces `PurgeResync` to lagging consumers without breaking `change_log`
-   continuity), sanitize `command_receipts`, and complete local unlink +
-   `secure_delete = ON` overwrite or S3 retirement fencing.
+   `change_payloads` (`erased_by_purge = 1`, which surfaces `PurgeResync` to
+   lagging consumers without breaking `change_log` continuity), move any
+   `vault_observations` witnesses for the purged note into `vault_handoffs`
+   (preserving only the minimal file/path evidence needed for withdrawal or
+   encrypted-successor handoff without retaining carrier bytes), sanitize
+   `command_receipts`, and complete local unlink + `secure_delete = ON`
+   overwrite or S3 retirement fencing.
 3. Mark `pending_purges` completed (`revision_purge_fences` remain permanently
    enforced ahead of historical reads, cold seeds and card hydration).
    SQLite startup resumes pending purges and standalone blob retirements. For an

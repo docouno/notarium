@@ -22,6 +22,8 @@ pub struct ColumnSpec {
 pub enum HistoryIncarnationPolicy {
     /// Table has no `history_incarnation` column.
     None,
+    /// Physical vault evidence stays tied to the original history until explicit rebinding.
+    PreserveOnRestore,
     /// Authoritative `spaces` root updated together with `active_epoch` on restore.
     SpaceRoot,
     /// Space-scoped history table rebound to the new `history_incarnation` on restore.
@@ -881,25 +883,6 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
         history_incarnation: HistoryIncarnationPolicy::None,
     },
     TableSpec {
-        name: "materialized_observations",
-        primary_key: &["space_id", "note_id", "rel_path_blake3"],
-        columns: &[
-            col("space_id", Text, false),
-            col("note_id", Text, false),
-            col("rel_path_blake3", Bytes, false),
-            col("rel_path", Text, false),
-            col("inode", Int, true),
-            col("mtime_ns", Int, true),
-            col("byte_size", Int, false),
-            col("blake3_hash", Bytes, false),
-            col("disk_identity", Bytes, false),
-            col("observed_revision", Text, false),
-            col("applied_seq", Int, false),
-        ],
-        indexes: &[],
-        history_incarnation: HistoryIncarnationPolicy::None,
-    },
-    TableSpec {
         name: "pending_purges",
         primary_key: &["space_id", "purge_id"],
         columns: &[
@@ -952,6 +935,78 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
         ],
         indexes: &[],
         history_incarnation: HistoryIncarnationPolicy::None,
+    },
+    TableSpec {
+        name: "vault_bindings",
+        history_incarnation: HistoryIncarnationPolicy::PreserveOnRestore,
+        primary_key: &["space_id", "binding_generation"],
+        columns: &[
+            col("space_id", Text, false),
+            col("binding_generation", Bytes, false),
+            col("history_incarnation", Bytes, false),
+            col("root_identity", Bytes, false),
+            col("actor_id", Text, false),
+            col("acknowledged_seq", Int, false),
+            col("active", Int, false),
+        ],
+        indexes: &["uq_vault_bindings_active", "idx_vault_bindings_root"],
+    },
+    TableSpec {
+        name: "vault_observations",
+        history_incarnation: HistoryIncarnationPolicy::None,
+        primary_key: &["space_id", "binding_generation", "note_id"],
+        columns: &[
+            col("space_id", Text, false),
+            col("binding_generation", Bytes, false),
+            col("note_id", Text, false),
+            col("rel_path", Text, false),
+            col("path_key", Text, false),
+            col("path_key_blake3", Bytes, false),
+            col("disk_identity", Bytes, false),
+            col("byte_size", Int, false),
+            col("mtime_seconds", Int, false),
+            col("mtime_nanos", Int, false),
+            col("disk_digest", Bytes, false),
+            col("observed_revision", Text, false),
+            col("carrier_digest", Bytes, false),
+        ],
+        indexes: &[
+            "uq_vault_observations_path",
+            "idx_vault_observations_note",
+            "idx_vault_observations_path_digest",
+            "idx_vault_observations_identity",
+            "idx_vault_observations_digest",
+        ],
+    },
+    TableSpec {
+        name: "vault_handoffs",
+        history_incarnation: HistoryIncarnationPolicy::None,
+        primary_key: &["space_id", "binding_generation", "note_id"],
+        columns: &[
+            col("space_id", Text, false),
+            col("binding_generation", Bytes, false),
+            col("note_id", Text, false),
+            col("rel_path", Text, false),
+            col("path_key", Text, false),
+            col("path_key_blake3", Bytes, false),
+            col("disk_identity", Bytes, false),
+            col("byte_size", Int, false),
+            col("mtime_seconds", Int, false),
+            col("mtime_nanos", Int, false),
+            col("disk_digest", Bytes, false),
+            col("observed_revision", Text, false),
+            col("carrier_digest", Bytes, false),
+            col("successor_note_id", Text, true),
+            col("successor_revision", Text, true),
+            col("purge_seq", Int, false),
+        ],
+        indexes: &[
+            "idx_vault_handoffs_note",
+            "idx_vault_handoffs_successor",
+            "idx_vault_handoffs_path",
+            "idx_vault_handoffs_identity",
+            "idx_vault_handoffs_digest",
+        ],
     },
 ];
 
@@ -1138,6 +1193,9 @@ pub const NARROW_PG_INTEGERS: &[(&str, &str)] = &[
     ("content_jobs", "required_classes_mask"),
     ("content_jobs", "attempts"),
     ("space_job_progress_versions", "required_classes_mask"),
+    ("vault_bindings", "active"),
+    ("vault_observations", "mtime_nanos"),
+    ("vault_handoffs", "mtime_nanos"),
 ];
 
 pub fn is_pg_narrow_int(table: &str, column: &str) -> bool {

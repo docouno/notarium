@@ -588,7 +588,7 @@ CREATE TABLE IF NOT EXISTS change_payloads (
 
 CREATE TABLE IF NOT EXISTS payload_owners (
     space_id TEXT NOT NULL,
-    payload_kind TEXT NOT NULL CHECK (payload_kind IN ('change_payload', 'command_receipt', 'content_job', 'materialized_observation')),
+    payload_kind TEXT NOT NULL CHECK (payload_kind IN ('change_payload', 'command_receipt', 'content_job')),
     payload_id TEXT NOT NULL,
     note_id TEXT NOT NULL,
     PRIMARY KEY (space_id, note_id, payload_kind, payload_id)
@@ -970,22 +970,6 @@ CREATE TABLE IF NOT EXISTS space_job_progress_versions (
     FOREIGN KEY (space_id) REFERENCES spaces (space_id)
 ) WITHOUT ROWID;
 
-CREATE TABLE IF NOT EXISTS materialized_observations (
-    space_id TEXT NOT NULL,
-    note_id TEXT NOT NULL,
-    rel_path_blake3 BLOB NOT NULL CHECK (typeof(rel_path_blake3) = 'blob' AND length(rel_path_blake3) = 32),
-    rel_path TEXT NOT NULL,
-    inode INTEGER,
-    mtime_ns INTEGER,
-    byte_size INTEGER NOT NULL CHECK (byte_size >= 0),
-    blake3_hash BLOB NOT NULL CHECK (typeof(blake3_hash) = 'blob' AND length(blake3_hash) = 32),
-    disk_identity BLOB NOT NULL CHECK (typeof(disk_identity) = 'blob' AND length(disk_identity) = 32),
-    observed_revision TEXT NOT NULL,
-    applied_seq INTEGER NOT NULL CHECK (applied_seq >= 1),
-    PRIMARY KEY (space_id, note_id, rel_path_blake3),
-    FOREIGN KEY (space_id, note_id) REFERENCES note_heads (space_id, note_id)
-);
-
 CREATE TABLE IF NOT EXISTS pending_purges (
     space_id TEXT NOT NULL,
     purge_id TEXT NOT NULL,
@@ -1036,6 +1020,95 @@ CREATE TABLE IF NOT EXISTS collab_checkpoints (
     PRIMARY KEY (space_id, note_id),
     FOREIGN KEY (space_id, note_id) REFERENCES collab_sessions (space_id, note_id) ON DELETE CASCADE
 );
+
+CREATE TABLE IF NOT EXISTS vault_bindings (
+    space_id TEXT NOT NULL,
+    binding_generation BLOB NOT NULL CHECK (typeof(binding_generation) = 'blob' AND length(binding_generation) = 32),
+    history_incarnation BLOB NOT NULL CHECK (typeof(history_incarnation) = 'blob' AND length(history_incarnation) = 16),
+    root_identity BLOB NOT NULL CHECK (typeof(root_identity) = 'blob' AND length(root_identity) = 32),
+    actor_id TEXT NOT NULL,
+    acknowledged_seq INTEGER NOT NULL CHECK (acknowledged_seq >= 0),
+    active INTEGER NOT NULL CHECK (active IN (0, 1)),
+    PRIMARY KEY (space_id, binding_generation),
+    FOREIGN KEY (space_id) REFERENCES spaces (space_id)
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_vault_bindings_active
+    ON vault_bindings (space_id) WHERE active = 1;
+
+CREATE INDEX IF NOT EXISTS idx_vault_bindings_root
+    ON vault_bindings (space_id, root_identity, binding_generation);
+
+CREATE TABLE IF NOT EXISTS vault_observations (
+    space_id TEXT NOT NULL,
+    binding_generation BLOB NOT NULL CHECK (typeof(binding_generation) = 'blob' AND length(binding_generation) = 32),
+    note_id TEXT NOT NULL,
+    rel_path TEXT NOT NULL,
+    path_key TEXT COLLATE BINARY NOT NULL,
+    path_key_blake3 BLOB NOT NULL CHECK (typeof(path_key_blake3) = 'blob' AND length(path_key_blake3) = 32),
+    disk_identity BLOB NOT NULL CHECK (typeof(disk_identity) = 'blob' AND length(disk_identity) = 32),
+    byte_size INTEGER NOT NULL CHECK (byte_size >= 0),
+    mtime_seconds INTEGER NOT NULL,
+    mtime_nanos INTEGER NOT NULL CHECK (mtime_nanos BETWEEN 0 AND 999999999),
+    disk_digest BLOB NOT NULL CHECK (typeof(disk_digest) = 'blob' AND length(disk_digest) = 32),
+    observed_revision TEXT NOT NULL,
+    carrier_digest BLOB NOT NULL CHECK (typeof(carrier_digest) = 'blob' AND length(carrier_digest) = 32),
+    PRIMARY KEY (space_id, binding_generation, note_id),
+    FOREIGN KEY (space_id, binding_generation) REFERENCES vault_bindings (space_id, binding_generation),
+    FOREIGN KEY (space_id, note_id) REFERENCES note_heads (space_id, note_id)
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_vault_observations_path
+    ON vault_observations (space_id, binding_generation, path_key);
+
+CREATE INDEX IF NOT EXISTS idx_vault_observations_note
+    ON vault_observations (space_id, note_id);
+
+CREATE INDEX IF NOT EXISTS idx_vault_observations_path_digest
+    ON vault_observations (space_id, path_key_blake3, binding_generation);
+
+CREATE INDEX IF NOT EXISTS idx_vault_observations_identity
+    ON vault_observations (space_id, disk_identity, binding_generation);
+
+CREATE INDEX IF NOT EXISTS idx_vault_observations_digest
+    ON vault_observations (space_id, disk_digest, binding_generation);
+
+CREATE TABLE IF NOT EXISTS vault_handoffs (
+    space_id TEXT NOT NULL,
+    binding_generation BLOB NOT NULL CHECK (typeof(binding_generation) = 'blob' AND length(binding_generation) = 32),
+    note_id TEXT NOT NULL,
+    rel_path TEXT NOT NULL,
+    path_key TEXT COLLATE BINARY NOT NULL,
+    path_key_blake3 BLOB NOT NULL CHECK (typeof(path_key_blake3) = 'blob' AND length(path_key_blake3) = 32),
+    disk_identity BLOB NOT NULL CHECK (typeof(disk_identity) = 'blob' AND length(disk_identity) = 32),
+    byte_size INTEGER NOT NULL CHECK (byte_size >= 0),
+    mtime_seconds INTEGER NOT NULL,
+    mtime_nanos INTEGER NOT NULL CHECK (mtime_nanos BETWEEN 0 AND 999999999),
+    disk_digest BLOB NOT NULL CHECK (typeof(disk_digest) = 'blob' AND length(disk_digest) = 32),
+    observed_revision TEXT NOT NULL,
+    carrier_digest BLOB NOT NULL CHECK (typeof(carrier_digest) = 'blob' AND length(carrier_digest) = 32),
+    successor_note_id TEXT,
+    successor_revision TEXT,
+    purge_seq INTEGER NOT NULL CHECK (purge_seq >= 1),
+    PRIMARY KEY (space_id, binding_generation, note_id),
+    FOREIGN KEY (space_id, binding_generation) REFERENCES vault_bindings (space_id, binding_generation),
+    CHECK ((successor_note_id IS NULL) = (successor_revision IS NULL))
+);
+
+CREATE INDEX IF NOT EXISTS idx_vault_handoffs_note
+    ON vault_handoffs (space_id, note_id, binding_generation);
+
+CREATE INDEX IF NOT EXISTS idx_vault_handoffs_successor
+    ON vault_handoffs (space_id, successor_note_id, binding_generation);
+
+CREATE INDEX IF NOT EXISTS idx_vault_handoffs_path
+    ON vault_handoffs (space_id, path_key_blake3, binding_generation);
+
+CREATE INDEX IF NOT EXISTS idx_vault_handoffs_identity
+    ON vault_handoffs (space_id, disk_identity, binding_generation);
+
+CREATE INDEX IF NOT EXISTS idx_vault_handoffs_digest
+    ON vault_handoffs (space_id, disk_digest, binding_generation);
 
 -- Archive privacy invalidation triggers: share the commit of privacy mutations.
 CREATE TRIGGER IF NOT EXISTS archive_privacy_note_heads

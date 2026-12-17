@@ -5,8 +5,9 @@ use crate::{
 };
 use notarium_core::{
     DomainError, DomainResult,
-    classes::{DocClass, authorize_field_key},
+    classes::{DocClass, VAULT_IDENTITY_FIELD, authorize_field_key},
     error::ValidationReason,
+    ids::NoteId,
     patch::{CarrierEditOrigin, CarrierPatchPlan},
     span::ByteSpan,
     value::YamlValue,
@@ -592,6 +593,163 @@ fn check_class(value: Option<&YamlValue>, expected: DocClass) -> DomainResult<()
     }
 }
 
+fn vault_class(class: DocClass) -> DomainResult<DocClass> {
+    match class {
+        DocClass::UserDoc | DocClass::EncryptedNote => Ok(class),
+        _ => Err(failure(ValidationReason::ClassMismatch)),
+    }
+}
+
+/// Read the asserted identity of an untrusted file. It carries no authority
+/// until an authenticated vault reconciler validates the current binding.
+pub fn read_vault_identity(source: &str) -> DomainResult<(DocClass, Option<NoteId>)> {
+    crate::unicode::validate_content(source)?;
+    let carrier = Carrier::scan(source)?;
+    let Some(range) = carrier.yaml else {
+        return Ok((DocClass::UserDoc, None));
+    };
+    let fields = match yaml::parse(range.slice(source)?)? {
+        YamlValue::Null => return Ok((DocClass::UserDoc, None)),
+        YamlValue::Mapping(fields) => fields,
+        _ => return Err(failure(ValidationReason::FmNotWritable)),
+    };
+    let class = vault_class(class_value(fields.get("class"))?.unwrap_or(DocClass::UserDoc))?;
+    let identity = match fields.get(VAULT_IDENTITY_FIELD) {
+        Some(YamlValue::String(value)) => Some(NoteId::parse(value)?),
+        Some(_) => return Err(failure(ValidationReason::InvalidId)),
+        None => None,
+    };
+    Ok((class, identity))
+}
+
+/// Update the filesystem identity only. All unrelated source bytes are reused.
+pub fn patch_vault_identity(
+    source: &str,
+    class: DocClass,
+    note: &NoteId,
+) -> DomainResult<CarrierPatchPlan> {
+    patch_frontmatter_impl(
+        source,
+        vault_class(class)?,
+        &[vault_identity_edit(note)],
+        true,
+    )
+}
+
+fn vault_identity_edit(note: &NoteId) -> FieldEdit {
+    FieldEdit::Set {
+        key: VAULT_IDENTITY_FIELD.into(),
+        value: YamlValue::String(note.as_str().into()),
+    }
+}
+
+/// A bound edit uses the on-disk identity for routing. Restore the dedicated
+/// field to its previous canonical value without rewriting other fields.
+pub fn restore_vault_identity(
+    source: &str,
+    canonical: &str,
+    class: DocClass,
+    note: &NoteId,
+) -> DomainResult<String> {
+    let class = vault_class(class)?;
+    let canonical_header = analyze(canonical, class)?;
+    if canonical_header.carrier.header.is_none() {
+        return strip_vault_identity(source, class);
+    }
+    let observed_header = analyze(source, class)?;
+    let projected_id = YamlValue::String(note.as_str().into());
+    if observed_header
+        .fields
+        .as_ref()
+        .and_then(|fields| fields.get(VAULT_IDENTITY_FIELD))
+        == Some(&projected_id)
+        && canonical_header
+            .fields
+            .as_ref()
+            .is_some_and(|fields| fields.get(VAULT_IDENTITY_FIELD) != Some(&projected_id))
+    {
+        // Reuse the exact canonical header when the editor kept its projection.
+        let carrier = &canonical_header.carrier;
+        let header = &canonical[..carrier.body.start()];
+        let plan = patch_frontmatter_header(header, class, carrier, &[vault_identity_edit(note)])?;
+        let projected = patch::apply(header, &plan)?;
+        if projected == source[..observed_header.carrier.body.start()] {
+            let body = observed_header.carrier.body.slice(source)?;
+            let size = header.len() + body.len();
+            if size > notarium_core::document::MAX_BLOB_BYTES {
+                return Err(failure(ValidationReason::InvalidRange));
+            }
+            let mut restored = String::with_capacity(size);
+            restored.push_str(header);
+            restored.push_str(body);
+            if class == DocClass::EncryptedNote {
+                // The observed body is new input and still needs full validation.
+                crate::encrypted::validate(&restored)?;
+            }
+            return Ok(restored);
+        }
+    }
+    let canonical_fields = canonical_header
+        .fields
+        .as_ref()
+        .ok_or_else(|| failure(ValidationReason::FmNotWritable))?;
+    rewrite_vault_identity(
+        source,
+        class,
+        canonical_fields.get(VAULT_IDENTITY_FIELD),
+        false,
+    )
+}
+
+/// The writer receives the claimed identity separately from the imported data.
+pub fn strip_vault_identity(source: &str, class: DocClass) -> DomainResult<String> {
+    rewrite_vault_identity(source, vault_class(class)?, None, true)
+}
+
+/// Remove only the projected vault identity while keeping an otherwise empty
+/// frontmatter block intact for base-digest matching against older revisions.
+pub fn strip_vault_identity_keeping_header(source: &str, class: DocClass) -> DomainResult<String> {
+    rewrite_vault_identity(source, vault_class(class)?, None, false)
+}
+
+fn rewrite_vault_identity(
+    source: &str,
+    class: DocClass,
+    value: Option<&YamlValue>,
+    drop_empty_header: bool,
+) -> DomainResult<String> {
+    let edit = match value {
+        Some(value) => FieldEdit::Set {
+            key: VAULT_IDENTITY_FIELD.into(),
+            value: value.clone(),
+        },
+        None => FieldEdit::Unset {
+            key: VAULT_IDENTITY_FIELD.into(),
+        },
+    };
+    let plan = patch_frontmatter_impl(source, class, &[edit], true)?;
+    if plan.edits.is_empty() {
+        return Ok(source.to_owned());
+    }
+    let mut changed = patch::apply(source, &plan)?;
+    if drop_empty_header {
+        let carrier = Carrier::scan(&changed)?;
+        if let Some(yaml) = carrier.yaml
+            && yaml.slice(&changed)?.trim().is_empty()
+        {
+            // Keep the delimiters if dropping them would turn a Markdown
+            // rule into YAML or consume a leading body character as a BOM.
+            let body = carrier.body.slice(&changed)?;
+            if Carrier::scan(body).is_ok_and(|parsed| parsed.body.start() == 0) {
+                changed.replace_range(carrier.bom_end..carrier.body.start(), "");
+            } else {
+                changed.replace_range(yaml.start()..yaml.end(), "");
+            }
+        }
+    }
+    Ok(changed)
+}
+
 /// Used for frontmatter and closed nota mappings. Returns original-source coordinates.
 pub(crate) fn edit_mapping(
     source: &str,
@@ -689,13 +847,26 @@ fn finish_mapping(
         }
     }
     insertions.extend(block_insertions);
+    let removing_identity = edits.len() == 1 && removed.contains(VAULT_IDENTITY_FIELD);
     if let Some(close) = concrete.flow_close {
         let remaining: Vec<_> = concrete
             .entries
             .iter()
             .filter(|e| !removed.contains(&e.key))
             .collect();
-        if !removed.is_empty() {
+        if removing_identity
+            && let Some(index) = concrete
+                .entries
+                .iter()
+                .position(|e| e.key == VAULT_IDENTITY_FIELD)
+        {
+            // The vault inserts a separator before its ID. Keep any later
+            // separators, even if an editor appended fields after the ID.
+            // Only a first entry needs to take its following comma instead.
+            if let Some(comma) = concrete.commas.get(index.saturating_sub(1)) {
+                result.push((*comma, String::new()));
+            }
+        } else if !removed.is_empty() {
             let mut commas = concrete.commas.iter().peekable();
             let mut keep_commas = BTreeSet::new();
             for pair in remaining.windows(2) {
@@ -716,16 +887,21 @@ fn finish_mapping(
             }
         }
         if !insertions.is_empty() {
-            let sep = if remaining.is_empty() {
-                ""
-            } else if removed.is_empty()
-                && concrete.commas.last().is_some_and(|c| {
-                    c.start() >= remaining.last().unwrap().values.last().unwrap().end()
-                })
-            {
-                " "
-            } else {
-                ", "
+            let trailing = concrete.commas.last().filter(|comma| {
+                removed.is_empty()
+                    && remaining
+                        .last()
+                        .is_some_and(|last| comma.start() >= last.values.last().unwrap().end())
+            });
+            let (at, sep) = match trailing {
+                // Insert before a user's trailing comma so a copy can remove
+                // just the generated separator and ID, including in flow YAML.
+                Some(comma) if matches!(edits, [edit] if edit.key() == VAULT_IDENTITY_FIELD) => {
+                    (comma.start(), ", ")
+                }
+                Some(_) => (close, " "),
+                None if remaining.is_empty() => (close, ""),
+                None => (close, ", "),
             };
             let inserted_bytes: usize = sep
                 .len()
@@ -735,10 +911,7 @@ fn finish_mapping(
             if base_size.saturating_add(inserted_bytes) > yaml::MAX_YAML_BYTES {
                 return Err(DomainError::validation(ValidationReason::InvalidYaml));
             }
-            result.push((
-                span(close, close)?,
-                format!("{sep}{}", insertions.join(", ")),
-            ));
+            result.push((span(at, at)?, format!("{sep}{}", insertions.join(", "))));
         }
     } else if !insertions.is_empty() {
         let needs_leading_eol = !source.is_empty() && !source.ends_with(['\r', '\n']);
@@ -785,6 +958,11 @@ fn finish_mapping(
         } else {
             composed.push((bytes, text));
         }
+    }
+    // Validate the final text. Even a temporary blank line after a |+
+    // scalar would count as user data and fail the semantic comparison.
+    if removing_identity {
+        remove_vault_spacing(source, &mut composed)?;
     }
     verify_mapping_splices(source, &composed, desired)?;
     Ok(composed)
@@ -1005,6 +1183,45 @@ pub fn patch_frontmatter(
     expected: DocClass,
     edits: &[FieldEdit],
 ) -> DomainResult<CarrierPatchPlan> {
+    patch_frontmatter_impl(source, expected, edits, false)
+}
+
+// Ordinary YAML edits retain all trivia. The vault also owns the spacing
+// between its inserted tokens and the line occupied solely by its ID.
+fn remove_vault_spacing(yaml: &str, edits: &mut Vec<(ByteSpan, String)>) -> DomainResult<()> {
+    let (Some((first, _)), Some((last, _))) = (edits.first(), edits.last()) else {
+        return Ok(());
+    };
+    if !edits.windows(2).all(|pair| {
+        yaml[pair[0].0.end()..pair[1].0.start()]
+            .bytes()
+            .all(|b| matches!(b, b' ' | b'\t'))
+    }) {
+        // A comment or line break between tokens belongs to the editor.
+        return Ok(());
+    }
+    let mut start = first.start();
+    let mut end = last.end();
+    if let Some(indent) = leading(yaml, start)
+        && let Some(line) = crate::lines::with_endings(&yaml[end..]).next()
+        && crate::lines::strip_ending(line)
+            .trim_matches([' ', '\t'])
+            .is_empty()
+    {
+        start -= indent;
+        end += line.len();
+    }
+    edits.clear();
+    edits.push((span(start, end)?, String::new()));
+    Ok(())
+}
+
+fn patch_frontmatter_impl(
+    source: &str,
+    expected: DocClass,
+    edits: &[FieldEdit],
+    vault_identity: bool,
+) -> DomainResult<CarrierPatchPlan> {
     if expected == DocClass::EncryptedNote {
         crate::encrypted::validate(source)?;
     }
@@ -1013,11 +1230,30 @@ pub fn patch_frontmatter(
         return Err(failure(ValidationReason::FmNotWritable));
     }
     for edit in edits {
-        authorize_field_key(edit.key())?;
+        if !vault_identity || edit.key() != VAULT_IDENTITY_FIELD {
+            authorize_field_key(edit.key())?;
+        }
     }
     let carrier = analysis.carrier;
+    let header = &source[..carrier.body.start()];
+    let plan = patch_frontmatter_header(header, expected, &carrier, edits)?;
+    // Header edits keep their absolute byte and UTF-16 offsets. The already
+    // validated body (including any encrypted payload) is untouched.
+    Ok(CarrierPatchPlan {
+        base_content_hash: crate::content_digest(source),
+        body_range: carrier.body,
+        edits: plan.edits,
+    })
+}
+
+fn patch_frontmatter_header(
+    header: &str,
+    expected: DocClass,
+    carrier: &Carrier,
+    edits: &[FieldEdit],
+) -> DomainResult<CarrierPatchPlan> {
     let splices = if let Some(range) = carrier.yaml {
-        edit_mapping(range.slice(source)?, edits, carrier.eol)?
+        edit_mapping(range.slice(header)?, edits, carrier.eol)?
             .into_iter()
             .map(|(s, v)| {
                 Ok((
@@ -1042,7 +1278,6 @@ pub fn patch_frontmatter(
     };
     // A caller may also shorten the body. Validate only the edited prefix
     // here so the blob limit applies to the combined document at apply time.
-    let header = &source[..carrier.body.start()];
     let plan = patch::plan(header, span(header.len(), header.len())?, splices)?;
     let changed = patch::apply(header, &plan)?;
     let after = analyze(&changed, expected)?;
@@ -1053,13 +1288,7 @@ pub fn patch_frontmatter(
     if !edits.is_empty() {
         validate_field_budget(after.fields.as_ref())?;
     }
-    // Header edits keep their absolute byte and UTF-16 offsets. The already
-    // validated body (including any encrypted payload) is untouched.
-    Ok(CarrierPatchPlan {
-        base_content_hash: crate::content_digest(source),
-        body_range: carrier.body,
-        edits: plan.edits,
-    })
+    Ok(plan)
 }
 pub fn set_field(
     source: &str,
@@ -1083,6 +1312,46 @@ pub fn unset_field(source: &str, expected: DocClass, key: &str) -> DomainResult<
 #[cfg(test)]
 mod root_writeability_tests {
     use super::*;
+
+    #[test]
+    fn vault_identity_restore_reuses_the_header_and_validates_the_new_encrypted_body() {
+        let note = NoteId::from_bytes([6; 16]);
+        let class = DocClass::EncryptedNote;
+        let armor = include_str!("../tests/fixtures/age-v1.asc").trim_end();
+        let header = "\u{feff}---\r\nclass: encrypted-note # keep\r\n---\r\n";
+        let canonical = format!("{header}# Original\n\n```age\n{armor}\n```\n");
+        let plan = patch_vault_identity(&canonical, class, &note).unwrap();
+        let projected = patch::apply(&canonical, &plan).unwrap();
+        let edited = projected.replace("# Original", "# Edited");
+        assert_eq!(
+            restore_vault_identity(&edited, &canonical, class, &note).unwrap(),
+            canonical.replace("# Original", "# Edited"),
+        );
+
+        let invalid = edited.replace("# Edited", "Unexpected plaintext");
+        assert_eq!(
+            restore_vault_identity(&invalid, &canonical, class, &note),
+            Err(DomainError::UnsafePlaintextOutsideAgeFence),
+        );
+    }
+
+    #[test]
+    fn vault_identity_removal_preserves_appended_flow_fields_and_trailing_comma() {
+        let note = NoteId::from_bytes([6; 16]);
+        let class = DocClass::UserDoc;
+        let publish = |source: &str| {
+            let plan = patch_vault_identity(source, class, &note).unwrap();
+            patch::apply(source, &plan).unwrap()
+        };
+        let original = "---\n{status: draft,   }\n---\nBody\n";
+        let edited = publish(original).replace(",   }", ", who: ok,   }");
+        let expected = "---\n{status: draft, who: ok,   }\n---\nBody\n";
+        assert_eq!(strip_vault_identity(&edited, class).unwrap(), expected);
+        let restored = restore_vault_identity(&edited, original, class, &note).unwrap();
+        assert_eq!(restored, expected);
+        let republished = publish(&restored);
+        assert_eq!(strip_vault_identity(&republished, class).unwrap(), expected);
+    }
 
     #[test]
     fn empty_yaml_has_no_class_but_non_mapping_documents_remain_ambiguous() {

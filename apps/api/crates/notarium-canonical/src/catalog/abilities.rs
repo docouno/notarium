@@ -160,7 +160,7 @@ pub(super) async fn preload_ability_notes_batch_tx(
     })
 }
 
-pub(super) async fn classify_ability_scope_tx(
+pub(crate) async fn classify_ability_scope_tx(
     tx: &mut BackendConn<'_>,
     space: &SpaceRecord,
     parent_folder_id: &FolderId,

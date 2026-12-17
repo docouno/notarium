@@ -121,29 +121,32 @@ async fn assert_carrier_metadata(
 
 struct ObservationEvidence {
     committed: Committed<NoteRevision>,
-    observed_digest: ContentDigest,
-    observed_size: usize,
+    merged_digest: ContentDigest,
+    merged_size: usize,
     grant: GrantId,
 }
 
-const OBSERVATION_EVIDENCE_QUERY: &str = "SELECT effect.effect_msgpack, receipt.effect_msgpack, o.blake3_hash, o.byte_size
+const OBSERVATION_EVIDENCE_QUERY: &str = "SELECT effect.effect_msgpack, receipt.effect_msgpack, rev.rev_id, rev.content_blake3, h.byte_size
       FROM change_commands c
       JOIN change_payloads effect ON effect.space_id = c.space_id AND effect.payload_id = c.payload_id
       JOIN command_receipts r ON r.space_id = c.space_id
            AND r.history_incarnation = c.history_incarnation AND r.canonical_seq = c.last_seq
       JOIN change_payloads receipt ON receipt.space_id = r.space_id
            AND receipt.payload_id = r.response_payload_id
-      JOIN materialized_observations o ON o.space_id = c.space_id AND o.applied_seq = c.last_seq
+      JOIN revisions rev ON rev.space_id = c.space_id
+           AND rev.history_incarnation = c.history_incarnation
+           AND rev.space_seq = c.last_seq AND rev.entity_type = 'note'
+      JOIN note_heads h ON h.space_id = rev.space_id AND h.note_id = rev.entity_key
      WHERE c.space_id = $1 AND c.last_seq = $2";
 
-type StoredObservationEvidence = (Vec<u8>, Vec<u8>, Vec<u8>, i64);
+type StoredObservationEvidence = (Vec<u8>, Vec<u8>, String, Vec<u8>, i64);
 
 impl ObservationEvidence {
     fn receipt(&self) -> &MutationReceiptToken {
         &self.committed.receipt
     }
 
-    fn assert(&self, (effect, receipt, digest, size): StoredObservationEvidence) {
+    fn assert(&self, (effect, receipt, rev_id, digest, size): StoredObservationEvidence) {
         let effect = EffectEnvelopeV1::decode(&effect).unwrap();
         let EffectBodyV1::Notes { notes } = effect.body else {
             panic!("expected note field effects");
@@ -167,11 +170,9 @@ impl ObservationEvidence {
                 .originating_grant,
             self.grant,
         );
-        assert_eq!(
-            digest.as_slice(),
-            self.observed_digest.as_bytes().as_slice()
-        );
-        assert_eq!(size, self.observed_size as i64);
+        assert_eq!(rev_id, self.committed.value.revision.as_str());
+        assert_eq!(digest.as_slice(), self.merged_digest.as_bytes().as_slice());
+        assert_eq!(size, self.merged_size as i64);
     }
 }
 
@@ -301,7 +302,6 @@ async fn canonical_room_command_settlement(store: &CanonicalStore) -> Observatio
     let observed =
         patch::apply(&updated, &set_status(note.clone(), &updated, "active").plan).unwrap();
     let observed_digest = content_digest(&observed);
-    let observed_size = observed.len();
     let merged = format!("{observed}\nPeer edit.\n");
     let observation = command(
         &ctx,
@@ -325,6 +325,7 @@ async fn canonical_room_command_settlement(store: &CanonicalStore) -> Observatio
                 yrs_snapshot: vec![2, 0],
                 ..settlement.clone()
             },
+            None,
         )
         .await
         .unwrap()
@@ -398,8 +399,8 @@ async fn canonical_room_command_settlement(store: &CanonicalStore) -> Observatio
     rejects_superseded_filename_pin(store, &ctx, note, durable.session, &merged).await;
     ObservationEvidence {
         committed: second,
-        observed_digest,
-        observed_size,
+        merged_digest: content_digest(&merged),
+        merged_size: merged.len(),
         grant: ctx.auth().grant().clone(),
     }
 }
