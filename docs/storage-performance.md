@@ -118,11 +118,11 @@ The report separates end-to-end move latency from the elapsed time of the
 subtree checks. `folder_checks` covers locks and project boundaries on every
 move. `depth_checks` runs only on moves to the deeper parent. The
 `note_class_checks` probe runs on every plain move and zero times on the two
-fully authorized profiles. The plain move checks the partial index of
-profiles and skills, including those in the trash. A separate preflight grants
-`AbilityWrite` and limits writes to `UserDoc`. It must execute one scan across
-all classes present. A missing timing distribution means that guard never ran
-on a verified move.
+fully authorized profiles. A separate preflight grants `AbilityWrite` and
+limits writes to `UserDoc`. Both this preflight and the plain move must probe
+the partial index of active and trashed notes outside `UserDoc`. The index
+is empty on this fixture. A missing timing distribution means that guard
+never ran on a verified move.
 
 Row triggers count all inserts, updates and deletes on note heads, folder
 heads and revisions except for the moved folder itself. The promotion and

@@ -31,6 +31,7 @@ async fn project_mutations_on_both_drivers() {
         nested_commands(&store, &ctx, &root).await;
         reserved_directories(&store, &ctx).await;
         hidden_profile(&store, &ctx, &root).await;
+        mixed_classes(&store, &ctx).await;
 
         let shared = store
             .create_space(CreateSpaceSpec {
@@ -905,8 +906,7 @@ async fn hidden_profile(store: &CanonicalStore, ctx: &SpaceContext, root: &Folde
         .unwrap();
 
     // A Profile is private to the Space even under an ordinary directory.
-    // The full-class grant takes the indexed probe. Narrower grants inspect
-    // descendant classes along with the ordinary subtree write check.
+    // Both broad and narrow grants must include it in the indexed probe.
     let restricted = make_human_ctx(
         scope,
         owner.clone(),
@@ -991,6 +991,87 @@ async fn hidden_profile(store: &CanonicalStore, ctx: &SpaceContext, root: &Folde
         .rename_folder(pinned(ctx, root), rename("after-purge"))
         .await
         .unwrap();
+}
+
+async fn mixed_classes(store: &CanonicalStore, ctx: &SpaceContext) {
+    use notarium_core::ports::FolderWriteCheck;
+    let (parent, _, _) = store
+        .create_folder(folder(ctx, 55, None, "mixed"))
+        .await
+        .unwrap();
+    let (leaf, _, _) = store
+        .create_folder(folder(ctx, 56, Some(&parent.folder_id), "inner"))
+        .await
+        .unwrap();
+    let revision = get(store, ctx, &parent.folder_id).await.revision;
+    let check = |classes: &[DocClass]| {
+        let editor = make_human_ctx(
+            ctx.scope(),
+            ctx.auth().principal().clone(),
+            SpaceGrant {
+                role: SpaceRole::Editor,
+                read_classes: DocClass::all(),
+                write_classes: classes.iter().copied().collect(),
+                project_root: None,
+            },
+            true,
+            true,
+        );
+        store.authorize_folder_subtree_write(
+            editor,
+            parent.folder_id.clone(),
+            FolderWriteCheck::Live(revision.clone()),
+        )
+    };
+    let add = |id, class, carrier| {
+        store.create_note(
+            ctx.clone(),
+            next_mutation(
+                ctx.scope(),
+                ctx.auth().principal(),
+                CreateNote {
+                    folder_page: false,
+                    note: sample_note_id(id),
+                    parent: Some(leaf.folder_id.clone()),
+                    slug: format!("note-{id}"),
+                    class,
+                    carrier,
+                },
+            ),
+        )
+    };
+    let denied = PortError::Domain(DomainError::SpaceReadOnly);
+    check(&[DocClass::UserDoc]).await.unwrap();
+    add(
+        55,
+        DocClass::EncryptedNote,
+        valid_encrypted_carrier("Private"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(check(&[DocClass::UserDoc]).await.unwrap_err(), denied);
+    check(&[DocClass::EncryptedNote]).await.unwrap();
+    add(56, DocClass::UserDoc, "# Plain\n".into())
+        .await
+        .unwrap();
+    assert_eq!(check(&[DocClass::EncryptedNote]).await.unwrap_err(), denied);
+    let both = [DocClass::UserDoc, DocClass::EncryptedNote];
+    check(&both).await.unwrap();
+    add(
+        57,
+        DocClass::AgentMemory,
+        "---\nclass: agent-memory\ntitle: Memo\n---\n".into(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(check(&both).await.unwrap_err(), denied);
+    check(&[
+        DocClass::UserDoc,
+        DocClass::EncryptedNote,
+        DocClass::AgentMemory,
+    ])
+    .await
+    .unwrap();
 }
 
 async fn races(store: &CanonicalStore, ctx: &SpaceContext) {

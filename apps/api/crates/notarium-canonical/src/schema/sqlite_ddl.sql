@@ -199,9 +199,9 @@ CREATE INDEX IF NOT EXISTS idx_note_heads_active_skills
     ON note_heads (space_id, parent_folder_id, note_id)
     WHERE doc_class = 'skill' AND lifecycle_state = 'active';
 
-CREATE INDEX IF NOT EXISTS idx_note_heads_guard_classes
+CREATE INDEX IF NOT EXISTS idx_note_heads_non_user_docs
     ON note_heads (space_id, parent_folder_id, doc_class)
-    WHERE lifecycle_state <> 'purged' AND doc_class IN ('profile','skill');
+    WHERE lifecycle_state <> 'purged' AND doc_class <> 'user-doc';
 
 CREATE INDEX IF NOT EXISTS idx_note_heads_created_seq
     ON note_heads (space_id, created_seq, note_id);

@@ -216,7 +216,7 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
             "uq_note_heads_active_sibling",
             "idx_note_heads_parent_lifecycle",
             "idx_note_heads_active_skills",
-            "idx_note_heads_guard_classes",
+            "idx_note_heads_non_user_docs",
             "idx_note_heads_created_seq",
             "idx_note_heads_export_access",
             "idx_note_heads_keyset",

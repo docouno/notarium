@@ -556,6 +556,28 @@ async fn wide_subtree_probes_children_by_parent_before_analyze() {
             if phase == "post-ANALYZE" {
                 conn.execute_batch("ANALYZE").unwrap();
             }
+            let guards = include_str!("../../src/domain/folder_classes.sqlite.sql");
+            let plan = conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {guards}"))
+                .unwrap()
+                .query_map(
+                    rusqlite::params![scope.space_id.as_str(), source.as_str(), false],
+                    |row| row.get::<_, String>(3),
+                )
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+                .join("\n");
+            assert!(
+                plan.contains("idx_note_heads_non_user_docs (space_id=? AND parent_folder_id=?)")
+                    && plan.contains(
+                        "idx_note_heads_parent_lifecycle (space_id=? AND parent_folder_id=?"
+                    )
+                    && plan.contains(
+                        "idx_folder_heads_parent_lifecycle (space_id=? AND parent_folder_id=?"
+                    ),
+                "{phase} folder class probes:\n{plan}"
+            );
             let mut comp_plan = conn
                 .prepare(&format!("EXPLAIN QUERY PLAN {COMPACTION_CANDIDATES_SQL}"))
                 .unwrap();
@@ -1156,6 +1178,39 @@ async fn wide_subtree_probes_children_by_parent_before_analyze() {
         "{details}"
     );
     assert!(!details.contains("Seq Scan on folder_heads"), "{details}");
+
+    // Both checks must stay scoped to the current parent, even with no
+    // statistics. A scan of all siblings at every level is quadratic.
+    for (locks, query) in [
+        (
+            true,
+            include_str!("../../src/domain/folder_locks.postgres.sql"),
+        ),
+        (
+            false,
+            include_str!("../../src/domain/folder_classes.postgres.sql"),
+        ),
+    ] {
+        let explain = format!("EXPLAIN (COSTS OFF) {query}");
+        let query = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(explain))
+            .bind(scope.space_id.as_str())
+            .bind(source.as_str());
+        let query = if locks {
+            query.bind(1_i32)
+        } else {
+            query.bind(false)
+        };
+        let plan = query.fetch_all(&mut conn).await.unwrap().join("\n");
+        let seeks = |column: &str| {
+            plan.lines()
+                .any(|line| line.contains("Index Cond:") && line.contains(column))
+        };
+        assert!(seeks("parent_folder_id = parent.folder_id"), "{plan}");
+        if !locks {
+            assert!(seeks("parent_folder_id = s.folder_id"), "{plan}");
+            assert!(!plan.contains("Seq Scan on note_heads"), "{plan}");
+        }
+    }
 
     // Seed rank revisions (with 3-part keys) and view_rank_overlays on PG16,
     // ANALYZE, and verify PG16 EXPLAIN plans for `ranks_at_batch` and all 4 purge DELETEs.
