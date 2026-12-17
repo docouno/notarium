@@ -1153,6 +1153,16 @@ pub(crate) fn decode_memory_slot(
     Ok(Some(MemorySlotBinding { target, category }))
 }
 
+fn decode_note_parent(raw: &str) -> Result<FolderId, PortError> {
+    FolderId::parse(raw)
+        .map_err(|_| internal_not_committed("corrupt_note_parent", "invalid parent_folder_id"))
+}
+
+fn decode_note_revision(raw: &str) -> Result<RevisionId, PortError> {
+    RevisionId::parse(raw)
+        .map_err(|_| internal_not_committed("corrupt_note_rev", "invalid head_rev_id"))
+}
+
 #[derive(sqlx::FromRow)]
 pub(crate) struct RawNoteHead {
     parent_folder_id: String,
@@ -1220,11 +1230,8 @@ impl RawNoteHead {
         space_id: &SpaceId,
         note_id: &NoteId,
     ) -> Result<NoteHeadRow, PortError> {
-        let parent_folder_id = FolderId::parse(&self.parent_folder_id).map_err(|_| {
-            internal_not_committed("corrupt_note_parent", "invalid parent_folder_id")
-        })?;
-        let head_rev_id = RevisionId::parse(&self.head_rev_id)
-            .map_err(|_| internal_not_committed("corrupt_note_rev", "invalid head_rev_id"))?;
+        let parent_folder_id = decode_note_parent(&self.parent_folder_id)?;
+        let head_rev_id = decode_note_revision(&self.head_rev_id)?;
         let content_digest = self.content_blake3.map(decode_note_digest).transpose()?;
         let byte_size = u64::try_from(self.byte_size)
             .map_err(|_| internal_not_committed("corrupt_byte_size", "negative byte_size"))?;
@@ -1390,11 +1397,8 @@ pub(crate) async fn load_note_heads_batch_tx(
         {
             let note_id = NoteId::parse(&nid_raw)
                 .map_err(|_| internal_not_committed("corrupt_note_id", "invalid note_id"))?;
-            let parent_folder_id = FolderId::parse(&parent_raw).map_err(|_| {
-                internal_not_committed("corrupt_note_parent", "invalid parent_folder_id")
-            })?;
-            let head_rev_id = RevisionId::parse(&rev_raw)
-                .map_err(|_| internal_not_committed("corrupt_note_rev", "invalid head_rev_id"))?;
+            let parent_folder_id = decode_note_parent(&parent_raw)?;
+            let head_rev_id = decode_note_revision(&rev_raw)?;
             let content_digest = digest.map(decode_note_digest).transpose()?;
             out.insert(
                 note_id.clone(),
@@ -2614,33 +2618,67 @@ impl FolderAncestryCache {
         note: &NoteId,
         active_only: bool,
     ) -> Result<Option<(ResourceFacts, Lifecycle, RevisionId)>, PortError> {
-        if crate::runtime::is_note_purge_fenced_tx(tx, &space.id, note.as_str()).await? {
-            return Ok(None);
+        // Rechecks after blob reads or before event delivery need the current placement
+        // and revision together with the purge fence, without large title keys.
+        #[derive(sqlx::FromRow)]
+        struct AccessRow {
+            parent_folder_id: String,
+            doc_class: String,
+            head_rev_id: String,
+            lifecycle_state: String,
+            memory_slot_kind: Option<String>,
+            memory_slot_owner: Option<String>,
+            memory_slot_category: Option<String>,
         }
-        let Some(head) = load_note_head_row_opt_tx(tx, &space.id, note).await? else {
+        let row = crate::sql_exec::on_backend!(tx, |conn| sqlx::query_as::<_, AccessRow>(
+            "SELECT parent_folder_id, doc_class, head_rev_id, lifecycle_state,
+                    memory_slot_kind, memory_slot_owner, memory_slot_category
+             FROM note_heads WHERE space_id = $1 AND note_id = $2
+               AND NOT EXISTS (SELECT 1 FROM revision_purge_fences
+                               WHERE space_id = $1 AND note_id = $2)",
+        )
+        .bind(space.id.as_str())
+        .bind(note.as_str())
+        .fetch_optional(&mut **conn)
+        .await)
+        .map_err(|err| {
+            if tx.is_postgres() {
+                crate::runtime::pg_read_error("pg_live_note_facts", err)
+            } else {
+                internal_not_committed("sqlite_live_note_facts", err.to_string())
+            }
+        })?;
+        let Some(row) = row else {
             return Ok(None);
         };
-        if head.lifecycle == Lifecycle::Purged
-            || (active_only && head.lifecycle != Lifecycle::Active)
-        {
+        let lifecycle = lifecycle_from_db(&row.lifecycle_state)?;
+        if lifecycle == Lifecycle::Purged || (active_only && lifecycle != Lifecycle::Active) {
             return Ok(None);
         }
+        let parent = decode_note_parent(&row.parent_folder_id)?;
+        let revision = decode_note_revision(&row.head_rev_id)?;
+        let slot = decode_memory_slot(
+            &space.id,
+            row.memory_slot_kind,
+            row.memory_slot_owner,
+            row.memory_slot_category,
+        )?;
         let (facts, anc) = self
             .build_resource_facts_tx(
                 tx,
                 space,
-                &head.parent_folder_id,
-                head.doc_class,
-                head.memory_slot.as_ref(),
-                Some(head.note_id.clone()),
+                &parent,
+                doc_class_from_db(&row.doc_class)?,
+                slot.as_ref(),
+                Some(note.clone()),
                 active_only,
             )
             .await?;
-        let effective = combine_lifecycle(head.lifecycle, anc.folder_lifecycle);
+        let effective = combine_lifecycle(lifecycle, anc.folder_lifecycle);
         if effective == Lifecycle::Purged || (active_only && effective != Lifecycle::Active) {
             return Ok(None);
         }
-        Ok(Some((facts, effective, head.head_rev_id)))
+        Ok(Some((facts, effective, revision)))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4125,6 +4163,78 @@ async fn ancestry_caches_only_requested_paths_and_roots_per_visibility_mode() {
         .await
         .unwrap();
     assert_eq!(cache.resolved.len(), 6);
+}
+
+#[tokio::test]
+async fn live_note_facts_need_only_placement_revision_and_purge_fence() {
+    use notarium_core::auth::{SpaceKind, SpaceLifecycle};
+    use sqlx::Connection;
+
+    let mut conn = sqlx::SqliteConnection::connect("sqlite::memory:")
+        .await
+        .unwrap();
+    let space = Space {
+        id: SpaceId::from_bytes([1; 16]),
+        kind: SpaceKind::Personal,
+        lifecycle: SpaceLifecycle::Active,
+    };
+    let note = NoteId::from_bytes([2; 16]);
+    let root = FolderId::from_bytes([3; 16]);
+    let revision = RevisionId::from_bytes([4; 16]);
+    sqlx::query(
+        "CREATE TEMP TABLE folder_heads AS SELECT ?1 AS space_id, ?2 AS folder_id,
+                NULL AS parent_folder_id, 1 AS is_root, 1 AS is_project, 'root' AS slug,
+                'root' AS slug_fold, NULL AS write_lock_json, 'active' AS lifecycle_state,
+                NULL AS cover_note_id, ?3 AS head_rev_id, 1 AS updated_seq",
+    )
+    .bind(space.id.as_str())
+    .bind(root.as_str())
+    .bind(RevisionId::from_bytes([5; 16]).as_str())
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    // A project memory at the root needs its binding even for a visibility recheck.
+    sqlx::query(
+        "CREATE TEMP TABLE note_heads AS SELECT ?1 AS space_id, ?2 AS note_id,
+                ?3 AS parent_folder_id, 'agent-memory' AS doc_class, ?4 AS head_rev_id,
+                'active' AS lifecycle_state, 'project' AS memory_slot_kind,
+                ?3 AS memory_slot_owner, 'topic' AS memory_slot_category",
+    )
+    .bind(space.id.as_str())
+    .bind(note.as_str())
+    .bind(root.as_str())
+    .bind(revision.as_str())
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    sqlx::query("CREATE TEMP TABLE revision_purge_fences AS SELECT ?1 AS space_id, ?2 AS note_id")
+        .bind(SpaceId::from_bytes([6; 16]).as_str())
+        .bind(note.as_str())
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let mut cache = FolderAncestryCache::default();
+    let (facts, lifecycle, head) = cache
+        .live_note_facts(&mut BackendConn::Sqlite(&mut conn), &space, &note, true)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(facts.project, Some(root));
+    assert_eq!(lifecycle, Lifecycle::Active);
+    assert_eq!(head, revision);
+
+    sqlx::query("INSERT INTO revision_purge_fences SELECT space_id, note_id FROM note_heads")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let mut tx = BackendConn::Sqlite(&mut conn);
+    assert!(
+        cache
+            .live_note_facts(&mut tx, &space, &note, false)
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[tokio::test]
