@@ -21,7 +21,7 @@ use notarium_core::{
     classes::DocClass,
     error::{BudgetKind, CommitEffect, PortError, ValidationReason},
     ids::*,
-    model::{FolderRef, Lifecycle},
+    model::FolderRef,
     ports::{control::*, *},
 };
 use std::{
@@ -822,19 +822,10 @@ impl EmbeddingProviderPort for ProviderService {
                     space_id: ctx.scope().space_id.clone(),
                     folder_id,
                 };
-                let folder = self
-                    .control
-                    .catalog
-                    .folder(
-                        AccountContext::new(ctx.auth().clone(), ctx.budget.clone()),
-                        reference.clone(),
-                    )
-                    .await?;
+                let account = AccountContext::new(ctx.auth().clone(), ctx.budget.clone());
+                let folder = self.control.catalog_folder(&account, &reference).await?;
                 ctx.budget = budget.context(ctx.budget.request.clone());
-                if folder.reference != reference
-                    || folder.lifecycle != Lifecycle::Active
-                    || !folder.ancestor_folders.contains(&project.folder_id)
-                {
+                if folder.project.as_ref() != Some(&project.folder_id) {
                     return Err(DomainError::AccessDenied.into());
                 }
             }

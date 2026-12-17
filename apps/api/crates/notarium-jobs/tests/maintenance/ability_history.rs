@@ -472,6 +472,14 @@ pub(super) async fn round_trip(
     let first = Box::pin(undo_memory(store, &ctx)).await;
     let second = Box::pin(undo_memory(store, &ctx)).await;
     let board = Box::pin(rank_history::create(store, &ctx)).await;
+    let project = Box::pin(projects::exercise(
+        store,
+        control,
+        &human_context(scope, owner, true),
+        scratch,
+        &target,
+    ))
+    .await;
     let schema = Box::pin(install_schemas(store, &auth(scope, owner))).await;
     let path = scratch.join("ability-history.zip");
     let cleared = scratch.join("cleared.zip");
@@ -519,6 +527,7 @@ pub(super) async fn round_trip(
     assert_ne!(rotated.incarnation, scope.incarnation);
     board.check(&cold, &restored.histories[0]).await;
     history.check(&cold, rotated, owner).await;
+    project.check(&cold, &auth(rotated, owner)).await;
     empty_memory(&cold, &auth(rotated, owner)).await;
     let snapshot = cold
         .get_note(

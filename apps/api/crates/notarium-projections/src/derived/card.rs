@@ -7,7 +7,7 @@ use notarium_core::{
     error::{PortError, ValidationReason},
     ids::{ContentDigest, FolderId, HistoryIncarnation, NoteId, RevisionId, SpaceSeq},
     model::{HistoryScope, Lifecycle},
-    ports::PageLimit,
+    ports::{MemorySlotBinding, PageLimit},
 };
 
 use super::{
@@ -22,6 +22,7 @@ pub(crate) struct CardRow {
     pub rev_id: RevisionId,
     pub parent_folder_id: FolderId,
     pub doc_class: DocClass,
+    pub memory_slot: Option<MemorySlotBinding>,
     pub lifecycle: Lifecycle,
     pub content_digest: Option<ContentDigest>,
     pub title: String,
@@ -59,17 +60,6 @@ impl DerivedStore {
             }
             other => other.map(Some),
         }
-    }
-
-    pub(crate) async fn hydrate_list_rows(
-        &self,
-        scope: &HistoryScope,
-        cut: SpaceSeq,
-        ids: &[u32],
-        remaining: &mut usize,
-    ) -> Result<Vec<Option<CardRow>>, PortError> {
-        self.hydrate_card_rows(scope, cut, ids, remaining, CardFields::List)
-            .await
     }
 
     pub(crate) async fn hydrate_tag_candidates(
@@ -133,6 +123,7 @@ impl DerivedStore {
                         Kind::Bytes,
                         Kind::Text,
                         Kind::Text,
+                        Kind::Bytes,
                     ];
                     let (extra_size, extra_cols, join) = match fields {
                         CardFields::Preview => {
@@ -166,7 +157,8 @@ impl DerivedStore {
                     let sizes = format!(
                         "SELECT w.history_incarnation, w.projected_seq, w.seed_in_progress,
                                 n.dense_id, CAST(octet_length(n.title) AS BIGINT)
-                                + octet_length(n.slug) + {extra_size}
+                                + octet_length(n.slug) + coalesce(octet_length(n.memory_slot), 0)
+                                + {extra_size}
                          FROM space_projection_watermarks w
                          LEFT JOIN projected_notes n ON n.space_id = w.space_id AND {filter}
                          {join} WHERE w.space_id = ?"
@@ -208,7 +200,7 @@ impl DerivedStore {
                     }
                     let sql = format!(
                         "SELECT n.dense_id, n.note_id, n.rev_id, n.parent_folder_id,
-                                n.doc_class, n.lifecycle, n.content_digest, n.title, n.slug,
+                                n.doc_class, n.lifecycle, n.content_digest, n.title, n.slug, n.memory_slot,
                                 {extra_cols}
                          FROM projected_notes n {join}
                          WHERE {filter} AND n.space_id = ?"
@@ -228,6 +220,7 @@ impl DerivedStore {
                             content_digest: take(&mut cols)?,
                             title: take(&mut cols)?,
                             slug: take(&mut cols)?,
+                            memory_slot: take(&mut cols)?,
                             tags: Vec::new(),
                             view_type: None,
                             preview: String::new(),

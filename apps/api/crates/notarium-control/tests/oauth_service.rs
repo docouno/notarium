@@ -419,7 +419,7 @@ async fn oauth_authoring_concurrent_family_revocation(pg: bool) {
             input: SetAbilityMute {
                 ability: ability.identity.clone(),
                 muted: true,
-                expected_revision: None,
+                expected: None,
             },
         };
         if replay {

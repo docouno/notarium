@@ -128,6 +128,7 @@ fn note(scope: &HistoryScope, title: &str, version: u8) -> ProjectedNote {
         title_fold: title.to_lowercase(),
         preview: format!("preview {title}"),
         doc_class: DocClass::UserDoc,
+        memory_slot: None,
         lifecycle: Lifecycle::Active,
         byte_size: 20,
         content_digest: Some(ContentDigest::from_bytes([version; 32])),
@@ -287,21 +288,41 @@ async fn test_trashed_and_active_folder_path_uniqueness(store: &DerivedStore) {
 }
 
 async fn test_preview_card_byte_budget(store: &DerivedStore) {
-    use notarium_core::document::MAX_NOTE_TITLE_BYTES;
+    use notarium_core::{
+        document::MAX_NOTE_TITLE_BYTES,
+        model::FolderRef,
+        ports::{MemorySlotBinding, MemoryTarget},
+    };
 
     let history = scope(0x97, 0x98);
     let mut row = note(&history, "short", 1);
+    let binding = MemorySlotBinding {
+        target: MemoryTarget::Project {
+            folder: FolderRef {
+                space_id: history.space_id.clone(),
+                folder_id: root_folder(),
+            },
+        },
+        category: "decisions".into(),
+    };
+    row.doc_class = DocClass::AgentMemory;
+    row.memory_slot = Some(binding.clone());
+    let mut project = folder(&history, None);
+    project.is_project = true;
+    project.project_slug = Some("home".into());
+    project.project_folder_id = Some(root_folder());
     // One physical row expands to repeated result slots. Charge every
-    // UTF-8 byte in each slot, including the path and preview.
+    // UTF-8 byte and the encoded binding in each slot.
     row.title = "ж".repeat(MAX_NOTE_TITLE_BYTES / 2);
     row.title_fold.clone_from(&row.title);
-    let one = row.title.len() + "note.md".len() + row.preview.len();
+    let one =
+        row.title.len() + "note.md".len() + row.preview.len() + encode(&binding).unwrap().len();
     store
         .apply(&SpaceApply {
             expected: None,
             watermark: water(&history, seq(1)),
             mutations: vec![
-                DerivedMutation::UpsertFolder(folder(&history, None)),
+                DerivedMutation::UpsertFolder(project),
                 DerivedMutation::UpsertNote(Box::new(row)),
             ],
         })
@@ -323,6 +344,10 @@ async fn test_preview_card_byte_budget(store: &DerivedStore) {
     assert_eq!(rows[0].as_ref().unwrap().preview, "preview short");
     assert!(rows[1].is_none());
     assert_eq!(rows[2].as_ref().unwrap().path, "note.md");
+    assert_eq!(
+        rows[2].as_ref().unwrap().memory_slot.as_ref(),
+        Some(&binding)
+    );
     let mut remaining = one * 200 - 1;
     assert!(matches!(
         store
@@ -377,7 +402,13 @@ async fn test_list_card_byte_budget(store: &DerivedStore) {
 
     let mut remaining = MAX_BATCH_METADATA_BYTES;
     let rows = store
-        .hydrate_list_rows(&history, seq(1), &[1, 91, 1], &mut remaining)
+        .hydrate_card_rows(
+            &history,
+            seq(1),
+            &[1, 91, 1],
+            &mut remaining,
+            super::CardFields::List,
+        )
         .await
         .unwrap();
     let kinds: Vec<_> = rows
@@ -387,7 +418,7 @@ async fn test_list_card_byte_budget(store: &DerivedStore) {
     assert_eq!(kinds, [Some("table"), None, Some("table")]);
     assert!(matches!(
         store
-            .hydrate_list_rows(&history, seq(1), &[1; 200], &mut remaining)
+            .hydrate_card_rows(&history, seq(1), &[1; 200], &mut remaining, super::CardFields::List)
             .await,
         Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
             if diagnostic.reason == ValidationReason::BudgetExceeded
@@ -600,7 +631,7 @@ async fn test_long_lookup_keys(store: &DerivedStore) {
         .unwrap();
     assert_eq!(parent.dense_folder_id, 1);
     let descendants = store
-        .active_descendants(&history, seq(1), &parent.folder_id, &path)
+        .active_descendants(&history, seq(1), &parent.folder_id, &path, None)
         .await
         .unwrap();
     assert_eq!(

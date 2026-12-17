@@ -24,6 +24,20 @@ use std::{
 };
 pub static AUTH_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+pub fn project_info(folder: FolderRef, name: &str, slug: impl Into<String>) -> ProjectInfo {
+    let project_slug = slug.into();
+    ProjectInfo {
+        folder,
+        name: name.into(),
+        path: project_slug.clone(),
+        project_slug,
+        is_root: false,
+        archived: false,
+        parent_folder_id: Some(FolderId::from_bytes([0; 16])),
+        revision: RevisionId::from_bytes([1; 16]),
+    }
+}
+
 pub fn budget() -> CallBudget {
     CallBudget {
         request: RequestId::from_bytes([1; 16]),
@@ -226,6 +240,7 @@ impl ControlCatalogPort for Catalog {
     fn projects(
         &self,
         ctx: SpaceContext,
+        visibility: ProjectVisibility,
         page: ControlPageRequest,
     ) -> PortFuture<'_, ControlPage<ProjectInfo>> {
         Box::pin(async move {
@@ -235,6 +250,10 @@ impl ControlCatalogPort for Catalog {
                 .values()
                 .filter(|value| {
                     value.folder.space_id == ctx.scope().space_id
+                        && visibility.includes(value.archived)
+                        && ctx
+                            .auth()
+                            .can_access_project(&value.folder.space_id, &value.folder.folder_id)
                         && after
                             .as_ref()
                             .is_none_or(|after| value.folder.folder_id > *after)
@@ -282,6 +301,19 @@ impl ControlCatalogPort for Catalog {
                 .get(&(project.space_id.clone(), project.folder_id.clone()))
                 .cloned()
                 .ok_or(DomainError::ResourceNotFound.into())
+        })
+    }
+    fn root_project(&self, ctx: SpaceContext) -> PortFuture<'_, ProjectInfo> {
+        Box::pin(async move {
+            let project = self
+                .project_entries
+                .lock()
+                .unwrap()
+                .values()
+                .find(|entry| entry.folder.space_id == ctx.scope().space_id && entry.is_root)
+                .map(|entry| entry.folder.clone())
+                .ok_or(DomainError::ResourceNotFound)?;
+            self.project(ctx, project).await
         })
     }
     fn project_by_slug(&self, ctx: SpaceContext, slug: String) -> PortFuture<'_, ProjectInfo> {
@@ -511,11 +543,8 @@ impl ControlCatalogPort for Catalog {
                 .get(&(folder.space_id, folder.folder_id))
                 .cloned()
                 .ok_or(DomainError::ResourceNotFound)?;
-            ctx.auth().can_view_folder(
-                &value.space,
-                &value.reference.folder_id,
-                &value.ancestor_folders,
-            )?;
+            ctx.auth()
+                .can_view_folder(&value.space, value.project.as_ref())?;
             Ok(value)
         })
     }
@@ -533,11 +562,7 @@ impl ControlCatalogPort for Catalog {
                     && value.lifecycle == Lifecycle::Active
                     && ctx
                         .auth()
-                        .can_view_folder(
-                            &value.space,
-                            &value.reference.folder_id,
-                            &value.ancestor_folders,
-                        )
+                        .can_view_folder(&value.space, value.project.as_ref())
                         .is_ok()
                 {
                     out.insert(folder);
@@ -550,7 +575,7 @@ impl ControlCatalogPort for Catalog {
         &self,
         ctx: SpaceContext,
         folder: FolderId,
-        _expected: RevisionId,
+        check: FolderWriteCheck,
     ) -> PortFuture<'_, ()> {
         Box::pin(async move {
             let reference = FolderRef {
@@ -564,7 +589,10 @@ impl ControlCatalogPort for Catalog {
                 .get(&(reference.space_id.clone(), reference.folder_id.clone()))
                 .cloned()
                 .ok_or(DomainError::ResourceNotFound)?;
-            if value.lifecycle != Lifecycle::Active {
+            if value.lifecycle == Lifecycle::Purged
+                || (matches!(check, FolderWriteCheck::Live(_))
+                    && value.lifecycle != Lifecycle::Active)
+            {
                 return Err(DomainError::ResourceNotFound.into());
             }
             let grant = ctx
@@ -587,7 +615,7 @@ impl ControlCatalogPort for Catalog {
             let resource = ResourceFacts {
                 space: value.space,
                 class,
-                project: None,
+                project: value.project,
                 ancestor_folders: value.ancestor_folders,
                 folder_write_locked: value.write_locked,
                 note: None,
@@ -678,7 +706,7 @@ impl ControlCatalogPort for Catalog {
             let facts = ResourceFacts {
                 space: space.clone(),
                 class: notarium_core::classes::DocClass::AgentMemory,
-                project: None,
+                project: ancestors.first().cloned(),
                 ancestor_folders: ancestors,
                 folder_write_locked: false,
                 note: None,
@@ -689,14 +717,15 @@ impl ControlCatalogPort for Catalog {
                 space_id: space.id,
                 note_id: NoteId::from_bytes(digest.as_bytes()[..16].try_into().unwrap()),
             };
-            self.note_entries.lock().unwrap().insert(
-                (reference.space_id.clone(), reference.note_id.clone()),
-                CatalogNote {
+            self.note_entries
+                .lock()
+                .unwrap()
+                .entry((reference.space_id.clone(), reference.note_id.clone()))
+                .or_insert_with(|| CatalogNote {
                     reference: reference.clone(),
                     lifecycle: Lifecycle::Active,
                     facts,
-                },
-            );
+                });
             Ok(ResolvedMemoryTarget {
                 target,
                 note: reference,

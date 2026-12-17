@@ -119,7 +119,7 @@ fn grouping_distinguishes_null_bad_empty_and_absent() {
 }
 
 #[test]
-fn source_filter_keeps_legacy_shaped_relative_paths_and_nearest_project() {
+fn source_filter_resolves_relative_paths_and_nearest_project() {
     let root = FolderId::from_bytes([1; 16]);
     let project = FolderId::from_bytes([2; 16]);
     let path = FolderId::from_bytes([3; 16]);
@@ -325,6 +325,7 @@ async fn retained_board_pages_match_ordered_sql_ranks_and_exact_overlay() {
         };
         index
             .add_note(IndexNote {
+                partition: crate::index::NotePartition::UnassignedOrdinary,
                 dense,
                 id: &id(ordinal(dense)),
                 header: NoteSortHeader::new(
@@ -353,6 +354,7 @@ async fn retained_board_pages_match_ordered_sql_ranks_and_exact_overlay() {
     let l0_updated = ts(4_023);
     delta
         .replace_note(IndexNote {
+            partition: crate::index::NotePartition::UnassignedOrdinary,
             dense: 2,
             id: &id(ordinal(2)),
             header: NoteSortHeader::new(l0_updated, ts(2), 1, DocClass::UserDoc, Lifecycle::Active),
@@ -412,6 +414,7 @@ async fn retained_board_pages_match_ordered_sql_ranks_and_exact_overlay() {
         })
         .collect();
     let replacement = ProjectedNote {
+        memory_slot: None,
         space_id: scope.space_id.clone(),
         dense_id: 0,
         note_id: id(ordinal(0)),

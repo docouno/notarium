@@ -1,5 +1,6 @@
 mod link_invalidation;
 mod postgres_erasure;
+mod project_boundaries;
 mod retained_schema;
 mod sqlite_erasure;
 
@@ -58,10 +59,10 @@ fn find_checkpoint_file(
     })
 }
 
-struct Scratch(PathBuf);
+pub(super) struct Scratch(PathBuf);
 
 impl Scratch {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let tmp = std::env::temp_dir().canonicalize().unwrap();
         let dir = tmp.join(format!(
             "notarium-checkpoint-orphan-{}",
@@ -71,7 +72,7 @@ impl Scratch {
         Self(dir)
     }
 
-    fn root(&self) -> DataRoot {
+    pub(super) fn root(&self) -> DataRoot {
         DataRoot::new(&self.0)
     }
 }

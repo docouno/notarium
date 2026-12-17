@@ -4,10 +4,13 @@ use notarium_core::{
     auth::SpaceLifecycle,
     error::{PortError, ValidationReason},
     ids::SpaceId,
-    model::FolderRef,
-    ports::{AccessibleSpace, CatalogSpace, ControlPageRequest, ProjectInfo, SpaceContext},
+    model::{FolderRef, HistoryScope},
+    ports::{
+        AccessibleSpace, CatalogSpace, ControlPageRequest, ProjectInfo, ProjectVisibility,
+        SpaceContext,
+    },
 };
-use notarium_syntax::unicode::lookup_key;
+use notarium_syntax::{ability::project_slug_key, unicode::lookup_key};
 use std::collections::BTreeMap;
 
 const MAX_SPACES: usize = 4096;
@@ -70,6 +73,7 @@ pub(super) async fn visible_projects(
             .control
             .list_projects(
                 call.account(),
+                ProjectVisibility::ActiveOnly,
                 ControlPageRequest::new(CONTROL_PAGE, next.clone())?,
             )
             .await?;
@@ -178,16 +182,15 @@ pub(in super::super) async fn resolve_space_for_project(
     Ok(scope)
 }
 
-async fn accessible_space_by_slug(
-    call: &ToolCallContext<'_>,
+fn resolve_space_slug(
     slug: &str,
-) -> Result<AccessibleSpace, PortError> {
+    spaces: impl IntoIterator<Item = (String, HistoryScope)>,
+) -> Result<HistoryScope, PortError> {
     let key = lookup_key(slug);
-    let spaces = readable_spaces(call).await?;
     let mut candidates = spaces
-        .into_values()
-        .filter(|item| lookup_key(&item.slug) == key);
-    let found = candidates.next().ok_or(DomainError::ResourceNotFound)?;
+        .into_iter()
+        .filter(|(candidate, _)| lookup_key(candidate) == key);
+    let (_, found) = candidates.next().ok_or(DomainError::ResourceNotFound)?;
     if candidates.next().is_some() {
         return Err(invalid(ValidationReason::InvalidState));
     }
@@ -198,32 +201,30 @@ pub(in super::super) async fn space_by_slug(
     call: &ToolCallContext<'_>,
     slug: &str,
 ) -> Result<SpaceContext, PortError> {
-    call.space(accessible_space_by_slug(call, slug).await?.history)
+    let spaces = readable_spaces(call)
+        .await?
+        .into_values()
+        .map(|entry| (entry.slug, entry.history));
+    call.space(resolve_space_slug(slug, spaces)?)
 }
 
 pub(in super::super) async fn resolve_project_for_direct_write(
     call: &ToolCallContext<'_>,
     handle: &str,
-) -> Result<ProjectInfo, PortError> {
-    let Some(pin) = call.auth.pinned_write_space() else {
-        return resolve_project(call, handle).await;
+) -> Result<(SpaceContext, ProjectInfo), PortError> {
+    let (space, slug) = project_handle(handle)?;
+    let mut scope = if let Some(pin) = call.auth.pinned_write_space() {
+        // Check the Space ID before resolving the slug. A direct writer only
+        // needs its pinned catalog entry, regardless of other readable Spaces.
+        let entry = readable_space(call, pin).await?;
+        call.space(resolve_space_slug(space, [(entry.slug, entry.history)])?)?
+    } else {
+        space_by_slug(call, space).await?
     };
-    let (space_slug, slug) = project_handle(handle)?;
-    let pin_space = readable_space(call, pin).await?;
-    if lookup_key(&pin_space.slug) != lookup_key(space_slug) {
-        return Err(DomainError::ResourceNotFound.into());
-    }
-    let scope = call.space(pin_space.history)?;
-    let project = call
-        .registry
-        .catalog
-        .project_by_slug(scope.clone(), slug.to_owned())
-        .await?;
-    if project.folder.space_id != scope.scope().space_id {
-        return Err(invalid(ValidationReason::InvalidState));
-    }
-    admit_in_app_address(call, &scope, Some(&project.folder)).await?;
-    Ok(project)
+    let project = resolve_project_in(call, &scope, slug).await?;
+    // The writer must keep the history that resolved this address.
+    scope.budget = call.budget();
+    Ok((scope, project))
 }
 
 pub(in super::super) async fn resolve_project(
@@ -231,8 +232,15 @@ pub(in super::super) async fn resolve_project(
     handle: &str,
 ) -> Result<ProjectInfo, PortError> {
     let (space, slug) = project_handle(handle)?;
-    let entry = accessible_space_by_slug(call, space).await?;
-    let scope = call.space(entry.history)?;
+    resolve_project_in(call, &space_by_slug(call, space).await?, slug).await
+}
+
+/// Resolve the project segment of a parsed handle in its admitted Space.
+pub(in super::super) async fn resolve_project_in(
+    call: &ToolCallContext<'_>,
+    scope: &SpaceContext,
+    slug: Option<&str>,
+) -> Result<ProjectInfo, PortError> {
     let foreign_in_app = matches!(
         call.target,
         super::super::EgressTarget::InAppProvider { .. }
@@ -242,14 +250,15 @@ pub(in super::super) async fn resolve_project(
             .pinned_write_space()
             .is_some_and(|pin| pin != &scope.scope().space_id);
     if foreign_in_app {
-        admit_in_app_address(call, &scope, None).await?;
+        admit_in_app_address(call, scope, None).await?;
     }
-    let project = match call
-        .registry
-        .catalog
-        .project_by_slug(scope.clone(), slug.to_owned())
-        .await
-    {
+    let catalog = &call.registry.catalog;
+    let ctx = call.refresh_space(scope)?;
+    let lookup = match slug {
+        Some(slug) => catalog.project_by_slug(ctx, slug.to_owned()),
+        None => catalog.root_project(ctx),
+    };
+    let project = match lookup.await {
         Ok(project) => project,
         Err(err) => {
             if foreign_in_app && notarium_core::auth::PendingTaint::commits_on_error(&err) {
@@ -261,10 +270,10 @@ pub(in super::super) async fn resolve_project(
             return Err(err);
         }
     };
-    if project.folder.space_id != scope.scope().space_id {
+    if project.folder.space_id != scope.scope().space_id || (slug.is_none() && !project.is_root) {
         return Err(invalid(ValidationReason::InvalidState));
     }
-    admit_in_app_address(call, &scope, Some(&project.folder)).await?;
+    admit_in_app_address(call, scope, Some(&project.folder)).await?;
     Ok(project)
 }
 
@@ -309,19 +318,45 @@ pub(in super::super) async fn project_for_folder(
     Ok(item)
 }
 
-pub(in super::super) fn project_handle(value: &str) -> Result<(&str, &str), PortError> {
-    let (space, project) = value
-        .split_once('/')
-        .ok_or_else(|| invalid(ValidationReason::InvalidQuery))?;
+/// A bare Space slug selects its explicitly marked root. An absent project
+/// argument is handled separately by the session or chat selector.
+pub(in super::super) fn project_handle(value: &str) -> Result<(&str, Option<&str>), PortError> {
+    let (space, project) = match value.split_once('/') {
+        Some((space, project)) => (space, Some(project)),
+        None => (value, None),
+    };
     if space.is_empty()
-        || project.is_empty()
-        || project.contains('/')
         || space.len() > 255
-        || project.len() > 255
+        || project.is_some_and(|slug| slug.is_empty() || slug.contains('/') || slug.len() > 255)
         || value.chars().any(char::is_control)
     {
         return Err(invalid(ValidationReason::InvalidQuery));
     }
-    notarium_syntax::unicode::validate_component(project)?;
+    if let Some(slug) = project {
+        project_slug_key(slug)?;
+    }
     Ok((space, project))
+}
+
+#[test]
+fn project_addresses_distinguish_root_and_logical_slug() {
+    assert_eq!(project_handle("demo").unwrap(), ("demo", None));
+    assert_eq!(project_handle("demo/con").unwrap(), ("demo", Some("con")));
+    for bad in [
+        "",
+        "/",
+        "/team",
+        "demo/",
+        "demo/n/a",
+        "demo/..",
+        "demo/.abilities",
+        "demo/.project-abilities",
+        "demo/.notarium",
+        "demo/\n",
+    ] {
+        assert!(project_handle(bad).is_err(), "{bad:?}");
+    }
+    let long = "x".repeat(256);
+    assert!(project_handle(&long).is_err());
+    assert!(project_handle(&format!("demo/{long}")).is_err());
 }

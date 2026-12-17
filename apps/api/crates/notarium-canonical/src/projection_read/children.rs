@@ -87,12 +87,15 @@ impl CanonicalStore {
     /// A move atomically records the old parent as an alias. Resolve every
     /// candidate against its immutable revision to select the active children
     /// at the cut, including folders that subsequently moved away and back.
+    /// For project-confined traversal pass the Space root to stop at nested
+    /// projects and the Space ability directory before expanding children.
     pub async fn read_projection_folder_children_at_cut(
         &self,
         ctx: &MaintenanceContext,
         scope: &HistoryScope,
         cutoff: SpaceSeq,
         parents: &[FolderId],
+        confined_space_root: Option<&FolderId>,
     ) -> Result<Vec<FolderId>, PortError> {
         if parents.len() > PAGE {
             return Err(DomainError::validation(ValidationReason::InvalidLimit).into());
@@ -100,6 +103,7 @@ impl CanonicalStore {
         let deadline = CommandDeadline::start(&ctx.budget, "read_projection_folder_children");
         let candidate_parents = parents.to_vec();
         let scope_for_keys = scope.clone();
+        let root = confined_space_root.cloned();
         let small = self
             .with_projection_read(ctx, |tx| {
                 Box::pin(async move {
@@ -125,8 +129,15 @@ impl CanonicalStore {
                     }
                     let keys = keys.into_iter().map(|(id,)| id).collect();
                     Ok(Some(
-                        exact_children(tx, &scope_for_keys, cutoff, keys, &candidate_parents)
-                            .await?,
+                        exact_children(
+                            tx,
+                            &scope_for_keys,
+                            cutoff,
+                            keys,
+                            &candidate_parents,
+                            root.as_ref(),
+                        )
+                        .await?,
                     ))
                 })
             })
@@ -143,6 +154,7 @@ impl CanonicalStore {
                 ctx.budget.remaining = deadline.remaining(&ctx.budget)?;
                 let parent = parent.clone();
                 let scope = scope.clone();
+                let root = confined_space_root.cloned();
                 let (rows, next) = self
                     .with_projection_read(&ctx, |tx| {
                         Box::pin(async move {
@@ -155,6 +167,7 @@ impl CanonicalStore {
                                 cutoff,
                                 keys,
                                 std::slice::from_ref(&parent),
+                                root.as_ref(),
                             )
                             .await?;
                             Ok((rows, next))
@@ -231,6 +244,7 @@ async fn exact_children(
     cutoff: SpaceSeq,
     keys: Vec<String>,
     parents: &[FolderId],
+    confined_space_root: Option<&FolderId>,
 ) -> Result<Vec<FolderId>, PortError> {
     let ids = keys
         .into_iter()
@@ -242,6 +256,11 @@ async fn exact_children(
         .map(|row| row.metadata)
         .filter(|row| {
             row.lifecycle == Lifecycle::Active
+                && confined_space_root.is_none_or(|root| {
+                    !(row.is_project
+                        || (row.parent_folder_id.as_ref() == Some(root)
+                            && row.slug_fold == notarium_syntax::ability::ABILITIES_FOLDER_SLUG))
+                })
                 && row
                     .parent_folder_id
                     .as_ref()

@@ -1,0 +1,651 @@
+//! Exercise project-relative MCP writes and confirmed actions on the same live tree.
+use super::{
+    project_tree::{ProjectTree, change, mutation},
+    proposal_note_cases::{pending_note_action, pending_note_action_in},
+    runtime_ability_cases::{LoopbackProvider, approve_disclosure, loopback_provider},
+    *,
+};
+use notarium_core::{classes::DocClass, error::ValidationReason};
+use tokio::net::TcpListener;
+
+#[tokio::test]
+async fn sqlite_project_proposals_and_folder_receipts() {
+    Box::pin(exercise(false)).await;
+}
+
+#[tokio::test]
+async fn postgres_project_proposals_and_folder_receipts() {
+    Box::pin(exercise(true)).await;
+}
+
+async fn exercise(pg: bool) {
+    let _guard = support::AUTH_TEST_LOCK.lock().await;
+    let fixture = RuntimeFixture::open_named(pg, "project_proposals").await;
+    let ctx = fixture.personal_scope().await;
+    let slug = fixture
+        .canonical
+        .read_space(&ctx.scope().space_id)
+        .await
+        .unwrap()
+        .slug;
+    let tree = ProjectTree::create(&fixture.canonical, &ctx).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let local = loopback_provider(&fixture, &fixture.human, &listener, 210, true).await;
+    approve_disclosure(
+        &fixture,
+        &fixture.human,
+        &local,
+        214,
+        ProviderAttachmentTarget::Personal {
+            owner: fixture.human.auth().principal().clone(),
+            space: ctx.scope().space_id.clone(),
+        },
+        [DocClass::UserDoc, DocClass::AgentMemory].into(),
+    )
+    .await;
+    Box::pin(project_paths(&fixture, &ctx, &tree, &local, &slug)).await;
+    Box::pin(memory_targets(&fixture, &ctx, &tree, &local, &slug)).await;
+    Box::pin(stale_assignments(&fixture, &ctx, &tree, &local)).await;
+    Box::pin(folder_receipts(&fixture, &ctx, &tree, &slug)).await;
+    fixture.close().await;
+}
+
+async fn project_paths(
+    fixture: &RuntimeFixture,
+    ctx: &SpaceContext,
+    tree: &ProjectTree,
+    local: &LoopbackProvider,
+    slug: &str,
+) {
+    let owner = &fixture.human;
+    let docs = format!("{slug}/team-docs");
+    let project = (ctx, Some(&tree.docs));
+    let provider = &local.resource.id;
+    let model = &local.model;
+    let get = |key, note: Value| {
+        call(
+            fixture,
+            owner,
+            key,
+            "get_note",
+            json!({
+                "ref":note, "responseFormat":"concise"
+            }),
+        )
+    };
+    let direct = call(
+        fixture,
+        owner,
+        1,
+        "create_note",
+        json!({
+            "project":docs, "title":"Direct", "body":"Space-relative path.", "path":"Team/Docs/API"
+        }),
+    )
+    .await
+    .unwrap()
+    .structured_content;
+    let note = get(2, direct["noteId"].clone())
+        .await
+        .unwrap()
+        .structured_content;
+    assert_eq!(note["path"], "Team/Docs/API/direct.md");
+
+    // The provider sees only "Docs" as its root. The detached reviewer sees
+    // "Team/Docs". The same folder must be selected through both grants.
+    let (create, display) = pending_note_action_in(
+        fixture,
+        project,
+        provider,
+        model,
+        10,
+        "create_note",
+        json!({
+            "project":docs, "title":"Pending", "body":"Scoped path.", "path":"Docs/Queue"
+        }),
+    )
+    .await;
+    assert!(!display.to_string().contains("Team/"));
+    let preview = fixture
+        .registry
+        .preview_proposed_diff(owner.clone(), create.clone())
+        .await
+        .unwrap();
+    let draft = &preview.change.as_ref().unwrap()["notes"][0];
+    assert_eq!(
+        draft["destination"]["projectFolder"],
+        json!(tree.docs.folder_id)
+    );
+    assert_eq!(draft["destination"]["folderPath"], "Docs/Queue");
+    let created = fixture
+        .registry
+        .apply_proposed_diff(owner.clone(), create)
+        .await
+        .unwrap();
+    let id = &created.result["noteId"];
+    assert_eq!(
+        get(3, id.clone()).await.unwrap().structured_content["path"],
+        "Team/Docs/Queue/pending.md"
+    );
+
+    let (move_note, display) = pending_note_action_in(
+        fixture,
+        project,
+        provider,
+        model,
+        14,
+        "move_note",
+        json!({"ref":id, "toFolder":"Docs/Published"}),
+    )
+    .await;
+    assert!(!display.to_string().contains("Team/"));
+    let moved = fixture
+        .registry
+        .preview_proposed_diff(owner.clone(), move_note.clone())
+        .await
+        .unwrap();
+    let destination = &moved.change.as_ref().unwrap()["destination"];
+    assert_eq!(destination["projectFolder"], json!(tree.docs.folder_id));
+    assert_eq!(destination["folderPath"], "Team/Docs/Published");
+    let first = fixture
+        .registry
+        .apply_proposed_diff(owner.clone(), move_note.clone())
+        .await
+        .unwrap();
+    let replay = fixture
+        .registry
+        .apply_proposed_diff(owner.clone(), move_note)
+        .await
+        .unwrap();
+    assert_eq!(first.result, replay.result);
+    assert_eq!(
+        get(4, id.clone()).await.unwrap().structured_content["path"],
+        "Team/Docs/Published/pending.md"
+    );
+
+    // An actual relative subfolder wins over an optional pasted prefix.
+    fixture
+        .canonical
+        .ensure_folder_path(
+            ctx.clone(),
+            mutation(
+                ctx,
+                EnsureFolderPath {
+                    base: Some(tree.docs.folder_id.clone()),
+                    path: "Docs/Live".into(),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let (relative, _) = pending_note_action_in(
+        fixture,
+        project,
+        provider,
+        model,
+        18,
+        "create_note",
+        json!({"project":docs, "title":"Relative", "body":"Real subfolder.", "path":"Docs/Live"}),
+    )
+    .await;
+    let created = fixture
+        .registry
+        .apply_proposed_diff(owner.clone(), relative)
+        .await
+        .unwrap();
+    let actual = get(5, created.result["noteId"].clone())
+        .await
+        .unwrap()
+        .structured_content;
+    assert_eq!(actual["path"], "Team/Docs/Docs/Live/relative.md");
+
+    let root = call(
+        fixture,
+        owner,
+        6,
+        "create_note",
+        json!({
+            "project":slug, "title":"Home draft", "body":"In the root."
+        }),
+    )
+    .await
+    .unwrap()
+    .structured_content;
+    assert_eq!(
+        get(7, root["noteId"].clone())
+            .await
+            .unwrap()
+            .structured_content["path"],
+        "home-draft.md"
+    );
+    // Selecting the root as a create target does not authorize creating in
+    // another project below it, even for an otherwise Space-wide owner.
+    let denied = call(
+        fixture,
+        owner,
+        8,
+        "create_note",
+        json!({
+            "project":slug, "path":"Team/Docs/API", "title":"Wrong scope", "body":"Denied."
+        }),
+    )
+    .await;
+    assert!(matches!(
+        denied,
+        Err(PortError::Domain(DomainError::ResourceNotFound))
+    ));
+}
+
+async fn stale_assignments(
+    fixture: &RuntimeFixture,
+    ctx: &SpaceContext,
+    tree: &ProjectTree,
+    local: &LoopbackProvider,
+) {
+    let store = &fixture.canonical;
+    let owner = &fixture.human;
+    let loose = &tree.notes[5];
+    let other = &tree.notes[3];
+    let metadata = |note: &NoteId| {
+        store.get_note_metadata(
+            ctx.clone(),
+            GetNote {
+                note: note.clone(),
+                revision: None,
+                causal: CausalBasis::Await(Default::default()),
+            },
+        )
+    };
+    let before = metadata(loose).await.unwrap().metadata;
+    let other_before = metadata(other).await.unwrap().metadata;
+    assert_eq!(before.current_project().as_ref(), Some(&tree.team));
+    store
+        .ensure_folder_path(
+            ctx.clone(),
+            mutation(
+                ctx,
+                EnsureFolderPath {
+                    base: Some(tree.loose.folder_id.clone()),
+                    path: "Shelf".into(),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let cases = [
+        (
+            "edit_note",
+            json!({"ref":loose, "operation":"append", "content":"Unconfirmed."}),
+        ),
+        ("delete_note", json!({"ref":loose})),
+        ("rename_note", json!({"ref":loose, "title":"Unconfirmed"})),
+        ("move_note", json!({"ref":loose, "toFolder":"Other/New"})),
+        (
+            "move_note",
+            json!({"ref":other, "toFolder":"Team/Loose/Shelf/New"}),
+        ),
+        (
+            "link",
+            json!({"from":loose, "to":other, "relation":"related"}),
+        ),
+        (
+            "link",
+            json!({"from":other, "to":loose, "relation":"related"}),
+        ),
+    ];
+    let mut pending = Vec::new();
+    for (i, (name, args)) in cases.into_iter().enumerate() {
+        let target_changed = name == "link" && args["to"] == json!(loose);
+        let (confirm, _) = pending_note_action(
+            fixture,
+            ctx,
+            &local.resource.id,
+            &local.model,
+            30 + 4 * i as u8,
+            name,
+            args,
+        )
+        .await;
+        let preview = fixture
+            .registry
+            .preview_proposed_diff(owner.clone(), confirm.clone())
+            .await
+            .unwrap();
+        let change = preview.change.unwrap();
+        let target = match name {
+            "link" => {
+                let edge = &change["links"][0];
+                // These links have no cross-project title alias whose separate
+                // class/label checks could incidentally reject a stale link.
+                assert!(edge["target"]["label"].is_null());
+                if target_changed {
+                    &edge["target"]
+                } else {
+                    &edge["source"]
+                }
+            }
+            "move_note" if change["noteId"] == json!(other) => &change["destination"],
+            _ => &change,
+        };
+        assert_eq!(target["projectFolder"], json!(tree.team.folder_id));
+        let expected = if target_changed {
+            "resource_not_found"
+        } else {
+            "revision_conflict"
+        };
+        pending.push((confirm, expected, name));
+    }
+
+    // Only the ancestor gets a revision. The note, the stable link target,
+    // and the destination anchor keep their IDs and revisions.
+    let mark = MarkProject {
+        folder: tree.loose.folder_id.clone(),
+        project_slug: "loose".into(),
+        display_name: None,
+    };
+    store
+        .mark_project(ctx.clone(), change(store, ctx, &tree.loose, mark).await)
+        .await
+        .unwrap();
+    let live = metadata(loose).await.unwrap().metadata;
+    assert_eq!(live.revision(), before.revision());
+    assert_eq!(live.current_project().as_ref(), Some(&tree.loose));
+    for (confirm, expected, name) in pending {
+        let error = fixture
+            .registry
+            .apply_proposed_diff(owner.clone(), confirm)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), expected, "stale {name}");
+    }
+    assert_eq!(
+        metadata(loose).await.unwrap().metadata.revision(),
+        before.revision()
+    );
+    assert_eq!(
+        metadata(other).await.unwrap().metadata.revision(),
+        other_before.revision()
+    );
+    for path in ["Other/New", "Team/Loose/Shelf/New"] {
+        assert!(
+            store
+                .resolve_folder_path(ctx.clone(), None, path.into())
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+async fn folder_receipts(
+    fixture: &RuntimeFixture,
+    ctx: &SpaceContext,
+    tree: &ProjectTree,
+    slug: &str,
+) {
+    let owner = &fixture.human;
+    for (key, tool, args) in [
+        (
+            80,
+            "rename_folder",
+            json!({"project":slug,"folder":"/","name":"Folder"}),
+        ),
+        (
+            81,
+            "move_folder",
+            json!({"project":slug,"folder":"/","toFolder":"Team"}),
+        ),
+    ] {
+        assert!(matches!(
+            call(fixture, owner, key, tool, args).await,
+            Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+                if diagnostic.reason == ValidationReason::InvalidState
+        ));
+    }
+    for (key, expected) in [(82, "applied"), (83, "unchanged")] {
+        let rename = || {
+            call(
+                fixture,
+                owner,
+                key,
+                "rename_project",
+                json!({
+                    "project":slug, "slug":"main", "displayName":"Workspace"
+                }),
+            )
+        };
+        let result = rename().await.unwrap().structured_content;
+        assert_eq!(result["outcome"], expected);
+        assert_eq!(result["handle"], slug);
+        assert_eq!(result["path"], "");
+        assert_eq!(result["displayName"], "Workspace");
+        assert_eq!(rename().await.unwrap().structured_content, result);
+    }
+    let loose = format!("{slug}/loose");
+    let collision = call(
+        fixture,
+        owner,
+        84,
+        "rename_project",
+        json!({
+            "project":loose, "slug":"Docs"
+        }),
+    )
+    .await;
+    assert!(
+        matches!(collision, Err(PortError::Domain(DomainError::PathConflict { target }))
+        if target.parent.as_ref() == Some(&tree.team.folder_id))
+    );
+    fixture
+        .canonical
+        .ensure_folder_path(
+            ctx.clone(),
+            mutation(
+                ctx,
+                EnsureFolderPath {
+                    base: None,
+                    path: "Archive".into(),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let renamed = call(
+        fixture,
+        owner,
+        85,
+        "rename_project",
+        json!({
+            "project":loose, "slug":"Archive"
+        }),
+    )
+    .await
+    .unwrap()
+    .structured_content;
+    assert_eq!(renamed["path"], "Team/Archive");
+    let team = format!("{slug}/team");
+    let args = json!({"project":team,"folder":"Docs","toFolder":"Archive"});
+    let pinned = AccountContext::new(
+        owner.auth().restrict_to_project(&tree.team).unwrap(),
+        budget(),
+    );
+    let denied = call(fixture, &pinned, 86, "move_folder", args.clone()).await;
+    assert!(matches!(
+        denied,
+        Err(PortError::Domain(DomainError::ResourceNotFound))
+    ));
+    // With a Space-wide grant, the explicit project is an address base.
+    let move_docs = || call(fixture, owner, 87, "move_folder", args.clone());
+    let moved = move_docs().await.unwrap().structured_content;
+    assert_eq!(moved["path"], "Team/Archive/Docs");
+    assert_eq!(moved["folderId"], json!(tree.docs.folder_id));
+    assert_eq!(move_docs().await.unwrap().structured_content, moved);
+
+    // A settled no-op cannot bypass a nested project's current boundary,
+    // even after its containing folder has been trashed.
+    let other = AccountContext::new(
+        owner.auth().restrict_to_project(&tree.other).unwrap(),
+        budget(),
+    );
+    let noop = |account: &AccountContext| {
+        call(
+            fixture,
+            account,
+            88,
+            "rename_folder",
+            json!({"project":format!("{slug}/other"),"folder":"Box","name":"Box"}),
+        )
+    };
+    let original = noop(&other).await.unwrap().structured_content;
+    assert_eq!(original["outcome"], "unchanged");
+    tree.move_docs(&fixture.canonical, ctx).await;
+    let space = fixture
+        .canonical
+        .read_space(&tree.root.space_id)
+        .await
+        .unwrap();
+    fixture
+        .canonical
+        .set_folder_lifecycle(
+            ctx.scope(),
+            space.active_epoch,
+            &tree.box_folder.folder_id,
+            &RevisionId::parse(original["versionToken"].as_str().unwrap()).unwrap(),
+            notarium_core::model::Lifecycle::Trashed,
+            ctx.auth().principal(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        noop(&other).await,
+        Err(PortError::Domain(DomainError::ResourceNotFound))
+    ));
+    let authorized = noop(owner).await.unwrap().structured_content;
+    assert_eq!(authorized["versionToken"], original["versionToken"]);
+    assert!(authorized.get("path").is_none());
+}
+
+async fn memory_targets(
+    fixture: &RuntimeFixture,
+    ctx: &SpaceContext,
+    tree: &ProjectTree,
+    local: &LoopbackProvider,
+    slug: &str,
+) {
+    let owner = &fixture.human;
+    let pin =
+        |project| AccountContext::new(owner.auth().restrict_to_project(project).unwrap(), budget());
+    let root = pin(&tree.root);
+    let team = pin(&tree.team);
+    let docs = pin(&tree.docs);
+    let user = json!({"category":"daily", "observation":"User only."});
+    let project =
+        |handle: String| json!({"project":handle,"category":"daily","observation":"Project only."});
+    let team_handle = format!("{slug}/team");
+    let docs_handle = format!("{slug}/team-docs");
+    let mut ids = BTreeSet::new();
+    let mut root_slot = Value::Null;
+    for (key, reader, tool, args, folder, path) in [
+        (
+            60,
+            owner,
+            "remember_about_user",
+            user.clone(),
+            None,
+            "memory-daily.md",
+        ),
+        (
+            61,
+            &root,
+            "remember_about_project",
+            project(slug.to_owned()),
+            Some(&tree.root),
+            "project-memory-daily.md",
+        ),
+        (
+            62,
+            &team,
+            "remember_about_project",
+            project(team_handle),
+            Some(&tree.team),
+            "Team/memory-daily.md",
+        ),
+        (
+            63,
+            &docs,
+            "remember_about_project",
+            project(docs_handle.clone()),
+            Some(&tree.docs),
+            "Team/Docs/memory-daily.md",
+        ),
+    ] {
+        let remember = || call(fixture, reader, key, tool, args.clone());
+        let response = remember().await.unwrap().structured_content;
+        let replay = remember().await.unwrap().structured_content;
+        assert_eq!(response["outcome"], "created");
+        assert_eq!(replay["outcome"], "skipped");
+        assert_eq!(replay["noteId"], response["noteId"]);
+        assert_eq!(replay["versionToken"], response["versionToken"]);
+        let note = NoteId::parse(response["noteId"].as_str().unwrap()).unwrap();
+        assert!(ids.insert(note.clone()));
+        let snapshot = fixture
+            .canonical
+            .get_note_metadata(
+                ctx.clone(),
+                GetNote {
+                    note,
+                    revision: None,
+                    causal: CausalBasis::Await(Default::default()),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(snapshot.metadata.current_project().as_ref(), folder);
+        assert_eq!(snapshot.provenance.unwrap().path, path);
+        if folder == Some(&tree.root) {
+            root_slot = response;
+        }
+    }
+    assert!(matches!(
+        call(fixture, &root, 64, "remember_about_user", user).await,
+        Err(PortError::Domain(DomainError::SpaceReadOnly))
+    ));
+    assert!(matches!(
+        call(
+            fixture,
+            &team,
+            65,
+            "remember_about_project",
+            project(docs_handle)
+        )
+        .await,
+        Err(PortError::Domain(DomainError::ResourceNotFound))
+    ));
+    let (confirm, _) = pending_note_action_in(
+        fixture,
+        (ctx, Some(&tree.root)),
+        &local.resource.id,
+        &local.model,
+        66,
+        "remember_about_project",
+        json!({"project":format!("{slug}/home"), "category":"daily", "observation":"Confirmed.",
+            "versionToken":root_slot["versionToken"]}),
+    )
+    .await;
+    let preview = fixture
+        .registry
+        .preview_proposed_diff(owner.clone(), confirm.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        preview.memory.unwrap()["projectFolder"],
+        json!(tree.root.folder_id)
+    );
+    let applied = fixture
+        .registry
+        .apply_proposed_diff(owner.clone(), confirm)
+        .await
+        .unwrap();
+    assert_eq!(applied.result["noteId"], root_slot["noteId"]);
+}

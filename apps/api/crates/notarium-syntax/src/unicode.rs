@@ -58,9 +58,7 @@ pub struct PortableFilename(String);
 impl PortableFilename {
     pub fn parse(value: &str) -> DomainResult<Self> {
         validate_component(value)?;
-        if value.len() > 255 || value.encode_utf16().count() > 255 {
-            return Err(DomainError::validation(ValidationReason::FilenameTooLong));
-        }
+        validate_segment_length(value)?;
         Ok(Self(value.to_owned()))
     }
     pub fn note_slug(slug: &str) -> DomainResult<Self> {
@@ -92,7 +90,15 @@ impl PortableFilename {
         Self::parse(&format!("{shortened}{suffix}"))
     }
 }
-pub fn validate_component(value: &str) -> DomainResult<()> {
+
+pub(crate) fn validate_segment_length(value: &str) -> DomainResult<()> {
+    if value.len() > 255 || value.encode_utf16().count() > 255 {
+        return Err(DomainError::validation(ValidationReason::FilenameTooLong));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_segment_characters(value: &str) -> DomainResult<()> {
     let invalid = || DomainError::validation(ValidationReason::InvalidPathComponent);
     if value.is_empty() || value == "." || value == ".." || value.ends_with(['.', ' ']) {
         return Err(invalid());
@@ -105,6 +111,11 @@ pub fn validate_component(value: &str) -> DomainResult<()> {
             ));
         }
     }
+    Ok(())
+}
+
+pub fn validate_component(value: &str) -> DomainResult<()> {
+    validate_segment_characters(value)?;
     let stem = value.split('.').next().unwrap_or("").to_ascii_uppercase();
     if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
         || (stem.starts_with("COM") || stem.starts_with("LPT"))
@@ -113,7 +124,9 @@ pub fn validate_component(value: &str) -> DomainResult<()> {
                 "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
             )
     {
-        return Err(invalid());
+        return Err(DomainError::validation(
+            ValidationReason::InvalidPathComponent,
+        ));
     }
     Ok(())
 }

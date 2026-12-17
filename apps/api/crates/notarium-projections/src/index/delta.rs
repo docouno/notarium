@@ -35,12 +35,12 @@ pub(super) struct ChangedNote {
 }
 
 #[derive(Clone, Default)]
-pub(super) struct SubtreeOverlay {
+pub(super) struct MembershipOverlay {
     pub(super) added: Bitmap,
     pub(super) removed: Bitmap,
 }
 
-impl SubtreeOverlay {
+impl MembershipOverlay {
     fn bytes(&self) -> usize {
         128 + self.added.get_serialized_size_in_bytes::<Frozen>()
             + self.removed.get_serialized_size_in_bytes::<Frozen>()
@@ -75,14 +75,14 @@ impl EdgeOverlay {
 }
 
 /// One bounded temporal layer of structural note edits followed by optional
-/// subtree membership overrides. Once sealed into `L0Delta::layers`, a layer
+/// structural membership overrides. Once sealed into `L0Delta::layers`, a layer
 /// is never cloned again across subsequent sequential edits.
 #[derive(Clone, Default)]
 pub(super) struct L0Layer {
     pub(super) notes: BTreeMap<u32, Arc<ChangedNote>>,
     pub(super) note_lookup: BTreeMap<NoteId, u32>,
     pub(super) replaced: Bitmap,
-    pub(super) subtree_overrides: BTreeMap<u32, SubtreeOverlay>,
+    pub(super) memberships: BTreeMap<Vec<u8>, MembershipOverlay>,
     pub(super) postings: BTreeMap<Vec<u8>, Bitmap>,
     pub(super) bsi_live: BTreeMap<Vec<u8>, BTreeMap<u32, ScalarValue>>,
     pub(super) approx_bytes: usize,
@@ -90,7 +90,7 @@ pub(super) struct L0Layer {
 
 impl L0Layer {
     fn is_empty(&self) -> bool {
-        self.notes.is_empty() && self.replaced.is_empty() && self.subtree_overrides.is_empty()
+        self.notes.is_empty() && self.replaced.is_empty() && self.memberships.is_empty()
     }
 
     fn should_seal(&self) -> bool {
@@ -126,6 +126,24 @@ pub struct L0Delta {
 }
 
 impl L0Delta {
+    /// With no sealed layers or overrides, project and subtree keys share
+    /// the ordinary mmap path. A cover also survives note replacements.
+    pub(super) fn requires_membership_fold(&self, key: &PostingKey) -> bool {
+        key.structural()
+            && (!self.layers.is_empty()
+                || !self.tip.memberships.is_empty()
+                || (matches!(key, PostingKey::CoverNotes) && !self.tip.replaced.is_empty()))
+    }
+
+    pub(super) fn note(&self, dense: u32) -> Option<&ChangedNote> {
+        for layer in self.iter_layers_newest_first() {
+            if layer.replaced.contains(dense) {
+                return layer.notes.get(&dense).map(Arc::as_ref);
+            }
+        }
+        None
+    }
+
     pub(super) fn iter_layers_newest_first(&self) -> impl Iterator<Item = &L0Layer> {
         std::iter::once(&self.tip).chain(self.layers.iter().rev().map(Arc::as_ref))
     }
@@ -146,10 +164,9 @@ impl L0Delta {
     }
 
     fn ensure_tip_accepts_notes(&mut self) {
-        // Keep the layer invariant: every layer applies `notes/replaced` BEFORE
-        // `subtree_overrides`. If `tip` already carries a subtree move, seal it
-        // first so subsequent note edits sit in a newer layer above the move.
-        if !self.tip.subtree_overrides.is_empty() || self.tip.should_seal() {
+        // A layer applies note replacements before structural overrides.
+        // Subsequent note edits always belong in a newer layer.
+        if !self.tip.memberships.is_empty() || self.tip.should_seal() {
             self.seal_tip();
         }
     }
@@ -268,13 +285,14 @@ impl L0Delta {
         Ok(())
     }
 
-    /// Apply one ancestor membership change for a complete, unchanged
-    /// subtree. The rows can include notes with earlier L0 replacements.
-    pub(crate) fn set_subtree_membership(&mut self, ancestor: u32, rows: &Bitmap, included: bool) {
+    /// Change structural membership without replacing the affected notes.
+    /// The rows can include notes with earlier L0 replacements.
+    pub(crate) fn set_membership(&mut self, key: PostingKey, rows: &Bitmap, included: bool) {
+        debug_assert!(key.structural());
         if rows.is_empty() {
             return;
         }
-        let overlay = self.tip.subtree_overrides.entry(ancestor).or_default();
+        let overlay = self.tip.memberships.entry(key.encode()).or_default();
         let old_bytes = if overlay.is_empty() {
             0
         } else {
@@ -300,6 +318,9 @@ impl L0Delta {
             .saturating_sub(old_bytes)
             .saturating_add(new_bytes);
         self.last_change = Some(Instant::now());
+        if self.tip.should_seal() {
+            self.seal_tip();
+        }
     }
 
     pub fn replace_adjacency(

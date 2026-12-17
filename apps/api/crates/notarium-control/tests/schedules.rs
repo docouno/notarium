@@ -717,11 +717,7 @@ async fn authority_changes(
     };
     fixture.catalog.project_entries.lock().unwrap().insert(
         (project.space_id.clone(), project.folder_id.clone()),
-        ProjectInfo {
-            folder: project.clone(),
-            name: "Scheduled project".into(),
-            project_slug: "scheduled-project".into(),
-        },
+        project_info(project.clone(), "Scheduled project", "scheduled-project"),
     );
     let now = fixture.clock.0.load(Ordering::SeqCst);
     let definition = ScheduleDefinition {
@@ -1006,11 +1002,11 @@ async fn role_placement_scope_and_run_inspection_access(pg: bool) {
     ] {
         fixture.catalog.project_entries.lock().unwrap().insert(
             (proj.space_id.clone(), proj.folder_id.clone()),
-            ProjectInfo {
-                folder: proj.clone(),
-                name: title.into(),
-                project_slug: title.to_ascii_lowercase().replace(' ', "-"),
-            },
+            project_info(
+                proj.clone(),
+                title,
+                title.to_ascii_lowercase().replace(' ', "-"),
+            ),
         );
     }
 
@@ -1048,7 +1044,10 @@ async fn role_placement_scope_and_run_inspection_access(pg: bool) {
                     facts: ResourceFacts {
                         space: space.clone(),
                         class: DocClass::Skill,
-                        project: None,
+                        project: match &reference.scope {
+                            AbilityScope::Project(project) => Some(project.folder_id.clone()),
+                            _ => None,
+                        },
                         ancestor_folders: ancestors,
                         folder_write_locked: false,
                         note: Some(note.note_id),
@@ -3375,11 +3374,7 @@ async fn schedule_instance_mint_and_empty_read_hiding(pg: bool) {
     };
     fixture.catalog.project_entries.lock().unwrap().insert(
         (personal.space.id.clone(), proj_folder.clone()),
-        notarium_core::ports::ProjectInfo {
-            folder: proj_ref.clone(),
-            name: "Pinned Proj".into(),
-            project_slug: "pinned-proj".into(),
-        },
+        project_info(proj_ref.clone(), "Pinned Proj", "pinned-proj"),
     );
     let sys_skill_ref = AbilityRef {
         identity: AbilityIdentity::System {
@@ -3565,11 +3560,7 @@ async fn schedule_instance_mint_and_empty_read_hiding(pg: bool) {
     };
     fixture.catalog.project_entries.lock().unwrap().insert(
         (personal.space.id.clone(), sibling_proj_id),
-        notarium_core::ports::ProjectInfo {
-            folder: sibling_proj_ref.clone(),
-            name: "Sibling P2".into(),
-            project_slug: "sibling-p2".into(),
-        },
+        project_info(sibling_proj_ref.clone(), "Sibling P2", "sibling-p2"),
     );
     let shared_note_id = NoteId::from_bytes([0x74; 16]);
     let sibling_skill_ref = AbilityRef {
@@ -3682,7 +3673,7 @@ async fn schedule_instance_mint_and_empty_read_hiding(pg: bool) {
                 input: SetAbilityMute {
                     ability: space_skill_ref.identity.clone(),
                     muted: true,
-                    expected_revision: None,
+                    expected: None,
                 },
             },
         )
@@ -4621,7 +4612,7 @@ async fn schedule_instance_mint_and_empty_read_hiding(pg: bool) {
                 input: SetAbilityMute {
                     ability: role.identity.clone(),
                     muted: true,
-                    expected_revision: None,
+                    expected: None,
                 },
             },
         )
@@ -4643,7 +4634,7 @@ async fn schedule_instance_mint_and_empty_read_hiding(pg: bool) {
                 input: SetAbilityMute {
                     ability: role.identity.clone(),
                     muted: false,
-                    expected_revision: None,
+                    expected: None,
                 },
             },
         )

@@ -810,16 +810,26 @@ async fn folder_by_path_ignores_trashed_collision_and_list_notes_hydrates_cover_
         space_id: scope.space_id.clone(),
         folder_id: live_dir.clone(),
     };
-    let counts = read_port
-        .project_note_counts(
+    let (counts, profile) =
+        notarium_projections::measurement::measure(read_port.project_note_counts(
             owner.clone(),
             project.clone(),
             CausalBasis::Await(Default::default()),
-        )
-        .await
-        .unwrap();
-    assert_eq!(counts.counts.get(&DocClass::UserDoc), Some(&2));
+            None,
+        ))
+        .await;
+    let counts = counts.unwrap();
+    assert_eq!(counts.counts.get(&DocClass::UserDoc), Some(&1));
     assert_eq!(counts.known_tags, ["visible"]);
+    // The watermark and folder are the only SQL rows needed at this cut.
+    // The direct tag dictionary only needs checkpoint bitmaps.
+    assert_eq!(profile.aggregate.selects, 2);
+    assert_eq!(profile.aggregate.rows, 2);
+    assert_eq!(profile.dictionary.selects, 0);
+    assert!(profile.aggregate.bitmap_lookups > 0);
+    assert_eq!(profile.aggregate.class_intersections, DocClass::all().len());
+    assert_eq!(profile.dictionary.class_intersections, 0);
+    assert!(profile.dictionary.bitmap_lookups > 0);
     let mut filtered = query.clone();
     filtered.tag = Some("missing".to_owned());
     let empty = read_port
@@ -4258,6 +4268,7 @@ async fn trashed_folder_cover_note_stays_visible_in_trash_listing_and_blank_memo
                 folder_id: project_id.clone(),
             },
             CausalBasis::Await(Default::default()),
+            None,
         )
         .await
         .unwrap();
@@ -4485,7 +4496,7 @@ async fn trashed_folder_cover_note_stays_visible_in_trash_listing_and_blank_memo
         },
     };
     let filtered_set = snapshot
-        .filter_note_set(&open_filter)
+        .filter_note_set(&open_filter, false)
         .await
         .unwrap()
         .expect("indexed status predicate must return bitmap result");
@@ -5913,6 +5924,7 @@ async fn cross_space_subscribe_invalid_cutoff_view_probes_and_note_links_cursor_
                 scope_b.clone(),
                 SpaceSeq::new(1).unwrap(),
             )),
+            None,
         )
         .await;
     assert!(

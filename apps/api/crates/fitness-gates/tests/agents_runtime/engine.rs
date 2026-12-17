@@ -77,6 +77,8 @@ pub struct ProjectionFixtures {
     pub admitted_sql_effects: AtomicUsize,
     pub(super) get_note_calls: AtomicUsize,
     pub(super) fail_next_project_counts: Mutex<Option<DomainError>>,
+    pub(super) project_bootstraps: AtomicUsize,
+    after_project_bootstrap: Mutex<Option<MutationPause>>,
     pub(super) fail_next_child_folders: Mutex<Option<DomainError>>,
     seed: Mutex<Option<ProjectionFixture>>,
     directory: Mutex<BTreeMap<EffectiveReadId, NoteQuery>>,
@@ -159,6 +161,12 @@ pub struct ProjectionFixture {
 }
 
 impl ProjectionFixtures {
+    pub fn pause_after_project_bootstrap(
+        &self,
+    ) -> (oneshot::Receiver<Cancellation>, oneshot::Sender<()>) {
+        MutationPause::install(&self.after_project_bootstrap)
+    }
+
     pub fn pause_note_read(&self) -> (oneshot::Receiver<Cancellation>, oneshot::Sender<()>) {
         MutationPause::install(&self.before_note_read)
     }
@@ -334,6 +342,8 @@ canonical_port!(NoteWritePort;
     move_folder(Mutation<MoveFolder>) -> Committed<FolderRevision>,
     rename_folder(Mutation<RenameFolder>) -> Committed<FolderRevision>,
     rename_project(Mutation<RenameProject>) -> Committed<FolderRevision>,
+    mark_project(Mutation<MarkProject>) -> Committed<FolderRevision>,
+    set_project_archived(Mutation<SetProjectArchived>) -> Committed<FolderRevision>,
     accept_batch(AcceptBatch) -> BatchResult<NoteRevision>,
     accept_external_observation(Mutation<ExternalObservation>) -> ExternalObservationResult;
 
@@ -895,17 +905,53 @@ impl NoteReadPort for TestEngine {
         Box::pin(self.0.space_schema_snapshot(ctx, revision))
     }
 
+    fn project_bootstrap_snapshot(
+        &self,
+        ctx: SpaceContext,
+        project: FolderRef,
+        children_limit: PageLimit,
+    ) -> PortFuture<'_, ProjectBootstrapSnapshot> {
+        Box::pin(async move {
+            let cancellation = ctx.budget.cancellation.clone();
+            self.1.project_bootstraps.fetch_add(1, Ordering::Relaxed);
+            let mut snapshot = if let Some(real) = self.1.real.get() {
+                real.notes
+                    .project_bootstrap_snapshot(ctx, project, children_limit)
+                    .await?
+            } else {
+                self.0
+                    .project_bootstrap_snapshot(ctx, project, children_limit)
+                    .await?
+            };
+            if let Some(error) = self.1.fail_next_child_folders.lock().unwrap().take() {
+                match error {
+                    DomainError::ValidationFailed { diagnostic }
+                        if diagnostic.reason == ValidationReason::BudgetExceeded =>
+                    {
+                        snapshot.children = None;
+                    }
+                    error => return Err(error.into()),
+                }
+            }
+            MutationPause::enter(&self.1.after_project_bootstrap, cancellation).await;
+            Ok(snapshot)
+        })
+    }
+
     fn project_note_counts(
         &self,
         ctx: SpaceContext,
         project: FolderRef,
         causal: CausalBasis,
+        expected_folder_cut: Option<SpaceSeq>,
     ) -> PortFuture<'_, ProjectNoteCounts> {
         if let Some(error) = self.1.fail_next_project_counts.lock().unwrap().take() {
             return Box::pin(async move { Err(error.into()) });
         }
         if let Some(real) = self.1.real.get() {
-            return real.notes.project_note_counts(ctx, project, causal);
+            return real
+                .notes
+                .project_note_counts(ctx, project, causal, expected_folder_cut);
         }
         Box::pin(async {
             Err(PortError::Unavailable(
@@ -1182,7 +1228,10 @@ impl TestEngine {
                 (query, cursor.effective_read, Some(cursor.last.entity_id))
             }
         };
-        let folder_id = query.folder.clone().ok_or(DomainError::ResourceNotFound)?;
+        let folder = FolderRef {
+            space_id: ctx.scope().space_id.clone(),
+            folder_id: query.folder.clone().ok_or(DomainError::ResourceNotFound)?,
+        };
         let mut cards = Vec::new();
         for note in fixture.notes {
             let snapshot = match self
@@ -1205,7 +1254,12 @@ impl TestEngine {
                 continue;
             };
             let document = snapshot.document.metadata();
-            if snapshot.parent.as_ref() != Some(&folder_id)
+            let selected = if query.recursive {
+                document.in_project_subtree(&folder, ctx.auth())
+            } else {
+                snapshot.parent.as_ref() == Some(&folder.folder_id)
+            };
+            if !selected
                 || meta.folder_page
                 || document.lifecycle() != Lifecycle::Active
                 || !query.classes.contains(&document.class())
@@ -1261,10 +1315,7 @@ impl TestEngine {
             None
         };
         Ok(FolderPage {
-            folder: FolderRef {
-                space_id: cut.scope.space_id.clone(),
-                folder_id,
-            },
+            folder,
             page: None,
             children: CursorPage {
                 items: cards
@@ -1351,10 +1402,13 @@ impl TestEngine {
                 Err(error) => return Err(error),
             };
             if request.folder.as_ref().is_some_and(|folder| {
-                !snapshot.document.in_project(&FolderRef {
-                    space_id: ctx.scope().space_id.clone(),
-                    folder_id: folder.clone(),
-                })
+                !card.document.provenance().in_project_subtree(
+                    &FolderRef {
+                        space_id: ctx.scope().space_id.clone(),
+                        folder_id: folder.clone(),
+                    },
+                    ctx.auth(),
+                )
             }) {
                 continue;
             }

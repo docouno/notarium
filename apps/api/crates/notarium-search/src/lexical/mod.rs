@@ -273,6 +273,9 @@ impl LexicalIndex {
                 writer.delete_term(term);
                 if let Some(doc) = doc {
                     writer.add_document(doc)?;
+                    #[cfg(feature = "test-support")]
+                    pool.document_additions
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
             }
             writer.commit()?;
@@ -295,6 +298,9 @@ impl LexicalIndex {
         pool.with_stage_writer(&self.path, &self.index, |writer| {
             for (_, doc) in mutations {
                 writer.add_document(doc.ok_or(LexicalError::CorruptIndex)?)?;
+                #[cfg(feature = "test-support")]
+                pool.document_additions
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             Ok(())
         })

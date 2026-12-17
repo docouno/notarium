@@ -1,4 +1,6 @@
 //! Exercise the account service with the canonical catalog across the two databases.
+#[path = "control_catalog/projects.rs"]
+mod projects;
 #[allow(dead_code)]
 #[path = "../../notarium-control/tests/support/mod.rs"]
 mod support;
@@ -273,7 +275,11 @@ async fn exercise(pg: bool) {
             .unwrap();
     }
     let first_page = control
-        .list_projects(account.clone(), ControlPageRequest::new(1, None).unwrap())
+        .list_projects(
+            account.clone(),
+            ProjectVisibility::ActiveOnly,
+            ControlPageRequest::new(1, None).unwrap(),
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -281,9 +287,21 @@ async fn exercise(pg: bool) {
         FolderId::from_bytes([1; 16])
     );
     let next = first_page.continuation.unwrap();
+    assert!(matches!(
+        control
+            .list_projects(
+                account.clone(),
+                ProjectVisibility::IncludeArchived,
+                ControlPageRequest::new(1, Some(next.clone())).unwrap(),
+            )
+            .await,
+        Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+            if diagnostic.reason == notarium_core::error::ValidationReason::CursorStale
+    ));
     let second = control
         .list_projects(
             account.clone(),
+            ProjectVisibility::ActiveOnly,
             ControlPageRequest::new(1, Some(next.clone())).unwrap(),
         )
         .await
@@ -388,6 +406,7 @@ async fn exercise(pg: bool) {
         control
             .list_projects(
                 account.clone(),
+                ProjectVisibility::ActiveOnly,
                 ControlPageRequest::new(1, Some(next)).unwrap()
             )
             .await
@@ -429,7 +448,11 @@ async fn exercise(pg: bool) {
         budget(),
     );
     let project_page = control
-        .list_projects(pinned.clone(), ControlPageRequest::new(1, None).unwrap())
+        .list_projects(
+            pinned.clone(),
+            ProjectVisibility::ActiveOnly,
+            ControlPageRequest::new(1, None).unwrap(),
+        )
         .await
         .unwrap();
     assert_eq!(project_page.items.len(), 1);
@@ -481,6 +504,7 @@ async fn exercise(pg: bool) {
     let visible_names: Vec<_> = visible.iter().map(|item| item.name.as_str()).collect();
     assert_eq!(visible_names, vec!["visible-10", "visible-9"]);
     assert!(!account.auth().taint().is_tainted());
+    projects::exercise(&canonical, &first, &scoped).await;
 
     // Model an existing catalog entry whose legacy ID must retain its spelling.
     let shared = SpaceId::parse("abcdef123456").unwrap();

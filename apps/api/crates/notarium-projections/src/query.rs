@@ -221,7 +221,9 @@ pub fn note_universe(
     let mut visible = match &grant.project_root {
         None => classes,
         Some(folder) => {
-            let mut visible = folder_notes(index, folder, true)?;
+            // A grant stops at the next project boundary. Structural filters
+            // (including project views) are applied to this authorized set.
+            let mut visible = project_notes(index, folder)?;
             if keeper
                 && grant.read_classes.contains(&DocClass::Skill)
                 && !auth.readonly_abilities_in_project_only()
@@ -281,6 +283,12 @@ pub fn view_source_candidates(
         .map_err(index_failure)?;
     if let Some(folder) = folder {
         universe.and_inplace(&folder_notes(index, folder, source.recursive)?);
+        // Board replay omits the folder when a move invalidated the
+        // checkpoint's ancestry. It rechecks both scope and service status
+        // against the replayed folders after hydration.
+        if source.scope == SourceScope::Project {
+            exclude_space_service(index, &mut universe)?;
+        }
     }
     for tag in &source.tags {
         if universe.is_empty() {
@@ -327,10 +335,12 @@ pub fn source_matches(
     folder: Option<&FolderId>,
     parent: &FolderId,
     ancestors: &[FolderId],
+    project: Option<&FolderId>,
     class: DocClass,
     tags: &BTreeSet<String>,
 ) -> bool {
     class != DocClass::EncryptedNote
+        && (source.scope != SourceScope::Project || project.is_some())
         && source.classes.contains(&class)
         && source.tags.is_subset(tags)
         && folder.is_none_or(|folder| {
@@ -413,6 +423,49 @@ pub(crate) fn folder_notes(
         PostingKey::FolderDirect(folder)
     };
     posting(index, &key)
+}
+
+pub(crate) fn project_notes(index: &IndexView, project: &FolderId) -> Result<Bitmap, PortError> {
+    let Some(folder) = index.dense_folder_id(project) else {
+        return Ok(Bitmap::new());
+    };
+    posting(index, &PostingKey::NearestProject(folder))
+}
+
+/// Project counts use all readable classes, including encrypted identities.
+/// The caller checks that the folder is an active project at the current cut.
+pub(crate) fn project_members(
+    index: &IndexView,
+    space: &Space,
+    auth: &EngineAuthContext,
+    project: &FolderId,
+) -> Result<Bitmap, PortError> {
+    let mut visible = note_universe(index, space, auth, LifecycleMask::Active)?;
+    if auth.can_access_space_wide(&space.id) {
+        visible.and_inplace(&folder_notes(index, project, true)?);
+    } else if matches!(auth.kind(), notarium_core::auth::PrincipalKind::Keeper(_)) {
+        // A Keeper can read individual Space skills outside its project.
+        visible.and_inplace(&project_notes(index, project)?);
+    }
+    exclude_service_and_covers(index, &mut visible)?;
+    Ok(visible)
+}
+
+/// Space-level content shares storage with a possible root project.
+pub(crate) fn exclude_space_service(index: &IndexView, rows: &mut Bitmap) -> Result<(), PortError> {
+    index
+        .andnot_posting_inplace(rows, &PostingKey::SpaceService)
+        .map_err(index_failure)
+}
+
+pub(crate) fn exclude_service_and_covers(
+    index: &IndexView,
+    rows: &mut Bitmap,
+) -> Result<(), PortError> {
+    exclude_space_service(index, rows)?;
+    index
+        .andnot_posting_inplace(rows, &PostingKey::CoverNotes)
+        .map_err(index_failure)
 }
 
 fn posting(index: &IndexView, key: &PostingKey) -> Result<Bitmap, PortError> {

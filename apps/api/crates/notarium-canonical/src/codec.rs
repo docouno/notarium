@@ -14,7 +14,7 @@ use notarium_core::{
         SpaceSeq, ThreadEntrySeq, ViewKey,
     },
     model::Lifecycle,
-    ports::{ChatThreadKind, GroupKey},
+    ports::{ChatThreadKind, GroupKey, MemorySlotBinding},
     query::{FieldObservation, FieldSchema, FieldValue},
     value::{Timestamp, YamlValue},
 };
@@ -536,6 +536,8 @@ pub struct NoteRevisionMetadata {
     pub slug_fold: String,
     pub title: String,
     pub doc_class: DocClass,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_slot: Option<MemorySlotBinding>,
     pub lifecycle: Lifecycle,
     pub visibility_mask: i32,
     pub byte_size: u64,
@@ -563,6 +565,9 @@ pub struct FolderRevisionMetadata {
     pub display_name: String,
     pub is_project: bool,
     pub project_slug: Option<String>,
+    pub project_archived: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub root_project_display_name: Option<String>,
     pub description: Option<String>,
     pub cover_note_id: Option<NoteId>,
     pub write_locked: bool,

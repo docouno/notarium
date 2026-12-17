@@ -774,6 +774,7 @@ async fn run_projection_reads(store: &CanonicalStore) {
                 scope,
                 cut,
                 std::slice::from_ref(parent),
+                None,
             )
             .await
             .unwrap();

@@ -2388,6 +2388,7 @@ async fn remote_embedding_index_and_tool_probes(
                     .search(
                         probe_ctx,
                         SearchQuery {
+                            exclude_space_service: false,
                             text: "quasar telemetry beacon".into(),
                             filter: notarium_core::query::FieldFilterAstV1 {
                                 version: 1,
@@ -2428,6 +2429,7 @@ async fn remote_embedding_index_and_tool_probes(
         .search(
             wide_run_ctx,
             SearchQuery {
+                exclude_space_service: false,
                 text: "quasar telemetry beacon".into(),
                 filter: notarium_core::query::FieldFilterAstV1 {
                     version: 1,
@@ -8500,6 +8502,7 @@ async fn real_search_preflight_taint_limit_and_engine_probes(
     //    AND max_per_source-packed-out recall (no search existence oracles),
     //    while primary-Space direct search keeps BranchTaint == false!
     let make_query = |text: &str| SearchQuery {
+        exclude_space_service: false,
         text: text.into(),
         filter: notarium_core::query::FieldFilterAstV1 {
             version: 1,
@@ -11040,7 +11043,7 @@ async fn schedule_provider_replay_shared_chat_and_post_trash_seams(
         }
     };
 
-    // Create two Shared Spaces `s1` (projects p1, p2, plus legacy mixed-case project)
+    // Create two Shared Spaces `s1` (projects p1, p2, plus a project with an uppercase ID)
     // and `s2` (projects s2_p1, s2_p2 with project-only attachments, no Space attachment).
     let s1 = fixture
         .control
@@ -11091,13 +11094,13 @@ async fn schedule_provider_replay_shared_chat_and_post_trash_seams(
         "seam-p2",
     )
     .await;
-    let legacy_proj_id = FolderId::parse("ZZ0000000006").unwrap();
-    let _legacy_proj = create_project_folder(
+    let uppercase_project_id = FolderId::parse("ZZ0000000006").unwrap();
+    let _uppercase_project = create_project_folder(
         fixture,
         &s1.history,
         &actor,
-        legacy_proj_id.clone(),
-        "seam-legacy-proj",
+        uppercase_project_id.clone(),
+        "seam-uppercase-id",
     )
     .await;
     let s2_p1 = create_project_folder(
@@ -11125,7 +11128,7 @@ async fn schedule_provider_replay_shared_chat_and_post_trash_seams(
     )
     .await;
 
-    // (1) Legacy mixed-case project FolderId pagination parity (SQLite vs PG COLLATE "C").
+    // (1) Bytewise project FolderId pagination parity (SQLite vs PG COLLATE "C").
     let s1_sc = SpaceContext::new(owner.auth().clone(), s1.history.clone(), budget()).unwrap();
     let mut proj_ids = Vec::new();
     let mut proj_cursor: Option<String> = None;
@@ -11134,6 +11137,7 @@ async fn schedule_provider_replay_shared_chat_and_post_trash_seams(
             .canonical
             .projects(
                 s1_sc.clone(),
+                ProjectVisibility::ActiveOnly,
                 ControlPageRequest::new(1, proj_cursor).unwrap(),
             )
             .await
@@ -11148,8 +11152,8 @@ async fn schedule_provider_replay_shared_chat_and_post_trash_seams(
     }
     assert_eq!(
         proj_ids.first(),
-        Some(&legacy_proj_id),
-        "legacy mixed-case project ID must sort first in bytewise order: {proj_ids:?}"
+        Some(&uppercase_project_id),
+        "uppercase project ID must sort first in bytewise order: {proj_ids:?}"
     );
     assert!(proj_ids.contains(&s1_p1.folder_id) && proj_ids.contains(&s1_p2.folder_id));
 
@@ -15605,7 +15609,7 @@ async fn mcp_taint_folder_replay_and_ability_edit_hardening(
                 input: SetAbilityMute {
                     ability: sys_skill_id.clone(),
                     muted: true,
-                    expected_revision: None,
+                    expected: None,
                 },
             },
         )
@@ -15639,7 +15643,7 @@ async fn mcp_taint_folder_replay_and_ability_edit_hardening(
                 input: SetAbilityMute {
                     ability: sys_skill_id,
                     muted: false,
-                    expected_revision: None,
+                    expected: None,
                 },
             },
         )
@@ -17046,15 +17050,16 @@ async fn authority_cursors_oracles_and_trashed_ancestry_hardening(
     })
     .await;
     box_step(|| hardened_removed_space_episode_seams(fixture, &owner, actor)).await;
-    box_step(|| hardened_schedule_and_legacy_replay_seams(fixture, local, s2, actor)).await;
-    box_step(|| hardened_prefix_strip_crash_replay_seams(fixture, s2, s2_epoch, actor)).await;
+    box_step(|| schedule_receipt_replay(fixture, local, s2, actor)).await;
+    box_step(|| replay_committed_note_writes_after_project_rename(fixture, s2, s2_epoch, actor))
+        .await;
     box_step(|| {
         hardened_multi_project_secondary_space_seams(fixture, &pscope, s1, s1_p1, s1_p2, actor)
     })
     .await;
     box_step(|| hardened_retrieval_error_and_taint_oracle_seams(fixture, local, &pscope, s2)).await;
     box_step(|| {
-        hardened_retry_legacy_and_recent_eviction_seams(
+        retry_after_rename_and_recent_eviction(
             fixture, local, &pscope, &s2_sc, s2, s2_p1, s2_epoch, actor,
         )
     })
@@ -17196,7 +17201,7 @@ async fn authority_and_cursor_edge_seams(
                             name: "research".into(),
                         },
                         muted: true,
-                        expected_revision: None
+                        expected: None
                     },
                 },
             )
@@ -18594,8 +18599,9 @@ async fn post_trash_and_view_replay_seams(
     .unwrap()
     .structured_content;
 
-    // Rename `.abilities` inside p_rep, then trash p_rep!
-    let _ = call_mcp(
+    // The note still exists after a rename, but it no longer belongs to
+    // an ability directory. A receipt must not grant its old scope.
+    call_mcp(
         &fixture.registry,
         owner,
         [0xEA, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9],
@@ -18608,6 +18614,43 @@ async fn post_trash_and_view_replay_seams(
     )
     .await
     .unwrap();
+    let replay_role = || {
+        call_mcp(
+            &fixture.registry,
+            owner,
+            cab_key,
+            "create_ability",
+            cab_args.clone(),
+        )
+    };
+    assert!(matches!(
+        replay_role().await,
+        Err(PortError::Domain(DomainError::ResourceNotFound))
+    ));
+    call_mcp(
+        &fixture.registry,
+        owner,
+        [0xEA, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 10],
+        "rename_folder",
+        json!({
+            "project": p_rep_handle,
+            "folder": "renamed-abilities",
+            "name": ".abilities",
+        }),
+    )
+    .await
+    .unwrap();
+    let role = fixture
+        .canonical
+        .ability_summary(
+            owner.clone(),
+            AbilityIdentity::parse_mute_key(cab_1["ref"].as_str().unwrap()).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(role.reference.scope, AbilityScope::Project(p_rep_ref));
+    assert_eq!(json!(role.reference.revision), cab_1["versionToken"]);
+    assert_eq!(replay_role().await.unwrap().structured_content, cab_1);
     fixture
         .canonical
         .set_folder_lifecycle(
@@ -18622,7 +18665,7 @@ async fn post_trash_and_view_replay_seams(
         .await
         .unwrap();
 
-    // Replay all five operations after rename + trash.
+    // Only the ability requires a currently active project for replay.
     let ensured_2 = fixture
         .canonical
         .ensure_folder_path(s2_sc.clone(), ensure_mut)
@@ -18643,19 +18686,10 @@ async fn post_trash_and_view_replay_seams(
         .structured_content;
     assert_eq!(cns_2["results"][0]["noteId"], cns_1["results"][0]["noteId"]);
 
-    let cab_2 = call_mcp(
-        &fixture.registry,
-        owner,
-        cab_key,
-        "create_ability",
-        cab_args,
-    )
-    .await
-    .expect(
-        "create_ability idempotent replay must succeed after .abilities rename and project trash",
-    )
-    .structured_content;
-    assert_eq!(cab_2["ref"], cab_1["ref"]);
+    assert!(matches!(
+        replay_role().await,
+        Err(PortError::Domain(DomainError::ResourceNotFound))
+    ));
 
     let view_edit_2 = call_mcp(
         &fixture.registry,
@@ -19966,7 +20000,7 @@ async fn hardened_removed_space_episode_seams(
 }
 
 #[inline(never)]
-async fn hardened_schedule_and_legacy_replay_seams(
+async fn schedule_receipt_replay(
     fixture: &mut RuntimeFixture,
     local: &LoopbackProvider,
     s2: &AccessibleSpace,
@@ -19976,8 +20010,7 @@ async fn hardened_schedule_and_legacy_replay_seams(
 
     // (15) Schedule mutations: valid 31.5 KiB JSON-escapable `init_prompt` (~63 KiB JSON)
     //      succeeds without overflowing the 64 KiB cap, omits private `title`/`init_prompt`
-    //      from `control_commands.safe_result`, and replays legacy `0001` receipts cleanly
-    //      (alongside `put_context_set` and `revoke_attachment` legacy `0001` receipts).
+    //      from `control_commands.safe_result`, and replays the content-free receipt.
     let sys_cand = fixture
         .control
         .schedule_ability_candidate(
@@ -20229,16 +20262,15 @@ async fn hardened_schedule_and_legacy_replay_seams(
 }
 
 #[inline(never)]
-async fn hardened_prefix_strip_crash_replay_seams(
+async fn replay_committed_note_writes_after_project_rename(
     fixture: &mut RuntimeFixture,
     s2: &AccessibleSpace,
     s2_epoch: notarium_core::ids::LeaseEpoch,
     actor: &PrincipalId,
 ) {
     let owner = &fresh_owner(fixture).await;
-    // (16) `create_note` and project-pinned `move_note` survive a crash between
-    //      `ensure_folder_path` commit and `record_journal_with_key` followed by
-    //      project rename (replaying from `stripped_segments` in `{label}_existed`).
+    // (16) Replaying a committed create or project-pinned move uses the
+    // original path suffix after a project rename.
     let p_ren_id = FolderId::from_bytes([0xED, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
     let p_ren_ref = FolderRef {
         space_id: s2.history.space_id.clone(),
@@ -20972,7 +21004,7 @@ async fn hardened_retrieval_error_and_taint_oracle_seams(
 
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-async fn hardened_retry_legacy_and_recent_eviction_seams(
+async fn retry_after_rename_and_recent_eviction(
     fixture: &mut RuntimeFixture,
     _local: &LoopbackProvider,
     pscope: &HistoryScope,
@@ -21090,9 +21122,8 @@ async fn hardened_retry_legacy_and_recent_eviction_seams(
     .expect("retrying atomic create_note after NotCommitted must succeed");
     assert!(cn_retry.structured_content["noteId"].is_string());
 
-    // Part F: `DestinationPrecheck::Legacy(true)` replay on an existing subfolder after
-    // `rename_project` must strip the old project slug via `folder_aliases` instead of
-    // creating a duplicated `<new>/<old>/existing-sub` directory.
+    // Part F: a project rename between attempts must preserve the journaled
+    // suffix and the existing subfolder.
     let p_ex_id = FolderId::from_bytes([0xF0, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
     let p_ex_sub = FolderId::from_bytes([0xF0, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
     fixture
@@ -21102,10 +21133,10 @@ async fn hardened_retry_legacy_and_recent_eviction_seams(
             active_epoch: s2_epoch,
             folder_id: p_ex_id.clone(),
             parent: None,
-            slug: "leg-ex-orig".into(),
-            display_name: "Legacy Existing Orig".into(),
+            slug: "retry-original".into(),
+            display_name: "Original project".into(),
             is_project: true,
-            project_slug: Some("leg-ex-orig".into()),
+            project_slug: Some("retry-original".into()),
             actor: actor.clone(),
             timestamp: None,
         })
@@ -21127,17 +21158,15 @@ async fn hardened_retry_legacy_and_recent_eviction_seams(
         })
         .await
         .unwrap();
-    let ex_handle = format!("{}/leg-ex-orig", s2.slug);
+    let ex_handle = format!("{}/retry-original", s2.slug);
     let ex_key = [0xF0, 6, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
     let ex_args = json!({
         "project": ex_handle,
-        "path": "leg-ex-orig/existing-sub",
-        "title": "Legacy Existing Replay",
+        "path": "retry-original/existing-sub",
+        "title": "Retry after rename",
         "body": "Body.\n",
     });
-    // Fail create_note on attempt #1 so `create_destination_existed` is recorded (`existed = true`),
-    // then rewrite it to bare-bool `true` (`Legacy(true)`), drop `create_destination`, rename the
-    // project, and replay!
+    // Fail the write after journaling the suffix, before committing the note.
     fixture.projections.fail_next_create_note_not_committed();
     let attempt1 = call_mcp(
         &fixture.registry,
@@ -21157,7 +21186,7 @@ async fn hardened_retry_legacy_and_recent_eviction_seams(
         &owner,
         [0xF0, 6, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
         "rename_project",
-        json!({ "project": ex_handle, "slug": "leg-ex-new" }),
+        json!({ "project": ex_handle, "slug": "retry-renamed" }),
     )
     .await
     .unwrap();
@@ -21181,7 +21210,7 @@ async fn hardened_retry_legacy_and_recent_eviction_seams(
     assert_eq!(
         ex_meta.parent,
         Some(p_ex_sub),
-        "Legacy(true) replay after project rename must land inside existing subfolder p_ex_sub"
+        "retry must land inside the original subfolder"
     );
     assert!(
         fixture
@@ -21189,12 +21218,12 @@ async fn hardened_retry_legacy_and_recent_eviction_seams(
             .resolve_folder_path(
                 s2_sc.clone(),
                 Some(p_ex_id),
-                "leg-ex-orig/existing-sub".into(),
+                "retry-original/existing-sub".into(),
             )
             .await
             .unwrap()
             .is_none(),
-        "Legacy(true) replay after project rename must not create duplicated leg-ex-orig/existing-sub folder"
+        "retry must not create a duplicate retry-original/existing-sub folder"
     );
 
     // Part H: `list_abilities(view: "authoring")` under `InAppProvider` with `project: None`
@@ -23560,7 +23589,7 @@ async fn verify_part_j_cross_space_role_and_validation_hardening(
                 input: SetAbilityMute {
                     ability: proj_role_id,
                     muted: true,
-                    expected_revision: None,
+                    expected: None,
                 },
             },
         )

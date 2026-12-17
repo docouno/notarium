@@ -6,7 +6,7 @@ use notarium_core::{
     classes::DocClass,
     error::{CommitEffect, OperationalFailure, PortError, RetryAdvice, ValidationReason},
     ids::{CommandKey, ContentDigest, FolderId, NoteId},
-    model::{FolderRef, HistoryScope, Lifecycle, PathTarget},
+    model::{FolderRef, Lifecycle, PathTarget},
     patch::{CarrierEditOrigin, CarrierPatchPlan},
     ports::{
         Committed, EditNote, FolderSnapshot, LinkTarget, Mutation, NoteRevision, Preconditions,
@@ -27,7 +27,7 @@ use serde_json::{Value, json};
 
 use super::super::{command_actor, corpus, derive_digest, derive_key, organize};
 use super::{
-    EgressTarget, ToolCallContext, clean_path, decode, folder_base, generated_slug, invalid,
+    EgressTarget, ProjectRoute, ToolCallContext, clean_path, decode, generated_slug, invalid,
     receipt_result, separator_after, session, validated_title,
 };
 
@@ -68,19 +68,10 @@ struct NoteDraft {
     idempotency_key: Option<String>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub(super) struct CreateProject {
-    pub(super) reference: FolderRef,
-    pub(super) scope: HistoryScope,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) project_prefix_digest: Option<(u16, ContentDigest)>,
-}
-
 struct CreatePlacement {
-    project: CreateProject,
+    project: ProjectRoute,
     read_scope: SpaceContext,
     write_scope: SpaceContext,
-    path: String,
     replayed: bool,
 }
 
@@ -96,19 +87,12 @@ struct PreparedDraft {
     draft: NoteDraft,
 }
 
-pub(super) async fn observe_project(
+async fn observe_project(
     call: &ToolCallContext<'_>,
     handle: &str,
-) -> Result<CreateProject, PortError> {
-    let project = session::resolve_project_for_direct_write(call, handle).await?;
-    let scope = session::space(call, &project.folder.space_id).await?;
-    let base = folder_base(call, &scope, &project.folder.folder_id).await?;
-    let project_prefix_digest = super::project_prefix_digest(&base.path)?;
-    Ok(CreateProject {
-        reference: project.folder,
-        scope: scope.scope().clone(),
-        project_prefix_digest,
-    })
+) -> Result<ProjectRoute, PortError> {
+    let (scope, project) = session::resolve_project_for_direct_write(call, handle).await?;
+    ProjectRoute::new(&scope, project)
 }
 
 struct CreatePrecheck<'a> {
@@ -129,10 +113,7 @@ pub(super) fn check_cover_destination(
         return Err(DomainError::PathConflict {
             target: PathTarget {
                 space_id: anchor.reference.space_id.clone(),
-                parent: anchor
-                    .parent
-                    .as_ref()
-                    .map(|_| anchor.reference.folder_id.clone()),
+                parent: (!anchor.is_root).then(|| anchor.reference.folder_id.clone()),
                 component: "index".to_owned(),
             },
         }
@@ -146,25 +127,14 @@ async fn placement(
     handle: &str,
     precheck: Option<CreatePrecheck<'_>>,
 ) -> Result<CreatePlacement, PortError> {
-    let (project, replayed): (CreateProject, bool) = call
+    let (project, replayed): (ProjectRoute, bool) = call
         .journal_plan("create_project", || async {
             let project = observe_project(call, handle).await?;
             let read_scope = call.space(project.scope.clone())?;
             let write_scope = read_scope.clone().restrict_to_project(&project.reference)?;
             let suffix = if let Some(raw) = precheck.as_ref().and_then(|p| p.draft_path) {
                 let cleaned = clean_path(raw)?;
-                let project_path = folder_base(call, &write_scope, &project.reference.folder_id)
-                    .await?
-                    .path;
-                super::resolve_create_path_suffix(
-                    call,
-                    &write_scope,
-                    &project.reference.folder_id,
-                    &project_path,
-                    project.project_prefix_digest,
-                    &cleaned,
-                )
-                .await?
+                super::resolve_create_path_suffix(call, &write_scope, &project, &cleaned).await?
             } else {
                 String::new()
             };
@@ -202,7 +172,7 @@ async fn placement(
 
 async fn project_placement(
     call: &ToolCallContext<'_>,
-    project: CreateProject,
+    project: ProjectRoute,
     allow_trashed_replay: bool,
 ) -> Result<CreatePlacement, PortError> {
     if project.scope.space_id != project.reference.space_id {
@@ -220,50 +190,60 @@ async fn project_placement(
         Err(PortError::Domain(DomainError::ResourceNotFound)) if allow_trashed_replay => None,
         Err(error) => return Err(error),
     };
-    let (space, ancestor_folders, write_locked, is_trashed_replay) = if let Some(folder) = live_opt
-    {
-        let lifecycle_hidden = if allow_trashed_replay {
-            folder.lifecycle == Lifecycle::Purged
+    let (space, active_project, ancestor_folders, write_locked, is_trashed_replay) =
+        if let Some(folder) = live_opt {
+            let lifecycle_hidden = if allow_trashed_replay {
+                folder.lifecycle == Lifecycle::Purged
+            } else {
+                folder.lifecycle != Lifecycle::Active
+            };
+            if folder.reference != project.reference
+                || folder.space.id != project.scope.space_id
+                || lifecycle_hidden
+            {
+                return Err(DomainError::ResourceNotFound.into());
+            }
+            let is_trashed_replay = allow_trashed_replay && folder.lifecycle == Lifecycle::Trashed;
+            (
+                folder.space,
+                folder.project,
+                folder.ancestor_folders,
+                folder.write_locked,
+                is_trashed_replay,
+            )
         } else {
-            folder.lifecycle != Lifecycle::Active
+            let trashed_account =
+                notarium_core::ports::AccountContext::new(read_scope.auth().clone(), call.budget());
+            let trashed = call
+                .registry
+                .catalog
+                .trashed_folder_ancestry(trashed_account, project.reference.clone())
+                .await?;
+            if trashed.reference != project.reference {
+                return Err(DomainError::ResourceNotFound.into());
+            }
+            let space = call
+                .registry
+                .catalog
+                .space(call.budget(), project.scope.space_id.clone())
+                .await?;
+            project.scope.check(&space.history)?;
+            (
+                space.space,
+                trashed.project,
+                trashed.ancestors,
+                trashed.write_locked,
+                true,
+            )
         };
-        if folder.reference != project.reference
-            || folder.space.id != project.scope.space_id
-            || lifecycle_hidden
-        {
-            return Err(DomainError::ResourceNotFound.into());
-        }
-        let is_trashed_replay = allow_trashed_replay && folder.lifecycle == Lifecycle::Trashed;
-        (
-            folder.space,
-            folder.ancestor_folders,
-            folder.write_locked,
-            is_trashed_replay,
-        )
-    } else {
-        let trashed_account =
-            notarium_core::ports::AccountContext::new(read_scope.auth().clone(), call.budget());
-        let trashed = call
-            .registry
-            .catalog
-            .trashed_folder_ancestry(trashed_account, project.reference.clone())
-            .await?;
-        if trashed.reference != project.reference {
-            return Err(DomainError::ResourceNotFound.into());
-        }
-        let space = call
-            .registry
-            .catalog
-            .space(call.budget(), project.scope.space_id.clone())
-            .await?;
-        project.scope.check(&space.history)?;
-        (space.space, trashed.ancestors, trashed.write_locked, true)
-    };
+    if active_project.as_ref() != Some(&project.reference.folder_id) {
+        return Err(DomainError::ResourceNotFound.into());
+    }
     if !is_trashed_replay {
         let live = call
             .registry
             .catalog
-            .project(write_scope.clone(), project.reference.clone())
+            .project(read_scope.clone(), project.reference.clone())
             .await?;
         if live.folder != project.reference {
             return Err(invalid(ValidationReason::SourceMismatch));
@@ -273,31 +253,23 @@ async fn project_placement(
         call,
         &read_scope,
         &project.reference,
-        &ancestor_folders,
+        active_project.as_ref(),
         DocClass::UserDoc,
     )
     .await?;
     let facts = ResourceFacts {
         space,
         class: DocClass::UserDoc,
-        project: Some(project.reference.folder_id.clone()),
+        project: active_project,
         ancestor_folders,
         folder_write_locked: write_locked,
         note: None,
     };
     write_scope.auth().authorize_direct_write(&facts, &facts)?;
-    let path = if is_trashed_replay {
-        String::new()
-    } else {
-        folder_base(call, &write_scope, &project.reference.folder_id)
-            .await?
-            .path
-    };
     Ok(CreatePlacement {
         project,
         read_scope,
         write_scope,
-        path,
         replayed: allow_trashed_replay,
     })
 }
@@ -405,7 +377,7 @@ impl PreparedDraft {
 
 fn item_command(
     call: &ToolCallContext<'_>,
-    project: &CreateProject,
+    project: &ProjectRoute,
     draft: &NoteDraft,
     position: u16,
     item_hash: Option<ContentDigest>,
@@ -607,9 +579,7 @@ async fn prepare_links_journaled(
                 let suffix = super::resolve_create_path_suffix(
                     call,
                     &write_scope,
-                    &placement.project.reference.folder_id,
-                    &placement.path,
-                    placement.project.project_prefix_digest,
+                    &placement.project,
                     &draft.raw_path,
                 )
                 .await?;
@@ -755,9 +725,7 @@ async fn execute(
                     let suffix = super::resolve_create_path_suffix(
                         call,
                         &scope,
-                        &project_id,
-                        &placement.path,
-                        placement.project.project_prefix_digest,
+                        &placement.project,
                         &prepared.raw_path,
                     )
                     .await?;
@@ -780,15 +748,8 @@ async fn execute(
         (suffix, replayed)
     } else {
         (
-            super::resolve_create_path_suffix(
-                call,
-                &scope,
-                &project_id,
-                &placement.path,
-                placement.project.project_prefix_digest,
-                &prepared.raw_path,
-            )
-            .await?,
+            super::resolve_create_path_suffix(call, &scope, &placement.project, &prepared.raw_path)
+                .await?,
             false,
         )
     };

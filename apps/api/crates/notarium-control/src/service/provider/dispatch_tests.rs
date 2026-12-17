@@ -1324,11 +1324,7 @@ async fn gateway(pg: bool, kind: ProviderWireKind, label: &str) {
         .unwrap()
         .insert(
             (project.space_id.clone(), project.folder_id.clone()),
-            ProjectInfo {
-                folder: project.clone(),
-                name: "Selected project".into(),
-                project_slug: "selected-project".into(),
-            },
+            project_info(project.clone(), "Selected project", "selected-project"),
         );
     let space = setup
         .fixture
@@ -1340,31 +1336,43 @@ async fn gateway(pg: bool, kind: ProviderWireKind, label: &str) {
     let inside_facts = ResourceFacts {
         space: space.space,
         class: DocClass::UserDoc,
-        project: Some(nested.clone()),
+        project: Some(project.folder_id.clone()),
         ancestor_folders: vec![nested.clone(), project.folder_id.clone()],
         folder_write_locked: false,
         note: None,
     };
-    let inside = ClassifiedDocument::from_canonical(
-        setup.document.reference().clone(),
-        setup.document.revision().clone(),
-        inside_facts.clone(),
-        Lifecycle::Active,
-        setup
-            .document
-            .explicit_read(setup.ctx.auth())
-            .unwrap()
-            .to_owned(),
-        setup.document.digest(),
-    )
-    .unwrap();
+    let placed = |facts| {
+        ClassifiedDocument::from_canonical(
+            setup.document.reference().clone(),
+            setup.document.revision().clone(),
+            facts,
+            Lifecycle::Active,
+            setup
+                .document
+                .explicit_read(setup.ctx.auth())
+                .unwrap()
+                .to_owned(),
+            setup.document.digest(),
+        )
+        .unwrap()
+    };
+    let inside = placed(inside_facts.clone());
     let scoped = |id| {
         let mut request = setup.embedding(id, &inside);
         request.project = Some(project.clone());
         request
     };
     let before = requests.lock().unwrap().len();
-    // A change to the nearest project invalidates the original disclosure witness.
+    // Marking an existing child changes the disclosure witness without
+    // changing the note revision or its folder chain.
+    let marked = placed(ResourceFacts {
+        project: Some(nested),
+        ..inside_facts.clone()
+    });
+    assert_ne!(inside.origin(), marked.origin());
+    assert!(inside.in_project(&project));
+    assert!(!marked.in_project(&project));
+    *setup.egress.current.lock().unwrap() = vec![ProviderCurrentContent::Note(marked.metadata())];
     let stale = setup.provider.embed(indexing.clone(), scoped(109)).await;
     assert!(
         matches!(&stale,
@@ -1374,22 +1382,15 @@ async fn gateway(pg: bool, kind: ProviderWireKind, label: &str) {
         "{stale:?}"
     );
 
-    // Moving the whole nested project preserves its identity while its notes
-    // cease to belong to the selected outer project.
-    let mut moved = inside.metadata();
-    moved
-        .bind_current(
-            ResourceFacts {
-                ancestor_folders: vec![nested],
-                ..inside_facts
-            },
-            Lifecycle::Active,
-        )
+    // A historical revision from the nested project remains outside the
+    // selected project even if the current placement matches the request.
+    let mut historical = marked.metadata();
+    historical
+        .bind_current(inside_facts, Lifecycle::Active)
         .unwrap();
-    assert_eq!(inside.origin(), moved.origin());
-    assert!(inside.in_project(&project));
-    assert!(!moved.in_project(&project));
-    *setup.egress.current.lock().unwrap() = vec![ProviderCurrentContent::Note(moved)];
+    assert_eq!(inside.origin(), historical.origin());
+    assert!(!historical.in_project(&project));
+    *setup.egress.current.lock().unwrap() = vec![ProviderCurrentContent::Note(historical)];
     let outside = setup.provider.embed(indexing.clone(), scoped(130)).await;
     assert!(
         matches!(outside, Err(PortError::Domain(DomainError::AccessDenied))),

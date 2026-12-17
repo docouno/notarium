@@ -3,13 +3,14 @@ use notarium_core::{
     error::PortError,
     ids::{EpisodeId, SpaceId, SpaceSeq},
     model::{FolderRef, HistoryScope},
+    ports::ProjectInfo,
     receipt::{AwaitWatermarks, CausalBasis},
 };
 
 pub(super) struct ReadTarget {
     pub scope: HistoryScope,
-    pub slug: String,
     pub project: Option<FolderRef>,
+    pub selected_root: bool,
     pub last_seq: SpaceSeq,
 }
 
@@ -47,9 +48,9 @@ pub(super) fn targets_with_episode<'a>(
             session::selected_project(call, project, episode).await?
         };
         if let Some(project) = target {
-            session::project_for_folder(call, &project).await?;
+            let info = session::project_for_folder(call, &project).await?;
             return Ok(ReadTargets {
-                target: Some(one(call, &project.space_id, Some(project.clone())).await?),
+                target: Some(one(call, &project.space_id, Some(info)).await?),
                 targeted_project: true,
             });
         }
@@ -68,17 +69,8 @@ pub(super) fn targets_with_episode<'a>(
                 targeted_project: false,
             });
         };
-        let project = call
-            .auth
-            .spaces()
-            .get(&id)
-            .and_then(|grant| grant.project_root.as_ref())
-            .map(|root| FolderRef {
-                space_id: id.clone(),
-                folder_id: root.clone(),
-            });
         Ok(ReadTargets {
-            target: Some(one(call, &id, project).await?),
+            target: Some(one(call, &id, None).await?),
             targeted_project: false,
         })
     })
@@ -87,13 +79,24 @@ pub(super) fn targets_with_episode<'a>(
 async fn one(
     call: &ToolCallContext<'_>,
     id: &SpaceId,
-    project: Option<FolderRef>,
+    selection: Option<ProjectInfo>,
 ) -> Result<ReadTarget, PortError> {
     let space = session::readable_space(call, id).await?;
+    let selected_root = selection.as_ref().is_some_and(|project| project.is_root);
+    let project = selection.map(|project| project.folder).or_else(|| {
+        call.auth
+            .spaces()
+            .get(id)
+            .and_then(|grant| grant.project_root.as_ref())
+            .map(|root| FolderRef {
+                space_id: id.clone(),
+                folder_id: root.clone(),
+            })
+    });
     Ok(ReadTarget {
         scope: space.history,
-        slug: space.slug,
         project,
+        selected_root,
         last_seq: space.last_seq,
     })
 }

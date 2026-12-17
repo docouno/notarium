@@ -31,13 +31,24 @@ before shutting down canonical storage.
   Both paths observe the request deadline and cancellation.
 - Folder and structural filters apply before ranking. A blank query with a
   filter browses notes in stable ID order using per-segment term ordinals.
+- A Space-wide reader's folder filter includes nested projects. A grant
+  pinned to one project stops at every nested project, including archived
+  projects. Paths in pinned results start with that project's directory.
+  At the Space root, paths remain relative to the root. When filtering by
+  the root project, set `SearchQuery.exclude_space_service` to remove Space
+  services such as profiles, personal memory and the root `.abilities/` tree
+  from the candidate set before ranking, including exact receipt overlays.
+  A raw folder filter can still cover those notes for Space-wide readers.
+  A project-scoped Keeper using a Space-wide provider can search explicitly
+  pinned Space skills outside the project when no folder is requested.
+- A chat belongs to the project recorded on its thread. Filtering by the
+  root folder includes eligible project chats in that subtree. Space chats
+  without a project only appear in searches without a folder or project pin.
   Personal chat hits enter the ranking only for an authorized personal
   audience. Final delivery verifies note visibility and chat branch access at
   a consistent canonical head and applies the exact taint masks of both
   returned chats and any lookahead chat overflow witness that marks the result
-  `truncated = true`. A
-  project-scoped Keeper running under a Space-wide provider can search its
-  explicitly pinned skills outside the project when no folder is requested.
+  `truncated = true`.
 - For provider-recipient search and recall, the output limit counts notes
   admitted for that recipient. A single lexical and vector collection can
   inspect up to 800 distinct ranked notes per branch before graph expansion.
@@ -97,12 +108,16 @@ invalidates the pinned cut and starts a new build.
 
 The DataRoot holds `v1/search/<space>/tantivy/` and `vector/`. Tantivy stores
 terms and fast fields without stored note or chat text. A durable folder
-dictionary assigns stable ordinals. Moving a folder advances the lexical
-watermark without rewriting postings. With a remote provider, the worker also
-rechecks vector membership in the background, since the grant for a note can
-change when its folder moves to another project.
-A manifest identifies the active lexical generation and
-the vector checkpoint. After an edit the worker masks old vector slots before
+dictionary assigns stable ordinals. Moving a folder or marking it as a
+project advances the lexical watermark without rewriting postings. Both
+operations can change the nearest project of an existing note. A remote
+index worker rechecks vector membership in the background on moves, restores
+and project boundary changes, including structural rollback. Changing a
+project's name, cover or archive flag preserves its boundary and skips this
+repair.
+
+A manifest identifies the active lexical generation and the vector
+checkpoint. After an edit the worker masks old vector slots before
 admitting vectors at the new lexical cut. If vector files are temporarily
 unavailable, lexical search continues. The manifest retains the physical
 checkpoint and the cursor before the first deferred edit. On reopen the worker
@@ -201,26 +216,31 @@ inputs to 64 KiB. Unsupported model formats produce lexical degradation.
 Space-level embedding targets, composable with
 `ProviderService::resolve_search_embedding_model`) and the typed provider port.
 Background indexing obtains a current disclosure grant for the revision actor
-before reusing a vector or sending a part. Each scheduled part batch rechecks
-the selected target before dispatch. A revision author who has left the Space
-is skipped while other eligible authors continue indexing. For remote epochs,
+and the note's nearest project before reusing a vector or sending a part.
+Each scheduled part batch rechecks the selected target and the note's
+current project assignment before dispatch. A revision author who has left
+the Space is skipped while other eligible authors continue indexing. For remote epochs,
 background model maintenance checks a durable witness of the Space admission
 epoch and member account authorization versions. A changed witness schedules a
 paged vector repair that checks each author's current membership and consent.
 The manifest records the witness together with pending work so an interrupted
-repair resumes on restart. While a pass is running, new admission changes or
-remote folder moves preserve its cursor and schedule one more pass over the
+repair resumes on restart. While a pass is running, admission or project
+boundary changes preserve its cursor and schedule one more pass over the
 Space. After a restart, pending repairs start from the first page. Local model
 epochs and interactive query embedding do not read this witness. Interactive
 requests recheck the default recipient when they leave the queue. Control verifies the
 effective default again while admitting interactive queries and background
 parts. Changing the default recipient publishes a post-commit `CancellationRegistry`
 revocation that cancels in-flight implicit calls for the affected Space without
-blocking the preference commit. Explicit calls retain their
-own provider admission. They require an untainted
-context, a matching project scope, and a nonempty intersection of search
-classes and provider disclosure; for model-authored queries from chat runs and
-Keepers, the remote embedding provider must additionally cover every
+blocking the preference commit. Explicit calls retain their own provider
+admission. They require an untainted context, a matching project
+scope and a nonempty intersection of search classes and provider disclosure.
+
+`SearchEngine` requires an exact project grant for a project-only query
+embedder. A Space-wide reader selecting that project's folder still searches
+across nested projects and receives lexical results with `ProviderUnavailable`
+if only that embedder is configured. For model-authored queries from chat
+runs and Keepers, the remote embedding provider must additionally cover every
 non-encrypted class disclosed to that run or allowed to its active completion
 provider, and project-only remote embedders also require prior non-query
 disclosures and the active completion provider to stay confined to that same
@@ -311,11 +331,18 @@ folder and dense membership bitmaps on the fixture snapshot and querying with
 the same projection checks and candidate limit as the search engine. The
 report includes separate mask preparation and kernel times. Independent RRF over exact quantized search and
 an unquantized float32 cosine reference measure ANN and quantization recall.
-The report includes sampled peak allocated index bytes, process anonymous RSS
-and HWM across build, reopen and compaction, verified canonical descendants and
-post-move search visibility of a moved folder, index file changes, background
-chunks processed before interactive work starts, the queue depths at release of
-the active batch, and the cgroup and SIMD settings.
+The `project_changes` checks use the canonical writer and live search subscriber
+with a fixture implementation of `StructuralReadPort`. The gate marks the Space
+root and a nested folder as projects, moves the nested folder's ordinary
+parent into a different project, marks that parent and moves it back. At each cut,
+it checks canonical folder placement and searches with exact project grants.
+It verifies every note revision before and after the sequence, counts Tantivy
+additions, and compares lexical and vector files by digest and file metadata.
+
+The report also includes sampled peak allocated index bytes, process anonymous
+RSS and HWM across build, reopen and compaction, background chunks processed
+before interactive work starts, the queue depths at release of the active batch,
+and the cgroup and SIMD settings.
 The gate fails when a threshold is missed and removes its temporary data on
 exit. The latency samples cover index operations. Canonical hydration, provider
 calls, and transport have separate tests and budgets.

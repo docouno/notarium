@@ -12,8 +12,8 @@ use notarium_core::{
     ids::{NoteId, ProjectionGeneration, SpaceSeq},
     ports::{
         GraphNodeId, GraphQuery, GraphTier, GroupKey, MaintenanceContext, MoveBoardCard,
-        MoveFolder, NoteWritePort, RankExpectation, RankNeighbor, ServiceAuthority, ServicePurpose,
-        ViewGraphPort, ViewResult, ViewRow,
+        RankExpectation, RankNeighbor, ServiceAuthority, ServicePurpose, ViewGraphPort, ViewResult,
+        ViewRow,
     },
     query::{FieldFilterAstV1, Predicate, ReadRequest},
     receipt::{AwaitWatermarks, CausalBasis, MutationReceiptToken, ReceiptSet},
@@ -30,6 +30,7 @@ use super::{
         open_canonical, projection_context,
     },
     observations::Observer,
+    projects,
     report::{
         Backend, BackendMeasurements, CORPUS_NOTES, FIELDS_PER_NOTE, LAGGED_BATCH_NOTES,
         LINKS_PER_NOTE, MINIMUM_SAMPLES, TAIL_NOTES, Timing,
@@ -37,13 +38,13 @@ use super::{
 };
 
 const SAMPLE_COUNT: usize = MINIMUM_SAMPLES;
-const PHASE_WAIT: Duration = Duration::from_secs(600);
+pub(super) const PHASE_WAIT: Duration = Duration::from_secs(600);
 
 fn generation() -> ProjectionGeneration {
     ProjectionGeneration::new(1).unwrap()
 }
 
-fn time_ns(start: Instant) -> u64 {
+pub(super) fn time_ns(start: Instant) -> u64 {
     u64::try_from(start.elapsed().as_nanos()).expect("duration fits in u64 nanoseconds")
 }
 
@@ -92,7 +93,7 @@ async fn start(
     .expect("start projection reactor")
 }
 
-async fn wait(engine: &ProjectionEngine, fixture: &Corpus, seq: SpaceSeq) {
+pub(super) async fn wait(engine: &ProjectionEngine, fixture: &Corpus, seq: SpaceSeq) {
     let mut budget = budget();
     budget.remaining = PHASE_WAIT;
     let cut = engine
@@ -189,18 +190,9 @@ pub(crate) async fn backend_profile(
     let cold_board = Timing::from_samples(cold_board_samples);
     report_timing(backend, "cold board", &cold_board);
 
-    watched.watch_folder_move().await;
-    let mut folder_move = fixture.command(MoveFolder {
-        folder: fixture.moved_folder.clone(),
-        new_parent: Some(fixture.destination_folder.clone()),
-    });
-    folder_move.preconditions.revision = Some(fixture.moved_folder_revision.clone());
-    let moved = store
-        .move_folder(fixture.ctx(), folder_move)
-        .await
-        .expect("move the 100k-note source subtree");
-    wait(&engine, &fixture, moved.receipt.seq()).await;
-    let (unqualified_move_rewrites, candidate_move_rewrites) = watched.folder_move_touches().await;
+    eprintln!("projection benchmark {backend:?}: measuring project counts, search and movement");
+    let projects = projects::run(&fixture, &store, &engine, &derived, &watched, &cache).await;
+    eprintln!("projection benchmark {backend:?} projects: {projects:?}");
     drop(watched);
 
     eprintln!("projection benchmark {backend:?}: checking exact reads during the import");
@@ -300,6 +292,7 @@ pub(crate) async fn backend_profile(
         .await;
     let (frame_before, _) = open_board(&engine, &fixture, None, no_receipts()).await;
     let board_before = board_witness(&frame_before);
+    projects::verify_rebuild(&engine, &fixture, tail, final_notes).await;
 
     drop(engine);
     projector
@@ -347,6 +340,7 @@ pub(crate) async fn backend_profile(
     });
     let watched = observer(backend, &cache, pool).await;
     let (frame_after, _) = open_board(&engine, &fixture, None, no_receipts()).await;
+    projects::verify_rebuild(&engine, &fixture, tail, final_notes).await;
     let identical_rebuild = watched.counts().await == (final_notes, final_edges, final_edges)
         && digest
             == watched
@@ -386,8 +380,7 @@ pub(crate) async fn backend_profile(
         failed_rebuild_reads: metadata.non_successful_reads,
         rebuild_sqlite_busy,
         identical_rebuild,
-        unqualified_move_rewrites,
-        candidate_move_rewrites,
+        projects,
     }
 }
 

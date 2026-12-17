@@ -646,3 +646,203 @@ async fn small_note_eager_cas_read_after_checkout_release_respects_shutdown_with
     );
     std::fs::remove_dir_all(path).unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn marking_a_project_between_checkout_and_delivery_revokes_the_parent_reader() {
+    use crate::{CreateFolderSpec, CreateSpaceSpec};
+    use notarium_core::{
+        auth::{EngineAuthContext, SpaceGrant, SpaceRole, VerifiedHuman},
+        ids::{CommandKey, GrantId},
+        ports::{CreateNote, MarkProject, Mutation, NoteWritePort, Preconditions, RenameNote},
+        receipt::CommandIdentity,
+    };
+
+    let (store, runtime, _, path) = fixture().await;
+    let owner = PrincipalId::from_bytes([1; 16]);
+    let record = store
+        .create_space(CreateSpaceSpec {
+            space_id: SpaceId::from_bytes([1; 16]),
+            incarnation: HistoryIncarnation::from_bytes([1; 16]),
+            root_folder_id: FolderId::from_bytes([1; 16]),
+            slug: "demo".into(),
+            kind: SpaceKind::Shared,
+            owner: owner.clone(),
+            active_epoch: LeaseEpoch::new(1).unwrap(),
+            initial_last_seq: SpaceSeq::ZERO,
+            created_at: None,
+        })
+        .await
+        .unwrap();
+    let folder = |id, parent, slug: &str, is_project: bool| CreateFolderSpec {
+        scope: record.scope.clone(),
+        active_epoch: record.active_epoch,
+        folder_id: FolderId::from_bytes([id; 16]),
+        parent,
+        slug: slug.into(),
+        display_name: slug.into(),
+        is_project,
+        project_slug: is_project.then(|| slug.to_lowercase()),
+        actor: owner.clone(),
+        timestamp: None,
+    };
+    let (team, _, _) = store
+        .create_folder(folder(2, None, "Team", true))
+        .await
+        .unwrap();
+    let (docs, base, _) = store
+        .create_folder(folder(3, Some(team.folder_id.clone()), "Docs", false))
+        .await
+        .unwrap();
+
+    let grant = SpaceGrant {
+        role: SpaceRole::Owner,
+        read_classes: DocClass::all(),
+        write_classes: DocClass::all(),
+        project_root: None,
+    };
+    let human = EngineAuthContext::for_human(
+        VerifiedHuman::attest(
+            owner.clone(),
+            GrantId::from_bytes([1; 16]),
+            BTreeMap::from([(record.scope.space_id.clone(), grant)]),
+            true,
+        )
+        .with_human_management(true),
+    );
+    let context = |auth| SpaceContext::new(auth, record.scope.clone(), budget()).unwrap();
+    let identity = |id| CommandIdentity {
+        scope: record.scope.clone(),
+        actor: owner.clone(),
+        key: CommandKey::from_bytes([id; 16]),
+        hash: ContentDigest::from_bytes([id; 32]),
+    };
+    let note = NoteId::from_bytes([2; 16]);
+    let created = store
+        .create_note(
+            context(human.clone()),
+            Mutation {
+                identity: identity(1),
+                preconditions: Preconditions::default(),
+                input: CreateNote {
+                    note: note.clone(),
+                    parent: Some(docs.folder_id.clone()),
+                    slug: "api".into(),
+                    class: DocClass::UserDoc,
+                    carrier: "# API\n".into(),
+                    folder_page: false,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let request = GetNote {
+        note,
+        revision: None,
+        causal: CausalBasis::Await(Default::default()),
+    };
+    let parent = context(human.restrict_to_project(&team).unwrap());
+    let before = store
+        .get_note(parent.clone(), request.clone())
+        .await
+        .unwrap();
+    assert_eq!(before.provenance.unwrap().path, "Team/Docs/api.md");
+
+    // Release the database snapshot, then change the boundary before the
+    // reader can deliver the body it already has a CAS read plan for.
+    let SqlDriverState::Sqlite { fast_read_pool, .. } = &store.inner.sql else {
+        unreachable!()
+    };
+    let (paused_tx, paused_rx) = oneshot::channel();
+    let (resume_tx, resume_rx) = mpsc::channel();
+    fast_read_pool.set_after_checkout_release_hook(move || {
+        paused_tx.send(()).unwrap();
+        resume_rx.recv_timeout(Duration::from_secs(8)).unwrap();
+    });
+    let pending = {
+        let store = store.clone();
+        let request = request.clone();
+        tokio::spawn(async move { store.get_note(parent, request).await })
+    };
+    tokio::time::timeout(Duration::from_secs(5), paused_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    store
+        .mark_project(
+            context(human.clone()),
+            Mutation {
+                identity: identity(2),
+                preconditions: Preconditions {
+                    revision: Some(base),
+                    ..Default::default()
+                },
+                input: MarkProject {
+                    folder: docs.folder_id.clone(),
+                    project_slug: "team-docs".into(),
+                    display_name: None,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    resume_tx.send(()).unwrap();
+    assert!(matches!(
+        pending.await.unwrap(),
+        Err(PortError::Domain(DomainError::ResourceNotFound))
+    ));
+
+    for revision in [None, Some(created.value.revision.clone())] {
+        let now = store
+            .get_note(
+                context(human.restrict_to_project(&docs).unwrap()),
+                GetNote {
+                    revision,
+                    ..request.clone()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(now.document.revision(), &created.value.revision);
+        let provenance = now.provenance.unwrap();
+        assert_eq!(provenance.path, "Docs/api.md");
+        assert_eq!(provenance.project.as_ref(), Some(&docs.folder_id));
+    }
+    // Once superseded, the same revision requires both its original Team
+    // grant and its current Docs grant, and carries its original provenance.
+    store
+        .rename_note(
+            context(human.clone()),
+            Mutation {
+                identity: identity(3),
+                preconditions: Preconditions {
+                    revision: Some(created.value.revision.clone()),
+                    ..Default::default()
+                },
+                input: RenameNote {
+                    note: request.note.clone(),
+                    slug: "revised".into(),
+                    title: None,
+                    plan: None,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let historical = GetNote {
+        revision: Some(created.value.revision),
+        ..request
+    };
+    for pin in [&team, &docs] {
+        let reader = context(human.restrict_to_project(pin).unwrap());
+        assert!(matches!(
+            store.get_note(reader, historical.clone()).await,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ));
+    }
+    let old = store.get_note(context(human), historical).await.unwrap();
+    let provenance = old.provenance.unwrap();
+    assert_eq!(provenance.path, "Team/Docs/api.md");
+    assert_eq!(provenance.project.as_ref(), Some(&team.folder_id));
+    runtime.shutdown().await.unwrap();
+    std::fs::remove_dir_all(path).unwrap();
+}

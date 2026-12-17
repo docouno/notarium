@@ -11,9 +11,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{
-    BatchInput, CreateInput, CreateProject, PreparedDraft, ToolCallContext,
-    batch_operational_error, decode, invalid, observe_project, prepare_links, project_placement,
-    receipt_result,
+    BatchInput, CreateInput, PreparedDraft, ProjectRoute, ToolCallContext, batch_operational_error,
+    decode, invalid, prepare_links, project_placement, receipt_result,
 };
 use crate::mcp::{
     ToolName, corpus,
@@ -23,7 +22,7 @@ use crate::mcp::{
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(in crate::mcp) struct ProposedCreates {
-    project: CreateProject,
+    project: ProjectRoute,
     batch: bool,
     steps: Vec<CreateStep>,
 }
@@ -185,55 +184,22 @@ pub(in crate::mcp::note_tools) async fn prepare(
     provider: &ToolCallContext<'_>,
     tool: ToolName,
     args: Value,
+    project: ProjectRoute,
 ) -> Result<ProposedCreates, PortError> {
-    let (project, drafts, batch, folder_page) = match tool {
+    let (drafts, batch, folder_page) = match tool {
         ToolName::CreateNote => {
             let input: CreateInput = decode(args)?;
-            (
-                input.project,
-                vec![Ok(input.draft)],
-                false,
-                input.folder_page,
-            )
+            (vec![Ok(input.draft)], false, input.folder_page)
         }
         ToolName::CreateNotes => {
             let input: BatchInput = decode(args)?;
-            (
-                input.project,
-                input.notes.into_iter().map(decode).collect(),
-                true,
-                false,
-            )
+            (input.notes.into_iter().map(decode).collect(), true, false)
         }
         _ => return Err(invalid(ValidationReason::InvalidQuery)),
     };
-    let project = observe_project(owner, &project).await?;
-    if project.scope.space_id != project.reference.space_id {
-        return Err(invalid(ValidationReason::ScopeMismatch));
-    }
     let provider_scope = provider
         .space(project.scope.clone())
         .map_err(|err| provider.collapse_hidden(err))?;
-    let project_info = owner
-        .registry
-        .catalog
-        .folder(owner.account(), project.reference.clone())
-        .await?;
-    if project_info.reference != project.reference
-        || project_info.space.id != project.scope.space_id
-        || project_info.lifecycle != notarium_core::model::Lifecycle::Active
-    {
-        return Err(notarium_core::DomainError::ResourceNotFound.into());
-    }
-    corpus::admit_folder_write(
-        provider,
-        &provider_scope,
-        &project.reference,
-        &project_info.ancestor_folders,
-        DocClass::UserDoc,
-    )
-    .await
-    .map_err(|err| provider.collapse_hidden(err))?;
     let place = project_placement(owner, project, false).await?;
     let mut draft_plans = Vec::with_capacity(drafts.len());
     for (index, draft) in drafts.into_iter().enumerate() {
@@ -243,9 +209,7 @@ pub(in crate::mcp::note_tools) async fn prepare(
             let relative_path = super::super::resolve_create_path_suffix(
                 owner,
                 &place.write_scope,
-                &place.project.reference.folder_id,
-                &place.path,
-                place.project.project_prefix_digest,
+                &place.project,
                 &draft.raw_path,
             )
             .await?;
@@ -377,7 +341,7 @@ pub(in crate::mcp::note_tools) async fn prepare(
 
 async fn apply_one(
     owner: &mut ToolCallContext<'_>,
-    project: &CreateProject,
+    project: &ProjectRoute,
     draft: ProposedDraft,
     step: &ConfirmedStep<'_>,
     index: u16,

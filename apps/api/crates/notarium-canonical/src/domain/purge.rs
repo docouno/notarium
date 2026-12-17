@@ -41,7 +41,7 @@ use crate::{
         validate_mutation_identity,
     },
     runtime::{insert_revision_row, is_note_purge_fenced_tx, load_space_record},
-    sql_exec::BackendConn,
+    sql_exec::{BackendConn, on_backend},
     writer::{BatchEventDraft, CommandIdentitySpec, ItemCommitArtifacts, PreparedWriteIntent},
 };
 
@@ -443,16 +443,22 @@ async fn purge_note_inner(
                 if old_head.lifecycle == Lifecycle::Purged {
                     return Err(DomainError::ResourceNotFound.into());
                 }
-                let (old_facts, _) = build_resource_facts_tx(
+                let (old_facts, old_ancestry) = build_resource_facts_tx(
                     tx,
                     &live_space.space,
                     &old_head.parent_folder_id,
                     old_head.doc_class,
+                    old_head.memory_slot.as_ref(),
                     Some(old_head.note_id.clone()),
                     false,
                 )
                 .await?;
                 auth.authorize_direct_write(&old_facts, &old_facts)?;
+                crate::catalog::abilities::check_ability_scope(
+                    &old_facts,
+                    &old_ancestry,
+                    preconditions.ability_scope.as_ref(),
+                )?;
 
                 ensure_no_active_backup_holds_for_purge_tx(tx, &scope.space_id).await?;
 
@@ -684,6 +690,7 @@ async fn authorize_mint_placement_tx(
         &space.space,
         &old_head.parent_folder_id,
         old_head.doc_class,
+        old_head.memory_slot.as_ref(),
         Some(old_head.note_id.clone()),
         true,
     )
@@ -693,6 +700,7 @@ async fn authorize_mint_placement_tx(
         &space.space,
         &old_head.parent_folder_id,
         DocClass::EncryptedNote,
+        None,
         None,
         true,
     )
@@ -722,6 +730,9 @@ pub(crate) async fn mint_and_purge_impl(
 ) -> Result<Committed<MintAndPurgeResult>, PortError> {
     let deadline = crate::domain::common::CommandDeadline::start(&ctx.budget, "mint_and_purge");
     validate_mutation_identity(&ctx, &request.identity)?;
+    if request.preconditions.ability_scope.is_some() {
+        return Err(DomainError::validation(ValidationReason::InvalidState).into());
+    }
     if request.input.old_note == request.input.new_note {
         return Err(DomainError::validation(ValidationReason::InvalidState).into());
     }
@@ -1141,6 +1152,7 @@ pub(crate) async fn mint_and_purge_impl(
                 let run_opt = extract_agent_run_from_auth(&auth);
                 let new_meta = RevisionMetadataEnvelope::v1(RevisionMetadataPayload::Note(
                     NoteRevisionMetadata {
+                        memory_slot: None,
                         folder_page: false,
                         note_id: input.new_note.clone(),
                         parent_folder_id: old_head.parent_folder_id.clone(),
@@ -1930,55 +1942,29 @@ async fn execute_sql_erasure_for_old_note_tx(
 
     // 5. Tombstone `note_heads` row (`content_blake3 = NULL, byte_size = 0, lifecycle_state = 'purged'`, zero plaintext!).
     let purged_slug = format!("purged-{old_id_str}");
-    match tx {
-        BackendConn::Sqlite(conn) => {
-            sqlx::query(
-                "UPDATE note_heads
-                 SET slug = ?, slug_fold = ?, title = '', title_fold = '',
-                     head_rev_id = ?, content_blake3 = NULL,
-                     byte_size = 0, lifecycle_state = 'purged',
-                     settlement_successor_id = ?, updated_seq = ?,
-                     updated_at_sec = ?, updated_at_nsec = ?, last_actor_id = ?
-                 WHERE space_id = ? AND note_id = ?",
-            )
-            .bind(&purged_slug)
-            .bind(&purged_slug)
-            .bind(tombstone_rev_id.as_str())
-            .bind(succ_str)
-            .bind(pseq_i64)
-            .bind(sec)
-            .bind(nsec)
-            .bind(actor_id.as_str())
-            .bind(scope.space_id.as_str())
-            .bind(old_id_str)
-            .execute(&mut **conn)
-            .await
-            .map_err(|err| internal_not_committed("sqlite_tombstone_note_head", err.to_string()))?;
-        }
-        BackendConn::Postgres(conn) => {
-            sqlx::query(
-                "UPDATE note_heads
-                 SET slug = $1, slug_fold = $1, title = '', title_fold = '',
-                     head_rev_id = $2, content_blake3 = NULL,
-                     byte_size = 0, lifecycle_state = 'purged',
-                     settlement_successor_id = $3, updated_seq = $4,
-                     updated_at_sec = $5, updated_at_nsec = $6, last_actor_id = $7
-                 WHERE space_id = $8 AND note_id = $9",
-            )
-            .bind(&purged_slug)
-            .bind(tombstone_rev_id.as_str())
-            .bind(succ_str)
-            .bind(pseq_i64)
-            .bind(sec)
-            .bind(nsec)
-            .bind(actor_id.as_str())
-            .bind(scope.space_id.as_str())
-            .bind(old_id_str)
-            .execute(&mut **conn)
-            .await
-            .map_err(|err| internal_not_committed("pg_tombstone_note_head", err.to_string()))?;
-        }
-    }
+    on_backend!(tx, |conn| sqlx::query(
+        "UPDATE note_heads
+         SET slug = $1, slug_fold = $1, title = '', title_fold = '',
+             head_rev_id = $2, content_blake3 = NULL,
+             byte_size = 0, lifecycle_state = 'purged',
+             memory_slot_kind = NULL, memory_slot_owner = NULL, memory_slot_category = NULL,
+             settlement_successor_id = $3, updated_seq = $4,
+             updated_at_sec = $5, updated_at_nsec = $6, last_actor_id = $7
+         WHERE space_id = $8 AND note_id = $9",
+    )
+    .bind(&purged_slug)
+    .bind(tombstone_rev_id.as_str())
+    .bind(succ_str)
+    .bind(pseq_i64)
+    .bind(sec)
+    .bind(nsec)
+    .bind(actor_id.as_str())
+    .bind(scope.space_id.as_str())
+    .bind(old_id_str)
+    .execute(&mut **conn)
+    .await
+    .map(|_| ()))
+    .map_err(|err| crate::codec::sql_not_committed("tombstone_note_head", err))?;
 
     // 5c. Scrub any prior MintAndPurge pending_purges rows where this purged note was
     //     recorded as the encrypted successor so neither its RevisionId nor un-scrubbed

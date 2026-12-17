@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 use notarium_core::ids::RequestId;
+use notarium_syntax::ability::ABILITIES_FOLDER_SLUG;
 use sqlx::PgConnection;
 
 use crate::{
@@ -16,6 +17,7 @@ pub(super) struct NoteRow {
     pub parent: Option<FolderId>,
     pub class: DocClass,
     pub lifecycle: Lifecycle,
+    pub project_memory: bool,
 }
 
 pub(super) struct FolderRow {
@@ -24,20 +26,24 @@ pub(super) struct FolderRow {
     pub lifecycle: Lifecycle,
     pub write_locked: bool,
     pub is_project: bool,
+    pub named_abilities: bool,
 }
 
-type NoteColumns = (String, Option<String>, String, String);
-type FolderColumns = (String, Option<String>, String, bool, bool);
+type NoteColumns = (String, Option<String>, String, String, bool);
+type FolderColumns = (String, Option<String>, String, bool, bool, bool);
 
 impl TryFrom<NoteColumns> for NoteRow {
     type Error = PortError;
 
-    fn try_from((id, parent, class, lifecycle): NoteColumns) -> Result<Self, PortError> {
+    fn try_from(
+        (id, parent, class, lifecycle, project_memory): NoteColumns,
+    ) -> Result<Self, PortError> {
         Ok(Self {
             id: NoteId::parse(&id)?,
             parent: parent.as_deref().map(FolderId::parse).transpose()?,
             class: doc_class_from_db(&class)?,
             lifecycle: lifecycle_from_db(&lifecycle)?,
+            project_memory,
         })
     }
 }
@@ -46,7 +52,7 @@ impl TryFrom<FolderColumns> for FolderRow {
     type Error = PortError;
 
     fn try_from(
-        (id, parent, lifecycle, write_locked, is_project): FolderColumns,
+        (id, parent, lifecycle, write_locked, is_project, named_abilities): FolderColumns,
     ) -> Result<Self, PortError> {
         Ok(Self {
             id: FolderId::parse(&id)?,
@@ -54,17 +60,22 @@ impl TryFrom<FolderColumns> for FolderRow {
             lifecycle: lifecycle_from_db(&lifecycle)?,
             write_locked,
             is_project,
+            named_abilities,
         })
     }
 }
 
-const NOTE_PAGE: &str = "SELECT note_id, parent_folder_id, doc_class, lifecycle_state
+const NOTE_PAGE: &str = "SELECT note_id, parent_folder_id, doc_class, lifecycle_state,
+    COALESCE(memory_slot_kind = 'project', FALSE)
     FROM note_heads WHERE space_id=$1 AND note_id>$2 AND lifecycle_state<>'purged'
     ORDER BY note_id LIMIT $3";
 
+// SQLite binds named parameters in order of appearance. Keep the
+// directory marker first in both folder queries.
 const FOLDER_PAGE: &str = "SELECT folder_id, parent_folder_id, lifecycle_state,
-    write_lock_json IS NOT NULL, is_project <> 0 FROM folder_heads WHERE space_id=$1 AND folder_id>$2
-    ORDER BY folder_id LIMIT $3";
+    write_lock_json IS NOT NULL, is_project <> 0, slug_fold = $1
+    FROM folder_heads WHERE space_id=$2 AND folder_id>$3
+    ORDER BY folder_id LIMIT $4";
 
 pub(super) fn page_budget(budget: &CallBudget, deadline: tokio::time::Instant) -> CallBudget {
     CallBudget {
@@ -103,6 +114,7 @@ pub(super) async fn seed(
                     let space = expected.space.id.as_str();
                     let rows = match tx {
                         BackendConn::Sqlite(conn) => sqlx::query_as(FOLDER_PAGE)
+                            .bind(ABILITIES_FOLDER_SLUG)
                             .bind(space)
                             .bind(position)
                             .bind(PAGE_ROWS as i64)
@@ -112,6 +124,7 @@ pub(super) async fn seed(
                                 internal_not_committed("sqlite_live_folder_page", err.to_string())
                             })?,
                         BackendConn::Postgres(conn) => sqlx::query_as(FOLDER_PAGE)
+                            .bind(ABILITIES_FOLDER_SLUG)
                             .bind(space)
                             .bind(position)
                             .bind(PAGE_ROWS as i64)
@@ -181,12 +194,13 @@ const NOTES_DELTA: &str = "WITH notes AS (
     WHERE space_id=$1 AND space_seq>$2 AND space_seq<=$3 AND entity_type='note'
 )
 SELECT n.note_id, h.parent_folder_id, COALESCE(h.doc_class,'user-doc'),
-       COALESCE(h.lifecycle_state,'purged')
+       COALESCE(h.lifecycle_state,'purged'), COALESCE(h.memory_slot_kind = 'project', FALSE)
 FROM notes n LEFT JOIN note_heads h ON h.space_id=$1 AND h.note_id=n.note_id";
 
-const FOLDERS_DELTA: &str = "SELECT folder_id, parent_folder_id, lifecycle_state, write_lock_json IS NOT NULL, is_project <> 0
-    FROM folder_heads WHERE space_id=$1 AND folder_id IN (
-        SELECT entity_id FROM change_log WHERE space_id=$1 AND space_seq>$2 AND space_seq<=$3 AND entity_type='folder'
+const FOLDERS_DELTA: &str = "SELECT folder_id, parent_folder_id, lifecycle_state,
+    write_lock_json IS NOT NULL, is_project <> 0, slug_fold = $1
+    FROM folder_heads WHERE space_id=$2 AND folder_id IN (
+        SELECT entity_id FROM change_log WHERE space_id=$2 AND space_seq>$3 AND space_seq<=$4 AND entity_type='folder'
     )";
 
 const ERASURE_FLOORS_SQL: &str = "SELECT
@@ -277,9 +291,10 @@ pub(super) async fn refresh(
                 }
                 let space = patch.record.space.id.as_str();
                 macro_rules! rows {
-                    ($sql:expr) => {{
+                    ($sql:expr $(, $arg:expr)*) => {{
                         match tx {
                             BackendConn::Sqlite(conn) => sqlx::query_as($sql)
+                                $(.bind($arg))*
                                 .bind(space)
                                 .bind(from)
                                 .bind(through)
@@ -292,6 +307,7 @@ pub(super) async fn refresh(
                                     )
                                 }),
                             BackendConn::Postgres(conn) => sqlx::query_as($sql)
+                                $(.bind($arg))*
                                 .bind(space)
                                 .bind(from)
                                 .bind(through)
@@ -307,7 +323,7 @@ pub(super) async fn refresh(
                 }
                 if patch.can_refresh {
                     if read_folders {
-                        patch.folders = rows!(FOLDERS_DELTA)?;
+                        patch.folders = rows!(FOLDERS_DELTA, ABILITIES_FOLDER_SLUG)?;
                     }
                     if read_notes {
                         patch.notes = rows!(NOTES_DELTA)?;

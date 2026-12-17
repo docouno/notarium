@@ -215,21 +215,8 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
             }
         }
     }
-    let alias_base_scope = scope.clone();
-    if let Some(project) = &target.project {
-        scope = match scope.restrict_to_project(project) {
-            Ok(narrowed) => narrowed,
-            Err(_) => {
-                if previous.is_some() {
-                    if foreign_space && targeted_project {
-                        call.auth.taint().mark_external_read();
-                    }
-                    return Err(invalid(ValidationReason::CursorStale));
-                }
-                return Ok(empty(external));
-            }
-        };
-    }
+    // A project selector chooses a subtree. Only a grant or provider
+    // restriction narrows authority to a single project.
     let err_checkpoint = call.egress_checkpoint();
     let has_previous = previous.is_some();
     let outcome: Result<Value, PortError> = async {
@@ -254,25 +241,24 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
                 }
             }
         }
-        let folder =
-            match directory(call, &target, &scope, &alias_base_scope, &cleaned_path).await? {
-                Some(folder) => folder,
-                None => {
-                    if has_previous {
-                        return Err(invalid(ValidationReason::CursorStale));
-                    }
-                    if foreign_space && args.path.is_some() {
-                        call.auth.taint().mark_external_read();
-                        call.record_space_metadata_witness(&scope.scope().space_id)?;
-                    }
-                    return Ok(empty(external));
+        let folder = match directory(call, &target, &scope, &cleaned_path).await? {
+            Some(folder) => folder,
+            None => {
+                if has_previous {
+                    return Err(invalid(ValidationReason::CursorStale));
                 }
-            };
+                if foreign_space && args.path.is_some() {
+                    call.auth.taint().mark_external_read();
+                    call.record_space_metadata_witness(&scope.scope().space_id)?;
+                }
+                return Ok(empty(external));
+            }
+        };
         if let Err(error) = corpus::admit_folder_boundary(
             call,
             &scope,
             &folder.reference,
-            &folder.ancestor_folders,
+            folder.project.as_ref(),
             None,
         )
         .await
@@ -366,7 +352,7 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
             Some(ReadRequest::Open {
                 query: NoteQuery {
                     folder: Some(folder.reference.folder_id.clone()),
-                    recursive: false,
+                    recursive: target.project.as_ref() == Some(&folder.reference),
                     classes: [DocClass::UserDoc].into(),
                     lifecycle: LifecycleMask::Active,
                     filter,
@@ -411,14 +397,17 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
                     continue;
                 }
                 match corpus::note_metadata(call, &scope, metadata).await {
-                    Ok(()) => items.push(json!({
-                        "noteId": metadata.reference().note_id,
-                        "versionToken": metadata.revision(),
-                        "title": card.title,
-                        "path": card.path,
-                        "tags": card.tags,
-                        "viewType": card.view_type,
-                    })),
+                    Ok(()) => {
+                        corpus::record_note_path(call, &scope, metadata)?;
+                        items.push(json!({
+                            "noteId": metadata.reference().note_id,
+                            "versionToken": metadata.revision(),
+                            "title": card.title,
+                            "path": card.path,
+                            "tags": card.tags,
+                            "viewType": card.view_type,
+                        }));
+                    }
                     Err(error) if corpus::hidden(&error) => (),
                     Err(error) => return Err(error),
                 }
@@ -599,26 +588,13 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
             )?;
             output["nextCursor"] = json!(token);
         }
-        let handle = if let Some(handle) = args.project {
-            Some(handle)
-        } else if external && folder.cover_note.is_none() {
-            if let Some(project) = &target.project {
-                let source = session::project_for_folder(call, project).await?;
-                Some(format!("{}/{}", target.slug, source.project_slug))
-            } else {
-                None
-            }
-        } else {
-            None
-        };
         let page = folder_page(
             call,
             &scope,
             allow_user_doc,
             &folder,
             &folder_info,
-            target.project.as_ref(),
-            handle.as_deref(),
+            target.project.is_some() && (external || args.project.is_some()),
         )
         .await?;
         if let Some(page) = page {
@@ -657,7 +633,6 @@ async fn directory(
     call: &ToolCallContext<'_>,
     target: &ReadTarget,
     scope: &SpaceContext,
-    alias_scope: &SpaceContext,
     path: &str,
 ) -> Result<Option<FolderSnapshot>, PortError> {
     let engine = &call.registry.engine;
@@ -679,6 +654,12 @@ async fn directory(
     }
     if path.is_empty() {
         return Ok(Some(home));
+    }
+    if home.is_root {
+        // Project-relative and Space-relative paths coincide at the root.
+        return engine
+            .resolve_folder_path(call.refresh_space(scope)?, base, path.to_owned())
+            .await;
     }
     // Prefer live canonical paths over stale aliases: check live project-relative
     // first (so `p/p` addressed as `path = "p"` wins over stripping the prefix),
@@ -717,16 +698,16 @@ async fn directory(
 
     // A whole-Space credential can fall back to an older Space-relative alias
     // (e.g. a renamed project's former slug), provided the resolved folder
-    // belongs to the selected project and all subsequent reads stay narrowed.
-    if alias_scope
+    // remains inside the selected subtree.
+    if scope
         .auth()
         .spaces()
         .get(&project.space_id)
         .is_some_and(|grant| grant.project_root.is_none())
         && let Some(folder) = engine
-            .resolve_folder_path(call.refresh_space(alias_scope)?, None, path.to_owned())
+            .resolve_folder_path(call.refresh_space(scope)?, None, path.to_owned())
             .await?
-        && folder.project.as_ref() == Some(&project.folder_id)
+        && folder.ancestor_folders.contains(&project.folder_id)
     {
         return Ok(Some(folder));
     }
@@ -739,8 +720,7 @@ async fn folder_page(
     allow_user_doc: bool,
     folder: &FolderSnapshot,
     folder_info: &Value,
-    project: Option<&notarium_core::model::FolderRef>,
-    handle: Option<&str>,
+    offer_creation: bool,
 ) -> Result<Option<Value>, PortError> {
     if !allow_user_doc {
         return Ok(None);
@@ -771,7 +751,7 @@ async fn folder_page(
                 if metadata.class() == DocClass::UserDoc {
                     if metadata.reference().note_id != *id
                         || (note.parent.as_ref() != Some(&folder.reference.folder_id)
-                            && (note.parent.is_some() || folder.parent.is_some()))
+                            && (note.parent.is_some() || !folder.is_root))
                     {
                         return Err(invalid(ValidationReason::InvalidState));
                     }
@@ -794,7 +774,7 @@ async fn folder_page(
         }
     }
     let mut page = marker("missing");
-    if let Some(handle) = handle {
+    if offer_creation && let Some(project) = &folder.project {
         let facts = match call
             .registry
             .catalog
@@ -812,10 +792,13 @@ async fn folder_page(
             Err(error) if corpus::hidden(&error) => return Ok(Some(page)),
             Err(error) => return Err(error),
         };
+        if facts.project.as_ref() != Some(project) {
+            return Ok(Some(page));
+        }
         let resource = ResourceFacts {
             space: facts.space,
             class: DocClass::UserDoc,
-            project: None,
+            project: facts.project,
             ancestor_folders: facts.ancestor_folders,
             folder_write_locked: facts.write_locked,
             note: None,
@@ -825,27 +808,29 @@ async fn folder_page(
             .authorize_direct_write(&resource, &resource)
             .is_ok()
         {
-            call.mark_disclosed_write_capability();
-            let create_path = if let Some(project) = project {
-                if folder.reference == *project {
-                    String::new()
-                } else {
-                    let home = call
-                        .registry
-                        .engine
-                        .resolve_folder_path(
-                            call.refresh_space(scope)?,
-                            Some(project.folder_id.clone()),
-                            String::new(),
-                        )
-                        .await?;
-                    home.as_ref()
-                        .and_then(|root| corpus::strip_folder_prefix(&folder.path, &root.path))
-                        .unwrap_or_else(|| folder.path.clone())
-                }
+            // The folder may belong to a nested project, and the request
+            // may have used an alias. Creation always targets the exact live
+            // project using its canonical address and project-relative path.
+            let proof;
+            let home = if &folder.reference.folder_id == project {
+                folder_info
             } else {
-                folder.path.clone()
+                proof = corpus::folder_project_metadata(call, scope, folder).await?;
+                &proof
             };
+            let handle = session::disclosed_project_handle(
+                home["spaceSlug"]
+                    .as_str()
+                    .ok_or_else(|| invalid(ValidationReason::InvalidState))?,
+                home,
+            )?;
+            let base_path = home["path"]
+                .as_str()
+                .ok_or_else(|| invalid(ValidationReason::InvalidState))?;
+            let Some(create_path) = corpus::strip_folder_prefix(&folder.path, base_path) else {
+                return Ok(Some(page));
+            };
+            call.mark_disclosed_write_capability();
             page["createWith"] =
                 json!({ "project": handle, "path": create_path, "folderPage": true });
         }

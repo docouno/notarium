@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     CanonicalStore, SpaceRecord,
-    catalog::memory::{authorized_slot, initial_carrier},
+    catalog::memory::{authorized_slot, initial_carrier, initial_slug},
     codec::{
         MAX_MSGPACK_DECODE_BYTES, decode_msgpack_bounded, encode_msgpack, internal_not_committed,
     },
@@ -39,15 +39,11 @@ use super::{
 
 const MAX_CONFLICT_RETRIES: usize = 3;
 
-/// The first two fields preserve the legacy receipt layout. Absent metadata
-/// from an old receipt means it appended to an existing note and carried no summary.
 #[derive(Serialize, Deserialize)]
 struct StoredMemoryAppend {
     value: NoteRevision,
     receipt: MutationReceiptToken,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     created: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     summary_updated: bool,
 }
 
@@ -83,24 +79,22 @@ pub(super) async fn append(
     let note = &target.note.note_id;
     let text = input.text.trim();
     if text.is_empty()
+        || request.preconditions.ability_scope.is_some()
         || (input.mode == MemoryWriteMode::RequireAbsent
             && request.preconditions != Preconditions::default())
     {
         return Err(DomainError::validation(ValidationReason::InvalidState).into());
     }
 
-    let fingerprint = if input.mode == MemoryWriteMode::RequireExisting && input.summary.is_none() {
-        format!("note={note}\0cat={}\0text={text}", target.category).into_bytes()
-    } else {
-        encode_msgpack(&(
-            "memory-write-v1",
-            note,
-            &target.category,
-            text,
-            &input.summary,
-            input.mode,
-        ))?
-    };
+    let fingerprint = encode_msgpack(&(
+        "memory-write-v1",
+        &target.target,
+        note,
+        &target.category,
+        text,
+        &input.summary,
+        input.mode,
+    ))?;
     let idempotency =
         derive_command_identity_spec(&ctx, &request.identity, "append_memory", &fingerprint)
             .with_preconditions(&request.preconditions)
@@ -165,7 +159,7 @@ pub(super) async fn append(
         };
         let carrier = prepare_carrier(base, &target.category, text, input.summary.as_deref())?;
         let slug = head.as_ref().map_or_else(
-            || format!("memory-{}", target.category),
+            || initial_slug(target, &space.root_folder_id),
             |head| head.slug.clone(),
         );
         let info = analyze_and_prepare_carrier_async(
@@ -221,6 +215,7 @@ pub(super) async fn append(
                         carrier,
                         folder_page: false,
                     },
+                    Some(target.clone()),
                     folded,
                     info,
                     ticket,
@@ -344,23 +339,27 @@ fn bind_intent(
     let write_note = intent.execute;
     intent.execute = Box::new(move |tx, item| {
         Box::pin(async move {
-            let space = load_space_record(tx, &scope.space_id).await?;
-            space.scope.check(&scope)?;
-            let (_, head) = authorized_slot(tx, &auth, &space, &target).await?;
-            let restarting = head
-                .as_ref()
-                .is_some_and(|head| head.lifecycle == Lifecycle::Trashed);
-            let actual = head.map(|head| head.head_rev_id);
-            if actual != prepared_revision {
-                return Err(actual.map_or_else(|| DomainError::ResourceNotFound.into(), conflict));
-            }
+            // Creation validates the binding inside the note writer. On edit
+            // the slot must still be the same revision we read for appending.
+            let created = if let Some(expected) = &prepared_revision {
+                let space = load_space_record(tx, &scope.space_id).await?;
+                space.scope.check(&scope)?;
+                let (_, head) = authorized_slot(tx, &auth, &space, &target).await?;
+                let head = head.ok_or(DomainError::ResourceNotFound)?;
+                if head.head_rev_id != *expected {
+                    return Err(conflict(head.head_rev_id));
+                }
+                head.lifecycle == Lifecycle::Trashed
+            } else {
+                true
+            };
             let mut artifacts = write_note(tx, item).await?;
             let stored: StoredCommittedNoteRevV1 =
                 decode_msgpack_bounded(&artifacts.response_bytes, MAX_MSGPACK_DECODE_BYTES)?;
             let stored = StoredMemoryAppend {
                 value: stored.value,
                 receipt: stored.receipt,
-                created: prepared_revision.is_none() || restarting,
+                created,
                 summary_updated,
             };
             let bytes = CanonicalStore::encode_command_outcome(&stored)?;
@@ -379,8 +378,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn legacy_receipt_replays_without_new_metadata() {
-        let legacy = StoredCommittedNoteRevV1 {
+    fn replay_preserves_the_committed_slot_and_summary() {
+        let append = StoredMemoryAppend {
+            created: true,
+            summary_updated: true,
             value: NoteRevision {
                 note: NoteId::from_bytes([1; 16]),
                 revision: RevisionId::from_bytes([2; 16]),
@@ -394,7 +395,7 @@ mod tests {
             )
             .unwrap(),
         };
-        let bytes = CanonicalStore::encode_command_outcome(&legacy).unwrap();
+        let bytes = CanonicalStore::encode_command_outcome(&append).unwrap();
         let decoded: StoredMemoryAppend =
             decode_msgpack_bounded(&bytes, MAX_MSGPACK_DECODE_BYTES).unwrap();
         assert_eq!(
@@ -403,9 +404,9 @@ mod tests {
         );
         let replayed = decoded.into_committed(true);
         assert!(replayed.replayed);
-        assert_eq!(replayed.value.revision, legacy.value);
-        assert_eq!(replayed.receipt, legacy.receipt);
+        assert_eq!(replayed.value.revision, append.value);
+        assert_eq!(replayed.receipt, append.receipt);
         assert_eq!(replayed.value.outcome, MemoryAppendOutcome::Skipped);
-        assert!(!replayed.value.summary_updated);
+        assert!(replayed.value.summary_updated);
     }
 }

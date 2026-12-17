@@ -1296,7 +1296,7 @@ async fn confirmed_source_fence(store: &CanonicalStore) {
     let write = SpaceContext::new(write_auth, target.clone(), make_budget()).unwrap();
     let anchor = store
         .resolve_folder_path(
-            write.clone(),
+            write.clone().restrict_to_project(&project).unwrap(),
             Some(project.folder_id.clone()),
             String::new(),
         )
@@ -1315,6 +1315,8 @@ async fn confirmed_source_fence(store: &CanonicalStore) {
                 anchor_revision: anchor.revision.clone(),
                 anchor_path: anchor.path.clone(),
                 anchor_ancestors: anchor.ancestor_folders.clone(),
+                anchor_ancestor_revisions: anchor.ancestor_revisions.clone(),
+                anchor_project: anchor.project.clone(),
                 missing_suffix: String::new(),
                 move_source: None,
             })
@@ -2070,7 +2072,10 @@ async fn secret_taint_proposal_and_cross_space_egress_cap(store: &CanonicalStore
                         },
                         revision: notarium_core::ids::RevisionId::from_bytes([0xf4; 16]),
                         digest: ContentDigest::from_bytes([0xf4; 32]),
-                        placement: None,
+                        placement: notarium_core::classes::NoteDisclosurePlacement {
+                            class: DocClass::UserDoc,
+                            project: None,
+                        },
                     }],
                     approved_abilities: None,
                 },

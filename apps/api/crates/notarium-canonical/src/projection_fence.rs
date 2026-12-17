@@ -45,6 +45,7 @@ const MAX_TRACKED_CHANGES: usize = 4_096;
 const PAGE_ROWS: usize = 4_096;
 const NO_PARENT: u32 = u32::MAX;
 const SLOT_CHUNK: usize = 65_536;
+const SPACE_SERVICE: u8 = 0x40;
 
 fn not_ready() -> PortError {
     DomainError::validation(ValidationReason::NotReady).into()
@@ -257,19 +258,19 @@ impl DenseSlots {
         }
     }
 
-    fn get(&self, index: u32) -> Option<(u32, u8)> {
+    fn get(&self, index: u32) -> Option<NoteHead> {
         let index = index as usize;
         let chunk = self.chunks.get(index / SLOT_CHUNK)?;
         let local = index % SLOT_CHUNK;
-        Some((*chunk.parents.get(local)?, *chunk.flags.get(local)?))
+        decode_head(*chunk.parents.get(local)?, *chunk.flags.get(local)?)
     }
 
-    fn update(&mut self, index: u32, parent: u32, flags: u8) {
+    fn update(&mut self, index: u32, head: NoteHead) {
         let index = index as usize;
         let chunk = &mut self.chunks[index / SLOT_CHUNK];
         let local = index % SLOT_CHUNK;
-        chunk.parents[local] = parent;
-        chunk.flags[local] = flags;
+        chunk.parents[local] = head.parent;
+        chunk.flags[local] = encode_flags(head);
     }
 
     fn allocated_capacity(&self) -> usize {
@@ -282,10 +283,12 @@ impl DenseSlots {
     }
 }
 
+#[derive(Clone, Copy)]
 struct NoteHead {
     parent: u32,
     class: DocClass,
     lifecycle: Lifecycle,
+    space_service: bool,
 }
 
 struct FolderNode {
@@ -294,6 +297,7 @@ struct FolderNode {
     lifecycle: Lifecycle,
     write_locked: bool,
     is_project: bool,
+    space_abilities: bool,
 }
 
 impl LiveState {
@@ -349,8 +353,7 @@ impl LiveState {
             if (slot as usize) >= slots {
                 return true;
             }
-            self.dense
-                .update(slot, head.parent, encode_flags(head.lifecycle, head.class));
+            self.dense.update(slot, *head);
             false
         });
         self.delta.shrink_to_fit();
@@ -399,12 +402,15 @@ impl LiveState {
             lifecycle: Lifecycle::Purged,
             write_locked: false,
             is_project: false,
+            space_abilities: false,
         });
         Ok(slot)
     }
 
     fn apply_folder(&mut self, row: FolderRow) -> Result<(), PortError> {
         let index = self.folder_slot(row.id)?;
+        let space_abilities =
+            row.named_abilities && row.parent.as_ref() == Some(&self.record.root_folder_id);
         let parent = row
             .parent
             .map(|parent| self.folder_slot(parent))
@@ -415,6 +421,7 @@ impl LiveState {
             lifecycle: row.lifecycle,
             write_locked: row.write_locked,
             is_project: row.is_project,
+            space_abilities,
         };
         self.enforce_limit()
     }
@@ -424,42 +431,41 @@ impl LiveState {
             .lookup
             .as_ref()
             .and_then(|lookup| lookup.dense_id(&row.id));
+        if dense.is_some_and(|id| id as usize >= self.dense.len) {
+            return Err(not_ready());
+        }
         let present = row.lifecycle != Lifecycle::Purged;
-        if let Some(dense) = dense {
-            if dense as usize >= self.dense.len {
-                return Err(not_ready());
-            }
-            let parent = if present {
+        let head = NoteHead {
+            // Folder moves never change the identity of the direct parent.
+            // Only class and the bound slot can distinguish two memories
+            // sharing the root. A rename must not affect this bit.
+            space_service: row.class.is_space_service(
+                row.parent.as_ref() == Some(&self.record.root_folder_id),
+                row.project_memory,
+            ),
+            parent: if present {
                 self.folder_slot(row.parent.ok_or_else(not_ready)?)?
             } else {
                 NO_PARENT
-            };
-            self.dense
-                .update(dense, parent, encode_flags(row.lifecycle, row.class));
+            },
+            class: row.class,
+            lifecycle: row.lifecycle,
+        };
+        if let Some(dense) = dense {
+            self.dense.update(dense, head);
         } else if present {
-            let parent = self.folder_slot(row.parent.ok_or_else(not_ready)?)?;
-            self.delta.insert(
-                row.id,
-                NoteHead {
-                    parent,
-                    class: row.class,
-                    lifecycle: row.lifecycle,
-                },
-            );
+            self.delta.insert(row.id, head);
         } else {
             self.delta.remove(&row.id);
         }
         self.enforce_limit()
     }
 
-    fn note(&self, id: &NoteId) -> Option<(u32, DocClass, Lifecycle)> {
+    fn note(&self, id: &NoteId) -> Option<NoteHead> {
         if let Some(slot) = self.lookup.as_ref().and_then(|lookup| lookup.dense_id(id)) {
-            let (parent, flags) = self.dense.get(slot)?;
-            let (class, lifecycle) = decode_flags(flags)?;
-            Some((parent, class, lifecycle))
+            self.dense.get(slot)
         } else {
-            let note = self.delta.get(id)?;
-            Some((note.parent, note.class, note.lifecycle))
+            self.delta.get(id).copied()
         }
     }
 
@@ -468,17 +474,20 @@ impl LiveState {
         note: Option<&NoteId>,
         start: u32,
         class: DocClass,
+        mut space_service: bool,
     ) -> Option<(ResourceFacts, bool)> {
         let mut ancestors = Vec::new();
         let mut project = None;
         let mut slot = start;
         let mut write_locked = false;
         let mut trashed = false;
+
         // A cycle cannot reach the permanent root. The depth bound also caps
         // accumulation if an invalid folder topology reaches storage.
         for _ in 0..=MAX_FOLDER_DEPTH {
             let node = self.folders.get(slot as usize)?;
             trashed |= node.lifecycle != Lifecycle::Active;
+            space_service |= node.space_abilities;
             write_locked |= node.write_locked;
             if node.is_project && project.is_none() {
                 project = Some(node.id.clone());
@@ -487,6 +496,11 @@ impl LiveState {
             match node.parent {
                 Some(parent) => slot = parent,
                 None if node.id == self.record.root_folder_id => {
+                    // Space abilities stay outside the root project, including
+                    // ordinary descendants of their directory.
+                    if space_service {
+                        project = None;
+                    }
                     return Some((
                         ResourceFacts {
                             space: self.record.space.clone(),
@@ -569,24 +583,24 @@ impl LiveState {
     }
 }
 
-fn encode_flags(lifecycle: Lifecycle, class: DocClass) -> u8 {
-    let lifecycle_bits = match lifecycle {
+fn encode_flags(head: NoteHead) -> u8 {
+    let lifecycle_bits = match head.lifecycle {
         Lifecycle::Purged => return 0,
         Lifecycle::Active => 0x10,
         Lifecycle::Trashed => 0x20,
     };
-    let class_bits = match class {
+    let class_bits = match head.class {
         DocClass::UserDoc => 0,
         DocClass::EncryptedNote => 1,
         DocClass::AgentMemory => 2,
         DocClass::Skill => 3,
         DocClass::Profile => 4,
     };
-    lifecycle_bits | class_bits
+    lifecycle_bits | class_bits | if head.space_service { SPACE_SERVICE } else { 0 }
 }
 
-fn decode_flags(flags: u8) -> Option<(DocClass, Lifecycle)> {
-    let lifecycle = match flags & 0xf0 {
+fn decode_head(parent: u32, flags: u8) -> Option<NoteHead> {
+    let lifecycle = match flags & 0xf0 & !SPACE_SERVICE {
         0x10 => Lifecycle::Active,
         0x20 => Lifecycle::Trashed,
         _ => return None,
@@ -599,7 +613,12 @@ fn decode_flags(flags: u8) -> Option<(DocClass, Lifecycle)> {
         4 => DocClass::Profile,
         _ => return None,
     };
-    Some((class, lifecycle))
+    Some(NoteHead {
+        parent,
+        class,
+        lifecycle,
+        space_service: flags & SPACE_SERVICE != 0,
+    })
 }
 
 enum GateData {
@@ -1174,7 +1193,7 @@ impl LiveReadPermit {
         active_ancestors_only: bool,
     ) -> Option<ResourceFacts> {
         let slot = *state.folder_slots.get(folder)?;
-        let (facts, trashed) = state.resource_facts(None, slot, DocClass::UserDoc)?;
+        let (facts, trashed) = state.resource_facts(None, slot, DocClass::UserDoc, false)?;
         if active_ancestors_only && trashed {
             return None;
         }
@@ -1192,16 +1211,18 @@ impl LiveReadPermit {
         if state.record.space.lifecycle != SpaceLifecycle::Active {
             return Ok(LiveNoteStatus::PurgedOrAbsent);
         }
-        let Some((parent, class, lifecycle)) = state.note(note) else {
+        let Some(head) = state.note(note) else {
             return Ok(LiveNoteStatus::PurgedOrAbsent);
         };
-        let Some((facts, trashed)) = state.resource_facts(Some(note), parent, class) else {
+        let Some((facts, trashed)) =
+            state.resource_facts(Some(note), head.parent, head.class, head.space_service)
+        else {
             return Ok(LiveNoteStatus::PurgedOrAbsent);
         };
         if active_ancestors_only && trashed {
             return Ok(LiveNoteStatus::PurgedOrAbsent);
         }
-        let effective_lifecycle = if lifecycle == Lifecycle::Active && !trashed {
+        let effective_lifecycle = if head.lifecycle == Lifecycle::Active && !trashed {
             Lifecycle::Active
         } else {
             Lifecycle::Trashed
@@ -1209,10 +1230,10 @@ impl LiveReadPermit {
         if ctx.auth().can_view_resource(&facts).is_err() {
             return Ok(LiveNoteStatus::HiddenByAuth {
                 is_active_plain: effective_lifecycle == Lifecycle::Active
-                    && class != DocClass::EncryptedNote,
+                    && head.class != DocClass::EncryptedNote,
             });
         }
-        Ok(match (class, effective_lifecycle) {
+        Ok(match (head.class, effective_lifecycle) {
             (DocClass::EncryptedNote, effective_lifecycle) => LiveNoteStatus::EncryptedVisible {
                 facts,
                 effective_lifecycle,

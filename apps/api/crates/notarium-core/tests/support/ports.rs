@@ -25,7 +25,8 @@ impl NoteReadPort for RejectingPorts {
     fn list_child_folders(&self, ctx: SpaceContext, base: Option<FolderId>, after: Option<FolderId>, at_seq: Option<SpaceSeq>, limit: PageLimit) -> PortFuture<'_, ChildFolders>;
     fn note_claims_authored_link(&self, ctx: SpaceContext, note: NoteId, revision: Option<RevisionId>, authored_name: String) -> PortFuture<'_, bool>;
     fn space_schema_snapshot(&self, ctx: SpaceContext, revision: Option<RevisionId>) -> PortFuture<'_, SpaceSchemaSnapshot>;
-    fn project_note_counts(&self, ctx: SpaceContext, project: FolderRef, causal: CausalBasis) -> PortFuture<'_, ProjectNoteCounts>;
+    fn project_bootstrap_snapshot(&self, ctx: SpaceContext, project: FolderRef, children_limit: PageLimit) -> PortFuture<'_, ProjectBootstrapSnapshot>;
+    fn project_note_counts(&self, ctx: SpaceContext, project: FolderRef, causal: CausalBasis, expected_folder_cut: Option<SpaceSeq>) -> PortFuture<'_, ProjectNoteCounts>;
     fn get_note(&self, ctx: SpaceContext, request: GetNote) -> PortFuture<'_, NoteSnapshot>;
     fn get_note_metadata(&self, ctx: SpaceContext, request: GetNote) -> PortFuture<'_, NoteMetadataSnapshot>;
     fn list_notes(
@@ -103,6 +104,8 @@ impl NoteWritePort for RejectingPorts {
             ctx: SpaceContext,
             request: Mutation<RenameProject>,
         ) -> PortFuture<'_, Committed<FolderRevision>>;
+    fn mark_project(&self, ctx: SpaceContext, request: Mutation<MarkProject>) -> PortFuture<'_, Committed<FolderRevision>>;
+    fn set_project_archived(&self, ctx: SpaceContext, request: Mutation<SetProjectArchived>) -> PortFuture<'_, Committed<FolderRevision>>;
     fn accept_batch(
             &self,
             ctx: SpaceContext,
@@ -244,7 +247,7 @@ impl ControlPort for RejectingPorts {
     ) -> PortFuture<'_, EngineAuthContext>;
     fn whoami(&self, ctx: AccountContext) -> PortFuture<'_, PrincipalInfo>;
     fn list_spaces(&self, ctx: AccountContext, page: ControlPageRequest) -> PortFuture<'_, ControlPage<AccessibleSpace>>;
-    fn list_projects(&self, ctx: AccountContext, page: ControlPageRequest) -> PortFuture<'_, ControlPage<ProjectInfo>>;
+    fn list_projects(&self, ctx: AccountContext, visibility: ProjectVisibility, page: ControlPageRequest) -> PortFuture<'_, ControlPage<ProjectInfo>>;
     fn create_space(
             &self,
             ctx: AccountContext,

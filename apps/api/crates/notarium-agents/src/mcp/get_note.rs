@@ -94,6 +94,9 @@ async fn read(call: &mut ToolCallContext<'_>, args: Value) -> Result<NoteOutput,
             "unsafeFrontmatterKeysOmitted": omitted,
         });
         if let Some(provenance) = snapshot.provenance {
+            if call.is_in_app() && snapshot.document.path_requires_space_wide(ctx.auth()) {
+                call.record_space_metadata_witness(&ctx.scope().space_id)?;
+            }
             payload["title"] = json!(provenance.title);
             payload["path"] = json!(provenance.path);
             payload["projectId"] = json!(provenance.project);
@@ -364,6 +367,7 @@ async fn describe_view(
             }
             match corpus::note_metadata(call, ctx, proof).await {
                 Ok(()) => {
+                    corpus::record_note_path(call, &query_scope, proof)?;
                     charge_metadata(&mut bytes, row.card.title.len() + row.card.path.len())?;
                     charge_group_text(&mut bytes, &row.group)?;
                     let mut fields = json!({"id": proof.reference().note_id, "group": row.group});

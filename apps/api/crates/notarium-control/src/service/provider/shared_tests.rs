@@ -311,17 +311,17 @@ async fn shared(pg: bool, wire: ProviderWireKind) {
         projects.insert(
             (p1.space_id.clone(), p1.folder_id.clone()),
             ProjectInfo {
-                folder: p1.clone(),
-                name: "Project One".into(),
-                project_slug: "project-one".into(),
+                is_root: true,
+                parent_folder_id: None,
+                path: String::new(),
+                ..project_info(p1.clone(), "Home", "home")
             },
         );
         projects.insert(
             (p2.space_id.clone(), p2.folder_id.clone()),
             ProjectInfo {
-                folder: p2.clone(),
-                name: "Project Two".into(),
-                project_slug: "project-two".into(),
+                parent_folder_id: Some(p1.folder_id.clone()),
+                ..project_info(p2.clone(), "Docs", "docs")
             },
         );
     }
@@ -404,7 +404,103 @@ async fn shared(pg: bool, wire: ProviderWireKind) {
         .await
         .unwrap()
         .expect("unique active project attachment resolves explicit model");
-    assert_eq!(explicit_p1.project, Some(p1));
+    assert_eq!(explicit_p1.project, Some(p1.clone()));
+
+    // The owner can read every project, but the only approved attachment is
+    // for p1. A folder under p1 stops qualifying as soon as it belongs to p2.
+    let child = FolderRef {
+        space_id: catalog.space.id.clone(),
+        folder_id: FolderId::from_bytes([203; 16]),
+    };
+    let before_disclosure = requests.lock().unwrap().len();
+    for (nearest, allowed) in [(Some(&p1), true), (Some(&p2), false), (None, false)] {
+        let mut ancestor_folders = vec![child.folder_id.clone()];
+        if nearest == Some(&p2) {
+            ancestor_folders.push(p2.folder_id.clone());
+        }
+        ancestor_folders.push(p1.folder_id.clone());
+        setup.fixture.catalog.folder_entries.lock().unwrap().insert(
+            (child.space_id.clone(), child.folder_id.clone()),
+            CatalogFolder {
+                reference: child.clone(),
+                project: nearest.map(|folder| folder.folder_id.clone()),
+                space: catalog.space.clone(),
+                ancestor_folders,
+                lifecycle: Lifecycle::Active,
+                write_locked: false,
+            },
+        );
+        let disclosed = setup
+            .provider
+            .query_disclosure(
+                setup.space.clone(),
+                setup.selection.provider.clone(),
+                embedding_model.clone(),
+                Some(p1.clone()),
+                Some(child.folder_id.clone()),
+            )
+            .await;
+        if allowed {
+            assert_eq!(disclosed.unwrap(), BTreeSet::from([DocClass::UserDoc]));
+        } else {
+            assert!(matches!(
+                disclosed,
+                Err(PortError::Domain(DomainError::AccessDenied))
+            ));
+        }
+    }
+
+    // Present a real nested document to the gateway with valid personal
+    // consent, a current canonical witness and only the root attachment.
+    let nested = ClassifiedDocument::from_canonical(
+        NoteRef {
+            space_id: catalog.space.id.clone(),
+            note_id: NoteId::from_bytes([204; 16]),
+        },
+        RevisionId::from_bytes([204; 16]),
+        ResourceFacts {
+            space: catalog.space.clone(),
+            class: DocClass::UserDoc,
+            project: Some(p2.folder_id.clone()),
+            ancestor_folders: vec![p2.folder_id.clone(), p1.folder_id.clone()],
+            folder_write_locked: false,
+            note: None,
+        },
+        Lifecycle::Active,
+        "nested source".into(),
+        ContentDigest::from_bytes(*blake3::hash(b"nested source").as_bytes()),
+    )
+    .unwrap();
+    setup
+        .egress
+        .current
+        .lock()
+        .unwrap()
+        .push(ProviderCurrentContent::Note(nested.metadata()));
+    let mut cross_project = setup.completion(104);
+    cross_project.selection = setup
+        .provider
+        .select_provider(
+            setup.space.clone(),
+            SelectProvider {
+                kind: PreferenceModelKind::Completion,
+                resource: Some(setup.selection.provider.clone()),
+                model: Some(setup.selection.model.clone()),
+                project: Some(p1.clone()),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(cross_project.selection.project_only, Some(p1));
+    cross_project.messages[0].parts = vec![ProviderMessage::Document(
+        ClassEgressFence::provider(nested, setup.ctx.auth(), &cross_project.selection.policy)
+            .unwrap(),
+    )];
+    assert!(matches!(
+        complete(&setup.provider, setup.space.clone(), cross_project).await,
+        Err(PortError::Domain(DomainError::AccessDenied))
+    ));
+    assert_eq!(requests.lock().unwrap().len(), before_disclosure);
 
     // Adding a second active project attachment & preference makes both lookups ambiguous -> Ok(None).
     let offer_p2 = setup

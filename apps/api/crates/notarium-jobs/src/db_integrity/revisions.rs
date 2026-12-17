@@ -1,5 +1,6 @@
 //! The immutable revision selected by the reader must belong to the retained head.
 mod changes;
+mod projects;
 mod ranks;
 mod shape;
 
@@ -16,7 +17,11 @@ use notarium_core::{
     model::{Lifecycle, MAX_FOLDER_DEPTH},
     ports::ChatThreadKind,
 };
-use notarium_syntax::unicode::PortableFilename;
+use notarium_syntax::{
+    ability::{is_reserved_folder, project_slug_key, validate_root_project_display_name},
+    unicode::PortableFilename,
+};
+use projects::{FolderTree, SlotColumns, check_folder_revision, check_memory_revision};
 
 fn invalid_history() -> PortError {
     invalid(ValidationReason::InvalidArchive)
@@ -36,9 +41,19 @@ pub(super) fn metadata(
         (Folder(f), "folder") => {
             f.folder_id.as_str() == owner
                 && f.is_root == f.parent_folder_id.is_none()
-                && (!f.is_root || !f.is_project)
                 && f.is_project == f.project_slug.is_some()
-                && (!f.is_root || f.lifecycle == Lifecycle::Active)
+                && (!f.project_archived || f.is_project)
+                && f.root_project_display_name.as_deref().is_none_or(|name| {
+                    f.is_root && f.is_project && validate_root_project_display_name(name).is_ok()
+                })
+                && (!f.is_root
+                    || (f.lifecycle == Lifecycle::Active
+                        && f.slug == "root"
+                        && f.display_name == "/"))
+                && normalize_slug_key(&f.slug).is_ok_and(|key| key == f.slug_fold)
+                && f.project_slug.as_deref().is_none_or(|slug| {
+                    !is_reserved_folder(&f.slug_fold) && project_slug_key(slug).is_ok()
+                })
                 && f.parent_folder_id.as_ref() != Some(&f.folder_id)
         }
         (Note(n), "note") => {
@@ -85,6 +100,8 @@ struct FolderFields<'a> {
     slug_fold: &'a str,
     display_name: &'a str,
     project_slug: Option<&'a str>,
+    project_archived: bool,
+    root_project_display_name: Option<&'a str>,
     description: Option<&'a str>,
     cover: Option<&'a str>,
     write_locked: bool,
@@ -98,6 +115,8 @@ impl<'a> From<&'a FolderRevisionMetadata> for FolderFields<'a> {
             slug_fold: &f.slug_fold,
             display_name: &f.display_name,
             project_slug: f.project_slug.as_deref(),
+            project_archived: f.project_archived,
+            root_project_display_name: f.root_project_display_name.as_deref(),
             description: f.description.as_deref(),
             cover: f.cover_note_id.as_ref().map(NoteId::as_str),
             write_locked: f.write_locked,
@@ -107,10 +126,14 @@ impl<'a> From<&'a FolderRevisionMetadata> for FolderFields<'a> {
 
 impl FolderFields<'_> {
     fn check_paths(&self, project_fold: Option<&str>) -> Result<(), PortError> {
-        // A project may use a different key from its folder's sibling key.
-        let fold = |slug: &str| normalize_slug_key(slug).map_err(|_| invalid_history());
-        if fold(self.slug)? != self.slug_fold
-            || self.project_slug.map(fold).transpose()?.as_deref() != project_fold
+        // A logical project handle can be a reserved device name on disk.
+        let project_key = self
+            .project_slug
+            .map(project_slug_key)
+            .transpose()
+            .map_err(|_| invalid_history())?;
+        if normalize_slug_key(self.slug).map_err(|_| invalid_history())? != self.slug_fold
+            || project_key.as_deref() != project_fold
         {
             return Err(invalid_history());
         }
@@ -130,13 +153,18 @@ impl FolderFields<'_> {
         ] {
             scalar(&mut hash, b't', field.as_bytes());
         }
-        for field in [self.project_slug, self.description, self.cover] {
+        for field in [
+            self.project_slug,
+            self.root_project_display_name,
+            self.description,
+            self.cover,
+        ] {
             match field {
                 Some(text) => scalar(&mut hash, b't', text.as_bytes()),
                 None => scalar(&mut hash, b'n', &[]),
             };
         }
-        hash.update(&[u8::from(self.write_locked)]);
+        hash.update(&[u8::from(self.write_locked), u8::from(self.project_archived)]);
         *hash.finalize().as_bytes()
     }
 }
@@ -153,18 +181,19 @@ fn head_witness(
         RevisionMetadataPayload::Folder(f) => {
             FolderFields::from(f).witness(rev, parent, visibility_seq)
         }
-        RevisionMetadataPayload::Note(n) => key(&[
-            rev,
-            parent,
-            doc_class_to_db(n.doc_class),
-            lifecycle_to_db(n.lifecycle),
-            &n.byte_size.to_string(),
-            &n.visibility_mask.to_string(),
-            &n.slug,
-            &n.slug_fold,
-            &n.title,
-            &visibility_seq.to_string(),
-        ]),
+        RevisionMetadataPayload::Note(n) => SlotColumns::from_binding(n.memory_slot.as_ref())
+            .witness(&[
+                rev,
+                parent,
+                doc_class_to_db(n.doc_class),
+                lifecycle_to_db(n.lifecycle),
+                &n.byte_size.to_string(),
+                &n.visibility_mask.to_string(),
+                &n.slug,
+                &n.slug_fold,
+                &n.title,
+                &visibility_seq.to_string(),
+            ]),
         RevisionMetadataPayload::Thread(t) => key(&[
             rev,
             parent,
@@ -502,7 +531,12 @@ fn sqlite_note_heads(db: &Connection, cancellation: &Cancellation) -> Result<(),
                 created_at_sec,created_at_nsec,updated_at_sec,updated_at_nsec,
                 visibility_mask,slug,slug_fold,title,title_fold,lifecycle_state,
                 EXISTS(SELECT 1 FROM revision_purge_fences p
-                  WHERE p.space_id=n.space_id AND p.note_id=n.note_id)
+                  WHERE p.space_id=n.space_id AND p.note_id=n.note_id),
+                CASE WHEN n.memory_slot_kind='project' THEN EXISTS(
+                  SELECT 1 FROM folder_heads f
+                  WHERE f.space_id=n.space_id AND f.folder_id=n.parent_folder_id
+                    AND f.is_project=1 AND f.lifecycle_state<>'purged')
+                ELSE 1 END
          FROM note_heads n",
         )
         .map_err(sql_error)?;
@@ -527,7 +561,9 @@ fn sqlite_note_heads(db: &Connection, cancellation: &Cancellation) -> Result<(),
         )?;
         row.get::<_, i32>(9).map_err(sql_error)?;
         let purged = text(14)? == "purged";
-        if purged != row.get::<_, bool>(15).map_err(sql_error)? {
+        if purged != row.get::<_, bool>(15).map_err(sql_error)?
+            || !row.get::<_, bool>(16).map_err(sql_error)?
+        {
             return Err(invalid_history());
         }
         note_lookup_keys(text(0)?, text(10)?, text(11)?, text(12)?, text(13)?, purged)?;
@@ -540,39 +576,7 @@ pub(super) fn sqlite_folder_tree_and_covers(
     cancellation: &Cancellation,
 ) -> Result<(), PortError> {
     check_cancelled(cancellation)?;
-    // Every folder must reach its Space's root folder within MAX_FOLDER_DEPTH
-    // hops without cycles, root cannot be a project, and projects sit directly
-    // under the root folder.
-    let bad_tree: bool = db
-        .query_row(
-            "WITH RECURSIVE tree(space_id, folder_id, depth) AS (
-                SELECT f.space_id, f.folder_id, 0
-                FROM folder_heads f
-                JOIN spaces s ON s.space_id = f.space_id AND s.root_folder_id = f.folder_id
-                WHERE f.is_root = 1 AND f.parent_folder_id IS NULL
-                UNION ALL
-                SELECT c.space_id, c.folder_id, t.depth + 1
-                FROM folder_heads c
-                JOIN tree t ON t.space_id = c.space_id AND c.parent_folder_id = t.folder_id
-                WHERE t.depth < ?1
-            )
-            SELECT EXISTS (
-                SELECT 1 FROM folder_heads f
-                JOIN spaces s ON s.space_id = f.space_id
-                LEFT JOIN tree t ON t.space_id = f.space_id AND t.folder_id = f.folder_id
-                WHERE t.folder_id IS NULL
-                   OR typeof(f.is_root) <> 'integer'
-                   OR typeof(f.is_project) <> 'integer'
-                   OR (f.is_root = 1 AND f.is_project <> 0)
-                   OR (f.is_project = 1 AND f.parent_folder_id IS NOT s.root_folder_id)
-            )",
-            [MAX_FOLDER_DEPTH as i64],
-            |row| row.get(0),
-        )
-        .map_err(sql_error)?;
-    if bad_tree {
-        return Err(invalid_history());
-    }
+    projects::sqlite(db, cancellation)?;
     check_cancelled(cancellation)?;
     // Bidirectional folder cover binding:
     // - every folder_heads.cover_note_id points to an active UserDoc 'index' note in that folder;
@@ -633,7 +637,8 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<u64
                   SELECT 1 FROM change_commands c INDEXED BY uq_change_commands_last_seq
                   WHERE c.space_id=r.space_id AND c.history_incarnation=r.history_incarnation
                     AND c.last_seq=r.space_seq AND c.first_seq=r.space_seq
-                    AND c.command_kind IN ('append_chat','consume_chat_input')) ELSE 0 END,t.kind
+                    AND c.command_kind IN ('append_chat','consume_chat_input')) ELSE 0 END,t.kind,
+                r.visibility_seq,r.space_seq,r.parent_rev_id IS NOT NULL,s.space_kind,s.owner_id
          FROM revisions r LEFT JOIN spaces s ON s.space_id=r.space_id
          LEFT JOIN blob_catalog c ON r.entity_type='note' AND c.space_id=r.space_id AND c.content_blake3=r.content_blake3
          LEFT JOIN chat_threads t ON t.space_id=r.space_id AND t.thread_id=CASE WHEN r.entity_type='thread' THEN r.entity_key END
@@ -651,36 +656,34 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<u64
         {
             return Err(invalid_history());
         }
-        let rev: String = row.get(2).map_err(sql_error)?;
-        let actor: String = row.get(4).map_err(sql_error)?;
+        let text = |index: usize| {
+            row.get_ref(index)
+                .map_err(sql_error)?
+                .as_str()
+                .map_err(|_| invalid_history())
+        };
         timestamp(
             row.get(14).map_err(sql_error)?,
             row.get(15).map_err(sql_error)?,
         )?;
         stored_ids(
-            &rev,
-            &actor,
-            row.get::<_, Option<String>>(5)
-                .map_err(sql_error)?
-                .as_deref(),
-            row.get::<_, Option<String>>(6)
-                .map_err(sql_error)?
-                .as_deref(),
+            text(2)?,
+            text(4)?,
+            sqlite_optional_text(row.get_ref(5).map_err(sql_error)?)?,
+            sqlite_optional_text(row.get_ref(6).map_err(sql_error)?)?,
         )?;
-        let kind: String = row.get(0).map_err(sql_error)?;
-        let owner: String = row.get(1).map_err(sql_error)?;
         let raw = row
             .get_ref(3)
             .map_err(sql_error)?
             .as_blob()
             .map_err(|_| invalid_history())?;
-        let value = metadata(&kind, &owner, raw)?;
+        let value = metadata(text(0)?, text(1)?, raw)?;
         match value {
             RevisionMetadataPayload::Thread(t) => {
                 check_taint(row.get(13).map_err(sql_error)?, t.taint_mask, false)?;
                 // A fork can later select another leaf. At creation the new
                 // entry itself was the leaf, even if it has since been erased.
-                if row.get::<_, String>(18).map_err(sql_error)? != chat_thread_kind_to_db(t.kind)
+                if text(18)? != chat_thread_kind_to_db(t.kind)
                     || row.get::<_, bool>(17).map_err(sql_error)?
                     || row
                         .get::<_, Option<i64>>(16)
@@ -690,7 +693,15 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<u64
                     return Err(invalid_history());
                 }
             }
-            RevisionMetadataPayload::Note(_) => {
+            RevisionMetadataPayload::Note(ref note) => {
+                if note.memory_slot.is_some() {
+                    check_memory_revision(
+                        note,
+                        text(8)?,
+                        note.parent_folder_id.as_str() == text(11)?,
+                        SpaceIdentity::canonical(text(22)?, text(23)?)?,
+                    )?;
+                }
                 let digest: Option<Vec<u8>> = row.get(9).map_err(sql_error)?;
                 if note_size(&value, digest.as_deref())?
                     != row.get::<_, Option<i64>>(10).map_err(sql_error)?
@@ -698,13 +709,14 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<u64
                     return Err(invalid(ValidationReason::InvalidDigest));
                 }
             }
-            RevisionMetadataPayload::Folder(folder)
-                if folder.is_root
-                    != (folder.folder_id.as_str()
-                        == row.get::<_, String>(11).map_err(sql_error)?) =>
-            {
-                return Err(invalid_history());
-            }
+            RevisionMetadataPayload::Folder(folder) => check_folder_revision(
+                &folder,
+                folder.folder_id.as_str() == text(11)?,
+                text(22)? == "instance",
+                row.get(19).map_err(sql_error)?,
+                row.get(20).map_err(sql_error)?,
+                row.get(21).map_err(sql_error)?,
+            )?,
             _ => {}
         }
     }
@@ -712,14 +724,17 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<u64
     let mut heads = db.prepare(
         "SELECT space_id,'folder',folder_id,head_rev_id,parent_folder_id,cover_note_id,f.lifecycle_state,display_name,project_slug,f.slug,f.slug_fold,
                 created_seq,updated_seq,last_seq,project_slug_fold,description,write_lock_json,
-                f.updated_at_sec,f.updated_at_nsec,NULL,NULL FROM folder_heads f JOIN spaces USING(space_id)
+                f.updated_at_sec,f.updated_at_nsec,NULL,NULL,f.project_archived,f.root_project_display_name,NULL
+                FROM folder_heads f JOIN spaces USING(space_id)
          UNION ALL SELECT space_id,'note',note_id,head_rev_id,parent_folder_id,doc_class,n.lifecycle_state,byte_size,visibility_mask,n.slug,n.slug_fold,
-                created_seq,updated_seq,last_seq,n.title,NULL,NULL,NULL,NULL,NULL,NULL FROM note_heads n JOIN spaces USING(space_id)
+                created_seq,updated_seq,last_seq,n.title,NULL,NULL,NULL,NULL,NULL,NULL,
+                n.memory_slot_kind,n.memory_slot_owner,n.memory_slot_category FROM note_heads n JOIN spaces USING(space_id)
          UNION ALL SELECT space_id,'thread',thread_id,head_rev_id,project_folder_id,kind,t.owner_id,head_leaf_seq,active_run_id,t.title,NULL,
                 created_seq,updated_seq,last_seq,active_run_epoch,active_run_generation,active_epoch,
-                t.updated_at_sec,t.updated_at_nsec,t.created_at_sec,t.created_at_nsec FROM chat_threads t JOIN spaces USING(space_id)
+                t.updated_at_sec,t.updated_at_nsec,t.created_at_sec,t.created_at_nsec,NULL,NULL,NULL
+                FROM chat_threads t JOIN spaces USING(space_id)
          UNION ALL SELECT space_id,'agent_run',run_id,run_revision,NULL,NULL,NULL,NULL,NULL,NULL,NULL,
-                NULL,last_seq,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL FROM agent_run_heads",
+                NULL,last_seq,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL FROM agent_run_heads",
     ).map_err(sql_error)?;
     let mut latest = db
         .prepare(
@@ -729,7 +744,7 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<u64
         )
         .map_err(sql_error)?;
     let mut roots = db.prepare(
-        "SELECT 1 FROM revisions WHERE space_id=?1 AND entity_type='folder' AND entity_key=?2 AND visibility_seq=0 AND space_seq=0",
+        "SELECT count(*)=1 FROM revisions WHERE space_id=?1 AND entity_type='folder' AND entity_key=?2 AND visibility_seq=0 AND space_seq=0",
     ).map_err(sql_error)?;
     let mut rows = heads.query([]).map_err(sql_error)?;
     while let Some(row) = rows.next().map_err(sql_error)? {
@@ -751,6 +766,9 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<u64
                 .map_err(|_| invalid_history())
         };
         if kind == "note" && text(6)? == "purged" {
+            if (21..=23).any(|column| !matches!(row.get_ref(column), Ok(ValueRef::Null))) {
+                return Err(invalid_history());
+            }
             continue;
         }
         let owner: String = row.get(2).map_err(sql_error)?;
@@ -812,6 +830,8 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<u64
                     slug_fold: text(10)?,
                     display_name: text(7)?,
                     project_slug: optional(8)?,
+                    project_archived: row.get(21).map_err(sql_error)?,
+                    root_project_display_name: optional(22)?,
                     description: optional(15)?,
                     cover: optional(5)?,
                     write_locked: optional(16)?.is_some(),
@@ -829,6 +849,8 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<u64
                     || row.get::<_, i32>(8).map_err(sql_error)? != n.visibility_mask
                     || text(9)? != n.slug
                     || text(10)? != n.slug_fold
+                    || SlotColumns([optional(21)?, optional(22)?, optional(23)?])
+                        != SlotColumns::from_binding(n.memory_slot.as_ref())
                     || text(14)? != n.title =>
             {
                 return Err(invalid_history());
@@ -854,7 +876,9 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<u64
         }
         if kind == "folder"
             && link.is_none()
-            && !roots.exists(params![space, owner]).map_err(sql_error)?
+            && !roots
+                .query_row(params![space, owner], |r| r.get::<_, bool>(0))
+                .map_err(sql_error)?
         {
             return Err(invalid_history());
         }
@@ -880,7 +904,6 @@ struct Entity {
     tie: bool,
     at_zero: bool,
     root: bool,
-    folder_is_root: Option<bool>,
     purged: bool,
     requires_note_head: bool,
 }
@@ -889,107 +912,6 @@ struct Entity {
 struct NoteRevision {
     sequence: Option<i64>,
     first_reference: Option<i64>,
-}
-
-pub(super) struct FolderTree {
-    roots: BTreeMap<Key, Key>,
-    known_parents: BTreeMap<Key, Key>,
-    known_roots: BTreeSet<Key>,
-    pub(super) known_complete: bool,
-    frontier: BTreeMap<Key, u16>,
-    next_frontier: BTreeMap<Key, u16>,
-}
-
-impl Default for FolderTree {
-    fn default() -> Self {
-        Self {
-            roots: BTreeMap::new(),
-            known_parents: BTreeMap::new(),
-            known_roots: BTreeSet::new(),
-            known_complete: true,
-            frontier: BTreeMap::new(),
-            next_frontier: BTreeMap::new(),
-        }
-    }
-}
-
-impl FolderTree {
-    #[cfg(test)]
-    pub(super) fn register_root(&mut self, space: &str, root: &str) {
-        let root_key = key(&[space, "folder_tree", root]);
-        self.roots.insert(key(&[space]), root_key);
-        self.known_roots.insert(root_key);
-    }
-
-    pub(super) fn pending(&self) -> usize {
-        self.frontier.len() + self.next_frontier.len()
-    }
-
-    pub(super) fn frontier_empty(&self) -> bool {
-        self.frontier.is_empty()
-    }
-
-    pub(super) fn resolve_in_memory(&mut self) -> Result<(), PortError> {
-        if !self.known_complete {
-            return Ok(());
-        }
-        let frontier = std::mem::take(&mut self.frontier);
-        for (mut anc, mut rem) in frontier {
-            while !self.known_roots.contains(&anc) {
-                if rem == 0 {
-                    return Err(invalid_history());
-                }
-                let Some(&next) = self.known_parents.get(&anc) else {
-                    return Err(invalid_history());
-                };
-                anc = next;
-                rem -= 1;
-            }
-        }
-        self.known_parents.clear();
-        Ok(())
-    }
-
-    pub(super) fn advance_replay_row(
-        &mut self,
-        space: &str,
-        folder: &str,
-        parent: Option<&str>,
-        is_root: i64,
-    ) -> Result<(), PortError> {
-        let node = key(&[space, "folder_tree", folder]);
-        let Some(rem) = self.frontier.remove(&node) else {
-            return Ok(());
-        };
-        if is_root == 1 {
-            return if parent.is_none() && self.known_roots.contains(&node) {
-                Ok(())
-            } else {
-                Err(invalid_history())
-            };
-        }
-        if rem == 0 {
-            return Err(invalid_history());
-        }
-        let parent = parent.ok_or_else(invalid_history)?;
-        let parent_key = key(&[space, "folder_tree", parent]);
-        if !self.known_roots.contains(&parent_key) {
-            let next = rem - 1;
-            self.next_frontier
-                .entry(parent_key)
-                .and_modify(|e| *e = (*e).min(next))
-                .or_insert(next);
-        }
-        Ok(())
-    }
-
-    pub(super) fn finish_replay_pass(&mut self) -> Result<(), PortError> {
-        if !self.frontier.is_empty() {
-            return Err(invalid_history());
-        }
-        self.frontier = std::mem::take(&mut self.next_frontier);
-        Ok(())
-    }
 }
 
 #[derive(Default)]
@@ -1097,64 +1019,11 @@ impl Histories {
             + self.input_targets.len()
             + self.cuts.len()
             + self.collab.len()
-            + self.folders.pending()
+            + self.folders.partition_keys()
     }
 }
 
 impl Partition<'_> {
-    pub(super) fn observe_folder_tree(
-        &mut self,
-        space: &str,
-        folder: &str,
-        parent: Option<&str>,
-        is_root: i64,
-        is_project: i64,
-    ) -> Result<(), PortError> {
-        if is_root == 1 && is_project != 0 {
-            return Err(invalid_history());
-        }
-        let space_key = key(&[space]);
-        let root_key = *self
-            .history
-            .folders
-            .roots
-            .get(&space_key)
-            .ok_or_else(invalid_history)?;
-        let node_key = key(&[space, "folder_tree", folder]);
-        if is_root == 1 {
-            if parent.is_some() || node_key != root_key {
-                return Err(invalid_history());
-            }
-        } else {
-            let parent = parent.ok_or_else(invalid_history)?;
-            let parent_key = key(&[space, "folder_tree", parent]);
-            if is_project == 1 && parent_key != root_key {
-                return Err(invalid_history());
-            }
-            if self.history.folders.known_complete {
-                if self.history.folders.known_parents.len() < MAX_KEYS_PER_PARTITION {
-                    self.history
-                        .folders
-                        .known_parents
-                        .insert(node_key, parent_key);
-                } else {
-                    self.history.folders.known_complete = false;
-                    self.history.folders.known_parents.clear();
-                }
-            }
-            if self.includes(&node_key) && parent_key != root_key {
-                let budget = (MAX_FOLDER_DEPTH - 1) as u16;
-                self.history
-                    .folders
-                    .frontier
-                    .entry(parent_key)
-                    .and_modify(|e| *e = (*e).min(budget))
-                    .or_insert(budget);
-            }
-        }
-        Ok(())
-    }
-
     pub(super) fn includes(&self, key: &Key) -> bool {
         !self.full
             && (self.bits == 0
@@ -1169,11 +1038,14 @@ impl Partition<'_> {
             "spaces" => {
                 let space = r.text(const { col("spaces", "space_id") })?;
                 let scope = key(&[space]);
-                if let Ok(root) = r.text(const { col("spaces", "root_folder_id") }) {
-                    let root_key = key(&[space, "folder_tree", root]);
-                    self.history.folders.roots.insert(scope, root_key);
-                    self.history.folders.known_roots.insert(root_key);
-                }
+                self.history.folders.register_space(
+                    space,
+                    r.text(const { col("spaces", "root_folder_id") })?,
+                    SpaceIdentity::canonical(
+                        r.text(const { col("spaces", "space_kind") })?,
+                        r.text(const { col("spaces", "owner_id") })?,
+                    )?,
+                );
                 if self.includes(&scope) {
                     self.history.cuts.insert(
                         scope,
@@ -1191,6 +1063,7 @@ impl Partition<'_> {
                 return Ok(());
             }
             "folder_heads" => (None, Some(const { col("folder_heads", "updated_seq") })),
+            "project_aliases" => (None, Some(const { col("project_aliases", "created_seq") })),
             "note_heads" => (None, Some(const { col("note_heads", "updated_seq") })),
             "space_field_schemas" => (
                 None,
@@ -1261,19 +1134,6 @@ impl Partition<'_> {
         Ok(())
     }
 
-    pub(super) fn folder_replay_row(
-        &mut self,
-        row: &[PostgresSpoolValue],
-    ) -> Result<(), PortError> {
-        let r = SpoolRow(row);
-        self.history.folders.advance_replay_row(
-            r.text(const { col("folder_heads", "space_id") })?,
-            r.text(const { col("folder_heads", "folder_id") })?,
-            r.opt_text(const { col("folder_heads", "parent_folder_id") })?,
-            r.int(const { col("folder_heads", "is_root") })?,
-        )
-    }
-
     pub(super) fn chat_branch(&mut self, row: &[PostgresSpoolValue]) -> Result<(), PortError> {
         let r = SpoolRow(row);
         let space = r.text(const { col("chat_entries", "space_id") })?;
@@ -1332,15 +1192,7 @@ impl Partition<'_> {
         let r = SpoolRow(row);
         self.check_cut(table, row)?;
         self.check_change(table, row)?;
-        if table == "folder_heads" {
-            self.observe_folder_tree(
-                r.text(const { col("folder_heads", "space_id") })?,
-                r.text(const { col("folder_heads", "folder_id") })?,
-                r.opt_text(const { col("folder_heads", "parent_folder_id") })?,
-                r.int(const { col("folder_heads", "is_root") })?,
-                r.int(const { col("folder_heads", "is_project") })?,
-            )?;
-        }
+        self.project_references(table, row)?;
         if table == "chat_pending_inputs" {
             let space = r.text(const { col("chat_pending_inputs", "space_id") })?;
             let owner = r.text(const { col("chat_pending_inputs", "thread_id") })?;
@@ -1665,6 +1517,13 @@ impl Partition<'_> {
                     owner,
                     r.bytes(const { col("revisions", "metadata_msgpack") })?,
                 )?;
+                self.history.folders.check_revision(
+                    space,
+                    &value,
+                    visibility_seq,
+                    space_seq,
+                    !r.is_null(const { col("revisions", "parent_rev_id") })?,
+                )?;
                 if let Some(sequence) = change
                     && let RevisionMetadataPayload::Thread(t) = &value
                 {
@@ -1720,18 +1579,13 @@ impl Partition<'_> {
                         r.value(const { col("revisions", "content_blake3") })?,
                         PostgresSpoolValue::Null
                     );
-                if let RevisionMetadataPayload::Folder(f) = &value
-                    && state
-                        .folder_is_root
-                        .replace(f.is_root)
-                        .is_some_and(|previous| previous != f.is_root)
-                {
-                    return Err(invalid_history());
-                }
                 let order = (visibility_seq, space_seq);
                 if order == (0, 0)
                     && matches!(value, RevisionMetadataPayload::Folder(ref f) if f.is_root)
                 {
+                    if state.at_zero {
+                        return Err(invalid_history());
+                    }
                     state.at_zero = true;
                 }
                 match state.latest {
@@ -1845,6 +1699,9 @@ impl Partition<'_> {
                 )?;
                 // A purge tombstone can outlive all of its revisions.
                 if purged {
+                    if SlotColumns::from_spool(r)? != SlotColumns::default() {
+                        return Err(invalid_history());
+                    }
                     state.purged = true;
                     return Ok(None);
                 }
@@ -1862,6 +1719,11 @@ impl Partition<'_> {
                         slug_fold: r.text(const { col("folder_heads", "slug_fold") })?,
                         display_name: r.text(const { col("folder_heads", "display_name") })?,
                         project_slug: r.opt_text(const { col("folder_heads", "project_slug") })?,
+                        project_archived: r
+                            .int(const { col("folder_heads", "project_archived") })?
+                            == 1,
+                        root_project_display_name: r
+                            .opt_text(const { col("folder_heads", "root_project_display_name") })?,
                         description: r.opt_text(const { col("folder_heads", "description") })?,
                         cover: r.opt_text(const { col("folder_heads", "cover_note_id") })?,
                         write_locked: r
@@ -1877,7 +1739,7 @@ impl Partition<'_> {
                         r.int(const { col("folder_heads", "updated_seq") })?,
                     )
                 }
-                "note_heads" => key(&[
+                "note_heads" => SlotColumns::from_spool(r)?.witness(&[
                     rev,
                     parent,
                     r.text(const { col("note_heads", "doc_class") })?,
@@ -2250,6 +2112,8 @@ mod tests {
             display_name: "Internal research".into(),
             is_project: true,
             project_slug: Some("Lab".into()),
+            project_archived: false,
+            root_project_display_name: None,
             description: None,
             cover_note_id: None,
             write_locked: true,
@@ -2258,141 +2122,21 @@ mod tests {
         let mut fields = FolderFields::from(&revision);
         fields.check_paths(Some("lab")).unwrap();
         assert!(fields.check_paths(Some("research")).is_err());
+        fields.project_slug = Some("CON");
+        fields.check_paths(Some("con")).unwrap();
+        fields.slug = "CON";
+        fields.slug_fold = "con";
+        assert!(fields.check_paths(Some("con")).is_err());
+        let mut fields = FolderFields::from(&revision);
         let original = fields.witness("revision", "parent", 7);
         assert_ne!(original, fields.witness("revision", "parent", 6));
+        fields.project_archived = true;
+        assert_ne!(original, fields.witness("revision", "parent", 7));
+        fields.project_archived = false;
         fields.description = Some("");
         assert_ne!(original, fields.witness("revision", "parent", 7));
         fields.description = None;
         fields.write_locked = false;
         assert_ne!(original, fields.witness("revision", "parent", 7));
-    }
-
-    #[test]
-    fn folder_tree_rejects_two_node_cycle_excess_depth_and_project_placement() {
-        let check_both = |db: &Connection, valid: bool, case: &str| {
-            let cancel = Cancellation::default();
-            let sqlite = sqlite_folder_tree_and_covers(db, &cancel);
-            assert_eq!(sqlite.is_ok(), valid, "SQLite {case}: {sqlite:?}");
-            for force_replay in [false, true] {
-                let spool = Relations::default().verify(&cancel, |partition| {
-                    if partition.replay == ReplayMode::None {
-                        if force_replay {
-                            partition.history.folders.known_complete = false;
-                        }
-                        let root_key = key(&["s", "folder_tree", "root"]);
-                        partition
-                            .history
-                            .folders
-                            .roots
-                            .insert(key(&["s"]), root_key);
-                        partition.history.folders.known_roots.insert(root_key);
-                    }
-                    let mut stmt = db
-                        .prepare(
-                            "SELECT space_id, folder_id, parent_folder_id, is_root, is_project
-                             FROM folder_heads ORDER BY space_id, folder_id",
-                        )
-                        .unwrap();
-                    let mut rows = stmt.query([]).unwrap();
-                    while let Some(row) = rows.next().unwrap() {
-                        let space: String = row.get(0).unwrap();
-                        let folder: String = row.get(1).unwrap();
-                        let parent: Option<String> = row.get(2).unwrap();
-                        let is_root: i64 = row.get(3).unwrap();
-                        let is_project: i64 = row.get(4).unwrap();
-                        match partition.replay {
-                            super::ReplayMode::None => {
-                                partition.observe_folder_tree(
-                                    &space,
-                                    &folder,
-                                    parent.as_deref(),
-                                    is_root,
-                                    is_project,
-                                )?;
-                            }
-                            super::ReplayMode::FolderTree => {
-                                partition.history.folders.advance_replay_row(
-                                    &space,
-                                    &folder,
-                                    parent.as_deref(),
-                                    is_root,
-                                )?;
-                            }
-                            super::ReplayMode::ChatBranches => {}
-                        }
-                    }
-                    Ok(())
-                });
-                assert_eq!(
-                    spool.is_ok(),
-                    valid,
-                    "PG spool (replay={force_replay}) {case}: {:?}",
-                    spool.err()
-                );
-            }
-        };
-
-        let db = trusted(true).unwrap();
-        db.pragma_update(None, "foreign_keys", false).unwrap();
-        let insert_folder = |id: &str, parent: Option<&str>, is_root: i64, is_project: i64| {
-            let pslug = (is_project == 1).then_some(id);
-            db.execute(
-                "INSERT INTO folder_heads
-                    (space_id,folder_id,parent_folder_id,is_root,slug,slug_fold,display_name,
-                     is_project,project_slug,project_slug_fold,lifecycle_state,rev_seq,head_rev_id,
-                     created_seq,updated_seq,updated_at_sec,updated_at_nsec)
-                 VALUES('s',?1,?2,?3,?1,?1,?1,?4,?5,?5,'active',0,'rev',0,0,0,0)",
-                rusqlite::params![id, parent, is_root, is_project, pslug],
-            )
-            .unwrap();
-        };
-        db.execute(
-            "INSERT INTO spaces
-                (space_id,history_incarnation,slug,slug_fold,space_kind,root_folder_id,owner_id,
-                 lifecycle_state,active_epoch,last_seq,erasure_batch_seq,settings_json,
-                 created_at_sec,created_at_nsec)
-             VALUES('s',zeroblob(16),'s','s','personal','root','owner','active',1,0,0,'{}',0,0)",
-            [],
-        )
-        .unwrap();
-        insert_folder("root", None, 1, 0);
-        // Valid chain of depth MAX_FOLDER_DEPTH (256 hops from root).
-        let mut prev = "root".to_owned();
-        for depth in 1..=MAX_FOLDER_DEPTH {
-            let next = format!("f{depth:03}");
-            insert_folder(&next, Some(&prev), 0, i64::from(depth == 1));
-            prev = next;
-        }
-        check_both(
-            &db,
-            true,
-            "depth == MAX_FOLDER_DEPTH with root-child project",
-        );
-
-        // Depth MAX_FOLDER_DEPTH + 1 (257) must fail.
-        db.execute_batch("SAVEPOINT deep").unwrap();
-        insert_folder("too_deep", Some(&prev), 0, 0);
-        check_both(&db, false, "depth == MAX_FOLDER_DEPTH + 1");
-        db.execute_batch("ROLLBACK TO deep; RELEASE deep").unwrap();
-
-        // 2-node cycle A <-> B must fail.
-        db.execute_batch("SAVEPOINT cycle2").unwrap();
-        insert_folder("cyc_a", Some("cyc_b"), 0, 0);
-        insert_folder("cyc_b", Some("cyc_a"), 0, 0);
-        check_both(&db, false, "two-node cycle A <-> B");
-        db.execute_batch("ROLLBACK TO cycle2; RELEASE cycle2")
-            .unwrap();
-
-        // Nested project (parent != root) must fail.
-        db.execute_batch("SAVEPOINT nested_proj").unwrap();
-        db.execute(
-            "UPDATE folder_heads SET is_project=1,project_slug='f002',project_slug_fold='f002'
-             WHERE folder_id='f002'",
-            [],
-        )
-        .unwrap();
-        check_both(&db, false, "project outside root folder");
-        db.execute_batch("ROLLBACK TO nested_proj; RELEASE nested_proj")
-            .unwrap();
     }
 }

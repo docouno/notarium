@@ -24,7 +24,7 @@ use tokio::time::{Instant, timeout_at};
 use crate::{
     derived::ProjectedNote,
     index::{IndexView, PostingKey},
-    nota::{NotaDescriptor, ViewKind},
+    nota::{NotaDescriptor, SourceScope, ViewKind},
     query::{self, WindowInput},
 };
 
@@ -87,8 +87,8 @@ impl BoardNoteFacts {
         Self {
             note: note.note_id.clone(),
             class: note.doc_class,
+            project: location.note_project(note.doc_class, note.memory_slot.as_ref()),
             ancestors: location.ids,
-            project: location.project,
             write_locked: location.write_locked,
         }
     }
@@ -116,10 +116,10 @@ pub(super) enum BoardAudience {
 /// Source facts observed at the command cutoff and independent of SQL retention.
 pub(super) struct BoardSourceFacts {
     carrier: BoardNoteFacts,
-    source_folder: Option<(FolderId, Vec<FolderId>, Option<FolderId>)>,
+    source_folder: Option<(FolderId, Option<FolderId>)>,
     source_classes: BTreeSet<DocClass>,
     recursive: bool,
-    requires_folder_grant: bool,
+    scope: SourceScope,
 }
 
 impl BoardSourceFacts {
@@ -137,25 +137,35 @@ impl BoardSourceFacts {
             return None;
         }
         let full_folder = match &self.source_folder {
-            Some((folder, ancestors, _)) => {
+            Some((folder, project)) => {
                 let current = permit.folder_facts(folder)?;
-                auth.can_view_folder(space, folder, ancestors).is_ok()
+                auth.can_view_folder(space, project.as_ref()).is_ok()
                     && auth
-                        .can_view_folder(space, folder, &current.ancestor_folders)
+                        .can_view_folder(space, current.project.as_ref())
                         .is_ok()
             }
             None => grant.project_root.is_none(),
         };
-        if self.requires_folder_grant && !full_folder {
+        if self.scope != SourceScope::Space && !full_folder {
             return None;
         }
         let keeper_skill_scoped =
             matches!(auth.kind(), notarium_core::auth::PrincipalKind::Keeper(_))
                 && self.source_classes.contains(&DocClass::Skill);
+        // A recursive source can include private nested projects. Even a
+        // direct source can mix Space and project notes in one folder.
+        let project_scoped = grant.project_root.is_some()
+            && (self.recursive
+                || (self.scope != SourceScope::Project
+                    && self.source_classes.iter().any(|class| {
+                        class
+                            .is_space_service(self.folder() == Some(permit.root_folder_id()), false)
+                    })));
         Some(
             if full_folder
                 && self.source_classes.is_subset(&grant.read_classes)
                 && !keeper_skill_scoped
+                && !project_scoped
             {
                 BoardAudience::Full
             } else {
@@ -165,11 +175,12 @@ impl BoardSourceFacts {
     }
 
     pub(super) fn folder(&self) -> Option<&FolderId> {
-        self.source_folder.as_ref().map(|(id, _, _)| id)
+        self.source_folder.as_ref().map(|(id, _)| id)
     }
 
     fn contains(&self, facts: &ResourceFacts) -> bool {
         self.source_classes.contains(&facts.class)
+            && (self.scope != SourceScope::Project || facts.project.is_some())
             && self.folder().is_none_or(|folder| {
                 facts.ancestor_folders.first() == Some(folder)
                     || (self.recursive && facts.ancestor_folders.contains(folder))
@@ -279,7 +290,7 @@ pub(super) fn test_board_notice_data(
             source_folder: None,
             source_classes: BTreeSet::from([DocClass::UserDoc]),
             recursive: true,
-            requires_folder_grant: false,
+            scope: SourceScope::Space,
         }),
         view,
         affected: Arc::from([]),
@@ -347,8 +358,6 @@ impl ProjectionEngine {
             Err(PortError::Domain(DomainError::ResourceNotFound)) => return Ok(None),
             Err(error) => return Err(error),
         };
-        let requires_folder_grant =
-            query::view_authorization_folder(&descriptor.source, folder.as_ref()).is_some();
         let source_folder = if let Some(folder) = folder {
             let Some(location) = cut
                 .try_location_at(seq, &folder)
@@ -357,7 +366,7 @@ impl ProjectionEngine {
             else {
                 return Ok(None);
             };
-            Some((folder, location.ids, location.project))
+            Some((folder, location.project))
         } else {
             None
         };
@@ -366,7 +375,7 @@ impl ProjectionEngine {
             source_folder,
             source_classes: descriptor.source.classes.clone(),
             recursive: descriptor.source.recursive,
-            requires_folder_grant,
+            scope: descriptor.source.scope,
         };
         Ok(Some(BoardDefinition { source, descriptor }))
     }
@@ -536,6 +545,9 @@ impl ProjectionEngine {
             definition.source.folder(),
             &row.parent_folder_id,
             &location.ids,
+            location
+                .note_project(row.doc_class, row.memory_slot.as_ref())
+                .as_ref(),
             row.doc_class,
             &tags,
         ) || !descriptor
@@ -742,7 +754,7 @@ mod tests {
         },
         index::{FastIndexBuilder, IndexIdentity, IndexNote, L0Delta, NoteSortHeader},
         mmap::MmapPool,
-        nota::{SourceScope, ViewSource},
+        nota::ViewSource,
     };
 
     #[tokio::test]
@@ -778,6 +790,7 @@ mod tests {
                 .collect();
             filler_builder
                 .add_note(IndexNote {
+                    partition: crate::index::NotePartition::UnassignedOrdinary,
                     dense,
                     id: &id,
                     header: NoteSortHeader::new(ts, ts, 0, DocClass::UserDoc, Lifecycle::Active),
@@ -793,6 +806,7 @@ mod tests {
         let alpha_tags = vec!["alpha".to_owned()];
         filler_builder
             .add_note(IndexNote {
+                partition: crate::index::NotePartition::UnassignedOrdinary,
                 dense: matching_dense,
                 id: &matching_id,
                 header: NoteSortHeader::new(ts, ts, 0, DocClass::UserDoc, Lifecycle::Active),
@@ -817,6 +831,7 @@ mod tests {
         let colliding_tags = vec![colliding_tag.clone()];
         filler_builder
             .add_note(IndexNote {
+                partition: crate::index::NotePartition::UnassignedOrdinary,
                 dense: colliding_dense,
                 id: &colliding_id,
                 header: NoteSortHeader::new(ts, ts, 0, DocClass::UserDoc, Lifecycle::Active),
@@ -865,6 +880,7 @@ mod tests {
             rmp_serde::to_vec_named(v).unwrap()
         }
         let make_row = |dense: u32, id: &NoteId, tags: &[String]| ProjectedNote {
+            memory_slot: None,
             space_id: scope.space_id.clone(),
             dense_id: dense,
             note_id: id.clone(),

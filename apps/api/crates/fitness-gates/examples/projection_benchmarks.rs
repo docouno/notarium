@@ -8,6 +8,8 @@ mod fixture;
 mod micro;
 #[path = "projection_benchmarks/observations.rs"]
 mod observations;
+#[path = "projection_benchmarks/projects.rs"]
+mod projects;
 #[path = "projection_benchmarks/report.rs"]
 mod report;
 #[path = "projection_benchmarks/workloads.rs"]

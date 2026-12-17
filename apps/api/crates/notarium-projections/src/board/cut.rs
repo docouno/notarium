@@ -20,7 +20,7 @@ use notarium_core::{
     error::{Diagnostic, PortError, ValidationReason},
     ids::{ContentDigest, FolderId, NoteId, RevisionId, SpaceSeq},
     model::{HistoryScope, Lifecycle},
-    ports::{Cancellation, PageLimit, SpaceContext, ViewRef},
+    ports::{Cancellation, MemorySlotBinding, PageLimit, SpaceContext, ViewRef},
     query::{FieldObservation, FieldSchema, FieldValue},
     value::{Timestamp, YamlValue},
 };
@@ -57,6 +57,7 @@ pub(super) struct BoardNote {
     pub(super) revision: RevisionId,
     pub(super) parent_folder: FolderId,
     pub(super) class: DocClass,
+    project_memory: bool,
     pub(super) lifecycle: Lifecycle,
     pub(super) updated_at: Timestamp,
     digest: Option<ContentDigest>,
@@ -76,6 +77,13 @@ struct BoardFolder {
     is_project: bool,
 }
 
+impl BoardFolder {
+    fn is_space_abilities(&self, root: &FolderId) -> bool {
+        self.parent.as_ref() == Some(root)
+            && self.slug_fold == notarium_syntax::ability::ABILITIES_FOLDER_SLUG
+    }
+}
+
 pub(super) struct BoardRank {
     pub(super) revision: RevisionId,
     pub(super) group_hex: String,
@@ -84,8 +92,19 @@ pub(super) struct BoardRank {
 
 pub(super) struct Ancestry {
     pub(super) ids: Vec<FolderId>,
+    project: Option<FolderId>,
     pub(super) active: bool,
     locked: bool,
+}
+
+impl Ancestry {
+    pub(super) fn project_for(&self, note: &BoardNote) -> Option<&FolderId> {
+        self.project.as_ref().filter(|_| {
+            !note
+                .class
+                .is_space_service(self.ids.len() == 1, note.project_memory)
+        })
+    }
 }
 
 #[derive(Default)]
@@ -637,9 +656,11 @@ impl BoardCut {
         let mut current = Some(id);
         let mut ancestry = Ancestry {
             ids: Vec::new(),
+            project: None,
             active: true,
             locked: false,
         };
+        let mut space_abilities = false;
         while let Some(id) = current {
             if ancestry.ids.len() > MAX_FOLDER_DEPTH || ancestry.ids.contains(id) {
                 return Err(internal_not_committed(
@@ -651,6 +672,12 @@ impl BoardCut {
             ancestry.ids.push(id.clone());
             ancestry.active &= folder.lifecycle == Lifecycle::Active;
             ancestry.locked |= folder.locked;
+            if folder.is_space_abilities(&self.root) {
+                space_abilities = true;
+                ancestry.project = None;
+            } else if !space_abilities && ancestry.project.is_none() && folder.is_project {
+                ancestry.project = Some(id.clone());
+            }
             current = folder.parent.as_ref();
         }
         if ancestry.ids.last() != Some(&self.root) {
@@ -665,13 +692,12 @@ impl BoardCut {
     pub(super) fn resolve_source(
         &self,
         source: &ViewSource,
-        origin: &FolderId,
+        origin: &BoardNote,
     ) -> Result<Option<FolderId>, PortError> {
         let project = if source.scope == SourceScope::Project && source.folder.is_none() {
-            self.ancestry(origin)?
-                .ids
-                .into_iter()
-                .find(|id| self.folders.get(id).is_some_and(|folder| folder.is_project))
+            self.ancestry(&origin.parent_folder)?
+                .project_for(origin)
+                .cloned()
         } else {
             None
         };
@@ -702,34 +728,11 @@ impl BoardCut {
         Some(folder)
     }
 
-    pub(super) fn authorize_entry(
-        &self,
-        ctx: &SpaceContext,
-        explicit: Option<&FolderId>,
-    ) -> Result<(), PortError> {
-        let entry = explicit
-            .or_else(|| {
-                ctx.auth()
-                    .spaces()
-                    .get(&self.scope.space_id)?
-                    .project_root
-                    .as_ref()
-            })
-            .unwrap_or(&self.root);
-        let ancestry = self.ancestry(entry)?;
-        if !ancestry.active {
-            return Err(DomainError::ResourceNotFound.into());
-        }
-        ctx.auth()
-            .check_folder_read(&self.space, entry, &ancestry.ids)?
-            .commit(ctx.auth());
-        Ok(())
-    }
-
-    pub(super) fn authorize_board_source_static(
+    pub(super) fn authorize_board_source(
         &self,
         ctx: &SpaceContext,
         source: &ViewSource,
+        source_folder: Option<&FolderId>,
     ) -> Result<(), PortError> {
         let grant = ctx
             .auth()
@@ -747,71 +750,55 @@ impl BoardCut {
         {
             return Err(DomainError::ResourceNotFound.into());
         }
-        if grant.project_root.is_some()
-            && source.scope == SourceScope::Space
-            && source.folder.is_none()
-        {
+        let entry = crate::query::view_authorization_folder(source, source_folder);
+        if grant.project_root.is_some() && entry.is_none() {
             return Err(DomainError::ResourceNotFound.into());
         }
-        Ok(())
-    }
-
-    pub(super) fn authorize_board_source(
-        &self,
-        ctx: &SpaceContext,
-        source: &ViewSource,
-        source_folder: Option<&FolderId>,
-    ) -> Result<(), PortError> {
-        self.authorize_board_source_static(ctx, source)?;
-        let grant = ctx
-            .auth()
-            .spaces()
-            .get(&self.scope.space_id)
-            .ok_or(DomainError::ResourceNotFound)?;
-        if let Some(project_root) = grant.project_root.as_ref() {
-            let Some(folder) = source_folder else {
-                return Err(DomainError::ResourceNotFound.into());
-            };
-            let ancestry = self.ancestry(folder)?;
-            if !ancestry.active || !ancestry.ids.contains(project_root) {
-                return Err(DomainError::ResourceNotFound.into());
-            }
-        }
-        Ok(())
-    }
-
-    pub(super) fn authorize_placement(
-        &self,
-        ctx: &SpaceContext,
-        parent: &FolderId,
-        class: DocClass,
-        note: Option<NoteId>,
-    ) -> Result<(), PortError> {
-        let ancestry = self.ancestry(parent)?;
+        let entry = entry.unwrap_or(&self.root);
+        let ancestry = self.ancestry(entry)?;
         if !ancestry.active {
             return Err(DomainError::ResourceNotFound.into());
         }
-        let read_taint = ctx
-            .auth()
-            .check_read(&ResourceFacts {
-                space: self.space.clone(),
-                class,
-                project: ancestry
-                    .ids
-                    .iter()
-                    .find(|id| {
-                        self.folders
-                            .get(*id)
-                            .is_some_and(|folder| folder.is_project)
-                    })
-                    .cloned(),
-                ancestor_folders: ancestry.ids,
-                folder_write_locked: ancestry.locked,
-                note,
-            })
-            .map_err(|_| PortError::from(DomainError::ResourceNotFound))?;
-        read_taint.commit(ctx.auth());
+        ctx.auth()
+            .check_folder_read(&self.space, ancestry.project.as_ref())?
+            .commit(ctx.auth());
+        // Shared rank updates require a complete ordering. Refusing only
+        // when a hidden card passes a user-supplied filter would disclose
+        // its fields. Check the source boundaries before evaluating any card.
+        if grant.project_root.is_some() && self.crosses_project_boundary(source, entry)? {
+            return Err(DomainError::ResourceNotFound.into());
+        }
         Ok(())
+    }
+
+    fn crosses_project_boundary(
+        &self,
+        source: &ViewSource,
+        entry: &FolderId,
+    ) -> Result<bool, PortError> {
+        let include_services = source.scope != SourceScope::Project;
+        if include_services
+            && source
+                .classes
+                .iter()
+                .any(|class| class.is_space_service(entry == &self.root, false))
+        {
+            return Ok(true);
+        }
+        if source.recursive {
+            for (id, folder) in &self.folders {
+                if id != entry
+                    && (folder.is_project
+                        || (include_services && folder.is_space_abilities(&self.root)))
+                {
+                    let nested = self.ancestry(id)?;
+                    if nested.active && nested.ids.contains(entry) {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        Ok(false)
     }
 
     pub(super) fn authorize_note(
@@ -820,7 +807,22 @@ impl BoardCut {
         id: &NoteId,
         note: &BoardNote,
     ) -> Result<(), PortError> {
-        self.authorize_placement(ctx, &note.parent_folder, note.class, Some(id.clone()))
+        let ancestry = self.ancestry(&note.parent_folder)?;
+        if !ancestry.active {
+            return Err(DomainError::ResourceNotFound.into());
+        }
+        ctx.auth()
+            .check_read(&ResourceFacts {
+                space: self.space.clone(),
+                class: note.class,
+                project: ancestry.project_for(note).cloned(),
+                ancestor_folders: ancestry.ids,
+                folder_write_locked: ancestry.locked,
+                note: Some(id.clone()),
+            })
+            .map_err(|_| PortError::from(DomainError::ResourceNotFound))?
+            .commit(ctx.auth());
+        Ok(())
     }
 
     pub(super) fn active_note(
@@ -894,11 +896,10 @@ impl BoardCut {
             let facts = permit
                 .active_folder_facts(folder, true)
                 .ok_or(DomainError::ResourceNotFound)?;
-            taint.stage(ctx.auth().check_folder_read(
-                &facts.space,
-                folder,
-                &facts.ancestor_folders,
-            )?);
+            taint.stage(
+                ctx.auth()
+                    .check_folder_read(&facts.space, facts.project.as_ref())?,
+            );
             Ok(())
         };
         for folder in auth_folders {
@@ -947,6 +948,10 @@ impl BoardNote {
             revision: row.rev_id,
             parent_folder: row.parent_folder_id,
             class: row.doc_class,
+            project_memory: row
+                .memory_slot
+                .as_ref()
+                .is_some_and(MemorySlotBinding::is_project),
             lifecycle: row.lifecycle,
             updated_at,
             digest: row.content_digest,
@@ -983,6 +988,10 @@ impl BoardNote {
             revision: note.revision_id,
             parent_folder: meta.parent_folder_id,
             class: meta.doc_class,
+            project_memory: meta
+                .memory_slot
+                .as_ref()
+                .is_some_and(MemorySlotBinding::is_project),
             lifecycle: meta.lifecycle,
             updated_at: note.updated_at,
             digest: meta.content_digest,
@@ -1138,6 +1147,7 @@ mod tests {
                 revision: RevisionId::from_bytes([8; 16]),
                 parent_folder: parent.clone(),
                 class,
+                project_memory: false,
                 lifecycle: Lifecycle::Active,
                 updated_at: Timestamp::from_unix_parts(1, 0).unwrap(),
                 digest: None,
@@ -1341,6 +1351,96 @@ mod tests {
                 .0
                 .after_eligible_in_group
         );
+    }
+
+    #[test]
+    fn nested_project_board_source_is_hidden_before_filter_evaluation() {
+        let (mut cut, ctx, view) = fixture(
+            "source: {scope: folder, folder: /proj/inner}\nfilter: {eq: {key: secret, value: miss}}\n",
+        );
+        let project = FolderId::from_bytes([21; 16]);
+        let nested = FolderId::from_bytes([22; 16]);
+        for (id, parent, slug) in [
+            (project.clone(), cut.root.clone(), "proj"),
+            (nested.clone(), project.clone(), "inner"),
+        ] {
+            cut.folders.insert(
+                id,
+                BoardFolder {
+                    parent: Some(parent),
+                    slug_fold: slug.to_owned(),
+                    lifecycle: Lifecycle::Active,
+                    locked: false,
+                    is_project: true,
+                },
+            );
+        }
+        cut.notes.get_mut(&view.note).unwrap().parent_folder = project.clone();
+        assert_eq!(
+            crate::board::board_plan(&cut, &ctx, &view)
+                .unwrap()
+                .source_folder,
+            Some(nested)
+        );
+        let ctx = ctx
+            .restrict_to_project(&notarium_core::model::FolderRef {
+                space_id: cut.scope.space_id.clone(),
+                folder_id: project,
+            })
+            .unwrap();
+        assert!(matches!(
+            crate::board::board_plan(&cut, &ctx, &view),
+            Err(PortError::Domain(DomainError::ResourceNotFound)),
+        ));
+    }
+
+    #[test]
+    fn shared_ranks_require_complete_source_access_even_when_the_nested_project_is_empty() {
+        let (mut cut, owner, view) =
+            fixture("source: {scope: project}\nfilter: {eq: {key: secret, value: miss}}\n");
+        cut.folders.get_mut(&cut.root).unwrap().is_project = true;
+        let scoped = owner
+            .clone()
+            .restrict_to_project(&notarium_core::model::FolderRef {
+                space_id: cut.scope.space_id.clone(),
+                folder_id: cut.root.clone(),
+            })
+            .unwrap();
+        let plan = crate::board::board_plan(&cut, &scoped, &view).unwrap();
+        let mut source = plan.descriptor.source;
+        let nested = FolderId::from_bytes([32; 16]);
+        cut.folders.insert(
+            nested.clone(),
+            BoardFolder {
+                parent: Some(cut.root.clone()),
+                slug_fold: "hidden".into(),
+                lifecycle: Lifecycle::Active,
+                locked: false,
+                is_project: true,
+            },
+        );
+        assert!(crate::board::board_plan(&cut, &owner, &view).is_ok());
+        assert!(matches!(
+            crate::board::board_plan(&cut, &scoped, &view),
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ));
+        source.recursive = false;
+        cut.authorize_board_source(&scoped, &source, Some(&cut.root))
+            .unwrap();
+        // The Space ability folder belongs to a physical folder source,
+        // while a project source excludes it regardless of note filters.
+        let hidden = cut.folders.get_mut(&nested).unwrap();
+        hidden.slug_fold = notarium_syntax::ability::ABILITIES_FOLDER_SLUG.into();
+        hidden.is_project = false;
+        source.recursive = true;
+        cut.authorize_board_source(&scoped, &source, Some(&cut.root))
+            .unwrap();
+        source.scope = SourceScope::Folder;
+        source.folder = Some(crate::nota::SourceFolder::Id(cut.root.clone()));
+        assert!(matches!(
+            cut.authorize_board_source(&scoped, &source, Some(&cut.root)),
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ));
     }
 
     #[test]

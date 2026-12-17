@@ -48,13 +48,21 @@ pub trait NoteReadPort: Send + Sync {
         ctx: SpaceContext,
         revision: Option<RevisionId>,
     ) -> PortFuture<'_, SpaceSchemaSnapshot>;
-    /// Aggregate only visible notes from the exact project and requested history.
-    /// Counts and the source cut use the caller's live class and project grants.
+    fn project_bootstrap_snapshot(
+        &self,
+        ctx: SpaceContext,
+        project: FolderRef,
+        children_limit: PageLimit,
+    ) -> PortFuture<'_, ProjectBootstrapSnapshot>;
+    /// Count visible notes in the selected project's subtree, excluding covers
+    /// and Space services. A project grant admits only its exact assignment.
+    /// When a bootstrap cut is supplied, reject structural drift with CursorStale.
     fn project_note_counts(
         &self,
         ctx: SpaceContext,
         project: FolderRef,
         causal: crate::receipt::CausalBasis,
+        expected_folder_cut: Option<SpaceSeq>,
     ) -> PortFuture<'_, ProjectNoteCounts>;
     fn get_note(&self, ctx: SpaceContext, request: GetNote) -> PortFuture<'_, NoteSnapshot>;
     fn get_note_metadata(
@@ -160,6 +168,16 @@ pub trait NoteWritePort: Send + Sync {
         &self,
         ctx: SpaceContext,
         request: Mutation<RenameProject>,
+    ) -> PortFuture<'_, Committed<FolderRevision>>;
+    fn mark_project(
+        &self,
+        ctx: SpaceContext,
+        request: Mutation<MarkProject>,
+    ) -> PortFuture<'_, Committed<FolderRevision>>;
+    fn set_project_archived(
+        &self,
+        ctx: SpaceContext,
+        request: Mutation<SetProjectArchived>,
     ) -> PortFuture<'_, Committed<FolderRevision>>;
     fn accept_batch(
         &self,

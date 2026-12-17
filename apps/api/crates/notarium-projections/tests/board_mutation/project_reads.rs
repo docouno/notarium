@@ -1,0 +1,405 @@
+//! Project scope at the structural cut and at delivery, on both SQL backends.
+
+use super::*;
+use notarium_core::{
+    model::{DenseNodeSet, FolderRef, LifecycleMask},
+    ports::{GraphNodeId, GraphQuery, GraphTier, MarkProject, MoveFolder, NoteQuery, NoteReadPort},
+    query::SortSpec,
+    receipt::ReceiptSet,
+};
+
+const COVER: &str = "---\ntags: [cover-only]\n---\n# Loose";
+
+fn all() -> FieldFilterAstV1 {
+    FieldFilterAstV1 {
+        version: 1,
+        predicate: Predicate::All(Vec::new()),
+    }
+}
+
+fn listing(folder: &FolderId) -> NoteQuery {
+    NoteQuery {
+        folder: Some(folder.clone()),
+        recursive: true,
+        classes: DocClass::all(),
+        tag: None,
+        lifecycle: LifecycleMask::Active,
+        filter: all(),
+        sort: SortSpec::default(),
+        limit: PageLimit::new(10).unwrap(),
+    }
+}
+
+async fn lens(
+    engine: &ProjectionEngine,
+    ctx: &SpaceContext,
+    project: &FolderId,
+) -> BTreeSet<NoteId> {
+    let result = engine
+        .query_graph(
+            ctx.clone(),
+            GraphQuery {
+                tier: GraphTier::Lens {
+                    cluster: None,
+                    project: Some(project.clone()),
+                    tags: Vec::new(),
+                },
+                filter: all(),
+                causal: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!result.truncated);
+    result
+        .nodes
+        .into_iter()
+        .map(|node| match node.id {
+            GraphNodeId::Note(note) => note,
+            GraphNodeId::Cluster(_) => panic!("a project lens returned a cluster"),
+        })
+        .collect()
+}
+
+pub(super) async fn exercise(store: &CanonicalStore, runtime: &ProjectorRuntime) {
+    let (scope, owner) = open_space(store).await;
+    let root_folder = store
+        .resolve_folder_path(owner.clone(), None, String::new())
+        .await
+        .unwrap()
+        .unwrap();
+    let root = root_folder.reference.folder_id;
+    let mut mark = mutation(
+        &owner,
+        MarkProject {
+            folder: root.clone(),
+            project_slug: "root-project".into(),
+            display_name: None,
+        },
+    );
+    mark.preconditions.revision = Some(root_folder.revision);
+    store.mark_project(owner.clone(), mark).await.unwrap();
+
+    let abilities = folder(store, &owner, None, ".abilities", false)
+        .await
+        .unwrap();
+    let team = folder(store, &owner, None, "team", true).await.unwrap();
+    let loose = folder(store, &owner, Some(team.clone()), "loose", false)
+        .await
+        .unwrap();
+    let docs = folder(store, &owner, Some(team.clone()), "docs", true)
+        .await
+        .unwrap();
+    let api = folder(store, &owner, Some(docs.clone()), "api", false)
+        .await
+        .unwrap();
+    let root_note = create_note(store, &owner, None, "ordinary", "# Ordinary".into())
+        .await
+        .note;
+    let team_note = create_note(store, &owner, Some(team.clone()), "news", "# News".into())
+        .await
+        .note;
+    let nested_note = create_note(store, &owner, Some(api.clone()), "plan", "# Plan".into())
+        .await
+        .note;
+    let service = create_note(
+        store,
+        &owner,
+        Some(abilities.clone()),
+        "system",
+        "# System".into(),
+    )
+    .await
+    .note;
+    let profile = super::super::note(
+        store,
+        &owner,
+        "profile",
+        DocClass::Profile,
+        "# Profile".into(),
+    )
+    .await
+    .note;
+    let memory = super::super::note(
+        store,
+        &owner,
+        "memory-private",
+        DocClass::AgentMemory,
+        "# Private".into(),
+    )
+    .await
+    .note;
+    let cover = store
+        .create_note(
+            owner.clone(),
+            mutation(
+                &owner,
+                CreateNote {
+                    note: NoteId::from_bytes(random_bytes()),
+                    parent: Some(loose.clone()),
+                    slug: "index".into(),
+                    class: DocClass::UserDoc,
+                    carrier: COVER.into(),
+                    folder_page: true,
+                },
+            ),
+        )
+        .await
+        .unwrap()
+        .value;
+    sync(store, runtime, &scope).await;
+    let engine = runtime.engine();
+    let reader = engine.note_reads();
+    let team_pat = project_pat(&owner, &team);
+    let docs_pat = project_pat(&owner, &docs);
+    let root_pat = project_pat(&owner, &root);
+    // A project selection can span nested projects. A grant cannot.
+    assert_eq!(
+        lens(&engine, &owner, &root).await,
+        BTreeSet::from([
+            root_note.clone(),
+            team_note.clone(),
+            nested_note.clone(),
+            cover.note.clone()
+        ])
+    );
+    assert_eq!(
+        lens(&engine, &root_pat, &root).await,
+        BTreeSet::from([root_note.clone()])
+    );
+    assert_eq!(
+        lens(&engine, &team_pat, &team).await,
+        BTreeSet::from([team_note.clone(), cover.note.clone()])
+    );
+    let wide = engine
+        .acquire_snapshot(owner.clone(), causal())
+        .await
+        .unwrap();
+    let DenseNodeSet::PortableRoaring { generation, bytes } =
+        wide.filter_note_set(&all(), true).await.unwrap().unwrap()
+    else {
+        panic!("project-filtered structural sets must remain compressed")
+    };
+    let mask = croaring::Bitmap::try_deserialize::<croaring::Portable>(&bytes).unwrap();
+    for (id, included) in [
+        (&root_note, true),
+        (&nested_note, true),
+        (&service, false),
+        (&profile, false),
+        (&memory, false),
+    ] {
+        assert_eq!(
+            mask.contains(wide.lookup(id).unwrap().unwrap().index(generation).unwrap()),
+            included
+        );
+    }
+    let root_cut = engine.acquire_snapshot(root_pat, causal()).await.unwrap();
+    assert_eq!(
+        root_cut.folder_descendants(&root).await.unwrap(),
+        std::slice::from_ref(&root)
+    );
+    assert!(matches!(
+        root_cut.folder_descendants(&abilities).await,
+        Err(PortError::Domain(DomainError::ResourceNotFound))
+    ));
+    let team_cut = engine
+        .acquire_snapshot(team_pat.clone(), causal())
+        .await
+        .unwrap();
+    let docs_cut = engine
+        .acquire_snapshot(docs_pat.clone(), causal())
+        .await
+        .unwrap();
+    let team_folders = vec![team.clone(), loose.clone()];
+    assert_eq!(
+        team_cut.folder_descendants(&team).await.unwrap(),
+        team_folders
+    );
+    assert_eq!(
+        docs_cut.folder_descendants(&docs).await.unwrap(),
+        [docs.clone(), api.clone()]
+    );
+    assert_eq!(team_cut.lookup(&nested_note).unwrap(), None);
+    let cards = engine
+        .hydrate(
+            docs_pat.clone(),
+            docs_cut.cut().clone(),
+            vec![nested_note.clone(), team_note.clone()],
+        )
+        .await
+        .unwrap();
+    assert_eq!(cards[0].as_ref().unwrap().path, "docs/api/plan.md");
+    assert!(cards[1].is_none());
+    for (actor, project, paths) in [
+        (&owner, &team, vec!["team/docs/api/plan.md", "team/news.md"]),
+        (&team_pat, &team, vec!["team/news.md"]),
+        (&docs_pat, &docs, vec!["docs/api/plan.md"]),
+    ] {
+        let response = reader
+            .list_notes(
+                actor.clone(),
+                ReadRequest::Open {
+                    query: listing(project),
+                    causal: causal(),
+                },
+            )
+            .await
+            .unwrap();
+        let mut actual: Vec<_> = response
+            .children
+            .items
+            .iter()
+            .map(|row| row.path.as_str())
+            .collect();
+        actual.sort_unstable();
+        assert_eq!(response.total, paths.len() as u64);
+        assert_eq!(actual, paths);
+    }
+
+    let project = FolderRef {
+        space_id: scope.space_id.clone(),
+        folder_id: root,
+    };
+    let bootstrap = reader
+        .project_bootstrap_snapshot(owner.clone(), project.clone(), PageLimit::new(10).unwrap())
+        .await
+        .unwrap();
+    create_note(
+        store,
+        &owner,
+        Some(loose.clone()),
+        "update",
+        "# Update".into(),
+    )
+    .await;
+    sync(store, runtime, &scope).await;
+    // An ordinary note write between the two calls leaves the folder cut valid.
+    let counts = reader
+        .project_note_counts(
+            owner.clone(),
+            project.clone(),
+            causal(),
+            Some(bootstrap.cut_seq),
+        )
+        .await
+        .unwrap();
+    assert_eq!(counts.counts, BTreeMap::from([(DocClass::UserDoc, 4)]));
+    assert!(counts.known_categories.is_empty());
+    assert!(counts.known_tags.is_empty());
+    {
+        let _hold = engine.pause_before_projection_for_test(&scope, 1).unwrap();
+        let body = notarium_syntax::frontmatter::analyze(COVER, DocClass::UserDoc)
+            .unwrap()
+            .carrier
+            .body;
+        let mut edit = mutation(
+            &owner,
+            EditNote {
+                note: cover.note,
+                plan: notarium_syntax::patch::plan(
+                    COVER,
+                    body,
+                    vec![(CarrierEditOrigin::Body, body, "# Edited cover".into())],
+                )
+                .unwrap(),
+            },
+        );
+        edit.preconditions.revision = Some(cover.revision);
+        let mut receipts = vec![store.edit_note(owner.clone(), edit).await.unwrap().receipt];
+        for (slug, class) in [
+            ("memory-service", DocClass::AgentMemory),
+            ("new", DocClass::UserDoc),
+        ] {
+            let created = store
+                .create_note(
+                    owner.clone(),
+                    mutation(
+                        &owner,
+                        CreateNote {
+                            note: NoteId::from_bytes(random_bytes()),
+                            parent: None,
+                            slug: slug.into(),
+                            class,
+                            carrier: format!("# {slug}"),
+                            folder_page: false,
+                        },
+                    ),
+                )
+                .await
+                .unwrap();
+            receipts.push(created.receipt);
+        }
+        let pending = reader
+            .list_notes(
+                owner.clone(),
+                ReadRequest::Open {
+                    query: listing(&project.folder_id),
+                    causal: CausalBasis::Exact(ReceiptSet::new(receipts).unwrap()),
+                },
+            )
+            .await
+            .unwrap();
+        let paths: BTreeSet<_> = pending
+            .children
+            .items
+            .iter()
+            .map(|row| row.path.as_str())
+            .collect();
+        assert_eq!(pending.total, 5);
+        assert_eq!(
+            paths,
+            BTreeSet::from([
+                "ordinary.md",
+                "new.md",
+                "team/news.md",
+                "team/loose/update.md",
+                "team/docs/api/plan.md",
+            ])
+        );
+    }
+    sync(store, runtime, &scope).await;
+    let api_head = store
+        .resolve_folder_path(owner.clone(), Some(api.clone()), String::new())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut movement = mutation(
+        &owner,
+        MoveFolder {
+            folder: api.clone(),
+            new_parent: Some(team.clone()),
+        },
+    );
+    movement.preconditions.revision = Some(api_head.revision);
+    store.move_folder(owner.clone(), movement).await.unwrap();
+    sync(store, runtime, &scope).await;
+    assert!(matches!(
+        reader.project_note_counts(owner, project, causal(), Some(bootstrap.cut_seq)).await,
+        Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+            if diagnostic.reason == ValidationReason::CursorStale
+    ));
+    // The old cut cannot reveal a newly acquired branch, and current access
+    // revokes that branch even on the cut where it belonged to Docs.
+    assert_eq!(
+        team_cut.folder_descendants(&team).await.unwrap(),
+        team_folders
+    );
+    assert_eq!(docs_cut.folder_descendants(&docs).await.unwrap(), [docs]);
+    assert!(matches!(
+        team_cut.folder_subtree_set(&api).await,
+        Err(PortError::Domain(DomainError::ResourceNotFound))
+    ));
+    assert!(matches!(
+        docs_cut.folder_subtree_set(&api).await,
+        Err(PortError::Domain(DomainError::ResourceNotFound))
+    ));
+    let current = engine.acquire_snapshot(team_pat, causal()).await.unwrap();
+    assert!(
+        current
+            .folder_descendants(&team)
+            .await
+            .unwrap()
+            .contains(&api)
+    );
+    assert!(current.lookup(&nested_note).unwrap().is_some());
+}

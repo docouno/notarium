@@ -5,6 +5,7 @@ WITH touched AS (
 )
 SELECT t.entity_key, t.first_seq, COALESCE(p.space_seq > t.first_seq, FALSE),
        CASE WHEN p.space_seq < t.first_seq THEN p.rev_id END,
+       CASE WHEN p.space_seq < t.first_seq THEN p.visibility_seq END,
        CASE WHEN p.space_seq < t.first_seq THEN p.metadata_msgpack END,
        CASE WHEN p.space_seq < t.first_seq THEN p.created_at_sec END,
        CASE WHEN p.space_seq < t.first_seq THEN p.created_at_nsec END,

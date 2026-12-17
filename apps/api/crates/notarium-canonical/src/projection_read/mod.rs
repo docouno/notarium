@@ -19,6 +19,7 @@ use notarium_core::{
     query::FieldSchema,
     value::Timestamp,
 };
+use notarium_syntax::ability::FolderName;
 
 use crate::{
     BoxFuture, CanonicalStore,
@@ -465,6 +466,7 @@ impl CanonicalStore {
                 let mut ancestors = Vec::new();
                 let mut visited = HashSet::new();
                 let mut project = None;
+                let mut child_name = FolderName::Ordinary;
                 let mut current = Some(folder);
                 while let Some(id) = current {
                     if ancestors.len() > crate::domain::common::MAX_FOLDER_DEPTH
@@ -480,9 +482,12 @@ impl CanonicalStore {
                     if row.metadata.lifecycle != Lifecycle::Active {
                         return Ok(None);
                     }
-                    if project.is_none() && row.metadata.is_project {
+                    if row.metadata.is_root && child_name == FolderName::Abilities {
+                        project = None;
+                    } else if project.is_none() && row.metadata.is_project {
                         project = Some(id.clone());
                     }
+                    child_name = FolderName::classify(&row.metadata.slug_fold);
                     ancestors.push(id);
                     current = row.metadata.parent_folder_id;
                 }

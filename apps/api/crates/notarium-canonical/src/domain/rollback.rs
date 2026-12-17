@@ -13,8 +13,8 @@ use notarium_core::{
     },
     model::{HistoryScope, Lifecycle, PathTarget},
     ports::{
-        ClosedRoomReservation, Committed, Mutation, NoteRevision, RollbackReservation,
-        RollbackResult, SpaceContext,
+        ClosedRoomReservation, Committed, MemorySlotBinding, Mutation, NoteRevision,
+        RollbackReservation, RollbackResult, SpaceContext,
     },
     receipt::{CommandIdentity, MutationReceiptToken},
     value::Timestamp,
@@ -63,6 +63,23 @@ pub(crate) fn decode_rollback_note(
             "revision metadata does not identify the expected note",
         )),
     }
+}
+
+/// A rollback can restore a slot's content, name or lifecycle. Its binding
+/// belongs to the stable ID and cannot be introduced or changed by history.
+fn check_slot_placement(
+    head: &super::common::BatchNoteHead,
+    metadata: &NoteRevisionMetadata,
+) -> Result<(), PortError> {
+    if head.memory_slot != metadata.memory_slot
+        || (head.memory_slot.is_some()
+            && (head.doc_class != DocClass::AgentMemory
+                || metadata.doc_class != DocClass::AgentMemory
+                || metadata.parent_folder_id != head.parent_folder_id))
+    {
+        return Err(DomainError::validation(ValidationReason::ScopeMismatch).into());
+    }
+    Ok(())
 }
 
 pub(crate) enum RollbackRevision<'a> {
@@ -134,12 +151,8 @@ pub(crate) enum CandidateAction {
         metadata: Box<NoteRevisionMetadata>,
         current_rev: RevisionId,
         current_lifecycle: Lifecycle,
-        doc_class: DocClass,
-        parent_folder_id: FolderId,
-        prev_parent_folder_id: FolderId,
         prev_slug_fold: String,
         content_digest: Option<ContentDigest>,
-        needs_destination_auth: bool,
     },
     RestorePreExisting {
         current_rev: RevisionId,
@@ -154,12 +167,12 @@ pub(crate) enum CandidateAction {
     },
 }
 
-/// A run-created `AgentMemory` note that the same run also trashed still carries
+/// A run-created memory slot that the same run also trashed still carries
 /// `agent_run_id = Some(run)` on its latest tombstone revision. Emitting a fresh
 /// rollback tombstone (`agent_run_id = None` at the rollback visibility cut) lets
 /// `MEMORY_UNDONE_SLOT_SQL` recognize the undone creation and reopen the slot.
-fn needs_trash_mutation(current_lifecycle: Lifecycle, doc_class: DocClass) -> bool {
-    current_lifecycle != Lifecycle::Trashed || doc_class == DocClass::AgentMemory
+fn needs_trash_mutation(current_lifecycle: Lifecycle, metadata: &NoteRevisionMetadata) -> bool {
+    current_lifecycle != Lifecycle::Trashed || metadata.memory_slot.is_some()
 }
 
 type RoomGuard = tokio::sync::OwnedMutexGuard<notarium_core::ports::RoomFenceState>;
@@ -523,6 +536,7 @@ async fn discover_room_plan_tx(
             auth,
             &head.parent_folder_id,
             head.doc_class,
+            head.memory_slot.as_ref(),
             head.note_id.clone(),
         )
         .await?;
@@ -706,6 +720,7 @@ async fn execute_unified_rollback_tx(
             &auth,
             &head.parent_folder_id,
             head.doc_class,
+            head.memory_slot.as_ref(),
             head.note_id.clone(),
         )
         .await?;
@@ -728,6 +743,7 @@ async fn execute_unified_rollback_tx(
     let mut skipped_room_active = Vec::new();
     let mut eligible_notes: BTreeMap<NoteId, CandidateAction> = BTreeMap::new();
 
+    let mut historical = super::common::HistoricalFolderCache::default();
     for (nid, history) in histories {
         let head = heads_map
             .remove(&nid)
@@ -795,10 +811,9 @@ async fn execute_unified_rollback_tx(
                     })?,
                     &nid,
                 )?;
+                check_slot_placement(&head, &metadata)?;
                 metadata.folder_page |= current_cover_parent.is_some();
-                let mut parent_folder_id = head.parent_folder_id.clone();
-                let mut needs_destination_auth = false;
-                if head.doc_class == DocClass::AgentMemory {
+                if head.memory_slot.is_some() {
                     let origin_bytes = load_note_revision_metadata_at_seq_tx(
                         tx,
                         &scope_cl.space_id,
@@ -809,39 +824,48 @@ async fn execute_unified_rollback_tx(
                     .await?;
                     charge_metadata(&mut input_remaining, origin_bytes.len())?;
                     let origin_meta = decode_rollback_note(&origin_bytes, &nid)?;
-                    if origin_meta.parent_folder_id != head.parent_folder_id {
-                        needs_destination_auth = true;
-                        parent_folder_id = origin_meta.parent_folder_id.clone();
-                        metadata.parent_folder_id = origin_meta.parent_folder_id;
-                    }
-                    if origin_meta.slug != metadata.slug
-                        || origin_meta.slug_fold != metadata.slug_fold
-                    {
-                        metadata.slug = origin_meta.slug;
-                        metadata.slug_fold = origin_meta.slug_fold;
-                    }
+                    check_slot_placement(&head, &origin_meta)?;
+                    metadata.slug = origin_meta.slug;
+                    metadata.slug_fold = origin_meta.slug_fold;
                 }
                 CandidateAction::TrashCreated {
                     metadata: Box::new(metadata),
                     current_rev: head.head_rev_id,
                     current_lifecycle: head.lifecycle,
-                    doc_class: head.doc_class,
-                    parent_folder_id,
-                    prev_parent_folder_id: head.parent_folder_id,
                     prev_slug_fold: head.slug_fold,
                     content_digest: head.content_digest,
-                    needs_destination_auth,
                 }
             }
-            Some((pre_rev_id, meta_bytes, pre_updated_at)) => {
-                let pre_meta = decode_rollback_note(&meta_bytes, &nid)?;
+            Some(prior) => {
+                let pre_rev_id = prior.revision;
+                let pre_meta = decode_rollback_note(&prior.metadata, &nid)?;
+                check_slot_placement(&head, &pre_meta)?;
+                // Restoring an old carrier would expose it in the current project.
+                // A folder move can reassign it without changing either note parent.
+                if !auth.can_access_space_wide(&scope_cl.space_id) {
+                    let (recorded, _) = historical
+                        .build_resource_facts_at_cut_tx(
+                            tx,
+                            &scope_cl,
+                            &item_ctx.space,
+                            prior.visibility,
+                            &folder_cache,
+                            &pre_meta.parent_folder_id,
+                            pre_meta.doc_class,
+                            pre_meta.memory_slot.as_ref(),
+                            Some(nid.clone()),
+                            false,
+                        )
+                        .await?;
+                    auth.can_view_folder(&item_ctx.space, recorded.project.as_ref())?;
+                }
                 let head_unchanged_placement = head.lifecycle == pre_meta.lifecycle
                     && head.parent_folder_id == pre_meta.parent_folder_id
                     && head.slug == pre_meta.slug
                     && head.slug_fold == pre_meta.slug_fold;
                 let needs_note_mutation =
                     head.head_rev_id != pre_rev_id || !head_unchanged_placement;
-                let pre_updated_at = pre_meta.logical_updated_at.or(pre_updated_at);
+                let pre_updated_at = pre_meta.logical_updated_at.or(prior.updated_at);
                 CandidateAction::RestorePreExisting {
                     current_rev: head.head_rev_id,
                     pre_rev_id,
@@ -923,20 +947,6 @@ async fn execute_unified_rollback_tx(
 
     for (nid, action) in &final_eligible {
         match action {
-            CandidateAction::TrashCreated {
-                metadata,
-                needs_destination_auth: true,
-                ..
-            } => {
-                authorize_rollback_destination_tx(
-                    tx,
-                    &mut folder_cache,
-                    &item_ctx.space,
-                    &auth,
-                    metadata,
-                )
-                .await?;
-            }
             CandidateAction::RestorePreExisting {
                 pre_meta,
                 head_unchanged_placement,
@@ -1015,9 +1025,9 @@ async fn execute_unified_rollback_tx(
                 act,
                 CandidateAction::TrashCreated {
                     current_lifecycle,
-                    doc_class,
+                    metadata,
                     ..
-                } if needs_trash_mutation(*current_lifecycle, *doc_class)
+                } if needs_trash_mutation(*current_lifecycle, metadata)
             )
         })
         .count() as u64;
@@ -1065,10 +1075,9 @@ async fn execute_unified_rollback_tx(
             CandidateAction::TrashCreated {
                 current_lifecycle: Lifecycle::Active,
                 metadata,
-                parent_folder_id,
                 ..
             } if metadata.folder_page => {
-                planned_covers.insert(parent_folder_id, None);
+                planned_covers.insert(&metadata.parent_folder_id, None);
             }
             CandidateAction::RestorePreExisting {
                 pre_meta,
@@ -1130,12 +1139,8 @@ async fn execute_unified_rollback_tx(
             metadata,
             current_rev,
             current_lifecycle,
-            doc_class,
-            parent_folder_id,
-            prev_parent_folder_id,
             prev_slug_fold,
             content_digest,
-            ..
         } = action
         else {
             continue;
@@ -1143,7 +1148,7 @@ async fn execute_unified_rollback_tx(
 
         owner_notes_for_receipt.insert(nid.clone());
 
-        if !needs_trash_mutation(*current_lifecycle, *doc_class) {
+        if !needs_trash_mutation(*current_lifecycle, metadata) {
             trashed_out.push(NoteRevision {
                 note: nid.clone(),
                 revision: current_rev.clone(),
@@ -1154,16 +1159,14 @@ async fn execute_unified_rollback_tx(
         let tseq = item_ctx.alloc_next_seq()?;
         let trev = new_revision_id()?;
         let anc = folder_cache
-            .load_ancestry_tx(tx, &scope_cl.space_id, parent_folder_id, true)
+            .load_ancestry_tx(tx, &scope_cl.space_id, &metadata.parent_folder_id, true)
             .await?;
 
-        if metadata.parent_folder_id != *prev_parent_folder_id
-            || metadata.slug_fold != *prev_slug_fold
-        {
+        if metadata.slug_fold != *prev_slug_fold {
             crate::domain::common::insert_note_alias_tx(
                 tx,
                 &scope_cl.space_id,
-                prev_parent_folder_id,
+                &metadata.parent_folder_id,
                 prev_slug_fold,
                 previous_titles
                     .get(nid)
@@ -1209,7 +1212,7 @@ async fn execute_unified_rollback_tx(
             op_kind: "trash".to_owned(),
             rev_id: trev.clone(),
             lifecycle: Lifecycle::Trashed,
-            doc_class: Some(*doc_class),
+            doc_class: Some(metadata.doc_class),
         });
         trashed_out.push(NoteRevision {
             note: nid.clone(),
@@ -1551,6 +1554,9 @@ struct RollbackReplayHeadRow {
     note_id: Option<String>,
     parent_folder_id: Option<String>,
     doc_class: Option<String>,
+    memory_slot_kind: Option<String>,
+    memory_slot_owner: Option<String>,
+    memory_slot_category: Option<String>,
     purged: bool,
 }
 
@@ -1566,6 +1572,7 @@ pub(crate) async fn authorize_rollback_run_replay_tx(
     )
     SELECT r.history_incarnation AS incarnation, r.run_revision, n.note_id,
            h.parent_folder_id, h.doc_class,
+           h.memory_slot_kind, h.memory_slot_owner, h.memory_slot_category,
            EXISTS (SELECT 1 FROM revision_purge_fences p
                    WHERE p.space_id = $1 AND p.note_id = n.note_id) AS purged
     FROM agent_run_heads r LEFT JOIN notes n ON TRUE
@@ -1618,6 +1625,12 @@ pub(crate) async fn authorize_rollback_run_replay_tx(
         let parent = FolderId::parse(&parent).map_err(|_| {
             internal_not_committed("corrupt_note_parent", "invalid parent_folder_id")
         })?;
+        let binding = super::common::decode_memory_slot(
+            &scope.space_id,
+            row.memory_slot_kind,
+            row.memory_slot_owner,
+            row.memory_slot_category,
+        )?;
         authorize_rollback_source_tx(
             tx,
             &mut folders,
@@ -1625,6 +1638,7 @@ pub(crate) async fn authorize_rollback_run_replay_tx(
             auth,
             &parent,
             crate::codec::doc_class_from_db(&class)?,
+            binding.as_ref(),
             note_id,
         )
         .await?;
@@ -1634,6 +1648,7 @@ pub(crate) async fn authorize_rollback_run_replay_tx(
 
 // Planning, writer admission and receipt replay all require live ancestors,
 // even when the note itself is trashed or its edits will be skipped.
+#[allow(clippy::too_many_arguments)]
 async fn authorize_rollback_source_tx(
     tx: &mut BackendConn<'_>,
     cache: &mut FolderAncestryCache,
@@ -1641,10 +1656,11 @@ async fn authorize_rollback_source_tx(
     auth: &EngineAuthContext,
     parent: &FolderId,
     class: DocClass,
+    binding: Option<&MemorySlotBinding>,
     note: NoteId,
 ) -> Result<(), PortError> {
     let (facts, _) = cache
-        .build_resource_facts_tx(tx, space, parent, class, Some(note), true)
+        .build_resource_facts_tx(tx, space, parent, class, binding, Some(note), true)
         .await?;
     auth.can_view_resource(&facts)?;
     auth.authorize_direct_write(&facts, &facts)?;
@@ -1658,7 +1674,7 @@ async fn authorize_zero_note_rollback_tx(
     root_folder_id: &FolderId,
     auth: &EngineAuthContext,
 ) -> Result<(), PortError> {
-    auth.can_view_folder(space, root_folder_id, std::slice::from_ref(root_folder_id))?;
+    auth.can_view_folder(space, None)?;
     let grant = auth
         .spaces()
         .get(&space.id)
@@ -1670,9 +1686,10 @@ async fn authorize_zero_note_rollback_tx(
         .find(|class| *class != DocClass::Skill)
         .or_else(|| grant.write_classes.iter().copied().next())
         .ok_or(DomainError::SpaceReadOnly)?;
-    let (rfacts, _) = cache
-        .build_resource_facts_tx(tx, space, root_folder_id, write_class, None, true)
-        .await?;
+    let rfacts = cache
+        .load_ancestry_tx(tx, &space.id, root_folder_id, true)
+        .await?
+        .for_folder(space, write_class);
     auth.authorize_direct_write(&rfacts, &rfacts)?;
     Ok(())
 }
@@ -1690,6 +1707,7 @@ async fn authorize_rollback_destination_tx(
             space,
             &meta.parent_folder_id,
             meta.doc_class,
+            meta.memory_slot.as_ref(),
             Some(meta.note_id.clone()),
             true,
         )
@@ -1851,6 +1869,7 @@ async fn ensure_chat_run_not_active_tx(
                             space,
                             &head.parent_folder_id,
                             head.doc_class,
+                            head.memory_slot.as_ref(),
                             Some(head.note_id.clone()),
                             true,
                         )
@@ -1962,10 +1981,17 @@ async fn load_run_touched_notes_tx(
         .collect()
 }
 
+struct PriorRevision {
+    revision: RevisionId,
+    visibility: SpaceSeq,
+    metadata: Vec<u8>,
+    updated_at: Option<Timestamp>,
+}
+
 struct DirectRollbackHistory {
     first_seq: SpaceSeq,
     foreign_edit: bool,
-    prior: Option<(RevisionId, Vec<u8>, Option<Timestamp>)>,
+    prior: Option<PriorRevision>,
     current_metadata: Option<Vec<u8>>,
 }
 
@@ -1987,15 +2013,12 @@ async fn load_rollback_alias_titles(
                 } => *needs_note_mutation,
                 CandidateAction::TrashCreated {
                     metadata,
-                    prev_parent_folder_id,
                     prev_slug_fold,
                     current_lifecycle,
-                    doc_class,
                     ..
                 } => {
-                    needs_trash_mutation(*current_lifecycle, *doc_class)
-                        && (metadata.parent_folder_id != *prev_parent_folder_id
-                            || metadata.slug_fold != *prev_slug_fold)
+                    needs_trash_mutation(*current_lifecycle, metadata)
+                        && metadata.slug_fold != *prev_slug_fold
                 }
             };
             needed.then(|| id.as_str())
@@ -2054,7 +2077,7 @@ async fn load_direct_rollback_histories(
     const PG_SQL: &str = concat!(
         include_str!("rollback/direct_history_select.sql"),
         "LEFT JOIN LATERAL (
-        SELECT r.space_seq, r.rev_id, r.metadata_msgpack, r.created_at_sec, r.created_at_nsec FROM revisions r
+        SELECT r.space_seq, r.visibility_seq, r.rev_id, r.metadata_msgpack, r.created_at_sec, r.created_at_nsec FROM revisions r
         WHERE r.space_id = $1 AND r.entity_type = 'note' AND r.entity_key = t.entity_key
           AND r.agent_run_id IS DISTINCT FROM $2
         ORDER BY r.visibility_seq DESC, r.space_seq DESC LIMIT 1
@@ -2065,6 +2088,7 @@ async fn load_direct_rollback_histories(
         i64,
         bool,
         Option<String>,
+        Option<i64>,
         Option<Vec<u8>>,
         Option<i64>,
         Option<i32>,
@@ -2091,7 +2115,17 @@ async fn load_direct_rollback_histories(
     let mut histories = BTreeMap::new();
     let mut remaining = MAX_BATCH_METADATA_BYTES;
     while let Some(row) = rows.try_next().await.map_err(read_error)? {
-        let (id, first_seq_raw, foreign_edit, rev, metadata, pre_sec, pre_nsec, current) = row;
+        let (
+            id,
+            first_seq_raw,
+            foreign_edit,
+            rev,
+            visibility,
+            metadata,
+            pre_sec,
+            pre_nsec,
+            current,
+        ) = row;
         let size = metadata.as_ref().map_or(0, Vec::len) + current.as_ref().map_or(0, Vec::len);
         if let Err(error) = charge_metadata(&mut remaining, size) {
             // The normal source checks run after this scan. On early exit,
@@ -2116,7 +2150,14 @@ async fn load_direct_rollback_histories(
                     .map_err(|_| {
                         internal_not_committed("corrupt_rev_ts", "invalid pre timestamp")
                     })?;
-                Ok::<_, PortError>((rev, meta, pre_ts))
+                Ok::<_, PortError>(PriorRevision {
+                    revision: rev,
+                    visibility: i64_to_space_seq(visibility.ok_or_else(|| {
+                        internal_not_committed("corrupt_revision", "missing visibility cut")
+                    })?)?,
+                    metadata: meta,
+                    updated_at: pre_ts,
+                })
             })
             .transpose()?;
         histories.insert(
@@ -2871,6 +2912,7 @@ mod tests {
     #[test]
     fn restored_timestamp_round_trips_and_enforces_metadata_limits() {
         let mut source = NoteRevisionMetadata {
+            memory_slot: None,
             folder_page: false,
             note_id: NoteId::from_bytes([1; 16]),
             parent_folder_id: FolderId::from_bytes([2; 16]),

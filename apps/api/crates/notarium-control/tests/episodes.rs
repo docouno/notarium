@@ -98,11 +98,7 @@ async fn exercise(pg: bool) {
     };
     fixture.catalog.project_entries.lock().unwrap().insert(
         (personal.clone(), project.folder_id.clone()),
-        ProjectInfo {
-            project_slug: "project".into(),
-            folder: project.clone(),
-            name: "Project".into(),
-        },
+        project_info(project.clone(), "Project", "project"),
     );
     let request = AccountMutation {
         identity: identity(&service, &ctx, 1).await,
@@ -385,11 +381,7 @@ async fn exercise(pg: bool) {
     };
     fixture.catalog.project_entries.lock().unwrap().insert(
         (amb_space.space.id.clone(), amb_proj.folder_id.clone()),
-        ProjectInfo {
-            project_slug: "amb-proj".into(),
-            folder: amb_proj.clone(),
-            name: "Ambiguous Project".into(),
-        },
+        project_info(amb_proj.clone(), "Ambiguous Project", "amb-proj"),
     );
     let e_shared_a = result(
         service
@@ -894,7 +886,7 @@ async fn exercise_shared_isolation_and_revoked_space(
                 input: SetAbilityMute {
                     ability: live_role.identity.clone(),
                     muted: true,
-                    expected_revision: None,
+                    expected: None,
                 },
             },
         )
@@ -939,7 +931,7 @@ async fn exercise_shared_isolation_and_revoked_space(
                 input: SetAbilityMute {
                     ability: live_role.identity.clone(),
                     muted: false,
-                    expected_revision: None,
+                    expected: None,
                 },
             },
         )

@@ -706,6 +706,7 @@ mod tests {
             },
             note: NoteId::from_bytes([3; 16]),
             revision: RevisionId::from_bytes([4; 16]),
+            project: None,
         }
     }
 

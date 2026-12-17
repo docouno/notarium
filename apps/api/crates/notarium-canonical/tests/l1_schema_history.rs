@@ -413,6 +413,24 @@ async fn l1_postgres_bootstrap_idempotence_and_fail_closed_guards() {
             .is_err()
     );
 
+    // A different baseline at the same schema version must stay untouched.
+    let mut raw = fixtures.open_raw_pg().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "UPDATE \"{schema}\".schema_meta SET migration_state='ready',
+         manifest_checksum=decode(repeat('00',32),'hex') WHERE singleton_id=1"
+    )))
+    .execute(&mut raw)
+    .await
+    .unwrap();
+    assert!(CanonicalRuntime::open(cfg).await.is_err());
+    let checksum: Vec<u8> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT manifest_checksum FROM \"{schema}\".schema_meta WHERE singleton_id=1"
+    )))
+    .fetch_one(&mut raw)
+    .await
+    .unwrap();
+    assert_eq!(checksum, [0; 32]);
+    raw.close().await.unwrap();
     fixtures.drop_pg_schema(&schema).await;
 }
 
@@ -1759,6 +1777,98 @@ async fn l1_seed_space(
 }
 
 #[tokio::test]
+async fn project_heads_aliases_and_memory_slots_enforce_sql_constraints() {
+    let temp = TempDataRoot::new("l1-project-constraints");
+    let fixtures = StorageTestFixtures::load_required();
+    let schema = fixtures.fresh_pg_schema();
+    for config in [
+        CanonicalConfig::local_default(sample_installation_id(83), temp.data_root()),
+        fixtures
+            .open_pg_s3_config(sample_installation_id(84), &schema)
+            .await,
+    ] {
+        let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
+        l1_seed_space(&store, 83).await;
+        l1_seed_space(&store, 84).await;
+        runtime.shutdown().await.unwrap();
+    }
+
+    let mut sqlite = temp.open_raw_sqlite().await;
+    let mut pg = fixtures.open_raw_pg().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SET search_path TO \"{schema}\""
+    )))
+    .execute(&mut pg)
+    .await
+    .unwrap();
+
+    // Both Spaces can use the same project key. Reuse a 32-byte value for the
+    // digest since these probes exercise only the relational constraints.
+    let seed = "UPDATE folder_heads SET is_project=1, project_slug='con', project_slug_fold='con',
+                    project_archived=1, root_project_display_name='Home';
+                INSERT INTO folder_heads(space_id,folder_id,parent_folder_id,is_root,slug,slug_fold,
+                    display_name,is_project,lifecycle_state,rev_seq,head_rev_id,created_seq,updated_seq,
+                    updated_at_sec,updated_at_nsec)
+                SELECT space_id,'child',root_folder_id,0,'team','team','Team',0,'active',1,'r',1,1,0,0
+                    FROM spaces;
+                INSERT INTO project_aliases(space_id,old_project_slug_fold,target_folder_id,created_seq)
+                    SELECT space_id,'home',root_folder_id,1 FROM spaces;
+                INSERT INTO note_heads(space_id,note_id,parent_folder_id,slug,slug_fold,title,title_fold,
+                    doc_class,head_rev_id,content_blake3,byte_size,lifecycle_state,created_seq,updated_seq,
+                    created_at_sec,created_at_nsec,updated_at_sec,updated_at_nsec,last_actor_id,
+                    memory_slot_kind,memory_slot_owner,memory_slot_category)
+                SELECT space_id,'note',root_folder_id,'memory','memory','','','agent-memory','r',
+                    manifest_checksum,0,'active',1,1,0,0,0,0,owner_id,'user',owner_id,'general'
+                    FROM spaces CROSS JOIN schema_meta";
+    sqlx::raw_sql(seed).execute(&mut sqlite).await.unwrap();
+    sqlx::raw_sql(seed).execute(&mut pg).await.unwrap();
+
+    for sql in [
+        "UPDATE folder_heads SET project_archived=2 WHERE is_root=1",
+        "UPDATE folder_heads SET project_archived=1 WHERE is_project=0",
+        "UPDATE folder_heads SET root_project_display_name='Other' WHERE is_root=0",
+        "UPDATE project_aliases SET created_seq=0",
+        "UPDATE note_heads SET memory_slot_kind='space'",
+        "UPDATE note_heads SET memory_slot_kind=NULL",
+        "UPDATE note_heads SET memory_slot_owner=NULL",
+        "UPDATE note_heads SET memory_slot_category=NULL",
+        "UPDATE note_heads SET doc_class='user-doc'",
+        "UPDATE note_heads SET lifecycle_state='purged',content_blake3=NULL",
+    ] {
+        for error in [
+            sqlx::query(sql).execute(&mut sqlite).await.unwrap_err(),
+            sqlx::query(sql).execute(&mut pg).await.unwrap_err(),
+        ] {
+            assert!(
+                error.as_database_error().unwrap().is_check_violation(),
+                "{sql}: {error}"
+            );
+        }
+    }
+    let foreign = "INSERT INTO project_aliases(space_id,old_project_slug_fold,target_folder_id,created_seq)
+        SELECT a.space_id,'other',b.root_folder_id,2 FROM spaces a JOIN spaces b ON b.space_id<>a.space_id";
+    for error in [
+        sqlx::query(foreign).execute(&mut sqlite).await.unwrap_err(),
+        sqlx::query(foreign).execute(&mut pg).await.unwrap_err(),
+    ] {
+        assert!(
+            error
+                .as_database_error()
+                .unwrap()
+                .is_foreign_key_violation(),
+            "{error}"
+        );
+    }
+
+    let purge = "UPDATE note_heads SET lifecycle_state='purged',content_blake3=NULL,
+                 memory_slot_kind=NULL,memory_slot_owner=NULL,memory_slot_category=NULL";
+    sqlx::query(purge).execute(&mut sqlite).await.unwrap();
+    sqlx::query(purge).execute(&mut pg).await.unwrap();
+    pg.close().await.unwrap();
+    fixtures.drop_pg_schema(&schema).await;
+}
+
+#[tokio::test]
 async fn folder_move_and_restore_enforce_max_depth_including_trashed_descendants() {
     use notarium_core::{
         ids::FolderId,
@@ -2868,7 +2978,10 @@ async fn sqlite_space_projects_budget_preserves_the_public_proof() {
         "id": scope.space_id,
         "slug": "l1-space-45",
         "kind": SpaceKind::Personal,
-        "projects": [{"folderId": first.folder_id, "projectSlug": first.slug, "name": name}],
+        "projects": [{
+            "folderId": first.folder_id, "projectSlug": first.slug, "name": name,
+            "isRoot": false, "projectArchived": false,
+        }],
     });
     store.create_folder(first).await.unwrap();
     let proof = store.disclosure(account.clone(), source).await.unwrap();

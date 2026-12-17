@@ -139,6 +139,7 @@ impl DerivedStore {
                     SELECT dense_id,
                         512 + octet_length(slug) + octet_length(slug_fold)
                         + octet_length(title) + octet_length(title_fold) + octet_length(preview)
+                        + coalesce(octet_length(memory_slot), 0)
                         + octet_length(tags_msgpack) + octet_length(view_blocks_msgpack)
                         + octet_length(raw_fields_msgpack) + octet_length(header_diagnostic_msgpack)
                         + octet_length(evaluated_fields_msgpack) + octet_length(diagnostics_msgpack)
@@ -187,9 +188,14 @@ impl DerivedStore {
         cut: SpaceSeq,
         folder: &FolderId,
         path: &str,
+        project: Option<&FolderId>,
     ) -> Result<Vec<FolderId>, PortError> {
         let mut filter = "norm_path_prefix IS NOT NULL AND folder_id <> ?".to_owned();
         let mut args = vec![value(folder)];
+        if let Some(project) = project {
+            filter.push_str(" AND project_folder_id = ?");
+            args.push(value(project));
+        }
         if !path.is_empty() {
             let lower = format!("{path}/");
             let upper = format!("{path}0");

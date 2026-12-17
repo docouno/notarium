@@ -394,6 +394,8 @@ impl ProjectorRuntime {
                 discovery: watch::channel(0).0,
                 backlink_owners,
                 space_events: RwLock::new(BTreeMap::new()),
+                #[cfg(feature = "test-support")]
+                path_refresh_work: Mutex::default(),
                 reads: read::RetainedReads::new(
                     config.max_retained_reads,
                     config.retained_read_lifetime,
@@ -583,6 +585,8 @@ pub struct ProjectionEngine {
     discovery: watch::Sender<u64>,
     backlink_owners: OnceLock<Arc<dyn BacklinkOwnerResolver>>,
     space_events: RwLock<BTreeMap<SpaceId, SpaceEventChannel>>,
+    #[cfg(feature = "test-support")]
+    path_refresh_work: Mutex<(usize, Duration)>,
     reads: read::RetainedReads,
 }
 

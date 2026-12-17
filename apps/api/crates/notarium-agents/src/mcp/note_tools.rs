@@ -7,7 +7,8 @@ use notarium_core::{
     model::{FolderRef, HistoryScope, Lifecycle, NoteRef},
     ports::{
         Committed, DeleteDisposition, DeleteNote, FolderSnapshot, GetNote, Mutation,
-        NoteMetadataSnapshot, NoteRevision, NoteSnapshot, Preconditions, RenameNote, SpaceContext,
+        NoteMetadataSnapshot, NoteRevision, NoteSnapshot, Preconditions, ProjectInfo, RenameNote,
+        SpaceContext,
     },
     receipt::{CausalBasis, ReceiptSet},
 };
@@ -22,15 +23,38 @@ mod proposal;
 
 pub(super) use create::{batch_operational_error, post_commit_error};
 pub(super) use proposal::{
-    PreparedNoteAction, apply_proposal, describe_proposal, plan_proposal, preflight_proposal,
+    PreparedNoteAction, apply_proposal, describe_proposal, plan_proposal, preflight_move,
     preview_proposal, validate_proposal_input,
 };
+
+/// Resolve a project once under the grant that supplied the path. Store only
+/// the stable reference, history and a digest of the displayed path prefix.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(super) struct ProjectRoute {
+    pub(super) reference: FolderRef,
+    pub(super) scope: HistoryScope,
+    project_prefix_digest: (u16, notarium_core::ids::ContentDigest),
+}
+
+impl ProjectRoute {
+    pub(super) fn new(scope: &SpaceContext, project: ProjectInfo) -> Result<Self, PortError> {
+        if project.folder.space_id != scope.scope().space_id {
+            return Err(invalid(ValidationReason::ScopeMismatch));
+        }
+        Ok(Self {
+            reference: project.folder,
+            scope: scope.scope().clone(),
+            project_prefix_digest: project_prefix_digest(&project.path)?,
+        })
+    }
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(in crate::mcp) struct NoteRoute {
     pub(super) scope: HistoryScope,
     pub(super) note: NoteId,
     pub(super) revision: RevisionId,
+    pub(super) project: Option<FolderId>,
 }
 
 pub(super) async fn has_journaled_direct_note_for_space(
@@ -120,6 +144,7 @@ async fn observe_note_with_class(
             scope: scope.scope().clone(),
             note: note.clone(),
             revision,
+            project: current.metadata.current_project().map(|p| p.folder_id),
         },
         scope,
         current,
@@ -331,10 +356,11 @@ async fn route_inner(
                     } else {
                         destination.to_owned()
                     };
-                    corpus::authorize_nearest_folder_write(
+                    let (anchor, tail) = corpus::authorize_nearest_folder_write(
                         call, &scope, &scope, base, &suffix, class,
                     )
                     .await?;
+                    note_destination_project(&scope, &anchor, &tail, class)?;
                 }
                 RoutePrecheck::Rename { title } => {
                     let metadata = current
@@ -681,6 +707,39 @@ async fn folder_base(
     Ok(snapshot)
 }
 
+/// A Space-level memory note at the root and the Space ability tree have
+/// no project, even when the root folder itself belongs to one.
+fn note_destination_project<'a>(
+    scope: &SpaceContext,
+    anchor: &'a FolderSnapshot,
+    tail: &str,
+    class: DocClass,
+) -> Result<Option<&'a FolderId>, PortError> {
+    use notarium_syntax::ability::FolderName;
+    let space_abilities = if anchor.is_root && !tail.is_empty() {
+        let first = tail.split_once('/').map_or(tail, |(first, _)| first);
+        match FolderName::classify(&notarium_syntax::unicode::lookup_key(first)) {
+            FolderName::Notarium | FolderName::ProjectAbilities => {
+                return Err(invalid(ValidationReason::InvalidPathComponent));
+            }
+            FolderName::Abilities => true,
+            FolderName::Ordinary => false,
+        }
+    } else {
+        false
+    };
+    if space_abilities || class.is_space_service(anchor.is_root && tail.is_empty(), false) {
+        if !scope
+            .auth()
+            .can_access_space_wide(&anchor.reference.space_id)
+        {
+            return Err(DomainError::ResourceNotFound.into());
+        }
+        return Ok(None);
+    }
+    Ok(anchor.project.as_ref())
+}
+
 async fn admit_destination_anchor(
     call: &ToolCallContext<'_>,
     scope: &SpaceContext,
@@ -691,12 +750,13 @@ async fn admit_destination_anchor(
     if matches!(call.target, EgressTarget::ExternalMcp) {
         return Ok(());
     }
-    let (anchor, _) = corpus::resolve_nearest_live_folder(call, scope, base.clone(), path).await?;
+    let (anchor, tail) =
+        corpus::resolve_nearest_live_folder(call, scope, base.clone(), path).await?;
     corpus::admit_folder_write(
         call,
         scope,
         &anchor.reference,
-        &anchor.ancestor_folders,
+        note_destination_project(scope, &anchor, &tail, class)?,
         class,
     )
     .await
@@ -714,83 +774,59 @@ fn normalized_prefix_digest(segments: &[&str]) -> notarium_core::ids::ContentDig
     notarium_core::ids::ContentDigest::from_bytes(*hasher.finalize().as_bytes())
 }
 
-pub(super) fn project_prefix_digest(
+fn project_prefix_digest(
     path: &str,
-) -> Result<Option<(u16, notarium_core::ids::ContentDigest)>, PortError> {
+) -> Result<(u16, notarium_core::ids::ContentDigest), PortError> {
     let segments: Vec<&str> = path.split('/').filter(|seg| !seg.is_empty()).collect();
-    if segments.is_empty() {
-        return Ok(None);
-    }
     let count = u16::try_from(segments.len())
         .map_err(|_| invalid(ValidationReason::InvalidPathComponent))?;
-    Ok(Some((count, normalized_prefix_digest(&segments))))
+    Ok((count, normalized_prefix_digest(&segments)))
 }
 
-pub(super) fn strip_optional_project_prefix(
-    raw_path: &str,
-    live_path: &str,
-    saved_digest: Option<(u16, notarium_core::ids::ContentDigest)>,
-) -> Result<String, PortError> {
-    let stripped = if let Some((count, expected)) = saved_digest {
-        let segments: Vec<&str> = raw_path.split('/').filter(|seg| !seg.is_empty()).collect();
-        let count_usize = usize::from(count);
-        if count_usize > 0
-            && segments.len() >= count_usize
-            && normalized_prefix_digest(&segments[..count_usize]) == expected
-        {
-            count
-        } else {
-            0
-        }
-    } else if !live_path.is_empty() && corpus::strip_folder_prefix(raw_path, live_path).is_some() {
-        segment_count(live_path)?
-    } else {
-        0
-    };
-    strip_leading_segments(raw_path, stripped)
-}
-
-/// Resolve a project-relative create path suffix, preferring live subfolders
-/// nested under the project (such as `p/p` or `p/p/sub`) before stripping an
-/// optional pasted project prefix, matching `list_notes` and folder tools.
-pub(super) async fn resolve_create_path_suffix(
+/// Prefer a live relative folder over stripping an optional pasted prefix.
+/// Compare the authored path with the grant used to read it, then check the
+/// live suffix by folder identity under the project's narrower writer grant.
+async fn resolve_create_path_suffix(
     call: &ToolCallContext<'_>,
     scope: &SpaceContext,
-    project_id: &FolderId,
-    live_path: &str,
-    saved_digest: Option<(u16, notarium_core::ids::ContentDigest)>,
+    project: &ProjectRoute,
     raw_path: &str,
 ) -> Result<String, PortError> {
-    let stripped = strip_optional_project_prefix(raw_path, live_path, saved_digest)?;
-    if stripped == raw_path || live_path.is_empty() {
-        return Ok(stripped);
+    let (count, expected) = project.project_prefix_digest;
+    if count == 0 || raw_path.is_empty() {
+        return Ok(raw_path.to_owned());
     }
-    let raw_count = segment_count(raw_path)?;
-    let stripped_count = segment_count(&stripped)?;
-    let prefix_count = raw_count.saturating_sub(stripped_count);
-    if prefix_count == 0 {
-        return Ok(stripped);
+    let parts: Vec<_> = raw_path.split('/').collect();
+    let count = usize::from(count);
+    let Some((prefix, suffix)) = parts.split_at_checked(count) else {
+        return Ok(raw_path.to_owned());
+    };
+    if normalized_prefix_digest(prefix) != expected {
+        return Ok(raw_path.to_owned());
     }
-    // Fast 1-RPC precheck: live folder existence is prefix-closed under
-    // `project_id`, so `raw_matched >= prefix_count` cannot hold unless the
-    // matched prefix itself exists live under `project_id`.
-    let matched_prefix = raw_path
-        .split('/')
-        .filter(|seg| !seg.is_empty())
-        .take(usize::from(prefix_count))
-        .collect::<Vec<_>>()
-        .join("/");
-    let expected_prefix = corpus::join_folder_path(live_path, &matched_prefix);
+    // A historical alias is not a live child. Verify both the depth below
+    // this project and the actual component names in one lookup.
+    let project_id = &project.reference.folder_id;
     let prefix_live = call
         .registry
         .engine
         .resolve_folder_path(
             call.refresh_space(scope)?,
             Some(project_id.clone()),
-            matched_prefix,
+            prefix.join("/"),
         )
         .await?
-        .is_some_and(|folder| corpus::same_folder_path(&folder.path, &expected_prefix));
+        .is_some_and(|folder| {
+            use notarium_syntax::unicode::lookup_key;
+            folder.ancestor_folders.get(count) == Some(project_id)
+                && folder
+                    .path
+                    .rsplit('/')
+                    .take(count)
+                    .map(lookup_key)
+                    .eq(prefix.iter().rev().map(|part| lookup_key(part)))
+        });
+    let stripped = suffix.join("/");
     if !prefix_live {
         return Ok(stripped);
     }
@@ -804,8 +840,7 @@ pub(super) async fn resolve_create_path_suffix(
     if raw_missing == 0 {
         return Ok(raw_path.to_owned());
     }
-    let raw_matched = raw_count.saturating_sub(raw_missing);
-    if raw_matched < prefix_count {
+    if usize::from(raw_missing) > suffix.len() {
         return Ok(stripped);
     }
     let (_, stripped_tail) =
@@ -867,7 +902,8 @@ pub(super) async fn admit_destination_anchor_for_replay(
             if trashed.reference != base_ref {
                 return Err(DomainError::ResourceNotFound.into());
             }
-            corpus::admit_folder_write(call, scope, &base_ref, &trashed.ancestors, class).await
+            corpus::admit_folder_write(call, scope, &base_ref, trashed.project.as_ref(), class)
+                .await
         }
         Err(error) => Err(error),
     }

@@ -404,11 +404,7 @@ async fn offers(pg: bool) {
     for project in [&project_a, &project_b] {
         fixture.catalog.project_entries.lock().unwrap().insert(
             (project.space_id.clone(), project.folder_id.clone()),
-            ProjectInfo {
-                project_slug: "project".into(),
-                folder: project.clone(),
-                name: "Project".into(),
-            },
+            project_info(project.clone(), "Project", "project"),
         );
     }
     let private = offer(

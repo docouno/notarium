@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use notarium_core::{
     DomainError,
-    auth::SpaceLifecycle,
+    auth::{EngineAuthContext, PendingTaint, ResourceFacts, SpaceLifecycle},
     classes::{ClassEgressFence, ClassifiedDocument, ClassifiedMetadata, DocClass},
     document::charge_metadata,
     error::{Diagnostic, PortError, ValidationReason},
@@ -14,12 +14,13 @@ use notarium_core::{
     model::{Lifecycle, NoteRef, PathTarget, SnapshotCut},
     patch::{CarrierEditOrigin, CarrierPatchPlan, HeaderMutation},
     ports::{
-        AcceptBatch, BatchItem, BatchResult, Committed, CreateNote, CreateNoteAt,
-        DeleteDisposition, DeleteNote, EditNote, ExternalObservation, ExternalObservationResult,
-        FilenamePin, GetNote, InterceptedMutation, InterceptedOutcome, InterceptedPayload,
-        InterceptionResult, Link, LinkBatch, LinkTarget, MoveNote, MoveNoteTo, Mutation, NoteCard,
-        NotePlacement, NoteRevision, NoteSnapshot, ObservedContent, Preconditions, RenameNote,
-        SpaceContext,
+        AbilityScope, AcceptBatch, BatchItem, BatchResult, Committed, ConfirmedChatStep,
+        ConfirmedEffectKind, CreateNote, CreateNoteAt, DeleteDisposition, DeleteNote, EditNote,
+        ExternalObservation, ExternalObservationResult, FilenamePin, GetNote, InterceptedMutation,
+        InterceptedOutcome, InterceptedPayload, InterceptionResult, Link, LinkBatch, LinkTarget,
+        MemorySlotBinding, MemoryTarget, MoveNote, MoveNoteTo, Mutation, NoteCard,
+        NoteMetadataSnapshot, NotePlacement, NoteRevision, NoteSnapshot, ObservedContent,
+        Preconditions, RenameNote, ResolvedMemoryTarget, SpaceContext,
     },
     query::{FieldObservation, FieldValue},
     receipt::{CausalBasis, CommandIdentity, MutationReceiptToken},
@@ -33,6 +34,10 @@ use crate::{
     blobs::{
         BlobCodecTag, BlobOwnerKind, BlobReferenceClaim, PreparedBlobSource,
         activate_and_bind_blob_ref_tx, bind_existing_active_blob_ref_tx,
+    },
+    catalog::{
+        abilities::{check_ability_scope, check_created_ability_directory_tx},
+        memory::{authorized_slot, slot_binding},
     },
     changes::{
         ChangedNoteSummaryV1, EffectBodyV1, StoredAwaitReasonV1, build_effect_payload_draft,
@@ -58,7 +63,7 @@ use crate::{
         insert_revision_row, is_note_purge_fenced_tx, load_space_record,
         read_immutable_revision_tx, validate_snapshot_cutoff_tx,
     },
-    sql_exec::BackendConn,
+    sql_exec::{BackendConn, on_backend},
     writer::{BatchEventDraft, ItemCommitArtifacts, PreparedWriteIntent},
 };
 
@@ -467,6 +472,7 @@ fn create_note_identity(
     ctx: &SpaceContext,
     identity: &CommandIdentity,
     input: &CreateNote,
+    expected_scope: Option<&AbilityScope>,
     root: &notarium_core::ids::FolderId,
     digest: ContentDigest,
 ) -> crate::writer::CommandIdentitySpec {
@@ -490,6 +496,7 @@ fn create_note_identity(
         hash.update(b"folder-page");
     }
     derive_command_identity_spec(ctx, identity, "create_note", hash.finalize().as_bytes())
+        .with_ability_scope(expected_scope)
         .with_confirmed_chat_step(ctx, "create_note")
         .for_create(ctx.auth(), &input.note, input.parent.as_ref(), input.class)
 }
@@ -498,6 +505,7 @@ fn create_note_at_identity(
     ctx: &SpaceContext,
     identity: &CommandIdentity,
     input: &CreateNoteAt,
+    expected_scope: Option<&AbilityScope>,
     resolved: &super::folder_paths::ResolvedNoteDestination,
     root: &notarium_core::ids::FolderId,
     digest: ContentDigest,
@@ -531,6 +539,7 @@ fn create_note_at_identity(
     }
     let unbound =
         derive_command_identity_spec(ctx, identity, "create_note", hash.finalize().as_bytes())
+            .with_ability_scope(expected_scope)
             .with_confirmed_chat_step(ctx, "create_note");
     match resolved {
         super::folder_paths::ResolvedNoteDestination::Existing(_) => {
@@ -551,8 +560,8 @@ fn edit_note_identity(
     let mut hash = blake3::Hasher::new();
     hash.update(input.note.as_str().as_bytes());
     hash_carrier_plan(&mut hash, &input.plan);
-    hash_preconditions(&mut hash, preconditions);
     derive_command_identity_spec(ctx, identity, "edit_note", hash.finalize().as_bytes())
+        .with_preconditions(preconditions)
         .with_confirmed_chat_step(ctx, "edit_note")
         .for_note(ctx.auth(), &input.note)
 }
@@ -578,34 +587,6 @@ fn hash_carrier_plan(hash: &mut blake3::Hasher, plan: &CarrierPatchPlan) {
             hash.update(&(offset as u64).to_be_bytes());
         }
         hash.update(edit.replacement.as_bytes());
-    }
-}
-
-fn hash_preconditions(hash: &mut blake3::Hasher, preconditions: &Preconditions) {
-    hash.update(
-        preconditions
-            .revision
-            .as_ref()
-            .map_or("", RevisionId::as_str)
-            .as_bytes(),
-    );
-    for epoch in [
-        preconditions.lease.map(|v| v.get()),
-        preconditions.lineage.map(|v| v.get()),
-    ] {
-        hash.update(&epoch.unwrap_or(u64::MAX).to_be_bytes());
-    }
-    match &preconditions.schema_revision {
-        None => {
-            hash.update(&[0]);
-        }
-        Some(None) => {
-            hash.update(&[1]);
-        }
-        Some(Some(rev)) => {
-            hash.update(&[2]);
-            hash.update(rev.as_str().as_bytes());
-        }
     }
 }
 
@@ -638,6 +619,7 @@ async fn authorize_create_placement(
     ctx: &SpaceContext,
     parent: Option<notarium_core::ids::FolderId>,
     class: DocClass,
+    memory_slot: Option<MemorySlotBinding>,
 ) -> Result<crate::SpaceRecord, PortError> {
     let scope = ctx.scope().clone();
     let auth = ctx.auth().clone();
@@ -656,6 +638,7 @@ async fn authorize_create_placement(
                     &space.space,
                     parent.as_ref().unwrap_or(&space.root_folder_id),
                     class,
+                    memory_slot.as_ref(),
                     None,
                     true,
                 )?;
@@ -675,6 +658,7 @@ async fn authorize_create_placement(
                     &space.space,
                     parent.as_ref().unwrap_or(&space.root_folder_id),
                     class,
+                    memory_slot.as_ref(),
                     None,
                     true,
                 )
@@ -686,16 +670,45 @@ async fn authorize_create_placement(
         .await
 }
 
+fn validate_create_preconditions(
+    conditions: &Preconditions,
+    class: DocClass,
+) -> Result<(), PortError> {
+    if conditions.ability_scope.is_none() {
+        return super::common::require_empty_preconditions(conditions);
+    }
+    if class != DocClass::Skill
+        || conditions.revision.is_some()
+        || conditions.schema_revision.is_some()
+        || conditions.lease.is_some()
+        || conditions.lineage.is_some()
+    {
+        return Err(DomainError::validation(ValidationReason::InvalidState).into());
+    }
+    Ok(())
+}
+
 pub(crate) async fn create_note_impl(
+    store: &CanonicalStore,
+    ctx: SpaceContext,
+    request: Mutation<CreateNote>,
+) -> Result<Committed<NoteRevision>, PortError> {
+    create_note_with_slot(store, ctx, request, None).await
+}
+
+/// Only the catalog's ensure path may supply a slot here. Validate the
+/// deterministic ID, target, class and parent again at the serialized write.
+pub(crate) async fn create_note_with_slot(
     store: &CanonicalStore,
     mut ctx: SpaceContext,
     request: Mutation<CreateNote>,
+    slot: Option<ResolvedMemoryTarget>,
 ) -> Result<Committed<NoteRevision>, PortError> {
     let budget = ctx.budget.clone();
     let deadline = super::common::CommandDeadline::start(&budget, "create_note");
     let active_op_guard = store.enter_write_op(&ctx.scope().space_id)?;
     super::common::validate_confirmable_mutation_identity(&ctx, &request.identity)?;
-    crate::domain::common::require_empty_preconditions(&request.preconditions)?;
+    validate_create_preconditions(&request.preconditions, request.input.class)?;
     if let Some(step) = ctx.confirmed_chat_step()
         && (request.input.class != DocClass::UserDoc
             || step
@@ -725,13 +738,24 @@ pub(crate) async fn create_note_impl(
         .await?;
     space_rec.scope.check(ctx.scope())?;
 
-    let idemp = create_note_identity(
-        &ctx,
-        &request.identity,
-        &request.input,
-        &space_rec.root_folder_id,
-        info.prepared_blob.digest,
-    );
+    let idemp = match &slot {
+        Some(target) => {
+            let fingerprint = crate::codec::encode_msgpack(&slot_binding(target))?;
+            derive_command_identity_spec(&ctx, &request.identity, "ensure_memory", &fingerprint)
+                .with_policy(
+                    ctx.auth(),
+                    crate::writer::replay::ReplayPolicy::Memory(target.clone()),
+                )
+        }
+        None => create_note_identity(
+            &ctx,
+            &request.identity,
+            &request.input,
+            request.preconditions.ability_scope.as_ref(),
+            &space_rec.root_folder_id,
+            info.prepared_blob.digest,
+        ),
+    };
     ctx.budget.remaining = deadline.remaining(&budget)?;
     if let Some(replayed) = deadline
         .prepare(&budget, || {
@@ -756,6 +780,7 @@ pub(crate) async fn create_note_impl(
                 &ctx,
                 request.input.parent.clone(),
                 request.input.class,
+                slot.as_ref().map(slot_binding),
             )
         })
         .await??;
@@ -775,6 +800,7 @@ pub(crate) async fn create_note_impl(
         Some(idemp.clone()),
         ctx.auth().clone(),
         request.input,
+        slot,
         slug_fold,
         info,
         ticket,
@@ -803,12 +829,13 @@ struct CreateNoteIntentFields {
     class: DocClass,
     folder_page: bool,
     target: CreateTarget,
+    slot: Option<ResolvedMemoryTarget>,
     placement_response: bool,
 }
 
 pub(crate) fn validate_import_note(note: &CreateNote) -> Result<String, PortError> {
-    // An untrusted ZIP cannot publish abilities or assign a folder cover.
-    if note.class == DocClass::Skill || note.folder_page {
+    // An untrusted ZIP cannot publish service data or assign a folder cover.
+    if !matches!(note.class, DocClass::UserDoc | DocClass::EncryptedNote) || note.folder_page {
         return Err(DomainError::validation(ValidationReason::UnsupportedArchiveEntry).into());
     }
     super::folder_cover::validate_create(note)
@@ -834,6 +861,7 @@ pub(crate) fn preflight_import_note(
         note.note.clone(),
         note.slug.clone(),
         note.class,
+        None,
         false,
         parent,
         is_root_child,
@@ -850,6 +878,7 @@ fn created_note_metadata(
     note_id: NoteId,
     slug: String,
     class: DocClass,
+    memory_slot: Option<MemorySlotBinding>,
     folder_page: bool,
     parent: &notarium_core::ids::FolderId,
     is_root_child: bool,
@@ -867,6 +896,7 @@ fn created_note_metadata(
         )
     };
     NoteRevisionMetadata {
+        memory_slot,
         folder_page,
         note_id,
         parent_folder_id: parent.clone(),
@@ -894,6 +924,7 @@ pub(crate) fn build_create_note_intent(
     idemp: Option<crate::writer::CommandIdentitySpec>,
     auth: notarium_core::auth::EngineAuthContext,
     input: CreateNote,
+    slot: Option<ResolvedMemoryTarget>,
     slug_fold: String,
     info: PreparedCarrierInfo,
     ticket: crate::blobs::StagedBlobTicket,
@@ -909,6 +940,7 @@ pub(crate) fn build_create_note_intent(
             class: input.class,
             folder_page: input.folder_page,
             target: CreateTarget::Existing(input.parent),
+            slot,
             placement_response: false,
         },
         slug_fold,
@@ -931,6 +963,7 @@ fn build_create_note_core_intent(
     let scope_cl = scope.clone();
     let staged_bytes = ticket.compressed_size;
     let source_note = input.note.clone();
+    let expected_scope = idemp.as_ref().and_then(|id| id.ability_scope()).cloned();
     let confirmed = idemp
         .as_ref()
         .and_then(|id| id.confirmed_chat_step())
@@ -966,27 +999,50 @@ fn build_create_note_core_intent(
                     true,
                 )
                 .await?;
-                let (facts, anc) = build_resource_facts_tx(
+                let binding = if let Some(target) = &input.slot {
+                    let (parent, head) = authorized_slot(tx, &auth, &live_space, target).await?;
+                    if !planned.missing.is_empty()
+                        || parent != planned.nearest_folder
+                        || input.note != target.note.note_id
+                        || input.class != DocClass::AgentMemory
+                    {
+                        return Err(DomainError::validation(ValidationReason::ScopeMismatch).into());
+                    }
+                    if let Some(head) = head {
+                        return Err(DomainError::RevisionConflict {
+                            current: head.head_rev_id,
+                            lineage: None,
+                        }
+                        .into());
+                    }
+                    Some(slot_binding(target))
+                } else {
+                    None
+                };
+                let (facts, anc) = placement_facts_tx(
                     tx,
-                    &live_space.space,
+                    &live_space,
                     &planned.nearest_folder,
+                    planned.missing.first().map(|(_, key)| key.as_str()),
                     input.class,
+                    binding.as_ref(),
                     None,
-                    true,
                 )
                 .await?;
                 auth.authorize_direct_write(&facts, &facts)?;
+                if planned.missing.is_empty() {
+                    check_ability_scope(&facts, &anc, expected_scope.as_ref())?;
+                }
                 if input.folder_page {
                     let class = super::folders::folder_mutation_class(&auth, &scope_cl.space_id)?;
-                    let (folder_facts, _) = build_resource_facts_tx(
+                    let folder_facts = load_folder_ancestry_tx(
                         tx,
-                        &live_space.space,
+                        &scope_cl.space_id,
                         &planned.nearest_folder,
-                        class,
-                        None,
                         true,
                     )
-                    .await?;
+                    .await?
+                    .for_folder(&live_space.space, class);
                     auth.authorize_direct_write(&folder_facts, &folder_facts)?;
                 }
 
@@ -1027,14 +1083,8 @@ fn build_create_note_core_intent(
                     .into());
                 }
                 if planned.missing.is_empty() {
-                    enforce_abilities_folder_note_cap_tx(
-                        tx,
-                        &live_space,
-                        &planned.nearest_folder,
-                        input.class,
-                        None,
-                    )
-                    .await?;
+                    enforce_abilities_folder_note_cap_tx(tx, &live_space, &anc, input.class, None)
+                        .await?;
                 }
 
                 let total_seqs = planned.missing.len() as u64 + 1 + u64::from(input.folder_page);
@@ -1052,6 +1102,16 @@ fn build_create_note_core_intent(
                     )
                     .await?;
                 let created_folders = !folder_events.is_empty();
+                if created_folders {
+                    check_created_ability_directory_tx(
+                        tx,
+                        &live_space,
+                        &parent_id,
+                        input.class,
+                        expected_scope.as_ref(),
+                    )
+                    .await?;
+                }
                 let seq = item_ctx.alloc_next_seq()?;
                 let rev_id = new_revision_id()?;
                 let (sec, nsec) = encode_timestamp_parts(now_ts);
@@ -1076,80 +1136,58 @@ fn build_create_note_core_intent(
                 .await?;
 
                 let class_str = doc_class_to_db(input.class);
-                match tx {
-                    BackendConn::Sqlite(conn) => {
-                        sqlx::query(
-                            "INSERT INTO note_heads (
-                                space_id, note_id, parent_folder_id, slug, slug_fold,
-                                title, title_fold, doc_class, head_rev_id,
-                                content_blake3, byte_size, lifecycle_state, visibility_mask,
-                                settlement_successor_id, created_seq, updated_seq,
-                                created_at_sec, created_at_nsec, updated_at_sec, updated_at_nsec, last_actor_id
-                             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', 0, NULL, ?, ?, ?, ?, ?, ?, ?)",
-                        )
-                        .bind(scope_cl.space_id.as_str())
-                        .bind(input.note.as_str())
-                        .bind(parent_id.as_str())
-                        .bind(&input.slug)
-                        .bind(&slug_fold)
-                        .bind(&info.title)
-                        .bind(&info.title_fold)
-                        .bind(class_str)
-                        .bind(rev_id.as_str())
-                        .bind(digest.as_bytes().as_slice())
-                        .bind(info.byte_size as i64)
-                        .bind(seq_i64)
-                        .bind(vis_i64)
-                        .bind(sec)
-                        .bind(nsec)
-                        .bind(sec)
-                        .bind(nsec)
-                        .bind(auth.principal().as_str())
-                        .execute(&mut **conn)
-                        .await
-                        .map_err(|err| {
-                            internal_not_committed("sqlite_create_note_head", err.to_string())
-                        })?;
+                let (slot_kind, slot_owner, slot_category) = match &binding {
+                    Some(slot) => {
+                        let (kind, owner) = match &slot.target {
+                            MemoryTarget::User { owner } => ("user", owner.as_str()),
+                            MemoryTarget::Project { folder } => {
+                                ("project", folder.folder_id.as_str())
+                            }
+                        };
+                        (Some(kind), Some(owner), Some(slot.category.as_str()))
                     }
-                    BackendConn::Postgres(conn) => {
-                        sqlx::query(
-                            "INSERT INTO note_heads (
-                                space_id, note_id, parent_folder_id, slug, slug_fold,
-                                title, title_fold, doc_class, head_rev_id,
-                                content_blake3, byte_size, lifecycle_state, visibility_mask,
-                                settlement_successor_id, created_seq, updated_seq,
-                                created_at_sec, created_at_nsec, updated_at_sec, updated_at_nsec, last_actor_id
-                             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'active', 0, NULL, $12, $13, $14, $15, $14, $15, $16)",
-                        )
-                        .bind(scope_cl.space_id.as_str())
-                        .bind(input.note.as_str())
-                        .bind(parent_id.as_str())
-                        .bind(&input.slug)
-                        .bind(&slug_fold)
-                        .bind(&info.title)
-                        .bind(&info.title_fold)
-                        .bind(class_str)
-                        .bind(rev_id.as_str())
-                        .bind(digest.as_bytes().as_slice())
-                        .bind(info.byte_size as i64)
-                        .bind(seq_i64)
-                        .bind(vis_i64)
-                        .bind(sec)
-                        .bind(nsec)
-                        .bind(auth.principal().as_str())
-                        .execute(&mut **conn)
-                        .await
-                        .map_err(|err| {
-                            internal_not_committed("pg_create_note_head", err.to_string())
-                        })?;
-                    }
-                }
+                    None => (None, None, None),
+                };
+                on_backend!(tx, |conn| sqlx::query(
+                    "INSERT INTO note_heads (
+                        space_id, note_id, parent_folder_id, slug, slug_fold,
+                        title, title_fold, doc_class, head_rev_id,
+                        content_blake3, byte_size, lifecycle_state, visibility_mask,
+                        settlement_successor_id, created_seq, updated_seq,
+                        created_at_sec, created_at_nsec, updated_at_sec, updated_at_nsec, last_actor_id,
+                        memory_slot_kind, memory_slot_owner, memory_slot_category
+                     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'active', 0, NULL, $12, $13, $14, $15, $14, $15, $16, $17, $18, $19)",
+                )
+                .bind(scope_cl.space_id.as_str())
+                .bind(input.note.as_str())
+                .bind(parent_id.as_str())
+                .bind(&input.slug)
+                .bind(&slug_fold)
+                .bind(&info.title)
+                .bind(&info.title_fold)
+                .bind(class_str)
+                .bind(rev_id.as_str())
+                .bind(digest.as_bytes().as_slice())
+                .bind(info.byte_size as i64)
+                .bind(seq_i64)
+                .bind(vis_i64)
+                .bind(sec)
+                .bind(nsec)
+                .bind(auth.principal().as_str())
+                .bind(slot_kind)
+                .bind(slot_owner)
+                .bind(slot_category)
+                .execute(&mut **conn)
+                .await
+                .map(|_| ()))
+                .map_err(|err| crate::codec::sql_not_committed("create_note_head", err))?;
 
                 let current_schema = load_current_space_schema_tx(tx, &scope_cl.space_id).await?;
                 let metadata = created_note_metadata(
                     input.note.clone(),
                     input.slug,
                     input.class,
+                    binding,
                     input.folder_page,
                     &parent_id,
                     !created_folders && anc.is_root_child,
@@ -1292,6 +1330,27 @@ fn build_create_note_core_intent(
     }
 }
 
+// New folders inherit the project's boundary and the locks of their nearest
+// ancestor. Only a new root .abilities starts a Space service subtree.
+async fn placement_facts_tx(
+    tx: &mut BackendConn<'_>,
+    space: &crate::SpaceRecord,
+    nearest: &notarium_core::ids::FolderId,
+    first_missing: Option<&str>,
+    class: DocClass,
+    memory_slot: Option<&MemorySlotBinding>,
+    note: Option<NoteId>,
+) -> Result<(ResourceFacts, super::common::FolderAncestryFacts), PortError> {
+    let mut ancestry = load_folder_ancestry_tx(tx, &space.space.id, nearest, true).await?;
+    if let Some(key) = first_missing {
+        ancestry.space_service |=
+            ancestry.is_root_child && key == notarium_syntax::ability::ABILITIES_FOLDER_SLUG;
+        ancestry.is_root_child = false;
+        ancestry.cover_note = None;
+    }
+    Ok(ancestry.for_resource(&space.space, class, memory_slot, note))
+}
+
 async fn authorize_create_at_placement(
     store: &CanonicalStore,
     ctx: &SpaceContext,
@@ -1307,15 +1366,24 @@ async fn authorize_create_at_placement(
                 let space = load_space_record(tx, &scope.space_id).await?;
                 space.scope.check(&scope)?;
                 auth.authorize_space_write(&space.space)?;
-                let nearest = super::folder_paths::resolve_destination_preflight_tx(
+                let (nearest, first_missing) =
+                    super::folder_paths::resolve_destination_preflight_tx(
+                        tx,
+                        &space,
+                        &auth,
+                        &destination,
+                    )
+                    .await?;
+                let (facts, _) = placement_facts_tx(
                     tx,
                     &space,
-                    &auth,
-                    &destination,
+                    &nearest,
+                    first_missing.as_deref(),
+                    class,
+                    None,
+                    None,
                 )
                 .await?;
-                let (facts, _) =
-                    build_resource_facts_tx(tx, &space.space, &nearest, class, None, true).await?;
                 auth.authorize_direct_write(&facts, &facts)?;
                 Ok(space)
             })
@@ -1332,7 +1400,7 @@ pub(crate) async fn create_note_at_impl(
     let deadline = super::common::CommandDeadline::start(&budget, "create_note");
     let active_op_guard = store.enter_write_op(&ctx.scope().space_id)?;
     super::common::validate_confirmable_mutation_identity(&ctx, &request.identity)?;
-    crate::domain::common::require_empty_preconditions(&request.preconditions)?;
+    validate_create_preconditions(&request.preconditions, request.input.class)?;
     if let Some(step) = ctx.confirmed_chat_step()
         && (request.input.class != DocClass::UserDoc
             || step
@@ -1373,6 +1441,7 @@ pub(crate) async fn create_note_at_impl(
         &ctx,
         &request.identity,
         &request.input,
+        request.preconditions.ability_scope.as_ref(),
         &resolved,
         &space_rec.root_folder_id,
         info.prepared_blob.digest,
@@ -1421,6 +1490,7 @@ pub(crate) async fn create_note_at_impl(
             class: request.input.class,
             folder_page: request.input.folder_page,
             target: CreateTarget::Resolved(resolved),
+            slot: None,
             placement_response: true,
         },
         slug_fold,
@@ -1544,16 +1614,23 @@ pub(crate) async fn edit_note_impl(
                             if head.lifecycle != Lifecycle::Active {
                                 return Err(DomainError::ResourceNotFound.into());
                             }
-                            let (facts, _) = build_resource_facts_tx(
+                            let (facts, anc) = build_resource_facts_tx(
                                 tx,
                                 &srec.space,
                                 &head.parent_folder_id,
                                 head.doc_class,
+                                head.memory_slot.as_ref(),
                                 Some(head.note_id.clone()),
                                 true,
                             )
                             .await?;
                             auth_p1.authorize_direct_write(&facts, &facts)?;
+                            check_confirmed_source(
+                                idemp_p1.confirmed_chat_step().map(AsRef::as_ref),
+                                &head,
+                                &facts,
+                            )?;
+                            check_ability_scope(&facts, &anc, prec_p1.ability_scope.as_ref())?;
                             if let Some(expected_rev) = &prec_p1.revision
                                 && *expected_rev != head.head_rev_id
                             {
@@ -1899,6 +1976,32 @@ impl CarrierRoomCommit {
     }
 }
 
+// The project of a note may change without advancing its own revision.
+fn check_confirmed_source(
+    confirmed: Option<&ConfirmedChatStep>,
+    head: &NoteHeadRow,
+    facts: &ResourceFacts,
+) -> Result<(), PortError> {
+    let Some(step) = confirmed else {
+        return Ok(());
+    };
+    if step.witness().effect_kind() == ConfirmedEffectKind::AppendMemory {
+        // The memory writer checks the exact slot and its owning project.
+        return Ok(());
+    }
+    let project = step
+        .source_project()
+        .ok_or_else(|| DomainError::validation(ValidationReason::InvalidAuthority))?;
+    if &facts.project != project {
+        return Err(DomainError::RevisionConflict {
+            current: head.head_rev_id.clone(),
+            lineage: None,
+        }
+        .into());
+    }
+    Ok(())
+}
+
 pub(crate) enum CarrierReplacement {
     Edit,
     Rename(String, String),
@@ -1923,6 +2026,10 @@ pub(crate) fn build_carrier_replacement_intent(
     reservation_opt: Option<CarrierRoomWrite>,
 ) -> PreparedWriteIntent {
     let scope_cl = scope.clone();
+    let confirmed = idemp
+        .as_ref()
+        .and_then(|id| id.confirmed_chat_step())
+        .cloned();
     let staged_bytes = ticket.compressed_size;
     let room_store = store.clone();
 
@@ -1953,11 +2060,14 @@ pub(crate) fn build_carrier_replacement_intent(
                     &item_ctx.space,
                     &head.parent_folder_id,
                     head.doc_class,
+                    head.memory_slot.as_ref(),
                     Some(head.note_id.clone()),
                     true,
                 )
                 .await?;
                 auth.authorize_direct_write(&facts, &facts)?;
+                check_confirmed_source(confirmed.as_deref(), &head, &facts)?;
+                check_ability_scope(&facts, &anc, preconditions.ability_scope.as_ref())?;
 
                 let room = prepare_carrier_room_tx(
                     tx,
@@ -2158,6 +2268,7 @@ pub(crate) fn build_carrier_replacement_intent(
                         .await?;
                 let meta = RevisionMetadataEnvelope::v1(RevisionMetadataPayload::Note(
                     NoteRevisionMetadata {
+                        memory_slot: head.memory_slot.clone(),
                         folder_page: anc.cover_note.as_ref() == Some(&note_id),
                         note_id: note_id.clone(),
                         parent_folder_id: head.parent_folder_id,
@@ -2380,6 +2491,10 @@ fn build_trash_or_restore_intent(
     input: DeleteNote,
 ) -> PreparedWriteIntent {
     let scope_cl = scope.clone();
+    let confirmed = idemp
+        .as_ref()
+        .and_then(|id| id.confirmed_chat_step())
+        .cloned();
     let room_fences = std::sync::Arc::clone(&store.inner.room_fences);
     let note_id = input.note.clone();
 
@@ -2404,11 +2519,14 @@ fn build_trash_or_restore_intent(
                     &live_space.space,
                     &head.parent_folder_id,
                     head.doc_class,
+                    head.memory_slot.as_ref(),
                     Some(head.note_id.clone()),
                     require_active_folders,
                 )
                 .await?;
                 auth.authorize_direct_write(&facts, &facts)?;
+                check_confirmed_source(confirmed.as_deref(), &head, &facts)?;
+                check_ability_scope(&facts, &anc, preconditions.ability_scope.as_ref())?;
 
                 if let Some(prec_rev) = &preconditions.revision
                     && *prec_rev != head.head_rev_id
@@ -2467,7 +2585,7 @@ fn build_trash_or_restore_intent(
                         enforce_abilities_folder_note_cap_tx(
                             tx,
                             &live_space,
-                            &head.parent_folder_id,
+                            &anc,
                             head.doc_class,
                             Some(&note_id),
                         )
@@ -2609,6 +2727,7 @@ fn build_trash_or_restore_intent(
                 };
                 let meta = RevisionMetadataEnvelope::v1(RevisionMetadataPayload::Note(
                     NoteRevisionMetadata {
+                        memory_slot: head.memory_slot.clone(),
                         folder_page,
                         note_id: note_id.clone(),
                         parent_folder_id: head.parent_folder_id,
@@ -2797,6 +2916,21 @@ async fn check_move_pin(
     Ok(())
 }
 
+fn validate_confirmed_move(
+    ctx: &SpaceContext,
+    note: &NoteId,
+    revision: Option<&RevisionId>,
+) -> Result<(), PortError> {
+    if let Some(step) = ctx.confirmed_chat_step()
+        && !step
+            .move_source()
+            .is_some_and(|source| &source.note == note && Some(&source.revision) == revision)
+    {
+        return Err(DomainError::validation(ValidationReason::InvalidAuthority).into());
+    }
+    Ok(())
+}
+
 pub(crate) async fn move_note_impl(
     store: &CanonicalStore,
     mut ctx: SpaceContext,
@@ -2804,16 +2938,11 @@ pub(crate) async fn move_note_impl(
 ) -> Result<Committed<NoteRevision>, PortError> {
     let deadline = super::common::CommandDeadline::start(&ctx.budget, "move_note");
     super::common::validate_confirmable_mutation_identity(&ctx, &request.identity)?;
-    if let Some(step) = ctx.confirmed_chat_step() {
-        let source = step
-            .destination()
-            .and_then(|destination| destination.move_source.as_ref());
-        if !source.is_some_and(|(note, revision)| {
-            note == &request.input.note && request.preconditions.revision.as_ref() == Some(revision)
-        }) {
-            return Err(DomainError::validation(ValidationReason::InvalidAuthority).into());
-        }
-    }
+    validate_confirmed_move(
+        &ctx,
+        &request.input.note,
+        request.preconditions.revision.as_ref(),
+    )?;
     let new_slug_fold = normalize_slug_key(&request.input.slug)?;
 
     let idemp = move_note_identity(
@@ -2890,16 +3019,11 @@ pub(crate) async fn move_note_to_impl(
 ) -> Result<Committed<NotePlacement>, PortError> {
     let deadline = super::common::CommandDeadline::start(&ctx.budget, "move_note");
     super::common::validate_confirmable_mutation_identity(&ctx, &request.identity)?;
-    if let Some(step) = ctx.confirmed_chat_step() {
-        let source = step
-            .destination()
-            .and_then(|destination| destination.move_source.as_ref());
-        if !source.is_some_and(|(note, revision)| {
-            note == &request.input.note && request.preconditions.revision.as_ref() == Some(revision)
-        }) {
-            return Err(DomainError::validation(ValidationReason::InvalidAuthority).into());
-        }
-    }
+    validate_confirmed_move(
+        &ctx,
+        &request.input.note,
+        request.preconditions.revision.as_ref(),
+    )?;
     let new_slug_fold = normalize_slug_key(&request.input.slug)?;
 
     let space_rec = deadline
@@ -3120,16 +3244,14 @@ fn build_move_note_intent(
     pin: Result<MovePin, PortError>,
 ) -> PreparedWriteIntent {
     let scope_cl = scope.clone();
-    let confirmed = if matches!(
+    let is_move = matches!(
         &change,
         MetadataChange::Move(_) | MetadataChange::MoveAt(..)
-    ) {
-        idemp
-            .as_ref()
-            .and_then(|id| id.confirmed_chat_step().cloned())
-    } else {
-        None
-    };
+    );
+    let confirmed = idemp
+        .as_ref()
+        .and_then(|id| id.confirmed_chat_step())
+        .cloned();
     let placement_response = matches!(&change, MetadataChange::MoveAt(..));
     let note_id = match &change {
         MetadataChange::Move(mv) => &mv.note,
@@ -3188,7 +3310,12 @@ fn build_move_note_intent(
                     &live_space,
                     &auth,
                     &head,
-                    &planned.nearest_folder,
+                    (
+                        &planned.nearest_folder,
+                        planned.missing.first().map(|(_, key)| key.as_str()),
+                    ),
+                    confirmed.as_deref(),
+                    preconditions.ability_scope.as_ref(),
                 )
                 .await?;
 
@@ -3201,7 +3328,10 @@ fn build_move_note_intent(
                     }
                     .into());
                 }
-                if existing_dest && let Some(step) = &confirmed {
+                if existing_dest
+                    && is_move
+                    && let Some(step) = &confirmed
+                {
                     super::folder_paths::check_confirmed_note_destination_tx(
                         tx,
                         &live_space,
@@ -3288,7 +3418,7 @@ fn build_move_note_intent(
                     enforce_abilities_folder_note_cap_tx(
                         tx,
                         &live_space,
-                        &planned.nearest_folder,
+                        &after_anc,
                         head.doc_class,
                         Some(&note_id),
                     )
@@ -3342,6 +3472,16 @@ fn build_move_note_intent(
                     )
                     .await?;
                 let created_folders = !folder_events.is_empty();
+                if created_folders {
+                    check_created_ability_directory_tx(
+                        tx,
+                        &live_space,
+                        &dest_parent,
+                        head.doc_class,
+                        preconditions.ability_scope.as_ref(),
+                    )
+                    .await?;
+                }
 
                 let seq = item_ctx.alloc_next_seq()?;
                 let new_rev = new_revision_id()?;
@@ -3474,6 +3614,7 @@ fn build_move_note_intent(
                 }
                 let meta = RevisionMetadataEnvelope::v1(RevisionMetadataPayload::Note(
                     NoteRevisionMetadata {
+                        memory_slot: head.memory_slot.clone(),
                         folder_page,
                         note_id: note_id.clone(),
                         parent_folder_id: dest_parent.clone(),
@@ -4138,8 +4279,8 @@ fn validate_batch_item(ctx: &SpaceContext, item: &Mutation<BatchItem>) -> Result
     } else {
         validate_mutation_identity(ctx, &item.identity)?;
     }
-    if matches!(item.input, BatchItem::Create(_)) {
-        super::common::require_empty_preconditions(&item.preconditions)?;
+    if let BatchItem::Create(cr) = &item.input {
+        validate_create_preconditions(&item.preconditions, cr.class)?;
     }
     Ok(())
 }
@@ -4263,6 +4404,7 @@ async fn prepare_batch_intents(
                         &space,
                         &head.parent_folder_id,
                         head.doc_class,
+                        head.memory_slot.as_ref(),
                         Some(head.note_id.clone()),
                         true,
                     )
@@ -4334,6 +4476,7 @@ async fn prepare_batch_intents(
                 ctx,
                 &item_mut.identity,
                 cr,
+                item_mut.preconditions.ability_scope.as_ref(),
                 &space_rec.root_folder_id,
                 notarium_syntax::content_digest(&cr.carrier),
             )),
@@ -4377,9 +4520,15 @@ async fn prepare_batch_intents(
                     let admitted = match placements.entry(placement) {
                         std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
                         std::collections::btree_map::Entry::Vacant(entry) => entry.insert(
-                            authorize_create_placement(store, ctx, cr.parent.clone(), cr.class)
-                                .await
-                                .map(|_| ()),
+                            authorize_create_placement(
+                                store,
+                                ctx,
+                                cr.parent.clone(),
+                                cr.class,
+                                None,
+                            )
+                            .await
+                            .map(|_| ()),
                         ),
                     };
                     admitted.clone()?;
@@ -4513,19 +4662,7 @@ async fn prepare_batch_intents(
                 )));
             }
             BatchItem::Move(mv) => {
-                if let Some(step) = ctx.confirmed_chat_step() {
-                    let source = step
-                        .destination()
-                        .and_then(|destination| destination.move_source.as_ref());
-                    if !source.is_some_and(|(note, revision)| {
-                        note == &mv.note
-                            && item_mut.preconditions.revision.as_ref() == Some(revision)
-                    }) {
-                        return Err(
-                            DomainError::validation(ValidationReason::InvalidAuthority).into()
-                        );
-                    }
-                }
+                validate_confirmed_move(ctx, &mv.note, item_mut.preconditions.revision.as_ref())?;
                 match normalize_slug_key(&mv.slug) {
                     Ok(sf) => {
                         let pin = deadline
@@ -4599,6 +4736,7 @@ async fn prepare_batch_intents(
                     idemp,
                     ctx.auth().clone(),
                     cr,
+                    None,
                     slug_fold,
                     info,
                     ticket,
@@ -4649,6 +4787,10 @@ fn build_batch_edit_intent(
     prepared: Result<PreparedBatchEdit, PortError>,
 ) -> PreparedWriteIntent {
     let scope_cl = scope.clone();
+    let confirmed = idemp
+        .as_ref()
+        .and_then(|id| id.confirmed_chat_step())
+        .cloned();
     let room_fences = std::sync::Arc::clone(&store.inner.room_fences);
     let staged_bytes = prepared
         .as_ref()
@@ -4676,11 +4818,14 @@ fn build_batch_edit_intent(
                     &live_space.space,
                     &head.parent_folder_id,
                     head.doc_class,
+                    head.memory_slot.as_ref(),
                     Some(head.note_id.clone()),
                     true,
                 )
                 .await?;
                 auth.authorize_direct_write(&facts, &facts)?;
+                check_confirmed_source(confirmed.as_deref(), &head, &facts)?;
+                check_ability_scope(&facts, &anc, preconditions.ability_scope.as_ref())?;
 
                 if let Some(prec_rev) = &preconditions.revision
                     && *prec_rev != head.head_rev_id
@@ -4844,6 +4989,7 @@ fn build_batch_edit_intent(
                         .await?;
                 let meta = RevisionMetadataEnvelope::v1(RevisionMetadataPayload::Note(
                     NoteRevisionMetadata {
+                        memory_slot: head.memory_slot.clone(),
                         folder_page: anc.cover_note.as_ref() == Some(&note_id),
                         note_id: note_id.clone(),
                         parent_folder_id: head.parent_folder_id,
@@ -4989,8 +5135,8 @@ fn link_identity(
         hash.update(part.as_bytes());
         hash.update(&[0]);
     }
-    hash_preconditions(&mut hash, &item.preconditions);
     derive_command_identity_spec(ctx, &item.identity, "link", hash.finalize().as_bytes())
+        .with_preconditions(&item.preconditions)
         .with_confirmed_chat_step(ctx, "link")
         .for_link(ctx.auth(), &item.input.source, &item.input.target)
 }
@@ -5030,6 +5176,7 @@ pub(crate) async fn link_impl(
     Ok(stored.into_committed(replayed))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn authorize_link_target_tx(
     tx: &mut BackendConn<'_>,
     space: &crate::SpaceRecord,
@@ -5038,7 +5185,14 @@ async fn authorize_link_target_tx(
     source_project: Option<&notarium_core::ids::FolderId>,
     target: &LinkTarget,
     has_target_title: bool,
+    confirmed: Option<&ConfirmedChatStep>,
 ) -> Result<(), PortError> {
+    let check_project = |target: &ResourceFacts| {
+        if confirmed.is_some_and(|step| step.link_target_project() != Some(&target.project)) {
+            return Err(DomainError::ResourceNotFound);
+        }
+        Ok(())
+    };
     match target {
         LinkTarget::Note(target_nid) => {
             if is_note_purge_fenced_tx(tx, &space.scope.space_id, target_nid.as_str()).await? {
@@ -5053,10 +5207,12 @@ async fn authorize_link_target_tx(
                 &space.space,
                 &target_head.parent_folder_id,
                 target_head.doc_class,
+                target_head.memory_slot.as_ref(),
                 Some(target_head.note_id.clone()),
                 true,
             )
             .await?;
+            check_project(&tfacts)?;
             let target_taint = auth.check_read(&tfacts)?;
             if has_target_title {
                 if target_head.doc_class != source_class {
@@ -5074,17 +5230,15 @@ async fn authorize_link_target_tx(
         }
         LinkTarget::Folder(target_fid) => {
             let fanc = load_folder_ancestry_tx(tx, &space.scope.space_id, target_fid, true).await?;
-            let tfacts = notarium_core::auth::ResourceFacts {
-                space: space.space.clone(),
-                class: source_class,
-                project: fanc.project,
-                ancestor_folders: fanc.ancestors,
-                folder_write_locked: fanc.write_locked,
-                note: None,
-            };
+            let tfacts = fanc.for_folder(&space.space, source_class);
+            check_project(&tfacts)?;
             auth.check_read(&tfacts)?.commit(auth);
         }
-        LinkTarget::AuthoredName(_) => {}
+        LinkTarget::AuthoredName(_) => {
+            if confirmed.is_some_and(|step| step.link_target_project().is_some()) {
+                return Err(DomainError::validation(ValidationReason::InvalidAuthority).into());
+            }
+        }
     }
 
     Ok(())
@@ -5522,6 +5676,10 @@ fn build_link_item_intent(
     ticket: crate::blobs::StagedBlobTicket,
 ) -> PreparedWriteIntent {
     let scope_cl = scope.clone();
+    let confirmed = idemp
+        .as_ref()
+        .and_then(|id| id.confirmed_chat_step())
+        .cloned();
     let room_fences = std::sync::Arc::clone(&store.inner.room_fences);
     let staged_bytes = ticket.compressed_size;
     let source_id = link.source.clone();
@@ -5546,11 +5704,14 @@ fn build_link_item_intent(
                     &live_space.space,
                     &head.parent_folder_id,
                     head.doc_class,
+                    head.memory_slot.as_ref(),
                     Some(head.note_id.clone()),
                     true,
                 )
                 .await?;
                 auth.authorize_direct_write(&facts, &facts)?;
+                check_confirmed_source(confirmed.as_deref(), &head, &facts)?;
+                check_ability_scope(&facts, &anc, preconditions.ability_scope.as_ref())?;
 
                 authorize_link_target_tx(
                     tx,
@@ -5560,6 +5721,7 @@ fn build_link_item_intent(
                     facts.project.as_ref(),
                     &link.target,
                     link.target_title.is_some(),
+                    confirmed.as_deref(),
                 )
                 .await?;
                 if head.doc_class == DocClass::EncryptedNote {
@@ -5717,6 +5879,7 @@ fn build_link_item_intent(
                         .await?;
                 let meta = RevisionMetadataEnvelope::v1(RevisionMetadataPayload::Note(
                     NoteRevisionMetadata {
+                        memory_slot: head.memory_slot.clone(),
                         folder_page: anc.cover_note.as_ref() == Some(&source_id),
                         note_id: source_id.clone(),
                         parent_folder_id: head.parent_folder_id,
@@ -6444,11 +6607,13 @@ fn build_observation_intent(
                     &live_space.space,
                     &head.parent_folder_id,
                     head.doc_class,
+                    head.memory_slot.as_ref(),
                     Some(head.note_id.clone()),
                     true,
                 )
                 .await?;
                 auth.authorize_direct_write(&facts, &facts)?;
+                check_ability_scope(&facts, &anc, preconditions.ability_scope.as_ref())?;
 
                 let room = prepare_carrier_room_tx(
                     tx,
@@ -6676,6 +6841,7 @@ fn build_observation_intent(
                         .await?;
                 let meta = RevisionMetadataEnvelope::v1(RevisionMetadataPayload::Note(
                     NoteRevisionMetadata {
+                        memory_slot: head.memory_slot.clone(),
                         folder_page: anc.cover_note.as_ref() == Some(&obs_input.note),
                         note_id: obs_input.note.clone(),
                         parent_folder_id: head.parent_folder_id,
@@ -6822,9 +6988,16 @@ async fn authorize_schema_placement_tx(
     PortError,
 > {
     crate::writer::replay::authorize_schema_space(auth, &space.space)?;
-    let (after, anc) =
-        build_resource_facts_tx(tx, &space.space, destination, DocClass::UserDoc, None, true)
-            .await?;
+    let (after, anc) = build_resource_facts_tx(
+        tx,
+        &space.space,
+        destination,
+        DocClass::UserDoc,
+        None,
+        None,
+        true,
+    )
+    .await?;
     let head = load_note_head_row_opt_tx(tx, &space.space.id, note).await?;
     let is_cover = if let Some(head) = &head {
         let (before, source) = build_resource_facts_tx(
@@ -6832,11 +7005,15 @@ async fn authorize_schema_placement_tx(
             &space.space,
             &head.parent_folder_id,
             head.doc_class,
+            head.memory_slot.as_ref(),
             Some(head.note_id.clone()),
             true,
         )
         .await?;
         auth.authorize_direct_write(&before, &after)?;
+        if head.memory_slot.is_some() {
+            return Err(DomainError::validation(ValidationReason::InvalidState).into());
+        }
         source.cover_note.as_ref() == Some(note)
     } else {
         auth.authorize_direct_write(&after, &after)?;
@@ -6853,6 +7030,9 @@ pub(crate) async fn update_space_schema_impl(
     let deadline =
         crate::domain::common::CommandDeadline::start(&ctx.budget, "update_space_schema");
     validate_mutation_identity(&ctx, &request.identity)?;
+    if request.preconditions.ability_scope.is_some() {
+        return Err(DomainError::validation(ValidationReason::InvalidState).into());
+    }
     let slug_fold = normalize_slug_key(&request.input.slug)?;
     let (descriptor_msgpack, descriptor_fp) = encode_schema_descriptor(&request.input.schema)?;
     let info = analyze_and_prepare_carrier_async(
@@ -7356,6 +7536,7 @@ pub(crate) async fn update_space_schema_impl(
                 let run_opt = extract_agent_run_from_auth(&auth);
                 let meta = RevisionMetadataEnvelope::v1(RevisionMetadataPayload::Note(
                     NoteRevisionMetadata {
+                        memory_slot: None,
                         folder_page,
                         note_id: input.schema_note.clone(),
                         parent_folder_id: parent_id,
@@ -7530,6 +7711,197 @@ impl NoteFieldsRead {
     }
 }
 
+/// A folder move or marking a project does not rewrite descendant notes.
+/// An explicit read of the current revision therefore uses the same placement
+/// as an unversioned read. Older revisions require both placements.
+struct AuthorizedRevision {
+    revision: RevisionId,
+    recorded: ResourceFacts,
+    lifecycle: Lifecycle,
+    live_if_historical: Option<(ResourceFacts, Lifecycle)>,
+    digest: ContentDigest,
+    parent: Option<notarium_core::ids::FolderId>,
+    provenance: notarium_core::ports::NoteProvenance,
+    byte_size: u64,
+    slug_fold: String,
+    raw_fields: Option<BTreeMap<String, YamlValue>>,
+    evaluated_fields: EvaluatedFields,
+    diagnostics: Vec<Diagnostic>,
+}
+
+async fn authorized_revision_tx(
+    tx: &mut BackendConn<'_>,
+    space_rec: &crate::SpaceRecord,
+    auth: &EngineAuthContext,
+    request: &GetNote,
+    boundary: &mut PendingTaint,
+) -> Result<AuthorizedRevision, PortError> {
+    let scope = &space_rec.scope;
+    let req_note = &request.note;
+    let required_seq = match &request.causal {
+        CausalBasis::Exact(receipts) => {
+            let mut max_s = SpaceSeq::ZERO;
+            for r in receipts.for_scope(scope)? {
+                match tx {
+                    BackendConn::Postgres(_) => {
+                        // The Space scope and last_seq are already in this snapshot.
+                        crate::runtime::require_command_end_tx(tx, scope, r.seq()).await?;
+                    }
+                    BackendConn::Sqlite(_) => {
+                        validate_snapshot_cutoff_tx(tx, scope, Some(r.seq())).await?;
+                    }
+                }
+                max_s = max_s.max(r.seq());
+            }
+            max_s
+        }
+        CausalBasis::Await(wm) => wm.required(scope)?,
+    };
+    if required_seq > space_rec.last_seq {
+        return Err(DomainError::validation(ValidationReason::InvalidCutoff).into());
+    }
+
+    if is_note_purge_fenced_tx(tx, &scope.space_id, req_note.as_str()).await? {
+        return Err(DomainError::ResourceNotFound.into());
+    }
+
+    let live_head = load_note_head_row_tx(tx, &scope.space_id, req_note).await?;
+    if live_head.lifecycle == Lifecycle::Purged {
+        return Err(DomainError::ResourceNotFound.into());
+    }
+
+    let (live_facts, live_ancestry) = build_resource_facts_tx(
+        tx,
+        &space_rec.space,
+        &live_head.parent_folder_id,
+        live_head.doc_class,
+        live_head.memory_slot.as_ref(),
+        Some(live_head.note_id.clone()),
+        false,
+    )
+    .await?;
+    let live_effective_lc =
+        super::common::combine_lifecycle(live_head.lifecycle, live_ancestry.folder_lifecycle);
+    if live_effective_lc == Lifecycle::Purged {
+        return Err(DomainError::ResourceNotFound.into());
+    }
+    boundary.merge(auth.check_read(&live_facts)?);
+
+    let target_rev_id = request.revision.as_ref().unwrap_or(&live_head.head_rev_id);
+    let historical = target_rev_id != &live_head.head_rev_id;
+    const SQL: &str =
+        "SELECT metadata_msgpack, visibility_seq, actor_id, created_at_sec, created_at_nsec
+           FROM revisions WHERE space_id=$1 AND rev_id=$2 AND entity_type='note' AND entity_key=$3";
+    let revision: Option<(Vec<u8>, i64, String, i64, i32)> =
+        on_backend!(tx, |conn| sqlx::query_as(SQL)
+            .bind(scope.space_id.as_str())
+            .bind(target_rev_id.as_str())
+            .bind(req_note.as_str())
+            .fetch_optional(&mut **conn)
+            .await)
+        .map_err(|err| crate::runtime::pg_read_error("get_note_revision", err))?;
+
+    let Some((raw_meta, visibility_seq, actor, seconds, nanos)) = revision else {
+        return Err(DomainError::ResourceNotFound.into());
+    };
+    let env = RevisionMetadataEnvelope::decode(&raw_meta)?;
+    let RevisionMetadataPayload::Note(nm) = env.payload else {
+        return Err(internal_not_committed(
+            "corrupt_note_rev_payload",
+            "expected Note metadata payload",
+        ));
+    };
+    if nm.lifecycle == Lifecycle::Purged {
+        return Err(DomainError::ResourceNotFound.into());
+    }
+    let digest = nm.content_digest.ok_or_else(|| {
+        internal_not_committed("note_rev_missing_digest", "note revision lacks digest")
+    })?;
+    let (facts, ancestry, lifecycle, live_if_historical) = if historical {
+        let cutoff = crate::codec::i64_to_space_seq(visibility_seq)?;
+        let mut hist_cache = FolderAncestryCache::at_cut(scope, cutoff);
+        let (facts, ancestry) = hist_cache
+            .build_resource_facts_tx(
+                tx,
+                &space_rec.space,
+                &nm.parent_folder_id,
+                nm.doc_class,
+                nm.memory_slot.as_ref(),
+                Some(req_note.clone()),
+                false,
+            )
+            .await?;
+        let lifecycle = super::common::combine_lifecycle(nm.lifecycle, ancestry.folder_lifecycle);
+        if lifecycle == Lifecycle::Purged {
+            return Err(DomainError::ResourceNotFound.into());
+        }
+        boundary.merge(auth.check_read(&facts)?);
+        (
+            facts,
+            ancestry,
+            lifecycle,
+            Some((live_facts, live_effective_lc)),
+        )
+    } else {
+        (live_facts, live_ancestry, live_effective_lc, None)
+    };
+    let mut provenance = ancestry.note_provenance(
+        req_note,
+        &nm.slug,
+        nm.title,
+        notarium_core::ids::PrincipalId::parse(&actor)?,
+        nm.logical_updated_at
+            .unwrap_or(crate::codec::decode_timestamp_parts(seconds, nanos)?),
+    );
+    if !auth.can_access_space_wide(&scope.space_id) {
+        provenance.path = auth.visible_note_path(&facts, &provenance.path)?;
+    }
+    let parent = (nm.parent_folder_id != space_rec.root_folder_id).then_some(nm.parent_folder_id);
+    Ok(AuthorizedRevision {
+        revision: target_rev_id.clone(),
+        recorded: facts,
+        lifecycle,
+        live_if_historical,
+        digest,
+        parent,
+        provenance,
+        byte_size: nm.byte_size,
+        slug_fold: nm.slug_fold,
+        raw_fields: nm.raw_fields,
+        evaluated_fields: nm.evaluated_fields,
+        diagnostics: nm.diagnostics,
+    })
+}
+
+pub(super) async fn get_note_metadata_tx(
+    tx: &mut BackendConn<'_>,
+    space: &crate::SpaceRecord,
+    auth: &EngineAuthContext,
+    request: &GetNote,
+    boundary: &mut PendingTaint,
+) -> Result<NoteMetadataSnapshot, PortError> {
+    let read = authorized_revision_tx(tx, space, auth, request, boundary).await?;
+    let mut metadata = ClassifiedMetadata::from_canonical(
+        NoteRef {
+            space_id: space.scope.space_id.clone(),
+            note_id: request.note.clone(),
+        },
+        read.revision,
+        read.recorded,
+        read.lifecycle,
+        read.digest,
+    )?;
+    if let Some((current, lifecycle)) = read.live_if_historical {
+        metadata.bind_current(current, lifecycle)?;
+    }
+    Ok(NoteMetadataSnapshot {
+        metadata,
+        parent: read.parent,
+        byte_size: read.byte_size,
+        provenance: Some(read.provenance),
+    })
+}
+
 pub(super) async fn get_note_impl(
     store: &CanonicalStore,
     mut ctx: SpaceContext,
@@ -7538,9 +7910,7 @@ pub(super) async fn get_note_impl(
 ) -> Result<(NoteSnapshot, notarium_core::auth::PendingTaint), PortError> {
     let scope = ctx.scope().clone();
     let auth = ctx.auth().clone();
-    let req_note = request.note.clone();
-    let req_rev_opt = request.revision.clone();
-    let causal = request.causal.clone();
+    let note = request.note.clone();
 
     let started = store.is_postgres().then(std::time::Instant::now);
     let record_failure = |phase: &'static str, error: PortError| {
@@ -7568,186 +7938,41 @@ pub(super) async fn get_note_impl(
                 let mut boundary = auth.check_space_boundary(&space_rec.space)?;
 
                 let inner = async {
-                    // Validate causal basis watermarks/receipts against canonical Space history!
-                    let required_seq = match &causal {
-                        CausalBasis::Exact(receipts) => {
-                            let mut max_s = SpaceSeq::ZERO;
-                            for r in receipts.for_scope(&scope)? {
-                                match tx {
-                                    BackendConn::Postgres(_) => {
-                                        // The Space scope and last_seq are already in this snapshot.
-                                        crate::runtime::require_command_end_tx(tx, &scope, r.seq())
-                                            .await?;
-                                    }
-                                    BackendConn::Sqlite(_) => {
-                                        validate_snapshot_cutoff_tx(tx, &scope, Some(r.seq()))
-                                            .await?;
-                                    }
-                                }
-                                max_s = max_s.max(r.seq());
-                            }
-                            max_s
-                        }
-                        CausalBasis::Await(wm) => {
-                            let s = wm.required(&scope)?;
-                            if s > space_rec.last_seq {
-                                return Err(
-                                    DomainError::validation(ValidationReason::InvalidCutoff).into(),
-                                );
-                            }
-                            s
-                        }
-                    };
-                    if required_seq > space_rec.last_seq {
-                        return Err(DomainError::validation(ValidationReason::InvalidCutoff).into());
-                    }
-
-                    if is_note_purge_fenced_tx(tx, &scope.space_id, req_note.as_str()).await? {
-                        return Err(DomainError::ResourceNotFound.into());
-                    }
-
-                    let live_head = load_note_head_row_tx(tx, &scope.space_id, &req_note).await?;
-                    if live_head.lifecycle == Lifecycle::Purged {
-                        return Err(DomainError::ResourceNotFound.into());
-                    }
-
-                    // Always enforce CURRENT LIVE canonical ResourceFacts (including class/folder/lock changes)!
-                    let (live_facts, live_ancestry) = build_resource_facts_tx(
-                        tx,
-                        &space_rec.space,
-                        &live_head.parent_folder_id,
-                        live_head.doc_class,
-                        Some(live_head.note_id.clone()),
-                        false,
-                    )
-                    .await?;
-                    let live_effective_lc = super::common::combine_lifecycle(
-                        live_head.lifecycle,
-                        live_ancestry.folder_lifecycle,
-                    );
-                    if live_effective_lc == Lifecycle::Purged {
-                        return Err(DomainError::ResourceNotFound.into());
-                    }
-                    auth.can_view_resource(&live_facts)?;
-
-                    let historical = req_rev_opt.is_some();
-                    let target_rev_id =
-                        req_rev_opt.unwrap_or_else(|| live_head.head_rev_id.clone());
-                    let revision: Option<(Vec<u8>, i64, String, i64, i32)> = match tx {
-                        BackendConn::Sqlite(conn) => sqlx::query_as(
-                            "SELECT metadata_msgpack, visibility_seq, actor_id, created_at_sec, created_at_nsec FROM revisions
-                             WHERE space_id = ? AND rev_id = ? AND entity_type = 'note' AND entity_key = ?",
-                        )
-                        .bind(scope.space_id.as_str())
-                        .bind(target_rev_id.as_str())
-                        .bind(req_note.as_str())
-                        .fetch_optional(&mut **conn)
-                        .await
-                        .map_err(|err| {
-                            internal_not_committed("sqlite_get_note_rev", err.to_string())
-                        })?,
-                        BackendConn::Postgres(conn) => sqlx::query_as(
-                            "SELECT metadata_msgpack, visibility_seq, actor_id, created_at_sec, created_at_nsec FROM revisions
-                             WHERE space_id = $1 AND rev_id = $2 AND entity_type = 'note' AND entity_key = $3",
-                        )
-                        .bind(scope.space_id.as_str())
-                        .bind(target_rev_id.as_str())
-                        .bind(req_note.as_str())
-                        .fetch_optional(&mut **conn)
-                        .await
-                        .map_err(|err| crate::runtime::pg_read_error("pg_get_note_rev", err))?,
-                    };
-
-                    let Some((raw_meta, visibility_seq, actor, seconds, nanos)) = revision else {
-                        return Err(DomainError::ResourceNotFound.into());
-                    };
-                    let env = RevisionMetadataEnvelope::decode(&raw_meta)?;
-                    let RevisionMetadataPayload::Note(nm) = env.payload else {
-                        return Err(internal_not_committed(
-                            "corrupt_note_rev_payload",
-                            "expected Note metadata payload",
-                        ));
-                    };
-                    if nm.lifecycle == Lifecycle::Purged {
-                        return Err(DomainError::ResourceNotFound.into());
-                    }
-                    let digest = nm.content_digest.ok_or_else(|| {
-                        internal_not_committed(
-                            "note_rev_missing_digest",
-                            "note revision lacks digest",
-                        )
-                    })?;
-                    let (facts, ancestry) = if historical {
-                        let cutoff = crate::codec::i64_to_space_seq(visibility_seq)?;
-                        let mut hist_cache = FolderAncestryCache::at_cut(&scope, cutoff);
-                        let (facts, ancestry) = hist_cache
-                            .build_resource_facts_tx(
-                                tx,
-                                &space_rec.space,
-                                &nm.parent_folder_id,
-                                nm.doc_class,
-                                Some(req_note.clone()),
-                                false,
-                            )
+                    let read =
+                        authorized_revision_tx(tx, &space_rec, &auth, &request, &mut boundary)
                             .await?;
-                        auth.can_view_resource(&facts)?;
-                        (facts, ancestry)
-                    } else {
-                        (live_facts.clone(), live_ancestry)
-                    };
-                    let provenance = ancestry.note_provenance(
-                        &req_note,
-                        &nm.slug,
-                        nm.title,
-                        notarium_core::ids::PrincipalId::parse(&actor)?,
-                        nm.logical_updated_at
-                            .unwrap_or(crate::codec::decode_timestamp_parts(seconds, nanos)?),
-                    );
-                    let parent_opt = (nm.parent_folder_id != space_rec.root_folder_id)
-                        .then_some(nm.parent_folder_id);
-                    let effective_lc = if target_rev_id == live_head.head_rev_id {
-                        live_effective_lc
-                    } else {
-                        let lc = super::common::combine_lifecycle(
-                            nm.lifecycle,
-                            ancestry.folder_lifecycle,
-                        );
-                        if lc == Lifecycle::Purged {
-                            return Err(DomainError::ResourceNotFound.into());
-                        }
-                        lc
-                    };
-                    boundary.merge(auth.check_read(&live_facts)?);
-                    if historical {
-                        boundary.merge(auth.check_read(&facts)?);
-                    }
-
-                    let fields = if live_head.doc_class == DocClass::EncryptedNote {
+                    let historical = read.live_if_historical.is_some();
+                    let current = read
+                        .live_if_historical
+                        .as_ref()
+                        .map_or(&read.recorded, |(facts, _)| facts);
+                    let fields = if current.class == DocClass::EncryptedNote {
                         NoteFieldsRead::Stored(BTreeMap::new())
-                    } else if target_rev_id == live_head.head_rev_id {
+                    } else if historical {
+                        NoteFieldsRead::Stored(read.evaluated_fields)
+                    } else {
                         NoteFieldsRead::Live {
-                            schema: super::common::read_space_schema_tx(tx, &scope.space_id, None).await?,
-                            raw: nm.raw_fields,
+                            schema: super::common::read_space_schema_tx(tx, &scope.space_id, None)
+                                .await?,
+                            raw: read.raw_fields,
                             cached: None,
                         }
-                    } else {
-                        NoteFieldsRead::Stored(nm.evaluated_fields)
                     };
-
                     let fast_local_read = store_in
-                        .try_prepare_local_blob_read_in_tx(tx, &scope.space_id, digest)
+                        .try_prepare_local_blob_read_in_tx(tx, &scope.space_id, read.digest)
                         .await?;
 
                     Ok((
-                        target_rev_id,
-                        facts,
-                        effective_lc,
-                        digest,
-                        parent_opt,
-                        nm.byte_size,
+                        read.revision,
+                        historical,
+                        read.recorded,
+                        read.lifecycle,
+                        read.digest,
+                        read.parent,
+                        read.byte_size,
                         fields,
-                        nm.diagnostics,
-                        provenance,
+                        read.diagnostics,
+                        read.provenance,
                         fast_local_read,
                     ))
                 }
@@ -7761,7 +7986,8 @@ pub(super) async fn get_note_impl(
 
     let (
         rev_id,
-        live_facts,
+        historical,
+        recorded_facts,
         lifecycle,
         digest,
         parent_opt,
@@ -7825,12 +8051,11 @@ pub(super) async fn get_note_impl(
         })?;
 
         ctx.budget.remaining = deadline.remaining(&ctx.budget)?;
-        let (current, live_lifecycle, recheck_taint) =
-            recheck_note_read(store, &ctx, &request.note, false)
-                .await
-                .map_err(|err| record_failure("current_authorization", err))?;
-        if request.revision.is_none()
-            && (current.class != live_facts.class || current.project != live_facts.project)
+        let (current, live_lifecycle, recheck_taint) = recheck_note_read(store, &ctx, &note, false)
+            .await
+            .map_err(|err| record_failure("current_authorization", err))?;
+        if !historical
+            && (current.class != recorded_facts.class || current.project != recorded_facts.project)
         {
             recheck_taint.discard();
             return Err(DomainError::ResourceNotFound.into());
@@ -7839,10 +8064,10 @@ pub(super) async fn get_note_impl(
         let mut document = ClassifiedDocument::from_canonical(
             NoteRef {
                 space_id: ctx.scope().space_id.clone(),
-                note_id: request.note,
+                note_id: note,
             },
             rev_id,
-            live_facts,
+            recorded_facts,
             lifecycle,
             content,
             digest,
@@ -7882,20 +8107,10 @@ pub(super) async fn get_note_metadata_impl(
     store: &CanonicalStore,
     mut ctx: SpaceContext,
     request: GetNote,
-    deadline: &super::common::CommandDeadline,
-) -> Result<
-    (
-        notarium_core::ports::NoteMetadataSnapshot,
-        notarium_core::auth::PendingTaint,
-    ),
-    PortError,
-> {
+    deadline: &CommandDeadline,
+) -> Result<(NoteMetadataSnapshot, PendingTaint), PortError> {
     let scope = ctx.scope().clone();
     let auth = ctx.auth().clone();
-    let req_note = request.note.clone();
-    let req_rev_opt = request.revision.clone();
-    let causal = request.causal.clone();
-
     ctx.budget.remaining = deadline.remaining(&ctx.budget)?;
     let (tx_result, boundary) = store
         .with_read_tx_budget(Some(&ctx.budget), |tx| {
@@ -7907,223 +8122,20 @@ pub(super) async fn get_note_metadata_impl(
                 }
                 let mut boundary = auth.check_space_boundary(&space_rec.space)?;
 
-                let inner = async {
-                    let required_seq = match &causal {
-                        CausalBasis::Exact(receipts) => {
-                            let mut max_s = SpaceSeq::ZERO;
-                            for r in receipts.for_scope(&scope)? {
-                                match tx {
-                                    BackendConn::Postgres(_) => {
-                                        crate::runtime::require_command_end_tx(tx, &scope, r.seq())
-                                            .await?;
-                                    }
-                                    BackendConn::Sqlite(_) => {
-                                        validate_snapshot_cutoff_tx(tx, &scope, Some(r.seq()))
-                                            .await?;
-                                    }
-                                }
-                                max_s = max_s.max(r.seq());
-                            }
-                            max_s
-                        }
-                        CausalBasis::Await(wm) => {
-                            let s = wm.required(&scope)?;
-                            if s > space_rec.last_seq {
-                                return Err(
-                                    DomainError::validation(ValidationReason::InvalidCutoff).into(),
-                                );
-                            }
-                            s
-                        }
-                    };
-                    if required_seq > space_rec.last_seq {
-                        return Err(DomainError::validation(ValidationReason::InvalidCutoff).into());
-                    }
-
-                    if is_note_purge_fenced_tx(tx, &scope.space_id, req_note.as_str()).await? {
-                        return Err(DomainError::ResourceNotFound.into());
-                    }
-
-                    let live_head = load_note_head_row_tx(tx, &scope.space_id, &req_note).await?;
-                    if live_head.lifecycle == Lifecycle::Purged {
-                        return Err(DomainError::ResourceNotFound.into());
-                    }
-
-                    let (live_facts, live_ancestry) = build_resource_facts_tx(
-                        tx,
-                        &space_rec.space,
-                        &live_head.parent_folder_id,
-                        live_head.doc_class,
-                        Some(live_head.note_id.clone()),
-                        false,
-                    )
-                    .await?;
-                    let live_effective_lc = super::common::combine_lifecycle(
-                        live_head.lifecycle,
-                        live_ancestry.folder_lifecycle,
-                    );
-                    if live_effective_lc == Lifecycle::Purged {
-                        return Err(DomainError::ResourceNotFound.into());
-                    }
-                    auth.can_view_resource(&live_facts)?;
-
-                    let historical = req_rev_opt.is_some();
-                    let target_rev_id =
-                        req_rev_opt.unwrap_or_else(|| live_head.head_rev_id.clone());
-                    let revision: Option<(Vec<u8>, i64, String, i64, i32)> = match tx {
-                        BackendConn::Sqlite(conn) => sqlx::query_as(
-                            "SELECT metadata_msgpack, visibility_seq, actor_id, created_at_sec, created_at_nsec FROM revisions
-                             WHERE space_id = ? AND rev_id = ? AND entity_type = 'note' AND entity_key = ?",
-                        )
-                        .bind(scope.space_id.as_str())
-                        .bind(target_rev_id.as_str())
-                        .bind(req_note.as_str())
-                        .fetch_optional(&mut **conn)
-                        .await
-                        .map_err(|err| {
-                            internal_not_committed("sqlite_get_note_meta_rev", err.to_string())
-                        })?,
-                        BackendConn::Postgres(conn) => sqlx::query_as(
-                            "SELECT metadata_msgpack, visibility_seq, actor_id, created_at_sec, created_at_nsec FROM revisions
-                             WHERE space_id = $1 AND rev_id = $2 AND entity_type = 'note' AND entity_key = $3",
-                        )
-                        .bind(scope.space_id.as_str())
-                        .bind(target_rev_id.as_str())
-                        .bind(req_note.as_str())
-                        .fetch_optional(&mut **conn)
-                        .await
-                        .map_err(|err| {
-                            crate::runtime::pg_read_error("pg_get_note_meta_rev", err)
-                        })?,
-                    };
-
-                    let Some((raw_meta, visibility_seq, actor, seconds, nanos)) = revision else {
-                        return Err(DomainError::ResourceNotFound.into());
-                    };
-                    let env = RevisionMetadataEnvelope::decode(&raw_meta)?;
-                    let RevisionMetadataPayload::Note(nm) = env.payload else {
-                        return Err(internal_not_committed(
-                            "corrupt_note_rev_payload",
-                            "expected Note metadata payload",
-                        ));
-                    };
-                    if nm.lifecycle == Lifecycle::Purged {
-                        return Err(DomainError::ResourceNotFound.into());
-                    }
-                    let digest = nm.content_digest.ok_or_else(|| {
-                        internal_not_committed(
-                            "note_rev_missing_digest",
-                            "note revision lacks digest",
-                        )
-                    })?;
-                    let (recorded_facts, ancestry) = if historical {
-                        let cutoff = crate::codec::i64_to_space_seq(visibility_seq)?;
-                        let mut hist_cache = FolderAncestryCache::at_cut(&scope, cutoff);
-                        let (facts, ancestry) = hist_cache
-                            .build_resource_facts_tx(
-                                tx,
-                                &space_rec.space,
-                                &nm.parent_folder_id,
-                                nm.doc_class,
-                                Some(req_note.clone()),
-                                false,
-                            )
-                            .await?;
-                        auth.can_view_resource(&facts)?;
-                        (facts, ancestry)
-                    } else {
-                        (live_facts.clone(), live_ancestry)
-                    };
-                    let provenance = ancestry.note_provenance(
-                        &req_note,
-                        &nm.slug,
-                        nm.title,
-                        notarium_core::ids::PrincipalId::parse(&actor)?,
-                        nm.logical_updated_at
-                            .unwrap_or(crate::codec::decode_timestamp_parts(seconds, nanos)?),
-                    );
-                    let parent_opt = (nm.parent_folder_id != space_rec.root_folder_id)
-                        .then_some(nm.parent_folder_id);
-                    let effective_lc = if target_rev_id == live_head.head_rev_id {
-                        live_effective_lc
-                    } else {
-                        let lc = super::common::combine_lifecycle(
-                            nm.lifecycle,
-                            ancestry.folder_lifecycle,
-                        );
-                        if lc == Lifecycle::Purged {
-                            return Err(DomainError::ResourceNotFound.into());
-                        }
-                        lc
-                    };
-                    boundary.merge(auth.check_read(&live_facts)?);
-                    if historical {
-                        boundary.merge(auth.check_read(&recorded_facts)?);
-                    }
-
-                    Ok((
-                        target_rev_id,
-                        recorded_facts,
-                        live_facts,
-                        effective_lc,
-                        live_effective_lc,
-                        digest,
-                        nm.byte_size,
-                        parent_opt,
-                        provenance,
-                    ))
-                }
-                .await;
-
+                let inner =
+                    get_note_metadata_tx(tx, &space_rec, &auth, &request, &mut boundary).await;
                 Ok((inner, boundary))
             })
         })
         .await?;
-
-    let (
-        rev_id,
-        recorded_facts,
-        live_facts,
-        recorded_lifecycle,
-        live_lifecycle,
-        digest,
-        byte_size,
-        parent_opt,
-        provenance,
-    ) = match tx_result {
-        Ok(found) => found,
-        Err(err) => {
-            if let Err(deadline_err) = deadline.remaining(&ctx.budget) {
-                boundary.discard();
-                return Err(deadline_err);
-            }
-            return boundary.finish_boundary(ctx.auth(), Err(err));
-        }
-    };
-    let read_taint = boundary;
-
-    let mut metadata = ClassifiedMetadata::from_canonical(
-        NoteRef {
-            space_id: ctx.scope().space_id.clone(),
-            note_id: request.note,
-        },
-        rev_id,
-        recorded_facts,
-        recorded_lifecycle,
-        digest,
-    )?;
-    metadata.bind_current(live_facts, live_lifecycle)?;
-
-    deadline.remaining(&ctx.budget)?;
-    Ok((
-        notarium_core::ports::NoteMetadataSnapshot {
-            metadata,
-            parent: parent_opt,
-            byte_size,
-            provenance: Some(provenance),
-        },
-        read_taint,
-    ))
+    if let Err(deadline_err) = deadline.remaining(&ctx.budget) {
+        boundary.discard();
+        return Err(deadline_err);
+    }
+    match tx_result {
+        Ok(snapshot) => Ok((snapshot, boundary)),
+        Err(err) => boundary.finish_boundary(ctx.auth(), Err(err)),
+    }
 }
 
 pub(super) async fn get_note_metadata_batch_impl(
@@ -8269,6 +8281,7 @@ pub(super) async fn get_note_metadata_batch_impl(
                                 &space_rec.space,
                                 &live_head.parent_folder_id,
                                 live_head.doc_class,
+                                live_head.memory_slot.as_ref(),
                                 Some(live_head.note_id.clone()),
                                 false,
                             )
@@ -8295,10 +8308,10 @@ pub(super) async fn get_note_metadata_batch_impl(
                             out.push(None);
                             continue;
                         }
-                        let historical = req.revision.is_some();
                         let target_rev_id = req
                             .revision
                             .unwrap_or_else(|| live_head.head_rev_id.clone());
+                        let historical = target_rev_id != live_head.head_rev_id;
                         let Some(rev_row) = revs.get(&target_rev_id) else {
                             out.push(None);
                             continue;
@@ -8323,7 +8336,7 @@ pub(super) async fn get_note_metadata_batch_impl(
                                 "note revision lacks digest",
                             )
                         })?;
-                        let (recorded_facts, ancestry) = if historical {
+                        let (recorded_facts, effective_lc, live_if_historical) = if historical {
                             let cutoff = crate::codec::i64_to_space_seq(rev_row.visibility_seq)?;
                             let (facts, ancestry) = match historical_cache
                                 .build_resource_facts_at_cut_tx(
@@ -8334,6 +8347,7 @@ pub(super) async fn get_note_metadata_batch_impl(
                                     &live_cache,
                                     &nm.parent_folder_id,
                                     nm.doc_class,
+                                    nm.memory_slot.as_ref(),
                                     Some(req.note.clone()),
                                     false,
                                 )
@@ -8354,17 +8368,6 @@ pub(super) async fn get_note_metadata_batch_impl(
                                 }
                                 Err(err) => return Err(err),
                             };
-                            if auth.can_view_resource(&facts).is_err() {
-                                out.push(None);
-                                continue;
-                            }
-                            (facts, ancestry)
-                        } else {
-                            (live_facts.clone(), live_ancestry)
-                        };
-                        let effective_lc = if target_rev_id == live_head.head_rev_id {
-                            live_effective_lc
-                        } else {
                             let lc = super::common::combine_lifecycle(
                                 nm.lifecycle,
                                 ancestry.folder_lifecycle,
@@ -8373,29 +8376,28 @@ pub(super) async fn get_note_metadata_batch_impl(
                                 out.push(None);
                                 continue;
                             }
-                            lc
+                            (facts, lc, Some((live_facts, live_effective_lc)))
+                        } else {
+                            (live_facts, live_effective_lc, None)
                         };
-                        let Ok(mut item_taint) = auth.check_read(&live_facts) else {
+                        let Ok(mut item_taint) = auth.check_read(&recorded_facts) else {
                             out.push(None);
                             continue;
                         };
-                        if historical {
-                            match auth.check_read(&recorded_facts) {
-                                Ok(hist_taint) => item_taint.merge(hist_taint),
-                                Err(_) => {
-                                    item_taint.discard();
-                                    out.push(None);
-                                    continue;
-                                }
-                            }
+                        if let Some((current, _)) = &live_if_historical {
+                            let Ok(current_taint) = auth.check_read(current) else {
+                                item_taint.discard();
+                                out.push(None);
+                                continue;
+                            };
+                            item_taint.merge(current_taint);
                         }
                         out.push(Some((
                             req.note,
                             target_rev_id,
                             recorded_facts,
-                            live_facts,
                             effective_lc,
-                            live_effective_lc,
+                            live_if_historical,
                             digest,
                             item_taint,
                         )));
@@ -8427,9 +8429,8 @@ pub(super) async fn get_note_metadata_batch_impl(
             note_id,
             rev_id,
             recorded_facts,
-            live_facts,
             recorded_lifecycle,
-            live_lifecycle,
+            live_if_historical,
             digest,
             item_taint,
         )) = entry
@@ -8447,7 +8448,9 @@ pub(super) async fn get_note_metadata_batch_impl(
             recorded_lifecycle,
             digest,
         )?;
-        metadata.bind_current(live_facts, live_lifecycle)?;
+        if let Some((current, lifecycle)) = live_if_historical {
+            metadata.bind_current(current, lifecycle)?;
+        }
         pending_taint.merge(item_taint);
         snapshots.push(Some(metadata));
     }
@@ -8562,95 +8565,14 @@ pub(super) async fn note_claims_authored_link_impl(
                 let mut boundary = auth.check_space_boundary(&space_rec.space)?;
 
                 let inner = async {
-                    if is_note_purge_fenced_tx(tx, &scope.space_id, note.as_str()).await? {
-                        return Err(DomainError::ResourceNotFound.into());
-                    }
-                    let live_head = load_note_head_row_tx(tx, &scope.space_id, &note).await?;
-                    if live_head.lifecycle == Lifecycle::Purged {
-                        return Err(DomainError::ResourceNotFound.into());
-                    }
-                    let (live_facts, live_ancestry) = build_resource_facts_tx(
-                        tx,
-                        &space_rec.space,
-                        &live_head.parent_folder_id,
-                        live_head.doc_class,
-                        Some(live_head.note_id.clone()),
-                        false,
-                    )
-                    .await?;
-                    let live_effective_lc = super::common::combine_lifecycle(
-                        live_head.lifecycle,
-                        live_ancestry.folder_lifecycle,
-                    );
-                    if live_effective_lc == Lifecycle::Purged {
-                        return Err(DomainError::ResourceNotFound.into());
-                    }
-                    boundary.merge(auth.check_read(&live_facts)?);
-
-                    let historical = revision.is_some();
-                    let target_rev_id =
-                        revision.unwrap_or_else(|| live_head.head_rev_id.clone());
-                    let rev_row: Option<(Vec<u8>, i64)> = match tx {
-                        BackendConn::Sqlite(conn) => sqlx::query_as(
-                            "SELECT metadata_msgpack, visibility_seq FROM revisions
-                             WHERE space_id = ? AND rev_id = ? AND entity_type = 'note' AND entity_key = ?",
-                        )
-                        .bind(scope.space_id.as_str())
-                        .bind(target_rev_id.as_str())
-                        .bind(note.as_str())
-                        .fetch_optional(&mut **conn)
-                        .await
-                        .map_err(|err| {
-                            internal_not_committed("sqlite_note_claims_rev", err.to_string())
-                        })?,
-                        BackendConn::Postgres(conn) => sqlx::query_as(
-                            "SELECT metadata_msgpack, visibility_seq FROM revisions
-                             WHERE space_id = $1 AND rev_id = $2 AND entity_type = 'note' AND entity_key = $3",
-                        )
-                        .bind(scope.space_id.as_str())
-                        .bind(target_rev_id.as_str())
-                        .bind(note.as_str())
-                        .fetch_optional(&mut **conn)
-                        .await
-                        .map_err(|err| {
-                            crate::runtime::pg_read_error("pg_note_claims_rev", err)
-                        })?,
+                    let request = GetNote {
+                        note,
+                        revision,
+                        causal: CausalBasis::Exact(Default::default()),
                     };
-                    let Some((raw_meta, visibility_seq)) = rev_row else {
-                        return Err(DomainError::ResourceNotFound.into());
-                    };
-                    let env = RevisionMetadataEnvelope::decode(&raw_meta)?;
-                    let RevisionMetadataPayload::Note(nm) = env.payload else {
-                        return Err(internal_not_committed(
-                            "corrupt_note_rev_payload",
-                            "expected Note metadata payload",
-                        ));
-                    };
-                    if nm.lifecycle == Lifecycle::Purged {
-                        return Err(DomainError::ResourceNotFound.into());
-                    }
-                    if historical {
-                        let cutoff = crate::codec::i64_to_space_seq(visibility_seq)?;
-                        let mut hist_cache = FolderAncestryCache::at_cut(&scope, cutoff);
-                        let (hist_facts, hist_ancestry) = hist_cache
-                            .build_resource_facts_tx(
-                                tx,
-                                &space_rec.space,
-                                &nm.parent_folder_id,
-                                nm.doc_class,
-                                Some(note.clone()),
-                                false,
-                            )
+                    let read =
+                        authorized_revision_tx(tx, &space_rec, &auth, &request, &mut boundary)
                             .await?;
-                        if super::common::combine_lifecycle(
-                            nm.lifecycle,
-                            hist_ancestry.folder_lifecycle,
-                        ) == Lifecycle::Purged
-                        {
-                            return Err(DomainError::ResourceNotFound.into());
-                        }
-                        boundary.merge(auth.check_read(&hist_facts)?);
-                    }
                     let Some(norm) =
                         notarium_syntax::extract::normalize_wikilink_leaf(&authored_name)
                     else {
@@ -8659,10 +8581,10 @@ pub(super) async fn note_claims_authored_link_impl(
                     note_claims_authored_link_tx(
                         tx,
                         &scope.space_id,
-                        &note,
-                        &nm.slug_fold,
-                        &normalize_title_key(&nm.title),
-                        nm.raw_fields.as_ref(),
+                        &request.note,
+                        &read.slug_fold,
+                        &normalize_title_key(&read.provenance.title),
+                        read.raw_fields.as_ref(),
                         &norm,
                     )
                     .await
@@ -8810,6 +8732,7 @@ pub(crate) async fn hydrate_cards_impl(
                                 parent_folder_id: meta.parent_folder_id,
                                 lifecycle: meta.lifecycle,
                                 doc_class: meta.doc_class,
+                                memory_slot: meta.memory_slot,
                                 content_digest: meta.content_digest,
                                 byte_size: meta.byte_size,
                                 title_len,
@@ -8843,6 +8766,7 @@ pub(crate) async fn hydrate_cards_impl(
                                 &space_rec.space,
                                 &live_head.parent_folder_id,
                                 live_head.doc_class,
+                                live_head.memory_slot.as_ref(),
                                 Some(live_head.note_id.clone()),
                                 true,
                             )
@@ -8883,6 +8807,7 @@ pub(crate) async fn hydrate_cards_impl(
                                 &space_rec.space,
                                 &nm.parent_folder_id,
                                 nm.doc_class,
+                                nm.memory_slot.as_ref(),
                                 Some(nid.clone()),
                                 true,
                             )
@@ -8901,6 +8826,16 @@ pub(crate) async fn hydrate_cards_impl(
                             out.push(None);
                             continue;
                         }
+                        let path = if ancestors.folder_path.is_empty() {
+                            format!("{}.md", nm.slug)
+                        } else {
+                            format!("{}/{}.md", ancestors.folder_path, nm.slug)
+                        };
+                        let path = if auth.can_access_space_wide(&scope.space_id) {
+                            path
+                        } else {
+                            auth.visible_note_path(&snap_facts, &path)?
+                        };
                         let Ok(cmeta) = ClassifiedMetadata::from_canonical(
                             NoteRef {
                                 space_id: scope.space_id.clone(),
@@ -8913,11 +8848,6 @@ pub(crate) async fn hydrate_cards_impl(
                         ) else {
                             out.push(None);
                             continue;
-                        };
-                        let path = if ancestors.folder_path.is_empty() {
-                            format!("{}.md", nm.slug)
-                        } else {
-                            format!("{}/{}.md", ancestors.folder_path, nm.slug)
                         };
                         // Count each visible slot, even when titles are shared until delivery.
                         charge_metadata(&mut output_remaining, nm.title_len + path.len())?;
@@ -9075,6 +9005,7 @@ pub(crate) async fn hydrate_cards_impl(
                                             &space.space,
                                             &head.parent_folder_id,
                                             head.doc_class,
+                                            head.memory_slot.as_ref(),
                                             Some(head.note_id.clone()),
                                             true,
                                         )
@@ -9145,6 +9076,7 @@ struct CardRevision {
     parent_folder_id: notarium_core::ids::FolderId,
     lifecycle: Lifecycle,
     doc_class: DocClass,
+    memory_slot: Option<MemorySlotBinding>,
     content_digest: Option<ContentDigest>,
     byte_size: u64,
     title_len: usize,
@@ -9172,32 +9104,47 @@ pub(super) async fn authorize_note_placement_tx(
     space: &crate::SpaceRecord,
     auth: &notarium_core::auth::EngineAuthContext,
     head: &crate::domain::common::NoteHeadRow,
-    destination: &notarium_core::ids::FolderId,
+    (destination, first_missing): (&notarium_core::ids::FolderId, Option<&str>),
+    confirmed: Option<&ConfirmedChatStep>,
+    ability_scope: Option<&AbilityScope>,
 ) -> Result<crate::domain::common::FolderAncestryFacts, PortError> {
     let (current, ancestry) = build_resource_facts_tx(
         tx,
         &space.space,
         &head.parent_folder_id,
         head.doc_class,
+        head.memory_slot.as_ref(),
         Some(head.note_id.clone()),
         true,
     )
     .await?;
-    if destination == &head.parent_folder_id {
+    let stays_in_parent = first_missing.is_none() && destination == &head.parent_folder_id;
+    if stays_in_parent || head.memory_slot.is_some() {
         auth.authorize_direct_write(&current, &current)?;
+        check_confirmed_source(confirmed, head, &current)?;
+        check_ability_scope(&current, &ancestry, ability_scope)?;
+        if !stays_in_parent {
+            return Err(DomainError::validation(ValidationReason::InvalidState).into());
+        }
         return Ok(ancestry);
     }
-    let (after, ancestry) = build_resource_facts_tx(
+    let (after, after_ancestry) = placement_facts_tx(
         tx,
-        &space.space,
+        space,
         destination,
+        first_missing,
         head.doc_class,
+        None,
         Some(head.note_id.clone()),
-        true,
     )
     .await?;
     auth.authorize_direct_write(&current, &after)?;
-    Ok(ancestry)
+    check_confirmed_source(confirmed, head, &current)?;
+    check_ability_scope(&current, &ancestry, ability_scope)?;
+    if first_missing.is_none() {
+        check_ability_scope(&after, &after_ancestry, ability_scope)?;
+    }
+    Ok(after_ancestry)
 }
 
 async fn read_active_note_for_mutation(
@@ -9211,6 +9158,7 @@ async fn read_active_note_for_mutation(
     let auth = ctx.auth().clone();
     let nid = note_id.clone();
     let prec = preconditions.clone();
+    let confirmed = ctx.confirmed_chat_step().cloned();
 
     store
         .with_read_tx_budget(Some(&ctx.budget), |tx| {
@@ -9225,20 +9173,31 @@ async fn read_active_note_for_mutation(
                 if head.lifecycle != Lifecycle::Active {
                     return Err(DomainError::ResourceNotFound.into());
                 }
-                let destination = match &access {
-                    NoteMutationAccess::Move(parent) => parent
-                        .clone()
-                        .unwrap_or_else(|| srec.root_folder_id.clone()),
+                let (destination, first_missing) = match &access {
+                    NoteMutationAccess::Move(parent) => (
+                        parent
+                            .clone()
+                            .unwrap_or_else(|| srec.root_folder_id.clone()),
+                        None,
+                    ),
                     NoteMutationAccess::MoveAt(dest) => {
                         super::folder_paths::resolve_destination_preflight_tx(
                             tx, &srec, &auth, dest,
                         )
                         .await?
                     }
-                    _ => head.parent_folder_id.clone(),
+                    _ => (head.parent_folder_id.clone(), None),
                 };
-                let ancestry =
-                    authorize_note_placement_tx(tx, &srec, &auth, &head, &destination).await?;
+                let ancestry = authorize_note_placement_tx(
+                    tx,
+                    &srec,
+                    &auth,
+                    &head,
+                    (&destination, first_missing.as_deref()),
+                    confirmed.as_deref(),
+                    prec.ability_scope.as_ref(),
+                )
+                .await?;
                 if let NoteMutationAccess::Link(target, has_target_title) = &access {
                     authorize_link_target_tx(
                         tx,
@@ -9248,6 +9207,7 @@ async fn read_active_note_for_mutation(
                         ancestry.project.as_ref(),
                         target,
                         *has_target_title,
+                        confirmed.as_deref(),
                     )
                     .await?;
                 }

@@ -103,6 +103,10 @@ impl FastIndexBuilder {
         Ok(())
     }
 
+    pub(crate) fn add_cover(&mut self, dense: u32) {
+        self.insert_posting(PostingKey::CoverNotes.encode(), dense);
+    }
+
     fn insert_posting(&mut self, mut key: Vec<u8>, dense: u32) {
         let prefix_len = match key.first() {
             Some(&FIELD_SCALAR) | Some(&FIELD_LIST_ELEM) => {

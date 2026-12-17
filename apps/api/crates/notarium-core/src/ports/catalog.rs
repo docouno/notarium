@@ -30,11 +30,20 @@ pub struct TrashedFolderAncestry {
 
 #[derive(Clone, Debug)]
 pub struct CatalogFolder {
+    pub project: Option<FolderId>,
     pub reference: FolderRef,
     pub space: Space,
     pub lifecycle: Lifecycle,
     pub ancestor_folders: Vec<FolderId>,
     pub write_locked: bool,
+}
+
+/// When checking write authority, a settled receipt can refer to a folder
+/// that has since been trashed. Its current subtree is still protected.
+#[derive(Clone, Debug)]
+pub enum FolderWriteCheck {
+    Live(RevisionId),
+    Replay,
 }
 
 #[derive(Clone, Debug)]
@@ -51,7 +60,7 @@ pub struct EnsureCatalogSpace {
     pub space: CreateSpace,
 }
 
-/// Metadata-only summary of an ability note (`.abilities/*.md` of `DocClass::Skill`)
+/// Metadata-only summary of an ability note (`DocClass::Skill`)
 /// or built-in system ability, used for discovery, activation, and schedule pinning.
 #[derive(Clone, Debug)]
 pub struct AbilitySummary {
@@ -252,7 +261,7 @@ pub trait ScheduleAbilityLease: Send {
 }
 
 /// Implementations check exact identity/placement and return only admitted metadata
-/// from canonical Space, folder, and `.abilities/*.md` catalog state.
+/// from canonical Space, folder and ability catalog state.
 /// Outcome of [`ControlCatalogPort::pin_schedule_abilities_checked`].
 pub enum ScheduleAbilityPin {
     /// All requested abilities were verified, active, healthy, and unshadowed;
@@ -376,22 +385,24 @@ pub trait ControlCatalogPort: Send + Sync {
     fn projects(
         &self,
         ctx: SpaceContext,
+        visibility: ProjectVisibility,
         page: ControlPageRequest,
     ) -> PortFuture<'_, ControlPage<ProjectInfo>>;
     fn project(&self, ctx: SpaceContext, project: FolderRef) -> PortFuture<'_, ProjectInfo>;
+    /// Resolve the Space root only if explicitly marked and currently visible.
+    fn root_project(&self, ctx: SpaceContext) -> PortFuture<'_, ProjectInfo>;
     /// Look up the active project handle in one admitted Space. A current
     /// exact slug takes precedence over an authorized historical alias.
     fn project_by_slug(&self, ctx: SpaceContext, slug: String) -> PortFuture<'_, ProjectInfo>;
-    /// List active `.abilities/*.md` (`DocClass::Skill`) notes at the Space root
-    /// and (when `project` is `Some`) at `<project>/.abilities/` in one Space.
+    /// List permitted Space abilities and those of the selected project.
+    /// A root project owns `.project-abilities/` alongside the Space's `.abilities/`.
     fn list_space_abilities(
         &self,
         ctx: SpaceContext,
         project: Option<FolderId>,
     ) -> PortFuture<'_, Vec<AbilitySummary>>;
-    /// Scan `.abilities/*.md` folders strictly inside the given projects of one
-    /// Space in a single read transaction without re-scanning the Space root
-    /// `.abilities/` folder.
+    /// Scan only the selected projects' catalogs in one Space, excluding
+    /// the Space-level catalog even when the root project is selected.
     fn list_project_abilities(
         &self,
         ctx: SpaceContext,
@@ -574,14 +585,14 @@ pub trait ControlCatalogPort: Send + Sync {
     ) -> PortFuture<'_, TrashedFolderAncestry> {
         Box::pin(async { Err(DomainError::ResourceNotFound.into()) })
     }
-    /// Authorize a no-op folder mutation (`move_folder`, `rename_folder`,
-    /// `rename_project` with unchanged target) against the folder's live
-    /// ancestry, subtree write locks/classes/abilities, and expected revision.
+    /// Check current ancestry, nested projects, locks, classes, and abilities
+    /// in one read. Live operations also require an active folder at the
+    /// expected revision. Replay only authorizes a previously settled result.
     fn authorize_folder_subtree_write(
         &self,
         ctx: SpaceContext,
         folder: FolderId,
-        expected: RevisionId,
+        check: FolderWriteCheck,
     ) -> PortFuture<'_, ()>;
     fn ensure_space(
         &self,

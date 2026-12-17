@@ -4,7 +4,7 @@ use std::sync::Arc;
 use notarium_core::{
     ids::{ContentDigest, FolderId, RevisionId},
     model::NoteRef,
-    ports::{ChatInputBody, ConfirmedChatStep, Preconditions, SpaceContext},
+    ports::{AbilityScope, ChatInputBody, ConfirmedChatStep, Preconditions, SpaceContext},
 };
 
 use super::replay::UnboundCommand;
@@ -44,8 +44,8 @@ impl UnboundCommand {
     ) -> Self {
         if let Some(step) = ctx.confirmed_chat_step() {
             let witness = step.witness();
-            self.0.command_hash = hash_parts(
-                self.0.command_hash,
+            self.spec.command_hash = hash_parts(
+                self.spec.command_hash,
                 &[
                     b"confirmed-personal-chat-step-v1",
                     witness.source().space_id.as_str().as_bytes(),
@@ -61,7 +61,7 @@ impl UnboundCommand {
                     witness.envelope_digest().as_bytes(),
                 ],
             );
-            self.0.fingerprint_proof = Some(Arc::new(ConfirmedCommandProof {
+            self.spec.fingerprint_proof = Some(Arc::new(ConfirmedCommandProof {
                 step: step.clone(),
                 kind,
             }));
@@ -79,8 +79,8 @@ impl UnboundCommand {
             Some(None) => (&[1], ""),
             Some(Some(rev)) => (&[2], rev.as_str()),
         };
-        self.0.command_hash = hash_parts(
-            self.0.command_hash,
+        self.spec.command_hash = hash_parts(
+            self.spec.command_hash,
             &[
                 revision.as_bytes(),
                 &lease,
@@ -89,17 +89,45 @@ impl UnboundCommand {
                 schema_rev.as_bytes(),
             ],
         );
+        self.with_ability_scope(pre.ability_scope.as_ref())
+    }
+
+    pub(crate) fn with_ability_scope(mut self, expected: Option<&AbilityScope>) -> Self {
+        let Some(scope) = expected else {
+            return self;
+        };
+        let (kind, space, folder) = match scope {
+            AbilityScope::Project(project) => (
+                "project",
+                project.space_id.as_str(),
+                project.folder_id.as_str(),
+            ),
+            AbilityScope::Space(space) => ("space", space.as_str(), ""),
+            AbilityScope::Instance => ("instance", "", ""),
+            AbilityScope::System => ("system", "", ""),
+        };
+        self.spec.command_hash = hash_parts(
+            self.spec.command_hash,
+            &[
+                b"ability-scope",
+                kind.as_bytes(),
+                space.as_bytes(),
+                folder.as_bytes(),
+            ],
+        );
+        self.ability_scope = Some(scope.clone());
         self
     }
 
     pub(crate) fn with_rename_title(mut self, title: Option<&str>) -> Self {
-        self.0.command_hash = hash_parts(self.0.command_hash, &[&[u8::from(title.is_some())]]);
+        self.spec.command_hash =
+            hash_parts(self.spec.command_hash, &[&[u8::from(title.is_some())]]);
         self
     }
 
     pub(crate) fn with_rename_plan_hash(mut self, plan_hash: Option<&[u8; 32]>) -> Self {
         if let Some(hash) = plan_hash {
-            self.0.command_hash = hash_parts(self.0.command_hash, &[b"rename-plan-v1", hash]);
+            self.spec.command_hash = hash_parts(self.spec.command_hash, &[b"rename-plan-v1", hash]);
         }
         self
     }
@@ -108,8 +136,8 @@ impl UnboundCommand {
         let ref_digest = chat_reference_digest(refs);
         let ChatInputBody::Text(s) = body;
         let size = s.len() as u64;
-        self.0.command_hash = hash_parts(
-            self.0.command_hash,
+        self.spec.command_hash = hash_parts(
+            self.spec.command_hash,
             &[&size.to_be_bytes(), ref_digest.as_bytes()],
         );
         self
@@ -121,8 +149,8 @@ impl UnboundCommand {
         slug: &str,
         expected: Option<&RevisionId>,
     ) -> Self {
-        self.0.command_hash = hash_parts(
-            self.0.command_hash,
+        self.spec.command_hash = hash_parts(
+            self.spec.command_hash,
             &[
                 parent.as_str().as_bytes(),
                 slug.as_bytes(),

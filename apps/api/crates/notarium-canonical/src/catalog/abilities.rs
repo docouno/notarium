@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use futures_util::TryStreamExt;
 use notarium_core::{
     DomainError,
-    auth::{EngineAuthContext, SpaceKind, SpaceLifecycle},
+    auth::{EngineAuthContext, ResourceFacts, SpaceKind, SpaceLifecycle},
     classes::{AbilityKind, ClassifiedMetadata, DocClass},
     document::{MAX_BATCH_METADATA_BYTES, charge_metadata},
     error::{PortError, ValidationReason},
@@ -14,7 +14,9 @@ use notarium_core::{
         AccountContext, MAX_ATTACHED_SKILLS, PortFuture, ScheduleAbilityLease, SpaceContext,
     },
 };
-use notarium_syntax::ability::{ABILITIES_FOLDER_SLUG, parse_ability_frontmatter};
+use notarium_syntax::ability::{
+    ABILITIES_FOLDER_SLUG, parse_ability_frontmatter, project_abilities_folder_slug,
+};
 
 use crate::{
     CanonicalStore, SpaceRecord,
@@ -22,9 +24,9 @@ use crate::{
         RevisionMetadataPayload, doc_class_from_db, internal_not_committed, lifecycle_from_db,
     },
     domain::common::{
-        BatchNoteHead, FolderAncestryCache, NoteRevisionMetaRow,
-        load_active_abilities_folders_batch_tx, load_folder_heads_batch_tx, load_note_head_row_tx,
-        load_note_heads_batch_tx, load_note_revisions_batch_tx,
+        BatchNoteHead, FolderAncestryCache, FolderAncestryFacts, NoteRevisionMetaRow,
+        RawAncestryRow, build_resource_facts_tx, load_active_abilities_folders_batch_tx,
+        load_note_head_row_tx, load_note_heads_batch_tx, load_note_revisions_batch_tx,
     },
     runtime::{
         load_space_record, pg_read_error, purge_fenced_note_ids_tx, read_immutable_revision_tx,
@@ -71,32 +73,30 @@ impl ScheduleAbilityLease for SchedulePin {
 
 async fn find_active_abilities_folder_tx(
     tx: &mut BackendConn<'_>,
-    space_id: &SpaceId,
-    parent: &FolderId,
+    space: &SpaceRecord,
+    project: Option<&FolderId>,
+    cache: &mut FolderAncestryCache,
 ) -> Result<Option<FolderId>, PortError> {
-    let sql = "SELECT folder_id FROM folder_heads
+    let parent = project.unwrap_or(&space.root_folder_id);
+    let slug = project.map_or(ABILITIES_FOLDER_SLUG, |id| {
+        project_abilities_folder_slug(id == &space.root_folder_id)
+    });
+    let sql = "SELECT folder_id, parent_folder_id, is_root, is_project, slug, slug_fold,
+                      write_lock_json IS NOT NULL AS write_locked, lifecycle_state, cover_note_id,
+                      head_rev_id, updated_seq FROM folder_heads
                WHERE space_id = $1 AND parent_folder_id = $2
                  AND slug_fold = $3 AND lifecycle_state = 'active'
                  AND is_root = 0 AND is_project = 0
                LIMIT 1";
-    let raw: Option<String> = match tx {
-        BackendConn::Sqlite(c) => sqlx::query_scalar(sql)
-            .bind(space_id.as_str())
-            .bind(parent.as_str())
-            .bind(ABILITIES_FOLDER_SLUG)
-            .fetch_optional(&mut **c)
-            .await
-            .map_err(|e| internal_not_committed("sqlite_abilities_folder", e.to_string()))?,
-        BackendConn::Postgres(c) => sqlx::query_scalar(sql)
-            .bind(space_id.as_str())
-            .bind(parent.as_str())
-            .bind(ABILITIES_FOLDER_SLUG)
-            .fetch_optional(&mut **c)
-            .await
-            .map_err(|e| pg_read_error("pg_abilities_folder", e))?,
+    let raw: Option<RawAncestryRow> = db!(read tx, sqlx::query_as(sql), fetch_optional,
+        space.scope.space_id.as_str(), parent.as_str(), slug)?;
+    let Some(raw) = raw else {
+        return Ok(None);
     };
-    raw.map(|id| FolderId::parse(&id).map_err(Into::into))
-        .transpose()
+    let row = raw.decode()?;
+    let id = row.folder_id.clone();
+    cache.insert_preloaded_row(space.scope.space_id.clone(), row);
+    Ok(Some(id))
 }
 
 pub(super) struct PreloadedAbilityNotes {
@@ -160,86 +160,37 @@ pub(super) async fn preload_ability_notes_batch_tx(
     })
 }
 
-pub(super) async fn classify_ability_scope_tx(
-    tx: &mut BackendConn<'_>,
-    space: &SpaceRecord,
-    parent_folder_id: &FolderId,
-    ancestry_cache: &mut FolderAncestryCache,
-) -> Result<Option<AbilityScope>, PortError> {
-    if let Some(cached) =
-        ancestry_cache.cached_ability_scope(&space.scope.space_id, parent_folder_id)
+/// A directory move can change a skill's scope without changing its revision.
+/// Reuse the same ancestry as authorization, including on receipt replay.
+pub(crate) fn check_ability_scope(
+    facts: &ResourceFacts,
+    ancestry: &FolderAncestryFacts,
+    expected: Option<&AbilityScope>,
+) -> Result<(), PortError> {
+    if let Some(expected) = expected
+        && (facts.class != DocClass::Skill
+            || ancestry.ability_scope(&facts.space).as_ref() != Some(expected))
     {
-        return Ok(cached.cloned());
+        return Err(DomainError::ResourceNotFound.into());
     }
-    let result =
-        classify_ability_scope_uncached_tx(tx, space, parent_folder_id, ancestry_cache).await?;
-    ancestry_cache.cache_ability_scope(
-        space.scope.space_id.clone(),
-        parent_folder_id.clone(),
-        result.clone(),
-    );
-    Ok(result)
+    Ok(())
 }
 
-async fn classify_ability_scope_uncached_tx(
+/// The placement check only observed the nearest existing folder. Resolve
+/// the actual directory after creating the suffix in the same transaction.
+pub(crate) async fn check_created_ability_directory_tx(
     tx: &mut BackendConn<'_>,
     space: &SpaceRecord,
-    parent_folder_id: &FolderId,
-    ancestry_cache: &mut FolderAncestryCache,
-) -> Result<Option<AbilityScope>, PortError> {
-    if parent_folder_id == &space.root_folder_id {
-        return Ok(None);
+    parent: &FolderId,
+    class: DocClass,
+    expected: Option<&AbilityScope>,
+) -> Result<(), PortError> {
+    if expected.is_none() {
+        return Ok(());
     }
-    let Some(parent) = ancestry_cache
-        .get_or_load_row_opt_tx(tx, &space.scope.space_id, parent_folder_id)
-        .await?
-    else {
-        return Ok(None);
-    };
-    if parent.lifecycle != Lifecycle::Active
-        || parent.is_project
-        || parent.slug_fold != ABILITIES_FOLDER_SLUG
-    {
-        return Ok(None);
-    }
-    let Some(container_id) = parent.parent_folder_id.as_ref() else {
-        return Ok(None);
-    };
-    if container_id == &space.root_folder_id {
-        return Ok(Some(if space.space.kind == SpaceKind::Instance {
-            AbilityScope::Instance
-        } else {
-            AbilityScope::Space(space.scope.space_id.clone())
-        }));
-    }
-    if space.space.kind == SpaceKind::Instance {
-        return Ok(None);
-    }
-    let Some(container) = ancestry_cache
-        .get_or_load_row_opt_tx(tx, &space.scope.space_id, container_id)
-        .await?
-    else {
-        return Ok(None);
-    };
-    if container.lifecycle != Lifecycle::Active
-        || !container.is_project
-        || container.parent_folder_id.as_ref() != Some(&space.root_folder_id)
-    {
-        return Ok(None);
-    }
-    // Confirm the full ancestry is active and prime `resolved` for subsequent facts checks.
-    match ancestry_cache
-        .load_ancestry_tx(tx, &space.scope.space_id, parent_folder_id, true)
-        .await
-    {
-        Ok(_) => {}
-        Err(PortError::Domain(DomainError::ResourceNotFound)) => return Ok(None),
-        Err(err) => return Err(err),
-    }
-    Ok(Some(AbilityScope::Project(FolderRef {
-        space_id: space.scope.space_id.clone(),
-        folder_id: container.folder_id,
-    })))
+    let (facts, ancestry) =
+        build_resource_facts_tx(tx, &space.space, parent, class, None, None, true).await?;
+    check_ability_scope(&facts, &ancestry, expected)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -255,7 +206,6 @@ pub(super) async fn summary_from_note_tx(
     lifecycle: Lifecycle,
     content_digest: Option<ContentDigest>,
     updated_seq: SpaceSeq,
-    known_scope: Option<AbilityScope>,
     preloaded_metadata: Option<Option<Vec<u8>>>,
     ancestry_cache: &mut FolderAncestryCache,
     ignore_keeper_pin_mask: bool,
@@ -263,12 +213,13 @@ pub(super) async fn summary_from_note_tx(
     if doc_class != DocClass::Skill || lifecycle != Lifecycle::Active {
         return Ok(None);
     }
-    let (facts, _) = match ancestry_cache
+    let (facts, ancestry) = match ancestry_cache
         .build_resource_facts_tx(
             tx,
             &space.space,
             parent_folder_id,
             doc_class,
+            None,
             Some(note_id.clone()),
             true,
         )
@@ -278,12 +229,8 @@ pub(super) async fn summary_from_note_tx(
         Err(PortError::Domain(DomainError::ResourceNotFound)) => return Ok(None),
         Err(err) => return Err(err),
     };
-    let scope = match known_scope {
-        Some(scope) => Some(scope),
-        None => classify_ability_scope_tx(tx, space, parent_folder_id, ancestry_cache).await?,
-    };
-    let Some(scope) = scope else {
-        // A DocClass::Skill note residing outside `.abilities/` is not a valid ability.
+    let Some(scope) = ancestry.ability_scope(&space.space) else {
+        // A skill outside an ability directory has no authoring scope.
         return Ok(None);
     };
     let visible = if ignore_keeper_pin_mask {
@@ -371,7 +318,6 @@ async fn scan_abilities_folder_tx(
     auth: &EngineAuthContext,
     space: &SpaceRecord,
     folder_id: &FolderId,
-    scope: AbilityScope,
     ancestry_cache: &mut FolderAncestryCache,
     out: &mut Vec<AbilitySummary>,
     ignore_keeper_pin_mask: bool,
@@ -542,7 +488,6 @@ async fn scan_abilities_folder_tx(
             lifecycle,
             digest,
             updated_seq,
-            Some(scope.clone()),
             Some(meta_bytes),
             ancestry_cache,
             ignore_keeper_pin_mask,
@@ -587,24 +532,14 @@ pub(super) async fn list_space_abilities(
                         && auth.has_readonly_abilities_in_space(&space.scope.space_id));
                 if can_read_skills
                     && can_read_root_abilities
-                    && let Some(root_ab) = find_active_abilities_folder_tx(
-                        tx,
-                        &space.scope.space_id,
-                        &space.root_folder_id,
-                    )
-                    .await?
+                    && let Some(root_ab) =
+                        find_active_abilities_folder_tx(tx, &space, None, &mut cache).await?
                 {
-                    let ab_scope = if space.space.kind == SpaceKind::Instance {
-                        AbilityScope::Instance
-                    } else {
-                        AbilityScope::Space(space.scope.space_id.clone())
-                    };
                     scan_abilities_folder_tx(
                         tx,
                         &auth,
                         &space,
                         &root_ab,
-                        ab_scope,
                         &mut cache,
                         &mut out,
                         false,
@@ -615,33 +550,28 @@ pub(super) async fn list_space_abilities(
                 if let Some(project_id) = project
                     && space.space.kind != SpaceKind::Instance
                 {
+                    if !auth.can_access_project(&space.scope.space_id, &project_id) {
+                        return Err(DomainError::ResourceNotFound.into());
+                    }
                     let anc = cache
-                        .load_ancestry_tx(tx, &space.scope.space_id, &project_id, false)
+                        .load_ancestry_tx(tx, &space.scope.space_id, &project_id, true)
                         .await?;
-                    auth.can_view_folder(&space.space, &project_id, &anc.ancestors)?;
-                    let is_active_root_project = cache
-                        .cached_is_active_root_project(
-                            &space.scope.space_id,
-                            &project_id,
-                            &space.root_folder_id,
-                        )
-                        .unwrap_or(false);
+                    auth.can_view_folder(&space.space, anc.project.as_ref())?;
                     if can_read_skills
-                        && is_active_root_project
-                        && let Some(proj_ab) =
-                            find_active_abilities_folder_tx(tx, &space.scope.space_id, &project_id)
-                                .await?
+                        && anc.project.as_ref() == Some(&project_id)
+                        && let Some(proj_ab) = find_active_abilities_folder_tx(
+                            tx,
+                            &space,
+                            Some(&project_id),
+                            &mut cache,
+                        )
+                        .await?
                     {
-                        let ab_scope = AbilityScope::Project(FolderRef {
-                            space_id: space.scope.space_id.clone(),
-                            folder_id: project_id,
-                        });
                         scan_abilities_folder_tx(
                             tx,
                             &auth,
                             &space,
                             &proj_ab,
-                            ab_scope,
                             &mut cache,
                             &mut out,
                             false,
@@ -668,11 +598,11 @@ async fn batch_scan_project_abilities_tx(
     tx: &mut BackendConn<'_>,
     auth: &EngineAuthContext,
     space: &SpaceRecord,
-    ab_to_project: &BTreeMap<FolderId, FolderId>,
+    folder_ids: &[FolderId],
     ancestry_cache: &mut FolderAncestryCache,
     out: &mut Vec<AbilitySummary>,
 ) -> Result<(), PortError> {
-    if ab_to_project.is_empty()
+    if folder_ids.is_empty()
         || !auth
             .spaces()
             .get(&space.scope.space_id)
@@ -695,7 +625,7 @@ async fn batch_scan_project_abilities_tx(
         } else {
             None
         };
-    let ab_ids: Vec<&str> = ab_to_project.keys().map(FolderId::as_str).collect();
+    let ab_ids: Vec<&str> = folder_ids.iter().map(FolderId::as_str).collect();
     let mut remaining = MAX_BATCH_METADATA_BYTES;
     let fetch_limit = MAX_PROJECT_ABILITIES_BATCH + 1;
     type RawAbility = (
@@ -836,9 +766,6 @@ async fn batch_scan_project_abilities_tx(
         if *count > MAX_ABILITIES_PER_FOLDER as usize {
             return Err(DomainError::validation(ValidationReason::BudgetExceeded).into());
         }
-        let Some(project_id) = ab_to_project.get(&folder_id) else {
-            continue;
-        };
         let note_id = NoteId::parse(&note_raw)?;
         let rev_id = RevisionId::parse(&rev_raw)?;
         let doc_class = doc_class_from_db(&class_raw)?;
@@ -852,10 +779,6 @@ async fn batch_scan_project_abilities_tx(
                 Ok::<_, PortError>(ContentDigest::from_bytes(arr))
             })
             .transpose()?;
-        let scope = AbilityScope::Project(FolderRef {
-            space_id: space.scope.space_id.clone(),
-            folder_id: project_id.clone(),
-        });
         if let Some(summary) = summary_from_note_tx(
             tx,
             auth,
@@ -868,7 +791,6 @@ async fn batch_scan_project_abilities_tx(
             lifecycle,
             digest,
             updated_seq,
-            Some(scope),
             Some(meta_bytes),
             ancestry_cache,
             false,
@@ -892,11 +814,6 @@ pub(super) async fn list_project_abilities(
     if projects.is_empty() {
         return Ok(Vec::new());
     }
-    let unique_projects: Vec<FolderId> = projects
-        .into_iter()
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
     let scope = ctx.scope().clone();
     let auth = ctx.auth().clone();
     store
@@ -918,36 +835,18 @@ pub(super) async fn list_project_abilities(
                 {
                     return Ok(Vec::new());
                 }
-                let mut batch_ids = Vec::with_capacity(unique_projects.len() + 1);
-                batch_ids.push(space.root_folder_id.clone());
-                batch_ids.extend(unique_projects.iter().cloned());
-                batch_ids.sort();
-                batch_ids.dedup();
-                let mut folder_remaining = MAX_BATCH_METADATA_BYTES;
-                let preloaded = load_folder_heads_batch_tx(
-                    tx,
-                    &space.scope.space_id,
-                    &batch_ids,
-                    &mut folder_remaining,
-                )
-                .await?;
+                let mut unique_projects = projects;
+                unique_projects.retain(|id| auth.can_access_project(&scope.space_id, id));
+                unique_projects.sort_unstable();
+                unique_projects.dedup();
                 let mut cache = FolderAncestryCache::default();
-                for row in preloaded.values() {
-                    cache.insert_preloaded_row(space.scope.space_id.clone(), row.clone());
-                }
+                cache
+                    .preload_batch_tx(tx, &space.scope.space_id, &unique_projects)
+                    .await?;
                 let mut eligible_projects = Vec::new();
                 for project_id in &unique_projects {
-                    let Some(proj_row) = preloaded.get(project_id) else {
-                        continue;
-                    };
-                    if proj_row.lifecycle != Lifecycle::Active
-                        || !proj_row.is_project
-                        || proj_row.parent_folder_id.as_ref() != Some(&space.root_folder_id)
-                    {
-                        continue;
-                    }
                     let anc = match cache
-                        .load_ancestry_tx(tx, &space.scope.space_id, project_id, false)
+                        .load_ancestry_tx(tx, &space.scope.space_id, project_id, true)
                         .await
                     {
                         Ok(anc) => anc,
@@ -956,9 +855,10 @@ pub(super) async fn list_project_abilities(
                         )) => continue,
                         Err(error) => return Err(error),
                     };
-                    if auth
-                        .can_view_folder(&space.space, project_id, &anc.ancestors)
-                        .is_ok()
+                    if anc.project.as_ref() == Some(project_id)
+                        && auth
+                            .can_view_folder(&space.space, anc.project.as_ref())
+                            .is_ok()
                     {
                         eligible_projects.push(project_id.clone());
                     }
@@ -969,13 +869,13 @@ pub(super) async fn list_project_abilities(
                 let ab_rows = load_active_abilities_folders_batch_tx(
                     tx,
                     &space.scope.space_id,
+                    &space.root_folder_id,
                     &eligible_projects,
-                    &mut folder_remaining,
                 )
                 .await?;
-                let mut ab_to_project = BTreeMap::new();
-                for (project_id, ab_row) in ab_rows {
-                    ab_to_project.insert(ab_row.folder_id.clone(), project_id);
+                let mut folder_ids = Vec::with_capacity(ab_rows.len());
+                for ab_row in ab_rows.into_values() {
+                    folder_ids.push(ab_row.folder_id.clone());
                     cache.insert_preloaded_row(space.scope.space_id.clone(), ab_row);
                 }
                 let mut out = Vec::new();
@@ -983,7 +883,7 @@ pub(super) async fn list_project_abilities(
                     tx,
                     &auth,
                     &space,
-                    &ab_to_project,
+                    &folder_ids,
                     &mut cache,
                     &mut out,
                 )
@@ -1048,7 +948,6 @@ pub(super) async fn ability_summary(
                     head.lifecycle,
                     head.content_digest,
                     head.updated_seq,
-                    None,
                     None,
                     &mut cache,
                     false,
@@ -1150,7 +1049,6 @@ pub(super) async fn ability_summaries(
                         head.lifecycle,
                         head.content_digest,
                         head.updated_seq,
-                        None,
                         preloaded_meta,
                         &mut cache,
                         false,
@@ -1367,7 +1265,6 @@ pub(super) async fn pin_schedule_checked(
                                     head.lifecycle,
                                     head.content_digest,
                                     head.updated_seq,
-                                    None,
                                     preloaded_meta,
                                     &mut live_ancestry,
                                     false,
@@ -1558,7 +1455,6 @@ pub(super) async fn pin_ability_revision(
                     head.content_digest,
                     head.updated_seq,
                     None,
-                    None,
                     &mut live_ancestry,
                     false,
                 )
@@ -1635,24 +1531,14 @@ pub(super) async fn verify_schedule_shadowing_tx(
                 || (matches!(auth.kind(), notarium_core::auth::PrincipalKind::Keeper(_))
                     && !auth.readonly_abilities_in_project_only());
             if root_visible
-                && let Some(root_ab) = find_active_abilities_folder_tx(
-                    tx,
-                    &space_rec.scope.space_id,
-                    &space_rec.root_folder_id,
-                )
-                .await?
+                && let Some(root_ab) =
+                    find_active_abilities_folder_tx(tx, space_rec, None, live_ancestry).await?
             {
-                let ab_scope = if space_rec.space.kind == SpaceKind::Instance {
-                    AbilityScope::Instance
-                } else {
-                    AbilityScope::Space(space_rec.scope.space_id.clone())
-                };
                 scan_abilities_folder_tx(
                     tx,
                     auth,
                     space_rec,
                     &root_ab,
-                    ab_scope,
                     live_ancestry,
                     &mut live_catalog,
                     true,
@@ -1663,19 +1549,14 @@ pub(super) async fn verify_schedule_shadowing_tx(
             if &space_rec.scope.space_id == target_space
                 && let Some(project_id) = project_root
                 && let Some(proj_ab) =
-                    find_active_abilities_folder_tx(tx, &space_rec.scope.space_id, project_id)
+                    find_active_abilities_folder_tx(tx, space_rec, Some(project_id), live_ancestry)
                         .await?
             {
-                let ab_scope = AbilityScope::Project(FolderRef {
-                    space_id: target_space.clone(),
-                    folder_id: project_id.clone(),
-                });
                 scan_abilities_folder_tx(
                     tx,
                     auth,
                     space_rec,
                     &proj_ab,
-                    ab_scope,
                     live_ancestry,
                     &mut live_catalog,
                     true,
@@ -1773,7 +1654,6 @@ pub(super) async fn verify_schedule_shadowing_tx(
                 head.lifecycle,
                 head.content_digest,
                 head.updated_seq,
-                None,
                 preloaded_meta,
                 live_ancestry,
                 true,

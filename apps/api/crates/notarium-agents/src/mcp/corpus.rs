@@ -9,8 +9,8 @@ use notarium_core::{
     ids::{FolderId, NoteId, SpaceId},
     model::{FolderRef, Lifecycle, NoteRef},
     ports::{
-        CatalogDisclosure, CatalogFolder, CatalogNote, FolderSnapshot, ProviderErrorCode,
-        ProviderSelection, SpaceContext,
+        AccountContext, CatalogDisclosure, CatalogFolder, CatalogNote, FolderSnapshot,
+        ProviderErrorCode, ProviderSelection, SpaceContext,
     },
 };
 use serde_json::Value;
@@ -108,7 +108,10 @@ pub(super) async fn admit_provider_note_read(
     if !call.is_in_app() {
         return Ok(None);
     }
-    let in_project = |project: &FolderRef| note.facts.ancestor_folders.contains(&project.folder_id);
+    let in_project = |project: &FolderRef| {
+        note.reference.space_id == project.space_id
+            && note.facts.project.as_ref() == Some(&project.folder_id)
+    };
     let admitted = source_policy(call, scope, in_project)
         .await
         .map_err(|err| call.collapse_hidden(err))?;
@@ -134,17 +137,17 @@ pub(super) async fn admit_folder_write(
     call: &ToolCallContext<'_>,
     scope: &SpaceContext,
     folder: &FolderRef,
-    ancestors: &[FolderId],
+    project: Option<&FolderId>,
     class: DocClass,
 ) -> Result<(), PortError> {
-    admit_folder_boundary(call, scope, folder, ancestors, Some(class)).await
+    admit_folder_boundary(call, scope, folder, project, Some(class)).await
 }
 
 pub(super) async fn admit_folder_boundary(
     call: &ToolCallContext<'_>,
     scope: &SpaceContext,
     folder: &FolderRef,
-    ancestors: &[FolderId],
+    project: Option<&FolderId>,
     required_class: Option<DocClass>,
 ) -> Result<(), PortError> {
     if folder.space_id != scope.scope().space_id {
@@ -153,13 +156,13 @@ pub(super) async fn admit_folder_boundary(
     if !call.is_in_app() {
         return Ok(());
     }
-    let Some(grant) = call.auth.spaces().get(&folder.space_id) else {
+    let Some(grant) = scope.auth().spaces().get(&folder.space_id) else {
         return Err(DomainError::ResourceNotFound.into());
     };
     if grant
         .project_root
         .as_ref()
-        .is_some_and(|root| &folder.folder_id != root && !ancestors.contains(root))
+        .is_some_and(|root| project != Some(root))
     {
         return Err(DomainError::ResourceNotFound.into());
     }
@@ -169,8 +172,7 @@ pub(super) async fn admit_folder_boundary(
         return Err(DomainError::ResourceNotFound.into());
     }
     let admitted = source_policy(call, scope, |boundary| {
-        folder.space_id == boundary.space_id
-            && (folder.folder_id == boundary.folder_id || ancestors.contains(&boundary.folder_id))
+        folder.space_id == boundary.space_id && project == Some(&boundary.folder_id)
     })
     .await
     .map_err(|err| call.collapse_hidden(err))?;
@@ -364,6 +366,19 @@ pub(super) async fn note_metadata(
     call.record_note_metadata(metadata)
 }
 
+// A Space-relative path can reveal parents above the note's own project.
+// Retain that stronger disclosure only when actually rendering the path.
+pub(super) fn record_note_path(
+    call: &ToolCallContext<'_>,
+    scope: &SpaceContext,
+    metadata: &ClassifiedMetadata,
+) -> Result<(), PortError> {
+    if call.is_in_app() && metadata.path_requires_space_wide(scope.auth()) {
+        call.record_space_metadata_witness(&metadata.reference().space_id)?;
+    }
+    Ok(())
+}
+
 pub(super) async fn record_note_origin_by_id(
     call: &ToolCallContext<'_>,
     scope: &SpaceContext,
@@ -388,6 +403,12 @@ pub(super) async fn record_note_origin_by_id(
     note_metadata(call, scope, &observed.metadata).await
 }
 
+// Folder paths and ancestor witnesses must use the same grant as the
+// resolved folder, including any project-only provider constraint.
+pub(super) fn metadata_account(call: &ToolCallContext<'_>, scope: &SpaceContext) -> AccountContext {
+    AccountContext::new(scope.auth().with_preflight_taint(), call.budget())
+}
+
 pub(super) async fn record_folder_origin(
     call: &ToolCallContext<'_>,
     scope: &SpaceContext,
@@ -400,7 +421,7 @@ pub(super) async fn record_folder_origin(
         .registry
         .catalog
         .disclosure(
-            call.account().with_preflight_taint(),
+            metadata_account(call, scope),
             CatalogDisclosure::Folder(folder.clone()),
         )
         .await
@@ -508,29 +529,30 @@ pub(super) struct FolderMetadataProof {
     pub(super) ancestor_revisions: Vec<notarium_core::ids::RevisionId>,
 }
 
+async fn read_folder_disclosure(
+    call: &ToolCallContext<'_>,
+    scope: &SpaceContext,
+    folder: &FolderSnapshot,
+    target: &FolderRef,
+) -> Result<notarium_core::classes::CanonicalMetadataContent, PortError> {
+    scope.scope().check(&folder.history)?;
+    admit_folder_boundary(call, scope, target, folder.project.as_ref(), None).await?;
+    call.registry
+        .catalog
+        .disclosure(
+            metadata_account(call, scope),
+            CatalogDisclosure::Folder(target.clone()),
+        )
+        .await
+        .map_err(|err| call.collapse_hidden(err))
+}
+
 pub(super) async fn folder_metadata_proof(
     call: &mut ToolCallContext<'_>,
     scope: &SpaceContext,
     folder: &FolderSnapshot,
 ) -> Result<FolderMetadataProof, PortError> {
-    scope.scope().check(&folder.history)?;
-    admit_folder_boundary(
-        call,
-        scope,
-        &folder.reference,
-        &folder.ancestor_folders,
-        None,
-    )
-    .await?;
-    let proof = call
-        .registry
-        .catalog
-        .disclosure(
-            call.account().with_preflight_taint(),
-            CatalogDisclosure::Folder(folder.reference.clone()),
-        )
-        .await
-        .map_err(|err| call.collapse_hidden(err))?;
+    let proof = read_folder_disclosure(call, scope, folder, &folder.reference).await?;
     let ProviderCurrentContent::Folder {
         reference,
         history,
@@ -548,19 +570,7 @@ pub(super) async fn folder_metadata_proof(
     let revision = revision.clone();
     let ancestor_folders = ancestor_folders.clone();
     let ancestor_revisions = ancestor_revisions.clone();
-    if let Some(selection) =
-        source_policy(call, scope, |project| proof.current().in_project(project))
-            .await
-            .map_err(|err| call.collapse_hidden(err))?
-    {
-        ClassEgressFence::provider_metadata(proof.clone(), scope.auth(), &selection.policy)
-            .map_err(|err| call.collapse_hidden(err.into()))?;
-        call.record_current(proof.current())?;
-    }
-    let text = ClassEgressFence::mcp_metadata(&proof, scope.auth())
-        .map_err(|err| call.collapse_hidden(err.into()))?
-        .to_owned();
-    let card = serde_json::from_str(&text).map_err(|_| invalid(ValidationReason::InvalidState))?;
+    let card = admit_folder_card(call, scope, proof).await?;
     Ok(FolderMetadataProof {
         card,
         revision,
@@ -574,25 +584,24 @@ pub(super) async fn folder_metadata(
     scope: &SpaceContext,
     folder: &FolderSnapshot,
 ) -> Result<Value, PortError> {
-    scope.scope().check(&folder.history)?;
-    admit_folder_boundary(
-        call,
-        scope,
-        &folder.reference,
-        &folder.ancestor_folders,
-        None,
-    )
-    .await?;
-    let proof = call
-        .registry
-        .catalog
-        .disclosure(
-            call.account().with_preflight_taint(),
-            CatalogDisclosure::Folder(folder.reference.clone()),
-        )
-        .await
-        .map_err(|err| call.collapse_hidden(err))?;
-    admit_folder_disclosure(call, scope, folder, proof).await
+    let proof = read_folder_disclosure(call, scope, folder, &folder.reference).await?;
+    admit_folder_disclosure(call, scope, folder, &folder.reference, proof).await
+}
+
+pub(super) async fn folder_project_metadata(
+    call: &mut ToolCallContext<'_>,
+    scope: &SpaceContext,
+    folder: &FolderSnapshot,
+) -> Result<Value, PortError> {
+    let target = FolderRef {
+        space_id: folder.reference.space_id.clone(),
+        folder_id: folder
+            .project
+            .clone()
+            .ok_or_else(|| invalid(ValidationReason::SourceMismatch))?,
+    };
+    let proof = read_folder_disclosure(call, scope, folder, &target).await?;
+    admit_folder_disclosure(call, scope, folder, &target, proof).await
 }
 
 pub(super) async fn folder_metadata_batch(
@@ -614,7 +623,7 @@ pub(super) async fn folder_metadata_batch(
             call,
             scope,
             &folder.reference,
-            &folder.ancestor_folders,
+            folder.project.as_ref(),
             None,
         )
         .await
@@ -633,7 +642,7 @@ pub(super) async fn folder_metadata_batch(
     let proofs = call
         .registry
         .catalog
-        .folder_disclosures(call.account().with_preflight_taint(), refs)
+        .folder_disclosures(metadata_account(call, scope), refs)
         .await?;
     let mut by_ref = std::collections::BTreeMap::new();
     for proof in proofs {
@@ -652,7 +661,7 @@ pub(super) async fn folder_metadata_batch(
         )) else {
             continue;
         };
-        match admit_folder_disclosure(call, scope, folder, proof).await {
+        match admit_folder_disclosure(call, scope, folder, &folder.reference, proof).await {
             Ok(card) => out.push(card),
             Err(error) if hidden(&error) => (),
             Err(error) => return Err(error),
@@ -665,13 +674,36 @@ async fn admit_folder_disclosure(
     call: &mut ToolCallContext<'_>,
     scope: &SpaceContext,
     folder: &FolderSnapshot,
+    target: &FolderRef,
     proof: notarium_core::classes::CanonicalMetadataContent,
 ) -> Result<Value, PortError> {
-    if !matches!(proof.current(), ProviderCurrentContent::Folder { reference, history, revision, .. }
-        if reference == &folder.reference && history == scope.scope() && revision == &folder.revision)
+    // A project card used to address a descendant must match the same
+    // leaf-first ancestry as the folder that supplied the displayed path.
+    let index = folder
+        .ancestor_folders
+        .iter()
+        .position(|id| id == &target.folder_id)
+        .ok_or_else(|| invalid(ValidationReason::SourceMismatch))?;
+    if !matches!(proof.current(), ProviderCurrentContent::Folder {
+        reference, history, revision, project, ancestor_folders, ancestor_revisions, ..
+    } if reference == target
+        && history == scope.scope()
+        && (reference != &folder.reference || revision == &folder.revision)
+        && project == &folder.project
+        && folder.ancestor_revisions.get(index) == Some(revision)
+        && folder.ancestor_folders.get(index..) == Some(ancestor_folders.as_slice())
+        && folder.ancestor_revisions.get(index..) == Some(ancestor_revisions.as_slice()))
     {
         return Err(DomainError::ResourceNotFound.into());
     }
+    admit_folder_card(call, scope, proof).await
+}
+
+async fn admit_folder_card(
+    call: &mut ToolCallContext<'_>,
+    scope: &SpaceContext,
+    proof: notarium_core::classes::CanonicalMetadataContent,
+) -> Result<Value, PortError> {
     if let Some(selection) =
         source_policy(call, scope, |project| proof.current().in_project(project))
             .await
@@ -847,7 +879,6 @@ pub(super) async fn authorize_folder_direct_write(
     call: &ToolCallContext<'_>,
     scope: &SpaceContext,
     target: &FolderRef,
-    project: Option<FolderId>,
     class: DocClass,
 ) -> Result<CatalogFolder, PortError> {
     let folder = call
@@ -864,7 +895,7 @@ pub(super) async fn authorize_folder_direct_write(
     let facts = notarium_core::auth::ResourceFacts {
         space: folder.space.clone(),
         class,
-        project,
+        project: folder.project.clone(),
         ancestor_folders: folder.ancestor_folders.clone(),
         folder_write_locked: folder.write_locked,
         note: None,
@@ -987,18 +1018,11 @@ pub(super) async fn authorize_nearest_folder_write(
         call,
         read_scope,
         &anchor.reference,
-        &anchor.ancestor_folders,
+        anchor.project.as_ref(),
         class,
     )
     .await?;
-    let _ = authorize_folder_direct_write(
-        call,
-        write_scope,
-        &anchor.reference,
-        anchor.project.clone(),
-        class,
-    )
-    .await?;
+    let _ = authorize_folder_direct_write(call, write_scope, &anchor.reference, class).await?;
     Ok((anchor, tail))
 }
 

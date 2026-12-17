@@ -545,6 +545,16 @@ pub(super) fn finish_exited_worker(
 }
 
 impl SearchEngine {
+    /// Persistent Tantivy document additions by this engine, including seeds.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn lexical_additions_for_test(&self) -> usize {
+        self.services
+            .writers
+            .document_additions
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Observe the combined scheduler queues in priority order for the release gate.
     #[cfg(feature = "test-support")]
     #[doc(hidden)]

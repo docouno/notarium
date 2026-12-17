@@ -203,6 +203,27 @@ an explicit collision outcome, never silent overwrite. Runtime adapters also
 check volume and full-path constraints. Legacy raw/display metadata remains
 lossless; incompatible vault paths require an explicit mapping/conflict outcome.
 
+## Project handles and service paths
+
+A project at any depth accepts the handle `space/project_slug`. A marked
+Space root also accepts `space`, its canonical short form. Its project name
+defaults to the Space slug. An explicit root project name must contain
+non-whitespace text, contain no control characters and fit within 256 UTF-8 bytes.
+
+The logical project slug can differ from the physical folder name. The slug
+and its Unicode lookup key must each fit 255 UTF-8 bytes and 255 UTF-16 code
+units so the folded key remains valid as a rename alias. Slugs follow the
+filename character and trailing-dot/space restrictions. Device names such as
+`con` are valid logical slugs. The folded names `.abilities`, `.project-abilities`
+and `.notarium` are reserved for services.
+
+The Space keeps its abilities in `.abilities` and a project at the Space root
+uses `.project-abilities`. Every other project uses its own `.abilities`
+directory, including nested projects. For import and publication,
+`ability::is_reserved_path_component` recognizes `.abilities` at any depth and
+`.project-abilities` and `.notarium` directly under the Space root. Pass the
+component's Unicode lookup key and its position relative to the Space root.
+
 ## Required evidence
 
 The mandatory generated-document gate runs at least 10,000 documents plus fixed

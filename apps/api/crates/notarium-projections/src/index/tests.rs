@@ -83,6 +83,7 @@ fn row<'a>(
         id,
         header: NoteSortHeader::new(stamp, stamp, 0, class, lifecycle),
         ancestors: &[],
+        partition: NotePartition::UnassignedOrdinary,
         trashed_ancestor,
         fields,
         tags: &[],
@@ -570,8 +571,8 @@ fn folder_subtree_moves_compose_with_note_replacements_and_purge() {
     let before = IndexView::new(Arc::clone(&map), Arc::new(delta.clone()));
     let members = subtree(&before, moved);
     assert_eq!(members, flags(&[0, 1, 4, 5]));
-    delta.set_subtree_membership(old_parent, &members, false);
-    delta.set_subtree_membership(new_parent, &members, true);
+    delta.set_membership(PostingKey::FolderSubtree(old_parent), &members, false);
+    delta.set_membership(PostingKey::FolderSubtree(new_parent), &members, true);
     let moved_view = IndexView::new(Arc::clone(&map), Arc::new(delta.clone()));
     assert_eq!(subtree(&moved_view, old_parent), flags(&[3]));
     assert_eq!(subtree(&moved_view, new_parent), flags(&[0, 1, 2, 4, 5]));
@@ -590,8 +591,8 @@ fn folder_subtree_moves_compose_with_note_replacements_and_purge() {
     assert_eq!(subtree(&edited, moved), flags(&[1, 3, 4]));
 
     let members = subtree(&edited, moved);
-    delta.set_subtree_membership(new_parent, &members, false);
-    delta.set_subtree_membership(old_parent, &members, true);
+    delta.set_membership(PostingKey::FolderSubtree(new_parent), &members, false);
+    delta.set_membership(PostingKey::FolderSubtree(old_parent), &members, true);
     let reopened = IndexView::new(map, Arc::new(delta));
     let mut folded = make_builder();
     for (dense, parent, ancestors) in [
@@ -624,14 +625,120 @@ fn folder_subtree_moves_compose_with_note_replacements_and_purge() {
 }
 
 #[test]
+fn partition_changes_and_cover_bindings_compose_with_note_replacements() {
+    let scratch = Scratch::new();
+    let mut builder = FastIndexBuilder::default();
+    builder
+        .add_folder(0, &fixture_root(), Lifecycle::Active)
+        .unwrap();
+    let nested = FolderId::from_bytes([7; 16]);
+    builder.add_folder(1, &nested, Lifecycle::Active).unwrap();
+    let fields = Fields::new();
+    let ids = (0..4).map(note).collect::<Vec<_>>();
+    let indexed = |dense: u32, partition| {
+        let mut item = row(
+            dense,
+            &ids[dense as usize],
+            &fields,
+            if dense == 3 {
+                DocClass::Profile
+            } else {
+                DocClass::UserDoc
+            },
+            Lifecycle::Active,
+            false,
+        );
+        if dense == 2 {
+            item.header.parent_dense_folder_id = 1;
+            item.ancestors = &[0];
+        }
+        item.partition = partition;
+        item
+    };
+    for (dense, partition) in [
+        (0, NotePartition::UnassignedOrdinary),
+        (1, NotePartition::UnassignedOrdinary),
+        (2, NotePartition::NearestProject(1)),
+        (3, NotePartition::SpaceService),
+    ] {
+        builder.add_note(indexed(dense, partition)).unwrap();
+    }
+    builder.add_cover(0);
+    let (handle, _) = builder
+        .publish(&scratch.path(0, 1), identity(0, 1))
+        .unwrap();
+    let maps = pool(1);
+    let map = handle.open(&maps).unwrap();
+    let mut delta = L0Delta::default();
+    let view = |delta: &L0Delta| IndexView::new(Arc::clone(&map), Arc::new(delta.clone()));
+    let before = view(&delta);
+    let ordinary = before.posting(&PostingKey::UnassignedOrdinary).unwrap();
+    assert_eq!(ordinary, flags(&[0, 1]));
+    delta.set_membership(PostingKey::UnassignedOrdinary, &ordinary, false);
+    delta.set_membership(PostingKey::NearestProject(0), &ordinary, true);
+    delta.set_membership(PostingKey::CoverNotes, &flags(&[1]), true);
+    for dense in 0..=1 {
+        delta
+            .replace_note(indexed(dense, NotePartition::NearestProject(0)))
+            .unwrap();
+    }
+    let edited = view(&delta);
+    let universe = flags(&[0, 1, 2, 3]);
+    for (key, expected) in [
+        (PostingKey::UnassignedOrdinary, Bitmap::new()),
+        (PostingKey::NearestProject(0), flags(&[0, 1])),
+        (PostingKey::NearestProject(1), flags(&[2])),
+        (PostingKey::SpaceService, flags(&[3])),
+        (PostingKey::CoverNotes, flags(&[0, 1])),
+    ] {
+        assert_eq!(edited.posting(&key).unwrap(), expected);
+        assert_eq!(edited.posting_in(&key, &universe).unwrap(), expected);
+        let mut included = universe.clone();
+        edited.and_posting_inplace(&mut included, &key).unwrap();
+        assert_eq!(included, expected);
+        let mut remaining = universe.clone();
+        edited.andnot_posting_inplace(&mut remaining, &key).unwrap();
+        assert_eq!(remaining, universe.andnot(&expected));
+    }
+    delta.set_membership(PostingKey::CoverNotes, &flags(&[0]), false);
+    delta.remove_note(1);
+    let after = view(&delta);
+    assert!(after.posting(&PostingKey::CoverNotes).unwrap().is_empty());
+    assert_eq!(
+        after.posting(&PostingKey::NearestProject(0)).unwrap(),
+        flags(&[0])
+    );
+    assert_eq!(
+        edited.posting(&PostingKey::CoverNotes).unwrap(),
+        flags(&[0, 1])
+    );
+    assert_eq!(
+        before.posting(&PostingKey::CoverNotes).unwrap(),
+        flags(&[0])
+    );
+    assert_eq!(
+        before.posting(&PostingKey::UnassignedOrdinary).unwrap(),
+        ordinary
+    );
+}
+
+#[test]
 fn large_subtree_delta_keeps_membership_compressed() {
     let mut delta = L0Delta::default();
     let members = Bitmap::from_range(0..100_000);
-    delta.set_subtree_membership(1, &members, false);
-    delta.set_subtree_membership(2, &members, true);
+    delta.set_membership(PostingKey::FolderSubtree(1), &members, false);
+    delta.set_membership(PostingKey::FolderSubtree(2), &members, true);
+    delta.set_membership(PostingKey::NearestProject(1), &members, false);
+    delta.set_membership(PostingKey::NearestProject(2), &members, true);
     assert!(delta.approx_bytes() < 1_024);
-    assert_eq!(delta.tip.subtree_overrides[&1].removed, members);
-    assert_eq!(delta.tip.subtree_overrides[&2].added, members);
+    assert_eq!(
+        delta.tip.memberships[&PostingKey::FolderSubtree(1).encode()].removed,
+        members
+    );
+    assert_eq!(
+        delta.tip.memberships[&PostingKey::FolderSubtree(2).encode()].added,
+        members
+    );
     assert!(delta.tip.notes.is_empty());
 }
 
@@ -814,6 +921,7 @@ fn andnot_posting_inplace_rejects_bucketed_tag() {
                     Lifecycle::Active,
                 ),
                 ancestors: &[0],
+                partition: NotePartition::UnassignedOrdinary,
                 trashed_ancestor: false,
                 fields: &fields,
                 tags: &tags,

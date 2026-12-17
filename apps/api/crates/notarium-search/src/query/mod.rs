@@ -133,6 +133,7 @@ impl SearchEngine {
         let recall = delivery.recall;
         let browse = request.text.trim().is_empty();
         let filtered = request.folder.is_some()
+            || request.exclude_space_service
             || (!request.classes.is_empty() && request.classes != DocClass::all())
             || !matches!(&request.filter.predicate, Predicate::All(items) if items.is_empty());
         let empty_query =
@@ -1067,8 +1068,9 @@ pub(super) enum EligibleChatAccess {
 struct Eligible {
     cut: SnapshotCut,
     classes: BTreeSet<DocClass>,
-    project_root: Option<FolderId>,
     grant_root: Option<FolderId>,
+    includes_pins: bool,
+    exclude_space_service: bool,
     folders: Option<BTreeSet<FolderId>>,
     ordinals: Option<Arc<Bitmap>>,
     chat_folders: Option<Arc<Bitmap>>,
@@ -1115,7 +1117,7 @@ impl Eligible {
             && ctx
                 .auth()
                 .has_readonly_abilities_in_space(&cut.scope.space_id);
-        let note_root = root.filter(|_| !includes_pins);
+        let note_root = root.filter(|pin| !includes_pins && Some(*pin) != query.folder.as_ref());
         let scope_folders = [query.folder.as_ref(), note_root];
         // 1. Validate pure caller-side filter syntax BEFORE probing target folder
         //    existence so malformed filters cannot act as a folder existence oracle.
@@ -1137,8 +1139,12 @@ impl Eligible {
             }
         }
         // 3. Space-schema filter validation & exact note-set evaluation.
+        // An explicit project subtree also bounds a Keeper with individually
+        // pinned Space skills, including receipt rows not yet in the snapshot.
+        let exclude_space_service = query.exclude_space_service
+            || (includes_pins && root.is_some() && query.folder.is_some());
         let mut nodes = snapshot
-            .filter_note_set(&query.filter)
+            .filter_note_set(&query.filter, exclude_space_service)
             .await?
             .map(|set| dense_node_set_to_bitmap(set, cut.generation))
             .transpose()?;
@@ -1182,8 +1188,9 @@ impl Eligible {
         Ok(Self {
             cut,
             classes,
-            project_root: note_root.cloned(),
             grant_root: root.cloned(),
+            includes_pins,
+            exclude_space_service,
             folders,
             ordinals,
             chat_folders,
@@ -1224,18 +1231,17 @@ impl Eligible {
         })
     }
 
-    /// Resolve provider scope only for a remote target, within the vector deadline.
-    /// Broad searches that include pinned reads outside the Keeper's root return
-    /// `None` so project-only remote embedders fail closed, and folder-narrowed
-    /// Keeper searches never borrow a different project's consent.
+    /// A folder filter on a Space-wide grant can include nested projects.
+    /// Only an exact project grant can use that project's remote consent.
+    /// A Keeper that also reads Space skills must narrow to its project.
     async fn query_project(
         &self,
         snapshot: &dyn StructuralSnapshot,
         folder: Option<&FolderId>,
     ) -> Result<Option<FolderRef>, EmbeddingError> {
-        let project = match (&self.project_root, folder) {
-            (Some(root), _) => Some(root.clone()),
-            (None, Some(folder)) => {
+        let project = match (&self.grant_root, self.includes_pins, folder) {
+            (Some(root), false, _) => Some(root.clone()),
+            (Some(bound), true, Some(folder)) => {
                 let enclosing = snapshot.enclosing_project(folder).await.map_err(|error| {
                     if matches!(error, PortError::DeadlineExceeded(_)) {
                         EmbeddingError::BudgetExceeded
@@ -1243,12 +1249,9 @@ impl Eligible {
                         EmbeddingError::ProviderUnavailable
                     }
                 })?;
-                match (&self.grant_root, enclosing) {
-                    (Some(bound), Some(found)) if found != *bound => None,
-                    (_, found) => found,
-                }
+                enclosing.filter(|project| project == bound)
             }
-            (None, None) => None,
+            _ => None,
         };
         Ok(project.map(|folder_id| FolderRef {
             space_id: self.cut.scope.space_id.clone(),
@@ -1275,6 +1278,7 @@ impl Eligible {
         row: &crate::ports::SearchOverlayNote,
     ) -> bool {
         self.classes.contains(&row.document.class())
+            && !(self.exclude_space_service && row.space_service)
             && self
                 .folders
                 .as_ref()

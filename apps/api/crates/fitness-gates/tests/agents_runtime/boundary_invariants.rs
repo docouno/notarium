@@ -1651,6 +1651,7 @@ async fn exercise_two_phase_space_boundary_reads(pg: bool) {
             .search(
                 SpaceContext::new(auth_search.clone(), scope, budget()).unwrap(),
                 SearchQuery {
+                    exclude_space_service: false,
                     text: "zzznonexistenttoken999".into(),
                     filter: make_unrestricted_filter(),
                     classes: BTreeSet::from([DocClass::UserDoc]),
@@ -6423,6 +6424,7 @@ async fn exercise_authored_link_sec7_f4(env: &AuthoredLinkEnv<'_>) -> NoteId {
             fn projects(
                 &self,
                 ctx: SpaceContext,
+                visibility: notarium_core::ports::ProjectVisibility,
                 page: ControlPageRequest,
             ) -> notarium_core::ports::PortFuture<
                 '_,
@@ -6441,7 +6443,7 @@ async fn exercise_authored_link_sec7_f4(env: &AuthoredLinkEnv<'_>) -> NoteId {
                         ))
                     });
                 }
-                self.inner.projects(ctx, page)
+                self.inner.projects(ctx, visibility, page)
             }
             fn project(
                 &self,
@@ -6450,6 +6452,13 @@ async fn exercise_authored_link_sec7_f4(env: &AuthoredLinkEnv<'_>) -> NoteId {
             ) -> notarium_core::ports::PortFuture<'_, notarium_core::ports::ProjectInfo>
             {
                 self.inner.project(ctx, folder)
+            }
+            fn root_project(
+                &self,
+                ctx: SpaceContext,
+            ) -> notarium_core::ports::PortFuture<'_, notarium_core::ports::ProjectInfo>
+            {
+                self.inner.root_project(ctx)
             }
             fn project_by_slug(
                 &self,
@@ -6547,10 +6556,10 @@ async fn exercise_authored_link_sec7_f4(env: &AuthoredLinkEnv<'_>) -> NoteId {
                 &self,
                 ctx: SpaceContext,
                 folder: FolderId,
-                revision: RevisionId,
+                check: notarium_core::ports::FolderWriteCheck,
             ) -> notarium_core::ports::PortFuture<'_, ()> {
                 self.inner
-                    .authorize_folder_subtree_write(ctx, folder, revision)
+                    .authorize_folder_subtree_write(ctx, folder, check)
             }
             fn ensure_space(
                 &self,
@@ -7769,9 +7778,10 @@ impl notarium_core::ports::ControlCatalogPort for HookedCatalog {
     fn projects(
         &self,
         ctx: SpaceContext,
+        visibility: notarium_core::ports::ProjectVisibility,
         page: ControlPageRequest,
     ) -> notarium_core::ports::PortFuture<'_, ControlPage<notarium_core::ports::ProjectInfo>> {
-        self.inner.projects(ctx, page)
+        self.inner.projects(ctx, visibility, page)
     }
     fn project(
         &self,
@@ -7779,6 +7789,12 @@ impl notarium_core::ports::ControlCatalogPort for HookedCatalog {
         folder: notarium_core::model::FolderRef,
     ) -> notarium_core::ports::PortFuture<'_, notarium_core::ports::ProjectInfo> {
         self.inner.project(ctx, folder)
+    }
+    fn root_project(
+        &self,
+        ctx: SpaceContext,
+    ) -> notarium_core::ports::PortFuture<'_, notarium_core::ports::ProjectInfo> {
+        self.inner.root_project(ctx)
     }
     fn project_by_slug(
         &self,
@@ -7887,10 +7903,10 @@ impl notarium_core::ports::ControlCatalogPort for HookedCatalog {
         &self,
         ctx: SpaceContext,
         folder: FolderId,
-        revision: RevisionId,
+        check: notarium_core::ports::FolderWriteCheck,
     ) -> notarium_core::ports::PortFuture<'_, ()> {
         self.inner
-            .authorize_folder_subtree_write(ctx, folder, revision)
+            .authorize_folder_subtree_write(ctx, folder, check)
     }
     fn ensure_space(
         &self,

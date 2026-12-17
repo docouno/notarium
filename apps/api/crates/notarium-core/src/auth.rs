@@ -120,7 +120,16 @@ pub struct SpaceGrant {
     pub role: SpaceRole,
     pub read_classes: BTreeSet<DocClass>,
     pub write_classes: BTreeSet<DocClass>,
+    /// An exact project identity. A project on the Space root is still a pin.
     pub project_root: Option<FolderId>,
+}
+
+impl SpaceGrant {
+    fn allows_project(&self, project: Option<&FolderId>) -> bool {
+        self.project_root
+            .as_ref()
+            .is_none_or(|pin| project == Some(pin))
+    }
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -513,9 +522,9 @@ pub enum ChatAudience {
 pub struct ResourceFacts {
     pub space: Space,
     pub class: DocClass,
-    /// Nearest enclosing canonical project, if any. Scoped authorization
-    /// still checks the complete ancestry below.
+    /// Nearest project for ordinary content, or `None` for Space-level data.
     pub project: Option<FolderId>,
+    /// Leaf first. Used for structural filters and path presentation.
     pub ancestor_folders: Vec<FolderId>,
     pub folder_write_locked: bool,
     pub note: Option<NoteId>,
@@ -1041,7 +1050,7 @@ impl EngineAuthContext {
             .get(&space)
             .cloned()
             .ok_or(DomainError::ResourceNotFound)?;
-        if grant.project_root.is_some() && grant.project_root != project_root {
+        if !grant.allows_project(project_root.as_ref()) {
             return Err(DomainError::validation(ValidationReason::ScopeMismatch));
         }
         let may_pin_outside_project =
@@ -1176,7 +1185,7 @@ impl EngineAuthContext {
     }
 
     /// Keep the same authenticated credential and confine this operation to one
-    /// project. Canonical writes check live folder ancestry against this pin.
+    /// project. Canonical writes check live project membership against this pin.
     pub fn restrict_to_project(&self, project: &FolderRef) -> DomainResult<Self> {
         if self.is_instance_space(&project.space_id) || self.inactive_management_space.is_some() {
             return Err(DomainError::AccessDenied);
@@ -1186,11 +1195,7 @@ impl EngineAuthContext {
             .get(&project.space_id)
             .ok_or(DomainError::ResourceNotFound)?
             .clone();
-        if grant
-            .project_root
-            .as_ref()
-            .is_some_and(|root| root != &project.folder_id)
-        {
+        if !grant.allows_project(Some(&project.folder_id)) {
             return Err(DomainError::SpaceReadOnly);
         }
         grant.project_root = Some(project.folder_id.clone());
@@ -1644,9 +1649,7 @@ impl EngineAuthContext {
         let Some(grant) = self.spaces.get(space) else {
             return BTreeSet::new();
         };
-        if let Some(root) = &grant.project_root
-            && project != Some(root)
-        {
+        if !grant.allows_project(project) {
             return BTreeSet::new();
         }
         grant.read_classes.clone()
@@ -1667,7 +1670,7 @@ impl EngineAuthContext {
         let mut spaces = BTreeMap::new();
         for (id, wanted) in requested {
             let parent = self.spaces.get(&id).ok_or(DomainError::ResourceNotFound)?;
-            if parent.project_root.is_some() && wanted.project_root != parent.project_root {
+            if !parent.allows_project(wanted.project_root.as_ref()) {
                 return Err(DomainError::validation(ValidationReason::ScopeMismatch));
             }
             let role = match (parent.role, wanted.role) {
@@ -1726,13 +1729,57 @@ impl EngineAuthContext {
         if self.is_instance_space(space) {
             return false;
         }
-        self.spaces.get(space).is_some_and(|grant| {
-            grant
-                .project_root
-                .as_ref()
-                .is_none_or(|root| root == project)
-        })
+        self.spaces
+            .get(space)
+            .is_some_and(|grant| grant.allows_project(Some(project)))
     }
+    /// Length of the visible prefix of an authorized, leaf-first folder chain.
+    /// The project itself remains visible even when its parent is hidden.
+    pub fn visible_ancestor_count(
+        &self,
+        space: &SpaceId,
+        ancestors: &[FolderId],
+    ) -> DomainResult<usize> {
+        let grant = self
+            .spaces
+            .get(space)
+            .ok_or(DomainError::ResourceNotFound)?;
+        match &grant.project_root {
+            None => Ok(ancestors.len()),
+            Some(pin) => ancestors
+                .iter()
+                .position(|id| id == pin)
+                .map(|index| index + 1)
+                .ok_or(DomainError::ResourceNotFound),
+        }
+    }
+
+    /// Rebase an authorized canonical folder or note path for delivery. Pass
+    /// the complete folder chain from the containing folder to the Space root.
+    pub fn visible_folder_path(
+        &self,
+        space: &SpaceId,
+        ancestors: &[FolderId],
+        mut path: &str,
+    ) -> DomainResult<String> {
+        let visible = self.visible_ancestor_count(space, ancestors)?;
+        // The root has no path segment.
+        for _ in 0..(ancestors.len() - visible).saturating_sub(1) {
+            path = path.split_once('/').ok_or(DomainError::ResourceNotFound)?.1;
+        }
+        Ok(path.to_owned())
+    }
+
+    /// Authorize and render a note path, including a Keeper's explicitly
+    /// approved Space-level ability outside its project.
+    pub fn visible_note_path(&self, facts: &ResourceFacts, path: &str) -> DomainResult<String> {
+        self.can_view_resource(facts)?;
+        if facts.project.is_none() {
+            return Ok(path.to_owned());
+        }
+        self.visible_folder_path(&facts.space.id, &facts.ancestor_folders, path)
+    }
+
     /// Retain the credential and its existing ceilings in one admitted Space.
     pub fn restrict_to_space(&self, space: &SpaceId) -> DomainResult<Self> {
         let grant = self
@@ -2414,13 +2461,21 @@ impl EngineAuthContext {
         Ok(grant)
     }
 
-    /// Witness-level document-class visibility guard shared by `ClassEgressFence`
-    /// note, note-bucket, and skill-space witness validators.
+    fn has_pinned_ability(&self, space: &SpaceId, note: Option<&NoteId>) -> bool {
+        note.is_some_and(|id| {
+            self.readonly_abilities().contains(&NoteRef {
+                space_id: space.clone(),
+                note_id: id.clone(),
+            })
+        })
+    }
+
+    /// Common visibility rule for resources and retained egress witnesses.
     pub(crate) fn can_view_class_in_space(
         &self,
         space: &Space,
         class: DocClass,
-        note: Option<&NoteRef>,
+        note: Option<&NoteId>,
         project: Option<&FolderId>,
     ) -> DomainResult<()> {
         let grant = self.can_view_space_metadata(space)?;
@@ -2429,39 +2484,15 @@ impl EngineAuthContext {
         {
             return Err(DomainError::ResourceNotFound);
         }
-        let is_pinned = note.is_some_and(|n| self.readonly_abilities().contains(n));
-        if matches!(self.kind, PrincipalKind::Keeper(_)) && class == DocClass::Skill && !is_pinned {
-            return Err(DomainError::ResourceNotFound);
+        if matches!(self.kind, PrincipalKind::Keeper(_)) && class == DocClass::Skill {
+            if !self.has_pinned_ability(&space.id, note) {
+                return Err(DomainError::ResourceNotFound);
+            }
+            if project.is_none() && !self.readonly_abilities_in_project_only() {
+                return Ok(());
+            }
         }
-        if grant
-            .project_root
-            .as_ref()
-            .is_some_and(|root| project != Some(root))
-            && !(matches!(self.kind, PrincipalKind::Keeper(_))
-                && class == DocClass::Skill
-                && project.is_none()
-                && is_pinned
-                && !self.readonly_abilities_in_project_only())
-        {
-            return Err(DomainError::ResourceNotFound);
-        }
-        Ok(())
-    }
-
-    /// Witness-level folder/space visibility guard shared by `ClassEgressFence`
-    /// folder, folder-bucket, and space-wide witness validators.
-    pub(crate) fn can_view_folder_in_space(
-        &self,
-        space: &Space,
-        folder: Option<&FolderId>,
-        project: Option<&FolderId>,
-    ) -> DomainResult<()> {
-        let grant = self.can_view_space_metadata(space)?;
-        if grant
-            .project_root
-            .as_ref()
-            .is_some_and(|root| folder != Some(root) && project != Some(root))
-        {
+        if !grant.allows_project(project) {
             return Err(DomainError::ResourceNotFound);
         }
         Ok(())
@@ -2508,18 +2539,8 @@ impl EngineAuthContext {
     /// Metadata visibility check that never mutates shared branch taint.
     /// Content reading and provider egress must still call `check_folder_read`
     /// and commit the returned `PendingTaint` on delivery.
-    pub fn can_view_folder(
-        &self,
-        space: &Space,
-        folder: &FolderId,
-        ancestors: &[FolderId],
-    ) -> DomainResult<()> {
-        let grant = self.can_view_space_metadata(space)?;
-        if grant
-            .project_root
-            .as_ref()
-            .is_some_and(|root| root != folder && !ancestors.contains(root))
-        {
+    pub fn can_view_folder(&self, space: &Space, project: Option<&FolderId>) -> DomainResult<()> {
+        if !self.can_view_space_metadata(space)?.allows_project(project) {
             return Err(DomainError::ResourceNotFound);
         }
         Ok(())
@@ -2528,41 +2549,12 @@ impl EngineAuthContext {
     /// Content reading and provider egress must still call `check_read` and
     /// commit the returned `PendingTaint` on delivery.
     pub fn can_view_resource(&self, resource: &ResourceFacts) -> DomainResult<()> {
-        let grant = self
-            .spaces
-            .get(&resource.space.id)
-            .ok_or(DomainError::ResourceNotFound)?;
-        if resource.space.lifecycle != SpaceLifecycle::Active
-            || !grant.read_classes.contains(&resource.class)
-            || (resource.space.kind == SpaceKind::Instance && resource.class != DocClass::Skill)
-        {
-            return Err(DomainError::ResourceNotFound);
-        }
-        let is_pinned_ability = resource.note.as_ref().is_some_and(|note_id| {
-            self.readonly_abilities().contains(&NoteRef {
-                space_id: resource.space.id.clone(),
-                note_id: note_id.clone(),
-            })
-        });
-        if matches!(self.kind, PrincipalKind::Keeper(_))
-            && resource.class == DocClass::Skill
-            && !is_pinned_ability
-        {
-            return Err(DomainError::ResourceNotFound);
-        }
-        if grant
-            .project_root
-            .as_ref()
-            .is_some_and(|root| !resource.ancestor_folders.contains(root))
-            && !(matches!(self.kind, PrincipalKind::Keeper(_))
-                && resource.class == DocClass::Skill
-                && resource.project.is_none()
-                && is_pinned_ability
-                && !self.readonly_abilities_in_project_only())
-        {
-            return Err(DomainError::ResourceNotFound);
-        }
-        Ok(())
+        self.can_view_class_in_space(
+            &resource.space,
+            resource.class,
+            resource.note.as_ref(),
+            resource.project.as_ref(),
+        )
     }
     /// Checks whether a `DocClass::Skill` note is visible for slug-shadowing
     /// resolution during schedule approval pinning (bypassing a Keeper's
@@ -2582,19 +2574,18 @@ impl EngineAuthContext {
         {
             return false;
         }
-        if let Some(root) = &grant.project_root
-            && !resource.ancestor_folders.contains(root)
-        {
-            let allow_space_skill = matches!(self.kind, PrincipalKind::Keeper(_))
+        grant.allows_project(resource.project.as_ref())
+            || (matches!(self.kind, PrincipalKind::Keeper(_))
                 && !self.readonly_abilities_in_project_only()
                 && is_space_scope
-                && resource.project.is_none();
-            if !allow_space_skill {
-                return false;
-            }
-        }
-        true
+                && resource.project.is_none())
     }
+    fn pending_space_read(&self, space: &Space) -> PendingTaint {
+        let external = space.kind != SpaceKind::Instance
+            && self.write_space.as_ref().is_some_and(|id| id != &space.id);
+        PendingTaint::from_external(external)
+    }
+
     /// Pure Space-boundary read check: returns `Err(ResourceNotFound)` if the
     /// caller lacks membership or the Space is inactive (zero taint), `CLEAN`
     /// for `SpaceKind::Instance` or the caller's own `pinned_write_space` (or
@@ -2602,35 +2593,31 @@ impl EngineAuthContext {
     /// non-Instance Active admitted Space.
     pub fn check_space_boundary(&self, space: &Space) -> DomainResult<PendingTaint> {
         self.can_view_space_metadata(space)?;
-        let external = space.kind != SpaceKind::Instance
-            && self.write_space.as_ref().is_some_and(|id| id != &space.id);
-        Ok(PendingTaint::from_external(external))
+        Ok(self.pending_space_read(space))
     }
+    /// Space-level metadata requires a whole-Space grant, even when the
+    /// physical root is also a project.
+    pub fn check_space_wide_read(&self, space: &Space) -> DomainResult<PendingTaint> {
+        self.check_folder_read(space, None)
+    }
+
     /// Folder metadata has no document class. It still requires a nonempty read
-    /// grant and current ancestry, and returns a linear `PendingTaint` so callers
+    /// grant and current project, and returns a linear `PendingTaint` so callers
     /// commit cross-space branch taint only upon actual delivery.
     /// `SpaceKind::Instance` reads are exempt from cross-space branch taint.
     pub fn check_folder_read(
         &self,
         space: &Space,
-        folder: &FolderId,
-        ancestors: &[FolderId],
+        project: Option<&FolderId>,
     ) -> DomainResult<PendingTaint> {
-        self.can_view_folder(space, folder, ancestors)?;
-        let external = space.kind != SpaceKind::Instance
-            && self.write_space.as_ref().is_some_and(|id| id != &space.id);
-        Ok(PendingTaint::from_external(external))
+        self.can_view_folder(space, project)?;
+        Ok(self.pending_space_read(space))
     }
     /// Pure read authorization check returning a linear `PendingTaint` that must
     /// be committed only once the checked resource is delivered.
     pub fn check_read(&self, resource: &ResourceFacts) -> DomainResult<PendingTaint> {
         self.can_view_resource(resource)?;
-        let external = resource.space.kind != SpaceKind::Instance
-            && self
-                .write_space
-                .as_ref()
-                .is_some_and(|space| space != &resource.space.id);
-        Ok(PendingTaint::from_external(external))
+        Ok(self.pending_space_read(&resource.space))
     }
     /// Candidate filter for the current principal's personal threads, before a
     /// search result supplies a specific thread identity.
@@ -2786,9 +2773,7 @@ impl EngineAuthContext {
         if space.lifecycle != SpaceLifecycle::Active {
             return Err(DomainError::ResourceNotFound);
         }
-        if let Some(root) = &grant.project_root
-            && project != Some(root)
-        {
+        if !grant.allows_project(project) {
             return Err(DomainError::ResourceNotFound);
         }
         if tainted && space.kind == SpaceKind::Shared {
@@ -3049,19 +3034,10 @@ impl EngineAuthContext {
                 .spaces
                 .get(&resource.space.id)
                 .ok_or(DomainError::ResourceNotFound)?;
-            let is_pinned_ability = resource.note.as_ref().is_some_and(|note_id| {
-                self.readonly_abilities().contains(&NoteRef {
-                    space_id: resource.space.id.clone(),
-                    note_id: note_id.clone(),
-                })
-            });
-            if grant
-                .project_root
-                .as_ref()
-                .is_some_and(|root| !resource.ancestor_folders.contains(root))
+            if !grant.allows_project(resource.project.as_ref())
                 || (matches!(self.kind, PrincipalKind::Keeper(_))
                     && resource.class == DocClass::Skill
-                    && !is_pinned_ability)
+                    && !self.has_pinned_ability(&resource.space.id, resource.note.as_ref()))
                 || (resource.note.is_some()
                     && !grant.read_classes.contains(&resource.class)
                     && !grant.write_classes.contains(&resource.class))
@@ -3235,19 +3211,23 @@ mod keeper_narrowing_tests {
             space: space.clone(),
             class: DocClass::Skill,
             note: Some(skill_note.clone()),
-            ancestor_folders: vec![root_folder.clone()],
+            ancestor_folders: vec![FolderId::from_bytes([0x55; 16]), root_folder.clone()],
             project: None,
             folder_write_locked: false,
         };
         assert!(keeper.can_view_resource(&space_root_skill).is_ok());
         assert!(
             keeper
-                .can_view_class_in_space(&space, DocClass::Skill, Some(&pinned), None)
+                .can_view_class_in_space(&space, DocClass::Skill, Some(&pinned.note_id), None)
                 .is_ok()
         );
         // Moved into sibling project B: must be rejected by project_root confinement.
         let moved_to_sibling = ResourceFacts {
-            ancestor_folders: vec![root_folder, proj_b.clone()],
+            ancestor_folders: vec![
+                FolderId::from_bytes([0x56; 16]),
+                proj_b.clone(),
+                root_folder,
+            ],
             project: Some(proj_b.clone()),
             ..space_root_skill
         };
@@ -3256,7 +3236,12 @@ mod keeper_narrowing_tests {
             Err(DomainError::ResourceNotFound)
         ));
         assert!(matches!(
-            keeper.can_view_class_in_space(&space, DocClass::Skill, Some(&pinned), Some(&proj_b)),
+            keeper.can_view_class_in_space(
+                &space,
+                DocClass::Skill,
+                Some(&pinned.note_id),
+                Some(&proj_b)
+            ),
             Err(DomainError::ResourceNotFound)
         ));
     }

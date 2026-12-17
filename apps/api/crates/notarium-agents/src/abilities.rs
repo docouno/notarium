@@ -15,7 +15,7 @@ use notarium_core::{
         ResolvedMemoryTarget, SpaceContext,
         catalog::{
             AbilitySummary, CatalogDisclosure, CatalogFolder, CatalogNote, CatalogSpace,
-            ControlCatalogPort, EnsureCatalogSpace, ScheduleAbilityLease,
+            ControlCatalogPort, EnsureCatalogSpace, FolderWriteCheck, ScheduleAbilityLease,
         },
         control::*,
         provider::{
@@ -126,9 +126,10 @@ impl<C: ControlCatalogPort + ?Sized> ControlCatalogPort for SystemAbilityCatalog
     fn projects(
         &self,
         ctx: SpaceContext,
+        visibility: ProjectVisibility,
         page: ControlPageRequest,
     ) -> PortFuture<'_, ControlPage<ProjectInfo>> {
-        self.owned.projects(ctx, page)
+        self.owned.projects(ctx, visibility, page)
     }
 
     fn project(&self, ctx: SpaceContext, project: FolderRef) -> PortFuture<'_, ProjectInfo> {
@@ -137,6 +138,10 @@ impl<C: ControlCatalogPort + ?Sized> ControlCatalogPort for SystemAbilityCatalog
 
     fn project_by_slug(&self, ctx: SpaceContext, slug: String) -> PortFuture<'_, ProjectInfo> {
         self.owned.project_by_slug(ctx, slug)
+    }
+
+    fn root_project(&self, ctx: SpaceContext) -> PortFuture<'_, ProjectInfo> {
+        self.owned.root_project(ctx)
     }
 
     fn list_space_abilities(
@@ -316,10 +321,10 @@ impl<C: ControlCatalogPort + ?Sized> ControlCatalogPort for SystemAbilityCatalog
         &self,
         ctx: SpaceContext,
         folder: FolderId,
-        expected: RevisionId,
+        check: FolderWriteCheck,
     ) -> PortFuture<'_, ()> {
         self.owned
-            .authorize_folder_subtree_write(ctx, folder, expected)
+            .authorize_folder_subtree_write(ctx, folder, check)
     }
 
     fn note(&self, ctx: AccountContext, note: NoteRef) -> PortFuture<'_, CatalogNote> {

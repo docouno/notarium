@@ -89,13 +89,13 @@ macro_rules! tools {
 }
 
 tools! {
-    StartSession("start_session", "Start or resume a session and load workspace context.", Context, false),
+    StartSession("start_session", "Start or resume a session. Select a project by space/slug or a root project by space.", Context, false),
     ListAbilities("list_abilities", "List visible roles and skills.", Ability, false),
     UseRole("use_role", "Activate a role and load its instructions and skills.", Ability, false),
     UseSkill("use_skill", "Load instructions from an effective skill.", Ability, false),
     Whoami("whoami", "Inspect your current workspace access.", Context, false),
-    GetMyProjects("get_my_projects", "List the projects you can access.", List, false),
-    ListNotes("list_notes", "List notes and folders at a workspace path.", List, false),
+    GetMyProjects("get_my_projects", "List visible, unarchived projects and their handles.", List, false),
+    ListNotes("list_notes", "List child folders and notes. Opening a project includes notes in its visible subtree.", List, false),
     Search("search", "Search visible notes.", Search, false),
     GetNote("get_note", "Read a note and its current revision.", Read, false),
     Recall("recall", "Collect related note context within a token budget.", Search, false),
@@ -115,7 +115,7 @@ tools! {
     RenameNote("rename_note", "Change the title of a note.", Mutation, true),
     MoveFolder("move_folder", "Move a folder within its Space.", Mutation, true),
     RenameFolder("rename_folder", "Rename a workspace folder.", Mutation, true),
-    RenameProject("rename_project", "Rename a project and update its handle.", Mutation, true),
+    RenameProject("rename_project", "Change a project's slug and optional display name.", Mutation, true),
 }
 
 #[derive(Clone, Debug, Serialize)]

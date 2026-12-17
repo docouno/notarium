@@ -63,9 +63,11 @@ carrier syntax before writing notes or folders. The expansion ratio uses the
 full compressed byte range occupied by each ZIP entry, including any bytes
 after the end of its compressed stream. The reader also checks the actual output
 length and CRC-32 and enforces independent per-carrier and total output limits.
-The importer accepts ordinary and encrypted notes. Encrypted notes occupy
-their paths but cannot be link targets by name. Preflight rejects reserved
-folder pages (`index.md`), structural `.abilities/` directories and Skill carriers.
+The importer creates ordinary folders and accepts ordinary and encrypted
+notes. Encrypted notes occupy their paths but cannot be link targets by name.
+Preflight rejects folder pages (`index.md`), Skill, AgentMemory and Profile
+carriers. It rejects `.abilities/` at every depth and `.project-abilities/`
+and `.notarium/` directly under the Space root, including case variants.
 It rejects non-Markdown files such as exported chat transcripts before
 applying the note size limit or decoding the file. A carrier can have
 up to 4,096 internal link candidates. Exceeding that limit fails the whole
@@ -124,8 +126,9 @@ cancellation every 128 KiB.
 
 Export cuts record one history, Space sequence and privacy generation. The
 compact cut has a 50 ms SQL transaction budget. It captures paths, the active
-field schema's immutable carrier revision, Skill notes under `.abilities/` and chat
-metadata before reading CAS. Each UTF-8 path must fit the ZIP name field.
+field schema's immutable carrier revision, Skill notes under `.abilities/`
+and `.project-abilities/`, and chat metadata before reading CAS. Each UTF-8
+path must fit the ZIP name field.
 Export allows 64 MiB in total for paths and chat titles and a separate 64 MiB
 for normalized file and directory keys. JSONL chat entries preserve
 model text, tool calls, tool result IDs, interruptions and compaction boundaries
@@ -298,8 +301,22 @@ retries the recorded deletion with backoff.
   timestamps and revision pointers for folders, notes and threads, including
   Skill notes. A retained note's title and update sequence must match
   its current revision and visibility cutoff. Title and slug lookup keys
-  must match the keys used by the writer. A folder's lifecycle must
-  agree with its revision. Each chat entry must resolve to the thread event
+  must match the keys used by the writer. A folder's lifecycle, project slug,
+  archive status and root project display name must agree with its revision.
+  The root starts as an ordinary folder at sequence zero. Personal and shared
+  Spaces can later mark it and folders at any depth as projects outside
+  reserved paths. The verifier checks physical folder names separately from
+  logical project slugs. Each project alias needs a valid folded slug, a
+  project in the same Space and a creation sequence within the cut.
+  The Space's `.abilities/` and the root project's `.project-abilities/`
+  can each hold up to 512 active skills. Each nested project has its own
+  limit in `.abilities/`. PostgreSQL replays folder ancestry from
+  the spool when the bounded parent cache fills.
+  A fixed memory slot must match its AgentMemory revision, category and
+  deterministic note ID. A user slot belongs to the owner of the personal
+  Space and lives at its root. A project slot lives directly in its project.
+  Purged heads cannot retain a slot.
+  Each chat entry must resolve to the thread event
   and revision that supply its timestamp at export. Stored chat bodies
   and pending inputs must fit the message limit and contain valid UTF-8.
   Structured model replies and recorded branch scopes must decode within

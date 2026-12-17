@@ -4,11 +4,14 @@
 //!
 //! Run with the checkout fixture launcher for a tree-attributed JSON report.
 
+#[path = "d3_benchmarks/folders.rs"]
+mod folders;
 #[path = "d3_benchmarks/interactive.rs"]
 mod interactive;
 #[path = "d3_benchmarks/writer_samples.rs"]
 mod writer_samples;
 
+use folders::{FolderSamples, Topology};
 use writer_samples::WriterEditSamples;
 
 use std::{
@@ -560,12 +563,20 @@ struct BoardFirstSlotMetrics {
 #[derive(Clone, Debug, Default, Serialize)]
 struct FolderMoveMetrics {
     backend: &'static str,
+    topology: Topology,
     moves_requested: usize,
     seeded_descendant_folders: usize,
     seeded_descendant_notes: usize,
     total_seeded_descendants: usize,
     moves_executed: usize,
     descendant_rows_modified: Option<u64>,
+    mark_project_us: Option<f64>,
+    mark_descendant_rows_modified: Option<u64>,
+    edit_probe_writes: Option<u64>,
+    folder_checks: Option<PercentilesUs>,
+    note_class_checks: Option<PercentilesUs>,
+    depth_checks: Option<PercentilesUs>,
+    restricted_class_probe_scans: u64,
     verified_alias_rows: usize,
     last_verified_move_seq: Option<SpaceSeq>,
     latency: Option<PercentilesUs>,
@@ -655,10 +666,19 @@ fn maintenance_ctx(purpose: ServicePurpose) -> MaintenanceContext {
 }
 
 fn build_owner_auth(scope: &HistoryScope, principal: PrincipalId) -> EngineAuthContext {
+    owner_auth(scope, principal, DocClass::all(), false)
+}
+
+fn owner_auth(
+    scope: &HistoryScope,
+    principal: PrincipalId,
+    write_classes: BTreeSet<DocClass>,
+    management: bool,
+) -> EngineAuthContext {
     let grant = SpaceGrant {
         role: SpaceRole::Owner,
         read_classes: DocClass::all(),
-        write_classes: DocClass::all(),
+        write_classes,
         project_root: None,
     };
     let verified = VerifiedHuman::attest(
@@ -667,7 +687,7 @@ fn build_owner_auth(scope: &HistoryScope, principal: PrincipalId) -> EngineAuthC
         BTreeMap::from([(scope.space_id.clone(), grant)]),
         true,
     );
-    EngineAuthContext::for_human(verified)
+    EngineAuthContext::for_human(verified.with_human_management(management))
 }
 
 fn fast_space_ctx(auth: &EngineAuthContext, scope: &HistoryScope) -> SpaceContext {
@@ -2346,16 +2366,18 @@ async fn measure_board_moves(
 async fn run_folder_100k_move_benchmark(
     store: &CanonicalStore,
     backend_label: &'static str,
+    topology: Topology,
     descendant_folders: usize,
     descendant_notes: usize,
     move_iters: usize,
 ) -> FolderMoveMetrics {
     let mut metrics = FolderMoveMetrics {
         backend: backend_label,
+        topology,
         moves_requested: move_iters,
         ..Default::default()
     };
-    let mut samples = Vec::with_capacity(move_iters);
+    let mut samples = FolderSamples::default();
     metrics.failure = measure_folder_moves(
         store,
         descendant_folders,
@@ -2365,10 +2387,7 @@ async fn run_folder_100k_move_benchmark(
     )
     .await
     .err();
-    metrics.moves_executed = samples.len();
-    if !samples.is_empty() {
-        metrics.latency = Some(compute_percentiles_from_ns(samples));
-    }
+    samples.report(&mut metrics);
     metrics
 }
 
@@ -2377,7 +2396,7 @@ async fn measure_folder_moves(
     descendant_folders: usize,
     descendant_notes: usize,
     metrics: &mut FolderMoveMetrics,
-    samples: &mut Vec<u64>,
+    samples: &mut FolderSamples,
 ) -> Result<(), MoveFailure> {
     let owner = PrincipalId::from_bytes([0x71; 16]);
     let space = store
@@ -2398,10 +2417,30 @@ async fn measure_folder_moves(
     let parent_a = FolderId::from_bytes([0x75; 16]);
     let parent_b = FolderId::from_bytes([0x76; 16]);
     let moving_folder = FolderId::from_bytes([0x77; 16]);
+    let nested = metrics.topology != Topology::Plain;
+    let auth = owner_auth(&space.scope, owner.clone(), DocClass::all(), nested);
+    if auth.has_cap(notarium_core::auth::Cap::AbilityWrite) != nested
+        || auth.spaces()[&space.scope.space_id].write_classes != DocClass::all()
+    {
+        return Err(MoveFailure::new(
+            "verify_move_grant",
+            None,
+            None,
+            format!("unexpected write authority for {:?}", metrics.topology),
+        ));
+    }
+    if nested {
+        folders::mark(store, &auth, &space.scope, &space.root_folder_id, "home").await?;
+    }
 
     for (fid, parent, slug, name) in [
         (parent_a.clone(), None, "parent-a", "Parent A"),
-        (parent_b.clone(), None, "parent-b", "Parent B"),
+        (
+            parent_b.clone(),
+            nested.then(|| parent_a.clone()),
+            "parent-b",
+            "Parent B",
+        ),
         (
             moving_folder.clone(),
             Some(parent_a.clone()),
@@ -2409,6 +2448,7 @@ async fn measure_folder_moves(
             "Moving Subtree",
         ),
     ] {
+        let project = nested && fid != moving_folder;
         store
             .create_folder(CreateFolderSpec {
                 scope: space.scope.clone(),
@@ -2417,8 +2457,8 @@ async fn measure_folder_moves(
                 parent,
                 slug: slug.to_owned(),
                 display_name: name.to_owned(),
-                is_project: false,
-                project_slug: None,
+                is_project: project,
+                project_slug: project.then(|| slug.to_owned()),
                 actor: owner.clone(),
                 timestamp: None,
             })
@@ -2428,14 +2468,12 @@ async fn measure_folder_moves(
 
     let sid = space.scope.space_id.as_str();
     let actor_str = owner.as_str();
-    let mut seq_cursor = store
+    let moving_created_seq = store
         .read_space(&space.scope.space_id)
         .await
         .map_err(|err| MoveFailure::port("read_seed_space", None, None, err))?
         .last_seq
         .get();
-
-    let moving_created_seq = seq_cursor;
 
     // Bulk-seed `descendant_folders` nested child folders under `moving_folder` (multi-level tree)
     let mut sub_folder_ids = Vec::with_capacity(descendant_folders);
@@ -2446,7 +2484,17 @@ async fn measure_folder_moves(
         sub_folder_ids.push(FolderId::from_bytes(fb));
     }
 
-    for chunk_start in (0..descendant_folders).step_by(500) {
+    // Keep the storage fixture the same size, with two real revision/CAS
+    // chains so both sides of a nested project boundary can be read back.
+    let probes =
+        folders::Probes::seed(store, &space, &moving_folder, &sub_folder_ids, nested).await?;
+    let mut seq_cursor = store
+        .read_space(&space.scope.space_id)
+        .await
+        .map_err(|err| MoveFailure::port("read_probe_sequence", None, None, err))?
+        .last_seq
+        .get();
+    for chunk_start in (2..descendant_folders).step_by(500) {
         let chunk_end = (chunk_start + 500).min(descendant_folders);
         let mut sql = String::from(
             "INSERT INTO folder_heads (
@@ -2486,7 +2534,7 @@ async fn measure_folder_moves(
     } else {
         "'\\x1111111111111111111111111111111111111111111111111111111111111111'::bytea"
     };
-    for chunk_start in (0..descendant_notes).step_by(500) {
+    for chunk_start in (2..descendant_notes).step_by(500) {
         let chunk_end = (chunk_start + 500).min(descendant_notes);
         let mut sql = String::from(
             "INSERT INTO note_heads (
@@ -2506,11 +2554,7 @@ async fn measure_folder_moves(
             nb[0] = 0x79;
             nb[8..16].copy_from_slice(&(idx as u64).to_be_bytes());
             let nid = NoteId::from_bytes(nb);
-            let parent_id = if sub_folder_ids.is_empty() {
-                moving_folder.as_str()
-            } else {
-                sub_folder_ids[idx % sub_folder_ids.len()].as_str()
-            };
+            let parent_id = sub_folder_ids[idx % sub_folder_ids.len()].as_str();
             sql.push_str(&format!(
                 "('{sid}', '{}', '{parent_id}', 'n-{idx}', 'n-{idx}', 'Note {idx}', 'note {idx}', \
                  'user-doc', 'rev_20000000{:024x}', {dummy_digest_lit}, 128, \
@@ -2566,20 +2610,47 @@ async fn measure_folder_moves(
         ));
     }
 
-    let exclude_ancestors = format!(
-        "ROW_ALIAS.folder_id NOT IN ('{}','{}','{}','{}')",
-        space.root_folder_id.as_str(),
-        parent_a.as_str(),
-        parent_b.as_str(),
-        moving_folder.as_str(),
-    );
+    let other_heads = format!("ROW_ALIAS.folder_id <> '{moving_folder}'");
+    let other_revisions =
+        format!("ROW_ALIAS.entity_type <> 'folder' OR ROW_ALIAS.entity_key <> '{moving_folder}'");
     install_row_write_counter(
         store,
         metrics.backend.starts_with("sqlite"),
-        &[("folder_heads", &exclude_ancestors), ("note_heads", "TRUE")],
+        &[
+            ("folder_heads", &other_heads),
+            ("note_heads", "TRUE"),
+            ("revisions", &other_revisions),
+        ],
     )
     .await
     .map_err(|err| MoveFailure::port("install_write_counter", None, None, err))?;
+
+    let promoted = metrics.topology == Topology::NestedProject;
+    let mut moving_previous_seq = moving_created_seq;
+    if promoted {
+        let (receipt, elapsed_us) =
+            folders::mark(store, &auth, &space.scope, &moving_folder, "branch").await?;
+        metrics.mark_project_us = Some(elapsed_us);
+        seq_cursor += 1;
+        moving_previous_seq = receipt.get();
+        let writes = observed_row_writes(store)
+            .await
+            .map_err(|err| MoveFailure::port("read_mark_counter", None, Some(receipt), err))?;
+        metrics.mark_descendant_rows_modified = Some(writes);
+        if moving_previous_seq != seq_cursor || writes != 0 {
+            return Err(MoveFailure::new(
+                "verify_mark_project",
+                None,
+                Some(receipt),
+                format!(
+                    "expected sequence {seq_cursor} and no descendant writes, observed {writes}"
+                ),
+            ));
+        }
+    }
+    let moving_rev_seq = moving_created_seq + u64::from(promoted);
+    let mut moving_revision =
+        folders::check_restricted_grant(store, &space, &moving_folder, metrics).await?;
 
     // This one read snapshot must reflect the receipt, the new head and its predecessor.
     // Every valid alias slot has a unique primary key. Requiring all rows to be valid
@@ -2604,18 +2675,22 @@ async fn measure_folder_moves(
                  WHERE f.space_id = '{sid}' AND f.folder_id = '{moving}'
                  AND f.parent_folder_id = CASE WHEN step.n % 2 = 1 THEN '{b}' ELSE '{a}' END
                  AND f.slug_fold = 'moving-subtree' AND f.lifecycle_state = 'active'
-                 AND f.created_seq = {moving_created_seq} AND f.rev_seq = {moving_created_seq} + step.n
+                 AND f.is_project = {is_project} AND f.project_archived = 0
+                 AND (f.is_project = 0 OR f.project_slug = 'branch')
+                 AND f.created_seq = {moving_created_seq} AND f.rev_seq = {moving_rev_seq} + step.n
                  AND f.updated_seq = step.last_seq AND r.space_seq = step.last_seq
                  AND r.visibility_seq = step.last_seq AND r.entity_type = 'folder' AND r.entity_key = f.folder_id
                  AND r.history_incarnation = step.history_incarnation
                  AND prev.entity_type = 'folder' AND prev.entity_key = f.folder_id
                  AND prev.history_incarnation = step.history_incarnation
-                 AND prev.space_seq = CASE WHEN step.n = 1 THEN {moving_created_seq} ELSE step.last_seq - 1 END
+                 AND prev.space_seq = CASE WHEN step.n = 1 THEN {moving_previous_seq} ELSE step.last_seq - 1 END
              ) THEN -1
-             WHEN aliases.total <> step.n OR aliases.valid <> step.n THEN -2
+             WHEN aliases.total <> step.n OR aliases.valid <> step.n
+                 OR EXISTS (SELECT 1 FROM project_aliases WHERE space_id = '{sid}') THEN -2
              ELSE step.last_seq END
          FROM step CROSS JOIN aliases",
         moving = moving_folder.as_str(),
+        is_project = u8::from(promoted),
         a = parent_a.as_str(),
         b = parent_b.as_str(),
     );
@@ -2627,15 +2702,16 @@ async fn measure_folder_moves(
         } else {
             parent_a.clone()
         };
-        let mctx = owner_ctx(&space.scope, owner.clone());
-        let req = next_mutation(
+        let mctx = fast_space_ctx(&auth, &space.scope);
+        let mut req = next_mutation(
             &space.scope,
             &owner,
             MoveFolder {
                 folder: moving_folder.clone(),
-                new_parent: Some(dst),
+                new_parent: Some(dst.clone()),
             },
         );
+        req.preconditions.revision = Some(moving_revision);
         let t0 = Instant::now();
         let committed = store
             .move_folder(mctx, req)
@@ -2648,7 +2724,8 @@ async fn measure_folder_moves(
         let expected_seq = seq_cursor + number as u64;
         let at_move = |stage, err| MoveFailure::port(stage, Some(number), Some(receipt), err);
         let failed = |stage, detail| MoveFailure::new(stage, Some(number), Some(receipt), detail);
-        if committed.receipt.scope() != &space.scope
+        if committed.replayed
+            || committed.receipt.scope() != &space.scope
             || receipt.get() != expected_seq
             || committed.value.folder.space_id != space.scope.space_id
             || committed.value.folder.folder_id != moving_folder
@@ -2699,9 +2776,16 @@ async fn measure_folder_moves(
                 format!("observed {writes} descendant writes"),
             ));
         }
+        moving_revision = committed.value.revision;
+        let project = nested.then_some(if promoted { &moving_folder } else { &dst });
+        probes
+            .verify(store, &space.scope, &auth, project, number, receipt)
+            .await?;
+        samples
+            .record(elapsed_ns, nested, number)
+            .map_err(|detail| failed("verify_subtree_queries", detail))?;
         metrics.verified_alias_rows = number;
         metrics.last_verified_move_seq = Some(receipt);
-        samples.push(elapsed_ns);
     }
     // Even an UPDATE that leaves the stored values unchanged must increment the probe.
     store
@@ -2720,6 +2804,22 @@ async fn measure_folder_moves(
             None,
             None,
             format!("observed {probe} writes after one descendant update"),
+        ));
+    }
+    probes.edit(store, &space.scope, &auth).await?;
+    let after_edit = observed_row_writes(store)
+        .await
+        .map_err(|err| MoveFailure::port("read_edit_probe", None, None, err))?;
+    metrics.edit_probe_writes = after_edit.checked_sub(probe);
+    if metrics.edit_probe_writes != Some(2) {
+        return Err(MoveFailure::new(
+            "verify_edit_probe",
+            None,
+            None,
+            format!(
+                "expected one head and one revision, observed {:?} writes",
+                metrics.edit_probe_writes
+            ),
         ));
     }
     Ok(())
@@ -3316,11 +3416,11 @@ async fn d3(budgets: D3Budgets) {
     }
 
     eprintln!(
-        "[D3] folder MoveFolder over {} descendants ({folder_moves} moves)...",
+        "[D3] folder MoveFolder over {} descendants ({folder_moves} moves per topology)...",
         desc_folders + desc_notes
     );
     let mut folder_move_profiles = Vec::new();
-    {
+    for topology in Topology::ALL {
         let f_dir = work_root.join("folder-sqlite");
         fs::create_dir_all(&f_dir).unwrap();
         let dr = DataRoot::new(&f_dir);
@@ -3338,6 +3438,7 @@ async fn d3(budgets: D3Budgets) {
             run_folder_100k_move_benchmark(
                 &st,
                 "sqlite_wal_full+local_zstd_v1",
+                topology,
                 desc_folders,
                 desc_notes,
                 folder_moves,
@@ -3345,9 +3446,9 @@ async fn d3(budgets: D3Budgets) {
             .await,
         );
         rt.shutdown().await.unwrap();
-        let _ = fs::remove_dir_all(&f_dir);
+        fs::remove_dir_all(&f_dir).expect("remove isolated folder fixture");
     }
-    {
+    for topology in Topology::ALL {
         let pg_schema = fixtures.fresh_pg_schema("folder");
         let s3_cfg = fixtures.s3_config(fixtures.fresh_s3_bucket("folder"));
         admin_ensure_bucket(&s3_cfg, Some("Enabled"))
@@ -3367,6 +3468,7 @@ async fn d3(budgets: D3Budgets) {
             run_folder_100k_move_benchmark(
                 &st,
                 "postgres16_sync+s3_chunked_v1_uds",
+                topology,
                 desc_folders,
                 desc_notes,
                 folder_moves,
@@ -3379,13 +3481,13 @@ async fn d3(budgets: D3Budgets) {
     for fp in &folder_move_profiles {
         if let Some(failure) = &fp.failure {
             eprintln!(
-                "[D3]   -> {} FAIL after {}/{} moves: {failure:?}",
-                fp.backend, fp.moves_executed, fp.moves_requested
+                "[D3]   -> {} {:?} FAIL after {}/{} moves: {failure:?}",
+                fp.backend, fp.topology, fp.moves_executed, fp.moves_requested
             );
         } else if let (Some(latency), Some(writes)) = (&fp.latency, fp.descendant_rows_modified) {
             eprintln!(
-                "[D3]   -> {}: descendant_writes={}, p95={:.1} us",
-                fp.backend, writes, latency.p95_us
+                "[D3]   -> {} {:?}: descendant_writes={}, p95={:.1} us",
+                fp.backend, fp.topology, writes, latency.p95_us
             );
         }
     }

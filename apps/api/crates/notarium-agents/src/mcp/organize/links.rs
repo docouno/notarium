@@ -1,8 +1,8 @@
 mod proposal;
 
 pub(in super::super) use proposal::{
-    ProposalLink, apply_links, authorize_link_source_owner, describe_links, is_valid_link_item,
-    plan_links, validate_link_proposal_input,
+    ProposalLink, apply_links, describe_links, is_valid_link_item, plan_links,
+    validate_link_proposal_input,
 };
 
 use std::collections::BTreeMap;
@@ -49,6 +49,7 @@ struct LinkManyInput {
 pub(in super::super) struct LinkPlan {
     pub scope: HistoryScope,
     pub source: NoteId,
+    source_project: Option<FolderId>,
     pub expected_revision: Option<RevisionId>,
     relation: String,
     target: Target,
@@ -58,6 +59,7 @@ pub(in super::super) struct LinkPlan {
 enum Target {
     Stable {
         note: NoteId,
+        project: Option<FolderId>,
         alias: Option<TargetAlias>,
     },
     Authored {
@@ -79,6 +81,7 @@ struct TargetAlias {
 struct JournaledLinkPlan {
     scope: HistoryScope,
     source: NoteId,
+    source_project: Option<FolderId>,
     expected_revision: Option<RevisionId>,
     target: JournaledTarget,
 }
@@ -87,6 +90,7 @@ struct JournaledLinkPlan {
 enum JournaledTarget {
     Stable {
         note: NoteId,
+        project: Option<FolderId>,
         alias_revision: Option<RevisionId>,
         alias_title_digest: Option<ContentDigest>,
     },
@@ -102,8 +106,13 @@ fn title_digest(domain: &str, value: &str) -> ContentDigest {
 impl LinkPlan {
     fn to_journaled(&self) -> JournaledLinkPlan {
         let target = match &self.target {
-            Target::Stable { note, alias } => JournaledTarget::Stable {
+            Target::Stable {
+                note,
+                project,
+                alias,
+            } => JournaledTarget::Stable {
                 note: note.clone(),
+                project: project.clone(),
                 alias_revision: alias.as_ref().map(|alias| alias.revision.clone()),
                 alias_title_digest: alias
                     .as_ref()
@@ -116,6 +125,7 @@ impl LinkPlan {
         JournaledLinkPlan {
             scope: self.scope.clone(),
             source: self.source.clone(),
+            source_project: self.source_project.clone(),
             expected_revision: self.expected_revision.clone(),
             target,
         }
@@ -142,7 +152,7 @@ impl LinkPlan {
 impl Target {
     fn link_parts(&self) -> (LinkTarget, Option<String>) {
         match self {
-            Self::Stable { note, alias } => (
+            Self::Stable { note, alias, .. } => (
                 LinkTarget::Note(note.clone()),
                 alias.as_ref().map(|alias| alias.title.clone()),
             ),
@@ -268,8 +278,9 @@ async fn resolve(
             corpus::note_metadata(check, &check_scope, &current.metadata)
                 .await
                 .map_err(|err| check.collapse_hidden(err))?;
-            let allow_alias = target_note.facts.class == source_class
-                && target_note.facts.project.as_ref() == source_project;
+            let project = current.metadata.current_project().map(|p| p.folder_id);
+            let allow_alias = current.metadata.current_class() == source_class
+                && project.as_ref() == source_project;
             let alias = if allow_alias {
                 current
                     .provenance
@@ -284,7 +295,11 @@ async fn resolve(
             } else {
                 None
             };
-            Ok(Target::Stable { note, alias })
+            Ok(Target::Stable {
+                note,
+                project,
+                alias,
+            })
         }
         _ => Err(invalid(ValidationReason::InvalidQuery)),
     }
@@ -376,6 +391,11 @@ async fn plan_link_located(
             false,
         )
         .await?;
+        if snap.metadata.current_project().map(|p| p.folder_id) != note.facts.project
+            || snap.metadata.current_class() != note.facts.class
+        {
+            return Err(invalid(ValidationReason::ScopeMismatch));
+        }
         if let Some(provider) = provider {
             let provider_scope = provider
                 .space(scope.scope().clone())
@@ -434,6 +454,7 @@ async fn plan_link_located(
     Ok(LinkPlan {
         scope: scope.scope().clone(),
         source,
+        source_project: note.facts.project,
         expected_revision: if observe_revision {
             source_snapshot
                 .as_ref()
@@ -496,6 +517,9 @@ async fn authorize(
         Ok(source) => {
             corpus::admit_note_write(call, scope, &source).await?;
             super::super::note_tools::authorize_note_write(scope, &source.facts)?;
+            if !allow_trashed_replay && source.facts.project != plan.source_project {
+                return Err(invalid(ValidationReason::ScopeMismatch));
+            }
             source.facts.class
         }
         Err(PortError::Domain(DomainError::ResourceNotFound)) if allow_trashed_replay => {
@@ -503,11 +527,19 @@ async fn authorize(
         }
         Err(error) => return Err(error),
     };
-    if let Target::Stable { note, alias } = &plan.target {
+    if let Target::Stable {
+        note,
+        project,
+        alias,
+    } = &plan.target
+    {
         let mut target_trashed = false;
         match corpus::note_in_space(call, scope, note).await {
             Ok(target_note) => {
                 corpus::admit_provider_note_read(call, scope, &target_note).await?;
+                if !allow_trashed_replay && target_note.facts.project != *project {
+                    return Err(invalid(ValidationReason::ScopeMismatch));
+                }
             }
             Err(PortError::Domain(DomainError::ResourceNotFound)) if allow_trashed_replay => {
                 let live = call
@@ -591,6 +623,7 @@ async fn hydrate_journaled(
         }
         JournaledTarget::Stable {
             note,
+            project,
             alias_revision,
             alias_title_digest,
         } => {
@@ -628,12 +661,17 @@ async fn hydrate_journaled(
                 (None, None) => None,
                 _ => return Err(invalid(ValidationReason::SourceMismatch)),
             };
-            Target::Stable { note, alias }
+            Target::Stable {
+                note,
+                project,
+                alias,
+            }
         }
     };
     Ok(LinkPlan {
         scope: journaled.scope,
         source: journaled.source,
+        source_project: journaled.source_project,
         expected_revision: journaled.expected_revision,
         relation: relation.to_owned(),
         target,
@@ -1191,10 +1229,12 @@ mod tests {
         let stable = LinkPlan {
             scope: scope.clone(),
             source: source.clone(),
+            source_project: None,
             expected_revision: Some(rev.clone()),
             relation: "secret_relation".into(),
             target: Target::Stable {
                 note: target,
+                project: None,
                 alias: Some(TargetAlias {
                     title: "Confidential Target Title".into(),
                     revision: rev,
@@ -1208,6 +1248,7 @@ mod tests {
         let authored = LinkPlan {
             scope,
             source,
+            source_project: None,
             expected_revision: None,
             relation: "secret_relation".into(),
             target: Target::Authored {

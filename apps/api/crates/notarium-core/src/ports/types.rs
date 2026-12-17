@@ -41,6 +41,8 @@ pub struct Mutation<T> {
 }
 #[derive(Clone, Debug, Eq, PartialEq, Default)]
 pub struct Preconditions {
+    /// Authoring must still address this ability scope at commit and replay.
+    pub ability_scope: Option<super::AbilityScope>,
     pub revision: Option<RevisionId>,
     pub lease: Option<LeaseEpoch>,
     pub lineage: Option<LineageEpoch>,
@@ -86,6 +88,12 @@ pub struct NoteProvenance {
 }
 #[derive(Clone, Debug)]
 pub struct FolderSnapshot {
+    pub is_root: bool,
+    pub is_project: bool,
+    pub project_slug: Option<String>,
+    pub project_archived: bool,
+    /// Distance from the Space root, even when higher ancestors are private.
+    pub depth: u16,
     pub reference: FolderRef,
     pub history: HistoryScope,
     pub revision: RevisionId,
@@ -101,6 +109,16 @@ pub struct FolderSnapshot {
 pub struct ChildFolders {
     pub items: Vec<FolderSnapshot>,
     pub next: Option<FolderId>,
+    pub cut_seq: SpaceSeq,
+}
+/// One canonical read transaction. A missing child page signals a metadata
+/// budget overflow, not an empty folder.
+#[derive(Clone, Debug)]
+pub struct ProjectBootstrapSnapshot {
+    pub project: super::ProjectInfo,
+    pub folder: FolderSnapshot,
+    pub children: Option<ChildFolders>,
+    pub cover: Option<NoteMetadataSnapshot>,
     pub cut_seq: SpaceSeq,
 }
 /// Maximum distinct values in each project bootstrap vocabulary list.
@@ -251,6 +269,18 @@ pub struct RenameFolder {
     pub name: String,
 }
 #[derive(Clone, Debug)]
+pub struct MarkProject {
+    pub folder: FolderId,
+    pub project_slug: String,
+    /// Only the root has a project display name separate from its folder name.
+    pub display_name: Option<String>,
+}
+#[derive(Clone, Debug)]
+pub struct SetProjectArchived {
+    pub folder: FolderId,
+    pub archived: bool,
+}
+#[derive(Clone, Debug)]
 pub struct RenameProject {
     pub folder: FolderId,
     pub name: String,
@@ -301,6 +331,17 @@ pub struct BatchResult<T> {
 pub enum MemoryTarget {
     User { owner: PrincipalId },
     Project { folder: FolderRef },
+}
+/// A fixed memory slot is identified by its target and category, never its path.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct MemorySlotBinding {
+    pub target: MemoryTarget,
+    pub category: String,
+}
+impl MemorySlotBinding {
+    pub fn is_project(&self) -> bool {
+        matches!(self.target, MemoryTarget::Project { .. })
+    }
 }
 #[derive(Clone, Debug)]
 pub struct ResolvedMemoryTarget {
@@ -416,6 +457,8 @@ impl CommandSeqRange {
 }
 #[derive(Clone, Debug)]
 pub struct Change {
+    /// A folder command may change descendant assignments without moving it.
+    pub project_boundary_changed: bool,
     pub cursor: ChangeCursor,
     pub command_range: CommandSeqRange,
     pub entity: EntityId,
@@ -592,9 +635,10 @@ pub struct NoteBucketKey {
 ///
 /// `verified_incarnation` and `verified_at_seq` record the canonical history
 /// incarnation and `SpaceSeq` of `space_id` at which every collapsed witness
-/// was verified live; `acquire_egress` fails closed if `space_id` changes
-/// incarnation, rewinds, or undergoes any structural or lifecycle change after
-/// this sequence.
+/// was verified live. `acquire_egress` fails closed on a history change, rewind,
+/// or a later structural or lifecycle change that can affect this bucket.
+/// Archiving preserves project placement. Space service buckets remain valid
+/// when the Space root becomes a project.
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
 pub struct NoteBucketEgressWitness {
     pub space_id: SpaceId,
@@ -690,8 +734,7 @@ impl FolderEgressWitness {
 
     pub fn matches_project(&self, project: &FolderRef) -> bool {
         self.reference.space_id == project.space_id
-            && (self.reference.folder_id == project.folder_id
-                || self.project.as_ref() == Some(&project.folder_id))
+            && self.project.as_ref() == Some(&project.folder_id)
     }
 }
 
@@ -1668,6 +1711,8 @@ pub struct EnsuredFolder {
 }
 #[derive(Clone, Debug)]
 pub struct SearchQuery {
+    /// Exclude Space-level service documents before ranking a project subtree.
+    pub exclude_space_service: bool,
     pub text: String,
     pub filter: FieldFilterAstV1,
     pub classes: BTreeSet<DocClass>,

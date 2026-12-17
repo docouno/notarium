@@ -53,23 +53,27 @@ impl ProjectorHarness {
                 .or(fixture.temporary_blob_root.as_ref())
                 .unwrap(),
         );
-        match &fixture.canonical_config.sql {
+        Self::open_for(
+            &fixture.canonical,
+            &fixture.canonical_config,
+            root,
+            schema_prefix,
+        )
+        .await
+    }
+
+    pub(super) async fn open_for(
+        canonical: &CanonicalStore,
+        config: &CanonicalConfig,
+        root: DataRoot,
+        schema_prefix: &'static str,
+    ) -> Self {
+        match &config.sql {
             SqlBackendConfig::Postgres { connect, .. } => {
-                let mut options = sqlx::postgres::PgConnectOptions::new_without_pgpass()
-                    .username(&connect.username)
-                    .database(&connect.database);
-                options = match &connect.transport {
-                    PgTransport::UnixSocket { socket_dir, port } => {
-                        options.socket(socket_dir).port(*port)
-                    }
-                    PgTransport::Tcp { host, port, .. } => options.host(host).port(*port),
-                };
-                if !connect.password.is_empty() {
-                    options = options.password(&connect.password);
-                }
+                let options = notarium_canonical::build_pg_connect_options(connect);
                 let pool = sqlx::PgPool::connect_with(options).await.unwrap();
                 let projector = ProjectorRuntime::start_postgres_ephemeral(
-                    fixture.canonical.clone(),
+                    canonical.clone(),
                     MaintenanceContext {
                         authority: ServiceAuthority::admit(ServicePurpose::Projection),
                         budget: budget(),
@@ -91,7 +95,7 @@ impl ProjectorHarness {
             }
             SqlBackendConfig::Sqlite { .. } => {
                 let projector = ProjectorRuntime::start_sqlite(
-                    fixture.canonical.clone(),
+                    canonical.clone(),
                     MaintenanceContext {
                         authority: ServiceAuthority::admit(ServicePurpose::Projection),
                         budget: budget(),
@@ -110,6 +114,34 @@ impl ProjectorHarness {
                 }
             }
         }
+    }
+
+    pub(super) async fn bind_reads(
+        fixture: &RuntimeFixture,
+        schema_prefix: &'static str,
+        scope: &notarium_core::model::HistoryScope,
+    ) -> (Self, Arc<ProjectionEngine>, Arc<SearchEngine>) {
+        let proj_harness = Self::open(fixture, schema_prefix).await;
+        let root = proj_harness.root.clone();
+        let projection = proj_harness.projector.engine();
+        let search = Arc::new(SearchEngine::start(
+            SearchConfig::new(root, VectorMode::Disabled),
+            SearchDependencies::new(Arc::new(fixture.canonical.clone()), projection.clone()),
+        ));
+        search.start_space(scope.clone()).unwrap();
+        assert!(
+            fixture
+                .projections
+                .real
+                .set(DerivedReads {
+                    projection_calls: Default::default(),
+                    notes: projection.note_reads(),
+                    projection: projection.clone(),
+                    search: search.clone(),
+                })
+                .is_ok()
+        );
+        (proj_harness, projection, search)
     }
 
     pub(super) async fn shutdown(self) {
@@ -142,26 +174,8 @@ async fn postgres_project_scoped_mcp_reads_follow_committed_changes() {
 async fn exercise_project_scoped_mcp_reads_follow_committed_changes(pg: bool) {
     let fixture = RuntimeFixture::open_named(pg, "mcp_derived_reads").await;
     let space = fixture.personal_scope().await;
-    let proj_harness = ProjectorHarness::open(&fixture, "proj_derived_reads").await;
-    let root = proj_harness.root.clone();
-    let projection = proj_harness.projector.engine();
-    let search = Arc::new(SearchEngine::start(
-        SearchConfig::new(root, VectorMode::Disabled),
-        SearchDependencies::new(Arc::new(fixture.canonical.clone()), projection.clone()),
-    ));
-    search.start_space(space.scope().clone()).unwrap();
-    assert!(
-        fixture
-            .projections
-            .real
-            .set(DerivedReads {
-                projection_calls: Default::default(),
-                notes: projection.note_reads(),
-                projection: projection.clone(),
-                search: search.clone(),
-            })
-            .is_ok()
-    );
+    let (proj_harness, projection, search) =
+        ProjectorHarness::bind_reads(&fixture, "proj_derived_reads", space.scope()).await;
 
     let home = fixture
         .canonical
@@ -476,6 +490,7 @@ async fn recall_packs_after_recipient_consent(
         .await
         .unwrap();
     let query = SearchQuery {
+        exclude_space_service: false,
         text: "recallrank".into(),
         filter: notarium_core::query::FieldFilterAstV1 {
             version: 1,

@@ -2257,19 +2257,18 @@ async fn check_self_trashed_agent_memory_rollback_reopens_slot(
         .expect("reopened self-trashed AgentMemory slot must accept fresh append_memory");
     assert_eq!(recreated.value.outcome, MemoryAppendOutcome::Created);
 
-    // Case 2: Agent creates an AgentMemory note in `project`, moves it into a child folder,
-    // and trashes it within the same run. Rollback must restore the tombstone's parent/slug
-    // back to `project` so `inspect_memory_target` and `append_memory` can reopen the slot.
+    // A fixed slot may be renamed, but it cannot leave its owning folder.
+    let origin_project = match &target {
+        MemoryTarget::Project { folder } => folder.folder_id.clone(),
+        MemoryTarget::User { .. } => unreachable!(),
+    };
     let child_folder = sample_folder_id(237);
     store
         .create_folder(notarium_canonical::CreateFolderSpec {
             scope: scope.clone(),
             active_epoch: LeaseEpoch::new(1).unwrap(),
             folder_id: child_folder.clone(),
-            parent: Some(match &target {
-                MemoryTarget::Project { folder } => folder.folder_id.clone(),
-                MemoryTarget::User { .. } => unreachable!(),
-            }),
+            parent: Some(origin_project.clone()),
             slug: "mem-slot-child".into(),
             display_name: "Memory Slot Child".into(),
             is_project: false,
@@ -2280,40 +2279,55 @@ async fn check_self_trashed_agent_memory_rollback_reopens_slot(
         .await
         .unwrap();
 
-    let moved_run = sample_run_id(49);
-    let moved_agent = agent_run_ctx(&human, moved_run.clone());
-    let moved_agent_account = AccountContext::new(moved_agent.auth().clone(), make_budget());
-    let moved_snap = store
-        .inspect_memory_target(moved_agent_account, target.clone(), "architecture".into())
+    let renamed_run = sample_run_id(49);
+    let renamed_agent = agent_run_ctx(&human, renamed_run.clone());
+    let renamed_agent_account = AccountContext::new(renamed_agent.auth().clone(), make_budget());
+    let renamed_snap = store
+        .inspect_memory_target(renamed_agent_account, target.clone(), "architecture".into())
         .await
         .unwrap();
-    let moved_note = moved_snap.resolved.note.note_id.clone();
+    let renamed_note = renamed_snap.resolved.note.note_id.clone();
 
     store
         .append_memory(
-            moved_agent.clone(),
+            renamed_agent.clone(),
             next_mutation(
                 scope,
                 owner,
                 AppendMemory {
-                    target: moved_snap.resolved,
-                    text: "Moved temporary note".into(),
-                    summary: Some("Moved".into()),
+                    target: renamed_snap.resolved,
+                    text: "Renamed temporary note".into(),
+                    summary: Some("Renamed".into()),
                     mode: MemoryWriteMode::CreateIfMissing,
                 },
             ),
         )
         .await
         .unwrap();
-    store
+    let forbidden = store
         .move_note(
-            moved_agent.clone(),
+            renamed_agent.clone(),
             next_mutation(
                 scope,
                 owner,
                 notarium_core::ports::MoveNote {
-                    note: moved_note.clone(),
+                    note: renamed_note.clone(),
                     parent: Some(child_folder),
+                    slug: "relocated-memory".into(),
+                },
+            ),
+        )
+        .await;
+    assert_validation_err(&forbidden, ValidationReason::InvalidState);
+    store
+        .move_note(
+            renamed_agent.clone(),
+            next_mutation(
+                scope,
+                owner,
+                notarium_core::ports::MoveNote {
+                    note: renamed_note.clone(),
+                    parent: Some(origin_project.clone()),
                     slug: "relocated-memory".into(),
                 },
             ),
@@ -2322,12 +2336,12 @@ async fn check_self_trashed_agent_memory_rollback_reopens_slot(
         .unwrap();
     store
         .delete_note(
-            moved_agent,
+            renamed_agent,
             next_mutation(
                 scope,
                 owner,
                 DeleteNote {
-                    note: moved_note.clone(),
+                    note: renamed_note.clone(),
                     disposition: DeleteDisposition::Trash,
                 },
             ),
@@ -2335,20 +2349,15 @@ async fn check_self_trashed_agent_memory_rollback_reopens_slot(
         .await
         .unwrap();
 
-    // Write-locking the origin project must reject rolling back the moved AgentMemory note
-    // before mutating state; unlocking lets rollback restore both parent and original slug.
-    let origin_project = match &target {
-        MemoryTarget::Project { folder } => folder.folder_id.clone(),
-        MemoryTarget::User { .. } => unreachable!(),
-    };
-    let moved_rb_cmd = next_mutation(scope, owner, moved_run);
+    // Locking the project blocks undo. On unlock, restore the original slug.
+    let renamed_rb_cmd = next_mutation(scope, owner, renamed_run);
     store
         .set_folder_write_lock(human.clone(), origin_project.clone(), true)
         .await
         .unwrap();
     assert!(matches!(
         store
-            .rollback_agent_run_by_id(human.clone(), moved_rb_cmd.clone())
+            .rollback_agent_run_by_id(human.clone(), renamed_rb_cmd.clone())
             .await,
         Err(PortError::Domain(DomainError::SpaceReadOnly))
     ));
@@ -2357,37 +2366,37 @@ async fn check_self_trashed_agent_memory_rollback_reopens_slot(
         .await
         .unwrap();
 
-    let moved_rolled = store
-        .rollback_agent_run_by_id(human.clone(), moved_rb_cmd.clone())
+    let renamed_rolled = store
+        .rollback_agent_run_by_id(human.clone(), renamed_rb_cmd.clone())
         .await
         .unwrap();
-    assert_eq!(moved_rolled.value.trashed.len(), 1);
-    assert_eq!(moved_rolled.value.trashed[0].note, moved_note);
-    let moved_replayed = store
-        .rollback_agent_run_by_id(human.clone(), moved_rb_cmd)
+    assert_eq!(renamed_rolled.value.trashed.len(), 1);
+    assert_eq!(renamed_rolled.value.trashed[0].note, renamed_note);
+    let renamed_replayed = store
+        .rollback_agent_run_by_id(human.clone(), renamed_rb_cmd)
         .await
-        .expect("immediate replay of moved AgentMemory rollback must succeed");
-    assert!(!moved_rolled.replayed);
-    assert!(moved_replayed.replayed);
-    assert_eq!(moved_replayed.receipt, moved_rolled.receipt);
+        .expect("immediate replay of renamed AgentMemory rollback must succeed");
+    assert!(!renamed_rolled.replayed);
+    assert!(renamed_replayed.replayed);
+    assert_eq!(renamed_replayed.receipt, renamed_rolled.receipt);
 
-    let reopened_moved = store
+    let reopened_renamed = store
         .inspect_memory_target(
             AccountContext::new(human.auth().clone(), make_budget()),
             target.clone(),
             "architecture".into(),
         )
         .await
-        .expect("moved + self-trashed AgentMemory slot must reopen at its project root");
-    assert!(reopened_moved.revision.is_none());
-    let recreated_moved = store
+        .expect("renamed + self-trashed AgentMemory slot must reopen at its project root");
+    assert!(reopened_renamed.revision.is_none());
+    let recreated_renamed = store
         .append_memory(
             human,
             next_mutation(
                 scope,
                 owner,
                 AppendMemory {
-                    target: reopened_moved.resolved,
+                    target: reopened_renamed.resolved,
                     text: "Recreated at project root".into(),
                     summary: Some("Recreated".into()),
                     mode: MemoryWriteMode::CreateIfMissing,
@@ -2395,16 +2404,19 @@ async fn check_self_trashed_agent_memory_rollback_reopens_slot(
             ),
         )
         .await
-        .expect("reopened moved AgentMemory slot must accept fresh append_memory");
-    assert_eq!(recreated_moved.value.outcome, MemoryAppendOutcome::Created);
+        .expect("reopened renamed AgentMemory slot must accept fresh append_memory");
+    assert_eq!(
+        recreated_renamed.value.outcome,
+        MemoryAppendOutcome::Created
+    );
     let recreated_meta = store
         .get_note(
             owner_ctx(scope, owner.clone()),
             GetNote {
-                note: moved_note,
+                note: renamed_note,
                 revision: None,
                 causal: CausalBasis::Exact(
-                    ReceiptSet::new([recreated_moved.receipt.clone()]).unwrap(),
+                    ReceiptSet::new([recreated_renamed.receipt.clone()]).unwrap(),
                 ),
             },
         )

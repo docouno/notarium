@@ -45,6 +45,12 @@ impl Default for ChangedSlots {
 }
 
 impl ChangedSlots {
+    /// Slot IDs alone cannot replay bitmap-wide transitions or changes to
+    /// cover bindings. A cold open must rebuild from the durable SQL cut.
+    pub(super) fn require_checkpoint(&mut self) {
+        self.0 = None;
+    }
+
     pub(super) fn note(&mut self, dense: u32) {
         self.record(|slots| {
             slots.notes.insert(dense);
@@ -371,13 +377,19 @@ mod tests {
     }
 
     #[test]
-    fn oversized_commands_stop_collecting_slots() {
+    fn exactly_one_page_of_changed_folders_can_be_replayed() {
         let mut changed = ChangedSlots::default();
-        for slot in 0..=SLOT_LIMIT as u32 {
-            changed.note(slot);
+        for slot in 0..SLOT_LIMIT as u32 {
+            changed.folder(slot);
         }
         changed.folder(1);
-        assert!(changed.encode().is_none());
+        let mut decoded = Slots::default();
+        decoded.merge(&changed.encode().unwrap()).unwrap();
+        assert_eq!(decoded.folders.len(), SLOT_LIMIT);
+        let mut oversized = ChangedSlots(Some(decoded));
+        oversized.note(1);
+        oversized.folder(1);
+        assert!(oversized.encode().is_none());
     }
 
     #[tokio::test]

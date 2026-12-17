@@ -2746,11 +2746,11 @@ mod tests {
                     &[
                         space.clone(),
                         Bytes(vec![1; 16]),
+                        Text("root".into()),
                         Null,
                         Null,
-                        Null,
-                        Null,
-                        Null,
+                        Text("shared".into()),
+                        Text("owner".into()),
                         Null,
                         Int(1),
                         Int(7),
@@ -2893,6 +2893,9 @@ mod tests {
                 row[const { col("folder_heads", "parent_folder_id") }] =
                     parent.map_or(Null, |p| Text(p.into()));
                 row[const { col("folder_heads", "is_root") }] = Int(is_root);
+                row[const { col("folder_heads", "is_project") }] = Int(0);
+                row[const { col("folder_heads", "slug_fold") }] = Text(id.into());
+                row[const { col("folder_heads", "lifecycle_state") }] = Text("active".into());
                 row
             };
         let chat_entry_row = |seq: i64,
@@ -2937,29 +2940,25 @@ mod tests {
                     if partition.replay == ReplayMode::None {
                         // Force multi-pass folder tree replay (simulating >128K folders).
                         partition.history.folders.known_complete = false;
-                        partition
-                            .history
-                            .folders
-                            .register_root("spc_coreplay", "root");
-                        // Observe root -> f1 -> f2 (depth 2 forces frontier > 0) + optional 2-node cycle A <-> B.
-                        partition.observe_folder_tree("spc_coreplay", "root", None, 1, 0)?;
-                        partition.observe_folder_tree("spc_coreplay", "f1", Some("root"), 0, 0)?;
-                        partition.observe_folder_tree("spc_coreplay", "f2", Some("f1"), 0, 0)?;
+                        partition.history.folders.register_space(
+                            "spc_coreplay",
+                            "root",
+                            SpaceIdentity::Shared,
+                        );
+                        partition.observe_folder_tree(&folder_row("root", None, 1))?;
+                        partition.observe_folder_tree(&folder_row("f1", Some("root"), 0))?;
+                        partition.observe_folder_tree(&folder_row("f2", Some("f1"), 0))?;
                         if with_cycle {
-                            partition.observe_folder_tree(
-                                "spc_coreplay",
+                            partition.observe_folder_tree(&folder_row(
                                 "cyc_a",
                                 Some("cyc_b"),
                                 0,
-                                0,
-                            )?;
-                            partition.observe_folder_tree(
-                                "spc_coreplay",
+                            ))?;
+                            partition.observe_folder_tree(&folder_row(
                                 "cyc_b",
                                 Some("cyc_a"),
                                 0,
-                                0,
-                            )?;
+                            ))?;
                         }
                         for row in &all_chat_rows {
                             partition.chat_branch(row)?;

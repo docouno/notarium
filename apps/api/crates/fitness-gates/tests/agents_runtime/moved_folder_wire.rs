@@ -436,7 +436,7 @@ pub(super) async fn relocated_empty_folder_blocks_old_and_compacted_history(
     supervisor.shutdown();
 }
 
-async fn wait_idle(
+pub(super) async fn wait_idle(
     fixture: &RuntimeFixture,
     ctx: &SpaceContext,
     thread: &ChatThreadId,

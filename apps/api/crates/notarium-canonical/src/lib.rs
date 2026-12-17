@@ -45,6 +45,7 @@ pub use backup::{
 
 #[cfg(feature = "test-support")]
 pub use catalog::MEMORY_UNDONE_SLOT_SQL;
+pub use catalog::memory::fixed_note_id;
 pub use changes::{
     BroadcastSignal as SpaceSignal, ChangedNoteSummaryV1, CommittedTargets, EFFECT_CODEC_V1,
     EffectBodyV1, EffectEnvelopeV1, ProjectionCatalogSubscription, StoredAwaitReasonV1,

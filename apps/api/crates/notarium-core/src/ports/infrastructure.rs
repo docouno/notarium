@@ -39,12 +39,18 @@ pub trait StructuralSnapshot: Send + Sync {
     /// expansion across the projection -> search boundary. The default fallback
     /// collects `filter_notes`; production snapshots and scale harnesses should
     /// override this with a compact bitmap representation. Return `None` when the
-    /// predicate does not restrict the note set.
+    /// predicate does not restrict the note set. If `exclude_space_service`
+    /// is set, apply the service mask before ranking or return `NotReady`.
     fn filter_note_set<'a>(
         &'a self,
         filter: &'a FieldFilterAstV1,
+        exclude_space_service: bool,
     ) -> PortFuture<'a, Option<DenseNodeSet>> {
         Box::pin(async move {
+            // Only a snapshot with the assignment mask can satisfy this request.
+            if exclude_space_service {
+                return Err(DomainError::validation(ValidationReason::NotReady).into());
+            }
             Ok(self
                 .filter_notes(filter)
                 .await?

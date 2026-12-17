@@ -84,6 +84,8 @@ impl Drop for SeedLease {
 #[derive(Clone, Default)]
 pub struct WriterPool {
     slots: Arc<Mutex<WriterSlots>>,
+    #[cfg(feature = "test-support")]
+    pub(crate) document_additions: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 #[derive(Default)]

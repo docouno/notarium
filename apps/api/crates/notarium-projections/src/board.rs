@@ -144,8 +144,7 @@ fn evaluate_move(
     let after_eligible_in_group = plan
         .group(
             cut,
-            &target.parent_folder,
-            target.class,
+            target,
             edited_tags.as_ref().unwrap_or(&target.tags),
             fields_after_move.as_ref().unwrap_or(&target.fields),
         )?
@@ -212,11 +211,7 @@ fn board_plan<'a>(
         .group_by
         .clone()
         .ok_or_else(|| DomainError::validation(ValidationReason::InvalidView))?;
-    let source_folder = cut.resolve_source(&descriptor.source, &note.parent_folder)?;
-    cut.authorize_entry(
-        ctx,
-        view_authorization_folder(&descriptor.source, source_folder.as_ref()),
-    )?;
+    let source_folder = cut.resolve_source(&descriptor.source, note)?;
     // Statically authorize the board's declared source scope (classes and
     // project boundary) before evaluating any note filters so a constrained
     // actor cannot probe unauthorized notes as an existence/filter oracle.
@@ -235,22 +230,24 @@ impl BoardPlan<'_> {
     fn group(
         &self,
         cut: &BoardCut,
-        parent: &FolderId,
-        class: DocClass,
+        note: &BoardNote,
         tags: &BTreeSet<String>,
         fields: &BTreeMap<String, FieldObservation<FieldValue>>,
     ) -> Result<Option<GroupKey>, PortError> {
-        if class == DocClass::EncryptedNote || !self.descriptor.filter.predicate.matches(fields) {
+        if note.class == DocClass::EncryptedNote
+            || !self.descriptor.filter.predicate.matches(fields)
+        {
             return Ok(None);
         }
-        let folder = cut.ancestry(parent)?;
+        let folder = cut.ancestry(&note.parent_folder)?;
         if !folder.active
             || !source_matches(
                 &self.descriptor.source,
                 self.source_folder.as_ref(),
-                parent,
+                &note.parent_folder,
                 &folder.ids,
-                class,
+                folder.project_for(note),
+                note.class,
                 tags,
             )
         {
@@ -272,14 +269,7 @@ impl BoardPlan<'_> {
             if note.lifecycle != Lifecycle::Active {
                 continue;
             }
-            let Some(group) = self.group(
-                cut,
-                &note.parent_folder,
-                note.class,
-                &note.tags,
-                &note.fields,
-            )?
-            else {
+            let Some(group) = self.group(cut, note, &note.tags, &note.fields)? else {
                 continue;
             };
             // Board mutation facts can reach the live collaboration interceptor.

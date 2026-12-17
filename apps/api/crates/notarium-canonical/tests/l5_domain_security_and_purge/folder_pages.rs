@@ -434,9 +434,8 @@ pub(super) async fn check(
         );
     }
 
-    // Folder cover notes must be `DocClass::UserDoc` at creation, and even for a legacy
-    // non-`UserDoc` cover note a memory-only Keeper must not mutate `folder_heads.cover_note_id`
-    // via `move_note`, `delete_note`, or `purge_note`.
+    // A folder page must be a UserDoc. A Keeper cannot change a binding even
+    // if the stored class of that page is inconsistent.
     let bad_cover_dir = FolderId::from_bytes([0xD1; 16]);
     let other_cover_dir = FolderId::from_bytes([0xD2; 16]);
     for (fid, slug) in [
@@ -479,7 +478,7 @@ pub(super) async fn check(
         .await;
     assert_validation_err(&mem_cover_create, ValidationReason::InvalidState);
 
-    let legacy_mem_cover = sample_note_id(246);
+    let inconsistent_cover = sample_note_id(246);
     store
         .create_note(
             owner_ctx_again.clone(),
@@ -488,7 +487,7 @@ pub(super) async fn check(
                 owner,
                 CreateNote {
                     parent: Some(bad_cover_dir.clone()),
-                    note: legacy_mem_cover.clone(),
+                    note: inconsistent_cover.clone(),
                     slug: "index".into(),
                     folder_page: true,
                     class: DocClass::UserDoc,
@@ -498,12 +497,12 @@ pub(super) async fn check(
         )
         .await
         .unwrap();
-    // Simulate a legacy non-UserDoc cover row so defense-in-depth guards on move/delete/purge are exercised.
+    // Corrupt the class without touching the parent folder or the revision.
     let updated = store
         .execute_diagnostic_write_sql_for_test(&format!(
             "UPDATE note_heads SET doc_class='agent-memory' WHERE space_id='{}' AND note_id='{}'",
             scope.space_id.as_str(),
-            legacy_mem_cover.as_str()
+            inconsistent_cover.as_str()
         ))
         .await
         .unwrap();
@@ -525,7 +524,7 @@ pub(super) async fn check(
                 scope,
                 owner,
                 MoveNote {
-                    note: legacy_mem_cover.clone(),
+                    note: inconsistent_cover.clone(),
                     parent: Some(other_cover_dir),
                     slug: "index".into(),
                 },
@@ -546,7 +545,7 @@ pub(super) async fn check(
                 scope,
                 owner,
                 DeleteNote {
-                    note: legacy_mem_cover.clone(),
+                    note: inconsistent_cover.clone(),
                     disposition: DeleteDisposition::Trash,
                 },
             ),
@@ -566,7 +565,7 @@ pub(super) async fn check(
                 scope,
                 owner,
                 DeleteNote {
-                    note: legacy_mem_cover.clone(),
+                    note: inconsistent_cover.clone(),
                     disposition: DeleteDisposition::Purge,
                 },
             ),
@@ -579,13 +578,29 @@ pub(super) async fn check(
         ),
         "memory-only Keeper must not purge a folder cover note, got {keeper_purge:?}"
     );
+    let folder = FolderRef {
+        space_id: scope.space_id.clone(),
+        folder_id: bad_cover_dir,
+    };
     assert_eq!(
-        cover_at(&FolderRef {
-            space_id: scope.space_id.clone(),
-            folder_id: bad_cover_dir,
-        })
-        .await,
-        Some(legacy_mem_cover),
+        cover_at(&folder).await,
+        None,
+        "only UserDoc pages are visible"
+    );
+    // Restore only the class. The original binding must become readable again
+    // without repairing the folder or re-creating its note.
+    let restored = store
+        .execute_diagnostic_write_sql_for_test(&format!(
+            "UPDATE note_heads SET doc_class='user-doc' WHERE space_id='{}' AND note_id='{}' AND doc_class='agent-memory'",
+            scope.space_id.as_str(),
+            inconsistent_cover.as_str()
+        ))
+        .await
+        .unwrap();
+    assert_eq!(restored, 1);
+    assert_eq!(
+        cover_at(&folder).await,
+        Some(inconsistent_cover),
         "failed Keeper mutations must leave folder cover binding intact"
     );
 

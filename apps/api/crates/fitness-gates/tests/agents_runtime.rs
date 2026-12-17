@@ -23,6 +23,18 @@ mod legacy_mcp_cases;
 mod moved_folder_cases;
 #[path = "agents_runtime/moved_note_wire.rs"]
 mod moved_note_cases;
+#[path = "agents_runtime/nested_project_sessions.rs"]
+mod nested_project_sessions;
+#[path = "agents_runtime/project_abilities.rs"]
+mod project_abilities;
+#[path = "agents_runtime/project_proposals.rs"]
+mod project_proposals;
+#[path = "agents_runtime/project_reads.rs"]
+mod project_reads;
+#[path = "agents_runtime/project_restore.rs"]
+mod project_restore;
+#[path = "agents_runtime/project_tree.rs"]
+mod project_tree;
 #[path = "agents_runtime/proposals.rs"]
 mod proposal_cases;
 #[path = "agents_runtime/proposal_notes.rs"]

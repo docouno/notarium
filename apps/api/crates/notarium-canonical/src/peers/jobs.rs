@@ -449,6 +449,7 @@ async fn authorize_export_notes_tx(
                     space,
                     &head.parent_folder_id,
                     head.doc_class,
+                    head.memory_slot.as_ref(),
                     Some(head.note_id.clone()),
                     true,
                 )

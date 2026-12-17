@@ -275,7 +275,8 @@ pub async fn folder_eligibility(store: Arc<CanonicalStore>, root: DataRoot) {
     assert_eq!(slots(), 1);
     let mut semantic = query("vectorprobe");
     semantic.folder = Some(project.folder_id.clone());
-    let hits = engine.search(ctx.clone(), semantic).await.unwrap().hits;
+    let pinned = ctx.clone().restrict_to_project(&project).unwrap();
+    let hits = engine.search(pinned, semantic).await.unwrap().hits;
     assert_eq!(hits[0].card.title, "Child note");
 
     let before = crate::files(&vector_dir);
@@ -433,6 +434,38 @@ pub async fn folder_eligibility(store: Arc<CanonicalStore>, root: DataRoot) {
     assert_eq!(slots(), 0);
     assert_eq!(provider.parts.load(Ordering::SeqCst), baseline + 2);
 
+    // A folder edit can change the nearest project of existing notes. Their
+    // old grant stops matching even though their revisions did not change.
+    let entered = ready(move_to(&project.folder_id).await).await;
+    assert_eq!(slots(), 2);
+    let before_mark = provider.parts.load(Ordering::SeqCst);
+    let marked = crate::hybrid_support::mark_project(&store, &ctx, &child, "nested").await;
+    {
+        let mut view = projection.snapshot.write().unwrap();
+        view.mark_project(&child);
+        view.advance(marked);
+    }
+    for (expected, allowed) in [(&project.folder_id, false), (&child, true)] {
+        assert_eq!(
+            store
+                .can_index_remote_search_note(
+                    &authority,
+                    ctx.budget.clone(),
+                    scope.clone(),
+                    id.clone(),
+                    Some(expected.clone()),
+                )
+                .await
+                .unwrap(),
+            allowed
+        );
+    }
+    let split = ready(marked).await;
+    assert_eq!(split.tantivy_commit, entered.tantivy_commit);
+    assert_eq!(provider.parts.load(Ordering::SeqCst), before_mark);
+    assert_eq!(slots(), 0);
+    assert!(semantic().await.is_empty());
+
     engine.shutdown().await;
     move_from_space_root_into_denied_project(store, root).await;
 }
@@ -578,23 +611,43 @@ async fn move_from_space_root_into_denied_project(store: Arc<CanonicalStore>, ro
         moved.receipt.seq()
     };
 
-    // Moving a folder from the Space root (no enclosing project) into a denied
-    // project while its Space-root grant is held must not leak plaintext to the
-    // remote provider.
-    resolver.hold_grant.store(true, Ordering::SeqCst);
-    move_to(&root_folder).await;
-    tokio::time::timeout(Duration::from_secs(12), resolver.grant_started.notified())
-        .await
-        .unwrap();
-    let entered_denied = move_to(&denied).await;
-    assert!(
-        !store
-            .can_index_remote_search_note(&authority, ctx.budget.clone(), scope.clone(), id, None)
+    // Both a move and a mark can change an unscoped note's project while
+    // the old grant is held. Neither can release the queued plaintext.
+    for mark_root in [false, true] {
+        resolver.hold_grant.store(true, Ordering::SeqCst);
+        move_to(&root_folder).await;
+        tokio::time::timeout(Duration::from_secs(12), resolver.grant_started.notified())
             .await
-            .unwrap()
-    );
-    resolver.release_grant.notify_one();
-    ready(entered_denied).await;
+            .unwrap();
+        let changed = if mark_root {
+            *resolver.deny_project.write().unwrap() = Some(FolderRef {
+                space_id: scope.space_id.clone(),
+                folder_id: root_folder.clone(),
+            });
+            let seq = crate::hybrid_support::mark_project(&store, &ctx, &root_folder, "home").await;
+            let mut view = projection.snapshot.write().unwrap();
+            view.mark_project(&root_folder);
+            view.advance(seq);
+            seq
+        } else {
+            move_to(&denied).await
+        };
+        assert!(
+            !store
+                .can_index_remote_search_note(
+                    &authority,
+                    ctx.budget.clone(),
+                    scope.clone(),
+                    id.clone(),
+                    None,
+                )
+                .await
+                .unwrap()
+        );
+        resolver.release_grant.notify_one();
+        ready(changed).await;
+        assert_eq!(provider.parts.load(Ordering::SeqCst), 0);
+    }
 
     let vector_dir = isolated_root.search(&scope.space_id, SearchIndexKind::Vector);
     let epoch = std::fs::read_dir(&vector_dir)

@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     path::PathBuf,
     sync::{
         Arc, Mutex as StdMutex,
@@ -14,11 +14,11 @@ use notarium_core::{
     classes::{ClassifiedDocument, DocClass},
     error::{PortError, ValidationReason},
     ids::{
-        ContentDigest, FolderId, HistoryIncarnation, LeaseEpoch, NoteId, PrincipalId, RevisionId,
-        SpaceId, SpaceSeq,
+        ContentDigest, FolderId, HistoryIncarnation, LeaseEpoch, NoteId, PrincipalId, SpaceId,
+        SpaceSeq,
     },
     model::{HistoryScope, Lifecycle, NoteRef},
-    ports::{CallBudget, GetNote, NoteSnapshot, SpaceContext},
+    ports::{CallBudget, GetNote, MemorySlotBinding, NoteSnapshot, SpaceContext},
     receipt::CausalBasis,
 };
 use rusqlite::{OptionalExtension, params};
@@ -29,15 +29,18 @@ use crate::{
     blobs::FastLocalBlobReadPlan,
     codec::{
         RevisionMetadataEnvelope, RevisionMetadataPayload, cancelled_not_committed,
-        deadline_not_committed, decode_timestamp_parts, doc_class_from_db, i64_to_space_seq,
-        internal_not_committed, lifecycle_from_db, unavailable_retryable,
+        deadline_not_committed, decode_timestamp_parts, i64_to_space_seq, internal_not_committed,
+        unavailable_retryable,
     },
     dialect::sqlite::open_rusqlite_readonly_connection,
     domain::{
-        common::{FolderAncestryFacts, MAX_FOLDER_DEPTH, NoteHeadRow, SpaceSchemaRow},
+        common::{
+            FolderAncestryFacts, FolderChain, NoteHeadRow, RawAncestryRow, RawNoteHead,
+            SpaceSchemaRow,
+        },
         notes::NoteFieldsRead,
     },
-    runtime::{FolderHeadRow, SqlDriverState},
+    runtime::SqlDriverState,
     wal::{SqliteWalCoordinator, read_cancelled},
 };
 
@@ -580,6 +583,7 @@ pub(crate) async fn get_note_sqlite_local_fast(
                         &space_rec.space,
                         &live_head.parent_folder_id,
                         live_head.doc_class,
+                        live_head.memory_slot.as_ref(),
                         Some(live_head.note_id.clone()),
                         false,
                     )?;
@@ -633,13 +637,14 @@ pub(crate) async fn get_note_sqlite_local_fast(
                             "note revision lacks digest",
                         )
                     })?;
-                    let provenance = ancestry.note_provenance(
+                    let mut provenance = ancestry.note_provenance(
                         &req_note,
                         &nm.slug,
                         nm.title,
                         live_head.last_actor_id,
                         live_head.updated_at,
                     );
+                    provenance.path = auth.visible_note_path(&live_facts, &provenance.path)?;
                     let parent_opt = (nm.parent_folder_id != space_rec.root_folder_id)
                         .then_some(nm.parent_folder_id);
                     let effective_lc = live_effective_lc;
@@ -1007,220 +1012,21 @@ fn is_note_purge_fenced_rusqlite(
     Ok(found.is_some())
 }
 
-fn load_note_head_row_opt_rusqlite(
-    conn: &rusqlite::Connection,
-    space_id: &SpaceId,
-    note_id: &NoteId,
-) -> Result<Option<NoteHeadRow>, PortError> {
-    let mut stmt = conn
-        .prepare_cached(
-            "SELECT parent_folder_id, slug, slug_fold, title, title_fold, doc_class,
-                    head_rev_id, content_blake3, byte_size, lifecycle_state,
-                    visibility_mask, settlement_successor_id, created_seq, updated_seq,
-                    created_at_sec, created_at_nsec, updated_at_sec, updated_at_nsec, last_actor_id
-             FROM note_heads WHERE space_id = ?1 AND note_id = ?2",
-        )
-        .map_err(|err| internal_not_committed("sqlite_load_note_head", err.to_string()))?;
-
-    let raw_opt = stmt
-        .query_row(params![space_id.as_str(), note_id.as_str()], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, String>(4)?,
-                r.get::<_, String>(5)?,
-                r.get::<_, String>(6)?,
-                r.get::<_, Option<Vec<u8>>>(7)?,
-                r.get::<_, i64>(8)?,
-                r.get::<_, String>(9)?,
-                r.get::<_, i64>(10)? as i32,
-                r.get::<_, Option<String>>(11)?,
-                r.get::<_, i64>(12)?,
-                r.get::<_, i64>(13)?,
-                r.get::<_, i64>(14)?,
-                r.get::<_, i64>(15)? as i32,
-                r.get::<_, i64>(16)?,
-                r.get::<_, i64>(17)? as i32,
-                r.get::<_, String>(18)?,
-            ))
-        })
-        .optional()
-        .map_err(|err| map_interrupt_or_internal(err, "sqlite_load_note_head"))?;
-
-    let Some((
-        parent_raw,
-        slug,
-        slug_fold,
-        title,
-        title_fold,
-        class_raw,
-        head_rev_raw,
-        digest_raw,
-        byte_size_raw,
-        lc_raw,
-        visibility_mask,
-        succ_raw,
-        created_seq_raw,
-        updated_seq_raw,
-        c_sec,
-        c_nsec,
-        u_sec,
-        u_nsec,
-        actor_raw,
-    )) = raw_opt
-    else {
-        return Ok(None);
-    };
-
-    let parent_folder_id = FolderId::parse(&parent_raw)
-        .map_err(|_| internal_not_committed("corrupt_note_parent", "invalid parent_folder_id"))?;
-    let doc_class = doc_class_from_db(&class_raw)?;
-    let head_rev_id = RevisionId::parse(&head_rev_raw)
-        .map_err(|_| internal_not_committed("corrupt_note_rev", "invalid head_rev_id"))?;
-    let content_digest = match digest_raw {
-        Some(b) => {
-            let arr: [u8; 32] = b.try_into().map_err(|_| {
-                internal_not_committed("corrupt_note_digest", "content_blake3 != 32B")
-            })?;
-            Some(ContentDigest::from_bytes(arr))
-        }
-        None => None,
-    };
-    let byte_size = u64::try_from(byte_size_raw)
-        .map_err(|_| internal_not_committed("corrupt_byte_size", "negative byte_size"))?;
-    let lifecycle = lifecycle_from_db(&lc_raw)?;
-    let settlement_successor_id = match succ_raw {
-        Some(s) => Some(
-            NoteId::parse(&s)
-                .map_err(|_| internal_not_committed("corrupt_successor_id", "invalid successor"))?,
-        ),
-        None => None,
-    };
-    let created_seq = i64_to_space_seq(created_seq_raw)?;
-    let updated_seq = i64_to_space_seq(updated_seq_raw)?;
-    let created_at = decode_timestamp_parts(c_sec, c_nsec)?;
-    let updated_at = decode_timestamp_parts(u_sec, u_nsec)?;
-    let last_actor_id = PrincipalId::parse(&actor_raw)
-        .map_err(|_| internal_not_committed("corrupt_last_actor", "invalid last_actor_id"))?;
-
-    Ok(Some(NoteHeadRow {
-        note_id: note_id.clone(),
-        parent_folder_id,
-        slug,
-        slug_fold,
-        title,
-        title_fold,
-        doc_class,
-        head_rev_id,
-        content_digest,
-        byte_size,
-        lifecycle,
-        visibility_mask,
-        settlement_successor_id,
-        created_seq,
-        updated_seq,
-        created_at,
-        updated_at,
-        last_actor_id,
-    }))
-}
-
 fn load_note_head_row_rusqlite(
     conn: &rusqlite::Connection,
     space_id: &SpaceId,
     note_id: &NoteId,
 ) -> Result<NoteHeadRow, PortError> {
-    load_note_head_row_opt_rusqlite(conn, space_id, note_id)?
-        .ok_or_else(|| DomainError::ResourceNotFound.into())
-}
-
-fn load_folder_head_row_rusqlite(
-    conn: &rusqlite::Connection,
-    space_id: &SpaceId,
-    folder_id: &FolderId,
-) -> Result<FolderHeadRow, PortError> {
-    let mut stmt = conn
-        .prepare_cached(
-            "SELECT parent_folder_id, is_root, slug, slug_fold, display_name,
-                    is_project, project_slug, project_slug_fold, description,
-                    cover_note_id, write_lock_json, lifecycle_state, head_rev_id
-             FROM folder_heads WHERE space_id = ?1 AND folder_id = ?2",
+    conn.prepare_cached(RawNoteHead::SELECT)
+        .map_err(|err| internal_not_committed("sqlite_load_note_head", err.to_string()))?
+        .query_row(
+            params![space_id.as_str(), note_id.as_str()],
+            RawNoteHead::from_sqlite,
         )
-        .map_err(|err| internal_not_committed("sqlite_load_folder", err.to_string()))?;
-
-    let row_opt = stmt
-        .query_row(params![space_id.as_str(), folder_id.as_str()], |r| {
-            Ok((
-                r.get::<_, Option<String>>(0)?,
-                r.get::<_, i64>(1)? as i32,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, String>(4)?,
-                r.get::<_, i64>(5)? as i32,
-                r.get::<_, Option<String>>(6)?,
-                r.get::<_, Option<String>>(7)?,
-                r.get::<_, Option<String>>(8)?,
-                r.get::<_, Option<String>>(9)?,
-                r.get::<_, Option<String>>(10)?,
-                r.get::<_, String>(11)?,
-                r.get::<_, String>(12)?,
-            ))
-        })
         .optional()
-        .map_err(|err| map_interrupt_or_internal(err, "sqlite_load_folder"))?;
-
-    let (
-        parent_raw,
-        is_root_raw,
-        slug,
-        slug_fold,
-        display_name,
-        is_proj_raw,
-        project_slug,
-        project_slug_fold,
-        description,
-        cover_raw,
-        write_lock_json,
-        lc_raw,
-        head_rev_raw,
-    ) = row_opt.ok_or(DomainError::ResourceNotFound)?;
-
-    let parent_folder_id = match parent_raw {
-        Some(s) => Some(FolderId::parse(&s).map_err(|_| {
-            internal_not_committed("corrupt_parent_folder", "invalid parent_folder_id")
-        })?),
-        None => None,
-    };
-    let cover_note_id =
-        match cover_raw {
-            Some(s) => Some(NoteId::parse(&s).map_err(|_| {
-                internal_not_committed("corrupt_cover_note", "invalid cover_note_id")
-            })?),
-            None => None,
-        };
-    let head_rev_id = RevisionId::parse(&head_rev_raw)
-        .map_err(|_| internal_not_committed("corrupt_folder_rev", "invalid head_rev_id"))?;
-    let lifecycle = lifecycle_from_db(&lc_raw)?;
-
-    Ok(FolderHeadRow {
-        folder_id: folder_id.clone(),
-        parent_folder_id,
-        is_root: is_root_raw != 0,
-        slug,
-        slug_fold,
-        display_name,
-        is_project: is_proj_raw != 0,
-        project_slug,
-        project_slug_fold,
-        description,
-        cover_note_id,
-        write_locked: write_lock_json.is_some(),
-        lifecycle,
-        head_rev_id,
-        updated_seq: None,
-    })
+        .map_err(|err| map_interrupt_or_internal(err, "sqlite_load_note_head"))?
+        .ok_or(DomainError::ResourceNotFound)?
+        .decode(space_id, note_id)
 }
 
 fn load_folder_ancestry_rusqlite(
@@ -1229,72 +1035,29 @@ fn load_folder_ancestry_rusqlite(
     folder_id: &FolderId,
     require_all_active: bool,
 ) -> Result<FolderAncestryFacts, PortError> {
-    let mut ancestors = Vec::new();
-    let mut ancestor_revisions = Vec::new();
-    let mut segments_rev = Vec::new();
-    let mut visited = BTreeSet::new();
-    let mut write_locked = false;
+    let mut stmt = conn
+        .prepare_cached(RawAncestryRow::SELECT)
+        .map_err(|err| internal_not_committed("sqlite_load_folder", err.to_string()))?;
+    let mut chain = FolderChain::default();
     let mut current = folder_id.clone();
-    let mut project = None;
-    let mut cover_note = None;
-    let mut folder_lifecycle = Lifecycle::Active;
-
-    for _depth in 0..=MAX_FOLDER_DEPTH {
-        if !visited.insert(current.clone()) {
-            return Err(internal_not_committed(
-                "folder_cycle_detected",
-                "corrupt cycle in folder_heads",
-            ));
-        }
-        let row = load_folder_head_row_rusqlite(conn, space_id, &current)?;
+    loop {
+        let row = stmt
+            .query_row(
+                params![space_id.as_str(), current.as_str()],
+                RawAncestryRow::from_sqlite,
+            )
+            .optional()
+            .map_err(|err| map_interrupt_or_internal(err, "sqlite_load_folder"))?
+            .ok_or(DomainError::ResourceNotFound)?
+            .decode()?;
         if require_all_active && row.lifecycle != Lifecycle::Active {
             return Err(DomainError::ResourceNotFound.into());
         }
-        folder_lifecycle =
-            crate::domain::common::combine_lifecycle(folder_lifecycle, row.lifecycle);
-        if row.write_locked {
-            write_locked = true;
-        }
-        if ancestors.is_empty() {
-            cover_note = row.cover_note_id;
-        }
-        if row.is_project && project.is_none() {
-            project = Some(row.folder_id.clone());
-        }
-        ancestors.push(row.folder_id.clone());
-        ancestor_revisions.push(row.head_rev_id.clone());
         if row.is_root {
-            segments_rev.reverse();
-            let folder_path = if segments_rev.is_empty() {
-                String::new()
-            } else {
-                segments_rev.join("/")
-            };
-            let is_root_child = ancestors.len() == 1;
-            return Ok(FolderAncestryFacts {
-                ancestors,
-                ancestor_revisions,
-                write_locked,
-                is_root_child,
-                folder_path,
-                project,
-                cover_note,
-                folder_lifecycle,
-            });
+            return chain.resolve(FolderAncestryFacts::root(row));
         }
-        segments_rev.push(row.slug);
-        current = row.parent_folder_id.ok_or_else(|| {
-            internal_not_committed(
-                "non_root_missing_parent",
-                "non-root folder missing parent_folder_id",
-            )
-        })?;
+        current = chain.push(row)?;
     }
-
-    Err(internal_not_committed(
-        "folder_depth_exceeded",
-        "folder tree exceeded MAX_FOLDER_DEPTH",
-    ))
 }
 
 pub(crate) fn build_resource_facts_rusqlite(
@@ -1302,20 +1065,13 @@ pub(crate) fn build_resource_facts_rusqlite(
     space: &Space,
     parent_folder_id: &FolderId,
     class: DocClass,
+    memory_slot: Option<&MemorySlotBinding>,
     note: Option<NoteId>,
     require_active_folders: bool,
 ) -> Result<(ResourceFacts, FolderAncestryFacts), PortError> {
     let anc =
         load_folder_ancestry_rusqlite(conn, &space.id, parent_folder_id, require_active_folders)?;
-    let facts = ResourceFacts {
-        space: space.clone(),
-        class,
-        project: anc.project.clone(),
-        ancestor_folders: anc.ancestors.clone(),
-        folder_write_locked: anc.write_locked,
-        note,
-    };
-    Ok((facts, anc))
+    Ok(anc.for_resource(space, class, memory_slot, note))
 }
 
 fn load_active_blob_meta_rusqlite(

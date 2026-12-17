@@ -58,7 +58,7 @@ struct PendingNote {
     actor: PrincipalId,
     digest: ContentDigest,
     facts: ResourceFacts,
-    project: Option<FolderId>,
+    space_service: bool,
     active_ancestry: bool,
 }
 
@@ -70,6 +70,8 @@ pub struct SearchOverlayNote {
     pub path: String,
     pub preview: String,
     pub parent_folder_id: FolderId,
+    /// Receipt-only rows may not yet have a node in the projection's service mask.
+    pub space_service: bool,
     pub fields: BTreeMap<String, FieldObservation<FieldValue>>,
 }
 
@@ -83,6 +85,7 @@ pub struct SearchDocumentTarget {
 struct SearchTargetNote {
     note: SearchIndexedNote,
     path: String,
+    space_service: bool,
     fields: BTreeMap<String, FieldObservation<FieldValue>>,
 }
 
@@ -173,7 +176,8 @@ impl CanonicalStore {
             .into_iter()
             .map(|(key, row)| {
                 let overlay = row
-                    .map(|SearchTargetNote { note, path, fields }| {
+                    .map(|row| {
+                        let note = row.note;
                         let content =
                             ClassEgressFence::index_for_search(note.document.clone(), authority)?;
                         Ok::<_, DomainError>(SearchOverlayNote {
@@ -184,9 +188,10 @@ impl CanonicalStore {
                             ),
                             document: note.document,
                             title: note.title,
-                            path,
+                            path: row.path,
                             parent_folder_id: note.parent_folder_id,
-                            fields,
+                            space_service: row.space_service,
+                            fields: row.fields,
                         })
                     })
                     .transpose()?;
@@ -212,15 +217,13 @@ impl CanonicalStore {
                 let space = active_space(tx, &scope).await?;
                 validate_snapshot_cutoff_tx(tx, &scope, Some(cutoff)).await?;
                 let mut live = live_search_batch(tx, &space, &notes).await?;
-                live.retain(|_, (facts, active, _)| {
-                    *active && auth.can_view_resource(facts).is_ok()
-                });
+                live.retain(|_, (facts, active)| *active && auth.can_view_resource(facts).is_ok());
                 let ids: Vec<_> = live.keys().cloned().collect();
                 let mut projected = BTreeMap::new();
                 load_projected_search_rows(tx, &space, cutoff, &ids, &auth, &mut projected).await?;
                 let mut metadata = BTreeMap::new();
                 for ((_, id), row) in projected {
-                    let Some((current, _, _)) = live.remove(&id) else {
+                    let Some((current, _)) = live.remove(&id) else {
                         continue;
                     };
                     let mut card = ClassifiedMetadata::from_canonical(
@@ -320,7 +323,7 @@ impl CanonicalStore {
                     let live_map = live_search_batch(tx, &space, &unique_ids).await?;
                     let live_visible: std::collections::BTreeSet<NoteId> = live_map
                         .into_iter()
-                        .filter_map(|(id, (facts, active_ancestry, _))| {
+                        .filter_map(|(id, (facts, active_ancestry))| {
                             (active_ancestry && auth_for_tx.can_view_resource(&facts).is_ok())
                                 .then_some(id)
                         })
@@ -426,9 +429,15 @@ impl CanonicalStore {
                         // hydration cannot overrun the canonical port deadline.
                         item_budget.remaining = deadline_ref.remaining(&item_budget)?;
                         let fields = std::mem::take(&mut pending.meta.evaluated_fields);
+                        let space_service = pending.space_service;
                         self.load_search_carrier(&scope_cl, &item_budget, pending)
                             .await?
-                            .map(|note| SearchTargetNote { note, path, fields })
+                            .map(|note| SearchTargetNote {
+                                note,
+                                path,
+                                space_service,
+                                fields,
+                            })
                     }
                     None => None,
                 };
@@ -457,7 +466,7 @@ impl CanonicalStore {
                         continue;
                     };
                     match live.get(key) {
-                        Some((facts, true, _)) if auth.can_view_resource(facts).is_ok() => {
+                        Some((facts, true)) if auth.can_view_resource(facts).is_ok() => {
                             note.document
                                 .bind_current(facts.clone(), Lifecycle::Active)?;
                         }
@@ -507,11 +516,7 @@ impl CanonicalStore {
                 let mut live = FolderAncestryCache::default();
                 Ok(live_search_facts(tx, &space, &note, &mut live)
                     .await?
-                    .is_some_and(|facts| {
-                        live.all_active(&space.space.id, &facts.ancestor_folders)
-                            && live.enclosing_project_in(&space.space.id, &facts.ancestor_folders)
-                                == project
-                    }))
+                    .is_some_and(|facts| facts.project == project))
             })
         })
         .await
@@ -675,6 +680,7 @@ impl CanonicalStore {
                                 &space.space,
                                 &meta.parent_folder_id,
                                 meta.doc_class,
+                                meta.memory_slot.as_ref(),
                                 Some(meta.note_id.clone()),
                                 false,
                             )
@@ -685,7 +691,7 @@ impl CanonicalStore {
                             actor: revision.revision_actor,
                             digest,
                             facts,
-                            project: historical.enclosing_project(&space.space.id, &ancestry),
+                            space_service: ancestry.space_service,
                             active_ancestry: historical
                                 .all_active(&space.space.id, &ancestry.ancestors),
                         });
@@ -731,9 +737,9 @@ impl CanonicalStore {
                     let live = live_search_batch(tx, &space, &ids).await?;
                     for (key, row) in &mut rows {
                         if let Some(note) = row {
-                            if let Some((facts, active_ancestry, live_project)) = live.get(key) {
+                            if let Some((facts, active_ancestry)) = live.get(key) {
                                 note.remote_indexable &=
-                                    *active_ancestry && live_project == &note.enclosing_project;
+                                    *active_ancestry && facts.project == note.enclosing_project;
                                 note.document
                                     .bind_current(facts.clone(), Lifecycle::Active)?;
                             } else {
@@ -771,6 +777,7 @@ impl CanonicalStore {
         };
         let text = String::from_utf8(bytes)
             .map_err(|_| internal_not_committed("search_note_utf8", "note carrier is not UTF-8"))?;
+        let enclosing_project = pending.facts.project.clone();
         let document = ClassifiedDocument::from_canonical(
             NoteRef {
                 space_id: scope.space_id.clone(),
@@ -787,7 +794,7 @@ impl CanonicalStore {
             document,
             title: pending.meta.title,
             parent_folder_id: pending.meta.parent_folder_id,
-            enclosing_project: pending.project,
+            enclosing_project,
             revision_actor: pending.actor,
             remote_indexable: pending.active_ancestry,
         }))
@@ -866,6 +873,7 @@ async fn load_exact_note(
             &space.space,
             &meta.parent_folder_id,
             meta.doc_class,
+            meta.memory_slot.as_ref(),
             Some(meta.note_id.clone()),
             false,
         )
@@ -875,12 +883,14 @@ async fn load_exact_note(
     {
         return Ok(None);
     }
-    let path = if ancestry.folder_path.is_empty() {
+    let mut path = if ancestry.folder_path.is_empty() {
         format!("{}.md", meta.slug)
     } else {
         format!("{}/{}.md", ancestry.folder_path, meta.slug)
     };
-    let project = history.enclosing_project(&space.space.id, &ancestry);
+    if !auth.can_access_space_wide(&space.space.id) {
+        path = auth.visible_note_path(&facts, &path)?;
+    }
     Ok(Some((
         PendingNote {
             meta,
@@ -888,7 +898,7 @@ async fn load_exact_note(
             actor: PrincipalId::parse(&actor)?,
             digest,
             facts,
-            project,
+            space_service: ancestry.space_service,
             active_ancestry: true,
         },
         path,
@@ -931,6 +941,7 @@ async fn load_projected_search_rows(
                 &space.space,
                 &meta.parent_folder_id,
                 meta.doc_class,
+                meta.memory_slot.as_ref(),
                 Some(meta.note_id.clone()),
                 false,
             )
@@ -940,7 +951,6 @@ async fn load_projected_search_rows(
         {
             continue;
         }
-        let project = historical.enclosing_project(&space.space.id, &ancestry);
         rows.insert(
             (cutoff, note_id),
             PendingNote {
@@ -949,7 +959,7 @@ async fn load_projected_search_rows(
                 actor,
                 digest,
                 facts,
-                project,
+                space_service: ancestry.space_service,
                 active_ancestry: true,
             },
         );
@@ -986,7 +996,7 @@ async fn live_search_batch(
     tx: &mut BackendConn<'_>,
     space: &SpaceRecord,
     notes: &[NoteId],
-) -> Result<BTreeMap<NoteId, (ResourceFacts, bool, Option<FolderId>)>, PortError> {
+) -> Result<BTreeMap<NoteId, (ResourceFacts, bool)>, PortError> {
     if notes.is_empty() {
         return Ok(BTreeMap::new());
     }
@@ -1019,6 +1029,7 @@ async fn live_search_batch(
                 &space.space,
                 &head.parent_folder_id,
                 head.doc_class,
+                head.memory_slot.as_ref(),
                 Some(id.clone()),
                 false,
             )
@@ -1028,7 +1039,6 @@ async fn live_search_batch(
             (
                 facts,
                 folders.all_active(&space.space.id, &ancestry.ancestors),
-                folders.enclosing_project(&space.space.id, &ancestry),
             ),
         );
     }

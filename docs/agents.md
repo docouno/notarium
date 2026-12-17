@@ -12,7 +12,7 @@ composition layers.
 provider tools. An external read PAT or OAuth token discovers 11 of the 27
 names, including full inspection of visible abilities. A write token
 discovers all 27. Invocation by name uses the same scope check. Authoring,
-editing and deleting ability notes (`.abilities/*.md`, `DocClass::Skill`) also
+editing and deleting ability notes (`DocClass::Skill`) also
 require live `Cap::AbilityWrite`.
 That capability requires a separate interactive attestation or a durable
 write-token opt-in, and is unavailable to chat runs and Keepers. See the
@@ -103,6 +103,18 @@ Creation and move proposals check the full destination depth after resolving
 an optional project prefix. The 256-folder limit includes the project and
 its ancestors below the Space root.
 
+`project` accepts a Space slug for a marked root, or
+`<space>/<project-slug>` for any project in that Space. The project slug is
+unique across the Space regardless of folder depth. For example, a project
+at `Team/Docs` can have the handle `library/team-docs`. A bare Space slug
+fails if the root is unmarked. Omitting `project` leaves the session or chat
+binding in effect. An unbound session stays unbound when the root becomes a
+project. `get_my_projects` returns the short handle for the root and hides
+archived projects. Archive status leaves direct access, saved bindings,
+descendants and access checks unchanged. `rename_project` requires Space-wide
+write authority. On the root it changes the logical name and slug while the
+folder keeps its empty path.
+
 `start_session` resumes an existing flat session by `session.id`, finds or
 creates a session by unique `(owner, session.name)` (requiring an unnarrowed
 account-wide credential), or opens a fresh unnamed session when no selector (or
@@ -112,9 +124,23 @@ with `abilitiesTruncated: true` if inventory bounds are exceeded after session
 commit), and an optional opaque server-side `abilitiesNextCursor` when
 additional abilities can be paged through `list_abilities`. Pass the returned
 `session.id` on subsequent calls to reuse the session's bound project and role.
-Folder listing,
-moves and renames resolve relative paths using the explicit project, then the
-project bound to the session.
+Folder listing, moves and renames resolve relative paths using the explicit
+project, then the project bound to the session. A missing cover's
+`folderPage.createWith` identifies the nearest writable project by its
+current handle and supplies a path relative to it.
+
+Opening the selected project with `list_notes` lists its immediate folders
+and user documents across its visible subtree. Project searches and counts
+follow the same structural boundary. For example, a Space-wide reader
+selecting `Team` can see notes in the nested project `Team/Docs`. A grant,
+provider or chat pinned to `Team` stops at that project's boundary. A reader
+pinned to `Docs` sees paths starting at `Docs` with the parent hidden.
+Ordinary folder browsing lists direct children. Project listings and
+counts omit folder covers, which have a separate `folderPage` entry. Covers
+remain searchable. Profile notes belong to the Space wherever they live.
+Root project queries also exclude personal memory, unbound root memory and
+Space abilities, even for a Space-wide reader.
+
 `list_notes` and `list_abilities` share bounded per-instance server-side opaque
 continuation stores with per-principal quotas inside the global cap
 (`cursor_stale` on expiry, failover, or non-canonical tokens). `list_notes`
@@ -150,10 +176,12 @@ commit.
 `SystemAbilityCatalog` exposes the shipped `research` and `grooming` roles and
 their supporting skills. Supply the same decorated catalog to control inventory
 and provider disclosure. User-authored roles and skills are ordinary Markdown
-notes under `.abilities/*.md` (`DocClass::Skill`) living in a project folder, a
-Space root (Personal or Shared), or the singleton instance-wide Space
-(`SpaceKind::Instance`), with per-user suppression stored in `ability_mutes`.
-Each structural `.abilities/` folder enforces a 512-ability active cap
+notes under `.abilities/*.md` (`DocClass::Skill`) in a non-root project folder,
+a Space root (Personal or Shared), or the singleton instance-wide Space
+(`SpaceKind::Instance`). A project on the root has its own
+`.project-abilities/*.md` directory. Space abilities stay in `.abilities/`.
+Per-user suppression lives in `ability_mutes`.
+Each ability directory enforces a 512-ability active cap
 atomically on write, `edit_ability` separates canonical content edits from
 per-user `muted` toggles and applies combined rename-plus-edit updates in one
 atomic canonical `RenameNote` command, and `start_session` validates role
@@ -163,7 +191,16 @@ section preserves the session ID. The response identifies the affected
 section through `profile.truncated`, `role_unavailable`, `abilitiesTruncated`,
 `project.index.truncated` for child folders or
 `project.index.countsAvailable=false` for counts. A later call can load
-the section again.
+the section again. Project identity, folder, children and cover come from a
+single canonical snapshot. Counts can use a later projection cut after
+ordinary note writes. If a folder change such as a new project boundary or
+cover replacement intervenes, the response omits counts and `knownValues`
+and sets `countsAvailable=false`. A credential revocation prevents delivery.
+
+Project memory binds to the exact project folder ID and category. A new
+root-project slot uses `project-memory-<category>` so it can coexist with
+personal `memory-<category>` in the same folder. A root-project grant alone
+cannot access personal memory.
 
 An external caller can replay a committed `use_role` binding even if the
 catalog has grown too large to look up attached skills. The response includes
@@ -171,8 +208,9 @@ the pinned role instructions and sets `skillsUnavailable=true`. The two
 skill lists are empty. Initial activation still checks the budget before
 binding the role.
 
-Effective precedence is project, Space, Instance, then System; runtime
-activation pins exact canonical note revisions. Under in-app provider execution,
+Effective precedence is the selected project, Space, Instance, then System.
+Resolution skips ancestor projects. Runtime activation pins exact canonical
+note revisions. Under in-app provider execution,
 project-confined providers stay strictly inside their consented project (plus
 `Instance` and `System` abilities when `Skill` is consented) without reading
 Space-root `.abilities/`, unscoped `list_abilities` and bare-name or bare-ID
@@ -323,8 +361,10 @@ alongside the branch's monotonic `BranchEgressScope` (accumulated disclosed
 document classes, project confinement and bounded note/folder egress witnesses).
 Admission uses current membership, document classes, source projects and the
 selected provider's consent. A note disclosure binds the note class and nearest
-project at disclosure; moving a note can invalidate its prior disclosures even
-when its revision and bytes stay the same. If admission fails, choose an
+project at disclosure. A Space-relative path naming a project's parents
+requires Space-wide consent for later dispatches of the branch. Moving a
+note can invalidate its prior disclosures even when its revision and bytes
+stay the same. If admission fails, choose an
 authorized provider or an earlier clean branch. Redaction stamps
 `chat_entries.redacted_at_seq` and invalidates all descendant `Compaction`
 summaries on the branch, while provider egress verifies that no derived entry
@@ -458,7 +498,9 @@ permission fences and calendar behavior. The
 registry and runtimes with SQLite and PostgreSQL 16 storage and offline
 loopback providers. The project-scoped MCP tests run the projection and
 search engines against SQLite and PostgreSQL 16, then check listing, inline
-views, search and recall after canonical writes. Fault-injection fixtures exercise retries
+views, search and recall after canonical writes. Session tests pause between
+the canonical snapshot and the projection read, and check the messages sent
+to a loopback provider by bound and unbound chats. Fault-injection fixtures exercise retries
 and lost acknowledgements. Canonical and control tests cover database receipts,
 storage schemas and recovery. HTTP transport and production cluster authority have separate
 integration requirements.

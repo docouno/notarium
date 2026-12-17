@@ -1,11 +1,14 @@
 use std::io;
 
+use notarium_core::classes::DocClass;
+use notarium_projections::measurement::ReadWork;
 use serde::{Deserialize, Serialize};
 
-pub(crate) const REPORT_VERSION: u8 = 5;
+pub(crate) const REPORT_VERSION: u8 = 6;
 pub(crate) const MICROPROFILE_SCOPE: &str =
     "synthetic_checkpoint_planner_and_50_row_sqlite_hydration";
 pub(crate) const CORPUS_NOTES: usize = 100_000;
+pub(crate) const CORPUS_FOLDERS: usize = 10;
 pub(crate) const LINKS_PER_NOTE: usize = 5;
 pub(crate) const FIELDS_PER_NOTE: usize = 5;
 pub(crate) const TAIL_NOTES: usize = 1_000;
@@ -107,8 +110,48 @@ pub(crate) struct BackendMeasurements {
     pub failed_rebuild_reads: u64,
     pub rebuild_sqlite_busy: u64,
     pub identical_rebuild: bool,
+    pub projects: ProjectMeasurements,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ProjectMeasurements {
+    pub single_note: CountProfile,
+    pub full_subtree: CountProfile,
+    pub exact_grant: CountProfile,
+    pub single_lookup: ReadWork,
+    pub traversal_control: ReadWork,
+    pub ordinary_move: StructuralChange,
+    pub mark_project: StructuralChange,
+    pub project_move: StructuralChange,
+    pub seeded_documents: usize,
+    pub tantivy_additions: usize,
     pub unqualified_move_rewrites: usize,
     pub candidate_move_rewrites: usize,
+    pub control_tantivy_additions: usize,
+    pub control_link_rewrites: usize,
+    pub control_candidate_rewrites: usize,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct StructuralChange {
+    pub command_ns: u64,
+    pub projected_after_commit_ns: u64,
+    pub refreshed_folders: usize,
+    pub refresh_paths_ns: u64,
+    pub updated_folder_paths: usize,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CountProfile {
+    pub notes: usize,
+    pub aggregate: ReadWork,
+    pub dictionary: ReadWork,
+    pub total_time: Timing,
+    pub aggregate_time: Timing,
+    pub dictionary_time: Timing,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -174,6 +217,13 @@ impl Timing {
         }
     }
 
+    fn valid(&self) -> bool {
+        self.samples >= MINIMUM_SAMPLES
+            && self.p50_ns > 0
+            && self.p50_ns <= self.p95_ns
+            && self.p95_ns <= self.p99_ns
+    }
+
     fn check(
         &self,
         name: &str,
@@ -182,11 +232,7 @@ impl Timing {
         inclusive: bool,
         failures: &mut Vec<String>,
     ) {
-        if self.samples < MINIMUM_SAMPLES
-            || self.p50_ns == 0
-            || self.p50_ns > self.p95_ns
-            || self.p95_ns > self.p99_ns
-        {
+        if !self.valid() {
             failures.push(format!(
                 "{name} has malformed or insufficient samples: {self:?}"
             ));
@@ -387,21 +433,73 @@ impl BackendMeasurements {
                 self.identical_rebuild
             ),
         );
+        self.projects.check(label, failures);
+    }
+}
+
+// Only work/other (residues 5 and 6) belongs to work under an exact grant.
+pub(crate) fn direct_notes(notes: usize) -> usize {
+    (0..notes).filter(|n| n % 7 >= 5).count()
+}
+
+impl ProjectMeasurements {
+    fn check(&self, label: &str, failures: &mut Vec<String>) {
+        for (profile, expected) in [
+            (&self.single_note, 1),
+            (&self.full_subtree, CORPUS_NOTES),
+            (&self.exact_grant, direct_notes(CORPUS_NOTES)),
+        ] {
+            expect(
+                profile.notes == expected
+                    && profile.total_time.valid()
+                    && profile.aggregate_time.valid()
+                    && profile.dictionary_time.valid()
+                    && profile.aggregate.bitmap_lookups > 0
+                    && profile.dictionary.bitmap_lookups > 0
+                    && profile.aggregate.class_intersections == DocClass::all().len()
+                    && profile.dictionary.class_intersections == 0
+                    && profile.aggregate.selects == self.single_lookup.selects
+                    && profile.aggregate.rows == self.single_lookup.rows
+                    && profile.dictionary.selects == 0
+                    && profile.dictionary.rows == 0,
+                failures,
+                format!("{label} project count for {expected} notes: {profile:?}"),
+            );
+        }
         expect(
-            self.unqualified_move_rewrites == 0,
+            self.single_lookup.selects > 0
+                && self.single_lookup.rows > 0
+                && self.traversal_control.selects > self.single_lookup.selects
+                && self.traversal_control.rows > self.single_lookup.rows
+                && self.single_note.aggregate == self.full_subtree.aggregate,
             failures,
-            format!(
-                "{label} folder move rewrote {} unqualified links",
-                self.unqualified_move_rewrites
-            ),
+            format!("{label} project count failed the single-lookup comparison"),
         );
+        for (change, paths) in [
+            (&self.ordinary_move, 4),
+            (&self.mark_project, 0),
+            (&self.project_move, 4),
+        ] {
+            expect(
+                change.updated_folder_paths == paths
+                    && change.command_ns > 0
+                    && change.refreshed_folders == CORPUS_FOLDERS
+                    && change.refresh_paths_ns > 0
+                    && change.projected_after_commit_ns > 0,
+                failures,
+                format!("{label} expected {paths} changed folder paths: {change:?}"),
+            );
+        }
         expect(
-            self.candidate_move_rewrites == 0,
+            self.seeded_documents >= CORPUS_NOTES
+                && self.tantivy_additions == 0
+                && self.unqualified_move_rewrites == 0
+                && self.candidate_move_rewrites == 0
+                && self.control_tantivy_additions > 0
+                && self.control_link_rewrites > 0
+                && self.control_candidate_rewrites > 0,
             failures,
-            format!(
-                "{label} folder move rewrote {} link candidates",
-                self.candidate_move_rewrites
-            ),
+            format!("{label} folder changes or text control failed write checks: {self:?}"),
         );
     }
 }

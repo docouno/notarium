@@ -1,0 +1,680 @@
+//! Exercise the session, MCP and provider boundaries over the same live tree.
+use std::{sync::atomic::Ordering, time::Duration};
+
+use notarium_agents::chats::{AgentRunSupervisor, ChatRunOptions, ExclusiveDataRoot};
+use notarium_core::{
+    auth::{AuthenticatedCredential, ChatAudience},
+    classes::DocClass,
+    model::FolderRef,
+};
+use tokio::{net::TcpListener, time::timeout};
+
+use super::{
+    moved_folder_cases::wait_idle,
+    project_tree::{ProjectTree, change, mutation},
+    real_reads::ProjectorHarness,
+    runtime_ability_cases::{
+        approve_disclosure, identity, loopback_provider, read_request, send_ollama,
+    },
+    *,
+};
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nested_project_sessions_sqlite() {
+    Box::pin(exercise(false)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nested_project_sessions_pg() {
+    Box::pin(exercise(true)).await;
+}
+
+async fn exercise(pg: bool) {
+    let _guard = support::AUTH_TEST_LOCK.lock().await;
+    let fixture = RuntimeFixture::open_named(pg, "mcp_nested_sessions").await;
+    let ctx = fixture.personal_scope().await;
+    let (harness, _, search) =
+        ProjectorHarness::bind_reads(&fixture, "proj_nested_sessions", ctx.scope()).await;
+    let store = &fixture.canonical;
+    let slug = store.read_space(&ctx.scope().space_id).await.unwrap().slug;
+    let unmarked = call(
+        &fixture,
+        &fixture.human,
+        1,
+        "start_session",
+        json!({"project":slug}),
+    )
+    .await;
+    assert!(matches!(
+        unmarked,
+        Err(PortError::Domain(DomainError::ResourceNotFound))
+    ));
+
+    let tree = ProjectTree::create(store, &ctx).await;
+    wait_projected(&fixture, &ctx).await;
+    let session = Box::pin(addresses(&fixture, &ctx, &tree, &slug)).await;
+    Box::pin(profile_search(&fixture, &ctx, &tree, &slug)).await;
+    tree.archive_team(store, &ctx, true).await;
+    Box::pin(chat_projects(&fixture, &ctx, &tree, &slug)).await;
+    tree.archive_team(store, &ctx, false).await;
+    Box::pin(concurrent_bootstrap(&fixture, &ctx, &tree, &slug)).await;
+
+    tree.move_docs(store, &ctx).await;
+    wait_projected(&fixture, &ctx).await;
+    let moved = call(
+        &fixture,
+        &fixture.human,
+        39,
+        "list_notes",
+        json!({"session":session,"path":"API"}),
+    )
+    .await
+    .unwrap()
+    .structured_content;
+    assert_eq!(moved["folderPage"]["folderPath"], "Other/Box/Docs/API");
+    assert_eq!(
+        moved["folderPage"]["createWith"]["project"],
+        format!("{slug}/con")
+    );
+
+    search.shutdown().await;
+    harness.shutdown().await;
+    fixture.close().await;
+}
+
+async fn wait_projected(fixture: &RuntimeFixture, ctx: &SpaceContext) {
+    let head = fixture
+        .canonical
+        .space(budget(), ctx.scope().space_id.clone())
+        .await
+        .unwrap()
+        .last_seq;
+    fixture
+        .projections
+        .real
+        .get()
+        .unwrap()
+        .projection
+        .wait_for_projected(ctx.scope(), head, &budget())
+        .await
+        .unwrap();
+}
+
+fn pin(account: &AccountContext, project: &FolderRef) -> AccountContext {
+    AccountContext::new(
+        account.auth().restrict_to_project(project).unwrap(),
+        budget(),
+    )
+}
+
+async fn profile_search(
+    fixture: &RuntimeFixture,
+    ctx: &SpaceContext,
+    tree: &ProjectTree,
+    slug: &str,
+) {
+    for key in [101, 102] {
+        let profile = CreateNote {
+            note: NoteId::from_bytes([key; 16]),
+            parent: Some(tree.docs.folder_id.clone()),
+            slug: format!("profile-{key}"),
+            class: DocClass::Profile,
+            carrier: "Privateprofileword".into(),
+            folder_page: false,
+        };
+        fixture
+            .canonical
+            .create_note(ctx.clone(), mutation(ctx, profile))
+            .await
+            .unwrap();
+    }
+    wait_projected(fixture, ctx).await;
+    let query = json!({"query":"Privateprofileword","class":"profile","limit":1});
+    let unbound = call(fixture, &fixture.human, 18, "search", query.clone())
+        .await
+        .unwrap()
+        .structured_content;
+    assert_eq!(unbound["results"].as_array().unwrap().len(), 1);
+    for (key, handle) in [(19, format!("{slug}/con")), (20, format!("{slug}/team"))] {
+        let mut selected = query.clone();
+        selected["project"] = json!(handle);
+        let results = call(fixture, &fixture.human, key, "search", selected)
+            .await
+            .unwrap()
+            .structured_content;
+        assert_eq!(results["results"], json!([]));
+        assert_eq!(results["truncated"], false);
+    }
+}
+
+async fn addresses(
+    fixture: &RuntimeFixture,
+    ctx: &SpaceContext,
+    tree: &ProjectTree,
+    slug: &str,
+) -> EpisodeId {
+    let human = &fixture.human;
+    let store = &fixture.canonical;
+    let start = |key, args| call(fixture, human, key, "start_session", args);
+    let unbound = start(2, json!({})).await.unwrap().structured_content;
+    assert!(unbound.get("project").is_none());
+    for (key, address) in [(3, slug.to_owned()), (4, format!("{slug}/home"))] {
+        let session = start(key, json!({"project":address}))
+            .await
+            .unwrap()
+            .structured_content;
+        assert_eq!(session["project"]["id"], json!(tree.root.folder_id));
+        assert_eq!(session["project"]["name"], "Home");
+        assert_eq!(session["project"]["folderPage"]["folderPath"], "");
+    }
+    let old = format!("{slug}/team-docs");
+    let direct = format!("{slug}/con");
+    let original = start(5, json!({"project":old}))
+        .await
+        .unwrap()
+        .structured_content;
+    // The logical slug is independent of the physical directory "Docs".
+    for (key, project, name) in [(6, &old, "Guide docs"), (7, &direct, "Reference")] {
+        call(
+            fixture,
+            human,
+            key,
+            "rename_project",
+            json!({"project":project,"slug":"con","displayName":name}),
+        )
+        .await
+        .unwrap();
+    }
+    store
+        .ensure_folder_path(
+            ctx.clone(),
+            mutation(
+                ctx,
+                EnsureFolderPath {
+                    base: Some(tree.docs.folder_id.clone()),
+                    path: "API".into(),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    wait_projected(fixture, ctx).await;
+    for (key, address, path) in [(8, old.as_str(), "API"), (9, slug, "Team/Docs/API")] {
+        let page = call(
+            fixture,
+            human,
+            key,
+            "list_notes",
+            json!({"project":address,"path":path}),
+        )
+        .await
+        .unwrap()
+        .structured_content;
+        assert_eq!(
+            page["folderPage"]["createWith"],
+            json!({
+                "project":direct, "path":"API", "folderPage":true
+            })
+        );
+    }
+    let resumed = start(10, json!({"session":{"id":original["session"]["id"]}}))
+        .await
+        .unwrap()
+        .structured_content;
+    assert_eq!(resumed["project"]["id"], json!(tree.docs.folder_id));
+    assert_eq!(resumed["project"]["name"], "Reference");
+    assert_eq!(resumed["project"]["slug"], "con");
+    let docs = pin(human, &tree.docs);
+    let scoped = call(
+        fixture,
+        &docs,
+        11,
+        "start_session",
+        json!({"project":direct}),
+    )
+    .await
+    .unwrap()
+    .structured_content;
+    assert_eq!(scoped["project"]["folderPage"]["folderPath"], "Docs");
+    assert_eq!(scoped["project"]["index"]["folders"][0]["path"], "Docs/API");
+
+    let rename = || {
+        call(
+            fixture,
+            human,
+            12,
+            "rename_project",
+            json!({"project":slug,"slug":"home-base","displayName":"Workspace"}),
+        )
+    };
+    rename().await.unwrap();
+    rename().await.unwrap();
+    let projects = call(fixture, human, 13, "get_my_projects", json!({}))
+        .await
+        .unwrap()
+        .structured_content;
+    let root = projects["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["projectId"] == json!(tree.root.folder_id))
+        .unwrap();
+    assert_eq!(root["handle"], slug);
+    assert_eq!(root["slug"], "home-base");
+    assert_eq!(root["name"], "Workspace");
+    call(
+        fixture,
+        human,
+        14,
+        "delete_note",
+        json!({"ref":tree.covers[0]}),
+    )
+    .await
+    .unwrap();
+    wait_projected(fixture, ctx).await;
+    let root = call(
+        fixture,
+        human,
+        15,
+        "list_notes",
+        json!({"project":format!("{slug}/home"),"limit":1}),
+    )
+    .await
+    .unwrap()
+    .structured_content;
+    assert_eq!(
+        root["folderPage"]["createWith"],
+        json!({
+            "project":slug, "path":"", "folderPage":true
+        })
+    );
+    // Both addresses select the same ID. Omitting the selector switches to
+    // the Space directory, even though its physical folder ID is identical.
+    let cursor = root["nextCursor"].as_str().unwrap();
+    let unbound = call(
+        fixture,
+        human,
+        16,
+        "list_notes",
+        json!({"cursor":cursor,"limit":1}),
+    )
+    .await;
+    assert!(
+        matches!(unbound, Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+        if diagnostic.reason == notarium_core::error::ValidationReason::CursorScopeMismatch)
+    );
+    let next = call(
+        fixture,
+        human,
+        17,
+        "list_notes",
+        json!({
+            "project":slug,"cursor":cursor,"limit":1,
+        }),
+    )
+    .await
+    .unwrap()
+    .structured_content;
+    assert_ne!(root["items"][0]["noteId"], next["items"][0]["noteId"]);
+    assert_eq!(next["total"], 6);
+    EpisodeId::parse(original["session"]["id"].as_str().unwrap()).unwrap()
+}
+
+async fn chat_projects(
+    fixture: &RuntimeFixture,
+    ctx: &SpaceContext,
+    tree: &ProjectTree,
+    slug: &str,
+) {
+    let owner = fixture.human.auth().principal().clone();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let local = loopback_provider(fixture, &fixture.human, &listener, 151, true).await;
+    // Even broad provider consent must preserve the thread's exact project.
+    approve_disclosure(
+        fixture,
+        &fixture.human,
+        &local,
+        155,
+        ProviderAttachmentTarget::Personal {
+            owner: owner.clone(),
+            space: ctx.scope().space_id.clone(),
+        },
+        [DocClass::UserDoc].into(),
+    )
+    .await;
+    // The full path names a parent that a later Docs-only provider may not see.
+    // A project-relative path can travel with just the note's project witness.
+    for (tag, project, path) in [
+        (191, None, "Team/Docs/guide.md"),
+        (192, Some(&tree.docs), "Docs/guide.md"),
+    ] {
+        let account = project.map_or_else(|| fixture.human.clone(), |p| pin(&fixture.human, p));
+        let run = fixture
+            .human
+            .auth()
+            .for_agent_run(
+                AgentRunId::from_bytes([tag; 16]),
+                ctx.scope().space_id.clone(),
+                ChatAudience::Personal,
+                account.auth().spaces().clone(),
+            )
+            .unwrap();
+        let result = local
+            .registry
+            .call_tool(
+                McpInvocationContext {
+                    account: AccountContext::new(run, budget()),
+                    target: EgressTarget::InAppProvider {
+                        provider: local.resource.id.clone(),
+                        model: local.model.clone(),
+                        primary_project: project.cloned(),
+                    },
+                    request_key: CommandKey::from_bytes([tag; 16]),
+                },
+                "get_note",
+                json!({"ref":tree.notes[2],"responseFormat":"concise"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.structured_content["path"], path);
+        assert_eq!(
+            result.egress.space_metadata.contains(&ctx.scope().space_id),
+            project.is_none()
+        );
+    }
+    let supervisor = AgentRunSupervisor::new_local(
+        local.registry,
+        fixture.revocations.clone(),
+        ExclusiveDataRoot::attest_open_writer(),
+    );
+    let options = ChatRunOptions {
+        provider: Some(local.resource.id),
+        model: Some(local.model),
+        ..ChatRunOptions::default()
+    };
+    for (tag, project, name) in [
+        (201, None, "get_my_projects"),
+        (202, Some(&tree.root), "get_my_projects"),
+        (203, Some(&tree.docs), "list_notes"),
+        (204, Some(&tree.team), "list_notes"),
+    ] {
+        let thread = ChatThreadId::from_bytes([tag; 16]);
+        fixture
+            .canonical
+            .create_chat(
+                ctx.clone(),
+                mutation(
+                    ctx,
+                    CreateChat {
+                        thread: thread.clone(),
+                        kind: ChatThreadKind::Personal,
+                        owner: owner.clone(),
+                        project_folder: project.map(|p| p.folder_id.clone()),
+                        title: "Browse the selected project".into(),
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+        let submission = supervisor
+            .enqueue_input(
+                fixture.human.clone(),
+                SubmitUserChatInput {
+                    identity: mutation(ctx, ()).identity,
+                    thread: thread.clone(),
+                    id: PendingInputId::from_bytes([tag; 16]),
+                    expected_leaf: ThreadEntrySeq::ZERO,
+                    body: "Which resources can I see?".into(),
+                    mentions_agent: false,
+                },
+                options.clone(),
+            )
+            .await
+            .unwrap();
+        assert!(submission.run.is_some());
+        let (mut socket, _) = timeout(Duration::from_secs(15), read_request(&listener))
+            .await
+            .unwrap();
+        send_ollama(
+            &mut socket,
+            json!({"role":"assistant","tool_calls":[{"function":{
+                "index":0,"name":name,"arguments":{}
+            }}]}),
+            "tool_calls",
+        )
+        .await;
+        drop(socket);
+        let (mut socket, wire) = timeout(Duration::from_secs(15), read_request(&listener))
+            .await
+            .unwrap();
+        let tool = wire["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["role"] == "tool")
+            .unwrap()["content"]
+            .as_str()
+            .unwrap();
+        if name == "get_my_projects" {
+            assert!(tool.contains(tree.root.folder_id.as_str()), "{tool}");
+            assert!(tool.contains("Workspace"), "{tool}");
+            assert!(tool.contains(&format!("\"handle\": \"{slug}\"")), "{tool}");
+            assert!(!tool.contains(&format!("{slug}/home-base")), "{tool}");
+            assert_eq!(
+                tool.contains(&format!("{slug}/con")),
+                project.is_none(),
+                "{tool}"
+            );
+            for nested in tree.projects().into_iter().skip(1) {
+                assert_eq!(
+                    tool.contains(nested.folder_id.as_str()),
+                    project.is_none() && nested != &tree.team,
+                    "{tool}"
+                );
+            }
+        } else {
+            for (i, id) in tree.notes.iter().enumerate() {
+                let allowed = if project == Some(&tree.team) {
+                    matches!(i, 1 | 5)
+                } else {
+                    i == 2
+                };
+                assert_eq!(tool.contains(id.as_str()), allowed, "{tool}");
+            }
+            if project == Some(&tree.docs) {
+                assert!(tool.contains("Docs/guide.md"), "{tool}");
+                assert!(!tool.contains("Team/"), "{tool}");
+                assert!(!tool.contains(tree.team.folder_id.as_str()), "{tool}");
+            } else {
+                assert!(!tool.contains(tree.docs.folder_id.as_str()), "{tool}");
+            }
+        }
+        send_ollama(
+            &mut socket,
+            json!({"role":"assistant","content":"Done."}),
+            "stop",
+        )
+        .await;
+        drop(socket);
+        wait_idle(fixture, ctx, &thread).await;
+    }
+    supervisor.shutdown();
+}
+
+/// Freeze a real start between its single canonical snapshot and the projection
+/// call. Waiting for the new watermark makes the race independent of scheduling.
+async fn interleave(
+    fixture: &RuntimeFixture,
+    ctx: &SpaceContext,
+    start: PortFuture<'_, McpToolResult>,
+    change: impl Future<Output = ()>,
+) -> Result<Value, PortError> {
+    let count = &fixture.projections.project_bootstraps;
+    let before = count.load(Ordering::Relaxed);
+    let (entered, resume) = fixture.projections.pause_after_project_bootstrap();
+    let (result, ()) = tokio::join!(start, async {
+        timeout(budget().remaining, entered).await.unwrap().unwrap();
+        change.await;
+        wait_projected(fixture, ctx).await;
+        resume.send(()).unwrap();
+    });
+    assert_eq!(count.load(Ordering::Relaxed), before + 1);
+    result.map(|response| response.structured_content)
+}
+
+fn assert_counts_omitted(output: &Value) {
+    assert!(output["session"]["id"].is_string());
+    let project = &output["project"];
+    assert_eq!(project["index"]["countsAvailable"], false);
+    assert!(project["index"].get("noteCount").is_none());
+    assert!(project.get("knownValues").is_none());
+}
+
+async fn concurrent_bootstrap(
+    fixture: &RuntimeFixture,
+    ctx: &SpaceContext,
+    tree: &ProjectTree,
+    slug: &str,
+) {
+    let human = &fixture.human;
+    let store = &fixture.canonical;
+    let reader = fixture.pat(BearerScope::Read, false).await;
+    let pinned = pin(&reader, &tree.team);
+    let handle = format!("{slug}/team");
+    let start = |key| {
+        call(
+            fixture,
+            &pinned,
+            key,
+            "start_session",
+            json!({"project":handle}),
+        )
+    };
+
+    // An ordinary write in a sibling project can advance the projection cut.
+    // It must neither invalidate project metadata nor force a bootstrap retry.
+    for key in 30..33 {
+        let session = interleave(fixture, ctx, start(key), async {
+            store
+                .create_note(
+                    ctx.clone(),
+                    mutation(
+                        ctx,
+                        CreateNote {
+                            note: NoteId::from_bytes([key; 16]),
+                            parent: Some(tree.other.folder_id.clone()),
+                            slug: format!("sibling-{key}"),
+                            class: DocClass::UserDoc,
+                            carrier: "---\ntitle: Sibling\ntags: [hidden]\n---\nSibling write."
+                                .into(),
+                            folder_page: false,
+                        },
+                    ),
+                )
+                .await
+                .unwrap();
+        })
+        .await
+        .unwrap();
+        let project = &session["project"];
+        assert_eq!(project["index"]["noteCount"], 2);
+        assert_eq!(
+            project["knownValues"]["tags"],
+            json!(["topic-loose", "topic-team"])
+        );
+        assert_eq!(project["index"]["folders"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            project["index"]["folders"][0]["folderId"],
+            json!(tree.loose.folder_id)
+        );
+        assert!(!pinned.auth().taint().is_tainted());
+    }
+
+    let before_mark = interleave(fixture, ctx, start(33), async {
+        let request = change(
+            store,
+            ctx,
+            &tree.loose,
+            MarkProject {
+                folder: tree.loose.folder_id.clone(),
+                project_slug: "loose".into(),
+                display_name: None,
+            },
+        )
+        .await;
+        store.mark_project(ctx.clone(), request).await.unwrap();
+    })
+    .await
+    .unwrap();
+    assert_counts_omitted(&before_mark);
+    assert_eq!(
+        before_mark["project"]["index"]["folders"][0]["folderId"],
+        json!(tree.loose.folder_id)
+    );
+    let after_mark = start(33).await.unwrap().structured_content;
+    assert_eq!(after_mark["session"]["id"], before_mark["session"]["id"]);
+    assert_eq!(after_mark["project"]["index"]["noteCount"], 1);
+    assert_eq!(after_mark["project"]["index"]["folders"], json!([]));
+    assert_eq!(
+        after_mark["project"]["knownValues"]["tags"],
+        json!(["topic-team"])
+    );
+
+    let before_swap = interleave(fixture, ctx, start(34), async {
+        call(
+            fixture,
+            human,
+            35,
+            "delete_note",
+            json!({"ref":tree.covers[1]}),
+        )
+        .await
+        .unwrap();
+        call(
+            fixture,
+            human,
+            36,
+            "create_note",
+            json!({
+                "project":handle,"folderPage":true,"title":"Replacement","body":"New cover.",
+            }),
+        )
+        .await
+        .unwrap();
+    })
+    .await
+    .unwrap();
+    assert_counts_omitted(&before_swap);
+    assert_eq!(
+        before_swap["project"]["folderPage"]["noteId"],
+        json!(tree.covers[1])
+    );
+    let after_swap = start(34).await.unwrap().structured_content;
+    assert_eq!(after_swap["session"]["id"], before_swap["session"]["id"]);
+    assert_eq!(after_swap["project"]["folderPage"]["title"], "Replacement");
+    assert_eq!(after_swap["project"]["index"]["noteCount"], 1);
+    assert!(!pinned.auth().taint().is_tainted());
+
+    let Some(AuthenticatedCredential::Pat(token)) = reader.auth().credential() else {
+        panic!("expected PAT");
+    };
+    let revoked = interleave(fixture, ctx, start(37), async {
+        fixture
+            .control
+            .revoke_pat(
+                human.clone(),
+                AccountMutation {
+                    identity: identity(fixture, human, 38).await,
+                    input: RevokePat {
+                        account: human.auth().principal().clone(),
+                        token: token.clone(),
+                    },
+                },
+            )
+            .await
+            .unwrap();
+    })
+    .await;
+    assert!(revoked.is_err(), "{revoked:?}");
+    assert!(start(37).await.is_err());
+}

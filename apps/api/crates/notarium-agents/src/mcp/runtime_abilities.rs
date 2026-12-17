@@ -1,4 +1,4 @@
-//! Resolve runtime abilities (`.abilities/*.md` notes and system built-ins)
+//! Resolve runtime abilities (scoped Markdown notes and system built-ins)
 //! while preserving canonical provenance and egress fences through dispatch.
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -6,7 +6,7 @@ use notarium_control::service::provider::MAX_COMPLETION_WIRE_BYTES;
 use notarium_core::{
     DomainError,
     auth::{PrincipalKind, SpaceLifecycle},
-    classes::{AbilityKind, ClassEgressFence, DocClass, ProviderAudience, ProviderMessage},
+    classes::{AbilityKind, ClassEgressFence, ProviderAudience, ProviderMessage},
     error::{PortError, ValidationReason},
     ids::{EpisodeId, SpaceId},
     model::{FolderRef, Lifecycle},
@@ -500,9 +500,12 @@ impl<'a> Reader<'a> {
         let metadata = snapshot.document.metadata();
         if snapshot.document.reference() != note_ref
             || snapshot.document.revision() != &summary.reference.revision
-            || snapshot.document.class() != DocClass::Skill
+            || !super::ability_tools::matches_ability_location(
+                &summary.reference.scope,
+                &metadata,
+                snapshot.provenance.as_ref(),
+            )
             || snapshot.document.lifecycle() != Lifecycle::Active
-            || metadata.current_class() != DocClass::Skill
             || metadata.current_lifecycle() != Lifecycle::Active
         {
             return Err(DomainError::ResourceNotFound.into());

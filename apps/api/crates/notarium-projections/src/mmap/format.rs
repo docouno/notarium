@@ -8,7 +8,7 @@ use crate::index::NoteSortHeader;
 
 const MAGIC: [u8; 8] = *b"NTRMFI01";
 const ENDIAN: u16 = 0x0102;
-pub(crate) const FORMAT_VERSION: u16 = 2;
+pub(crate) const FORMAT_VERSION: u16 = 3;
 pub(super) const HEADER_SIZE: usize = 128;
 const ALIGN: usize = 64;
 const ENTRY_SIZE: usize = 32;
@@ -193,17 +193,18 @@ impl Directory {
     }
 }
 
-/// A complete writer header identifies an obsolete file even if its body was truncated.
+/// Readers and publication cleanup require the exact current format.
 pub(super) fn matches_header(bytes: &[u8], identity: &IndexIdentity) -> bool {
-    matches_layout(
+    matches_envelope(
         bytes,
         identity.generation,
         &identity.scope.space_id,
         identity.seq,
-    ) && &bytes[28..44] == identity.scope.incarnation.as_bytes()
+    ) && u16_at(bytes, 10) == Some(FORMAT_VERSION)
+        && &bytes[28..44] == identity.scope.incarnation.as_bytes()
 }
 
-fn matches_layout(
+fn matches_envelope(
     bytes: &[u8],
     generation: ProjectionGeneration,
     space: &SpaceId,
@@ -213,7 +214,7 @@ fn matches_layout(
         && u64_at(bytes, 96).is_some_and(|size| size >= (HEADER_SIZE + DIGEST_SIZE) as u64)
         && bytes[..8] == MAGIC
         && u16_at(bytes, 8) == Some(ENDIAN)
-        && u16_at(bytes, 10) == Some(FORMAT_VERSION)
+        && u16_at(bytes, 10).is_some_and(|version| (1..=FORMAT_VERSION).contains(&version))
         && u64_at(bytes, 12) == Some(generation.get())
         && u64_at(bytes, 20) == Some(seq.get())
         && u32_at(bytes, 56) == Some(SECTION_COUNT as u32)
@@ -223,6 +224,8 @@ fn matches_layout(
         && bytes[112..128] == [0; 16]
 }
 
+/// Purge uses only the writer's identity envelope. It never interprets
+/// checkpoint contents and leaves malformed or future headers untouched.
 pub(super) fn matches_range(
     bytes: &[u8; HEADER_SIZE],
     generation: ProjectionGeneration,
@@ -234,7 +237,7 @@ pub(super) fn matches_range(
     };
     named_seq.is_none_or(|named| named == seq)
         && range.includes(&bytes[28..44], seq)
-        && matches_layout(bytes, generation, &range.scope.space_id, seq)
+        && matches_envelope(bytes, generation, &range.scope.space_id, seq)
 }
 
 pub(super) fn decode(

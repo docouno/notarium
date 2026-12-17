@@ -1766,6 +1766,8 @@ impl MappedFastIndex {
         key: &[u8],
         bsi: bool,
     ) -> Result<Option<BitmapView<'_>>, IndexError> {
+        #[cfg(feature = "test-support")]
+        crate::measurement::bitmap_lookup();
         let catalog = self.catalog(bsi);
         let Some(token) = catalog.frozen(key) else {
             return Ok(None);

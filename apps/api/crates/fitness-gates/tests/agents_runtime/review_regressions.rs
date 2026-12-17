@@ -1148,7 +1148,7 @@ async fn exercise_shared_proposals_abilities_and_viewer_logout(pg: bool) {
                 input: SetAbilityMute {
                     ability: role_identity,
                     muted: true,
-                    expected_revision: None,
+                    expected: None,
                 },
             },
         )
@@ -2474,6 +2474,57 @@ async fn exercise_ability_and_mcp_review_regressions(pg: bool) {
             .len(),
         50
     );
+    // A full Space catalog neither blocks marking the root nor consumes
+    // a slot or reserves a name in the root project's own directory.
+    let root = fixture
+        .canonical
+        .resolve_folder_path(cap_space_ctx.clone(), None, String::new())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut mark = project_tree::mutation(
+        &cap_space_ctx,
+        MarkProject {
+            folder: root.reference.folder_id.clone(),
+            project_slug: "home".into(),
+            display_name: None,
+        },
+    );
+    mark.preconditions.revision = Some(root.revision);
+    fixture
+        .canonical
+        .mark_project(cap_space_ctx.clone(), mark)
+        .await
+        .unwrap();
+    call(
+        &fixture,
+        &human_cap,
+        90,
+        "create_ability",
+        json!({
+            "kind": "skill",
+            "name": "cap-skill-000",
+            "instructions": "Project seed.",
+            "scope": {"kind": "project", "project": cap_space.slug},
+        }),
+    )
+    .await
+    .unwrap();
+    let combined = fixture
+        .canonical
+        .list_space_abilities(
+            cap_space_ctx.clone(),
+            Some(root.reference.folder_id.clone()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(combined.len(), cap_limit + 1);
+    assert_eq!(
+        combined[0].reference.scope,
+        AbilityScope::Project(root.reference)
+    );
+    assert_eq!(combined[0].name, "cap-skill-000");
+
     // Deleting 1 ability (512 -> 511) frees a slot; filling it back to 512 makes restoring
     // the trashed one fail closed with `BudgetExceeded`.
     let first_ref = first_cap_ab.structured_content["ref"]
@@ -2607,12 +2658,13 @@ impl notarium_core::ports::ControlCatalogPort for PausingSpaceCatalog {
     fn projects(
         &self,
         ctx: SpaceContext,
+        visibility: notarium_core::ports::ProjectVisibility,
         page: notarium_core::ports::ControlPageRequest,
     ) -> notarium_core::ports::PortFuture<
         '_,
         notarium_core::ports::ControlPage<notarium_core::ports::ProjectInfo>,
     > {
-        self.inner.projects(ctx, page)
+        self.inner.projects(ctx, visibility, page)
     }
     fn project(
         &self,
@@ -2620,6 +2672,12 @@ impl notarium_core::ports::ControlCatalogPort for PausingSpaceCatalog {
         project: notarium_core::model::FolderRef,
     ) -> notarium_core::ports::PortFuture<'_, notarium_core::ports::ProjectInfo> {
         self.inner.project(ctx, project)
+    }
+    fn root_project(
+        &self,
+        ctx: SpaceContext,
+    ) -> notarium_core::ports::PortFuture<'_, notarium_core::ports::ProjectInfo> {
+        self.inner.root_project(ctx)
     }
     fn project_by_slug(
         &self,
@@ -2708,10 +2766,10 @@ impl notarium_core::ports::ControlCatalogPort for PausingSpaceCatalog {
         &self,
         ctx: SpaceContext,
         folder: FolderId,
-        expected: RevisionId,
+        check: notarium_core::ports::FolderWriteCheck,
     ) -> notarium_core::ports::PortFuture<'_, ()> {
         self.inner
-            .authorize_folder_subtree_write(ctx, folder, expected)
+            .authorize_folder_subtree_write(ctx, folder, check)
     }
     fn ensure_space(
         &self,
@@ -7331,7 +7389,11 @@ async fn exercise_provider_confinement_abilities_and_replay_invariants(pg: bool)
         SpaceContext::new(proj_confined_auth, shared_s.history.clone(), budget()).unwrap();
     let visible_projects = fixture
         .canonical
-        .projects(proj_shared_ctx, ControlPageRequest::new(20, None).unwrap())
+        .projects(
+            proj_shared_ctx,
+            ProjectVisibility::ActiveOnly,
+            ControlPageRequest::new(20, None).unwrap(),
+        )
         .await
         .unwrap();
     assert_eq!(visible_projects.items.len(), 1);
@@ -7789,7 +7851,7 @@ async fn exercise_provider_confinement_abilities_and_replay_invariants(pg: bool)
                         name: "research".into(),
                     },
                     muted: true,
-                    expected_revision: None,
+                    expected: None,
                 },
             },
         )
@@ -9055,7 +9117,7 @@ async fn exercise_provider_egress_visibility_and_replay_hardening(pg: bool) {
                         name: "research".into(),
                     },
                     muted: true,
-                    expected_revision: None,
+                    expected: None,
                 },
             },
         )
@@ -9111,7 +9173,7 @@ async fn exercise_provider_egress_visibility_and_replay_hardening(pg: bool) {
                         name: "research".into(),
                     },
                     muted: false,
-                    expected_revision: None,
+                    expected: None,
                 },
             },
         )
@@ -10005,7 +10067,7 @@ async fn exercise_provider_egress_visibility_and_replay_hardening(pg: bool) {
                         name: "research".into(),
                     },
                     muted: true,
-                    expected_revision: None,
+                    expected: None,
                 },
             },
         )
@@ -10621,7 +10683,7 @@ async fn exercise_provider_scope_overflow_and_ability_atomicity_regressions(pg: 
                         name: "research".into(),
                     },
                     muted: true,
-                    expected_revision: None,
+                    expected: None,
                 },
             },
         )
@@ -15051,9 +15113,10 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         fn list_projects(
             &self,
             ctx: AccountContext,
+            visibility: notarium_core::ports::ProjectVisibility,
             page: ControlPageRequest,
         ) -> PortFuture<'_, ControlPage<ProjectInfo>> {
-            self.inner.list_projects(ctx, page)
+            self.inner.list_projects(ctx, visibility, page)
         }
         fn create_space(
             &self,
@@ -15321,12 +15384,19 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         fn projects(
             &self,
             ctx: SpaceContext,
+            visibility: notarium_core::ports::ProjectVisibility,
             page: ControlPageRequest,
         ) -> PortFuture<'_, ControlPage<ProjectInfo>> {
-            self.inner.projects(ctx, page)
+            self.inner.projects(ctx, visibility, page)
         }
         fn project(&self, ctx: SpaceContext, folder: FolderRef) -> PortFuture<'_, ProjectInfo> {
             self.inner.project(ctx, folder)
+        }
+        fn root_project(
+            &self,
+            ctx: SpaceContext,
+        ) -> notarium_core::ports::PortFuture<'_, notarium_core::ports::ProjectInfo> {
+            self.inner.root_project(ctx)
         }
         fn project_by_slug(&self, ctx: SpaceContext, slug: String) -> PortFuture<'_, ProjectInfo> {
             self.inner.project_by_slug(ctx, slug)
@@ -15388,7 +15458,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
             &self,
             _: SpaceContext,
             _: FolderId,
-            _: RevisionId,
+            _: notarium_core::ports::FolderWriteCheck,
         ) -> PortFuture<'_, ()> {
             unimplemented!("unused in runtime_abilities::interactive stale-snapshot test")
         }
@@ -17029,9 +17099,10 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
             fn list_projects(
                 &self,
                 ctx: AccountContext,
+                visibility: notarium_core::ports::ProjectVisibility,
                 page: ControlPageRequest,
             ) -> PortFuture<'_, ControlPage<ProjectInfo>> {
-                self.inner.list_projects(ctx, page)
+                self.inner.list_projects(ctx, visibility, page)
             }
             fn create_space(
                 &self,
@@ -20080,6 +20151,7 @@ async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: b
                 )
                 .unwrap(),
                 notarium_core::ports::SearchQuery {
+                    exclude_space_service: false,
                     text: String::new(),
                     filter: notarium_core::query::FieldFilterAstV1 {
                         version: 99,
@@ -20160,6 +20232,7 @@ async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: b
                 )
                 .unwrap(),
                 notarium_core::ports::SearchQuery {
+                    exclude_space_service: false,
                     text: String::new(),
                     filter: schema_mismatch_filter.clone(),
                     classes: [DocClass::UserDoc].into(),
@@ -20187,6 +20260,7 @@ async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: b
                 )
                 .unwrap(),
                 notarium_core::ports::SearchQuery {
+                    exclude_space_service: false,
                     text: String::new(),
                     filter: schema_mismatch_filter,
                     classes: [DocClass::UserDoc].into(),
@@ -22631,6 +22705,7 @@ async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: b
                     SpaceContext::new(auth_dir_search.clone(), s2_rec.scope.clone(), budget())
                         .unwrap(),
                     SearchQuery {
+                        exclude_space_service: false,
                         text: query_text.to_owned(),
                         filter: FieldFilterAstV1 {
                             version: 1,
@@ -22662,6 +22737,7 @@ async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: b
                 )
                 .unwrap(),
                 SearchQuery {
+                    exclude_space_service: false,
                     text: "zzznonexistenttoken999".to_owned(),
                     filter: FieldFilterAstV1 {
                         version: 1,
@@ -22912,8 +22988,7 @@ async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: b
             wrong_scope_err.err()
         );
 
-        // Renaming `.abilities` -> `disabled-abilities` leaves `note_heads.head_rev_id` untouched,
-        // yet `acquire_egress` MUST reject the ability via `classify_ability_scope_tx`!
+        // A public write cannot change the scope of the Space catalog.
         let abilities_folder_id = pin_role_meta.parent.clone().expect(".abilities parent folder");
         let renamed_ab = fixture
             .canonical
@@ -22934,8 +23009,23 @@ async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: b
                 },
             )
             .await
-            .expect("rename .abilities to disabled-abilities");
-        let _ = renamed_ab;
+            .unwrap_err();
+        assert!(matches!(
+            renamed_ab,
+            PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
+                if diagnostic.reason == ValidationReason::InvalidState
+        ));
+
+        // Simulate out-of-band corruption without advancing the note revision.
+        // Egress must still verify the live catalog identity independently.
+        let set_ability_dir = |slug: &str| format!(
+            "UPDATE folder_heads SET slug='{slug}', slug_fold='{slug}' WHERE space_id='{}' AND folder_id='{}'",
+            personal_scope.scope().space_id.as_str(),
+            abilities_folder_id.as_str(),
+        );
+        assert_eq!(fixture.canonical.execute_diagnostic_write_sql_for_test(
+            &set_ability_dir("disabled-abilities")
+        ).await.unwrap(), 1);
         let renamed_err = fixture
             .canonical
             .acquire_egress(
@@ -22949,27 +23039,9 @@ async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: b
             "pg={pg}: acquire_egress must reject approved ability after .abilities folder rename, got {:?}",
             renamed_err.err()
         );
-        // Restore `.abilities` folder name so subsequent test steps see normal state.
-        fixture
-            .canonical
-            .rename_folder(
-                personal_scope.clone(),
-                Mutation {
-                    identity: CommandIdentity {
-                        scope: personal_scope.scope().clone(),
-                        actor: owner_id.clone(),
-                        key: CommandKey::from_bytes([0xD6, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]),
-                        hash: ContentDigest::from_bytes([0xD8; 32]),
-                    },
-                    preconditions: Preconditions::default(),
-                    input: RenameFolder {
-                        folder: abilities_folder_id,
-                        name: ".abilities".to_owned(),
-                    },
-                },
-            )
-            .await
-            .expect("restore .abilities folder slug");
+        assert_eq!(fixture.canonical.execute_diagnostic_write_sql_for_test(
+            &set_ability_dir(".abilities")
+        ).await.unwrap(), 1);
     })
     .await;
 

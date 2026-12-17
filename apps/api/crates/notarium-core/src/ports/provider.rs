@@ -670,7 +670,7 @@ pub trait ProviderEgressLease: Send {
 }
 pub const MAX_APPROVED_EGRESS_ABILITIES: usize = super::MAX_ATTACHED_SKILLS + 1;
 
-/// Keeper approved abilities whose live tips and `.abilities/` placements must
+/// Keeper approved abilities whose live tips and ability scopes must
 /// match their approved revisions inside the same canonical egress snapshot
 /// (including query-only embedding requests that carry no instruction parts).
 #[derive(Clone, Debug)]

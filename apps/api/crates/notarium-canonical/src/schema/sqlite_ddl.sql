@@ -59,6 +59,8 @@ CREATE TABLE IF NOT EXISTS folder_heads (
     is_project INTEGER NOT NULL CHECK (is_project IN (0, 1)),
     project_slug TEXT,
     project_slug_fold TEXT,
+    project_archived INTEGER NOT NULL DEFAULT 0 CHECK (project_archived IN (0, 1)),
+    root_project_display_name TEXT,
     description TEXT,
     cover_note_id TEXT,
     write_lock_json TEXT,
@@ -78,6 +80,8 @@ CREATE TABLE IF NOT EXISTS folder_heads (
         (is_project = 0 AND project_slug IS NULL AND project_slug_fold IS NULL)
         OR (is_project = 1 AND project_slug IS NOT NULL AND project_slug_fold IS NOT NULL)
     ),
+    CHECK (is_project = 1 OR project_archived = 0),
+    CHECK (root_project_display_name IS NULL OR (is_root = 1 AND is_project = 1)),
     FOREIGN KEY (space_id) REFERENCES spaces (space_id),
     FOREIGN KEY (space_id, parent_folder_id) REFERENCES folder_heads (space_id, folder_id)
 );
@@ -132,6 +136,15 @@ CREATE INDEX IF NOT EXISTS idx_folder_aliases_projection_seq
 CREATE INDEX IF NOT EXISTS idx_folder_aliases_parent_seq
     ON folder_aliases (space_id, old_parent_folder_id, created_seq);
 
+CREATE TABLE IF NOT EXISTS project_aliases (
+    space_id TEXT NOT NULL,
+    old_project_slug_fold TEXT NOT NULL,
+    target_folder_id TEXT NOT NULL,
+    created_seq INTEGER NOT NULL CHECK (created_seq >= 1),
+    PRIMARY KEY (space_id, old_project_slug_fold, target_folder_id, created_seq),
+    FOREIGN KEY (space_id, target_folder_id) REFERENCES folder_heads (space_id, folder_id)
+);
+
 CREATE TABLE IF NOT EXISTS note_heads (
     space_id TEXT NOT NULL,
     note_id TEXT NOT NULL,
@@ -154,7 +167,15 @@ CREATE TABLE IF NOT EXISTS note_heads (
     updated_at_sec INTEGER NOT NULL,
     updated_at_nsec INTEGER NOT NULL CHECK (updated_at_nsec >= 0 AND updated_at_nsec < 1000000000),
     last_actor_id TEXT NOT NULL,
+    memory_slot_kind TEXT CHECK (memory_slot_kind IN ('user', 'project')),
+    memory_slot_owner TEXT,
+    memory_slot_category TEXT,
     PRIMARY KEY (space_id, note_id),
+    CHECK (
+        (memory_slot_kind IS NULL AND memory_slot_owner IS NULL AND memory_slot_category IS NULL)
+        OR (memory_slot_kind IS NOT NULL AND memory_slot_owner IS NOT NULL AND memory_slot_category IS NOT NULL
+            AND doc_class = 'agent-memory' AND lifecycle_state <> 'purged')
+    ),
     CHECK (
         (lifecycle_state = 'purged' AND content_blake3 IS NULL AND byte_size = 0)
         OR (lifecycle_state <> 'purged' AND typeof(content_blake3) = 'blob' AND length(content_blake3) = 32)
@@ -177,6 +198,10 @@ CREATE INDEX IF NOT EXISTS idx_note_heads_parent_lifecycle
 CREATE INDEX IF NOT EXISTS idx_note_heads_active_skills
     ON note_heads (space_id, parent_folder_id, note_id)
     WHERE doc_class = 'skill' AND lifecycle_state = 'active';
+
+CREATE INDEX IF NOT EXISTS idx_note_heads_profile
+    ON note_heads (space_id, parent_folder_id)
+    WHERE doc_class = 'profile' AND lifecycle_state <> 'purged';
 
 CREATE INDEX IF NOT EXISTS idx_note_heads_created_seq
     ON note_heads (space_id, created_seq, note_id);

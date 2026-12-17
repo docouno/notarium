@@ -315,6 +315,7 @@ impl CanonicalStore {
                         let meta = RevisionMetadataEnvelope::v1(RevisionMetadataPayload::Note(
                             NoteRevisionMetadata {
                                 folder_page: false,
+                                memory_slot: None,
                                 note_id: spec.note_id.clone(),
                                 parent_folder_id: parent_id,
                                 is_root_child,

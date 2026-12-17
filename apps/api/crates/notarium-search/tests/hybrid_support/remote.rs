@@ -1138,6 +1138,7 @@ pub async fn model_epochs_and_repair(store: Arc<CanonicalStore>, root: DataRoot)
         space_id: space.scope.space_id.clone(),
         folder_id: project.clone(),
     };
+    let pinned = ctx.clone().restrict_to_project(&selected_project).unwrap();
     *provider.block_project.lock().unwrap() = Some(selected_project.clone());
     *resolver.project.write().unwrap() = Some(selected_project);
     let narrowed = resolver.current_target();
@@ -1242,7 +1243,7 @@ pub async fn model_epochs_and_repair(store: Arc<CanonicalStore>, root: DataRoot)
     let mut scoped = query("vectorprobe");
     scoped.folder = Some(project.clone());
     let hits = engine
-        .search(ctx.clone(), scoped.clone())
+        .search(pinned.clone(), scoped.clone())
         .await
         .unwrap()
         .hits;
@@ -1258,7 +1259,7 @@ pub async fn model_epochs_and_repair(store: Arc<CanonicalStore>, root: DataRoot)
     acknowledged(&store, &root, &space.scope, outside.last_seq).await;
     tokio::time::timeout(Duration::from_secs(8), async {
         loop {
-            let result = engine.search(ctx.clone(), scoped.clone()).await.unwrap();
+            let result = engine.search(pinned.clone(), scoped.clone()).await.unwrap();
             if layout
                 .search_manifest()
                 .unwrap()
@@ -1283,31 +1284,6 @@ pub async fn model_epochs_and_repair(store: Arc<CanonicalStore>, root: DataRoot)
         provider.outside_parts.load(Ordering::SeqCst),
         previous_outside_parts
     );
-    let observed = Arc::new(AtomicBool::new(false));
-    projection.snapshot.write().unwrap().blocked_project = Some(observed.clone());
-    let mut lexical_only = query("inside scope");
-    lexical_only.folder = Some(project.clone());
-    let queries_before = provider.queries.lock().unwrap().len();
-    let result = tokio::time::timeout(
-        Duration::from_secs(2),
-        engine.search(ctx.clone(), lexical_only),
-    )
-    .await
-    .expect("a blocked provider scope must leave time for lexical hits")
-    .unwrap();
-    projection.snapshot.write().unwrap().blocked_project = None;
-    assert!(observed.load(Ordering::SeqCst));
-    assert!(matches!(
-        result.degraded,
-        Some(SearchDegradation::BudgetExceeded)
-    ));
-    assert!(
-        result
-            .hits
-            .iter()
-            .any(|hit| hit.card.document.provenance().reference().note_id == scoped_note)
-    );
-    assert_eq!(provider.queries.lock().unwrap().len(), queries_before);
     let keeper = SpaceContext::new(
         ctx.auth()
             .for_keeper(
@@ -1325,6 +1301,32 @@ pub async fn model_epochs_and_repair(store: Arc<CanonicalStore>, root: DataRoot)
         ctx.budget.clone(),
     )
     .unwrap();
+    let observed = Arc::new(AtomicBool::new(false));
+    projection.snapshot.write().unwrap().blocked_project = Some(observed.clone());
+    let mut lexical_only = query("inside scope");
+    lexical_only.classes.insert(DocClass::Skill);
+    lexical_only.folder = Some(project.clone());
+    let queries_before = provider.queries.lock().unwrap().len();
+    let result = tokio::time::timeout(
+        Duration::from_secs(2),
+        engine.search(keeper.clone(), lexical_only),
+    )
+    .await
+    .expect("a blocked provider scope must leave time for lexical hits")
+    .unwrap();
+    projection.snapshot.write().unwrap().blocked_project = None;
+    assert!(observed.load(Ordering::SeqCst));
+    assert!(matches!(
+        result.degraded,
+        Some(SearchDegradation::BudgetExceeded)
+    ));
+    assert!(
+        result
+            .hits
+            .iter()
+            .any(|hit| hit.card.document.provenance().reference().note_id == scoped_note)
+    );
+    assert_eq!(provider.queries.lock().unwrap().len(), queries_before);
     let mut mixed_scope = query("vectorprobe");
     mixed_scope.classes.insert(DocClass::Skill);
     let before = provider.queries.lock().unwrap().len();
@@ -1802,8 +1804,8 @@ pub async fn lexical_fallback(store: Arc<CanonicalStore>, root: DataRoot) {
         .await
         .unwrap();
     let mut view = View::new(space.scope.clone(), folder.clone());
-    view.folder(home.clone(), folder.clone());
-    view.folder(foreign.clone(), folder.clone());
+    view.project(home.clone(), folder.clone());
+    view.project(foreign.clone(), folder.clone());
     view.index(source.clone(), folder.clone());
     view.index(secret_note.clone(), folder);
     view.advance(range.last_seq);

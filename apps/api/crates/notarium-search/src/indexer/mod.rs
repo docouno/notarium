@@ -2325,10 +2325,11 @@ async fn catch_up_to(
                             bg_dirty.notes.insert(id.clone());
                         }
                         EntityId::Folder(id)
-                            if matches!(
-                                change.kind,
-                                ChangeKind::Move | ChangeKind::Trash | ChangeKind::Restore
-                            ) =>
+                            if change.project_boundary_changed
+                                || matches!(
+                                    change.kind,
+                                    ChangeKind::Move | ChangeKind::Trash | ChangeKind::Restore
+                                ) =>
                         {
                             bg_dirty.folders.insert(id.clone());
                         }

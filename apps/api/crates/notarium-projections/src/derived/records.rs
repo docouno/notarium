@@ -6,7 +6,7 @@ use notarium_core::{
     error::PortError,
     ids::*,
     model::{HistoryScope, Lifecycle},
-    ports::{ChatThreadKind, GroupKey},
+    ports::{ChatThreadKind, GroupKey, MemorySlotBinding},
     query::{FieldObservation, FieldValue},
     value::Timestamp,
 };
@@ -163,6 +163,7 @@ record! {
         title_fold: String,
         preview: String,
         doc_class: DocClass,
+        memory_slot: Option<MemorySlotBinding>,
         lifecycle: Lifecycle,
         byte_size: u64,
         content_digest: Option<ContentDigest>,

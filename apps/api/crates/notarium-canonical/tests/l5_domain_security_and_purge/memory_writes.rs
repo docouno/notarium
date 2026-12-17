@@ -281,3 +281,691 @@ async fn rollback_new_category(
         PortError::Domain(DomainError::ResourceNotFound)
     );
 }
+
+fn pinned(ctx: &SpaceContext, project: &FolderId) -> SpaceContext {
+    make_human_ctx(
+        ctx.scope(),
+        ctx.auth().principal().clone(),
+        SpaceGrant {
+            role: SpaceRole::Owner,
+            read_classes: DocClass::all(),
+            write_classes: DocClass::all(),
+            project_root: Some(project.clone()),
+        },
+        true,
+        true,
+    )
+}
+
+fn account(ctx: &SpaceContext) -> AccountContext {
+    AccountContext::new(ctx.auth().clone(), make_budget())
+}
+
+fn command<T>(ctx: &SpaceContext, input: T) -> Mutation<T> {
+    next_mutation(ctx.scope(), ctx.auth().principal(), input)
+}
+
+fn get(note: &NoteId, revision: Option<RevisionId>) -> GetNote {
+    GetNote {
+        note: note.clone(),
+        revision,
+        causal: CausalBasis::Exact(ReceiptSet::default()),
+    }
+}
+
+fn append(ctx: &SpaceContext, target: &ResolvedMemoryTarget) -> Mutation<AppendMemory> {
+    command(
+        ctx,
+        AppendMemory {
+            target: target.clone(),
+            text: "One observation.".into(),
+            summary: None,
+            mode: MemoryWriteMode::CreateIfMissing,
+        },
+    )
+}
+
+#[track_caller]
+fn assert_hidden<T>(result: Result<T, PortError>) {
+    assert_eq!(
+        result.err(),
+        Some(PortError::Domain(DomainError::ResourceNotFound))
+    );
+}
+
+fn project_target(ctx: &SpaceContext, folder: &FolderId) -> MemoryTarget {
+    MemoryTarget::Project {
+        folder: FolderRef {
+            space_id: ctx.scope().space_id.clone(),
+            folder_id: folder.clone(),
+        },
+    }
+}
+
+async fn check_root_slots(
+    store: &CanonicalStore,
+    ctx: &SpaceContext,
+    root: &FolderId,
+    personal: bool,
+) {
+    use notarium_core::ports::MarkProject;
+    let project = project_target(ctx, root);
+    let user = MemoryTarget::User {
+        owner: ctx.auth().principal().clone(),
+    };
+    let root_ctx = pinned(ctx, root);
+    let category = "decisions";
+    assert_hidden(
+        store
+            .inspect_memory_target(account(ctx), project.clone(), category.into())
+            .await,
+    );
+    let personal_slot = if personal {
+        Some(
+            store
+                .resolve_or_ensure_memory_target(account(ctx), user.clone(), category.into())
+                .await
+                .unwrap(),
+        )
+    } else {
+        None
+    };
+    let root_snapshot = store
+        .resolve_folder_path(ctx.clone(), Some(root.clone()), String::new())
+        .await
+        .unwrap()
+        .unwrap();
+    store
+        .mark_project(
+            ctx.clone(),
+            next_mutation_rev(
+                ctx.scope(),
+                ctx.auth().principal(),
+                root_snapshot.revision,
+                MarkProject {
+                    folder: root.clone(),
+                    project_slug: "library".into(),
+                    display_name: Some("Library".into()),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    assert_hidden(
+        store
+            .inspect_memory_target(account(&root_ctx), user.clone(), category.into())
+            .await,
+    );
+
+    let project_slot = store
+        .inspect_memory_target(account(&root_ctx), project.clone(), category.into())
+        .await
+        .unwrap()
+        .resolved;
+    let project_note = &project_slot.note.note_id;
+    if let Some(slot) = personal_slot {
+        assert_ne!(slot.note, project_slot.note);
+        let read = get(&slot.note.note_id, None);
+        let wide = store
+            .get_note_metadata(ctx.clone(), read.clone())
+            .await
+            .unwrap()
+            .provenance
+            .unwrap();
+        assert_eq!(wide.project, None);
+        assert_eq!(wide.path, "memory-decisions.md");
+        assert_hidden(store.get_note(root_ctx.clone(), read).await);
+        assert_hidden(
+            store
+                .append_memory(root_ctx.clone(), append(&root_ctx, &slot))
+                .await,
+        );
+    }
+
+    if !personal {
+        let ensured = store
+            .resolve_or_ensure_memory_target(account(&root_ctx), project.clone(), category.into())
+            .await
+            .unwrap();
+        assert_eq!(ensured.note, project_slot.note);
+    }
+    let add = append(&root_ctx, &project_slot);
+    let result = store
+        .append_memory(root_ctx.clone(), add.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        result.value.outcome,
+        if personal {
+            MemoryAppendOutcome::Created
+        } else {
+            MemoryAppendOutcome::Appended
+        }
+    );
+    let read = get(project_note, Some(result.value.revision.revision.clone()));
+    let provenance = store
+        .get_note(root_ctx.clone(), read.clone())
+        .await
+        .unwrap()
+        .provenance
+        .unwrap();
+    assert_eq!(provenance.project.as_ref(), Some(root));
+    assert_eq!(provenance.path, "project-memory-decisions.md");
+    Box::pin(check_slot_guards(store, ctx, &root_ctx, &project_slot)).await;
+
+    if personal {
+        // An unbound memory note below the root belongs to the project,
+        // including when its parent is created in the same transaction.
+        let child = sample_note_id(34);
+        let create = command(
+            &root_ctx,
+            CreateNoteAt {
+                note: child.clone(),
+                destination: NoteDestination::EnsureSuffix {
+                    base: None,
+                    suffix: "notes".into(),
+                },
+                slug: "ordinary".into(),
+                class: DocClass::AgentMemory,
+                carrier: "# Ordinary\n".into(),
+                folder_page: false,
+            },
+        );
+        store
+            .create_note_at(root_ctx.clone(), create.clone())
+            .await
+            .unwrap();
+        assert!(
+            store
+                .create_note_at(root_ctx.clone(), create)
+                .await
+                .unwrap()
+                .replayed
+        );
+        let child_meta = store
+            .get_note_metadata(root_ctx.clone(), get(&child, None))
+            .await
+            .unwrap();
+        assert_eq!(child_meta.provenance.unwrap().project.as_ref(), Some(root));
+        assert_hidden(
+            store
+                .move_note(
+                    root_ctx.clone(),
+                    command(
+                        &root_ctx,
+                        MoveNote {
+                            note: child,
+                            parent: None,
+                            slug: "ordinary".into(),
+                        },
+                    ),
+                )
+                .await,
+        );
+        Box::pin(check_moving_boundary(store, ctx, &root_ctx, &add)).await;
+    }
+    store
+        .delete_note(
+            ctx.clone(),
+            command(
+                ctx,
+                DeleteNote {
+                    note: project_note.clone(),
+                    disposition: DeleteDisposition::Purge,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    assert_hidden(
+        store
+            .inspect_memory_target(account(ctx), project, category.into())
+            .await,
+    );
+    assert_hidden(
+        store
+            .append_memory(ctx.clone(), append(ctx, &project_slot))
+            .await,
+    );
+    assert_hidden(store.get_note(root_ctx, read).await);
+}
+
+async fn check_slot_guards(
+    store: &CanonicalStore,
+    ctx: &SpaceContext,
+    root_ctx: &SpaceContext,
+    slot: &ResolvedMemoryTarget,
+) {
+    use notarium_core::ports::MoveNoteTo;
+    let project_note = &slot.note.note_id;
+    let project = &slot.target;
+    let illegal_move = store
+        .move_note_to(
+            root_ctx.clone(),
+            command(
+                root_ctx,
+                MoveNoteTo {
+                    note: project_note.clone(),
+                    destination: NoteDestination::EnsureSuffix {
+                        base: None,
+                        suffix: "child".into(),
+                    },
+                    slug: "project-memory-decisions".into(),
+                },
+            ),
+        )
+        .await;
+    assert_validation_err(&illegal_move, ValidationReason::InvalidState);
+    assert!(
+        store
+            .resolve_folder_path(ctx.clone(), None, "child".into())
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let convert = store
+        .update_space_schema(
+            ctx.clone(),
+            command(
+                ctx,
+                UpdateSpaceSchema {
+                    schema_note: project_note.clone(),
+                    parent: None,
+                    slug: "schema".into(),
+                    carrier: "# Schema\n".into(),
+                    schema: BTreeMap::new(),
+                    expected_schema_revision: None,
+                },
+            ),
+        )
+        .await;
+    assert_validation_err(&convert, ValidationReason::InvalidState);
+
+    // Even matching the deterministic ID, class and slug cannot forge a slot.
+    let lookalike = store
+        .inspect_memory_target(account(ctx), project.clone(), "other".into())
+        .await
+        .unwrap()
+        .resolved;
+    let fake = CreateNote {
+        folder_page: false,
+        note: lookalike.note.note_id.clone(),
+        parent: None,
+        slug: "project-memory-other".into(),
+        class: DocClass::AgentMemory,
+        carrier: "---\nclass: agent-memory\ntitle: Other\n---\n".into(),
+    };
+    assert_hidden(
+        store
+            .create_note(root_ctx.clone(), command(root_ctx, fake.clone()))
+            .await,
+    );
+    store
+        .create_note(ctx.clone(), command(ctx, fake))
+        .await
+        .unwrap();
+    assert_hidden(
+        store
+            .get_note_metadata(root_ctx.clone(), get(&lookalike.note.note_id, None))
+            .await,
+    );
+    assert_hidden(
+        store
+            .inspect_memory_target(account(ctx), project.clone(), "other".into())
+            .await,
+    );
+    assert_hidden(
+        store
+            .append_memory(ctx.clone(), append(ctx, &lookalike))
+            .await,
+    );
+}
+
+async fn check_moving_boundary(
+    store: &CanonicalStore,
+    ctx: &SpaceContext,
+    root_ctx: &SpaceContext,
+    root_write: &Mutation<AppendMemory>,
+) {
+    let team = sample_folder_id(15);
+    let nested = sample_folder_id(16);
+    let docs = sample_folder_id(17);
+    for (folder, parent, slug, project) in [
+        (&team, None, "team", true),
+        (&nested, Some(team.clone()), "nested", true),
+        (&docs, Some(team.clone()), "docs", false),
+    ] {
+        store
+            .create_folder(CreateFolderSpec {
+                scope: ctx.scope().clone(),
+                active_epoch: LeaseEpoch::new(1).unwrap(),
+                folder_id: folder.clone(),
+                parent,
+                slug: slug.into(),
+                display_name: slug.into(),
+                is_project: project,
+                project_slug: project.then(|| slug.into()),
+                actor: ctx.auth().principal().clone(),
+                timestamp: None,
+            })
+            .await
+            .unwrap();
+    }
+    let team_ctx = pinned(ctx, &team);
+    let nested_ctx = pinned(ctx, &nested);
+    assert_hidden(
+        store
+            .append_memory(team_ctx.clone(), root_write.clone())
+            .await,
+    );
+    for (folder, scoped, outside) in [
+        (&team, &team_ctx, root_ctx),
+        (&nested, &nested_ctx, &team_ctx),
+    ] {
+        let project = project_target(ctx, folder);
+        let slot = store
+            .resolve_or_ensure_memory_target(account(scoped), project.clone(), "decisions".into())
+            .await
+            .unwrap();
+        let write = append(scoped, &slot);
+        store
+            .append_memory(scoped.clone(), write.clone())
+            .await
+            .unwrap();
+        assert_hidden(store.append_memory(outside.clone(), write).await);
+        assert_hidden(
+            store
+                .inspect_memory_target(account(outside), project, "decisions".into())
+                .await,
+        );
+        let note = store
+            .get_note(scoped.clone(), get(&slot.note.note_id, None))
+            .await
+            .unwrap();
+        let provenance = note.provenance.unwrap();
+        assert_eq!(provenance.project.as_ref(), Some(folder));
+        assert_eq!(
+            provenance.path,
+            if folder == &team {
+                "team/memory-decisions.md"
+            } else {
+                "nested/memory-decisions.md"
+            }
+        );
+    }
+
+    Box::pin(check_move_history(store, ctx, team, nested.clone(), docs)).await;
+
+    // Moving a project preserves the address and head of its own fixed slot.
+    let target = project_target(ctx, &nested);
+    let inspect =
+        || store.inspect_memory_target(account(&nested_ctx), target.clone(), "decisions".into());
+    let before = inspect().await.unwrap();
+    let relocation = command(
+        ctx,
+        MoveFolder {
+            folder: nested,
+            new_parent: None,
+        },
+    );
+    store.move_folder(ctx.clone(), relocation).await.unwrap();
+    let after = inspect().await.unwrap();
+    assert_eq!(before.resolved.note, after.resolved.note);
+    assert_eq!(before.revision, after.revision);
+    store
+        .append_memory(nested_ctx.clone(), append(&nested_ctx, &before.resolved))
+        .await
+        .unwrap();
+}
+
+async fn check_move_history(
+    store: &CanonicalStore,
+    ctx: &SpaceContext,
+    team: FolderId,
+    nested: FolderId,
+    docs: FolderId,
+) {
+    let team_ctx = pinned(ctx, &team);
+    let nested_ctx = pinned(ctx, &nested);
+    let note = sample_note_id(68);
+    let original = store
+        .create_note(
+            team_ctx.clone(),
+            command(
+                &team_ctx,
+                CreateNote {
+                    folder_page: false,
+                    note: note.clone(),
+                    parent: Some(docs.clone()),
+                    slug: "initial".into(),
+                    class: DocClass::UserDoc,
+                    carrier: "# Initial\n".into(),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let run = sample_run_id(211);
+    let auth = ctx
+        .auth()
+        .for_agent_run(
+            run.clone(),
+            ctx.scope().space_id.clone(),
+            ChatAudience::Personal,
+            ctx.auth().spaces().clone(),
+        )
+        .unwrap();
+    let agent = SpaceContext::new(auth, ctx.scope().clone(), make_budget()).unwrap();
+    let latest = store
+        .rename_note(
+            agent.clone(),
+            command(
+                &agent,
+                RenameNote {
+                    note: note.clone(),
+                    slug: "latest".into(),
+                    title: None,
+                    plan: None,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let old = get(&note, Some(original.value.revision));
+    let head = get(&note, Some(latest.value.revision));
+    store
+        .get_note(team_ctx.clone(), head.clone())
+        .await
+        .unwrap();
+    store
+        .move_folder(
+            ctx.clone(),
+            command(
+                ctx,
+                MoveFolder {
+                    folder: docs,
+                    new_parent: Some(nested.clone()),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+
+    let read = store
+        .get_note(nested_ctx.clone(), head.clone())
+        .await
+        .unwrap();
+    let metadata = store
+        .get_note_metadata(nested_ctx.clone(), head.clone())
+        .await
+        .unwrap();
+    for provenance in [read.provenance.unwrap(), metadata.provenance.unwrap()] {
+        assert_eq!(provenance.path, "nested/docs/latest.md");
+        assert_eq!(provenance.project.as_ref(), Some(&nested));
+    }
+    assert!(
+        store
+            .note_claims_authored_link(
+                nested_ctx.clone(),
+                note.clone(),
+                head.revision.clone(),
+                "latest".into()
+            )
+            .await
+            .unwrap()
+    );
+    let batch = store
+        .get_note_metadata_batch(nested_ctx.clone(), vec![head.clone(), old.clone()])
+        .await
+        .unwrap();
+    assert!(batch[0].is_some() && batch[1].is_none());
+    assert_hidden(store.get_note(team_ctx.clone(), head).await);
+    assert_hidden(store.get_note(nested_ctx.clone(), old.clone()).await);
+    assert_hidden(
+        store
+            .get_note_metadata(nested_ctx.clone(), old.clone())
+            .await,
+    );
+    assert_hidden(
+        store
+            .note_claims_authored_link(
+                nested_ctx.clone(),
+                note.clone(),
+                old.revision.clone(),
+                "initial".into(),
+            )
+            .await,
+    );
+    assert_hidden(
+        store
+            .rollback_agent_run_by_id(nested_ctx.clone(), command(&nested_ctx, run.clone()))
+            .await,
+    );
+    store
+        .rollback_agent_run_by_id(ctx.clone(), command(ctx, run))
+        .await
+        .unwrap();
+    let old_meta = store.get_note_metadata(ctx.clone(), old).await.unwrap();
+    assert_eq!(old_meta.provenance.unwrap().project.as_ref(), Some(&team));
+
+    // A direct note move creates a new revision in the destination.
+    let moved = sample_note_id(69);
+    let initial = store
+        .create_note(
+            team_ctx.clone(),
+            command(
+                &team_ctx,
+                CreateNote {
+                    folder_page: false,
+                    note: moved.clone(),
+                    parent: Some(team.clone()),
+                    slug: "handover".into(),
+                    class: DocClass::UserDoc,
+                    carrier: "# Handover\n".into(),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let new = store
+        .move_note(
+            ctx.clone(),
+            command(
+                ctx,
+                MoveNote {
+                    note: moved.clone(),
+                    parent: Some(nested),
+                    slug: "handover".into(),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    assert_hidden(
+        store
+            .get_note(
+                nested_ctx.clone(),
+                get(&moved, Some(initial.value.revision)),
+            )
+            .await,
+    );
+    store
+        .get_note(nested_ctx, get(&moved, Some(new.value.revision)))
+        .await
+        .unwrap();
+}
+
+async fn check_memory_boundaries(store: &CanonicalStore) {
+    for (id, kind, slug) in [
+        (1, SpaceKind::Personal, "personal"),
+        (2, SpaceKind::Shared, "shared"),
+    ] {
+        let owner = sample_principal_id(7);
+        let root = sample_folder_id(id);
+        let record = store
+            .create_space(CreateSpaceSpec {
+                space_id: sample_space_id(id),
+                incarnation: sample_incarnation(id),
+                root_folder_id: root.clone(),
+                slug: slug.into(),
+                kind,
+                owner: owner.clone(),
+                active_epoch: LeaseEpoch::new(1).unwrap(),
+                initial_last_seq: SpaceSeq::ZERO,
+                created_at: None,
+            })
+            .await
+            .unwrap();
+        let ctx = owner_ctx(&record.scope, owner, true, true);
+        Box::pin(check_root_slots(
+            store,
+            &ctx,
+            &root,
+            kind == SpaceKind::Personal,
+        ))
+        .await;
+    }
+}
+
+const PURGED_SLOTS: &str = "SELECT COUNT(*) FROM note_heads WHERE lifecycle_state = 'purged'
+              AND memory_slot_kind IS NULL AND memory_slot_owner IS NULL AND memory_slot_category IS NULL";
+
+#[tokio::test]
+async fn memory_slots_and_moving_boundaries_sqlite() {
+    let root = TempDataRoot::new("memory-boundaries");
+    let config = CanonicalConfig::local_default(sample_installation_id(1), root.data_root());
+    let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
+    Box::pin(check_memory_boundaries(&store)).await;
+    runtime.shutdown().await.unwrap();
+    let count: i64 = sqlx::query_scalar(PURGED_SLOTS)
+        .fetch_one(&mut root.open_raw_sqlite().await)
+        .await
+        .unwrap();
+    assert_eq!(count, 2);
+}
+
+#[tokio::test]
+async fn memory_slots_and_moving_boundaries_postgres() {
+    let fixtures = StorageTestFixtures::load_required();
+    let schema = fixtures.fresh_pg_schema();
+    let config = fixtures
+        .open_pg_s3_config(sample_installation_id(2), &schema)
+        .await;
+    let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
+    Box::pin(check_memory_boundaries(&store)).await;
+    runtime.shutdown().await.unwrap();
+    let mut pg = fixtures.open_raw_pg().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SET search_path TO \"{schema}\""
+    )))
+    .execute(&mut pg)
+    .await
+    .unwrap();
+    let count: i64 = sqlx::query_scalar(PURGED_SLOTS)
+        .fetch_one(&mut pg)
+        .await
+        .unwrap();
+    assert_eq!(count, 2);
+    fixtures.drop_pg_schema(&schema).await;
+}

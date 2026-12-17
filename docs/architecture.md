@@ -29,6 +29,14 @@ to canonical changes and consumes the structural read port.
 The [agent library](agents.md) shares one in-process registry across external MCP,
 supervised chats and scheduled Keepers through the engine and control ports.
 
+Projects are [explicit marks on folders](storage.md#projects-in-the-folder-tree)
+in a Personal or Shared Space, including the root. Canonical storage owns
+project identity and resolves each document's current assignment. Structural
+projections index both the folder subtree and that assignment. This lets a
+Space-wide reader browse nested projects together while a
+[project grant](core-contracts.md#project-selection-and-authority) restricts
+reads and writes to one project.
+
 ## Internal dependency allowlist
 
 Every name except `fitness-gates` has the prefix `notarium-`. Allowed edges are

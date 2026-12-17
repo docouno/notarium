@@ -13,11 +13,11 @@ use notarium_core::{
         LeaseEpoch, ModelProfileId, NoteId, PrincipalId, ProjectionGeneration, RequestId,
         RevisionId, SpaceId, SpaceSeq,
     },
-    model::{DenseNodeId, DenseNodeIter, DenseNodeSet, Lifecycle, SnapshotCut},
+    model::{DenseNodeId, DenseNodeIter, DenseNodeSet, FolderRef, Lifecycle, SnapshotCut},
     ports::{
-        CallBudget, Cancellation, MaintenanceContext, MoveFolder, Mutation, NoteCard,
-        NoteWritePort, PageLimit, PortFuture, SearchPort, SearchQuery, ServiceAuthority,
-        ServicePurpose, SpaceContext, StructuralReadPort, StructuralSnapshot,
+        CallBudget, Cancellation, MaintenanceContext, MarkProject, MoveFolder, Mutation, NoteCard,
+        NoteWritePort, PageLimit, PortFuture, Preconditions, SearchPort, SearchQuery,
+        ServiceAuthority, ServicePurpose, SpaceContext, StructuralReadPort, StructuralSnapshot,
     },
     query::{FieldFilterAstV1, Predicate},
     receipt::{CausalBasis, CommandIdentity, ReceiptSet},
@@ -25,7 +25,7 @@ use notarium_core::{
 use notarium_search::{
     SearchDependencies, SearchEngine,
     config::{SearchConfig, VectorMode},
-    layout::SearchLayout,
+    layout::{SearchLayout, SearchManifest},
     ports::SearchCarrierReadPort,
 };
 use std::{
@@ -75,9 +75,40 @@ pub struct Fixture {
     pub revisions: Vec<RevisionId>,
     pub store: Arc<CanonicalStore>,
     runtime: CanonicalRuntime,
-    corpus: FolderId,
+    pub corpus: FolderId,
     destination: FolderId,
     pub owner: PrincipalId,
+}
+
+#[derive(Clone, Copy)]
+enum Transition<'a> {
+    Mark(&'a FolderId, &'static str),
+    MoveCorpusTo(&'a FolderId),
+}
+
+pub struct ProjectChecks {
+    pub tantivy_docs_written: usize,
+    pub unchanged_lexical_files: usize,
+    pub unchanged_vector_files: usize,
+    pub destination_hits: usize,
+    pub pinned_queries: usize,
+}
+
+fn folder_query(folder: &FolderId, text: &str) -> SearchQuery {
+    SearchQuery {
+        text: text.to_owned(),
+        filter: FieldFilterAstV1 {
+            version: 1,
+            predicate: Predicate::All(Vec::new()),
+        },
+        classes: BTreeSet::from([DocClass::UserDoc]),
+        folder: Some(folder.clone()),
+        exclude_space_service: true,
+        causal: CausalBasis::Exact(ReceiptSet::default()),
+        include_chats: false,
+        top_k: PageLimit::new(10).expect("valid page limit"),
+        model: None,
+    }
 }
 
 impl Fixture {
@@ -187,7 +218,7 @@ impl Fixture {
             selective_notes,
             selective.clone(),
             broad.clone(),
-            Some(destination.clone()),
+            BTreeSet::from([destination.clone()]),
             parents,
         ));
         let model = ModelProfileId::from_bytes(*b"deterministic-v1");
@@ -208,15 +239,18 @@ impl Fixture {
         })
     }
 
-    pub async fn move_folder(&self) -> Result<(usize, usize, usize), Box<dyn Error>> {
+    pub async fn project_checks(&self) -> Result<ProjectChecks, Box<dyn Error>> {
         let cut = self.projection.cut();
         let scope = &cut.scope;
         let layout = SearchLayout::open(&self.root, scope.clone())?;
         let initial = layout.search_manifest()?.ok_or("missing search manifest")?;
         let tantivy = layout.index_dir(&initial)?;
         let vectors = self.root.search(&scope.space_id, SearchIndexKind::Vector);
-        let before = contents(&vectors)?;
+        let vectors_before = contents(&vectors)?;
         let lexical_before = contents(&tantivy)?;
+        if lexical_before.is_empty() || vectors_before.is_empty() {
+            return Err("missing index witnesses before project checks".into());
+        }
         let engine = SearchEngine::start(
             SearchConfig::new(
                 self.root.clone(),
@@ -231,39 +265,32 @@ impl Fixture {
             write_classes: DocClass::all(),
             project_root: None,
         };
-        let auth = EngineAuthContext::for_human(VerifiedHuman::attest(
-            self.owner.clone(),
-            GrantId::from_bytes([1; 16]),
-            BTreeMap::from([(scope.space_id.clone(), grant)]),
-            false,
-        ));
+        let auth = EngineAuthContext::for_human(
+            VerifiedHuman::attest(
+                self.owner.clone(),
+                GrantId::from_bytes([1; 16]),
+                BTreeMap::from([(scope.space_id.clone(), grant)]),
+                true,
+            )
+            .with_human_management(true),
+        );
         let budget = CallBudget {
             request: RequestId::from_bytes([1; 16]),
             cancellation: Cancellation::default(),
             remaining: Duration::from_secs(30),
         };
         let context = SpaceContext::new(auth, scope.clone(), budget)?;
-        let folder_query = |folder: &FolderId| SearchQuery {
-            text: "facet0000".to_owned(),
-            filter: FieldFilterAstV1 {
-                version: 1,
-                predicate: Predicate::All(Vec::new()),
-            },
-            classes: BTreeSet::from([DocClass::UserDoc]),
-            folder: Some(folder.clone()),
-            causal: CausalBasis::Exact(ReceiptSet::default()),
-            include_chats: false,
-            top_k: PageLimit::new(10).expect("valid page limit"),
-            model: None,
-        };
         let pre_dest = engine
-            .search(context.clone(), folder_query(&self.destination))
+            .search(
+                context.clone(),
+                folder_query(&self.destination, "facet0000"),
+            )
             .await?;
         if !pre_dest.hits.is_empty() {
             return Err("destination folder unexpectedly matched notes before MoveFolder".into());
         }
         let pre_sel = engine
-            .search(context.clone(), folder_query(&self.selective))
+            .search(context.clone(), folder_query(&self.selective, "facet0000"))
             .await?;
         if pre_sel.hits.is_empty() {
             return Err("selective folder did not match notes before MoveFolder".into());
@@ -273,45 +300,233 @@ impl Fixture {
             authority: ServiceAuthority::admit(ServicePurpose::Projection),
             budget: context.budget.clone(),
         };
-        eprintln!(
-            "Verifying canonical corpus before MoveFolder at cut {}",
-            initial.tantivy_seq.get()
+        self.verify_folders(&inspection).await?;
+        self.verify_canonical_corpus(&inspection).await?;
+        let view = self.projection.snapshot();
+        let all = view.notes.as_slice();
+        let (selective_notes, broad_notes) = all.split_at(view.selective_notes);
+        let empty = &all[..0];
+        let (root, dest, corpus, selective) = (
+            &self.root_folder,
+            &self.destination,
+            &self.corpus,
+            &self.selective,
         );
-        self.verify_canonical_corpus(&inspection, initial.tantivy_seq, &self.root_folder)
+
+        // Query the exact grants at each cut. The broad range follows the
+        // ordinary folder, while the nested project's range stays independent.
+        use Transition::{Mark, MoveCorpusTo};
+        let checks = [
+            (Mark(root, "home"), vec![(root, all), (dest, empty)]),
+            (
+                Mark(selective, "subset"),
+                vec![(root, broad_notes), (selective, selective_notes)],
+            ),
+            (
+                MoveCorpusTo(dest),
+                vec![
+                    (root, empty),
+                    (dest, broad_notes),
+                    (selective, selective_notes),
+                ],
+            ),
+            (
+                Mark(corpus, "corpus"),
+                vec![
+                    (dest, empty),
+                    (corpus, broad_notes),
+                    (selective, selective_notes),
+                ],
+            ),
+            (
+                MoveCorpusTo(root),
+                vec![
+                    (root, empty),
+                    (dest, empty),
+                    (corpus, broad_notes),
+                    (selective, selective_notes),
+                ],
+            ),
+        ];
+        let mut destination_hits = 0;
+        let mut pinned_queries = 0;
+        for (index, (step, pins)) in checks.into_iter().enumerate() {
+            let seq = self
+                .apply_transition(&context, step, index as u8 + 1)
+                .await?;
+            self.await_search(&layout, &initial, seq).await?;
+            self.verify_folders(&inspection).await?;
+            for (project, expected) in pins {
+                self.verify_pin(&engine, &context, project, expected)
+                    .await?;
+                pinned_queries += 1;
+            }
+            if let MoveCorpusTo(parent) = step {
+                // A Space-wide folder search still includes nested projects.
+                let post_dest = engine
+                    .search(context.clone(), folder_query(dest, "facet0000"))
+                    .await?;
+                let post_sel = engine
+                    .search(context.clone(), folder_query(selective, "facet0000"))
+                    .await?;
+                if post_sel.hits.is_empty() {
+                    return Err("nested project lost its own hits after MoveFolder".into());
+                }
+                if parent == dest {
+                    let browse = engine
+                        .search(context.clone(), folder_query(dest, ""))
+                        .await?;
+                    if post_dest.hits.is_empty()
+                        || browse.hits.first().is_none_or(|hit| {
+                            hit.card.document.provenance().reference().note_id != selective_notes[0]
+                        })
+                    {
+                        return Err("destination search missed the nested project".into());
+                    }
+                    destination_hits = post_dest.hits.len();
+                } else if !post_dest.hits.is_empty() {
+                    return Err("old destination retained moved project hits".into());
+                }
+            }
+        }
+
+        engine.shutdown().await;
+        self.verify_canonical_corpus(&inspection).await?;
+        if lexical_before != contents(&tantivy)? || vectors_before != contents(&vectors)? {
+            return Err("marking or moving projects rewrote search data".into());
+        }
+        Ok(ProjectChecks {
+            tantivy_docs_written: engine.lexical_additions_for_test(),
+            unchanged_lexical_files: lexical_before.len(),
+            unchanged_vector_files: vectors_before.len(),
+            destination_hits,
+            pinned_queries,
+        })
+    }
+
+    async fn verify_pin(
+        &self,
+        engine: &SearchEngine,
+        ctx: &SpaceContext,
+        folder: &FolderId,
+        expected: &[NoteId],
+    ) -> Result<(), Box<dyn Error>> {
+        let project = FolderRef {
+            space_id: ctx.scope().space_id.clone(),
+            folder_id: folder.clone(),
+        };
+        // Blank browse is ordered by note ID and has no vector perturbation.
+        let query = folder_query(folder, "");
+        let limit = usize::from(query.top_k.get());
+        let result = engine
+            .search(ctx.clone().restrict_to_project(&project)?, query)
             .await?;
-        eprintln!("Executing MoveFolder at cut {}", initial.tantivy_seq.get());
-        let changed = self
-            .store
-            .move_folder(
-                context.clone(),
-                Mutation {
-                    identity: CommandIdentity {
-                        scope: scope.clone(),
-                        actor: self.owner.clone(),
-                        key: CommandKey::from_bytes([1; 16]),
-                        hash: ContentDigest::from_bytes([2; 32]),
-                    },
-                    preconditions: Default::default(),
-                    input: MoveFolder {
-                        folder: self.corpus.clone(),
-                        new_parent: Some(self.destination.clone()),
-                    },
-                },
+        let expected = &expected[..expected.len().min(limit)];
+        if result.cut.projected_seq != self.projection.cut().projected_seq
+            || result.hits.len() != expected.len()
+            || !result.hits.iter().zip(expected).all(|(hit, id)| {
+                let meta = hit.card.document.provenance();
+                &meta.reference().note_id == id && meta.in_project(&project)
+            })
+        {
+            return Err(format!(
+                "invalid pinned search for {folder} at cut {}",
+                result.cut.projected_seq.get()
             )
-            .await?;
-        let end = changed.receipt.seq();
-        eprintln!(
-            "Waiting for the search subscriber to acknowledge MoveFolder at cut {}",
-            end.get()
-        );
+            .into());
+        }
+        Ok(())
+    }
+
+    async fn apply_transition(
+        &self,
+        ctx: &SpaceContext,
+        step: Transition<'_>,
+        key: u8,
+    ) -> Result<SpaceSeq, Box<dyn Error>> {
+        let folder = match step {
+            Transition::Mark(folder, _) => folder,
+            Transition::MoveCorpusTo(_) => &self.corpus,
+        };
+        let snapshot = self
+            .store
+            .resolve_folder_path(ctx.clone(), Some(folder.clone()), String::new())
+            .await?
+            .ok_or("missing source folder")?;
+        let identity = CommandIdentity {
+            scope: ctx.scope().clone(),
+            actor: self.owner.clone(),
+            key: CommandKey::from_bytes([key; 16]),
+            hash: ContentDigest::from_bytes([key; 32]),
+        };
+        let preconditions = Preconditions {
+            revision: Some(snapshot.revision),
+            ..Default::default()
+        };
+        let committed = match step {
+            Transition::Mark(_, slug) => {
+                self.store
+                    .mark_project(
+                        ctx.clone(),
+                        Mutation {
+                            identity,
+                            preconditions,
+                            input: MarkProject {
+                                folder: folder.clone(),
+                                project_slug: slug.to_owned(),
+                                display_name: None,
+                            },
+                        },
+                    )
+                    .await?
+            }
+            Transition::MoveCorpusTo(parent) => {
+                self.store
+                    .move_folder(
+                        ctx.clone(),
+                        Mutation {
+                            identity,
+                            preconditions,
+                            input: MoveFolder {
+                                folder: folder.clone(),
+                                new_parent: Some(parent.clone()),
+                            },
+                        },
+                    )
+                    .await?
+            }
+        };
+        let seq = committed.receipt.seq();
+        let mut view = self.projection.view.write().unwrap();
+        match step {
+            Transition::Mark(id, _) => {
+                view.projects.insert(id.clone());
+            }
+            Transition::MoveCorpusTo(parent) => {
+                view.parents
+                    .insert(self.corpus.clone(), Some(parent.clone()));
+            }
+        }
+        view.cut.canonical_seq = seq;
+        view.cut.projected_seq = seq;
+        Ok(seq)
+    }
+
+    async fn await_search(
+        &self,
+        layout: &SearchLayout,
+        initial: &SearchManifest,
+        seq: SpaceSeq,
+    ) -> Result<(), Box<dyn Error>> {
+        let scope = &initial.scope;
         let after = tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 if self
                     .store
                     .min_consumer_watermark(&scope.space_id, &scope.incarnation)
-                    .is_some_and(|seq| seq >= end)
+                    .is_some_and(|watermark| watermark >= seq)
                     && let Some(manifest) = layout.search_manifest()?
-                    && manifest.tantivy_seq == end
+                    && manifest.tantivy_seq == seq
                 {
                     return Ok::<_, notarium_search::layout::LayoutError>(manifest);
                 }
@@ -319,49 +534,18 @@ impl Fixture {
             }
         })
         .await??;
-
-        self.projection
-            .reparent_folder(self.corpus.clone(), self.destination.clone(), end);
-        let post_dest = engine
-            .search(context.clone(), folder_query(&self.destination))
-            .await?;
-        if post_dest.hits.is_empty() {
-            return Err("moved subtree was not visible under destination after MoveFolder".into());
-        }
-        let post_sel = engine
-            .search(context, folder_query(&self.selective))
-            .await?;
-        if post_sel.hits.is_empty() {
-            return Err("moved selective folder lost hits after MoveFolder".into());
-        }
-        let post_move_hits = post_dest.hits.len();
-
-        engine.shutdown().await;
-        eprintln!(
-            "Verifying canonical corpus after MoveFolder at cut {}",
-            end.get()
-        );
-        self.verify_canonical_corpus(&inspection, end, &self.destination)
-            .await?;
-        if initial.tantivy_commit != after.tantivy_commit
-            || initial.active_index_dir != after.active_index_dir
-            || lexical_before != contents(&tantivy)?
-            || before != contents(&vectors)?
+        if after.tantivy_commit != initial.tantivy_commit
+            || after.active_index_dir != initial.active_index_dir
         {
-            return Err("folder movement rewrote search data".into());
+            return Err(format!("search rewrote the index at cut {}", seq.get()).into());
         }
-        Ok((0, 0, post_move_hits))
+        Ok(())
     }
 
-    async fn verify_canonical_corpus(
-        &self,
-        ctx: &MaintenanceContext,
-        cutoff: SpaceSeq,
-        corpus_parent: &FolderId,
-    ) -> Result<(), Box<dyn Error>> {
-        let cut = self.projection.cut();
-        let scope = &cut.scope;
-        let notes = self.projection.notes();
+    async fn verify_folders(&self, ctx: &MaintenanceContext) -> Result<(), Box<dyn Error>> {
+        let view = self.projection.snapshot();
+        let scope = &view.cut.scope;
+        let cutoff = view.cut.projected_seq;
         let limit = PageLimit::new(50)?;
         let folders = self
             .store
@@ -373,27 +557,19 @@ impl Fixture {
                     cutoff.get()
                 )
             })?;
-        let expected = [
-            (&self.root_folder, None, false),
-            (&self.destination, Some(&self.root_folder), true),
-            (&self.corpus, Some(corpus_parent), false),
-            (&self.selective, Some(&self.corpus), false),
-            (&self.broad, Some(&self.corpus), false),
-        ];
-        if folders.next.is_some() || folders.rows.len() != expected.len() {
+        if folders.next.is_some() || folders.rows.len() != view.parents.len() {
             return Err(
                 format!("unexpected canonical folder count at cut {}", cutoff.get()).into(),
             );
         }
-        for (id, parent, is_project) in expected {
-            if !folders.rows.iter().any(|row| {
-                let folder = &row.metadata;
-                &folder.folder_id == id
-                    && folder.parent_folder_id.as_ref() == parent
-                    && folder.is_root == parent.is_none()
-                    && folder.is_project == is_project
-                    && folder.lifecycle == Lifecycle::Active
-            }) {
+        for ((id, parent), row) in view.parents.iter().zip(folders.rows) {
+            let folder = row.metadata;
+            if id != &folder.folder_id
+                || parent != &folder.parent_folder_id
+                || folder.is_root != (id == &self.root_folder)
+                || folder.is_project != view.projects.contains(id)
+                || folder.lifecycle != Lifecycle::Active
+            {
                 return Err(format!(
                     "canonical folder {id} has unexpected placement or state at cut {}",
                     cutoff.get()
@@ -401,7 +577,19 @@ impl Fixture {
                 .into());
             }
         }
+        Ok(())
+    }
 
+    async fn verify_canonical_corpus(
+        &self,
+        ctx: &MaintenanceContext,
+    ) -> Result<(), Box<dyn Error>> {
+        let cut = self.projection.cut();
+        let scope = &cut.scope;
+        let cutoff = cut.projected_seq;
+        eprintln!("Verifying canonical corpus at cut {}", cutoff.get());
+        let notes = self.projection.notes();
+        let limit = PageLimit::new(50)?;
         let mut after: Option<NoteId> = None;
         let mut seen = 0;
         loop {
@@ -475,30 +663,75 @@ pub struct ProjectionSnapshot {
     selective_notes: usize,
     selective: FolderId,
     broad: FolderId,
-    project: Option<FolderId>,
+    projects: BTreeSet<FolderId>,
+    pin: Option<FolderId>,
     parents: BTreeMap<FolderId, Option<FolderId>>,
     lookups: Arc<AtomicUsize>,
 }
 
 impl ProjectionSnapshot {
-    fn in_folder(&self, member: &FolderId, folder: &FolderId) -> bool {
-        std::iter::successors(Some(member), |id| {
+    fn ancestors<'a>(&'a self, folder: &'a FolderId) -> impl Iterator<Item = &'a FolderId> {
+        std::iter::successors(Some(folder), |id| {
             self.parents.get(*id).and_then(Option::as_ref)
         })
-        .any(|ancestor| ancestor == folder)
     }
 
-    fn contains_note(&self, note: &NoteId) -> bool {
-        let Some(hex) = note.as_str().strip_prefix(NoteId::PREFIX) else {
-            return false;
+    fn project(&self, folder: &FolderId) -> Option<&FolderId> {
+        self.ancestors(folder).find_map(|id| self.projects.get(id))
+    }
+
+    fn visible(&self, folder: &FolderId) -> bool {
+        self.parents.contains_key(folder)
+            && self
+                .pin
+                .as_ref()
+                .is_none_or(|pin| self.project(folder) == Some(pin))
+    }
+
+    fn require_visible(&self, folder: &FolderId) -> DomainResult<()> {
+        if self.visible(folder) {
+            Ok(())
+        } else {
+            Err(DomainError::ResourceNotFound)
+        }
+    }
+
+    fn in_folder(&self, member: &FolderId, folder: &FolderId) -> bool {
+        self.visible(member) && self.ancestors(member).any(|ancestor| ancestor == folder)
+    }
+
+    fn subtree(&self, folder: &FolderId) -> DomainResult<std::ops::Range<u32>> {
+        self.require_visible(folder)?;
+        let total = self.notes.len() as u32;
+        let split = self.selective_notes as u32;
+        Ok(
+            match (
+                self.in_folder(&self.selective, folder),
+                self.in_folder(&self.broad, folder),
+            ) {
+                (true, true) => 0..total,
+                (true, false) => 0..split,
+                (false, true) => split..total,
+                (false, false) => 0..0,
+            },
+        )
+    }
+
+    fn visible_note(&self, slot: usize, pin: Option<&FolderId>) -> Option<&NoteId> {
+        let note = self.notes.get(slot)?;
+        let folder = if slot < self.selective_notes {
+            &self.selective
+        } else {
+            &self.broad
         };
-        let Some(slot) = u32::from_str_radix(hex, 16)
-            .ok()
-            .and_then(|value| value.checked_sub(1))
-        else {
-            return false;
-        };
-        self.notes.get(slot as usize) == Some(note)
+        pin.is_none_or(|id| self.project(folder) == Some(id))
+            .then_some(note)
+    }
+
+    fn visible_slot(&self, note: &NoteId, pin: Option<&FolderId>) -> Option<u32> {
+        let hex = note.as_str().strip_prefix(NoteId::PREFIX)?;
+        let slot = u32::from_str_radix(hex, 16).ok()?.checked_sub(1)?;
+        (self.visible_note(slot as usize, pin) == Some(note)).then_some(slot)
     }
 }
 
@@ -509,64 +742,35 @@ impl StructuralSnapshot for ProjectionSnapshot {
 
     fn lookup(&self, note: &NoteId) -> DomainResult<Option<DenseNodeId>> {
         self.lookups.fetch_add(1, Ordering::Relaxed);
-        let Some(hex) = note.as_str().strip_prefix(NoteId::PREFIX) else {
-            return Ok(None);
-        };
-        let Some(slot) = u32::from_str_radix(hex, 16)
-            .ok()
-            .and_then(|value| value.checked_sub(1))
-        else {
-            return Ok(None);
-        };
         Ok(self
-            .notes
-            .get(slot as usize)
-            .filter(|expected| *expected == note)
-            .map(|_| DenseNodeId::new(self.cut.generation, slot)))
+            .visible_slot(note, self.pin.as_ref())
+            .map(|slot| DenseNodeId::new(self.cut.generation, slot)))
     }
 
     fn note_id(&self, node: DenseNodeId) -> DomainResult<NoteId> {
-        self.notes
-            .get(node.index(self.cut.generation)? as usize)
+        self.visible_note(node.index(self.cut.generation)? as usize, self.pin.as_ref())
             .cloned()
             .ok_or(DomainError::ResourceNotFound)
     }
 
     fn doc_class(&self, node: DenseNodeId) -> DomainResult<DocClass> {
-        self.notes
-            .get(node.index(self.cut.generation)? as usize)
+        self.visible_note(node.index(self.cut.generation)? as usize, self.pin.as_ref())
             .ok_or(DomainError::ResourceNotFound)?;
         Ok(DocClass::UserDoc)
     }
 
     fn folder_subtree<'a>(&'a self, folder: &'a FolderId) -> PortFuture<'a, DenseNodeIter<'a>> {
         Box::pin(async move {
-            let has_selective = self.in_folder(&self.selective, folder);
-            let has_broad = self.in_folder(&self.broad, folder);
-            let total = self.notes.len() as u32;
-            let split = self.selective_notes as u32;
-            let range = match (has_selective, has_broad) {
-                (true, true) => 0..total,
-                (true, false) => 0..split,
-                (false, true) => split..total,
-                (false, false) => 0..0,
-            };
-            Ok(DenseNodeIter::from_iter(self.cut.generation, range))
+            Ok(DenseNodeIter::from_iter(
+                self.cut.generation,
+                self.subtree(folder)?,
+            ))
         })
     }
 
     fn folder_subtree_set<'a>(&'a self, folder: &'a FolderId) -> PortFuture<'a, DenseNodeSet> {
         Box::pin(async move {
-            let has_selective = self.in_folder(&self.selective, folder);
-            let has_broad = self.in_folder(&self.broad, folder);
-            let total = self.notes.len() as u32;
-            let split = self.selective_notes as u32;
-            let range = match (has_selective, has_broad) {
-                (true, true) => 0..total,
-                (true, false) => 0..split,
-                (false, true) => split..total,
-                (false, false) => 0..0,
-            };
+            let range = self.subtree(folder)?;
             let mut bitmap = croaring::Bitmap::new();
             if !range.is_empty() {
                 bitmap.add_range(range);
@@ -580,10 +784,13 @@ impl StructuralSnapshot for ProjectionSnapshot {
 
     fn folder_descendants<'a>(&'a self, folder: &'a FolderId) -> PortFuture<'a, Vec<FolderId>> {
         Box::pin(async move {
-            Ok(self
-                .parents
-                .keys()
-                .filter(|candidate| self.in_folder(candidate, folder))
+            self.require_visible(folder)?;
+            Ok(std::iter::once(folder)
+                .chain(
+                    self.parents.keys().filter(|candidate| {
+                        *candidate != folder && self.in_folder(candidate, folder)
+                    }),
+                )
                 .cloned()
                 .collect())
         })
@@ -591,11 +798,8 @@ impl StructuralSnapshot for ProjectionSnapshot {
 
     fn enclosing_project<'a>(&'a self, folder: &'a FolderId) -> PortFuture<'a, Option<FolderId>> {
         Box::pin(async move {
-            Ok(self
-                .project
-                .as_ref()
-                .filter(|project| self.in_folder(folder, project))
-                .cloned())
+            self.require_visible(folder)?;
+            Ok(self.project(folder).cloned())
         })
     }
 
@@ -604,10 +808,29 @@ impl StructuralSnapshot for ProjectionSnapshot {
         filter: &'a FieldFilterAstV1,
     ) -> PortFuture<'a, Option<DenseNodeIter<'a>>> {
         Box::pin(async move {
-            if matches!(&filter.predicate, Predicate::All(items) if items.is_empty()) {
-                Ok(None)
-            } else {
-                Err(unavailable().into())
+            if !matches!(&filter.predicate, Predicate::All(items) if items.is_empty()) {
+                return Err(unavailable().into());
+            }
+            match &self.pin {
+                Some(pin) => self.folder_subtree(pin).await.map(Some),
+                None => Ok(None),
+            }
+        })
+    }
+
+    fn filter_note_set<'a>(
+        &'a self,
+        filter: &'a FieldFilterAstV1,
+        _exclude_space_service: bool,
+    ) -> PortFuture<'a, Option<DenseNodeSet>> {
+        Box::pin(async move {
+            // Both scale corpora contain only ordinary UserDocs.
+            if !matches!(&filter.predicate, Predicate::All(items) if items.is_empty()) {
+                return Err(unavailable().into());
+            }
+            match &self.pin {
+                Some(pin) => self.folder_subtree_set(pin).await.map(Some),
+                None => Ok(None),
             }
         })
     }
@@ -635,7 +858,7 @@ impl Projection {
         selective_notes: usize,
         selective: FolderId,
         broad: FolderId,
-        project: Option<FolderId>,
+        projects: BTreeSet<FolderId>,
         parents: BTreeMap<FolderId, Option<FolderId>>,
     ) -> Self {
         Self {
@@ -646,7 +869,8 @@ impl Projection {
                 selective_notes,
                 selective,
                 broad,
-                project,
+                projects,
+                pin: None,
                 parents,
                 lookups: Arc::new(AtomicUsize::new(0)),
             }),
@@ -667,7 +891,7 @@ impl Projection {
             count,
             root.clone(),
             root.clone(),
-            None,
+            BTreeSet::new(),
             BTreeMap::from([(root, None)]),
         )
     }
@@ -695,13 +919,6 @@ impl Projection {
     pub fn lookups(&self) -> usize {
         self.view.read().unwrap().lookups.load(Ordering::Relaxed)
     }
-
-    pub fn reparent_folder(&self, folder: FolderId, new_parent: FolderId, seq: SpaceSeq) {
-        let mut view = self.view.write().unwrap();
-        view.parents.insert(folder, Some(new_parent));
-        view.cut.canonical_seq = seq;
-        view.cut.projected_seq = seq;
-    }
 }
 
 impl StructuralReadPort for Projection {
@@ -711,18 +928,36 @@ impl StructuralReadPort for Projection {
         _: CausalBasis,
     ) -> PortFuture<'_, Box<dyn StructuralSnapshot>> {
         Box::pin(async move {
-            let view = self.snapshot();
+            let mut view = self.snapshot();
             ctx.check_current(&view.cut.scope)?;
+            view.pin = ctx
+                .auth()
+                .spaces()
+                .get(&view.cut.scope.space_id)
+                .ok_or(DomainError::ResourceNotFound)?
+                .project_root
+                .clone();
             Ok(Box::new(view) as Box<dyn StructuralSnapshot>)
         })
     }
 
     fn is_live_visible<'a>(
         &'a self,
-        _: &'a SpaceContext,
+        ctx: &'a SpaceContext,
         note: &'a NoteId,
     ) -> PortFuture<'a, bool> {
-        Box::pin(async move { Ok(self.view.read().unwrap().contains_note(note)) })
+        Box::pin(async move {
+            let view = self.view.read().unwrap();
+            ctx.check_current(&view.cut.scope)?;
+            Ok(ctx
+                .auth()
+                .spaces()
+                .get(&view.cut.scope.space_id)
+                .is_some_and(|grant| {
+                    view.visible_slot(note, grant.project_root.as_ref())
+                        .is_some()
+                }))
+        })
     }
 
     fn hydrate(

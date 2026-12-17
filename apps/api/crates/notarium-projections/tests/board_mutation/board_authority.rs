@@ -25,13 +25,19 @@ use notarium_projections::ProjectionEngine;
 
 use super::{CanonicalStore, ProjectorRuntime, budget, mutation, open_space, random_bytes, sync};
 
+#[path = "project_reads.rs"]
+mod project_reads;
+
 pub(super) async fn exercise(store: &CanonicalStore, runtime: &ProjectorRuntime) {
     implicit_root_source(store, runtime).await;
     stale_board_aggregate(store, runtime).await;
     hidden_stale_board_aggregate(store, runtime).await;
     hidden_board_overflow(store, runtime).await;
     graph_settlement_requires_full_space_access(store, runtime).await;
-    scoped_board_refresh(store, runtime).await;
+    for nested in [false, true] {
+        scoped_board_refresh(store, runtime, nested).await;
+    }
+    Box::pin(project_reads::exercise(store, runtime)).await;
     mixed_provider_ceiling_board_hides_unranked_cards(store, runtime).await;
     ack_retry_delivers_the_published_change(store, runtime).await;
     reopened_feed_refreshes_the_published_command(store, runtime).await;
@@ -851,21 +857,34 @@ async fn hidden_board_overflow(store: &CanonicalStore, runtime: &ProjectorRuntim
     .expect("another project receives no board refresh");
 }
 
-async fn scoped_board_refresh(store: &CanonicalStore, runtime: &ProjectorRuntime) {
+async fn scoped_board_refresh(store: &CanonicalStore, runtime: &ProjectorRuntime, nested: bool) {
     let (scope, owner) = open_space(store).await;
     let project = folder(store, &owner, None, "visible-project", true)
         .await
         .unwrap();
-    let outside = folder(store, &owner, None, "hidden-project", true)
-        .await
-        .unwrap();
+    let outside = folder(
+        store,
+        &owner,
+        nested.then(|| project.clone()),
+        "hidden-project",
+        true,
+    )
+    .await
+    .unwrap();
+    // When the source classes exactly match the grant, only a nested
+    // project boundary prevents delivery of an unfiltered aggregate.
+    let source = if nested {
+        "{scope: project, classes: [user-doc]}"
+    } else {
+        "{scope: space, classes: [user-doc, profile]}"
+    };
     let (view, carrier) = create_view(
         store,
         &owner,
         &project,
         "space-board",
         "board",
-        "{scope: space, classes: [user-doc, profile]}",
+        source,
         "group_by: status\nfilter: {exists: status}\n",
     )
     .await;
@@ -885,10 +904,38 @@ async fn scoped_board_refresh(store: &CanonicalStore, runtime: &ProjectorRuntime
         "---\nstatus: todo\n---\n".into(),
     )
     .await;
+    let mut scoped_ids = BTreeSet::from([visible.note.clone()]);
+    if nested {
+        let loose = folder(store, &owner, Some(project.clone()), "loose", false)
+            .await
+            .unwrap();
+        let local = create_note(
+            store,
+            &owner,
+            Some(loose),
+            "loose-card",
+            "---\nstatus: todo\n---\n".into(),
+        )
+        .await;
+        scoped_ids.insert(local.note);
+    }
     sync(store, runtime, &scope).await;
 
     let engine = runtime.engine();
     let bus = engine.event_bus();
+    let ids = |page: ViewResult| {
+        page.rows
+            .items
+            .into_iter()
+            .map(|row| row.card.document.provenance().reference().note_id.clone())
+            .collect::<BTreeSet<_>>()
+    };
+    let mut all_ids = scoped_ids.clone();
+    all_ids.insert(hidden.note.clone());
+    assert_eq!(
+        ids(query(&engine, owner.clone(), view.clone()).await.unwrap()),
+        all_ids
+    );
     let mut grants = owner.auth().spaces().clone();
     let grant = grants.get_mut(&scope.space_id).unwrap();
     grant.project_root = Some(project);
@@ -899,16 +946,7 @@ async fn scoped_board_refresh(store: &CanonicalStore, runtime: &ProjectorRuntime
     let page = query(&engine, subscriber.clone(), view.clone())
         .await
         .unwrap();
-    assert_eq!(page.rows.items.len(), 1);
-    assert_eq!(
-        page.rows.items[0]
-            .card
-            .document
-            .provenance()
-            .reference()
-            .note_id,
-        visible.note
-    );
+    assert_eq!(ids(page), scoped_ids);
     let after = ChangeCursor {
         scope: scope.clone(),
         after: store.read_space(&scope.space_id).await.unwrap().last_seq,
@@ -2489,7 +2527,7 @@ async fn graph_settlement_requires_full_space_access(
     let mut grants = owner.auth().spaces().clone();
     let limited = grants.get_mut(&scope.space_id).unwrap();
     limited.role = SpaceRole::Viewer;
-    limited.read_classes = BTreeSet::from([DocClass::Profile]);
+    limited.read_classes = BTreeSet::from([DocClass::AgentMemory]);
     let principal = owner.auth().for_pat(grants).unwrap();
     let ctx = SpaceContext::new(principal, scope.clone(), budget()).unwrap();
     let class_stream = bus.subscribe(ctx, after).await.unwrap();
@@ -2518,8 +2556,8 @@ async fn graph_settlement_requires_full_space_access(
                     note: visible.clone(),
                     parent: Some(project),
                     slug: "visible-graph-note".into(),
-                    class: DocClass::Profile,
-                    carrier: "# Visible".into(),
+                    class: DocClass::AgentMemory,
+                    carrier: "---\nclass: agent-memory\n---\n# Visible".into(),
                 },
             ),
         )
@@ -2672,6 +2710,7 @@ async fn keeper_pin_tracks_project_moves_at_current_and_lagging_cuts() {
         auth::{EngineAuthContext, VerifiedHuman},
         ids::{GrantId, InstallationId, ProjectionGeneration},
         model::NoteRef,
+        ports::{MarkProject, NoteReadPort},
     };
     use notarium_projections::{NoteLinkDirection, ProjectionConfig};
 
@@ -2728,23 +2767,42 @@ async fn keeper_pin_tracks_project_moves_at_current_and_lagging_cuts() {
         )
         .await
         .unwrap();
-    let keeper = SpaceContext::new(
-        owner
-            .auth()
-            .for_keeper(
-                AgentRunId::from_bytes(random_bytes()),
-                scope.space_id.clone(),
-                Some(project),
-                BTreeSet::from([NoteRef {
-                    space_id: scope.space_id.clone(),
-                    note_id: skill.clone(),
-                }]),
-            )
-            .unwrap(),
-        scope.clone(),
-        budget(),
-    )
-    .unwrap();
+    let home = store
+        .resolve_folder_path(author.clone(), None, String::new())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut mark = mutation(
+        &author,
+        MarkProject {
+            folder: home.reference.folder_id.clone(),
+            project_slug: "keeper-home".into(),
+            display_name: None,
+        },
+    );
+    mark.preconditions.revision = Some(home.revision);
+    store.mark_project(author.clone(), mark).await.unwrap();
+    let keeper_for = |project| {
+        SpaceContext::new(
+            owner
+                .auth()
+                .for_keeper(
+                    AgentRunId::from_bytes(random_bytes()),
+                    scope.space_id.clone(),
+                    Some(project),
+                    BTreeSet::from([NoteRef {
+                        space_id: scope.space_id.clone(),
+                        note_id: skill.clone(),
+                    }]),
+                )
+                .unwrap(),
+            scope.clone(),
+            budget(),
+        )
+        .unwrap()
+    };
+    let keeper = keeper_for(project);
+    let home_keeper = keeper_for(home.reference.folder_id.clone());
     let runtime = ProjectorRuntime::start_sqlite(
         store.clone(),
         super::projection_context(),
@@ -2759,6 +2817,28 @@ async fn keeper_pin_tracks_project_moves_at_current_and_lagging_cuts() {
     let snapshot = || engine.acquire_snapshot(keeper.clone(), causal());
     let initial = snapshot().await.unwrap();
     assert!(initial.lookup(&skill).unwrap().is_some());
+    // The individual Skill grant does not expand the root project's folder
+    // search mask or the project vocabulary.
+    let root_snapshot = engine
+        .acquire_snapshot(home_keeper.clone(), causal())
+        .await
+        .unwrap();
+    assert!(root_snapshot.lookup(&skill).unwrap().is_some());
+    assert_eq!(
+        root_snapshot
+            .folder_subtree(&home.reference.folder_id)
+            .await
+            .unwrap()
+            .count(),
+        0
+    );
+    let counts = engine
+        .note_reads()
+        .project_note_counts(home_keeper, home.reference, causal(), None)
+        .await
+        .unwrap();
+    assert!(counts.counts.is_empty());
+    assert!(counts.known_tags.is_empty());
 
     let relocate = |parent, revision| {
         let mut request = mutation(

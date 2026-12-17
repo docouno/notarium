@@ -1,20 +1,7 @@
 //! Canonical-owned metadata consumed by the account and control services.
-const LIST_PROJECTS_SQLITE: &str = "SELECT folder_id, created_seq
-    FROM folder_heads
-    WHERE space_id=$1 AND folder_id>$2 AND lifecycle_state='active' AND is_project=1
-    AND ($3='' OR folder_id=$3)
-    ORDER BY folder_id
-    LIMIT $4";
-const LIST_PROJECTS_PG: &str = "SELECT folder_id, created_seq
-    FROM folder_heads
-    WHERE space_id=$1 AND folder_id COLLATE \"C\" > $2 AND lifecycle_state='active' AND is_project=1
-    AND ($3='' OR folder_id=$3)
-    ORDER BY folder_id COLLATE \"C\"
-    LIMIT $4";
-
 use crate::{
     CanonicalStore, SpaceRecord,
-    codec::{internal_not_committed, normalize_slug_key},
+    codec::internal_not_committed,
     domain::common::{build_resource_facts_tx, load_note_head_row_tx},
     runtime::{load_folder_head_row, load_space_record},
     sql_exec::BackendConn,
@@ -29,7 +16,8 @@ use notarium_core::{
     ports::*,
     receipt::AccountCommandIdentity,
 };
-use serde::{Deserialize, Serialize};
+pub(crate) use projects::project_info;
+use projects::project_page_tx;
 
 macro_rules! db {
     (read $($args:tt)*) => {
@@ -45,12 +33,13 @@ macro_rules! db {
         }
     }}
 }
-mod abilities;
+pub(crate) mod abilities;
 #[cfg(feature = "test-support")]
 pub use memory::MEMORY_UNDONE_SLOT_SQL;
 mod commands;
 pub(crate) mod egress;
 pub(crate) mod memory;
+mod projects;
 
 fn catalog_space(record: SpaceRecord) -> CatalogSpace {
     CatalogSpace {
@@ -61,59 +50,58 @@ fn catalog_space(record: SpaceRecord) -> CatalogSpace {
     }
 }
 
+pub(crate) async fn live_folder(
+    tx: &mut BackendConn<'_>,
+    auth: &EngineAuthContext,
+    space: &SpaceRecord,
+    reference: &FolderRef,
+    cache: &mut crate::domain::common::FolderAncestryCache,
+) -> Result<
+    (
+        crate::runtime::FolderHeadRow,
+        crate::domain::common::FolderAncestryFacts,
+    ),
+    PortError,
+> {
+    if !auth.spaces().contains_key(&reference.space_id) || reference.space_id != space.space.id {
+        return Err(DomainError::ResourceNotFound.into());
+    }
+    let row = load_folder_head_row(tx, &reference.space_id, &reference.folder_id).await?;
+    cache.insert_preloaded_row(space.space.id.clone(), &row);
+    let ancestry = cache
+        .load_ancestry_tx(tx, &reference.space_id, &reference.folder_id, true)
+        .await?;
+    auth.can_view_folder(&space.space, ancestry.project.as_ref())?;
+    Ok((row, ancestry))
+}
+
 async fn folder_metadata(
     tx: &mut BackendConn<'_>,
     auth: &EngineAuthContext,
     space: &SpaceRecord,
     reference: FolderRef,
 ) -> Result<(CatalogFolder, crate::runtime::FolderHeadRow), PortError> {
-    let mut ancestry = crate::domain::common::FolderAncestryCache::default();
-    folder_metadata_cached(tx, auth, space, reference, &mut ancestry).await
-}
-
-async fn folder_metadata_cached(
-    tx: &mut BackendConn<'_>,
-    auth: &EngineAuthContext,
-    space: &SpaceRecord,
-    reference: FolderRef,
-    ancestry_cache: &mut crate::domain::common::FolderAncestryCache,
-) -> Result<(CatalogFolder, crate::runtime::FolderHeadRow), PortError> {
-    if !auth.spaces().contains_key(&reference.space_id) || reference.space_id != space.space.id {
-        return Err(DomainError::ResourceNotFound.into());
-    }
-    let row = load_folder_head_row(tx, &reference.space_id, &reference.folder_id).await?;
-    ancestry_cache.insert_preloaded_row(space.space.id.clone(), row.clone());
-    let ancestry = ancestry_cache
-        .load_ancestry_tx(tx, &reference.space_id, &reference.folder_id, true)
-        .await?;
-    auth.can_view_folder(&space.space, &reference.folder_id, &ancestry.ancestors)?;
+    let (row, mut ancestry) = live_folder(
+        tx,
+        auth,
+        space,
+        &reference,
+        &mut crate::domain::common::FolderAncestryCache::default(),
+    )
+    .await?;
+    let visible = auth.visible_ancestor_count(&reference.space_id, &ancestry.ancestors)?;
+    ancestry.ancestors.truncate(visible);
     Ok((
         CatalogFolder {
             reference,
             space: space.space.clone(),
             lifecycle: row.lifecycle,
             ancestor_folders: ancestry.ancestors,
+            project: ancestry.project,
             write_locked: ancestry.write_locked,
         },
         row,
     ))
-}
-
-fn project_info(
-    folder: CatalogFolder,
-    row: crate::runtime::FolderHeadRow,
-) -> Result<ProjectInfo, PortError> {
-    if !row.is_project {
-        return Err(DomainError::ResourceNotFound.into());
-    }
-    let project_slug = row
-        .project_slug
-        .ok_or_else(|| DomainError::validation(ValidationReason::InvalidState))?;
-    Ok(ProjectInfo {
-        folder: folder.reference,
-        name: row.display_name,
-        project_slug,
-    })
 }
 
 async fn note_metadata(
@@ -147,17 +135,26 @@ async fn note_metadata_with_digest(
     if row.lifecycle != Lifecycle::Active {
         return Err(DomainError::ResourceNotFound.into());
     }
-    let (facts, _) = ancestry
+    let (mut facts, _) = ancestry
         .build_resource_facts_tx(
             tx,
             &space.space,
             &row.parent_folder_id,
             row.doc_class,
+            row.memory_slot.as_ref(),
             Some(reference.note_id.clone()),
             true,
         )
         .await?;
     auth.can_view_resource(&facts)?;
+    // A Keeper can read an explicitly approved Space skill even if its grant
+    // excludes the containing folder. This exception reveals no folder IDs.
+    let visible = if facts.project.is_none() && !auth.can_access_space_wide(&space.space.id) {
+        0
+    } else {
+        auth.visible_ancestor_count(&space.space.id, &facts.ancestor_folders)?
+    };
+    facts.ancestor_folders.truncate(visible);
     Ok((
         CatalogNote {
             reference,
@@ -166,57 +163,6 @@ async fn note_metadata_with_digest(
         },
         row.content_digest,
     ))
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Cursor<K> {
-    scope: String,
-    after: K,
-}
-
-fn continuation<K: serde::de::DeserializeOwned>(
-    page: &ControlPageRequest,
-    scope: &str,
-) -> Result<Option<K>, PortError> {
-    page.continuation()
-        .map(|raw| {
-            let stale = || DomainError::validation(ValidationReason::CursorStale);
-            if raw.len() > 2048 {
-                return Err(stale().into());
-            }
-            let value: Cursor<K> = serde_json::from_str(raw).map_err(|_| stale())?;
-            if value.scope != scope {
-                return Err(stale().into());
-            }
-            Ok(value.after)
-        })
-        .transpose()
-}
-fn encode_cursor<K: Serialize>(scope: String, after: K) -> Result<String, PortError> {
-    serde_json::to_string(&Cursor { scope, after })
-        .map_err(|e| internal_not_committed("catalog_cursor", e.to_string()))
-}
-// A catalog candidate can still be filtered by the consumer. Its creation
-// event is a stable, indexed cursor position without exposing the entity ID.
-async fn cursor_entity(
-    tx: &mut BackendConn<'_>,
-    space: &SpaceId,
-    kind: &str,
-    seq: i64,
-) -> Result<String, PortError> {
-    db!(
-        read tx,
-        sqlx::query_scalar("SELECT entity_id FROM change_log WHERE space_id=$1 AND space_seq=$2 AND entity_type=$3 AND op_kind='create'"),
-        fetch_optional,
-        space.as_str(),
-        seq,
-        kind
-    )?.ok_or_else(|| DomainError::validation(ValidationReason::CursorStale).into())
-}
-fn digest(value: impl Serialize) -> Result<String, PortError> {
-    let bytes = crate::codec::encode_msgpack(&value)?;
-    Ok(blake3::hash(&bytes).to_hex().to_string())
 }
 
 impl ControlCatalogPort for CanonicalStore {
@@ -244,104 +190,7 @@ impl ControlCatalogPort for CanonicalStore {
         ctx: AccountContext,
         projects: Vec<FolderRef>,
     ) -> PortFuture<'_, Vec<FolderRef>> {
-        Box::pin(async move {
-            if projects.is_empty() {
-                return Ok(Vec::new());
-            }
-            let budget = ctx.budget.clone();
-            self.with_read_tx_budget(Some(&budget), move |tx| {
-                Box::pin(async move {
-                    let mut spaces =
-                        std::collections::BTreeMap::<SpaceId, Option<SpaceRecord>>::new();
-                    let mut by_space = std::collections::BTreeMap::<SpaceId, Vec<FolderId>>::new();
-                    for reference in &projects {
-                        if ctx
-                            .auth()
-                            .spaces()
-                            .get(&reference.space_id)
-                            .is_some_and(|grant| !grant.read_classes.is_empty())
-                        {
-                            by_space
-                                .entry(reference.space_id.clone())
-                                .or_default()
-                                .push(reference.folder_id.clone());
-                        }
-                    }
-                    let mut ancestry = crate::domain::common::FolderAncestryCache::default();
-                    let mut preloaded = std::collections::BTreeMap::<
-                        (SpaceId, FolderId),
-                        crate::runtime::FolderHeadRow,
-                    >::new();
-                    let mut remaining = notarium_core::document::MAX_BATCH_METADATA_BYTES;
-                    for (space_id, mut folder_ids) in by_space {
-                        match load_space_record(tx, &space_id).await {
-                            Ok(record) if record.space.lifecycle == SpaceLifecycle::Active => {
-                                spaces.insert(space_id.clone(), Some(record));
-                            }
-                            Ok(_)
-                            | Err(PortError::Domain(
-                                DomainError::ResourceNotFound | DomainError::AccessDenied,
-                            )) => {
-                                spaces.insert(space_id, None);
-                                continue;
-                            }
-                            Err(error) => return Err(error),
-                        }
-                        folder_ids.sort();
-                        folder_ids.dedup();
-                        let rows = crate::domain::common::load_folder_heads_batch_tx(
-                            tx,
-                            &space_id,
-                            &folder_ids,
-                            &mut remaining,
-                        )
-                        .await?;
-                        for (fid, row) in rows {
-                            ancestry.insert_preloaded_row(space_id.clone(), row.clone());
-                            preloaded.insert((space_id.clone(), fid), row);
-                        }
-                    }
-                    let mut out = Vec::with_capacity(projects.len());
-                    for reference in projects {
-                        let Some(Some(space)) = spaces.get(&reference.space_id) else {
-                            continue;
-                        };
-                        let Some(row) = preloaded
-                            .get(&(reference.space_id.clone(), reference.folder_id.clone()))
-                        else {
-                            continue;
-                        };
-                        if !row.is_project || row.project_slug.is_none() {
-                            continue;
-                        }
-                        match ancestry
-                            .load_ancestry_tx(tx, &reference.space_id, &reference.folder_id, true)
-                            .await
-                        {
-                            Ok(info) => {
-                                if ctx
-                                    .auth()
-                                    .can_view_folder(
-                                        &space.space,
-                                        &reference.folder_id,
-                                        &info.ancestors,
-                                    )
-                                    .is_ok()
-                                {
-                                    out.push(reference);
-                                }
-                            }
-                            Err(PortError::Domain(
-                                DomainError::ResourceNotFound | DomainError::AccessDenied,
-                            )) => {}
-                            Err(error) => return Err(error),
-                        }
-                    }
-                    Ok(out)
-                })
-            })
-            .await
-        })
+        Box::pin(projects::existing(self, ctx, projects))
     }
     fn space(&self, budget: CallBudget, id: SpaceId) -> PortFuture<'_, CatalogSpace> {
         Box::pin(async move {
@@ -392,210 +241,25 @@ impl ControlCatalogPort for CanonicalStore {
         })
     }
     fn project(&self, ctx: SpaceContext, reference: FolderRef) -> PortFuture<'_, ProjectInfo> {
-        Box::pin(async move {
-            let budget = ctx.budget.clone();
-            self.with_read_tx_budget(Some(&budget), move |tx| {
-                Box::pin(async move {
-                    let space = load_space_record(tx, &ctx.scope().space_id).await?;
-                    ctx.check_current(&space.scope)?;
-                    let (folder, row) = folder_metadata(tx, ctx.auth(), &space, reference).await?;
-                    project_info(folder, row)
-                })
-            })
-            .await
-        })
+        Box::pin(projects::lookup(
+            self,
+            ctx,
+            projects::Address::Folder(reference),
+        ))
+    }
+    fn root_project(&self, ctx: SpaceContext) -> PortFuture<'_, ProjectInfo> {
+        Box::pin(projects::lookup(self, ctx, projects::Address::Root))
     }
     fn project_by_slug(&self, ctx: SpaceContext, slug: String) -> PortFuture<'_, ProjectInfo> {
-        Box::pin(async move {
-            let slug = normalize_slug_key(&slug)?;
-            let budget = ctx.budget.clone();
-            self.with_read_tx_budget(Some(&budget), move |tx| {
-                Box::pin(async move {
-                    let space = load_space_record(tx, &ctx.scope().space_id).await?;
-                    ctx.check_current(&space.scope)?;
-                    let id: Option<String> = db!(
-                        read tx,
-                        sqlx::query_scalar("SELECT folder_id FROM folder_heads
-                            WHERE space_id=$1 AND project_slug_fold=$2
-                              AND lifecycle_state='active' AND is_project=1"),
-                        fetch_optional,
-                        space.space.id.as_str(),
-                        &slug
-                    )?;
-                    let id: String = if let Some(id) = id {
-                        id
-                    } else {
-                        db!(
-                            read tx,
-                            sqlx::query_scalar("SELECT h.folder_id FROM folder_aliases a
-                                JOIN folder_heads h ON h.space_id=a.space_id AND h.folder_id=a.target_folder_id
-                                WHERE a.space_id=$1 AND a.old_parent_folder_id=$2 AND a.old_slug_fold=$3
-                                  AND h.parent_folder_id=$2 AND h.lifecycle_state='active' AND h.is_project=1
-                                ORDER BY a.created_seq DESC LIMIT 1"),
-                            fetch_optional,
-                            space.space.id.as_str(),
-                            space.root_folder_id.as_str(),
-                            &slug
-                        )?.ok_or(DomainError::ResourceNotFound)?
-                    };
-                    let reference = FolderRef {
-                        space_id: space.space.id.clone(),
-                        folder_id: FolderId::parse(&id)?,
-                    };
-                    let (folder, row) = folder_metadata(tx, ctx.auth(), &space, reference).await?;
-                    project_info(folder, row)
-                })
-            })
-            .await
-        })
+        Box::pin(projects::lookup(self, ctx, projects::Address::Slug(slug)))
     }
     fn projects(
         &self,
         ctx: SpaceContext,
+        visibility: ProjectVisibility,
         page: ControlPageRequest,
     ) -> PortFuture<'_, ControlPage<ProjectInfo>> {
-        Box::pin(async move {
-            let budget = ctx.budget.clone();
-            self.with_read_tx_budget(Some(&budget), move |tx| {
-                Box::pin(async move {
-                    let rec = load_space_record(tx, &ctx.scope().space_id).await?;
-                    ctx.check_current(&rec.scope)?;
-                    let grant = ctx
-                        .auth()
-                        .spaces()
-                        .get(&rec.space.id)
-                        .ok_or(DomainError::ResourceNotFound)?;
-                    if rec.space.lifecycle != SpaceLifecycle::Active
-                        || grant.read_classes.is_empty()
-                    {
-                        return Err(DomainError::ResourceNotFound.into());
-                    }
-                    let provider_scope = ctx.auth().in_app_provider().map(|iap| {
-                        (
-                            &iap.provider,
-                            &iap.model,
-                            &iap.primary_space,
-                            &iap.primary_project,
-                            &iap.primary_classes,
-                        )
-                    });
-                    let scope = digest((
-                        "visible-projects-v2",
-                        &rec.scope,
-                        rec.last_seq,
-                        ctx.auth().grant(),
-                        ctx.auth().principal(),
-                        &grant.project_root,
-                        &grant.read_classes,
-                        provider_scope,
-                    ))?;
-                    let after = match continuation::<i64>(&page, &scope)? {
-                        Some(seq) => cursor_entity(tx, &rec.space.id, "folder", seq).await?,
-                        None => String::new(),
-                    };
-                    let filter_folder = match grant.project_root.as_ref() {
-                        Some(project) if project == &rec.root_folder_id => {
-                            return Ok(ControlPage {
-                                items: Vec::new(),
-                                continuation: None,
-                            });
-                        }
-                        Some(project) => project.as_str(),
-                        None => "",
-                    };
-                    let mut rows: Vec<(String, i64)> = match tx {
-                        BackendConn::Sqlite(conn) => sqlx::query_as(LIST_PROJECTS_SQLITE)
-                            .bind(rec.space.id.as_str())
-                            .bind(&after)
-                            .bind(filter_folder)
-                            .bind(i64::from(page.limit()) + 1)
-                            .fetch_all(&mut **conn)
-                            .await
-                            .map_err(|err| {
-                                crate::runtime::pg_read_error("canonical_catalog_query", err)
-                            })?,
-                        BackendConn::Postgres(conn) => sqlx::query_as(LIST_PROJECTS_PG)
-                            .bind(rec.space.id.as_str())
-                            .bind(&after)
-                            .bind(filter_folder)
-                            .bind(i64::from(page.limit()) + 1)
-                            .fetch_all(&mut **conn)
-                            .await
-                            .map_err(|err| {
-                                crate::runtime::pg_read_error("canonical_catalog_query", err)
-                            })?,
-                    };
-                    let next = if rows.len() > usize::from(page.limit()) {
-                        rows.pop();
-                        Some(encode_cursor(scope, rows.last().expect("nonempty page").1)?)
-                    } else {
-                        None
-                    };
-                    let mut folder_ids = Vec::with_capacity(rows.len());
-                    for (id, _) in &rows {
-                        folder_ids.push(FolderId::parse(id)?);
-                    }
-                    let mut ancestry_cache = crate::domain::common::FolderAncestryCache::default();
-                    let mut remaining = notarium_core::document::MAX_BATCH_METADATA_BYTES;
-                    let preloaded_rows = if folder_ids.is_empty() {
-                        std::collections::BTreeMap::new()
-                    } else {
-                        ancestry_cache
-                            .preload_batch_tx(tx, &rec.space.id, &folder_ids)
-                            .await?;
-                        crate::domain::common::load_folder_heads_batch_tx(
-                            tx,
-                            &rec.space.id,
-                            &folder_ids,
-                            &mut remaining,
-                        )
-                        .await?
-                    };
-                    let mut items = Vec::with_capacity(rows.len());
-                    for folder_id in folder_ids {
-                        let Some(row) = preloaded_rows.get(&folder_id) else {
-                            continue;
-                        };
-                        let reference = FolderRef {
-                            space_id: rec.space.id.clone(),
-                            folder_id: folder_id.clone(),
-                        };
-                        let ancestry = match ancestry_cache
-                            .load_ancestry_tx(tx, &rec.space.id, &folder_id, true)
-                            .await
-                        {
-                            Ok(ancestry) => ancestry,
-                            Err(PortError::Domain(DomainError::ResourceNotFound)) => continue,
-                            Err(error) => return Err(error),
-                        };
-                        if ctx
-                            .auth()
-                            .can_view_folder(&rec.space, &folder_id, &ancestry.ancestors)
-                            .is_err()
-                        {
-                            continue;
-                        }
-                        let folder = CatalogFolder {
-                            reference,
-                            space: rec.space.clone(),
-                            lifecycle: row.lifecycle,
-                            ancestor_folders: ancestry.ancestors,
-                            write_locked: ancestry.write_locked,
-                        };
-                        match project_info(folder, row.clone()) {
-                            Ok(info) => items.push(info),
-                            Err(PortError::Domain(DomainError::ResourceNotFound)) => (),
-                            Err(error) => return Err(error),
-                        }
-                    }
-                    Ok(ControlPage {
-                        items,
-                        continuation: next,
-                    })
-                })
-            })
-            .await
-        })
+        Box::pin(projects::list(self, ctx, visibility, page))
     }
     fn folder(&self, ctx: AccountContext, reference: FolderRef) -> PortFuture<'_, CatalogFolder> {
         Box::pin(async move {
@@ -683,7 +347,7 @@ impl ControlCatalogPort for CanonicalStore {
                                         Err(error) => return Err(error),
                                     };
                                     if auth
-                                        .can_view_folder(&rec.space, &folder_id, &loaded.ancestors)
+                                        .can_view_folder(&rec.space, loaded.project.as_ref())
                                         .is_ok()
                                     {
                                         out.push(FolderRef {
@@ -751,15 +415,17 @@ impl ControlCatalogPort for CanonicalStore {
                     if !has_trashed {
                         return Err(DomainError::ResourceNotFound.into());
                     }
-                    ctx.auth().can_view_folder(
-                        &rec.space,
-                        &reference.folder_id,
-                        &ancestry.ancestors,
-                    )?;
+                    ctx.auth()
+                        .can_view_folder(&rec.space, ancestry.project.as_ref())?;
+                    let visible = ctx
+                        .auth()
+                        .visible_ancestor_count(&rec.space.id, &ancestry.ancestors)?;
+                    let mut ancestors = ancestry.ancestors;
+                    ancestors.truncate(visible);
                     Ok(TrashedFolderAncestry {
                         reference,
                         project: ancestry.project,
-                        ancestors: ancestry.ancestors,
+                        ancestors,
                         write_locked: ancestry.write_locked,
                     })
                 })
@@ -771,7 +437,7 @@ impl ControlCatalogPort for CanonicalStore {
         &self,
         ctx: SpaceContext,
         folder: FolderId,
-        expected: RevisionId,
+        check: FolderWriteCheck,
     ) -> PortFuture<'_, ()> {
         Box::pin(async move {
             let budget = ctx.budget.clone();
@@ -780,27 +446,21 @@ impl ControlCatalogPort for CanonicalStore {
                     let space = load_space_record(tx, &ctx.scope().space_id).await?;
                     ctx.check_current(&space.scope)?;
                     ctx.auth().authorize_space_write(&space.space)?;
-                    let row = load_folder_head_row(tx, &space.space.id, &folder).await?;
-                    if row.lifecycle != Lifecycle::Active {
+                    let anc = crate::domain::common::load_folder_ancestry_tx(
+                        tx,
+                        &space.space.id,
+                        &folder,
+                        matches!(check, FolderWriteCheck::Live(_)),
+                    )
+                    .await?;
+                    if anc.folder_lifecycle == Lifecycle::Purged {
                         return Err(DomainError::ResourceNotFound.into());
                     }
-                    let mut cache = crate::domain::common::FolderAncestryCache::default();
-                    cache.insert_preloaded_row(space.space.id.clone(), row.clone());
-                    let anc = cache
-                        .load_ancestry_tx(tx, &space.space.id, &folder, true)
-                        .await?;
                     ctx.auth()
-                        .can_view_folder(&space.space, &folder, &anc.ancestors)?;
+                        .can_view_folder(&space.space, anc.project.as_ref())?;
                     let class =
                         crate::domain::folders::folder_mutation_class(ctx.auth(), &space.space.id)?;
-                    let facts = ResourceFacts {
-                        space: space.space.clone(),
-                        class,
-                        project: anc.project,
-                        ancestor_folders: anc.ancestors,
-                        folder_write_locked: anc.write_locked,
-                        note: None,
-                    };
+                    let facts = anc.for_folder(&space.space, class);
                     ctx.auth().authorize_direct_write(&facts, &facts)?;
                     crate::domain::folders::authorize_folder_subtree_tx(
                         tx,
@@ -810,9 +470,16 @@ impl ControlCatalogPort for CanonicalStore {
                         true,
                     )
                     .await?;
-                    if row.head_rev_id != expected {
+                    let current = anc
+                        .ancestor_revisions
+                        .into_iter()
+                        .next()
+                        .ok_or(DomainError::ResourceNotFound)?;
+                    if let FolderWriteCheck::Live(expected) = check
+                        && current != expected
+                    {
                         return Err(DomainError::RevisionConflict {
-                            current: row.head_rev_id,
+                            current,
                             lineage: None,
                         }
                         .into());
@@ -925,6 +592,7 @@ impl ControlCatalogPort for CanonicalStore {
                                             &rec.space,
                                             &head.parent_folder_id,
                                             head.doc_class,
+                                            head.memory_slot.as_ref(),
                                             Some(note_id.clone()),
                                             true,
                                         )

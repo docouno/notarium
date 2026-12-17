@@ -77,7 +77,7 @@ impl ControlService {
             return Err(DomainError::ResourceNotFound.into());
         }
         ctx.auth()
-            .can_view_folder(&value.space, &folder.folder_id, &value.ancestor_folders)?;
+            .can_view_folder(&value.space, value.project.as_ref())?;
         Ok(value)
     }
     pub async fn resolve_memory_target(
@@ -108,17 +108,19 @@ impl ControlService {
                         return Err(invalid(ValidationReason::InvalidState));
                     }
                     let note = self.catalog_note(&current, &value.note).await?;
-                    if note.facts.class != notarium_core::classes::DocClass::AgentMemory {
+                    let valid_slot = match &target {
+                        MemoryTarget::User { .. } => note.facts.project.is_none(),
+                        MemoryTarget::Project { folder } => {
+                            note.facts.project.as_ref() == Some(&folder.folder_id)
+                                && note.facts.ancestor_folders.first() == Some(&folder.folder_id)
+                        }
+                    };
+                    if note.facts.class != DocClass::AgentMemory || !valid_slot {
                         return Err(invalid(ValidationReason::InvalidState));
                     }
                     current
                         .auth()
                         .authorize_direct_write(&note.facts, &note.facts)?;
-                    if let MemoryTarget::Project { folder } = &target
-                        && !note.facts.ancestor_folders.contains(&folder.folder_id)
-                    {
-                        return Err(invalid(ValidationReason::InvalidState));
-                    }
                     Ok(value)
                 },
                 // The canonical owner may create the missing slot before response loss.
@@ -221,13 +223,6 @@ impl ControlService {
             return Err(DomainError::SpaceReadOnly.into());
         }
         if let MemoryTarget::Project { folder } = target {
-            if grant
-                .project_root
-                .as_ref()
-                .is_some_and(|root| root != &folder.folder_id)
-            {
-                return Err(DomainError::ResourceNotFound.into());
-            }
             budget
                 .run(
                     self.catalog_project_at_history(&current, &catalog.history, folder),
@@ -308,15 +303,9 @@ impl ControlService {
         ctx: &AccountContext,
         project: &FolderRef,
     ) -> Result<(), PortError> {
-        let grant = ctx
+        if !ctx
             .auth()
-            .spaces()
-            .get(&project.space_id)
-            .ok_or(DomainError::ResourceNotFound)?;
-        if grant
-            .project_root
-            .as_ref()
-            .is_some_and(|root| root != &project.folder_id)
+            .can_access_project(&project.space_id, &project.folder_id)
         {
             return Err(DomainError::ResourceNotFound.into());
         }
@@ -389,11 +378,12 @@ impl ControlService {
     pub async fn list_projects(
         &self,
         ctx: AccountContext,
+        visibility: ProjectVisibility,
         page: ControlPageRequest,
     ) -> Result<ControlPage<ProjectInfo>, PortError> {
         let budget = OperationBudget::new(ctx.budget.clone());
         let current = self.current_account(&ctx, &budget).await?;
-        let scope = digest(current.auth(), "projects")?;
+        let scope = digest(current.auth(), ("projects", visibility))?;
         let cursor: Option<ProjectCursor> = page
             .continuation()
             .map(|value| {
@@ -494,6 +484,7 @@ impl ControlService {
                             catalog.history,
                             budget.context(ctx.budget.request.clone()),
                         )?,
+                        visibility,
                         ControlPageRequest::new(req_limit, current_inner.clone())?,
                     ),
                     CommitEffect::NotCommitted,
@@ -509,14 +500,16 @@ impl ControlService {
                 return Err(invalid(ValidationReason::InvalidState));
             }
             for project in result.items {
-                if project.folder.space_id != *space || project.name.len() > 4096 {
+                if project.folder.space_id != *space
+                    || project.name.len() > 4096
+                    || !visibility.includes(project.archived)
+                {
                     return Err(invalid(ValidationReason::InvalidState));
                 }
-                match current.auth().can_view_folder(
-                    &catalog.space,
-                    &project.folder.folder_id,
-                    std::slice::from_ref(&project.folder.folder_id),
-                ) {
+                match current
+                    .auth()
+                    .can_view_folder(&catalog.space, Some(&project.folder.folder_id))
+                {
                     Ok(()) => items.push(project),
                     Err(DomainError::ResourceNotFound | DomainError::AccessDenied) => (),
                     Err(error) => return Err(error.into()),

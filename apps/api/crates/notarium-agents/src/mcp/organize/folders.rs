@@ -4,10 +4,11 @@ use notarium_core::{
     ids::{EpisodeId, FolderId, RevisionId},
     model::{FolderRef, HistoryScope, PathTarget},
     ports::{
-        FolderSnapshot, MoveFolder, Mutation, Preconditions, RenameFolder, RenameProject,
-        SpaceContext,
+        FolderSnapshot, FolderWriteCheck, MoveFolder, Mutation, Preconditions, RenameFolder,
+        RenameProject, SpaceContext,
     },
 };
+use notarium_syntax::ability::{project_slug_key, validate_root_project_display_name};
 use notarium_syntax::unicode::{PortableFilename, lookup_key};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -47,7 +48,6 @@ struct FolderRoute {
     folder: FolderId,
     revision: RevisionId,
     operation: FolderOperation,
-    #[serde(default)]
     ancestor_revisions: Vec<(FolderId, RevisionId)>,
 }
 
@@ -62,35 +62,32 @@ enum FolderOperation {
 enum ParsedFolderArgs {
     Move(MoveArgs),
     Rename(RenameArgs),
-    RenameProject(RenameProjectArgs),
+    RenameProject(RenameProjectArgs, String),
 }
 
 fn parse_args(name: ToolName, args: Value) -> Result<ParsedFolderArgs, PortError> {
     match name {
         ToolName::MoveFolder => {
             let args: MoveArgs = decode(args)?;
-            validate_folder_path(&args.folder, false)?;
+            validate_folder_path(&args.folder, true)?;
             validate_folder_path(&args.to_folder, true)?;
             Ok(ParsedFolderArgs::Move(args))
         }
         ToolName::RenameFolder => {
             let args: RenameArgs = decode(args)?;
-            validate_folder_path(&args.folder, false)?;
+            validate_folder_path(&args.folder, true)?;
             PortableFilename::parse(&args.name)?;
             Ok(ParsedFolderArgs::Rename(args))
         }
         ToolName::RenameProject => {
             let args: RenameProjectArgs = decode(args)?;
-            PortableFilename::parse(&args.slug)?;
-            if lookup_key(&args.slug) == notarium_syntax::ability::ABILITIES_FOLDER_SLUG {
-                return Err(invalid(ValidationReason::InvalidPathComponent));
-            }
+            let key = project_slug_key(&args.slug)?;
             if let Some(display_name) = &args.display_name
                 && (display_name.trim().is_empty() || display_name.chars().any(char::is_control))
             {
                 return Err(invalid(ValidationReason::InvalidPathComponent));
             }
-            Ok(ParsedFolderArgs::RenameProject(args))
+            Ok(ParsedFolderArgs::RenameProject(args, key))
         }
         _ => Err(DomainError::ResourceNotFound.into()),
     }
@@ -100,11 +97,24 @@ impl FolderRoute {
     fn new(
         source: FolderSnapshot,
         operation: FolderOperation,
-        ancestor_revisions: Vec<(FolderId, RevisionId)>,
+        destination: Option<&FolderSnapshot>,
     ) -> Result<Self, PortError> {
-        if source.parent.is_none() {
-            return Err(invalid(ValidationReason::InvalidPathComponent));
+        // Each read contains the folder itself followed by its visible parents.
+        // For a move, the destination becomes the first parent on the receipt.
+        let chain = destination.unwrap_or(&source);
+        if chain.ancestor_folders.first() != Some(&chain.reference.folder_id)
+            || chain.ancestor_revisions.first() != Some(&chain.revision)
+            || chain.ancestor_folders.len() != chain.ancestor_revisions.len()
+        {
+            return Err(invalid(ValidationReason::SourceMismatch));
         }
+        let ancestor_revisions = chain
+            .ancestor_folders
+            .iter()
+            .zip(&chain.ancestor_revisions)
+            .skip(usize::from(destination.is_none()))
+            .map(|(folder, revision)| (folder.clone(), revision.clone()))
+            .collect();
         Ok(Self {
             scope: source.history,
             folder: source.reference.folder_id,
@@ -115,113 +125,20 @@ impl FolderRoute {
     }
 }
 
-fn visible_ancestors<'a>(
-    scope: &SpaceContext,
-    ancestors: &'a [FolderId],
-    self_id: &FolderId,
-) -> Vec<&'a FolderId> {
-    let project_root = scope
-        .auth()
-        .spaces()
-        .get(&scope.scope().space_id)
-        .and_then(|grant| grant.project_root.as_ref());
-    let mut out = Vec::new();
-    for ancestor in ancestors {
-        if ancestor != self_id {
-            out.push(ancestor);
-        }
-        if project_root == Some(ancestor) {
-            break;
-        }
-    }
-    out
-}
-
-fn visible_ancestor_pairs<'a>(
-    scope: &SpaceContext,
-    ancestors: &'a [FolderId],
-    revisions: &'a [RevisionId],
-    self_id: &FolderId,
-) -> Option<Vec<(&'a FolderId, &'a RevisionId)>> {
-    if ancestors.len() != revisions.len() {
-        return None;
-    }
-    let project_root = scope
-        .auth()
-        .spaces()
-        .get(&scope.scope().space_id)
-        .and_then(|grant| grant.project_root.as_ref());
-    let mut out = Vec::new();
-    for (ancestor, rev) in ancestors.iter().zip(revisions.iter()) {
-        if ancestor != self_id {
-            out.push((ancestor, rev));
-        }
-        if project_root == Some(ancestor) {
-            break;
-        }
-    }
-    Some(out)
-}
-
-async fn capture_ancestor_revisions(
-    call: &ToolCallContext<'_>,
-    scope: &SpaceContext,
-    snapshot: &FolderSnapshot,
-    self_id: &FolderId,
-    extra_parent: Option<&FolderSnapshot>,
-) -> Result<Vec<(FolderId, RevisionId)>, PortError> {
-    let mut revs = Vec::new();
-    let mut seen = std::collections::BTreeSet::new();
-    if let Some(parent) = extra_parent
-        && parent.reference.folder_id != *self_id
-        && seen.insert(parent.reference.folder_id.clone())
-    {
-        revs.push((parent.reference.folder_id.clone(), parent.revision.clone()));
-    }
-    if let Some(pairs) = visible_ancestor_pairs(
-        scope,
-        &snapshot.ancestor_folders,
-        &snapshot.ancestor_revisions,
-        self_id,
-    ) {
-        for (ancestor, rev) in pairs {
-            if seen.insert(ancestor.clone()) {
-                revs.push((ancestor.clone(), rev.clone()));
-            }
-        }
-        return Ok(revs);
-    }
-    for ancestor in visible_ancestors(scope, &snapshot.ancestor_folders, self_id) {
-        if !seen.insert(ancestor.clone()) {
-            continue;
-        }
-        let snap = snapshot_by_id(call, scope, ancestor).await?;
-        revs.push((ancestor.clone(), snap.revision));
-    }
-    Ok(revs)
-}
-
 fn proof_ancestors_unchanged(
-    scope: &SpaceContext,
     proof: &corpus::FolderMetadataProof,
     self_id: &FolderId,
     expected: &[(FolderId, RevisionId)],
 ) -> bool {
-    let Some(pairs) = visible_ancestor_pairs(
-        scope,
-        &proof.ancestor_folders,
-        &proof.ancestor_revisions,
-        self_id,
-    ) else {
-        return false;
-    };
-    if pairs.len() != expected.len() {
-        return false;
-    }
-    let live_map: std::collections::BTreeMap<&FolderId, &RevisionId> = pairs.into_iter().collect();
-    expected
-        .iter()
-        .all(|(id, rev)| live_map.get(id) == Some(&rev))
+    proof.ancestor_folders.first() == Some(self_id)
+        && proof.ancestor_revisions.first() == Some(&proof.revision)
+        && proof.ancestor_folders.len() == proof.ancestor_revisions.len()
+        && proof
+            .ancestor_folders
+            .iter()
+            .zip(&proof.ancestor_revisions)
+            .skip(1)
+            .eq(expected.iter().map(|(folder, revision)| (folder, revision)))
 }
 
 struct FolderAddress {
@@ -290,6 +207,9 @@ impl FolderAddress {
             return Ok(project.clone());
         }
         let base = Some(project.reference.folder_id.clone());
+        if project.is_root {
+            return resolve_snapshot(call, &self.scope, base, path).await;
+        }
         let expected_rel = corpus::join_folder_path(&project.path, path);
         let mut project_alias: Option<FolderSnapshot> = None;
         match resolve_snapshot(call, &self.scope, base.clone(), path).await {
@@ -319,18 +239,18 @@ impl FolderAddress {
         if let Some(folder) = project_alias.or(stripped_alias) {
             return Ok(folder);
         }
-        // A whole-Space credential can fall back to an older Space-relative alias
-        // (e.g. a renamed project's former slug), provided the resolved folder
-        // belongs to the selected project.
+        // A Space-wide caller can paste an older physical path, including
+        // one to a nested project in the selected subtree.
         if self
             .scope
             .auth()
-            .spaces()
-            .get(&project.reference.space_id)
-            .is_some_and(|grant| grant.project_root.is_none())
+            .can_access_space_wide(&project.reference.space_id)
         {
             let folder = resolve_snapshot(call, &self.scope, None, path).await?;
-            if folder.project.as_ref() == Some(&project.reference.folder_id) {
+            if folder
+                .ancestor_folders
+                .contains(&project.reference.folder_id)
+            {
                 return Ok(folder);
             }
         }
@@ -347,7 +267,7 @@ async fn admit_folder_snapshot(
         call,
         scope,
         &folder.reference,
-        &folder.ancestor_folders,
+        folder.project.as_ref(),
         None,
     ))
     .await?;
@@ -358,7 +278,7 @@ async fn admit_folder_snapshot(
         call,
         scope,
         &folder.reference,
-        &folder.ancestor_folders,
+        folder.project.as_ref(),
         class,
     )
     .await
@@ -403,14 +323,7 @@ async fn authorize_folder_direct_write(
     let class = scope
         .auth()
         .folder_mutation_class(&scope.scope().space_id)?;
-    let _ = corpus::authorize_folder_direct_write(
-        call,
-        scope,
-        &snapshot.reference,
-        snapshot.project.clone(),
-        class,
-    )
-    .await?;
+    let _ = corpus::authorize_folder_direct_write(call, scope, &snapshot.reference, class).await?;
     Ok(())
 }
 
@@ -440,6 +353,44 @@ async fn authorize_space_wide_rename_project(
     Ok(())
 }
 
+async fn check_rename_sibling(
+    call: &ToolCallContext<'_>,
+    scope: &SpaceContext,
+    source: &FolderSnapshot,
+    leaf: &str,
+) -> Result<(), PortError> {
+    let parent = source
+        .parent
+        .as_ref()
+        .ok_or(DomainError::ResourceNotFound)?;
+    let parent_path = source
+        .path
+        .rsplit_once('/')
+        .map_or("", |(prefix, _)| prefix);
+    if let Some(existing) = call
+        .registry
+        .engine
+        .resolve_folder_path(
+            scope.with_preflight_taint(),
+            Some(parent.clone()),
+            leaf.to_owned(),
+        )
+        .await?
+        && existing.reference != source.reference
+        && corpus::same_folder_path(&existing.path, &corpus::join_folder_path(parent_path, leaf))
+    {
+        return Err(DomainError::PathConflict {
+            target: PathTarget {
+                space_id: scope.scope().space_id.clone(),
+                parent: (source.depth > 1).then(|| parent.clone()),
+                component: leaf.to_owned(),
+            },
+        }
+        .into());
+    }
+    Ok(())
+}
+
 async fn plan(
     call: &ToolCallContext<'_>,
     parsed: &ParsedFolderArgs,
@@ -449,6 +400,9 @@ async fn plan(
             let address =
                 FolderAddress::open(call, args.project.as_deref(), args.session.as_ref()).await?;
             let source = address.resolve(call, &args.folder).await?;
+            if source.is_root {
+                return Err(invalid(ValidationReason::InvalidState));
+            }
             admit_folder_snapshot(call, &address.scope, &source).await?;
             authorize_folder_direct_write(call, &address.scope, &source).await?;
             call.registry
@@ -456,7 +410,7 @@ async fn plan(
                 .authorize_folder_subtree_write(
                     address.scope.clone(),
                     source.reference.folder_id.clone(),
-                    source.revision.clone(),
+                    FolderWriteCheck::Live(source.revision.clone()),
                 )
                 .await?;
             let dest = address.resolve(call, &args.to_folder).await?;
@@ -464,9 +418,7 @@ async fn plan(
             authorize_folder_direct_write(call, &address.scope, &dest).await?;
             if dest.reference.folder_id == source.reference.folder_id
                 || dest.ancestor_folders.contains(&source.reference.folder_id)
-                || dest.ancestor_folders.len() > notarium_core::model::MAX_FOLDER_DEPTH
-                || (source.project.as_ref() == Some(&source.reference.folder_id)
-                    && dest.parent.is_some())
+                || usize::from(dest.depth) >= notarium_core::model::MAX_FOLDER_DEPTH
             {
                 return Err(invalid(ValidationReason::InvalidState));
             }
@@ -491,43 +443,29 @@ async fn plan(
                     return Err(DomainError::PathConflict {
                         target: PathTarget {
                             space_id: address.scope.scope().space_id.clone(),
-                            parent: Some(parent.clone()),
+                            parent: (!dest.is_root).then(|| parent.clone()),
                             component: source_leaf.to_owned(),
                         },
                     }
                     .into());
                 }
             }
-            let (operation, ancestor_revisions) = if source.parent.as_ref() == Some(&parent) {
-                let revs = capture_ancestor_revisions(
-                    call,
-                    &address.scope,
-                    &source,
-                    &source.reference.folder_id,
-                    None,
-                )
-                .await?;
-                (FolderOperation::Unchanged, revs)
+            if source.parent.as_ref() == Some(&parent) {
+                FolderRoute::new(source, FolderOperation::Unchanged, None)
             } else {
-                let revs = capture_ancestor_revisions(
-                    call,
-                    &address.scope,
-                    &dest,
-                    &source.reference.folder_id,
-                    Some(&dest),
-                )
-                .await?;
-                (FolderOperation::Move { parent }, revs)
-            };
-            FolderRoute::new(source, operation, ancestor_revisions)
+                FolderRoute::new(source, FolderOperation::Move { parent }, Some(&dest))
+            }
         }
         ParsedFolderArgs::Rename(args) => {
             let address =
                 FolderAddress::open(call, args.project.as_deref(), args.session.as_ref()).await?;
             let source = address.resolve(call, &args.folder).await?;
+            if source.is_root {
+                return Err(invalid(ValidationReason::InvalidState));
+            }
             admit_folder_snapshot(call, &address.scope, &source).await?;
             authorize_folder_direct_write(call, &address.scope, &source).await?;
-            if source.project.as_ref() == Some(&source.reference.folder_id) {
+            if source.is_project {
                 return Err(invalid(ValidationReason::InvalidState));
             }
             call.registry
@@ -535,67 +473,32 @@ async fn plan(
                 .authorize_folder_subtree_write(
                     address.scope.clone(),
                     source.reference.folder_id.clone(),
-                    source.revision.clone(),
+                    FolderWriteCheck::Live(source.revision.clone()),
                 )
                 .await?;
             let source_leaf = source.path.rsplit('/').next().unwrap_or("");
-            if lookup_key(source_leaf) != lookup_key(&args.name)
-                && let Some(parent_id) = source.parent.as_ref()
-                && let Some(existing) = call
-                    .registry
-                    .engine
-                    .resolve_folder_path(
-                        address.scope.with_preflight_taint(),
-                        Some(parent_id.clone()),
-                        args.name.clone(),
-                    )
-                    .await?
-            {
-                let parent_path = source
-                    .path
-                    .rsplit_once('/')
-                    .map_or("", |(prefix, _)| prefix);
-                if corpus::same_folder_path(
-                    &existing.path,
-                    &corpus::join_folder_path(parent_path, &args.name),
-                ) {
-                    return Err(DomainError::PathConflict {
-                        target: PathTarget {
-                            space_id: address.scope.scope().space_id.clone(),
-                            parent: Some(parent_id.clone()),
-                            component: args.name.clone(),
-                        },
-                    }
-                    .into());
-                }
+            if lookup_key(source_leaf) != lookup_key(&args.name) {
+                check_rename_sibling(call, &address.scope, &source, &args.name).await?;
             }
-            let ancestor_revisions = capture_ancestor_revisions(
-                call,
-                &address.scope,
-                &source,
-                &source.reference.folder_id,
-                None,
-            )
-            .await?;
             let operation = if same_name(&source, &args.name, &args.name) {
                 FolderOperation::Unchanged
             } else {
                 FolderOperation::Rename
             };
-            FolderRoute::new(source, operation, ancestor_revisions)
+            FolderRoute::new(source, operation, None)
         }
-        ParsedFolderArgs::RenameProject(args) => {
-            let project = session::resolve_project_for_direct_write(call, &args.project).await?;
-            if call
-                .auth
-                .pinned_write_space()
-                .is_some_and(|pin| pin != &project.folder.space_id)
-            {
-                return Err(DomainError::SpaceReadOnly.into());
-            }
-            let scope = session::space(call, &project.folder.space_id).await?;
+        ParsedFolderArgs::RenameProject(args, new_key) => {
+            let (scope, project) =
+                session::resolve_project_for_direct_write(call, &args.project).await?;
             authorize_space_wide_rename_project(call, &scope).await?;
             let source = snapshot_by_id(call, &scope, &project.folder.folder_id).await?;
+            if source.revision != project.revision {
+                return Err(DomainError::RevisionConflict {
+                    current: source.revision,
+                    lineage: None,
+                }
+                .into());
+            }
             admit_folder_snapshot(call, &scope, &source).await?;
             authorize_folder_direct_write(call, &scope, &source).await?;
             call.registry
@@ -603,14 +506,15 @@ async fn plan(
                 .authorize_folder_subtree_write(
                     scope.clone(),
                     source.reference.folder_id.clone(),
-                    source.revision.clone(),
+                    FolderWriteCheck::Live(source.revision.clone()),
                 )
                 .await?;
-            let display_name = args.display_name.as_deref().unwrap_or(&source.name);
-            if display_name.trim().is_empty() || display_name.chars().any(char::is_control) {
-                return Err(invalid(ValidationReason::InvalidPathComponent));
+            let display_name = args.display_name.as_deref().unwrap_or(&project.name);
+            if source.is_root && args.display_name.is_some() {
+                validate_root_project_display_name(display_name)?;
             }
-            if lookup_key(&project.project_slug) != lookup_key(&args.slug) {
+            let old_key = lookup_key(&project.project_slug);
+            if old_key != *new_key {
                 match call
                     .registry
                     .catalog
@@ -619,7 +523,7 @@ async fn plan(
                 {
                     Ok(existing)
                         if existing.folder != project.folder
-                            && lookup_key(&existing.project_slug) == lookup_key(&args.slug) =>
+                            && lookup_key(&existing.project_slug) == *new_key =>
                     {
                         return Err(DomainError::PathConflict {
                             target: PathTarget {
@@ -634,41 +538,19 @@ async fn plan(
                     Err(error) => return Err(error),
                 }
             }
+            // Only projects whose physical leaf still tracks their handle
+            // rename a file-system component when their logical address changes.
             let source_leaf = source.path.rsplit('/').next().unwrap_or("");
-            if lookup_key(source_leaf) != lookup_key(&args.slug)
-                && let Some(existing) = call
-                    .registry
-                    .engine
-                    .resolve_folder_path(scope.with_preflight_taint(), None, args.slug.clone())
-                    .await?
-                && existing.reference != source.reference
-                && corpus::same_folder_path(&existing.path, &args.slug)
-            {
-                return Err(DomainError::PathConflict {
-                    target: PathTarget {
-                        space_id: scope.scope().space_id.clone(),
-                        parent: None,
-                        component: args.slug.clone(),
-                    },
-                }
-                .into());
+            if !source.is_root && old_key != *new_key && lookup_key(source_leaf) == old_key {
+                PortableFilename::parse(&args.slug)?;
+                check_rename_sibling(call, &scope, &source, &args.slug).await?;
             }
-            let ancestor_revisions = capture_ancestor_revisions(
-                call,
-                &scope,
-                &source,
-                &source.reference.folder_id,
-                None,
-            )
-            .await?;
-            let operation = if project.project_slug == args.slug
-                && same_name(&source, &args.slug, display_name)
-            {
+            let operation = if old_key == *new_key && project.name == display_name {
                 FolderOperation::Unchanged
             } else {
                 FolderOperation::RenameProject
             };
-            FolderRoute::new(source, operation, ancestor_revisions)
+            FolderRoute::new(source, operation, None)
         }
     }
 }
@@ -694,80 +576,26 @@ async fn admit_trashed_replay_folder(
     if live.reference != reference {
         return Err(DomainError::ResourceNotFound.into());
     }
-    corpus::admit_folder_boundary(call, scope, &reference, &live.ancestors, None).await?;
+    corpus::admit_folder_boundary(call, scope, &reference, live.project.as_ref(), None).await?;
     let class = scope
         .auth()
         .folder_mutation_class(&scope.scope().space_id)?;
-    corpus::admit_folder_write(call, scope, &reference, &live.ancestors, class).await
+    corpus::admit_folder_write(call, scope, &reference, live.project.as_ref(), class).await
 }
 
-async fn authorize_settled_unchanged_replay(
-    call: &ToolCallContext<'_>,
-    fenced: &SpaceContext,
-    scope: &HistoryScope,
-    folder: &FolderRef,
+fn include_folder_metadata(
+    result: &mut Value,
+    name: ToolName,
+    card: &Value,
 ) -> Result<(), PortError> {
-    let class = fenced.auth().folder_mutation_class(&scope.space_id)?;
-    let lookup_account =
-        notarium_core::ports::AccountContext::new(fenced.auth().clone(), call.budget());
-    match call
-        .registry
-        .catalog
-        .folder(lookup_account.clone(), folder.clone())
-        .await
-    {
-        Ok(live) => {
-            if live.reference != *folder
-                || live.space.id != scope.space_id
-                || live.lifecycle == notarium_core::model::Lifecycle::Purged
-            {
-                return Err(DomainError::ResourceNotFound.into());
-            }
-            fenced.auth().can_view_folder(
-                &live.space,
-                &folder.folder_id,
-                &live.ancestor_folders,
-            )?;
-            let facts = notarium_core::auth::ResourceFacts {
-                space: live.space,
-                class,
-                project: None,
-                ancestor_folders: live.ancestor_folders,
-                folder_write_locked: live.write_locked,
-                note: None,
-            };
-            fenced.auth().authorize_direct_write(&facts, &facts)?;
-            return Ok(());
-        }
-        Err(PortError::Domain(DomainError::ResourceNotFound)) => {}
-        Err(error) => return Err(error),
+    result["path"] = card["path"].clone();
+    if name == ToolName::RenameProject {
+        let space = card["spaceSlug"]
+            .as_str()
+            .ok_or_else(|| invalid(ValidationReason::InvalidState))?;
+        result["handle"] = Value::String(session::disclosed_project_handle(space, card)?);
+        result["displayName"] = card["name"].clone();
     }
-    let trashed = call
-        .registry
-        .catalog
-        .trashed_folder_ancestry(lookup_account, folder.clone())
-        .await?;
-    if trashed.reference != *folder {
-        return Err(DomainError::ResourceNotFound.into());
-    }
-    let space = call
-        .registry
-        .catalog
-        .space(call.budget(), scope.space_id.clone())
-        .await?;
-    scope.check(&space.history)?;
-    fenced
-        .auth()
-        .can_view_folder(&space.space, &folder.folder_id, &trashed.ancestors)?;
-    let facts = notarium_core::auth::ResourceFacts {
-        space: space.space,
-        class,
-        project: trashed.project,
-        ancestor_folders: trashed.ancestors,
-        folder_write_locked: trashed.write_locked,
-        note: None,
-    };
-    fenced.auth().authorize_direct_write(&facts, &facts)?;
     Ok(())
 }
 
@@ -845,7 +673,7 @@ pub(super) async fn handle(
                 )
                 .await?,
         ),
-        (FolderOperation::RenameProject, ParsedFolderArgs::RenameProject(args)) => Some(
+        (FolderOperation::RenameProject, ParsedFolderArgs::RenameProject(args, _)) => Some(
             call.registry
                 .engine
                 .rename_project(
@@ -912,25 +740,10 @@ pub(super) async fn handle(
             };
             if let Some(proof) = proof
                 && proof.revision == exact_rev
-                && proof_ancestors_unchanged(&scope, &proof, &folder, &route.ancestor_revisions)
+                && proof_ancestors_unchanged(&proof, &folder, &route.ancestor_revisions)
             {
-                result["path"] = proof.card["path"].clone();
-                if name == ToolName::RenameProject {
-                    let space = proof.card["spaceSlug"].as_str().ok_or_else(|| {
-                        super::super::note_tools::post_commit_error(
-                            LABEL,
-                            invalid(ValidationReason::InvalidState),
-                        )
-                    })?;
-                    let slug = proof.card["projectSlug"].as_str().ok_or_else(|| {
-                        super::super::note_tools::post_commit_error(
-                            LABEL,
-                            invalid(ValidationReason::InvalidState),
-                        )
-                    })?;
-                    result["handle"] = Value::String(format!("{space}/{slug}"));
-                    result["displayName"] = proof.card["name"].clone();
-                }
+                include_folder_metadata(&mut result, name, &proof.card)
+                    .map_err(|error| super::super::note_tools::post_commit_error(LABEL, error))?;
             }
         }
         return Ok(result);
@@ -956,7 +769,11 @@ pub(super) async fn handle(
         let fenced = call.corpus_writer(scope.clone()).await?;
         call.registry
             .catalog
-            .authorize_folder_subtree_write(fenced, folder.clone(), route.revision.clone())
+            .authorize_folder_subtree_write(
+                fenced,
+                folder.clone(),
+                FolderWriteCheck::Live(route.revision.clone()),
+            )
             .await?;
         let current = snapshot_by_id(call, &scope, &folder).await?;
         if current.revision != route.revision {
@@ -1030,29 +847,13 @@ pub(super) async fn handle(
     if let Some(proof) = proof
         && proof.revision == current.revision
         && proof_ancestors_unchanged(
-            &scope,
             &proof,
             &current.reference.folder_id,
             &route.ancestor_revisions,
         )
     {
-        result["path"] = proof.card["path"].clone();
-        if name == ToolName::RenameProject {
-            let space = proof.card["spaceSlug"].as_str().ok_or_else(|| {
-                super::super::note_tools::post_commit_error(
-                    LABEL,
-                    invalid(ValidationReason::InvalidState),
-                )
-            })?;
-            let slug = proof.card["projectSlug"].as_str().ok_or_else(|| {
-                super::super::note_tools::post_commit_error(
-                    LABEL,
-                    invalid(ValidationReason::InvalidState),
-                )
-            })?;
-            result["handle"] = Value::String(format!("{space}/{slug}"));
-            result["displayName"] = proof.card["name"].clone();
-        }
+        include_folder_metadata(&mut result, name, &proof.card)
+            .map_err(|error| super::super::note_tools::post_commit_error(LABEL, error))?;
     }
     Ok(result)
 }
@@ -1067,82 +868,57 @@ async fn replay_folder_unchanged(
     in_app: bool,
 ) -> Result<Value, PortError> {
     const LABEL: &str = "notarium.mcp.folder-unchanged-replay.v1";
-    let route_scope = scope.scope();
     let fenced = call.corpus_writer(scope.clone()).await?;
-    let snapshot = match snapshot_by_id(call, scope, folder).await {
-        Ok(current) => Some(current),
-        Err(PortError::Domain(DomainError::ResourceNotFound)) => None,
-        Err(error) if in_app && corpus::hidden(&error) => {
-            // Verify live write authority even when provider disclosure is hidden.
-            let folder_ref = FolderRef {
-                space_id: route_scope.space_id.clone(),
-                folder_id: folder.clone(),
-            };
-            authorize_settled_unchanged_replay(call, &fenced, route_scope, &folder_ref).await?;
-            tracing::debug!(code = error.code(), "folder unchanged replay unavailable");
-            return Ok(json!({"outcome": "unchanged"}));
-        }
-        Err(error) => return Err(error),
-    };
     let mut result = json!({
         "outcome": "unchanged",
         "folderId": folder,
         "versionToken": route_revision,
     });
-    if let Some(current) = snapshot {
-        call.registry
-            .catalog
-            .authorize_folder_subtree_write(fenced, folder.clone(), current.revision.clone())
-            .await?;
-        let proof = match corpus::folder_metadata_proof(call, scope, &current).await {
-            Ok(proof) => Some(proof),
-            Err(error) if in_app && corpus::hidden(&error) => {
-                tracing::debug!(code = error.code(), "folder unchanged replay unavailable");
-                return Ok(json!({"outcome": "unchanged"}));
-            }
-            Err(PortError::Domain(DomainError::ResourceNotFound)) if !in_app => None,
-            Err(error) => {
-                return Err(super::super::note_tools::post_commit_error(LABEL, error));
-            }
-        };
-        if let Some(proof) = proof
-            && &proof.revision == route_revision
-            && proof_ancestors_unchanged(scope, &proof, folder, ancestor_revisions)
+    let current = match snapshot_by_id(call, scope, folder).await {
+        Ok(current) => current,
+        Err(error)
+            if matches!(error, PortError::Domain(DomainError::ResourceNotFound))
+                || (in_app && corpus::hidden(&error)) =>
         {
-            result["path"] = proof.card["path"].clone();
-            if name == ToolName::RenameProject {
-                let space = proof.card["spaceSlug"].as_str().ok_or_else(|| {
-                    super::super::note_tools::post_commit_error(
-                        LABEL,
-                        invalid(ValidationReason::InvalidState),
-                    )
-                })?;
-                let slug = proof.card["projectSlug"].as_str().ok_or_else(|| {
-                    super::super::note_tools::post_commit_error(
-                        LABEL,
-                        invalid(ValidationReason::InvalidState),
-                    )
-                })?;
-                result["handle"] = Value::String(format!("{space}/{slug}"));
-                result["displayName"] = proof.card["name"].clone();
-            }
+            // A settled no-op survives trash, but it never bypasses the
+            // current project's subtree checks or exposes a stale path.
+            call.registry
+                .catalog
+                .authorize_folder_subtree_write(fenced, folder.clone(), FolderWriteCheck::Replay)
+                .await?;
+            return if in_app {
+                Ok(json!({"outcome":"unchanged"}))
+            } else {
+                Ok(result)
+            };
         }
-    } else {
-        let folder_ref = FolderRef {
-            space_id: route_scope.space_id.clone(),
-            folder_id: folder.clone(),
-        };
-        authorize_settled_unchanged_replay(call, &fenced, route_scope, &folder_ref).await?;
-        if in_app {
-            if let Err(error) = admit_trashed_replay_folder(call, scope, folder).await {
-                if corpus::hidden(&error) {
-                    tracing::debug!(code = error.code(), "folder unchanged replay unavailable");
-                    return Ok(json!({"outcome": "unchanged"}));
-                }
-                return Err(error);
-            }
+        Err(error) => return Err(error),
+    };
+    call.registry
+        .catalog
+        .authorize_folder_subtree_write(
+            fenced,
+            folder.clone(),
+            FolderWriteCheck::Live(current.revision.clone()),
+        )
+        .await?;
+    let proof = match corpus::folder_metadata_proof(call, scope, &current).await {
+        Ok(proof) => Some(proof),
+        Err(error) if in_app && corpus::hidden(&error) => {
+            tracing::debug!(code = error.code(), "folder unchanged replay unavailable");
             return Ok(json!({"outcome": "unchanged"}));
         }
+        Err(PortError::Domain(DomainError::ResourceNotFound)) if !in_app => None,
+        Err(error) => {
+            return Err(super::super::note_tools::post_commit_error(LABEL, error));
+        }
+    };
+    if let Some(proof) = proof
+        && &proof.revision == route_revision
+        && proof_ancestors_unchanged(&proof, folder, ancestor_revisions)
+    {
+        include_folder_metadata(&mut result, name, &proof.card)
+            .map_err(|error| super::super::note_tools::post_commit_error(LABEL, error))?;
     }
     Ok(result)
 }

@@ -19,7 +19,9 @@ WHERE source.restored_from_rev_id IS NULL AND source.agent_run_id IS NULL
   AND run.entity_key=parent.agent_run_id AND run.visibility_seq=source.visibility_seq
 LIMIT 1";
 
-pub(crate) fn fixed_note_id(target: &MemoryTarget, category: &str) -> Result<NoteId, PortError> {
+/// Domain-separated identity shared by the slot writer and archive verification.
+/// The ID alone never proves that an existing note is a memory slot.
+pub fn fixed_note_id(target: &MemoryTarget, category: &str) -> Result<NoteId, PortError> {
     notarium_core::model::validate_memory_category(category)?;
     let bytes = match target {
         MemoryTarget::User { owner } => {
@@ -35,6 +37,22 @@ pub(crate) fn fixed_note_id(target: &MemoryTarget, category: &str) -> Result<Not
             .expect("digest prefix"),
     ))
 }
+
+pub(crate) fn slot_binding(target: &ResolvedMemoryTarget) -> MemorySlotBinding {
+    MemorySlotBinding {
+        target: target.target.clone(),
+        category: target.category.clone(),
+    }
+}
+
+pub(crate) fn initial_slug(target: &ResolvedMemoryTarget, root: &FolderId) -> String {
+    if matches!(&target.target, MemoryTarget::Project { folder } if &folder.folder_id == root) {
+        format!("project-memory-{}", target.category)
+    } else {
+        format!("memory-{}", target.category)
+    }
+}
+
 pub(super) async fn personal_space(
     tx: &mut BackendConn<'_>,
     auth: &EngineAuthContext,
@@ -98,27 +116,42 @@ pub(crate) async fn authorized_slot(
         return Err(DomainError::validation(ValidationReason::ScopeMismatch).into());
     }
     auth.authorize_space_write(&rec.space)?;
-    let parent = match &target.target {
+    let binding = slot_binding(target);
+    let (parent, facts) = match &target.target {
         MemoryTarget::User { owner }
             if owner == auth.principal()
                 && owner == &rec.owner
+                && auth.can_access_space_wide(&rec.space.id)
                 && rec.space.kind == SpaceKind::Personal =>
         {
-            rec.root_folder_id.clone()
+            let (facts, _) = build_resource_facts_tx(
+                tx,
+                &rec.space,
+                &rec.root_folder_id,
+                DocClass::AgentMemory,
+                Some(&binding),
+                None,
+                true,
+            )
+            .await?;
+            (rec.root_folder_id.clone(), facts)
         }
-        MemoryTarget::Project { folder } if folder.space_id == rec.scope.space_id => {
-            let (_, row) = folder_metadata(tx, auth, rec, folder.clone()).await?;
+        MemoryTarget::Project { folder }
+            if folder.space_id == rec.scope.space_id && rec.space.kind != SpaceKind::Instance =>
+        {
+            let (row, ancestry) =
+                live_folder(tx, auth, rec, folder, &mut Default::default()).await?;
             if !row.is_project {
                 return Err(DomainError::ResourceNotFound.into());
             }
-            folder.folder_id.clone()
+            let (facts, _) =
+                ancestry.for_resource(&rec.space, DocClass::AgentMemory, Some(&binding), None);
+            (folder.folder_id.clone(), facts)
         }
         _ => return Err(DomainError::ResourceNotFound.into()),
     };
-    let (facts, _) =
-        build_resource_facts_tx(tx, &rec.space, &parent, DocClass::AgentMemory, None, true).await?;
     if auth.in_app_provider().is_some() {
-        auth.can_view_folder(&rec.space, &parent, &facts.ancestor_folders)?;
+        auth.can_view_folder(&rec.space, facts.project.as_ref())?;
     } else {
         auth.can_view_resource(&facts)?;
     }
@@ -130,7 +163,10 @@ pub(crate) async fn authorized_slot(
     let head =
         crate::domain::common::load_note_head_row_opt_tx(tx, &rec.scope.space_id, note).await?;
     if let Some(head) = &head {
-        if head.parent_folder_id != parent || head.doc_class != DocClass::AgentMemory {
+        if head.parent_folder_id != parent
+            || head.doc_class != DocClass::AgentMemory
+            || head.memory_slot.as_ref() != Some(&binding)
+        {
             return Err(DomainError::ResourceNotFound.into());
         }
         if head.lifecycle != Lifecycle::Active {
@@ -154,6 +190,18 @@ pub(super) async fn inspect(
     category: String,
     for_append: bool,
 ) -> Result<MemoryTargetSnapshot, PortError> {
+    Ok(inspect_slot(store, ctx, target, category, for_append)
+        .await?
+        .0)
+}
+
+async fn inspect_slot(
+    store: &CanonicalStore,
+    ctx: &AccountContext,
+    target: MemoryTarget,
+    category: String,
+    for_append: bool,
+) -> Result<(MemoryTargetSnapshot, FolderId), PortError> {
     let note_id = fixed_note_id(&target, &category)?;
     let auth = ctx.auth().clone();
     store
@@ -180,14 +228,17 @@ pub(super) async fn inspect(
                 {
                     return Err(DomainError::ResourceNotFound.into());
                 }
-                Ok(MemoryTargetSnapshot {
-                    resolved,
-                    scope: rec.scope,
-                    parent,
-                    revision: head
-                        .filter(|head| head.lifecycle == Lifecycle::Active)
-                        .map(|head| head.head_rev_id),
-                })
+                Ok((
+                    MemoryTargetSnapshot {
+                        resolved,
+                        scope: rec.scope,
+                        parent,
+                        revision: head
+                            .filter(|head| head.lifecycle == Lifecycle::Active)
+                            .map(|head| head.head_rev_id),
+                    },
+                    rec.root_folder_id,
+                ))
             })
         })
         .await
@@ -199,12 +250,15 @@ pub(super) async fn resolve(
     target: MemoryTarget,
     category: String,
 ) -> Result<ResolvedMemoryTarget, PortError> {
-    let MemoryTargetSnapshot {
-        resolved,
-        scope,
-        parent,
-        revision,
-    } = inspect(store, &ctx, target, category, false).await?;
+    let (
+        MemoryTargetSnapshot {
+            resolved,
+            scope,
+            parent,
+            revision,
+        },
+        root,
+    ) = inspect_slot(store, &ctx, target, category, false).await?;
     if revision.is_none() {
         let reference = &resolved.note;
         let category = &resolved.category;
@@ -226,25 +280,38 @@ pub(super) async fn resolve(
             input: CreateNote {
                 folder_page: false,
                 note: reference.note_id.clone(),
-                parent: Some(parent.clone()),
-                slug: format!("memory-{category}"),
+                parent: Some(parent),
+                slug: initial_slug(&resolved, &root),
                 class: DocClass::AgentMemory,
                 carrier: initial_carrier(category),
             },
         };
-        if let Err(e) = store.create_note(scoped, request).await
-            && !matches!(e, PortError::Domain(DomainError::PathConflict { .. }))
+        // The serialized writer rechecks this exact address. An ordinary note
+        // with a colliding ID or slug must never become a slot by observation.
+        match crate::domain::notes::create_note_with_slot(
+            store,
+            scoped,
+            request,
+            Some(resolved.clone()),
+        )
+        .await
         {
-            return Err(e);
+            Ok(_) => {}
+            Err(PortError::Domain(DomainError::RevisionConflict { .. })) => {
+                let current = inspect(
+                    store,
+                    &ctx,
+                    resolved.target.clone(),
+                    resolved.category.clone(),
+                    false,
+                )
+                .await?;
+                if current.revision.is_none() || current.resolved.note != resolved.note {
+                    return Err(DomainError::ResourceNotFound.into());
+                }
+            }
+            Err(error) => return Err(error),
         }
     }
-    let current = ControlCatalogPort::note(store, ctx.clone(), resolved.note.clone()).await?;
-    if current.facts.class != DocClass::AgentMemory
-        || current.facts.ancestor_folders.first() != Some(&parent)
-    {
-        return Err(DomainError::ResourceNotFound.into());
-    }
-    ctx.auth()
-        .authorize_direct_write(&current.facts, &current.facts)?;
     Ok(resolved)
 }

@@ -81,7 +81,8 @@ pub(super) async fn apply(
                 if change.lifecycle == Lifecycle::Active {
                     active_folders.push(folder);
                 }
-                if matches!(change.kind, ChangeKind::Restore | ChangeKind::Move)
+                if (change.project_boundary_changed
+                    || matches!(change.kind, ChangeKind::Restore | ChangeKind::Move))
                     && disk.manifest.active_model.as_ref().is_some_and(|target| {
                         matches!(
                             target.backend,
@@ -554,7 +555,10 @@ pub(super) async fn run_embed_batch(
                     break;
                 }
             }
-            folded = Some((content.into_recorded_ancestor_folders(), chunks));
+            folded = Some((
+                content.into_recorded_ancestor_folders(&services.authority)?,
+                chunks,
+            ));
         }
         let (ancestor_folders, chunks) = folded.unwrap_or_default();
         let chunks = chunks.unwrap_or_else(|| EmbeddedChunks::Inline(Vec::new()));

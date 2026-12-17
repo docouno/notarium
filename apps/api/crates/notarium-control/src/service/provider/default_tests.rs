@@ -481,11 +481,7 @@ async fn project_activation(pg: bool) {
             .unwrap()
             .insert(
                 (p.space_id.clone(), p.folder_id.clone()),
-                ProjectInfo {
-                    folder: p.clone(),
-                    name: "Catalog project".into(),
-                    project_slug: "catalog-project".into(),
-                },
+                project_info(p.clone(), "Catalog project", "catalog-project"),
             );
     }
     let offer = |id, r: &ProviderResourceInfo, credential, target| RequestProviderAttachment {

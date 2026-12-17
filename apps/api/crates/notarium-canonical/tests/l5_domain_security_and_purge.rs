@@ -18,6 +18,8 @@ mod memory_writes;
 mod observations;
 #[path = "l5_domain_security_and_purge/preconditions.rs"]
 mod preconditions;
+#[path = "l5_domain_security_and_purge/projects.rs"]
+mod projects;
 #[path = "l5_domain_security_and_purge/staging.rs"]
 mod staging;
 mod support;
@@ -355,7 +357,7 @@ async fn check_folder_and_note_history(
     let scope = ctx.scope();
     let owner = ctx.auth().principal();
 
-    // 1. Folder & project invariants: root-child project check, depth <= 256, cycle check, O(1) subtree move.
+    // 1. Folder and project invariants: nesting, depth <= 256, cycles, and single-row moves.
     let proj_a = sample_folder_id(10);
     store
         .create_folder(CreateFolderSpec {
@@ -373,8 +375,8 @@ async fn check_folder_and_note_history(
         .await
         .expect("create root-child project");
 
-    // Non-root project creation must fail closed.
-    let bad_nested_proj = store
+    // Nested projects have their own logical address.
+    store
         .create_folder(CreateFolderSpec {
             scope: scope.clone(),
             active_epoch: epoch,
@@ -387,8 +389,8 @@ async fn check_folder_and_note_history(
             actor: owner.clone(),
             timestamp: None,
         })
-        .await;
-    assert_validation_err(&bad_nested_proj, ValidationReason::InvalidState);
+        .await
+        .expect("create nested project");
 
     let docs_folder = sample_folder_id(12);
     store
@@ -440,7 +442,7 @@ async fn check_folder_and_note_history(
         .await;
     assert_validation_err(&cycle_res, ValidationReason::InvalidState);
 
-    // Moving a project folder under a non-root parent must also fail.
+    // Move the branch with its nested project into a project and back.
     let archive_root = sample_folder_id(14);
     store
         .create_folder(CreateFolderSpec {
@@ -450,15 +452,15 @@ async fn check_folder_and_note_history(
             parent: None,
             slug: "archive".to_owned(),
             display_name: "Archive".to_owned(),
-            is_project: false,
-            project_slug: None,
+            is_project: true,
+            project_slug: Some("archive".into()),
             actor: owner.clone(),
             timestamp: None,
         })
         .await
         .expect("create archive root child");
 
-    let move_proj_nested = store
+    store
         .move_folder(
             ctx.clone(),
             next_mutation(
@@ -470,8 +472,22 @@ async fn check_folder_and_note_history(
                 },
             ),
         )
-        .await;
-    assert_validation_err(&move_proj_nested, ValidationReason::InvalidState);
+        .await
+        .expect("move project into another project");
+    store
+        .move_folder(
+            ctx.clone(),
+            next_mutation(
+                scope,
+                owner,
+                MoveFolder {
+                    folder: proj_a.clone(),
+                    new_parent: None,
+                },
+            ),
+        )
+        .await
+        .expect("return project to Space root");
 
     // Depth <= 256 check on create_folder and subtree move_folder:
     // Build a 255-deep chain under `archive_root` (total depth 256 below root), verify 257th fails!
@@ -498,6 +514,7 @@ async fn check_folder_and_note_history(
             .expect("create folder up to depth 256");
         tip = fid;
     }
+    projects::mark_at_depth_limit(store, ctx, &tip).await;
     let over_depth_create = store
         .create_folder(CreateFolderSpec {
             scope: scope.clone(),
@@ -708,7 +725,7 @@ async fn check_folder_and_note_history(
         .unwrap();
     assert_eq!(
         historical[0].as_ref().unwrap().path,
-        "alpha-prime/docs/specs/arch-overview.md"
+        "alpha-proj/docs/specs/arch-overview.md"
     );
     let portable = store
         .get_note(
@@ -787,8 +804,29 @@ async fn check_folder_and_note_history(
             ClassEgressFence::search_metadata(portable_card.clone(), pinned.auth()),
             Err(DomainError::ResourceNotFound)
         ));
-        for doc in [&portable, &seeded] {
+        // A structural move changes the current head's project in place.
+        // An event snapshot still requires both historical and live access.
+        for (doc, current_head) in [(&portable, true), (&seeded, false)] {
             assert_eq!(doc.explicit_read(ctx.auth()).unwrap(), c1_carrier);
+            let project = FolderRef {
+                space_id: scope.space_id.clone(),
+                folder_id: root.clone(),
+            };
+            assert_eq!(live_origin.in_project(&project), root == &archive_root);
+            if current_head && root == &archive_root {
+                assert_eq!(doc.explicit_read(pinned.auth()).unwrap(), c1_carrier);
+                doc.listing(pinned.auth()).unwrap();
+                ClassEgressFence::search_metadata(doc.metadata(), pinned.auth()).unwrap();
+                ClassEgressFence::projection(doc.clone(), pinned.auth()).unwrap();
+                ClassEgressFence::search(doc.clone(), pinned.auth()).unwrap();
+                let message = ProviderMessage::Document(
+                    ClassEgressFence::provider(doc.clone(), pinned.auth(), &policy).unwrap(),
+                );
+                assert!(message.in_project(&project));
+                ClassEgressFence::revalidate(&message, pinned.auth(), &policy, &live_origin)
+                    .unwrap();
+                continue;
+            }
             assert!(matches!(
                 doc.explicit_read(pinned.auth()),
                 Err(DomainError::ResourceNotFound)
@@ -816,12 +854,7 @@ async fn check_folder_and_note_history(
             let message = ProviderMessage::Document(
                 ClassEgressFence::provider(doc.clone(), ctx.auth(), &policy).unwrap(),
             );
-            let project = FolderRef {
-                space_id: scope.space_id.clone(),
-                folder_id: root.clone(),
-            };
             assert!(!message.in_project(&project));
-            assert_eq!(live_origin.in_project(&project), root == &archive_root);
             ClassEgressFence::revalidate(&message, ctx.auth(), &policy, &live_origin).unwrap();
             assert!(matches!(
                 ClassEgressFence::revalidate(&message, pinned.auth(), &policy, &live_origin),
@@ -1979,7 +2012,7 @@ async fn check_ability_notes_and_instance_space(
         .create_space(CreateSpaceSpec {
             space_id: instance_space_id.clone(),
             incarnation: instance_scope.incarnation,
-            root_folder_id: instance_root,
+            root_folder_id: instance_root.clone(),
             slug: "instance".into(),
             kind: SpaceKind::Instance,
             owner: owner.clone(),
@@ -2012,6 +2045,7 @@ async fn check_ability_notes_and_instance_space(
         make_budget(),
     )
     .expect("instance admin ctx");
+    projects::reject_instance(store, &inst_admin, &instance_root).await;
     let bad_user_doc = store
         .create_note(
             inst_admin.clone(),

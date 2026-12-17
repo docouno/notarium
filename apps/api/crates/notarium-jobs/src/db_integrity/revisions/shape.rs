@@ -306,7 +306,7 @@ mod tests {
             "version": 1, "payload": { "kind": "note", "data": {
                 "note_id": "legacyNote01", "parent_folder_id": "legacyRoot01", "is_root_child": true,
                 "slug": "history", "slug_fold": "history", "title": "",
-                "doc_class": "user-doc", "lifecycle": "Purged", "visibility_mask": 0,
+                "doc_class": "user-doc", "memory_slot": null, "lifecycle": "Purged", "visibility_mask": 0,
                 "byte_size": 0, "content_digest": null, "schema_revision": null,
                 "raw_fields": null, "evaluated_fields": {}, "diagnostics": []
             }}

@@ -154,6 +154,7 @@ async fn wide_subtree_probes_children_by_parent_before_analyze() {
             &scope,
             sqlite_cut,
             std::slice::from_ref(&sqlite_wide_parent),
+            None,
         )
         .await
         .expect(
@@ -1124,6 +1125,7 @@ async fn wide_subtree_probes_children_by_parent_before_analyze() {
             &scope,
             pg_cut,
             std::slice::from_ref(&pg_wide_parent),
+            None,
         )
         .await
         .expect("PostgreSQL 16 paged read_projection_folder_children_at_cut (HEADS_PG) must succeed for > 200 children");

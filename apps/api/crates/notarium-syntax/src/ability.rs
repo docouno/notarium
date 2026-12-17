@@ -1,4 +1,5 @@
-//! Frontmatter parsing and rendering for `.abilities/*.md` ability notes.
+//! Project handles, reserved folder names and Markdown ability notes.
+use crate::unicode::{lookup_key, validate_segment_characters, validate_segment_length};
 use notarium_core::{
     DomainError, DomainResult,
     classes::AbilityKind,
@@ -10,9 +11,80 @@ use notarium_core::{
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const ABILITIES_FOLDER_SLUG: &str = ".abilities";
+pub const PROJECT_ABILITIES_FOLDER_SLUG: &str = ".project-abilities";
 pub const MAX_ABILITY_NAME_BYTES: usize = 128;
 const MAX_ABILITY_NAME_PREFOLD_BYTES: usize = MAX_ABILITY_NAME_BYTES * 4;
 pub const MAX_ABILITY_DESCRIPTION_BYTES: usize = 512;
+
+/// A Space and its root project have distinct ability directories.
+pub const fn project_abilities_folder_slug(is_root: bool) -> &'static str {
+    if is_root {
+        PROJECT_ABILITIES_FOLDER_SLUG
+    } else {
+        ABILITIES_FOLDER_SLUG
+    }
+}
+
+/// Folded name only. The parent determines which service owns the folder.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[repr(u8)]
+pub enum FolderName {
+    #[default]
+    Ordinary,
+    Abilities,
+    ProjectAbilities,
+    Notarium,
+}
+
+impl FolderName {
+    pub fn classify(slug_fold: &str) -> Self {
+        match slug_fold {
+            ABILITIES_FOLDER_SLUG => Self::Abilities,
+            PROJECT_ABILITIES_FOLDER_SLUG => Self::ProjectAbilities,
+            ".notarium" => Self::Notarium,
+            _ => Self::Ordinary,
+        }
+    }
+}
+
+/// Reserved names cannot be used for a project or a project handle.
+pub fn is_reserved_folder(slug_fold: &str) -> bool {
+    FolderName::classify(slug_fold) != FolderName::Ordinary
+}
+
+/// Classify one folder in a Space-relative path for import and publication.
+pub fn is_reserved_path_component(slug_fold: &str, root_child: bool) -> bool {
+    match FolderName::classify(slug_fold) {
+        FolderName::Abilities => true,
+        FolderName::ProjectAbilities | FolderName::Notarium => root_child,
+        FolderName::Ordinary => false,
+    }
+}
+
+/// Validate a logical project segment and return its Space-wide lookup key.
+/// Device names such as `con` are valid in this namespace.
+pub fn project_slug_key(raw: &str) -> DomainResult<String> {
+    validate_segment_length(raw)?;
+    validate_segment_characters(raw)?;
+    let key = lookup_key(raw);
+    // A rename records this key as an independently validated alias.
+    validate_segment_length(&key)?;
+    if is_reserved_folder(&key) {
+        return Err(DomainError::validation(
+            ValidationReason::InvalidPathComponent,
+        ));
+    }
+    Ok(key)
+}
+
+pub fn validate_root_project_display_name(raw: &str) -> DomainResult<()> {
+    if raw.len() > 256 || raw.trim().is_empty() || raw.chars().any(char::is_control) {
+        return Err(DomainError::validation(
+            ValidationReason::InvalidPathComponent,
+        ));
+    }
+    Ok(())
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ParsedAbilityFrontmatter {
@@ -32,7 +104,7 @@ pub fn normalize_ability_name(raw: &str) -> DomainResult<String> {
     {
         return Err(DomainError::validation(ValidationReason::InvalidState));
     }
-    let lowered = crate::unicode::lookup_key(trimmed);
+    let lowered = lookup_key(trimmed);
     if lowered.len() > MAX_ABILITY_NAME_BYTES || lowered == "." || lowered == ".." {
         return Err(DomainError::validation(ValidationReason::InvalidState));
     }
@@ -215,6 +287,62 @@ mod tests {
     use super::*;
     use crate::frontmatter::analyze;
     use notarium_core::model::NoteRef;
+
+    #[test]
+    fn project_handles_and_physical_filenames_have_distinct_reservations() {
+        use crate::unicode::PortableFilename;
+
+        for handle in ["con", "CON.md", "LPT1", "aux.data"] {
+            project_slug_key(handle).unwrap();
+            assert!(PortableFilename::parse(handle).is_err());
+        }
+        for invalid in [
+            "", ".", "..", "a/", "a\\b", "s:name", "end.", "end ", "a|b", "a<b", "a>b", "a?b",
+            "a*b", "a\"b", "a\0b", "a\u{85}b",
+        ] {
+            assert!(project_slug_key(invalid).is_err(), "{invalid:?}");
+            assert!(PortableFilename::parse(invalid).is_err(), "{invalid:?}");
+        }
+        assert_eq!(project_slug_key("Straße").unwrap(), "strasse");
+        project_slug_key(&"a".repeat(255)).unwrap();
+        assert!(project_slug_key(&"a".repeat(256)).is_err());
+        // Case folding expands each character from two bytes to three.
+        project_slug_key(&"\u{0130}".repeat(85)).unwrap();
+        assert!(project_slug_key(&"\u{0130}".repeat(86)).is_err());
+        validate_root_project_display_name(&"🗂".repeat(64)).unwrap();
+        assert!(validate_root_project_display_name(&"🗂".repeat(65)).is_err());
+        for invalid in ["", "  ", "\n", "a\tb"] {
+            assert!(validate_root_project_display_name(invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn service_paths_use_folded_names_and_distinguish_the_space_root() {
+        assert_eq!(project_abilities_folder_slug(true), ".project-abilities");
+        assert_eq!(project_abilities_folder_slug(false), ".abilities");
+        for (raw, expected, reserved_at_root, reserved_in_subfolder) in [
+            (".ABILITIEſ", FolderName::Abilities, true, true),
+            (
+                ".Project-Abilities",
+                FolderName::ProjectAbilities,
+                true,
+                false,
+            ),
+            (".NOTARIUM", FolderName::Notarium, true, false),
+            ("Team", FolderName::Ordinary, false, false),
+            (".abilities-backup", FolderName::Ordinary, false, false),
+        ] {
+            let key = lookup_key(raw);
+            assert_eq!(FolderName::classify(&key), expected);
+            assert_eq!(is_reserved_path_component(&key, true), reserved_at_root);
+            assert_eq!(
+                is_reserved_path_component(&key, false),
+                reserved_in_subfolder
+            );
+            assert_eq!(is_reserved_folder(&key), reserved_at_root);
+            assert_eq!(project_slug_key(raw).is_err(), reserved_at_root);
+        }
+    }
 
     #[test]
     fn roundtrips_role_with_system_and_note_skills() {

@@ -1,0 +1,323 @@
+//! Both engines must reject edited project facts before installing a paired archive.
+use super::{
+    ability_history::mutation,
+    revision_integrity::{
+        assert_uninstalled, change_postgres_revisions, change_table, column_index, reject_archive,
+    },
+    *,
+};
+use notarium_canonical::{
+    backup::PostgresSpoolValue::{self, Bytes, Int, Text},
+    codec::{RevisionMetadataEnvelope, RevisionMetadataPayload},
+};
+
+pub(super) struct Project {
+    archived: FolderRevision,
+    memory: NoteRevision,
+}
+
+impl Project {
+    pub(super) async fn check(&self, store: &CanonicalStore, ctx: &SpaceContext) {
+        let project = store
+            .project_by_slug(ctx.clone(), "con".into())
+            .await
+            .unwrap();
+        assert!(project.is_root && project.archived);
+        assert_eq!(project.folder, self.archived.folder);
+        assert_eq!(project.revision, self.archived.revision);
+        assert_eq!(project.project_slug, "home");
+        assert_eq!(project.name, "My library");
+        let slot = project_slot(store, ctx, &self.archived).await;
+        assert_eq!(slot.resolved.note.note_id, self.memory.note);
+        assert_eq!(slot.revision.as_ref(), Some(&self.memory.revision));
+    }
+}
+
+async fn project_slot(
+    store: &CanonicalStore,
+    ctx: &SpaceContext,
+    project: &FolderRevision,
+) -> MemoryTargetSnapshot {
+    store
+        .inspect_memory_target(
+            AccountContext::new(ctx.auth().clone(), budget()),
+            MemoryTarget::Project {
+                folder: project.folder.clone(),
+            },
+            "decisions".into(),
+        )
+        .await
+        .unwrap()
+}
+
+pub(super) async fn exercise(
+    store: &CanonicalStore,
+    control: &ControlBackup,
+    ctx: &SpaceContext,
+    scratch: &Path,
+    target: &RestoreTarget,
+) -> Project {
+    let root = store
+        .resolve_folder_path(ctx.clone(), None, String::new())
+        .await
+        .unwrap()
+        .unwrap();
+    let folder = root.reference.folder_id;
+    let mut mark = mutation(
+        ctx,
+        MarkProject {
+            folder: folder.clone(),
+            project_slug: "con".into(),
+            display_name: None,
+        },
+    );
+    mark.preconditions.revision = Some(root.revision);
+    let marked = store.mark_project(ctx.clone(), mark).await.unwrap().value;
+    let mut rename = mutation(
+        ctx,
+        RenameProject {
+            folder: folder.clone(),
+            name: "home".into(),
+            display_name: Some("My library".into()),
+        },
+    );
+    rename.preconditions.revision = Some(marked.revision.clone());
+    let renamed = store
+        .rename_project(ctx.clone(), rename)
+        .await
+        .unwrap()
+        .value;
+    let mut archive = mutation(
+        ctx,
+        SetProjectArchived {
+            folder,
+            archived: true,
+        },
+    );
+    archive.preconditions.revision = Some(renamed.revision);
+    let archived = store
+        .set_project_archived(ctx.clone(), archive)
+        .await
+        .unwrap()
+        .value;
+    // The existing User slot has the same category and physical parent.
+    let request = mutation(
+        ctx,
+        AppendMemory {
+            target: project_slot(store, ctx, &archived).await.resolved,
+            text: "Keep both slots".into(),
+            summary: None,
+            mode: MemoryWriteMode::RequireAbsent,
+        },
+    );
+    let memory = store
+        .append_memory(ctx.clone(), request)
+        .await
+        .unwrap()
+        .value
+        .revision;
+    let project = Project { archived, memory };
+    project.check(store, ctx).await;
+
+    let path = scratch.join("project-history.zip");
+    Box::pin(capture_verified_archive(store, control, &path, target)).await;
+    let directory = store
+        .resolve_folder_path(ctx.clone(), None, ".abilities".into())
+        .await
+        .unwrap()
+        .unwrap();
+    reject_head_and_alias_changes(&path, scratch, target, &directory.reference.folder_id).await;
+    reject_root_revisions(
+        &path,
+        scratch,
+        target,
+        &marked.revision,
+        &project.archived.revision,
+    )
+    .await;
+    reject_purged_binding(&path, scratch, target, ctx.auth().principal()).await;
+    assert_uninstalled(target).await;
+    project
+}
+
+async fn reject_head_and_alias_changes(
+    path: &Path,
+    scratch: &Path,
+    target: &RestoreTarget,
+    directory: &FolderId,
+) {
+    let foreign = PrincipalId::from_bytes([0xa3; 16]).to_string();
+    let root = |column, value| ("folder_heads", "slug", "root", column, value);
+    let alias = |column, value| {
+        (
+            "project_aliases",
+            "old_project_slug_fold",
+            "con",
+            column,
+            value,
+        )
+    };
+    let slot = |kind, column, value| ("note_heads", "memory_slot_kind", kind, column, Text(value));
+    // All replacements preserve the physical CHECK and FK constraints.
+    for (table, selector, id, column, replacement) in [
+        root("project_archived", Int(0)),
+        root("root_project_display_name", Text("Other".into())),
+        alias("target_folder_id", Text(directory.to_string())),
+        alias("old_project_slug_fold", Text(".abilities".into())),
+        alias("old_project_slug_fold", Text("MixedCase".into())),
+        alias("created_seq", Int(i64::MAX)),
+        slot("user", "memory_slot_owner", foreign),
+        slot("user", "parent_folder_id", directory.to_string()),
+        slot("project", "parent_folder_id", directory.to_string()),
+        slot("project", "memory_slot_category", "other".into()),
+    ] {
+        let edited = match target {
+            RestoreTarget::Local { .. } => {
+                change_sqlite_archive(path, scratch, "canonical", |db| {
+                    let value: &dyn rusqlite::ToSql = match &replacement {
+                        Text(text) => text,
+                        Int(i) => i,
+                        _ => unreachable!(),
+                    };
+                    let sql = format!("UPDATE {table} SET {column}=?1 WHERE {selector}=?2");
+                    assert_eq!(db.execute(&sql, rusqlite::params![value, id]).unwrap(), 1);
+                })
+            }
+            RestoreTarget::Cloud(_) => repackage_database(path, "canonical", |spool| {
+                change_table(spool, table, |rows| {
+                    let key = column_index(table, selector);
+                    let row = rows
+                        .iter_mut()
+                        .find(|r| matches!(&r[key], Text(text) if text == id))
+                        .unwrap();
+                    let field = column_index(table, column);
+                    assert_ne!(row[field], replacement);
+                    row[field] = replacement;
+                });
+            }),
+        };
+        reject_archive(target, edited, (table, id, column)).await;
+    }
+}
+
+async fn reject_root_revisions(
+    path: &Path,
+    scratch: &Path,
+    target: &RestoreTarget,
+    marked: &RevisionId,
+    archived: &RevisionId,
+) {
+    let col = |c| column_index("revisions", c);
+    let initial_root = |row: &[PostgresSpoolValue]| {
+        matches!(&row[col("entity_type")], Text(kind) if kind == "folder")
+            && row[col("space_seq")] == Int(0)
+    };
+    // A later project revision cannot legitimize an initially marked root.
+    // Also check a malformed historical display name and a one-sided status change.
+    for rev in [None, Some(marked), Some(archived)] {
+        let corrupt = |bytes: &[u8]| {
+            let mut envelope = RevisionMetadataEnvelope::decode(bytes).unwrap();
+            let RevisionMetadataPayload::Folder(f) = &mut envelope.payload else {
+                unreachable!()
+            };
+            assert!(f.is_root);
+            match rev {
+                None => {
+                    assert!(!f.is_project);
+                    f.is_project = true;
+                    f.project_slug = Some("initial".into());
+                }
+                Some(id) if id == marked => f.root_project_display_name = Some(" ".into()),
+                Some(_) => {
+                    assert!(f.project_archived);
+                    f.project_archived = false;
+                }
+            }
+            envelope.encode().unwrap()
+        };
+        let edited = match target {
+            RestoreTarget::Local { .. } => {
+                change_sqlite_archive(path, scratch, "canonical", |db| {
+                    let sql = "SELECT rev_id, metadata_msgpack FROM revisions
+                               WHERE entity_type='folder'
+                                 AND (rev_id=?1 OR (?1 IS NULL AND space_seq=0))";
+                    let (id, bytes): (String, Vec<u8>) = db
+                        .query_row(sql, [rev.map(RevisionId::as_str)], |row| {
+                            Ok((row.get(0)?, row.get(1)?))
+                        })
+                        .unwrap();
+                    let changed = db
+                        .execute(
+                            "UPDATE revisions SET metadata_msgpack=?1 WHERE rev_id=?2",
+                            rusqlite::params![corrupt(&bytes), id],
+                        )
+                        .unwrap();
+                    assert_eq!(changed, 1);
+                })
+            }
+            RestoreTarget::Cloud(_) => change_postgres_revisions(path, |rows| {
+                let row = rows
+                    .iter_mut()
+                    .find(|row| match rev {
+                        None => initial_root(row),
+                        Some(id) => {
+                            matches!(&row[col("rev_id")], Text(text) if text == id.as_str())
+                        }
+                    })
+                    .unwrap();
+                let field = col("metadata_msgpack");
+                let Bytes(bytes) = &row[field] else {
+                    unreachable!()
+                };
+                row[field] = Bytes(corrupt(bytes));
+            }),
+        };
+        reject_archive(target, edited, ("folder revision", rev)).await;
+    }
+
+    let linked = match target {
+        RestoreTarget::Local { .. } => change_sqlite_archive(path, scratch, "canonical", |db| {
+            let sql = "UPDATE revisions SET parent_rev_id=?1
+                       WHERE entity_type='folder' AND space_seq=0 AND parent_rev_id IS NULL";
+            assert_eq!(db.execute(sql, [marked.as_str()]).unwrap(), 1);
+        }),
+        RestoreTarget::Cloud(_) => change_postgres_revisions(path, |rows| {
+            let initial = rows.iter_mut().find(|row| initial_root(row)).unwrap();
+            initial[col("parent_rev_id")] = Text(marked.to_string());
+        }),
+    };
+    reject_archive(target, linked, "initial root with a parent revision").await;
+}
+
+async fn reject_purged_binding(
+    path: &Path,
+    scratch: &Path,
+    target: &RestoreTarget,
+    owner: &PrincipalId,
+) {
+    let purged = match target {
+        RestoreTarget::Local { .. } => {
+            change_sqlite_archive_unchecked(path, scratch, "canonical", |db| {
+                let sql = "UPDATE note_heads SET doc_class='agent-memory',memory_slot_kind='user',
+                               memory_slot_owner=?1,memory_slot_category='old'
+                           WHERE note_id=(SELECT note_id FROM note_heads
+                                          WHERE lifecycle_state='purged' LIMIT 1)";
+                assert_eq!(db.execute(sql, [owner.as_str()]).unwrap(), 1);
+            })
+        }
+        RestoreTarget::Cloud(_) => repackage_database(path, "canonical", |spool| {
+            change_table(spool, "note_heads", |rows| {
+                let col = |c| column_index("note_heads", c);
+                let row = rows
+                    .iter_mut()
+                    .find(|r| matches!(&r[col("lifecycle_state")], Text(s) if s == "purged"))
+                    .unwrap();
+                row[col("doc_class")] = Text("agent-memory".into());
+                row[col("memory_slot_kind")] = Text("user".into());
+                row[col("memory_slot_owner")] = Text(owner.to_string());
+                row[col("memory_slot_category")] = Text("old".into());
+            });
+        }),
+    };
+    reject_archive(target, purged, "purged note still bound").await;
+}

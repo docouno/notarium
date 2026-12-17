@@ -78,9 +78,10 @@ impl ControlPort for ControlPlane {
     fn list_projects(
         &self,
         ctx: AccountContext,
+        visibility: ProjectVisibility,
         page: ControlPageRequest,
     ) -> PortFuture<'_, ControlPage<ProjectInfo>> {
-        Box::pin(self.control.list_projects(ctx, page))
+        Box::pin(self.control.list_projects(ctx, visibility, page))
     }
     fn create_space(
         &self,

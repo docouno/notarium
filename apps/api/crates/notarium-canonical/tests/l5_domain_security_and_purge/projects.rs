@@ -1,0 +1,1016 @@
+use super::*;
+use notarium_canonical::codec::RevisionMetadataPayload;
+use notarium_core::{
+    model::Lifecycle,
+    ports::{FolderSnapshot, MarkProject, SetProjectArchived},
+};
+
+#[tokio::test]
+async fn project_mutations_on_both_drivers() {
+    let fixtures = StorageTestFixtures::load_required();
+    let schema = fixtures.fresh_pg_schema();
+    for postgres in [false, true] {
+        let temp = TempDataRoot::new("projects");
+        let installation = sample_installation_id(93);
+        let cfg = if postgres {
+            fixtures.open_pg_s3_config(installation, &schema).await
+        } else {
+            CanonicalConfig::local_default(installation, temp.data_root())
+        };
+        let (store, runtime) = CanonicalRuntime::open(cfg).await.unwrap();
+        let owner = sample_principal_id(93);
+        let (scope, root) = seed_default_space(
+            &store,
+            sample_space_id(93),
+            sample_incarnation(93),
+            owner.clone(),
+        )
+        .await;
+        let ctx = owner_ctx(&scope, owner.clone(), true, true);
+        root_commands(&store, &ctx, &root).await;
+        nested_commands(&store, &ctx, &root).await;
+        reserved_directories(&store, &ctx).await;
+        hidden_profile(&store, &ctx, &root).await;
+
+        let shared = store
+            .create_space(CreateSpaceSpec {
+                space_id: sample_space_id(94),
+                incarnation: sample_incarnation(94),
+                root_folder_id: sample_folder_id(94),
+                slug: "shared".into(),
+                kind: SpaceKind::Shared,
+                owner: owner.clone(),
+                active_epoch: LeaseEpoch::new(1).unwrap(),
+                initial_last_seq: SpaceSeq::ZERO,
+                created_at: None,
+            })
+            .await
+            .unwrap();
+        let ctx = owner_ctx(&shared.scope, owner, true, true);
+        races(&store, &ctx).await;
+        let root = shared.root_folder_id;
+        let current = get(&store, &ctx, &root).await;
+        let mut explicit = mark(&ctx, &root, current.revision, "shared-home");
+        explicit.input.display_name = Some("Team home".into());
+        store.mark_project(ctx.clone(), explicit).await.unwrap();
+        assert_eq!(store.root_project(ctx).await.unwrap().name, "Team home");
+        runtime.shutdown().await.unwrap();
+    }
+    fixtures.drop_pg_schema(&schema).await;
+}
+
+async fn get(store: &CanonicalStore, ctx: &SpaceContext, id: &FolderId) -> FolderSnapshot {
+    store
+        .resolve_folder_path(ctx.clone(), Some(id.clone()), String::new())
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+fn folder(ctx: &SpaceContext, id: u8, parent: Option<&FolderId>, slug: &str) -> CreateFolderSpec {
+    CreateFolderSpec {
+        scope: ctx.scope().clone(),
+        active_epoch: LeaseEpoch::new(1).unwrap(),
+        folder_id: sample_folder_id(id),
+        parent: parent.cloned(),
+        slug: slug.into(),
+        display_name: slug.into(),
+        is_project: false,
+        project_slug: None,
+        actor: ctx.auth().principal().clone(),
+        timestamp: None,
+    }
+}
+
+fn pinned(ctx: &SpaceContext, project: &FolderId) -> SpaceContext {
+    make_human_ctx(
+        ctx.scope(),
+        ctx.auth().principal().clone(),
+        SpaceGrant {
+            role: SpaceRole::Editor,
+            read_classes: DocClass::all(),
+            write_classes: DocClass::all(),
+            project_root: Some(project.clone()),
+        },
+        true,
+        true,
+    )
+}
+
+fn mark(
+    ctx: &SpaceContext,
+    id: &FolderId,
+    revision: RevisionId,
+    slug: &str,
+) -> Mutation<MarkProject> {
+    next_mutation_rev(
+        ctx.scope(),
+        ctx.auth().principal(),
+        revision,
+        MarkProject {
+            folder: id.clone(),
+            project_slug: slug.into(),
+            display_name: None,
+        },
+    )
+}
+
+pub(super) async fn mark_at_depth_limit(
+    store: &CanonicalStore,
+    ctx: &SpaceContext,
+    tip: &FolderId,
+) {
+    let last = get(store, ctx, tip).await;
+    assert_eq!(last.depth, 256);
+    store
+        .mark_project(ctx.clone(), mark(ctx, tip, last.revision, "deep"))
+        .await
+        .unwrap();
+    let result = store
+        .create_folder(folder(ctx, 245, Some(tip), ".abilities"))
+        .await;
+    assert_validation_err(&result, ValidationReason::InvalidState);
+}
+
+pub(super) async fn reject_instance(store: &CanonicalStore, ctx: &SpaceContext, root: &FolderId) {
+    let initial = get(store, ctx, root).await;
+    let result = store
+        .mark_project(ctx.clone(), mark(ctx, root, initial.revision, "instance"))
+        .await;
+    assert_validation_err(&result, ValidationReason::InvalidState);
+    let result = store
+        .create_folder(CreateFolderSpec {
+            is_project: true,
+            project_slug: Some("instance".into()),
+            ..folder(ctx, 245, None, "docs")
+        })
+        .await;
+    assert_validation_err(&result, ValidationReason::InvalidState);
+}
+
+async fn root_commands(store: &CanonicalStore, ctx: &SpaceContext, root: &FolderId) {
+    let scope = ctx.scope();
+    let owner = ctx.auth().principal();
+    let cover = sample_note_id(5);
+    store
+        .create_note(
+            ctx.clone(),
+            next_mutation(
+                scope,
+                owner,
+                CreateNote {
+                    folder_page: true,
+                    note: cover.clone(),
+                    parent: None,
+                    slug: "index".into(),
+                    class: DocClass::UserDoc,
+                    carrier: "# Cover\n".into(),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let pending = mark(ctx, root, get(store, ctx, root).await.revision, "home");
+    let missing = next_mutation(scope, owner, pending.input.clone());
+    assert_validation_err(
+        &store.mark_project(ctx.clone(), missing).await,
+        ValidationReason::InvalidState,
+    );
+    for name in ["  ".into(), "x".repeat(257), "line\nbreak".into()] {
+        let mut bad = pending.clone();
+        bad.input.display_name = Some(name);
+        assert_validation_err(
+            &store.mark_project(ctx.clone(), bad).await,
+            ValidationReason::InvalidPathComponent,
+        );
+    }
+    let auth = ctx.auth();
+    let scoped = |auth| SpaceContext::new(auth, scope.clone(), make_budget()).unwrap();
+    let unprivileged = [
+        owner_ctx(scope, owner.clone(), true, false),
+        scoped(auth.for_pat(auth.spaces().clone()).unwrap()),
+        scoped(
+            auth.for_oauth(GrantId::from_bytes([93; 16]), auth.spaces().clone())
+                .unwrap(),
+        ),
+    ];
+    for caller in &unprivileged {
+        assert_eq!(
+            store
+                .mark_project(caller.clone(), pending.clone())
+                .await
+                .unwrap_err(),
+            PortError::Domain(DomainError::AccessDenied)
+        );
+    }
+    let restricted = make_human_ctx(
+        scope,
+        owner.clone(),
+        SpaceGrant {
+            role: SpaceRole::Editor,
+            read_classes: DocClass::all(),
+            write_classes: BTreeSet::from([DocClass::Profile]),
+            project_root: None,
+        },
+        true,
+        true,
+    );
+    assert_eq!(
+        store
+            .mark_project(restricted, pending.clone())
+            .await
+            .unwrap_err(),
+        PortError::Domain(DomainError::SpaceReadOnly)
+    );
+    let committed = store
+        .mark_project(ctx.clone(), pending.clone())
+        .await
+        .unwrap();
+    let repeated = store
+        .mark_project(ctx.clone(), pending.clone())
+        .await
+        .unwrap();
+    assert!(repeated.replayed);
+    assert_eq!(repeated.receipt, committed.receipt);
+    assert_eq!(repeated.value, committed.value);
+    for caller in unprivileged {
+        assert_eq!(
+            store
+                .mark_project(caller, pending.clone())
+                .await
+                .unwrap_err(),
+            PortError::Domain(DomainError::AccessDenied)
+        );
+    }
+    let root_only = pinned(ctx, root);
+    assert_eq!(
+        store
+            .mark_project(root_only.clone(), pending.clone())
+            .await
+            .unwrap_err(),
+        PortError::Domain(DomainError::ResourceNotFound)
+    );
+    let mut altered = pending;
+    altered.input.display_name = Some("Different display".into());
+    assert_eq!(
+        store.mark_project(ctx.clone(), altered).await.unwrap_err(),
+        PortError::Domain(DomainError::IdempotencyKeyReused)
+    );
+
+    let info = store.root_project(ctx.clone()).await.unwrap();
+    assert!(info.is_root && !info.archived && info.path.is_empty());
+    assert_eq!(info.name, "main-space");
+    assert_eq!(info.revision, committed.value.revision);
+    let already = mark(ctx, root, info.revision.clone(), "other");
+    assert_validation_err(
+        &store.mark_project(ctx.clone(), already).await,
+        ValidationReason::InvalidState,
+    );
+    let rename = next_mutation_rev(
+        scope,
+        owner,
+        info.revision.clone(),
+        RenameProject {
+            folder: root.clone(),
+            name: "con".into(),
+            display_name: Some("Home project".into()),
+        },
+    );
+    assert_eq!(
+        store
+            .rename_project(root_only.clone(), rename.clone())
+            .await
+            .unwrap_err(),
+        PortError::Domain(DomainError::ResourceNotFound)
+    );
+    let renamed = store
+        .rename_project(ctx.clone(), rename.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .rename_project(root_only.clone(), rename)
+            .await
+            .unwrap_err(),
+        PortError::Domain(DomainError::ResourceNotFound)
+    );
+    let now = store
+        .project_by_slug(ctx.clone(), "HOME".into())
+        .await
+        .unwrap();
+    assert_eq!(now.folder, info.folder);
+    assert_eq!(now.name, "Home project");
+    assert_eq!(now.project_slug, "con");
+    assert_eq!(now.handle("main-space"), "main-space");
+    let archive = |revision, archived| {
+        next_mutation_rev(
+            scope,
+            owner,
+            revision,
+            SetProjectArchived {
+                folder: root.clone(),
+                archived,
+            },
+        )
+    };
+    assert!(matches!(
+        store
+            .set_project_archived(ctx.clone(), archive(info.revision, true))
+            .await,
+        Err(PortError::Domain(DomainError::RevisionConflict { .. }))
+    ));
+    let request = archive(renamed.value.revision, true);
+    let archived = store
+        .set_project_archived(ctx.clone(), request.clone())
+        .await
+        .unwrap();
+    assert!(
+        store
+            .set_project_archived(ctx.clone(), request.clone())
+            .await
+            .unwrap()
+            .replayed
+    );
+    assert_eq!(
+        store
+            .set_project_archived(root_only, request)
+            .await
+            .unwrap_err(),
+        PortError::Domain(DomainError::ResourceNotFound)
+    );
+    assert_validation_err(
+        &store
+            .set_project_archived(ctx.clone(), archive(archived.value.revision.clone(), true))
+            .await,
+        ValidationReason::InvalidState,
+    );
+    let physical = get(store, ctx, root).await;
+    assert!(physical.is_root && physical.is_project && physical.project_archived);
+    assert_eq!(physical.cover_note, Some(cover));
+    assert_eq!(physical.name, "/");
+    assert_eq!(physical.parent, None);
+
+    let effects = store
+        .resolve_receipt_effects(
+            scope,
+            &ReceiptSet::new([committed.receipt, renamed.receipt, archived.receipt.clone()])
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(effects.len(), 3);
+    assert!(effects.iter().all(|effect| matches!(
+        effect.effect,
+        MutationEffect::AwaitProjection {
+            reason: AwaitReason::Structural
+        }
+    )));
+
+    for (cut, is_project) in [(SpaceSeq::ZERO, false), (archived.receipt.seq(), true)] {
+        let record = store
+            .read_entity_revision_at_cutoff(scope, "folder", root.as_str(), Some(cut))
+            .await
+            .unwrap()
+            .unwrap();
+        let RevisionMetadataPayload::Folder(row) = record.metadata.payload else {
+            panic!("expected folder revision")
+        };
+        assert_eq!(row.is_project, is_project);
+        assert_eq!(row.project_archived, is_project);
+        assert!(row.is_root && row.parent_folder_id.is_none());
+        assert_eq!(row.slug, "root");
+        assert_eq!(row.display_name, "/");
+        assert_eq!(
+            row.root_project_display_name.as_deref(),
+            is_project.then_some("Home project")
+        );
+    }
+    let rename = next_mutation(
+        scope,
+        owner,
+        RenameFolder {
+            folder: root.clone(),
+            name: "replacement".into(),
+        },
+    );
+    let moving = next_mutation(
+        scope,
+        owner,
+        MoveFolder {
+            folder: root.clone(),
+            new_parent: None,
+        },
+    );
+    assert_validation_err(
+        &store.rename_folder(ctx.clone(), rename).await,
+        ValidationReason::InvalidState,
+    );
+    assert_validation_err(
+        &store.move_folder(ctx.clone(), moving).await,
+        ValidationReason::InvalidState,
+    );
+}
+
+async fn nested_commands(store: &CanonicalStore, ctx: &SpaceContext, root: &FolderId) {
+    let scope = ctx.scope();
+    let owner = ctx.auth().principal();
+    let (parent, parent_revision, _) = store
+        .create_folder(folder(ctx, 10, None, "team"))
+        .await
+        .unwrap();
+    let (docs, revision, _) = store
+        .create_folder(folder(ctx, 11, Some(&parent.folder_id), "docs"))
+        .await
+        .unwrap();
+    let id = &docs.folder_id;
+    let pending = mark(ctx, id, revision, "manual");
+    let mut bad = pending.clone();
+    bad.input.display_name = Some("Other name".into());
+    assert_validation_err(
+        &store.mark_project(ctx.clone(), bad).await,
+        ValidationReason::InvalidState,
+    );
+    let root_only = pinned(ctx, root);
+    assert_eq!(
+        store
+            .mark_project(root_only.clone(), pending.clone())
+            .await
+            .unwrap_err(),
+        PortError::Domain(DomainError::ResourceNotFound)
+    );
+    let mut invalid_archive = next_mutation(
+        scope,
+        owner,
+        SetProjectArchived {
+            folder: id.clone(),
+            archived: true,
+        },
+    );
+    assert_validation_err(
+        &store
+            .set_project_archived(ctx.clone(), invalid_archive.clone())
+            .await,
+        ValidationReason::InvalidState,
+    );
+    invalid_archive.preconditions.revision = pending.preconditions.revision.clone();
+    assert_validation_err(
+        &store
+            .set_project_archived(ctx.clone(), invalid_archive)
+            .await,
+        ValidationReason::InvalidState,
+    );
+    let marked = store
+        .mark_project(ctx.clone(), pending.clone())
+        .await
+        .unwrap();
+    let child = get(store, ctx, id).await;
+    assert!(!child.project_archived);
+    assert_eq!(child.name, "docs");
+    assert_eq!(child.path, "team/docs");
+    assert_eq!(child.reference, docs);
+    assert!(
+        store
+            .resolve_folder_alias(pinned(ctx, id), Some(parent.folder_id.clone()), "docs")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    // Even an empty project prevents a pinned grant from changing its ancestors.
+    let rename_parent = next_mutation(
+        scope,
+        owner,
+        RenameFolder {
+            folder: parent.folder_id.clone(),
+            name: "all".into(),
+        },
+    );
+    let moving = next_mutation(
+        scope,
+        owner,
+        MoveFolder {
+            folder: parent.folder_id.clone(),
+            new_parent: None,
+        },
+    );
+    let hidden = PortError::Domain(DomainError::ResourceNotFound);
+    assert_eq!(
+        store
+            .rename_folder(root_only.clone(), rename_parent)
+            .await
+            .unwrap_err(),
+        hidden
+    );
+    assert_eq!(
+        store
+            .move_folder(root_only.clone(), moving)
+            .await
+            .unwrap_err(),
+        hidden
+    );
+    assert_eq!(
+        store
+            .set_folder_write_lock(root_only, parent.folder_id.clone(), true)
+            .await
+            .unwrap_err(),
+        hidden
+    );
+    let conflict = mark(ctx, &parent.folder_id, parent_revision.clone(), "MANUAL");
+    assert!(matches!(
+        store.mark_project(ctx.clone(), conflict.clone()).await,
+        Err(PortError::Domain(DomainError::PathConflict { .. }))
+    ));
+
+    // The logical handle changes separately from the name of this folder.
+    let rename = next_mutation_rev(
+        scope,
+        owner,
+        marked.value.revision,
+        RenameProject {
+            folder: id.clone(),
+            name: "aux".into(),
+            display_name: Some("Guide".into()),
+        },
+    );
+    let renamed = store.rename_project(ctx.clone(), rename).await.unwrap();
+    let by_alias = store
+        .project_by_slug(ctx.clone(), "manual".into())
+        .await
+        .unwrap();
+    assert_eq!(by_alias.name, "Guide");
+    assert_eq!(by_alias.project_slug, "aux");
+    assert_eq!(by_alias.path, "team/docs");
+    let display = next_mutation_rev(
+        scope,
+        owner,
+        renamed.value.revision,
+        RenameProject {
+            folder: id.clone(),
+            name: "AUX".into(),
+            display_name: Some("Short guide".into()),
+        },
+    );
+    let display = store.rename_project(ctx.clone(), display).await.unwrap();
+    let edited = store.project(ctx.clone(), docs.clone()).await.unwrap();
+    assert_eq!(edited.project_slug, "aux");
+    assert_eq!(edited.name, "Short guide");
+    assert_eq!(edited.path, "team/docs");
+    let archive = |revision, archived| {
+        next_mutation_rev(
+            scope,
+            owner,
+            revision,
+            SetProjectArchived {
+                folder: id.clone(),
+                archived,
+            },
+        )
+    };
+    let request = archive(display.value.revision, true);
+    let archived = store
+        .set_project_archived(ctx.clone(), request.clone())
+        .await
+        .unwrap();
+    let (leaf, _, _) = store
+        .create_folder(folder(ctx, 12, Some(id), "leaf"))
+        .await
+        .unwrap();
+    let restore = archive(archived.value.revision, false);
+    store
+        .set_folder_write_lock(ctx.clone(), leaf.folder_id.clone(), true)
+        .await
+        .unwrap();
+    for blocked in [
+        store.mark_project(ctx.clone(), pending).await,
+        store.set_project_archived(ctx.clone(), request).await,
+        store
+            .set_project_archived(ctx.clone(), restore.clone())
+            .await,
+        store.mark_project(ctx.clone(), conflict.clone()).await,
+    ] {
+        assert_eq!(
+            blocked.unwrap_err(),
+            PortError::Domain(DomainError::SpaceReadOnly)
+        );
+    }
+    store
+        .set_folder_write_lock(ctx.clone(), leaf.folder_id, false)
+        .await
+        .unwrap();
+    let restored = store
+        .set_project_archived(ctx.clone(), restore)
+        .await
+        .unwrap();
+    assert_eq!(restored.value.folder, docs);
+    assert!(!get(store, ctx, id).await.project_archived);
+    assert!(get(store, ctx, root).await.project_archived);
+
+    // Reusing a logical alias as a current slug is permitted. Renaming a
+    // coupled project records its previous leaf at the actual parent.
+    let mut coupled = conflict;
+    coupled.input.project_slug = "team".into();
+    store.mark_project(ctx.clone(), coupled).await.unwrap();
+    store
+        .rename_project(
+            ctx.clone(),
+            next_mutation(
+                scope,
+                owner,
+                RenameProject {
+                    folder: parent.folder_id.clone(),
+                    name: "manual".into(),
+                    display_name: None,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let now = store
+        .project_by_slug(ctx.clone(), "manual".into())
+        .await
+        .unwrap();
+    assert_eq!(now.folder, parent);
+    assert_eq!(now.path, "manual");
+    assert_eq!(get(store, ctx, id).await.path, "manual/docs");
+    assert_eq!(get(store, ctx, id).await.revision, restored.value.revision);
+    assert_eq!(
+        store
+            .resolve_folder_alias(ctx.clone(), None, "team")
+            .await
+            .unwrap(),
+        Some(parent.clone())
+    );
+    assert_eq!(
+        store
+            .resolve_folder_alias(ctx.clone(), Some(parent.folder_id.clone()), "manual")
+            .await
+            .unwrap(),
+        None
+    );
+
+    let epoch = LeaseEpoch::new(1).unwrap();
+    let (trashed, _) = store
+        .set_folder_lifecycle(
+            scope,
+            epoch,
+            &parent.folder_id,
+            &now.revision,
+            Lifecycle::Trashed,
+            owner,
+            None,
+        )
+        .await
+        .unwrap();
+    let (other, revision, _) = store
+        .create_folder(folder(ctx, 13, None, "other"))
+        .await
+        .unwrap();
+    let collision = mark(ctx, &other.folder_id, revision, "AUX");
+    assert!(matches!(
+        store.mark_project(ctx.clone(), collision).await,
+        Err(PortError::Domain(DomainError::PathConflict { .. }))
+    ));
+    store
+        .set_folder_lifecycle(
+            scope,
+            epoch,
+            &parent.folder_id,
+            &trashed,
+            Lifecycle::Active,
+            owner,
+            None,
+        )
+        .await
+        .unwrap();
+    archive_branch(store, ctx, &parent.folder_id, id, other.folder_id).await;
+}
+
+async fn archive_branch(
+    store: &CanonicalStore,
+    ctx: &SpaceContext,
+    parent: &FolderId,
+    child: &FolderId,
+    destination: FolderId,
+) {
+    let scope = ctx.scope();
+    let owner = ctx.auth().principal();
+    let archive = async |folder: &FolderId, archived| {
+        let request = next_mutation_rev(
+            scope,
+            owner,
+            get(store, ctx, folder).await.revision,
+            SetProjectArchived {
+                folder: folder.clone(),
+                archived,
+            },
+        );
+        store
+            .set_project_archived(ctx.clone(), request)
+            .await
+            .unwrap();
+    };
+    archive(parent, true).await;
+    store
+        .move_folder(
+            ctx.clone(),
+            next_mutation(
+                scope,
+                owner,
+                MoveFolder {
+                    folder: parent.clone(),
+                    new_parent: Some(destination),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    assert!(get(store, ctx, parent).await.project_archived);
+    let nested = get(store, ctx, child).await;
+    assert!(!nested.project_archived);
+    assert_eq!(nested.path, "other/manual/docs");
+
+    let cover = sample_note_id(12);
+    store
+        .create_note(
+            ctx.clone(),
+            next_mutation(
+                scope,
+                owner,
+                CreateNote {
+                    folder_page: true,
+                    note: cover.clone(),
+                    parent: Some(parent.clone()),
+                    slug: "index".into(),
+                    class: DocClass::UserDoc,
+                    carrier: "# Cover\n".into(),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let with_cover = get(store, ctx, parent).await;
+    assert!(with_cover.project_archived);
+    assert_eq!(with_cover.cover_note, Some(cover));
+
+    archive(child, true).await;
+    archive(parent, false).await;
+    assert!(get(store, ctx, child).await.project_archived);
+    assert!(!get(store, ctx, parent).await.project_archived);
+}
+
+async fn reserved_directories(store: &CanonicalStore, ctx: &SpaceContext) {
+    let scope = ctx.scope();
+    let owner = ctx.auth().principal();
+    for slug in [".PROJECT-abilities", ".Notarium"] {
+        let result = store.create_folder(folder(ctx, 19, None, slug)).await;
+        assert_validation_err(&result, ValidationReason::InvalidPathComponent);
+    }
+    let (service, _, _) = store
+        .create_folder(folder(ctx, 20, None, ".abilities"))
+        .await
+        .unwrap();
+    let (inside, rev, _) = store
+        .create_folder(folder(ctx, 21, Some(&service.folder_id), "inside"))
+        .await
+        .unwrap();
+    let (ordinary, revision, _) = store
+        .create_folder(folder(ctx, 22, None, "ordinary"))
+        .await
+        .unwrap();
+    assert_validation_err(
+        &store
+            .mark_project(ctx.clone(), mark(ctx, &inside.folder_id, rev, "bad"))
+            .await,
+        ValidationReason::InvalidState,
+    );
+    for (folder, new_parent) in [
+        (inside.folder_id, None),
+        (ordinary.folder_id.clone(), Some(service.folder_id.clone())),
+        (service.folder_id, Some(ordinary.folder_id.clone())),
+    ] {
+        let mv = next_mutation(scope, owner, MoveFolder { folder, new_parent });
+        assert_validation_err(
+            &store.move_folder(ctx.clone(), mv).await,
+            ValidationReason::InvalidState,
+        );
+    }
+    let (hidden, _, _) = store
+        .create_folder(folder(ctx, 23, Some(&ordinary.folder_id), ".Abilities"))
+        .await
+        .unwrap();
+    let note = sample_note_id(23);
+    let skill = store.create_note(ctx.clone(), next_mutation(scope, owner, CreateNote {
+        folder_page: false,
+        note: note.clone(),
+        parent: Some(hidden.folder_id),
+        slug: "check".into(),
+        class: DocClass::Skill,
+        carrier: "---\nclass: skill\nkind: skill\nname: check\ndescription: Check\n---\n# Check\n".into(),
+    })).await.unwrap();
+    let pending = mark(ctx, &ordinary.folder_id, revision, "future");
+    let no_cap = owner_ctx(scope, owner.clone(), false, true);
+    assert_eq!(
+        store
+            .mark_project(no_cap, pending.clone())
+            .await
+            .unwrap_err(),
+        PortError::Domain(DomainError::AbilityWriteForbidden)
+    );
+    assert_validation_err(
+        &store.mark_project(ctx.clone(), pending.clone()).await,
+        ValidationReason::InvalidState,
+    );
+    store
+        .delete_note(
+            ctx.clone(),
+            next_mutation_rev(
+                scope,
+                owner,
+                skill.value.revision,
+                DeleteNote {
+                    note,
+                    disposition: DeleteDisposition::Trash,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    assert_validation_err(
+        &store.mark_project(ctx.clone(), pending).await,
+        ValidationReason::InvalidState,
+    );
+}
+
+async fn hidden_profile(store: &CanonicalStore, ctx: &SpaceContext, root: &FolderId) {
+    let scope = ctx.scope();
+    let owner = ctx.auth().principal();
+    let (parent, _, _) = store
+        .create_folder(folder(ctx, 40, None, "branch"))
+        .await
+        .unwrap();
+    let (leaf, _, _) = store
+        .create_folder(folder(ctx, 41, Some(&parent.folder_id), "leaf"))
+        .await
+        .unwrap();
+    let (other, _, _) = store
+        .create_folder(folder(ctx, 42, None, "sibling"))
+        .await
+        .unwrap();
+    let rename = |name: &str| {
+        next_mutation(
+            scope,
+            owner,
+            RenameFolder {
+                folder: parent.folder_id.clone(),
+                name: name.into(),
+            },
+        )
+    };
+    let moving = next_mutation(
+        scope,
+        owner,
+        MoveFolder {
+            folder: parent.folder_id.clone(),
+            new_parent: Some(other.folder_id),
+        },
+    );
+    let replay = rename("renamed");
+    let committed = store
+        .rename_folder(pinned(ctx, root), replay.clone())
+        .await
+        .unwrap();
+    store
+        .create_note(
+            ctx.clone(),
+            next_mutation(
+                scope,
+                owner,
+                CreateNote {
+                    folder_page: false,
+                    note: sample_note_id(40),
+                    parent: Some(leaf.folder_id),
+                    slug: "profile".into(),
+                    class: DocClass::Profile,
+                    carrier: "# Profile\n".into(),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+
+    // A Profile is private to the Space even under an ordinary directory.
+    // The full-class grant takes the indexed probe. Narrower grants inspect
+    // descendant classes along with the ordinary subtree write check.
+    let restricted = make_human_ctx(
+        scope,
+        owner.clone(),
+        SpaceGrant {
+            role: SpaceRole::Editor,
+            read_classes: DocClass::all(),
+            write_classes: BTreeSet::from([DocClass::UserDoc]),
+            project_root: Some(root.clone()),
+        },
+        true,
+        true,
+    );
+    for actor in [pinned(ctx, root), restricted] {
+        let hidden = PortError::Domain(DomainError::ResourceNotFound);
+        assert_eq!(
+            store
+                .rename_folder(actor.clone(), replay.clone())
+                .await
+                .unwrap_err(),
+            hidden
+        );
+        assert_eq!(
+            store
+                .rename_folder(actor.clone(), rename("blocked"))
+                .await
+                .unwrap_err(),
+            hidden
+        );
+        assert_eq!(
+            store
+                .move_folder(actor.clone(), moving.clone())
+                .await
+                .unwrap_err(),
+            hidden
+        );
+        assert_eq!(
+            store
+                .set_folder_write_lock(actor, parent.folder_id.clone(), true)
+                .await
+                .unwrap_err(),
+            hidden
+        );
+    }
+    assert_eq!(
+        get(store, ctx, &parent.folder_id).await.revision,
+        committed.value.revision
+    );
+    store.move_folder(ctx.clone(), moving).await.unwrap();
+}
+
+async fn races(store: &CanonicalStore, ctx: &SpaceContext) {
+    let scope = ctx.scope();
+    let owner = ctx.auth().principal();
+    let (a, v1, _) = store
+        .create_folder(folder(ctx, 30, None, "a"))
+        .await
+        .unwrap();
+    let (b, v2, before) = store
+        .create_folder(folder(ctx, 31, None, "b"))
+        .await
+        .unwrap();
+    let pair = tokio::join!(
+        store.mark_project(ctx.clone(), mark(ctx, &a.folder_id, v1, "slug")),
+        store.mark_project(ctx.clone(), mark(ctx, &b.folder_id, v2, "SLUG")),
+    );
+    let (winner, loser) = match pair {
+        (Ok(committed), Err(PortError::Domain(DomainError::PathConflict { .. }))) => (committed, b),
+        (Err(PortError::Domain(DomainError::PathConflict { .. })), Ok(committed)) => (committed, a),
+        result => panic!("expected exactly one current holder, got {result:?}"),
+    };
+    assert_eq!(winner.receipt.seq().get(), before.get() + 1);
+    assert_eq!(
+        store
+            .project_by_slug(ctx.clone(), "SlUg".into())
+            .await
+            .unwrap()
+            .folder,
+        winner.value.folder
+    );
+    let unchanged = get(store, ctx, &loser.folder_id).await;
+    assert!(!unchanged.is_project);
+    let rename = next_mutation_rev(
+        scope,
+        owner,
+        unchanged.revision.clone(),
+        RenameFolder {
+            folder: loser.folder_id.clone(),
+            name: "different".into(),
+        },
+    );
+    let pair = tokio::join!(
+        store.mark_project(
+            ctx.clone(),
+            mark(ctx, &loser.folder_id, unchanged.revision, "fresh")
+        ),
+        store.rename_folder(ctx.clone(), rename),
+    );
+    let (result, conflict) = match pair {
+        (Ok(committed), Err(error)) | (Err(error), Ok(committed)) => (committed, error),
+        result => panic!("expected exactly one revision, got {result:?}"),
+    };
+    assert!(
+        matches!(conflict, PortError::Domain(DomainError::RevisionConflict{current,..}) if current == result.value.revision)
+    );
+    assert_eq!(
+        store
+            .read_space(&scope.space_id)
+            .await
+            .unwrap()
+            .last_seq
+            .get(),
+        before.get() + 2
+    );
+}

@@ -174,13 +174,22 @@ impl NoteReadPort for ReadFixture {
     ) -> PortFuture<'_, SpaceSchemaSnapshot> {
         support::RejectingPorts.space_schema_snapshot(ctx, revision)
     }
+    fn project_bootstrap_snapshot(
+        &self,
+        ctx: SpaceContext,
+        project: FolderRef,
+        children_limit: PageLimit,
+    ) -> PortFuture<'_, ProjectBootstrapSnapshot> {
+        support::RejectingPorts.project_bootstrap_snapshot(ctx, project, children_limit)
+    }
     fn project_note_counts(
         &self,
         ctx: SpaceContext,
         project: FolderRef,
         causal: CausalBasis,
+        expected_folder_cut: Option<SpaceSeq>,
     ) -> PortFuture<'_, ProjectNoteCounts> {
-        support::RejectingPorts.project_note_counts(ctx, project, causal)
+        support::RejectingPorts.project_note_counts(ctx, project, causal, expected_folder_cut)
     }
     fn get_note(&self, ctx: SpaceContext, request: GetNote) -> PortFuture<'_, NoteSnapshot> {
         Box::pin(async move {

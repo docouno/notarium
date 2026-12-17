@@ -16,14 +16,15 @@ use notarium_core::{
     },
     model::{FolderRef, HistoryScope, Lifecycle},
     ports::{
-        BoardMoveResult, ClosedRoomReservation, Committed, GroupKey, Link, LinkTarget,
-        MintAndPurgeResult, NoteRevision, Preconditions, RollbackReservation, RollbackResult,
-        RoomFenceState, SpaceContext,
+        AbilityScope, BoardMoveResult, ClosedRoomReservation, Committed, GroupKey, Link,
+        LinkTarget, MemorySlotBinding, MemoryTarget, MintAndPurgeResult, NoteRevision,
+        Preconditions, RollbackReservation, RollbackResult, RoomFenceState, SpaceContext,
     },
     query::FieldSchema,
     receipt::{CommandIdentity, MutationReceiptToken},
     value::Timestamp,
 };
+use notarium_syntax::ability::FolderName;
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
 use tokio::sync::Mutex;
@@ -1016,7 +1017,11 @@ pub(crate) fn require_empty_preconditions(pre: &Preconditions) -> Result<(), Por
 
 /// Folders and chat threads have revisions, but do not own a collaborative note room.
 pub(crate) fn require_revision_only(pre: &Preconditions) -> Result<(), PortError> {
-    if pre.lease.is_some() || pre.lineage.is_some() || pre.schema_revision.is_some() {
+    if pre.lease.is_some()
+        || pre.lineage.is_some()
+        || pre.schema_revision.is_some()
+        || pre.ability_scope.is_some()
+    {
         return Err(DomainError::validation(ValidationReason::InvalidState).into());
     }
     Ok(())
@@ -1092,6 +1097,7 @@ pub(crate) struct NoteHeadRow {
     pub title: String,
     pub title_fold: String,
     pub doc_class: DocClass,
+    pub memory_slot: Option<MemorySlotBinding>,
     pub head_rev_id: RevisionId,
     pub content_digest: Option<ContentDigest>,
     pub byte_size: u64,
@@ -1115,185 +1121,176 @@ pub(crate) fn optional_read<T>(result: Result<T, PortError>) -> Result<Option<T>
     }
 }
 
-#[allow(clippy::type_complexity)]
+/// A slot is a writer-owned binding. Its slug and title are ordinary editable
+/// fields, so neither is evidence of project or personal scope.
+pub(crate) fn decode_memory_slot(
+    space: &SpaceId,
+    kind: Option<String>,
+    owner: Option<String>,
+    category: Option<String>,
+) -> Result<Option<MemorySlotBinding>, PortError> {
+    let invalid = || internal_not_committed("corrupt_memory_slot", "invalid memory slot");
+    let (target, category) = match (kind.as_deref(), owner, category) {
+        (None, None, None) => return Ok(None),
+        (Some("user"), Some(owner), Some(category)) => (
+            MemoryTarget::User {
+                owner: PrincipalId::parse(&owner).map_err(|_| invalid())?,
+            },
+            category,
+        ),
+        (Some("project"), Some(owner), Some(category)) => (
+            MemoryTarget::Project {
+                folder: FolderRef {
+                    space_id: space.clone(),
+                    folder_id: FolderId::parse(&owner).map_err(|_| invalid())?,
+                },
+            },
+            category,
+        ),
+        _ => return Err(invalid()),
+    };
+    notarium_core::model::validate_memory_category(&category).map_err(|_| invalid())?;
+    Ok(Some(MemorySlotBinding { target, category }))
+}
+
+#[derive(sqlx::FromRow)]
+pub(crate) struct RawNoteHead {
+    parent_folder_id: String,
+    slug: String,
+    slug_fold: String,
+    title: String,
+    title_fold: String,
+    doc_class: String,
+    head_rev_id: String,
+    content_blake3: Option<Vec<u8>>,
+    byte_size: i64,
+    lifecycle_state: String,
+    visibility_mask: i32,
+    settlement_successor_id: Option<String>,
+    created_seq: i64,
+    updated_seq: i64,
+    created_at_sec: i64,
+    created_at_nsec: i32,
+    updated_at_sec: i64,
+    updated_at_nsec: i32,
+    last_actor_id: String,
+    memory_slot_kind: Option<String>,
+    memory_slot_owner: Option<String>,
+    memory_slot_category: Option<String>,
+}
+
+impl RawNoteHead {
+    pub(crate) const SELECT: &str =
+        "SELECT parent_folder_id, slug, slug_fold, title, title_fold, doc_class,
+                head_rev_id, content_blake3, byte_size, lifecycle_state,
+                visibility_mask, settlement_successor_id, created_seq, updated_seq,
+                created_at_sec, created_at_nsec, updated_at_sec, updated_at_nsec, last_actor_id,
+                memory_slot_kind, memory_slot_owner, memory_slot_category
+         FROM note_heads WHERE space_id = $1 AND note_id = $2";
+
+    pub(crate) fn from_sqlite(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            parent_folder_id: row.get(0)?,
+            slug: row.get(1)?,
+            slug_fold: row.get(2)?,
+            title: row.get(3)?,
+            title_fold: row.get(4)?,
+            doc_class: row.get(5)?,
+            head_rev_id: row.get(6)?,
+            content_blake3: row.get(7)?,
+            byte_size: row.get(8)?,
+            lifecycle_state: row.get(9)?,
+            visibility_mask: row.get(10)?,
+            settlement_successor_id: row.get(11)?,
+            created_seq: row.get(12)?,
+            updated_seq: row.get(13)?,
+            created_at_sec: row.get(14)?,
+            created_at_nsec: row.get(15)?,
+            updated_at_sec: row.get(16)?,
+            updated_at_nsec: row.get(17)?,
+            last_actor_id: row.get(18)?,
+            memory_slot_kind: row.get(19)?,
+            memory_slot_owner: row.get(20)?,
+            memory_slot_category: row.get(21)?,
+        })
+    }
+
+    pub(crate) fn decode(
+        self,
+        space_id: &SpaceId,
+        note_id: &NoteId,
+    ) -> Result<NoteHeadRow, PortError> {
+        let parent_folder_id = FolderId::parse(&self.parent_folder_id).map_err(|_| {
+            internal_not_committed("corrupt_note_parent", "invalid parent_folder_id")
+        })?;
+        let head_rev_id = RevisionId::parse(&self.head_rev_id)
+            .map_err(|_| internal_not_committed("corrupt_note_rev", "invalid head_rev_id"))?;
+        let content_digest = self.content_blake3.map(decode_note_digest).transpose()?;
+        let byte_size = u64::try_from(self.byte_size)
+            .map_err(|_| internal_not_committed("corrupt_byte_size", "negative byte_size"))?;
+        let settlement_successor_id = self
+            .settlement_successor_id
+            .as_deref()
+            .map(NoteId::parse)
+            .transpose()
+            .map_err(|_| internal_not_committed("corrupt_successor_id", "invalid successor"))?;
+        let last_actor_id = PrincipalId::parse(&self.last_actor_id)
+            .map_err(|_| internal_not_committed("corrupt_last_actor", "invalid last_actor_id"))?;
+        Ok(NoteHeadRow {
+            note_id: note_id.clone(),
+            parent_folder_id,
+            slug: self.slug,
+            slug_fold: self.slug_fold,
+            title: self.title,
+            title_fold: self.title_fold,
+            doc_class: doc_class_from_db(&self.doc_class)?,
+            memory_slot: decode_memory_slot(
+                space_id,
+                self.memory_slot_kind,
+                self.memory_slot_owner,
+                self.memory_slot_category,
+            )?,
+            head_rev_id,
+            content_digest,
+            byte_size,
+            lifecycle: lifecycle_from_db(&self.lifecycle_state)?,
+            visibility_mask: self.visibility_mask,
+            settlement_successor_id,
+            created_seq: i64_to_space_seq(self.created_seq)?,
+            updated_seq: i64_to_space_seq(self.updated_seq)?,
+            created_at: decode_timestamp_parts(self.created_at_sec, self.created_at_nsec)?,
+            updated_at: decode_timestamp_parts(self.updated_at_sec, self.updated_at_nsec)?,
+            last_actor_id,
+        })
+    }
+}
+
+fn decode_note_digest(bytes: Vec<u8>) -> Result<ContentDigest, PortError> {
+    Ok(ContentDigest::from_bytes(bytes.try_into().map_err(
+        |_| internal_not_committed("corrupt_note_digest", "content_blake3 != 32B"),
+    )?))
+}
+
 pub(crate) async fn load_note_head_row_opt_tx(
     tx: &mut BackendConn<'_>,
     space_id: &SpaceId,
     note_id: &NoteId,
 ) -> Result<Option<NoteHeadRow>, PortError> {
-    let raw: Option<(
-        String,
-        String,
-        String,
-        String,
-        String,
-        String,
-        String,
-        Option<Vec<u8>>,
-        i64,
-        String,
-        i32,
-        Option<String>,
-        i64,
-        i64,
-        i64,
-        i32,
-        i64,
-        i32,
-        String,
-    )> = match tx {
-        BackendConn::Sqlite(conn) => {
-            let row = sqlx::query(
-                "SELECT parent_folder_id, slug, slug_fold, title, title_fold, doc_class,
-                        head_rev_id, content_blake3, byte_size, lifecycle_state,
-                        visibility_mask, settlement_successor_id, created_seq, updated_seq,
-                        created_at_sec, created_at_nsec, updated_at_sec, updated_at_nsec, last_actor_id
-                 FROM note_heads WHERE space_id = ? AND note_id = ?",
-            )
-            .bind(space_id.as_str())
-            .bind(note_id.as_str())
-            .fetch_optional(&mut **conn)
-            .await
-            .map_err(|err| internal_not_committed("sqlite_load_note_head", err.to_string()))?;
-            row.map(|r| {
-                (
-                    r.get("parent_folder_id"),
-                    r.get("slug"),
-                    r.get("slug_fold"),
-                    r.get("title"),
-                    r.get("title_fold"),
-                    r.get("doc_class"),
-                    r.get("head_rev_id"),
-                    r.get("content_blake3"),
-                    r.get("byte_size"),
-                    r.get("lifecycle_state"),
-                    r.get::<i64, _>("visibility_mask") as i32,
-                    r.get("settlement_successor_id"),
-                    r.get("created_seq"),
-                    r.get("updated_seq"),
-                    r.get("created_at_sec"),
-                    r.get::<i64, _>("created_at_nsec") as i32,
-                    r.get("updated_at_sec"),
-                    r.get::<i64, _>("updated_at_nsec") as i32,
-                    r.get("last_actor_id"),
-                )
-            })
+    let raw = crate::sql_exec::on_backend!(tx, |conn| sqlx::query_as::<_, RawNoteHead>(
+        RawNoteHead::SELECT
+    )
+    .bind(space_id.as_str())
+    .bind(note_id.as_str())
+    .fetch_optional(&mut **conn)
+    .await)
+    .map_err(|err| {
+        if tx.is_postgres() {
+            crate::runtime::pg_read_error("pg_load_note_head", err)
+        } else {
+            internal_not_committed("sqlite_load_note_head", err.to_string())
         }
-        BackendConn::Postgres(conn) => {
-            let row = sqlx::query(
-                "SELECT parent_folder_id, slug, slug_fold, title, title_fold, doc_class,
-                        head_rev_id, content_blake3, byte_size, lifecycle_state,
-                        visibility_mask, settlement_successor_id, created_seq, updated_seq,
-                        created_at_sec, created_at_nsec, updated_at_sec, updated_at_nsec, last_actor_id
-                 FROM note_heads WHERE space_id = $1 AND note_id = $2",
-            )
-            .bind(space_id.as_str())
-            .bind(note_id.as_str())
-            .fetch_optional(&mut **conn)
-            .await
-            .map_err(|err| crate::runtime::pg_read_error("pg_load_note_head", err))?;
-            row.map(|r| {
-                (
-                    r.get("parent_folder_id"),
-                    r.get("slug"),
-                    r.get("slug_fold"),
-                    r.get("title"),
-                    r.get("title_fold"),
-                    r.get("doc_class"),
-                    r.get("head_rev_id"),
-                    r.get("content_blake3"),
-                    r.get("byte_size"),
-                    r.get("lifecycle_state"),
-                    r.get("visibility_mask"),
-                    r.get("settlement_successor_id"),
-                    r.get("created_seq"),
-                    r.get("updated_seq"),
-                    r.get("created_at_sec"),
-                    r.get("created_at_nsec"),
-                    r.get("updated_at_sec"),
-                    r.get("updated_at_nsec"),
-                    r.get("last_actor_id"),
-                )
-            })
-        }
-    };
-
-    let Some((
-        parent_raw,
-        slug,
-        slug_fold,
-        title,
-        title_fold,
-        class_raw,
-        head_rev_raw,
-        digest_raw,
-        byte_size_raw,
-        lc_raw,
-        visibility_mask,
-        succ_raw,
-        created_seq_raw,
-        updated_seq_raw,
-        c_sec,
-        c_nsec,
-        u_sec,
-        u_nsec,
-        actor_raw,
-    )) = raw
-    else {
-        return Ok(None);
-    };
-
-    let parent_folder_id = FolderId::parse(&parent_raw)
-        .map_err(|_| internal_not_committed("corrupt_note_parent", "invalid parent_folder_id"))?;
-    let doc_class = doc_class_from_db(&class_raw)?;
-    let head_rev_id = RevisionId::parse(&head_rev_raw)
-        .map_err(|_| internal_not_committed("corrupt_note_rev", "invalid head_rev_id"))?;
-    let content_digest = match digest_raw {
-        Some(b) => {
-            let arr: [u8; 32] = b.try_into().map_err(|_| {
-                internal_not_committed("corrupt_note_digest", "content_blake3 != 32B")
-            })?;
-            Some(ContentDigest::from_bytes(arr))
-        }
-        None => None,
-    };
-    let byte_size = u64::try_from(byte_size_raw)
-        .map_err(|_| internal_not_committed("corrupt_byte_size", "negative byte_size"))?;
-    let lifecycle = lifecycle_from_db(&lc_raw)?;
-    let settlement_successor_id = match succ_raw {
-        Some(s) => Some(
-            NoteId::parse(&s)
-                .map_err(|_| internal_not_committed("corrupt_successor_id", "invalid successor"))?,
-        ),
-        None => None,
-    };
-    let created_seq = i64_to_space_seq(created_seq_raw)?;
-    let updated_seq = i64_to_space_seq(updated_seq_raw)?;
-    let created_at = decode_timestamp_parts(c_sec, c_nsec)?;
-    let updated_at = decode_timestamp_parts(u_sec, u_nsec)?;
-    let last_actor_id = PrincipalId::parse(&actor_raw)
-        .map_err(|_| internal_not_committed("corrupt_last_actor", "invalid last_actor_id"))?;
-
-    Ok(Some(NoteHeadRow {
-        note_id: note_id.clone(),
-        parent_folder_id,
-        slug,
-        slug_fold,
-        title,
-        title_fold,
-        doc_class,
-        head_rev_id,
-        content_digest,
-        byte_size,
-        lifecycle,
-        visibility_mask,
-        settlement_successor_id,
-        created_seq,
-        updated_seq,
-        created_at,
-        updated_at,
-        last_actor_id,
-    }))
+    })?;
+    raw.map(|row| row.decode(space_id, note_id)).transpose()
 }
 
 pub(crate) async fn load_note_head_row_tx(
@@ -1315,6 +1312,7 @@ pub(crate) struct BatchNoteHead {
     pub slug: String,
     pub slug_fold: String,
     pub doc_class: DocClass,
+    pub memory_slot: Option<MemorySlotBinding>,
     pub head_rev_id: RevisionId,
     pub content_digest: Option<ContentDigest>,
     pub lifecycle: Lifecycle,
@@ -1336,6 +1334,9 @@ pub(crate) async fn load_note_heads_batch_tx(
         Option<Vec<u8>>,
         String,
         i64,
+        Option<String>,
+        Option<String>,
+        Option<String>,
     );
     let mut out = BTreeMap::new();
     for chunk in note_ids.chunks(200) {
@@ -1347,7 +1348,8 @@ pub(crate) async fn load_note_heads_batch_tx(
                 })?;
                 sqlx::query_as::<_, RawHead>(
                     "SELECT note_id, parent_folder_id, slug, slug_fold, doc_class,
-                            head_rev_id, content_blake3, lifecycle_state, updated_seq
+                            head_rev_id, content_blake3, lifecycle_state, updated_seq,
+                            memory_slot_kind, memory_slot_owner, memory_slot_category
                      FROM note_heads WHERE space_id = ?1
                        AND note_id IN (SELECT value FROM json_each(?2))",
                 )
@@ -1361,7 +1363,8 @@ pub(crate) async fn load_note_heads_batch_tx(
             }
             BackendConn::Postgres(conn) => sqlx::query_as::<_, RawHead>(
                 "SELECT note_id, parent_folder_id, slug, slug_fold, doc_class,
-                        head_rev_id, content_blake3, lifecycle_state, updated_seq
+                        head_rev_id, content_blake3, lifecycle_state, updated_seq,
+                        memory_slot_kind, memory_slot_owner, memory_slot_category
                  FROM note_heads WHERE space_id = $1 AND note_id = ANY($2)",
             )
             .bind(space_id.as_str())
@@ -1370,8 +1373,20 @@ pub(crate) async fn load_note_heads_batch_tx(
             .await
             .map_err(|err| crate::runtime::pg_read_error("pg_load_note_heads_batch", err))?,
         };
-        for (nid_raw, parent_raw, slug, slug_fold, class_raw, rev_raw, digest, state, updated) in
-            rows
+        for (
+            nid_raw,
+            parent_raw,
+            slug,
+            slug_fold,
+            class_raw,
+            rev_raw,
+            digest,
+            state,
+            updated,
+            slot_kind,
+            slot_owner,
+            slot_category,
+        ) in rows
         {
             let note_id = NoteId::parse(&nid_raw)
                 .map_err(|_| internal_not_committed("corrupt_note_id", "invalid note_id"))?;
@@ -1380,15 +1395,7 @@ pub(crate) async fn load_note_heads_batch_tx(
             })?;
             let head_rev_id = RevisionId::parse(&rev_raw)
                 .map_err(|_| internal_not_committed("corrupt_note_rev", "invalid head_rev_id"))?;
-            let content_digest = match digest {
-                Some(bytes) => {
-                    let arr: [u8; 32] = bytes.try_into().map_err(|_| {
-                        internal_not_committed("corrupt_note_digest", "content_blake3 != 32B")
-                    })?;
-                    Some(ContentDigest::from_bytes(arr))
-                }
-                None => None,
-            };
+            let content_digest = digest.map(decode_note_digest).transpose()?;
             out.insert(
                 note_id.clone(),
                 BatchNoteHead {
@@ -1397,6 +1404,12 @@ pub(crate) async fn load_note_heads_batch_tx(
                     slug,
                     slug_fold,
                     doc_class: doc_class_from_db(&class_raw)?,
+                    memory_slot: decode_memory_slot(
+                        space_id,
+                        slot_kind,
+                        slot_owner,
+                        slot_category,
+                    )?,
                     head_rev_id,
                     content_digest,
                     lifecycle: lifecycle_from_db(&state)?,
@@ -1461,83 +1474,86 @@ pub(crate) async fn load_purge_fenced_notes_batch_tx(
     Ok(fenced)
 }
 
-#[allow(clippy::type_complexity)]
-pub(super) type RawFolderTuple = (
-    String,
-    Option<String>,
-    i32,
-    String,
-    String,
-    String,
-    i32,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    String,
-    String,
-    i64,
-);
+/// Keep single-folder and batched SQLx reads on the same column contract.
+#[derive(sqlx::FromRow)]
+pub(crate) struct RawFolderHead {
+    folder_id: String,
+    parent_folder_id: Option<String>,
+    is_root: i32,
+    slug: String,
+    slug_fold: String,
+    display_name: String,
+    is_project: i32,
+    project_slug: Option<String>,
+    project_slug_fold: Option<String>,
+    project_archived: i32,
+    root_project_display_name: Option<String>,
+    description: Option<String>,
+    cover_note_id: Option<String>,
+    write_lock_json: Option<String>,
+    lifecycle_state: String,
+    head_rev_id: String,
+    updated_seq: i64,
+}
 
-pub(super) fn decode_folder_head_tuple(
-    raw: RawFolderTuple,
-    remaining: &mut usize,
-) -> Result<crate::runtime::FolderHeadRow, PortError> {
-    let (
-        fid_raw,
-        parent_raw,
-        is_root_raw,
-        slug,
-        slug_fold,
-        display_name,
-        is_proj_raw,
-        project_slug,
-        project_slug_fold,
-        description,
-        cover_raw,
-        write_lock_json,
-        lc_raw,
-        head_rev_raw,
-        updated_seq_raw,
-    ) = raw;
-    charge_metadata(remaining, display_name.len())?;
-    if let Some(text) = &description {
-        charge_metadata(remaining, text.len())?;
+impl RawFolderHead {
+    pub(super) fn decode_budgeted(
+        self,
+        remaining: &mut usize,
+    ) -> Result<crate::runtime::FolderHeadRow, PortError> {
+        charge_metadata(remaining, self.display_name.len())?;
+        for text in [
+            &self.description,
+            &self.project_slug,
+            &self.root_project_display_name,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            charge_metadata(remaining, text.len())?;
+        }
+        self.decode()
     }
-    let folder_id = FolderId::parse(&fid_raw)
-        .map_err(|_| internal_not_committed("corrupt_folder_id", "invalid folder_id"))?;
-    let parent_folder_id = parent_raw
-        .as_deref()
-        .map(FolderId::parse)
-        .transpose()
-        .map_err(|_| internal_not_committed("corrupt_parent_folder", "invalid parent_folder_id"))?;
-    let cover_note_id = cover_raw
-        .as_deref()
-        .map(NoteId::parse)
-        .transpose()
-        .map_err(|_| internal_not_committed("corrupt_cover_note", "invalid cover_note_id"))?;
-    let head_rev_id = RevisionId::parse(&head_rev_raw)
-        .map_err(|_| internal_not_committed("corrupt_folder_rev", "invalid head_rev_id"))?;
-    let lifecycle = lifecycle_from_db(&lc_raw)?;
-    let updated_seq = crate::codec::i64_to_space_seq(updated_seq_raw)?;
-    Ok(crate::runtime::FolderHeadRow {
-        folder_id,
-        parent_folder_id,
-        is_root: is_root_raw != 0,
-        slug,
-        slug_fold,
-        display_name,
-        is_project: is_proj_raw != 0,
-        project_slug,
-        project_slug_fold,
-        description,
-        cover_note_id,
-        write_locked: write_lock_json.is_some(),
-        lifecycle,
-        head_rev_id,
-        updated_seq: Some(updated_seq),
-    })
+
+    pub(crate) fn decode(self) -> Result<crate::runtime::FolderHeadRow, PortError> {
+        let folder_id = FolderId::parse(&self.folder_id)
+            .map_err(|_| internal_not_committed("corrupt_folder_id", "invalid folder_id"))?;
+        let parent_folder_id = self
+            .parent_folder_id
+            .as_deref()
+            .map(FolderId::parse)
+            .transpose()
+            .map_err(|_| {
+                internal_not_committed("corrupt_parent_folder", "invalid parent_folder_id")
+            })?;
+        let cover_note_id = self
+            .cover_note_id
+            .as_deref()
+            .map(NoteId::parse)
+            .transpose()
+            .map_err(|_| internal_not_committed("corrupt_cover_note", "invalid cover_note_id"))?;
+        let head_rev_id = RevisionId::parse(&self.head_rev_id)
+            .map_err(|_| internal_not_committed("corrupt_folder_rev", "invalid head_rev_id"))?;
+        Ok(crate::runtime::FolderHeadRow {
+            folder_id,
+            parent_folder_id,
+            is_root: self.is_root != 0,
+            slug: self.slug,
+            slug_fold: self.slug_fold,
+            display_name: self.display_name,
+            is_project: self.is_project != 0,
+            project_slug: self.project_slug,
+            project_slug_fold: self.project_slug_fold,
+            project_archived: self.project_archived != 0,
+            root_project_display_name: self.root_project_display_name,
+            description: self.description,
+            cover_note_id,
+            write_locked: self.write_lock_json.is_some(),
+            lifecycle: lifecycle_from_db(&self.lifecycle_state)?,
+            head_rev_id,
+            updated_seq: Some(i64_to_space_seq(self.updated_seq)?),
+        })
+    }
 }
 
 pub(crate) async fn load_folder_heads_batch_tx(
@@ -1558,9 +1574,10 @@ pub(crate) async fn load_folder_heads_batch_tx(
                 let encoded = serde_json::to_string(&ids).map_err(|err| {
                     internal_not_committed("encode_folder_heads_batch", err.to_string())
                 })?;
-                sqlx::query_as::<_, RawFolderTuple>(
+                sqlx::query_as::<_, RawFolderHead>(
                     "SELECT folder_id, parent_folder_id, is_root, slug, slug_fold, display_name,
-                            is_project, project_slug, project_slug_fold, description,
+                            is_project, project_slug, project_slug_fold, project_archived,
+                            root_project_display_name, description,
                             cover_note_id, write_lock_json, lifecycle_state, head_rev_id, updated_seq
                      FROM folder_heads
                      WHERE space_id = ?1
@@ -1571,9 +1588,10 @@ pub(crate) async fn load_folder_heads_batch_tx(
                 .fetch(&mut **conn)
             }
             BackendConn::Postgres(conn) => {
-                sqlx::query_as::<_, RawFolderTuple>(
+                sqlx::query_as::<_, RawFolderHead>(
                     "SELECT folder_id, parent_folder_id, is_root, slug, slug_fold, display_name,
-                            is_project, project_slug, project_slug_fold, description,
+                            is_project, project_slug, project_slug_fold, project_archived,
+                            root_project_display_name, description,
                             cover_note_id, write_lock_json, lifecycle_state, head_rev_id, updated_seq
                      FROM folder_heads
                      WHERE space_id = $1 AND folder_id = ANY($2::text[])",
@@ -1590,7 +1608,7 @@ pub(crate) async fn load_folder_heads_batch_tx(
                 internal_not_committed("sqlite_folder_heads_batch", err.to_string())
             }
         })? {
-            let row = decode_folder_head_tuple(raw, remaining)?;
+            let row = raw.decode_budgeted(remaining)?;
             out.insert(row.folder_id.clone(), row);
         }
     }
@@ -1600,9 +1618,11 @@ pub(crate) async fn load_folder_heads_batch_tx(
 pub(crate) async fn load_active_abilities_folders_batch_tx(
     tx: &mut BackendConn<'_>,
     space_id: &SpaceId,
+    root_folder_id: &FolderId,
     parent_ids: &[FolderId],
-    remaining: &mut usize,
-) -> Result<BTreeMap<FolderId, crate::runtime::FolderHeadRow>, PortError> {
+) -> Result<BTreeMap<FolderId, AncestryRow>, PortError> {
+    use notarium_syntax::ability::{ABILITIES_FOLDER_SLUG, PROJECT_ABILITIES_FOLDER_SLUG};
+
     let mut out = BTreeMap::new();
     if parent_ids.is_empty() {
         return Ok(out);
@@ -1614,40 +1634,43 @@ pub(crate) async fn load_active_abilities_folders_batch_tx(
             let encoded = serde_json::to_string(&ids).map_err(|err| {
                 internal_not_committed("encode_abilities_folders_batch", err.to_string())
             })?;
-            sqlx::query_as::<_, RawFolderTuple>(
-                "SELECT fh.folder_id, fh.parent_folder_id, fh.is_root, fh.slug, fh.slug_fold,
-                        fh.display_name, fh.is_project, fh.project_slug, fh.project_slug_fold,
-                        fh.description, fh.cover_note_id, fh.write_lock_json, fh.lifecycle_state,
-                        fh.head_rev_id, fh.updated_seq
+            sqlx::query_as::<_, RawAncestryRow>(
+                "SELECT fh.folder_id, fh.parent_folder_id, fh.is_root, fh.is_project,
+                        fh.slug, fh.slug_fold, fh.write_lock_json IS NOT NULL AS write_locked,
+                        fh.lifecycle_state, fh.cover_note_id, fh.head_rev_id, fh.updated_seq
                  FROM json_each(?2) AS j
                  CROSS JOIN folder_heads fh
                  WHERE fh.space_id = ?1
                    AND fh.parent_folder_id = j.value
-                   AND fh.slug_fold = ?3
+                   AND fh.slug_fold = CASE WHEN j.value = ?3 THEN ?4 ELSE ?5 END
                    AND fh.lifecycle_state = 'active'
                    AND fh.is_root = 0
                    AND fh.is_project = 0",
             )
             .bind(space_id.as_str())
             .bind(encoded)
-            .bind(notarium_syntax::ability::ABILITIES_FOLDER_SLUG)
+            .bind(root_folder_id.as_str())
+            .bind(PROJECT_ABILITIES_FOLDER_SLUG)
+            .bind(ABILITIES_FOLDER_SLUG)
             .fetch(&mut **conn)
         }
-        BackendConn::Postgres(conn) => sqlx::query_as::<_, RawFolderTuple>(
-            "SELECT folder_id, parent_folder_id, is_root, slug, slug_fold, display_name,
-                        is_project, project_slug, project_slug_fold, description,
-                        cover_note_id, write_lock_json, lifecycle_state, head_rev_id, updated_seq
-                 FROM folder_heads
-                 WHERE space_id = $1
-                   AND parent_folder_id = ANY($2::text[])
-                   AND slug_fold = $3
-                   AND lifecycle_state = 'active'
-                   AND is_root = 0
-                   AND is_project = 0",
+        BackendConn::Postgres(conn) => sqlx::query_as::<_, RawAncestryRow>(
+            "SELECT fh.folder_id, fh.parent_folder_id, fh.is_root, fh.is_project,
+                    fh.slug, fh.slug_fold, fh.write_lock_json IS NOT NULL AS write_locked,
+                    fh.lifecycle_state, fh.cover_note_id, fh.head_rev_id, fh.updated_seq
+             FROM unnest($2::text[]) AS p(parent_id)
+             JOIN folder_heads fh ON fh.parent_folder_id = p.parent_id
+             WHERE fh.space_id = $1
+               AND fh.slug_fold = CASE WHEN p.parent_id = $3 THEN $4 ELSE $5 END
+               AND fh.lifecycle_state = 'active'
+               AND fh.is_root = 0
+               AND fh.is_project = 0",
         )
         .bind(space_id.as_str())
         .bind(&ids)
-        .bind(notarium_syntax::ability::ABILITIES_FOLDER_SLUG)
+        .bind(root_folder_id.as_str())
+        .bind(PROJECT_ABILITIES_FOLDER_SLUG)
+        .bind(ABILITIES_FOLDER_SLUG)
         .fetch(&mut **conn),
     };
     while let Some(raw) = rows.try_next().await.map_err(|err| {
@@ -1657,7 +1680,7 @@ pub(crate) async fn load_active_abilities_folders_batch_tx(
             internal_not_committed("sqlite_abilities_folders_batch", err.to_string())
         }
     })? {
-        let row = decode_folder_head_tuple(raw, remaining)?;
+        let row = raw.decode()?;
         if let Some(parent_id) = row.parent_folder_id.clone() {
             out.insert(parent_id, row);
         }
@@ -1693,6 +1716,7 @@ const NOTE_REVISIONS_BATCH_SQLITE: &str =
 pub(crate) struct NoteVisibilitySnapshot {
     pub parent_folder_id: FolderId,
     pub doc_class: DocClass,
+    pub memory_slot: Option<MemorySlotBinding>,
     pub lifecycle: Lifecycle,
     pub content_digest: Option<ContentDigest>,
 }
@@ -1726,6 +1750,7 @@ pub(crate) async fn load_note_revision_facts_batch_tx(
                 RevisionMetadataPayload::Note(note) => Some(NoteVisibilitySnapshot {
                     parent_folder_id: note.parent_folder_id,
                     doc_class: note.doc_class,
+                    memory_slot: note.memory_slot,
                     lifecycle: note.lifecycle,
                     content_digest: note.content_digest,
                 }),
@@ -1846,13 +1871,96 @@ pub(crate) struct FolderAncestryFacts {
     /// Whether a note placed directly in this folder is a logical root child.
     pub is_root_child: bool,
     pub folder_path: String,
+    /// Only unmarked leaf folders can serve as ability directories.
+    leaf_name: FolderName,
     pub project: Option<FolderId>,
+    /// Disjoint from both project and unassigned ordinary content.
+    pub space_service: bool,
     pub cover_note: Option<NoteId>,
     /// Most restrictive lifecycle across this folder and all of its ancestors.
     pub folder_lifecycle: Lifecycle,
 }
 
 impl FolderAncestryFacts {
+    pub(crate) fn root(row: AncestryRow) -> Self {
+        debug_assert!(row.is_root);
+        Self {
+            ancestors: vec![row.folder_id.clone()],
+            ancestor_revisions: vec![row.head_rev_id],
+            write_locked: row.write_locked,
+            is_root_child: true,
+            folder_path: String::new(),
+            leaf_name: FolderName::Ordinary,
+            project: row.is_project.then_some(row.folder_id),
+            space_service: false,
+            cover_note: row.cover_note,
+            folder_lifecycle: row.lifecycle,
+        }
+    }
+
+    /// The direct parent of an ability directory must own the scope.
+    /// A more distant project does not make an arbitrary subfolder eligible.
+    pub(crate) fn ability_scope(&self, space: &Space) -> Option<AbilityScope> {
+        use notarium_core::auth::SpaceKind;
+
+        if self.folder_lifecycle != Lifecycle::Active {
+            return None;
+        }
+        let parent = self.ancestors.get(1)?;
+        let under_root = self.ancestors.len() == 2;
+        match (self.leaf_name, under_root, self.project.as_ref()) {
+            (FolderName::Abilities, true, None) => Some(if space.kind == SpaceKind::Instance {
+                AbilityScope::Instance
+            } else {
+                AbilityScope::Space(space.id.clone())
+            }),
+            (FolderName::ProjectAbilities, true, Some(project))
+            | (FolderName::Abilities, false, Some(project))
+                if project == parent && space.kind != SpaceKind::Instance =>
+            {
+                Some(AbilityScope::Project(FolderRef {
+                    space_id: space.id.clone(),
+                    folder_id: project.clone(),
+                }))
+            }
+            _ => None,
+        }
+    }
+
+    /// The caller's folder mutation class selects a grant. Even a Profile-only
+    /// grant must use the folder's assignment when mutating the folder itself.
+    pub(crate) fn for_folder(&self, space: &Space, class: DocClass) -> ResourceFacts {
+        ResourceFacts {
+            space: space.clone(),
+            class,
+            project: self.project.clone(),
+            ancestor_folders: self.ancestors.clone(),
+            folder_write_locked: self.write_locked,
+            note: None,
+        }
+    }
+
+    /// Apply document-specific boundaries on a copy of the folder facts. Two
+    /// notes in the same root folder can have different authorization scopes.
+    pub(crate) fn for_resource(
+        mut self,
+        space: &Space,
+        class: DocClass,
+        memory_slot: Option<&MemorySlotBinding>,
+        note: Option<NoteId>,
+    ) -> (ResourceFacts, Self) {
+        let project_memory = memory_slot.is_some_and(MemorySlotBinding::is_project);
+        self.space_service |= class.is_space_service(self.is_root_child, project_memory);
+        if self.space_service {
+            self.project = None;
+        }
+        let facts = ResourceFacts {
+            note,
+            ..self.for_folder(space, class)
+        };
+        (facts, self)
+    }
+
     pub(crate) fn note_provenance(
         &self,
         note: &NoteId,
@@ -1886,7 +1994,6 @@ pub(crate) struct FolderAncestryCache {
     missing: HashSet<(SpaceId, FolderId)>,
     snapshot: Option<(HistoryScope, SpaceSeq)>,
     resolved: HashMap<(SpaceId, FolderId, bool), FolderAncestryFacts>,
-    ability_scopes: HashMap<(SpaceId, FolderId), Option<notarium_core::ports::AbilityScope>>,
 }
 
 #[derive(Clone)]
@@ -1904,9 +2011,88 @@ pub(crate) struct AncestryRow {
     pub(crate) updated_seq: Option<SpaceSeq>,
 }
 
-impl From<crate::runtime::FolderHeadRow> for AncestryRow {
-    fn from(row: crate::runtime::FolderHeadRow) -> Self {
-        Self {
+/// Access checks need the same narrow projection for a single folder and for
+/// a batch. Descriptions and display names can be large on every ancestor.
+#[derive(sqlx::FromRow)]
+pub(crate) struct RawAncestryRow {
+    folder_id: String,
+    parent_folder_id: Option<String>,
+    is_root: i32,
+    is_project: i32,
+    slug: String,
+    slug_fold: String,
+    write_locked: bool,
+    lifecycle_state: String,
+    cover_note_id: Option<String>,
+    head_rev_id: String,
+    updated_seq: i64,
+}
+
+impl RawAncestryRow {
+    pub(crate) const SELECT: &str =
+        "SELECT folder_id, parent_folder_id, is_root, is_project, slug, slug_fold,
+                write_lock_json IS NOT NULL AS write_locked, lifecycle_state, cover_note_id,
+                head_rev_id, updated_seq
+         FROM folder_heads WHERE space_id = $1 AND folder_id = $2";
+
+    pub(crate) fn from_sqlite(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            folder_id: row.get(0)?,
+            parent_folder_id: row.get(1)?,
+            is_root: row.get(2)?,
+            is_project: row.get(3)?,
+            slug: row.get(4)?,
+            slug_fold: row.get(5)?,
+            write_locked: row.get(6)?,
+            lifecycle_state: row.get(7)?,
+            cover_note_id: row.get(8)?,
+            head_rev_id: row.get(9)?,
+            updated_seq: row.get(10)?,
+        })
+    }
+
+    pub(crate) fn decode(self) -> Result<AncestryRow, PortError> {
+        Ok(AncestryRow {
+            folder_id: FolderId::parse(&self.folder_id)
+                .map_err(|_| internal_not_committed("corrupt_folder_id", "invalid folder_id"))?,
+            parent_folder_id: self
+                .parent_folder_id
+                .as_deref()
+                .map(FolderId::parse)
+                .transpose()
+                .map_err(|_| {
+                    internal_not_committed("corrupt_parent_folder", "invalid parent_folder_id")
+                })?,
+            is_root: self.is_root != 0,
+            is_project: self.is_project != 0,
+            slug: self.slug,
+            slug_fold: self.slug_fold,
+            write_locked: self.write_locked,
+            lifecycle: lifecycle_from_db(&self.lifecycle_state)?,
+            cover_note: self
+                .cover_note_id
+                .as_deref()
+                .map(NoteId::parse)
+                .transpose()
+                .map_err(|_| {
+                    internal_not_committed("corrupt_cover_note", "invalid cover_note_id")
+                })?,
+            head_rev_id: RevisionId::parse(&self.head_rev_id)
+                .map_err(|_| internal_not_committed("corrupt_folder_rev", "invalid head_rev_id"))?,
+            updated_seq: Some(i64_to_space_seq(self.updated_seq)?),
+        })
+    }
+}
+
+impl AncestryRow {
+    fn from_revision(rev: crate::runtime::StoredRevisionRecord) -> Result<Self, PortError> {
+        let RevisionMetadataPayload::Folder(row) = rev.metadata.payload else {
+            return Err(internal_not_committed(
+                "corrupt_folder_revision",
+                "expected folder metadata",
+            ));
+        };
+        Ok(Self {
             folder_id: row.folder_id,
             parent_folder_id: row.parent_folder_id,
             is_root: row.is_root,
@@ -1916,9 +2102,120 @@ impl From<crate::runtime::FolderHeadRow> for AncestryRow {
             write_locked: row.write_locked,
             lifecycle: row.lifecycle,
             cover_note: row.cover_note_id,
-            head_rev_id: row.head_rev_id,
+            head_rev_id: rev.revision_id,
+            updated_seq: Some(rev.visibility_seq),
+        })
+    }
+}
+
+impl From<&crate::runtime::FolderHeadRow> for AncestryRow {
+    fn from(row: &crate::runtime::FolderHeadRow) -> Self {
+        Self {
+            folder_id: row.folder_id.clone(),
+            parent_folder_id: row.parent_folder_id.clone(),
+            is_root: row.is_root,
+            is_project: row.is_project,
+            slug: row.slug.clone(),
+            slug_fold: row.slug_fold.clone(),
+            write_locked: row.write_locked,
+            lifecycle: row.lifecycle,
+            cover_note: row.cover_note_id.clone(),
+            head_rev_id: row.head_rev_id.clone(),
             updated_seq: row.updated_seq,
         }
+    }
+}
+
+/// Shared by the SQLx, native SQLite and historical readers. Walk from the
+/// leaf up to the root (or a cached ancestor), then resolve project boundaries
+/// in path order without materializing intermediate paths.
+#[derive(Default)]
+pub(crate) struct FolderChain {
+    rows: Vec<AncestryRow>,
+    visited: HashSet<FolderId>,
+}
+
+impl FolderChain {
+    pub(crate) fn push(&mut self, row: AncestryRow) -> Result<FolderId, PortError> {
+        if self.rows.len() >= MAX_FOLDER_DEPTH {
+            return Err(internal_not_committed(
+                "folder_depth_exceeded",
+                "folder tree exceeded MAX_FOLDER_DEPTH",
+            ));
+        }
+        if !self.visited.insert(row.folder_id.clone()) {
+            return Err(internal_not_committed(
+                "folder_cycle_detected",
+                "corrupt cycle in folder_heads",
+            ));
+        }
+        let parent = row.parent_folder_id.clone().ok_or_else(|| {
+            internal_not_committed(
+                "non_root_missing_parent",
+                "non-root folder missing parent_folder_id",
+            )
+        })?;
+        self.rows.push(row);
+        Ok(parent)
+    }
+
+    pub(crate) fn resolve(
+        self,
+        mut base: FolderAncestryFacts,
+    ) -> Result<FolderAncestryFacts, PortError> {
+        let Some(leaf) = self.rows.first() else {
+            return Ok(base);
+        };
+        if self.rows.len() + base.ancestors.len() > MAX_FOLDER_DEPTH + 1 {
+            return Err(internal_not_committed(
+                "folder_depth_exceeded",
+                "folder tree exceeded MAX_FOLDER_DEPTH",
+            ));
+        }
+        if base.ancestors.iter().any(|id| self.visited.contains(id)) {
+            return Err(internal_not_committed(
+                "folder_cycle_detected",
+                "corrupt cycle in folder_heads",
+            ));
+        }
+        // Only the Space-level .abilities interrupts inheritance. A project's
+        // .abilities directory (or .project-abilities at the root) stays in it.
+        if base.is_root_child
+            && self
+                .rows
+                .last()
+                .is_some_and(|row| row.slug_fold == notarium_syntax::ability::ABILITIES_FOLDER_SLUG)
+        {
+            base.space_service = true;
+            base.project = None;
+        }
+        base.leaf_name = if leaf.is_project {
+            FolderName::Ordinary
+        } else {
+            FolderName::classify(&leaf.slug_fold)
+        };
+        base.cover_note = leaf.cover_note.clone();
+        base.is_root_child = false;
+        base.folder_path
+            .reserve(self.rows.iter().map(|row| row.slug.len() + 1).sum());
+        for row in self.rows.iter().rev() {
+            if !base.folder_path.is_empty() {
+                base.folder_path.push('/');
+            }
+            base.folder_path.push_str(&row.slug);
+            if row.is_project && !base.space_service {
+                base.project = Some(row.folder_id.clone());
+            }
+            base.write_locked |= row.write_locked;
+            base.folder_lifecycle = combine_lifecycle(base.folder_lifecycle, row.lifecycle);
+        }
+        (base.ancestors, base.ancestor_revisions) = self
+            .rows
+            .into_iter()
+            .map(|row| (row.folder_id, row.head_rev_id))
+            .chain(base.ancestors.into_iter().zip(base.ancestor_revisions))
+            .unzip();
+        Ok(base)
     }
 }
 
@@ -1972,28 +2269,11 @@ impl HistoricalFolderCache {
                 .push((SpaceSeq::ZERO, next_seq, None));
             return Ok(None);
         };
-        let RevisionMetadataPayload::Folder(row) = rev.metadata.payload else {
-            return Err(internal_not_committed(
-                "corrupt_folder_revision",
-                "expected folder metadata",
-            ));
-        };
+        let visibility_seq = rev.visibility_seq;
+        let anc_row = AncestryRow::from_revision(rev)?;
         let next_seq = next_folder_revision_seq_tx(tx, scope, folder, cutoff).await?;
-        let anc_row = AncestryRow {
-            folder_id: row.folder_id,
-            parent_folder_id: row.parent_folder_id,
-            is_root: row.is_root,
-            is_project: row.is_project,
-            slug: row.slug,
-            slug_fold: row.slug_fold,
-            write_locked: row.write_locked,
-            lifecycle: row.lifecycle,
-            cover_note: row.cover_note_id,
-            head_rev_id: rev.revision_id,
-            updated_seq: Some(rev.visibility_seq),
-        };
         self.intervals.entry(key).or_default().push((
-            rev.visibility_seq,
+            visibility_seq,
             next_seq,
             Some(anc_row.clone()),
         ));
@@ -2023,87 +2303,28 @@ impl HistoricalFolderCache {
         live: &FolderAncestryCache,
         parent_folder_id: &FolderId,
         class: DocClass,
+        memory_slot: Option<&MemorySlotBinding>,
         note: Option<NoteId>,
         require_active_folders: bool,
     ) -> Result<(ResourceFacts, FolderAncestryFacts), PortError> {
         if scope.space_id != space.id {
             return Err(DomainError::validation(ValidationReason::ScopeMismatch).into());
         }
-        let mut ancestors = Vec::new();
-        let mut ancestor_revisions = Vec::new();
-        let mut segments_rev = Vec::new();
-        let mut visited = BTreeSet::new();
-        let mut write_locked = false;
+        let mut chain = FolderChain::default();
         let mut current = parent_folder_id.clone();
-        let mut project = None;
-        let mut cover_note = None;
-        let mut folder_lifecycle = Lifecycle::Active;
-
-        for _depth in 0..=MAX_FOLDER_DEPTH {
-            if !visited.insert(current.clone()) {
-                return Err(internal_not_committed(
-                    "folder_cycle_detected",
-                    "corrupt cycle in folder_heads",
-                ));
-            }
+        loop {
             let row = self
                 .load_row_at_cut(tx, scope, cutoff, live, &current)
                 .await?;
             if require_active_folders && row.lifecycle != Lifecycle::Active {
                 return Err(DomainError::ResourceNotFound.into());
             }
-            folder_lifecycle = combine_lifecycle(folder_lifecycle, row.lifecycle);
-            if row.write_locked {
-                write_locked = true;
-            }
-            if ancestors.is_empty() {
-                cover_note = row.cover_note;
-            }
-            if row.is_project && project.is_none() {
-                project = Some(row.folder_id.clone());
-            }
-            ancestors.push(row.folder_id.clone());
-            ancestor_revisions.push(row.head_rev_id.clone());
             if row.is_root {
-                segments_rev.reverse();
-                let folder_path = if segments_rev.is_empty() {
-                    String::new()
-                } else {
-                    segments_rev.join("/")
-                };
-                let is_root_child = ancestors.len() == 1;
-                let anc = FolderAncestryFacts {
-                    ancestors,
-                    ancestor_revisions,
-                    write_locked,
-                    is_root_child,
-                    folder_path,
-                    project,
-                    cover_note,
-                    folder_lifecycle,
-                };
-                let facts = ResourceFacts {
-                    space: space.clone(),
-                    class,
-                    project: anc.project.clone(),
-                    ancestor_folders: anc.ancestors.clone(),
-                    folder_write_locked: anc.write_locked,
-                    note,
-                };
-                return Ok((facts, anc));
+                let anc = chain.resolve(FolderAncestryFacts::root(row))?;
+                return Ok(anc.for_resource(space, class, memory_slot, note));
             }
-            segments_rev.push(row.slug);
-            current = row.parent_folder_id.ok_or_else(|| {
-                internal_not_committed(
-                    "non_root_missing_parent",
-                    "non-root folder missing parent_folder_id",
-                )
-            })?;
+            current = chain.push(row)?;
         }
-        Err(internal_not_committed(
-            "folder_depth_exceeded",
-            "folder tree exceeded MAX_FOLDER_DEPTH",
-        ))
     }
 }
 
@@ -2162,25 +2383,6 @@ impl FolderAncestryCache {
         self.rows.insert(key, row);
     }
 
-    pub(crate) fn cached_ability_scope(
-        &self,
-        space_id: &SpaceId,
-        folder_id: &FolderId,
-    ) -> Option<Option<&notarium_core::ports::AbilityScope>> {
-        self.ability_scopes
-            .get(&(space_id.clone(), folder_id.clone()))
-            .map(Option::as_ref)
-    }
-
-    pub(crate) fn cache_ability_scope(
-        &mut self,
-        space_id: SpaceId,
-        folder_id: FolderId,
-        scope: Option<notarium_core::ports::AbilityScope>,
-    ) {
-        self.ability_scopes.insert((space_id, folder_id), scope);
-    }
-
     pub(crate) async fn get_or_load_row_opt_tx(
         &mut self,
         tx: &mut BackendConn<'_>,
@@ -2194,17 +2396,28 @@ impl FolderAncestryCache {
         if self.missing.contains(&key) {
             return Ok(None);
         }
-        match self.load_row(tx, space_id, folder_id).await {
-            Ok(fetched) => {
-                self.rows.insert(key, fetched.clone());
-                Ok(Some(fetched))
-            }
-            Err(PortError::Domain(DomainError::ResourceNotFound)) => {
-                self.missing.insert(key);
-                Ok(None)
-            }
-            Err(err) => Err(err),
+        let Some((scope, cutoff)) = &self.snapshot else {
+            // Load the rest of the live chain in one database round trip,
+            // including when the caller supplied only the leaf row.
+            self.preload_batch_tx(tx, space_id, std::slice::from_ref(folder_id))
+                .await?;
+            return Ok(self.rows.get(&key).cloned());
+        };
+        if &scope.space_id != space_id {
+            return Err(DomainError::validation(ValidationReason::ScopeMismatch).into());
         }
+        let rev = crate::runtime::read_immutable_revision_tx(
+            tx,
+            scope,
+            "folder",
+            folder_id.as_str(),
+            *cutoff,
+        )
+        .await?
+        .ok_or_else(|| DomainError::validation(ValidationReason::CursorStale))?;
+        let row = AncestryRow::from_revision(rev)?;
+        self.rows.insert(key, row.clone());
+        Ok(Some(row))
     }
 
     pub(crate) fn any_updated_after(
@@ -2247,39 +2460,25 @@ impl FolderAncestryCache {
         if missing.is_empty() {
             return Ok(());
         }
-        #[allow(clippy::type_complexity)]
-        type RawAncRow = (
-            String,
-            Option<String>,
-            i32,
-            i32,
-            String,
-            String,
-            Option<String>,
-            String,
-            Option<String>,
-            String,
-            i64,
-        );
         for chunk in missing.chunks(200) {
-            let rows: Vec<RawAncRow> = match tx {
+            let rows: Vec<RawAncestryRow> = match tx {
                 BackendConn::Sqlite(conn) => {
                     let seed_json = serde_json::to_string(chunk)
                         .map_err(|_| DomainError::validation(ValidationReason::InvalidState))?;
                     sqlx::query_as(
                         "WITH RECURSIVE anc(
                              folder_id, parent_folder_id, is_root, is_project, slug, slug_fold,
-                             write_lock_json, lifecycle_state, cover_note_id, head_rev_id, updated_seq
+                             write_locked, lifecycle_state, cover_note_id, head_rev_id, updated_seq
                          ) AS (
                              SELECT f.folder_id, f.parent_folder_id, CAST(f.is_root AS INTEGER),
-                                    CAST(f.is_project AS INTEGER), f.slug, f.slug_fold, f.write_lock_json,
+                                    CAST(f.is_project AS INTEGER), f.slug, f.slug_fold, f.write_lock_json IS NOT NULL,
                                     f.lifecycle_state, f.cover_note_id, f.head_rev_id, f.updated_seq
                              FROM json_each(?2) s
                              CROSS JOIN folder_heads f
                              WHERE f.space_id = ?1 AND f.folder_id = s.value
                              UNION
                              SELECT p.folder_id, p.parent_folder_id, CAST(p.is_root AS INTEGER),
-                                    CAST(p.is_project AS INTEGER), p.slug, p.slug_fold, p.write_lock_json,
+                                    CAST(p.is_project AS INTEGER), p.slug, p.slug_fold, p.write_lock_json IS NOT NULL,
                                     p.lifecycle_state, p.cover_note_id, p.head_rev_id, p.updated_seq
                              FROM anc a
                              CROSS JOIN folder_heads p
@@ -2287,7 +2486,7 @@ impl FolderAncestryCache {
                                AND a.parent_folder_id IS NOT NULL AND a.is_root = 0
                          )
                          SELECT folder_id, parent_folder_id, is_root, is_project, slug, slug_fold,
-                                write_lock_json, lifecycle_state, cover_note_id, head_rev_id, updated_seq
+                                write_locked, lifecycle_state, cover_note_id, head_rev_id, updated_seq
                          FROM anc",
                     )
                     .bind(space_id.as_str())
@@ -2301,16 +2500,16 @@ impl FolderAncestryCache {
                 BackendConn::Postgres(conn) => sqlx::query_as(
                     "WITH RECURSIVE anc(
                          folder_id, parent_folder_id, is_root, is_project, slug, slug_fold,
-                         write_lock_json, lifecycle_state, cover_note_id, head_rev_id, updated_seq
+                         write_locked, lifecycle_state, cover_note_id, head_rev_id, updated_seq
                      ) AS (
                          SELECT f.folder_id, f.parent_folder_id, CAST(f.is_root AS INTEGER),
-                                CAST(f.is_project AS INTEGER), f.slug, f.slug_fold, f.write_lock_json,
+                                CAST(f.is_project AS INTEGER), f.slug, f.slug_fold, f.write_lock_json IS NOT NULL,
                                 f.lifecycle_state, f.cover_note_id, f.head_rev_id, f.updated_seq
                          FROM folder_heads f
                          WHERE f.space_id = $1 AND f.folder_id = ANY($2::text[])
                          UNION
                          SELECT p.folder_id, p.parent_folder_id, CAST(p.is_root AS INTEGER),
-                                CAST(p.is_project AS INTEGER), p.slug, p.slug_fold, p.write_lock_json,
+                                CAST(p.is_project AS INTEGER), p.slug, p.slug_fold, p.write_lock_json IS NOT NULL,
                                 p.lifecycle_state, p.cover_note_id, p.head_rev_id, p.updated_seq
                          FROM anc a
                          JOIN folder_heads p
@@ -2318,7 +2517,7 @@ impl FolderAncestryCache {
                          WHERE a.parent_folder_id IS NOT NULL AND a.is_root = 0
                      )
                      SELECT folder_id, parent_folder_id, is_root, is_project, slug, slug_fold,
-                            write_lock_json, lifecycle_state, cover_note_id, head_rev_id, updated_seq
+                            write_locked, lifecycle_state, cover_note_id, head_rev_id, updated_seq
                      FROM anc",
                 )
                 .bind(space_id.as_str())
@@ -2327,66 +2526,8 @@ impl FolderAncestryCache {
                 .await
                 .map_err(|err| crate::runtime::pg_read_error("pg_preload_folder_ancestry", err))?,
             };
-            for (
-                fid_raw,
-                parent_raw,
-                is_root_raw,
-                is_project_raw,
-                slug,
-                slug_fold,
-                write_lock_json,
-                lc_raw,
-                cover_raw,
-                head_rev_raw,
-                updated_seq_raw,
-            ) in rows
-            {
-                let folder_id = FolderId::parse(&fid_raw).map_err(|_| {
-                    internal_not_committed("corrupt_folder_id", "invalid preloaded folder_id")
-                })?;
-                let parent_folder_id = parent_raw
-                    .as_deref()
-                    .map(FolderId::parse)
-                    .transpose()
-                    .map_err(|_| {
-                        internal_not_committed(
-                            "corrupt_parent_folder_id",
-                            "invalid preloaded parent_folder_id",
-                        )
-                    })?;
-                let cover_note = cover_raw
-                    .as_deref()
-                    .map(NoteId::parse)
-                    .transpose()
-                    .map_err(|_| {
-                        internal_not_committed(
-                            "corrupt_cover_note_id",
-                            "invalid preloaded cover_note_id",
-                        )
-                    })?;
-                let head_rev_id = RevisionId::parse(&head_rev_raw).map_err(|_| {
-                    internal_not_committed("corrupt_folder_rev_id", "invalid preloaded head_rev_id")
-                })?;
-                let lifecycle = crate::codec::lifecycle_from_db(&lc_raw)?;
-                let updated_seq = Some(crate::codec::i64_to_space_seq(updated_seq_raw)?);
-                let key = (space_id.clone(), folder_id.clone());
-                self.missing.remove(&key);
-                self.rows.insert(
-                    key,
-                    AncestryRow {
-                        folder_id,
-                        parent_folder_id,
-                        is_root: is_root_raw != 0,
-                        is_project: is_project_raw != 0,
-                        slug,
-                        slug_fold,
-                        write_locked: write_lock_json.is_some(),
-                        lifecycle,
-                        cover_note,
-                        head_rev_id,
-                        updated_seq,
-                    },
-                );
+            for row in rows {
+                self.insert_preloaded_row(space_id.clone(), row.decode()?);
             }
             for raw_id in chunk {
                 if let Ok(fid) = FolderId::parse(raw_id) {
@@ -2408,63 +2549,6 @@ impl FolderAncestryCache {
         self.rows.get(&(space_id.clone(), folder_id.clone()))
     }
 
-    pub(crate) fn cached_is_active_root_project(
-        &self,
-        space_id: &SpaceId,
-        folder_id: &FolderId,
-        root_folder_id: &FolderId,
-    ) -> Option<bool> {
-        self.rows
-            .get(&(space_id.clone(), folder_id.clone()))
-            .map(|row| {
-                row.lifecycle == Lifecycle::Active
-                    && row.is_project
-                    && row.parent_folder_id.as_ref() == Some(root_folder_id)
-            })
-    }
-
-    async fn load_row(
-        &self,
-        tx: &mut BackendConn<'_>,
-        space: &SpaceId,
-        folder: &FolderId,
-    ) -> Result<AncestryRow, PortError> {
-        let Some((scope, cutoff)) = &self.snapshot else {
-            return Ok(load_folder_head_row(tx, space, folder).await?.into());
-        };
-        if &scope.space_id != space {
-            return Err(DomainError::validation(ValidationReason::ScopeMismatch).into());
-        }
-        let rev = crate::runtime::read_immutable_revision_tx(
-            tx,
-            scope,
-            "folder",
-            folder.as_str(),
-            *cutoff,
-        )
-        .await?
-        .ok_or_else(|| DomainError::validation(ValidationReason::CursorStale))?;
-        let RevisionMetadataPayload::Folder(row) = rev.metadata.payload else {
-            return Err(internal_not_committed(
-                "corrupt_folder_revision",
-                "expected folder metadata",
-            ));
-        };
-        Ok(AncestryRow {
-            folder_id: row.folder_id,
-            parent_folder_id: row.parent_folder_id,
-            is_root: row.is_root,
-            is_project: row.is_project,
-            slug: row.slug,
-            slug_fold: row.slug_fold,
-            write_locked: row.write_locked,
-            lifecycle: row.lifecycle,
-            cover_note: row.cover_note_id,
-            head_rev_id: rev.revision_id,
-            updated_seq: Some(rev.visibility_seq),
-        })
-    }
-
     pub(crate) async fn load_ancestry_tx(
         &mut self,
         tx: &mut BackendConn<'_>,
@@ -2477,118 +2561,31 @@ impl FolderAncestryCache {
         {
             return Err(DomainError::validation(ValidationReason::ScopeMismatch).into());
         }
-        if let Some(cached) =
-            self.resolved
-                .get(&(space_id.clone(), folder_id.clone(), require_all_active))
-        {
-            return Ok(cached.clone());
-        }
-
-        let mut chain: Vec<AncestryRow> = Vec::new();
-        let mut visited = HashSet::new();
+        let mut chain = FolderChain::default();
         let mut current = folder_id.clone();
-
-        let mut acc = loop {
-            if chain.len() > MAX_FOLDER_DEPTH {
-                return Err(internal_not_committed(
-                    "folder_depth_exceeded",
-                    "folder tree exceeded MAX_FOLDER_DEPTH",
-                ));
-            }
-            if let Some(cached) =
-                self.resolved
-                    .get(&(space_id.clone(), current.clone(), require_all_active))
-            {
+        let base = loop {
+            let key = (space_id.clone(), current.clone(), require_all_active);
+            if let Some(cached) = self.resolved.get(&key) {
                 break cached.clone();
             }
             let Some(row) = self.get_or_load_row_opt_tx(tx, space_id, &current).await? else {
                 return Err(DomainError::ResourceNotFound.into());
             };
-
             if require_all_active && row.lifecycle != Lifecycle::Active {
                 return Err(DomainError::ResourceNotFound.into());
             }
-
             if row.is_root {
-                let root_facts = FolderAncestryFacts {
-                    ancestors: vec![row.folder_id.clone()],
-                    ancestor_revisions: vec![row.head_rev_id.clone()],
-                    write_locked: row.write_locked,
-                    is_root_child: true,
-                    folder_path: String::new(),
-                    project: None,
-                    cover_note: row.cover_note,
-                    folder_lifecycle: row.lifecycle,
-                };
-                self.resolved.insert(
-                    (space_id.clone(), row.folder_id.clone(), require_all_active),
-                    root_facts.clone(),
-                );
-                break root_facts;
+                let root = FolderAncestryFacts::root(row);
+                self.resolved.insert(key, root.clone());
+                break root;
             }
-
-            if !visited.insert(row.folder_id.clone()) {
-                return Err(internal_not_committed(
-                    "folder_cycle_detected",
-                    "corrupt cycle in folder_heads",
-                ));
-            }
-            let next_parent = row.parent_folder_id.clone().ok_or_else(|| {
-                internal_not_committed(
-                    "non_root_missing_parent",
-                    "non-root folder missing parent_folder_id",
-                )
-            })?;
-            chain.push(row);
-            current = next_parent;
+            current = chain.push(row)?;
         };
 
-        if chain.is_empty() {
-            return Ok(acc);
+        if chain.rows.is_empty() {
+            return Ok(base);
         }
-        // A cached ancestor contributes its whole chain, including the root.
-        if chain.len() + acc.ancestors.len() > MAX_FOLDER_DEPTH + 1 {
-            return Err(internal_not_committed(
-                "folder_depth_exceeded",
-                "folder tree exceeded MAX_FOLDER_DEPTH",
-            ));
-        }
-        if acc.ancestors.iter().any(|id| visited.contains(id)) {
-            return Err(internal_not_committed(
-                "folder_cycle_detected",
-                "corrupt cycle in folder_heads",
-            ));
-        }
-
-        // Build one path from root to leaf. Intermediate folders already have
-        // cached rows and need no copies of their paths or ancestor lists.
-        acc.folder_path
-            .reserve(chain.iter().map(|row| row.slug.len() + 1).sum());
-        for row in chain.iter().rev() {
-            if !acc.folder_path.is_empty() {
-                acc.folder_path.push('/');
-            }
-            acc.folder_path.push_str(&row.slug);
-            if row.is_project {
-                acc.project = Some(row.folder_id.clone());
-            }
-            acc.write_locked |= row.write_locked;
-            acc.folder_lifecycle = combine_lifecycle(acc.folder_lifecycle, row.lifecycle);
-        }
-        let cover_note = chain[0].cover_note.clone();
-        // Keep identifiers and revisions in the opposite order, leaf first.
-        let (ancestors, ancestor_revisions) = chain
-            .into_iter()
-            .map(|row| (row.folder_id, row.head_rev_id))
-            .chain(acc.ancestors.into_iter().zip(acc.ancestor_revisions))
-            .unzip();
-        let facts = FolderAncestryFacts {
-            ancestors,
-            ancestor_revisions,
-            is_root_child: false,
-            cover_note,
-            ..acc
-        };
+        let facts = chain.resolve(base)?;
         self.resolved.insert(
             (space_id.clone(), folder_id.clone(), require_all_active),
             facts.clone(),
@@ -2620,6 +2617,7 @@ impl FolderAncestryCache {
                 space,
                 &head.parent_folder_id,
                 head.doc_class,
+                head.memory_slot.as_ref(),
                 Some(head.note_id.clone()),
                 active_only,
             )
@@ -2638,21 +2636,14 @@ impl FolderAncestryCache {
         space: &Space,
         parent_folder_id: &FolderId,
         class: DocClass,
+        memory_slot: Option<&MemorySlotBinding>,
         note: Option<NoteId>,
         require_active_folders: bool,
     ) -> Result<(ResourceFacts, FolderAncestryFacts), PortError> {
         let anc = self
             .load_ancestry_tx(tx, &space.id, parent_folder_id, require_active_folders)
             .await?;
-        let facts = ResourceFacts {
-            space: space.clone(),
-            class,
-            project: anc.project.clone(),
-            ancestor_folders: anc.ancestors.clone(),
-            folder_write_locked: anc.write_locked,
-            note,
-        };
-        Ok((facts, anc))
+        Ok(anc.for_resource(space, class, memory_slot, note))
     }
 
     /// Check the lineage already loaded while resolving the resource facts.
@@ -2661,27 +2652,6 @@ impl FolderAncestryCache {
             self.rows
                 .get(&(space_id.clone(), id.clone()))
                 .is_some_and(|row| row.lifecycle == Lifecycle::Active)
-        })
-    }
-
-    pub(crate) fn enclosing_project(
-        &self,
-        space_id: &SpaceId,
-        ancestry: &FolderAncestryFacts,
-    ) -> Option<FolderId> {
-        self.enclosing_project_in(space_id, &ancestry.ancestors)
-    }
-
-    pub(crate) fn enclosing_project_in(
-        &self,
-        space_id: &SpaceId,
-        ancestors: &[FolderId],
-    ) -> Option<FolderId> {
-        ancestors.iter().find_map(|id| {
-            self.rows
-                .get(&(space_id.clone(), id.clone()))
-                .filter(|row| row.is_project && row.lifecycle == Lifecycle::Active)
-                .map(|_| id.clone())
         })
     }
 }
@@ -2694,71 +2664,9 @@ pub(crate) async fn load_folder_ancestry_tx(
     folder_id: &FolderId,
     require_all_active: bool,
 ) -> Result<FolderAncestryFacts, PortError> {
-    let mut ancestors = Vec::new();
-    let mut ancestor_revisions = Vec::new();
-    let mut segments_rev = Vec::new();
-    let mut visited = BTreeSet::new();
-    let mut write_locked = false;
-    let mut current = folder_id.clone();
-    let mut project = None;
-    let mut cover_note = None;
-    let mut folder_lifecycle = Lifecycle::Active;
-
-    for _depth in 0..=MAX_FOLDER_DEPTH {
-        if !visited.insert(current.clone()) {
-            return Err(internal_not_committed(
-                "folder_cycle_detected",
-                "corrupt cycle in folder_heads",
-            ));
-        }
-        let row = load_folder_head_row(tx, space_id, &current).await?;
-        if require_all_active && row.lifecycle != Lifecycle::Active {
-            return Err(DomainError::ResourceNotFound.into());
-        }
-        folder_lifecycle = combine_lifecycle(folder_lifecycle, row.lifecycle);
-        if row.write_locked {
-            write_locked = true;
-        }
-        if ancestors.is_empty() {
-            cover_note = row.cover_note_id;
-        }
-        if row.is_project && project.is_none() {
-            project = Some(row.folder_id.clone());
-        }
-        ancestors.push(row.folder_id.clone());
-        ancestor_revisions.push(row.head_rev_id.clone());
-        if row.is_root {
-            segments_rev.reverse();
-            let folder_path = if segments_rev.is_empty() {
-                String::new()
-            } else {
-                segments_rev.join("/")
-            };
-            let is_root_child = ancestors.len() == 1;
-            return Ok(FolderAncestryFacts {
-                ancestors,
-                ancestor_revisions,
-                write_locked,
-                is_root_child,
-                folder_path,
-                project,
-                cover_note,
-                folder_lifecycle,
-            });
-        }
-        segments_rev.push(row.slug);
-        current = row.parent_folder_id.ok_or_else(|| {
-            internal_not_committed(
-                "non_root_missing_parent",
-                "non-root folder missing parent_folder_id",
-            )
-        })?;
-    }
-
-    Err(internal_not_committed(
-        "folder_depth_exceeded",
-        "folder tree exceeded MAX_FOLDER_DEPTH",
-    ))
+    FolderAncestryCache::default()
+        .load_ancestry_tx(tx, space_id, folder_id, require_all_active)
+        .await
 }
 
 pub(crate) async fn build_resource_facts_tx(
@@ -2766,20 +2674,13 @@ pub(crate) async fn build_resource_facts_tx(
     space: &Space,
     parent_folder_id: &FolderId,
     class: DocClass,
+    memory_slot: Option<&MemorySlotBinding>,
     note: Option<NoteId>,
     require_active_folders: bool,
 ) -> Result<(ResourceFacts, FolderAncestryFacts), PortError> {
     let anc =
         load_folder_ancestry_tx(tx, &space.id, parent_folder_id, require_active_folders).await?;
-    let facts = ResourceFacts {
-        space: space.clone(),
-        class,
-        project: anc.project.clone(),
-        ancestor_folders: anc.ancestors.clone(),
-        folder_write_locked: anc.write_locked,
-        note,
-    };
-    Ok((facts, anc))
+    Ok(anc.for_resource(space, class, memory_slot, note))
 }
 
 pub(crate) async fn authorized_collision_revision_tx(
@@ -2799,6 +2700,7 @@ pub(crate) async fn authorized_collision_revision_tx(
         space,
         &head.parent_folder_id,
         head.doc_class,
+        head.memory_slot.as_ref(),
         Some(head.note_id.clone()),
         false,
     )
@@ -2846,15 +2748,23 @@ pub(crate) async fn active_note_sibling_exists_tx(
     Ok(found.is_some())
 }
 
+/// `container_id` is the proposed parent of the ability directory. Only the
+/// Space root can host the separate directory for its own project.
 pub(crate) async fn is_abilities_container_tx(
     tx: &mut BackendConn<'_>,
     live_space: &crate::SpaceRecord,
     container_id: &FolderId,
+    slug_fold: &str,
 ) -> Result<bool, PortError> {
-    if container_id == &live_space.root_folder_id {
+    use notarium_syntax::ability::{ABILITIES_FOLDER_SLUG, project_abilities_folder_slug};
+
+    let root = container_id == &live_space.root_folder_id;
+    if root && slug_fold == ABILITIES_FOLDER_SLUG {
         return Ok(true);
     }
-    if live_space.space.kind == notarium_core::auth::SpaceKind::Instance {
+    if slug_fold != project_abilities_folder_slug(root)
+        || live_space.space.kind == notarium_core::auth::SpaceKind::Instance
+    {
         return Ok(false);
     }
     let container = match load_folder_head_row(tx, &live_space.scope.space_id, container_id).await {
@@ -2862,9 +2772,7 @@ pub(crate) async fn is_abilities_container_tx(
         Err(PortError::Domain(DomainError::ResourceNotFound)) => return Ok(false),
         Err(err) => return Err(err),
     };
-    Ok(container.lifecycle == Lifecycle::Active
-        && container.is_project
-        && container.parent_folder_id.as_ref() == Some(&live_space.root_folder_id))
+    Ok(container.lifecycle == Lifecycle::Active && container.is_project)
 }
 
 pub(crate) async fn count_active_skill_notes_capped_tx(
@@ -2922,42 +2830,24 @@ pub(crate) async fn count_active_skill_notes_capped_tx(
 }
 
 /// Atomically prevents inserting, moving, or restoring a `DocClass::Skill` note
-/// into a structural `.abilities/` folder once `MAX_ABILITIES_PER_FOLDER` active
+/// into an ability directory once `MAX_ABILITIES_PER_FOLDER` active
 /// ability notes are already present, keeping catalog reads and `start_session`
 /// bootstrap healthy.
 pub(crate) async fn enforce_abilities_folder_note_cap_tx(
     tx: &mut BackendConn<'_>,
     live_space: &crate::SpaceRecord,
-    parent_folder_id: &FolderId,
+    parent: &FolderAncestryFacts,
     doc_class: DocClass,
     exclude_note_id: Option<&NoteId>,
 ) -> Result<(), PortError> {
-    if doc_class != DocClass::Skill || parent_folder_id == &live_space.root_folder_id {
-        return Ok(());
-    }
-    let parent = match load_folder_head_row(tx, &live_space.scope.space_id, parent_folder_id).await
-    {
-        Ok(row) => row,
-        Err(PortError::Domain(DomainError::ResourceNotFound)) => return Ok(()),
-        Err(err) => return Err(err),
-    };
-    if parent.lifecycle != Lifecycle::Active
-        || parent.is_project
-        || parent.slug_fold != notarium_syntax::ability::ABILITIES_FOLDER_SLUG
-    {
-        return Ok(());
-    }
-    let Some(container_id) = parent.parent_folder_id.as_ref() else {
-        return Ok(());
-    };
-    if !is_abilities_container_tx(tx, live_space, container_id).await? {
+    if doc_class != DocClass::Skill || parent.ability_scope(&live_space.space).is_none() {
         return Ok(());
     }
     let cap = notarium_core::ports::MAX_ABILITIES_PER_FOLDER;
     let existing = count_active_skill_notes_capped_tx(
         tx,
         &live_space.scope.space_id,
-        parent_folder_id,
+        &parent.ancestors[0],
         exclude_note_id,
         cap,
     )
@@ -4241,7 +4131,8 @@ async fn batch_note_heads_read_only_placement_and_revision_fields() {
         "CREATE TEMP TABLE note_heads AS SELECT ?1 AS space_id, ?2 AS note_id,
                 ?3 AS parent_folder_id, 'Test' AS slug, 'test' AS slug_fold,
                 'user-doc' AS doc_class, ?4 AS head_rev_id, ?5 AS content_blake3,
-                'active' AS lifecycle_state, 9 AS updated_seq",
+                'active' AS lifecycle_state, 9 AS updated_seq, NULL AS memory_slot_kind,
+                NULL AS memory_slot_owner, NULL AS memory_slot_category",
     )
     .bind(space.as_str())
     .bind(note.as_str())
@@ -4269,6 +4160,32 @@ async fn batch_note_heads_read_only_placement_and_revision_fields() {
     assert_eq!(head.content_digest, Some(digest));
     assert_eq!(head.lifecycle, Lifecycle::Active);
     assert_eq!(head.updated_seq.get(), 9);
+    assert!(head.memory_slot.is_none());
+
+    sqlx::query(
+        "UPDATE note_heads SET doc_class = 'agent-memory',
+                 memory_slot_kind = 'project', memory_slot_owner = parent_folder_id,
+                 memory_slot_category = 'topic'",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    let mut tx = BackendConn::Sqlite(&mut conn);
+    let heads = load_note_heads_batch_tx(&mut tx, &space, std::slice::from_ref(&note))
+        .await
+        .unwrap();
+    assert_eq!(
+        heads[&note].memory_slot,
+        Some(MemorySlotBinding {
+            target: MemoryTarget::Project {
+                folder: FolderRef {
+                    space_id: space,
+                    folder_id: parent
+                }
+            },
+            category: "topic".into(),
+        })
+    );
 }
 
 #[tokio::test]
@@ -4334,6 +4251,7 @@ async fn receipt_and_egress_metadata_survive_large_evaluated_fields() {
             slug_fold: "note".into(),
             title: "Note".into(),
             doc_class: DocClass::UserDoc,
+            memory_slot: None,
             lifecycle: Lifecycle::Active,
             visibility_mask: 0,
             byte_size: 10,
@@ -4393,6 +4311,179 @@ async fn receipt_and_egress_metadata_survive_large_evaluated_fields() {
         assert_eq!(
             facts.content_digest,
             Some(ContentDigest::from_bytes([5; 32]))
+        );
+    }
+}
+
+#[tokio::test]
+async fn cached_and_historical_facts_keep_root_services_out_of_projects() {
+    use notarium_core::auth::{SpaceKind, SpaceLifecycle};
+    use sqlx::Connection;
+
+    let mut conn = sqlx::SqliteConnection::connect("sqlite::memory:")
+        .await
+        .unwrap();
+    sqlx::query(
+        "CREATE TABLE folder_heads (
+            space_id TEXT, folder_id TEXT, parent_folder_id TEXT, is_root INTEGER,
+            is_project INTEGER, slug TEXT, slug_fold TEXT, write_lock_json TEXT,
+            lifecycle_state TEXT, cover_note_id TEXT, head_rev_id TEXT, updated_seq INTEGER
+        )",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    let mut cache = FolderAncestryCache::default();
+    let mut history = HistoricalFolderCache::default();
+    let space = Space {
+        id: SpaceId::from_bytes([1; 16]),
+        kind: SpaceKind::Personal,
+        lifecycle: SpaceLifecycle::Active,
+    };
+    let scope = HistoryScope {
+        space_id: space.id.clone(),
+        incarnation: HistoryIncarnation::from_bytes([1; 16]),
+    };
+    let folder = |i| FolderId::from_bytes([i; 16]);
+    for (id, parent, slug, is_project) in [
+        (1, None, "root", true),
+        (2, Some(1), ".Abilities", false),
+        (3, Some(2), "extra", false),
+        (4, Some(1), ".project-abilities", false),
+        (5, Some(1), "team", true),
+        (6, Some(5), "docs", true),
+        (7, Some(6), ".abilities", false),
+    ] {
+        sqlx::query(
+            "INSERT INTO folder_heads VALUES (?, ?, ?, ?, ?, ?, ?, NULL, 'active', NULL, ?, ?)",
+        )
+        .bind(space.id.as_str())
+        .bind(folder(id).to_string())
+        .bind(parent.map(|i| folder(i).to_string()))
+        .bind(parent.is_none())
+        .bind(is_project)
+        .bind(slug)
+        .bind(slug.to_ascii_lowercase())
+        .bind(RevisionId::from_bytes([id; 16]).to_string())
+        .bind(i64::from(id))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    }
+    let mut tx = BackendConn::Sqlite(&mut conn);
+    // A single row miss preloads the complete chain, excluding siblings.
+    cache
+        .get_or_load_row_opt_tx(&mut tx, &space.id, &folder(7))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(cache.rows.len(), 4);
+    let root_row = cache.cached_row(&space.id, &folder(1)).unwrap();
+    assert!(cache.cached_row(&space.id, &folder(2)).is_none());
+    let unmarked = FolderAncestryFacts::root(AncestryRow {
+        is_project: false,
+        ..root_row.clone()
+    });
+    let (ordinary, placement) = unmarked.for_resource(&space, DocClass::UserDoc, None, None);
+    assert_eq!(ordinary.project, None);
+    assert!(!placement.space_service);
+
+    let abilities = load_active_abilities_folders_batch_tx(
+        &mut tx,
+        &space.id,
+        &folder(1),
+        &[folder(1), folder(5), folder(6)],
+    )
+    .await
+    .unwrap();
+    assert_eq!(abilities.len(), 2);
+    assert_eq!(abilities[&folder(1)].folder_id, folder(4));
+    assert_eq!(abilities[&folder(6)].folder_id, folder(7));
+
+    let slot = |kind: &str, owner: String| {
+        decode_memory_slot(
+            &space.id,
+            Some(kind.to_owned()),
+            Some(owner),
+            Some("topic".to_owned()),
+        )
+        .unwrap()
+        .unwrap()
+    };
+    let user = slot("user", PrincipalId::from_bytes([9; 16]).to_string());
+    let root = slot("project", folder(1).to_string());
+    let root_folder = cache
+        .load_ancestry_tx(&mut tx, &space.id, &folder(1), true)
+        .await
+        .unwrap();
+    assert_eq!(
+        root_folder.for_folder(&space, DocClass::Profile).project,
+        Some(folder(1))
+    );
+    for (id, class, binding, project) in [
+        (1, DocClass::Profile, None, None),
+        (1, DocClass::AgentMemory, Some(&user), None),
+        (1, DocClass::AgentMemory, None, None),
+        (1, DocClass::AgentMemory, Some(&root), Some(1)),
+        (1, DocClass::UserDoc, None, Some(1)),
+        (2, DocClass::Skill, None, None),
+        (3, DocClass::UserDoc, None, None),
+        (4, DocClass::Skill, None, Some(1)),
+        (5, DocClass::UserDoc, None, Some(5)),
+        (6, DocClass::UserDoc, None, Some(6)),
+        (7, DocClass::Skill, None, Some(6)),
+    ] {
+        let parent = folder(id);
+        let live = cache
+            .build_resource_facts_tx(&mut tx, &space, &parent, class, binding, None, true)
+            .await
+            .unwrap();
+        let historical = history
+            .build_resource_facts_at_cut_tx(
+                &mut tx,
+                &scope,
+                &space,
+                SpaceSeq::new(7).unwrap(),
+                &cache,
+                &parent,
+                class,
+                binding,
+                None,
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(live.0, historical.0);
+        for (facts, ancestry) in [live, historical] {
+            assert_eq!(facts.project, project.map(folder), "{class:?} under {id}");
+            assert_eq!(ancestry.project, facts.project);
+            assert_eq!(ancestry.space_service, project.is_none());
+        }
+    }
+}
+
+#[test]
+fn memory_slot_decoding_rejects_partial_or_ambiguous_bindings() {
+    let space = SpaceId::from_bytes([1; 16]);
+    let owner = FolderId::from_bytes([2; 16]).to_string();
+    assert_eq!(decode_memory_slot(&space, None, None, None).unwrap(), None);
+    for (kind, owner, category) in [
+        (None, Some(owner.as_str()), Some("topic")),
+        (Some("project"), None, Some("topic")),
+        (Some("project"), Some(owner.as_str()), None),
+        (Some("project"), Some(owner.as_str()), Some("Topic")),
+        (Some("project"), Some("unknown"), Some("topic")),
+        (Some("user"), Some(owner.as_str()), Some("topic")),
+        (Some("ordinary"), Some(owner.as_str()), Some("topic")),
+    ] {
+        assert!(
+            decode_memory_slot(
+                &space,
+                kind.map(str::to_owned),
+                owner.map(str::to_owned),
+                category.map(str::to_owned)
+            )
+            .is_err()
         );
     }
 }

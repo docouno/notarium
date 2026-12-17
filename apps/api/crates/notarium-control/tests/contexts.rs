@@ -243,16 +243,13 @@ async fn exercise(pg: bool) {
     };
     fixture.catalog.project_entries.lock().unwrap().insert(
         (project.space_id.clone(), project.folder_id.clone()),
-        ProjectInfo {
-            project_slug: "project".into(),
-            folder: project.clone(),
-            name: "Project".into(),
-        },
+        project_info(project.clone(), "Project", "project"),
     );
     fixture.catalog.folder_entries.lock().unwrap().insert(
         (project.space_id.clone(), project.folder_id.clone()),
         CatalogFolder {
             reference: project.clone(),
+            project: Some(project.folder_id.clone()),
             space: shared.space.clone(),
             lifecycle: Lifecycle::Active,
             ancestor_folders: vec![],
@@ -1014,19 +1011,11 @@ fn exercise_project_pinned_bootstrap<'a>(
         };
         fixture.catalog.project_entries.lock().unwrap().insert(
             (proj_pin_a.space_id.clone(), proj_pin_a.folder_id.clone()),
-            ProjectInfo {
-                folder: proj_pin_a.clone(),
-                name: "Proj Pin A".into(),
-                project_slug: "proj-pin-a".into(),
-            },
+            project_info(proj_pin_a.clone(), "Proj Pin A", "proj-pin-a"),
         );
         fixture.catalog.project_entries.lock().unwrap().insert(
             (proj_pin_b.space_id.clone(), proj_pin_b.folder_id.clone()),
-            ProjectInfo {
-                folder: proj_pin_b.clone(),
-                name: "Proj Pin B".into(),
-                project_slug: "proj-pin-b".into(),
-            },
+            project_info(proj_pin_b.clone(), "Proj Pin B", "proj-pin-b"),
         );
         let in_proj_note = note(
             fixture,
@@ -1309,11 +1298,7 @@ fn exercise_hidden_bundle_and_order_isolation<'a>(
         };
         fixture.catalog.project_entries.lock().unwrap().insert(
             (proj_c.space_id.clone(), proj_c.folder_id.clone()),
-            ProjectInfo {
-                folder: proj_c.clone(),
-                name: "Proj C".into(),
-                project_slug: "proj-c".into(),
-            },
+            project_info(proj_c.clone(), "Proj C", "proj-c"),
         );
         attach(
             service,

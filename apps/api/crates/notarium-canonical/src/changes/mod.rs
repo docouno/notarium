@@ -19,8 +19,8 @@ use notarium_core::{
     ports::{
         Change, ChangeBroadcast, ChangeKind, ChangeNotice, ChangePage, ChangeRead,
         ChangeReadResult, ChangeSeed, ChangeSubscription, ChatThread, CommandSeqRange, EntityId,
-        MaintenanceContext, NoteSnapshot, PageLimit, PortFuture, SeedCursor, SeedPosition,
-        ServiceAuthority, ServicePurpose, SpaceContext,
+        MaintenanceContext, MemorySlotBinding, NoteSnapshot, PageLimit, PortFuture, SeedCursor,
+        SeedPosition, ServiceAuthority, ServicePurpose, SpaceContext,
     },
     query::{FieldObservation, FieldValue},
     receipt::{
@@ -1129,9 +1129,20 @@ impl CanonicalStore {
                                 &row.lifecycle_state,
                                 row.doc_class.as_deref(),
                             )?;
+                            if matches!(entity, EntityId::Folder(_)) && row.folder_command.is_none()
+                            {
+                                return Err(internal_not_committed(
+                                    "missing_folder_command",
+                                    "cannot determine project boundary changes",
+                                ));
+                            }
 
                             let effect = match &row.payload_id {
-                                None => default_effect_for_op(&row.entity_type, &row.op_kind),
+                                None => default_effect_for_op(
+                                    &row.entity_type,
+                                    &row.op_kind,
+                                    row.folder_command.as_deref(),
+                                ),
                                 Some(pid) => {
                                     if let Some(cached) = payload_cache.get(pid) {
                                         cached.clone()
@@ -1147,7 +1158,7 @@ impl CanonicalStore {
                                                 )
                                             }),
                                             command_range,
-                                            None,
+                                            row.folder_command.as_deref(),
                                         ) {
                                             // Activity can still show independently authorized revision metadata
                                             // from this command, including siblings of a purged note.
@@ -1177,6 +1188,10 @@ impl CanonicalStore {
                                 command_range,
                                 entity,
                                 kind,
+                                project_boundary_changed: matches!(
+                                    row.folder_command.as_deref(),
+                                    Some("mark_project" | "rollback_agent_run")
+                                ),
                                 revision,
                                 lifecycle,
                                 class,
@@ -1229,15 +1244,18 @@ impl CanonicalStore {
                                     && let RevisionMetadataPayload::Note(meta) =
                                         record.metadata.payload
                                 {
-                                    let ancestry =
+                                    let (_, ancestry) =
                                         crate::domain::common::FolderAncestryCache::at_cut(
                                             &after.scope,
                                             last_seq,
                                         )
-                                        .load_ancestry_tx(
+                                        .build_resource_facts_tx(
                                             tx,
-                                            &after.scope.space_id,
+                                            &space_rec.space,
                                             &meta.parent_folder_id,
+                                            meta.doc_class,
+                                            meta.memory_slot.as_ref(),
+                                            Some(note.clone()),
                                             false,
                                         )
                                         .await?;
@@ -1489,6 +1507,7 @@ impl CanonicalStore {
                                             &space_rec.space,
                                             &note_meta.parent_folder_id,
                                             note_meta.doc_class,
+                                            note_meta.memory_slot.as_ref(),
                                             Some(note_meta.note_id.clone()),
                                             false,
                                         )
@@ -1534,13 +1553,19 @@ impl CanonicalStore {
                                         diagnostics,
                                         ..
                                     } = note_meta;
-                                    let provenance = ancestry.note_provenance(
+                                    let mut provenance = ancestry.note_provenance(
                                         &note_meta.note_id,
                                         &note_meta.slug,
                                         title,
                                         rev_rec.actor_id,
                                         note_meta.logical_updated_at.unwrap_or(rev_rec.created_at),
                                     );
+                                    if let Some(auth) = &auth_in
+                                        && !auth.can_access_space_wide(&space_rec.space.id)
+                                    {
+                                        provenance.path =
+                                            auth.visible_note_path(&snap_facts, &provenance.path)?;
+                                    }
                                     collected_notes.push(PendingSeedNote {
                                         note_id: note_meta.note_id,
                                         revision_id: rev_rec.revision_id,
@@ -1938,6 +1963,7 @@ pub(crate) struct LogRevision {
     pub(crate) space_seq: SpaceSeq,
     pub(crate) visibility_seq: SpaceSeq,
     pub(crate) note: Option<(FolderId, DocClass)>,
+    pub(crate) memory_slot: Option<MemorySlotBinding>,
     attribution: Option<LogAttribution>,
 }
 
@@ -1953,9 +1979,10 @@ impl LogRevision {
         record: crate::runtime::StoredRevisionRecord,
         with_provenance: bool,
     ) -> Self {
-        let (note, attribution) = match record.metadata.payload {
+        let (note, memory_slot, attribution) = match record.metadata.payload {
             RevisionMetadataPayload::Note(meta) => (
                 Some((meta.parent_folder_id, meta.doc_class)),
+                meta.memory_slot,
                 with_provenance.then(|| LogAttribution {
                     slug: meta.slug,
                     title: meta.title,
@@ -1963,13 +1990,14 @@ impl LogRevision {
                     updated_at: meta.logical_updated_at.unwrap_or(record.created_at),
                 }),
             ),
-            _ => (None, None),
+            _ => (None, None, None),
         };
         Self {
             revision_id: record.revision_id,
             space_seq: record.space_seq,
             visibility_seq: record.visibility_seq,
             note,
+            memory_slot,
             attribution,
         }
     }
@@ -1997,6 +2025,7 @@ struct RawChangeLogRow {
     entity_type: String,
     entity_id: String,
     op_kind: String,
+    folder_command: Option<String>,
     rev_id: String,
     lifecycle_state: String,
     doc_class: Option<String>,
@@ -2036,10 +2065,12 @@ async fn load_log_rows_with_budget(
 ) -> Result<(Vec<RawChangeLogRow>, bool), PortError> {
     use futures_util::TryStreamExt;
 
+    // Put the folder guard in the command key. With a separate ON predicate,
+    // SQLite probes the command index for every note in the log.
     let sql = if preload_revisions {
         "SELECT cl.space_seq, cl.command_first_seq, cl.command_last_seq,
                 cl.entity_type, cl.entity_id, cl.op_kind, cl.rev_id,
-                cl.lifecycle_state, cl.doc_class, cl.payload_id,
+                cl.lifecycle_state, cl.doc_class, cl.payload_id, cc.command_kind AS folder_command,
                 cp.codec AS cp_codec, cp.erased_by_purge AS cp_erased,
                 cp.effect_msgpack AS cp_msgpack,
                 r.rev_id AS rev_hit_id, r.space_seq AS rev_space_seq,
@@ -2048,6 +2079,9 @@ async fn load_log_rows_with_budget(
                 r.agent_run_id AS rev_run_id, r.restored_from_rev_id AS rev_restored,
                 r.created_at_sec AS rev_sec, r.created_at_nsec AS rev_nsec
          FROM change_log cl
+         LEFT JOIN change_commands cc
+           ON cc.space_id = cl.space_id AND cc.history_incarnation = cl.history_incarnation
+          AND cc.command_id = CASE WHEN cl.entity_type = 'folder' THEN cl.command_id END
          LEFT JOIN change_payloads cp
            ON cp.space_id = cl.space_id AND cp.payload_id = cl.payload_id
          LEFT JOIN revisions r
@@ -2063,10 +2097,13 @@ async fn load_log_rows_with_budget(
     } else {
         "SELECT cl.space_seq, cl.command_first_seq, cl.command_last_seq,
                 cl.entity_type, cl.entity_id, cl.op_kind, cl.rev_id,
-                cl.lifecycle_state, cl.doc_class, cl.payload_id,
+                cl.lifecycle_state, cl.doc_class, cl.payload_id, cc.command_kind AS folder_command,
                 cp.codec AS cp_codec, cp.erased_by_purge AS cp_erased,
                 cp.effect_msgpack AS cp_msgpack
          FROM change_log cl
+         LEFT JOIN change_commands cc
+           ON cc.space_id = cl.space_id AND cc.history_incarnation = cl.history_incarnation
+          AND cc.command_id = CASE WHEN cl.entity_type = 'folder' THEN cl.command_id END
          LEFT JOIN change_payloads cp
            ON cp.space_id = cl.space_id AND cp.payload_id = cl.payload_id
          WHERE cl.space_id = $1 AND cl.history_incarnation = $2
@@ -2146,6 +2183,7 @@ async fn load_log_rows_with_budget(
                     entity_type: row.get("entity_type"),
                     entity_id: row.get("entity_id"),
                     op_kind: row.get("op_kind"),
+                    folder_command: row.get("folder_command"),
                     rev_id: row.get("rev_id"),
                     lifecycle_state: row.get("lifecycle_state"),
                     doc_class: row.get("doc_class"),
@@ -2234,14 +2272,21 @@ fn parse_change_kind(op_kind: &str) -> Result<ChangeKind, PortError> {
     }
 }
 
-fn default_effect_for_op(entity_type: &str, op_kind: &str) -> MutationEffect {
+fn default_effect_for_op(
+    entity_type: &str,
+    op_kind: &str,
+    folder_command: Option<&str>,
+) -> MutationEffect {
     match (entity_type, op_kind) {
         (_, "purge" | "move" | "rename") | ("folder", "create" | "trash" | "restore") => {
             MutationEffect::AwaitProjection {
                 reason: AwaitReason::Structural,
             }
         }
-        _ => MutationEffect::NoRelevantEffect,
+        _ => folder_command.map_or(
+            MutationEffect::NoRelevantEffect,
+            default_effect_without_payload,
+        ),
     }
 }
 
@@ -2252,6 +2297,8 @@ fn default_effect_without_payload(command_kind: &str) -> MutationEffect {
         | "move_folder"
         | "rename_folder"
         | "rename_project"
+        | "mark_project"
+        | "set_project_archived"
         | "purge_note"
         | "mint_and_purge" => MutationEffect::AwaitProjection {
             reason: AwaitReason::Structural,
@@ -2738,6 +2785,22 @@ pub(crate) async fn list_thread_keys_at_or_below_cutoff_tx(
     }
 }
 
+#[test]
+fn folder_edits_without_payload_preserve_structural_receipts() {
+    for command in ["mark_project", "set_project_archived"] {
+        assert!(matches!(
+            default_effect_for_op("folder", "edit", Some(command)),
+            MutationEffect::AwaitProjection {
+                reason: AwaitReason::Structural
+            },
+        ));
+    }
+    assert!(matches!(
+        default_effect_for_op("folder", "edit", Some("set_folder_write_lock")),
+        MutationEffect::NoRelevantEffect
+    ));
+}
+
 #[tokio::test]
 async fn change_log_projects_receipts_and_defers_revision_errors() {
     use crate::codec::RevisionMetadataEnvelope;
@@ -2756,6 +2819,7 @@ async fn change_log_projects_receipts_and_defers_revision_errors() {
     let mut metadata =
         RevisionMetadataEnvelope::v1(RevisionMetadataPayload::Note(NoteRevisionMetadata {
             folder_page: false,
+            memory_slot: None,
             note_id: note.clone(),
             parent_folder_id: folder.clone(),
             is_root_child: true,
@@ -2781,7 +2845,7 @@ async fn change_log_projects_receipts_and_defers_revision_errors() {
          SELECT ?1 AS space_id, ?2 AS history_incarnation, n AS space_seq, n AS command_first_seq,
                 n AS command_last_seq, 'note' AS entity_type, ?3 AS entity_id, 'edit' AS op_kind,
                 CASE n WHEN 1 THEN ?4 ELSE ?5 END AS rev_id, 'active' AS lifecycle_state,
-                'user-doc' AS doc_class, NULL AS payload_id
+                'user-doc' AS doc_class, NULL AS payload_id, n AS command_id
          FROM (SELECT 1 AS n UNION ALL SELECT 2)",
     )
     .bind(after.scope.space_id.as_str())
@@ -2811,6 +2875,12 @@ async fn change_log_projects_receipts_and_defers_revision_errors() {
     .unwrap();
     sqlx::query("CREATE TABLE change_payloads(space_id, payload_id, codec, erased_by_purge, effect_msgpack)")
         .execute(&mut conn).await.unwrap();
+    sqlx::query(
+        "CREATE TABLE change_commands(space_id, history_incarnation, command_id, command_kind)",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
 
     let mut tx = BackendConn::Sqlite(&mut conn);
     let through = SpaceSeq::new(2).unwrap();
@@ -2858,7 +2928,7 @@ async fn change_log_projects_receipts_and_defers_revision_errors() {
         sqlx::query(
             "INSERT INTO change_log
              SELECT space_id, history_incarnation, ?1, ?1, ?1, entity_type, entity_id, 'move',
-                    ?2, lifecycle_state, doc_class, payload_id FROM change_log WHERE space_seq = 1",
+                    ?2, lifecycle_state, doc_class, payload_id, ?1 FROM change_log WHERE space_seq = 1",
         )
         .bind(i64::from(seq))
         .bind(RevisionId::from_bytes([seq + 8; 16]).as_str())

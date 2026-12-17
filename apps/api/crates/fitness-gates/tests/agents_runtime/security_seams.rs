@@ -1558,7 +1558,7 @@ async fn exact_causal_graph_and_control_replay_seams(
                 input: SetAbilityMute {
                     ability: owned_ability.clone(),
                     muted: false,
-                    expected_revision: None,
+                    expected: None,
                 },
             },
         )
@@ -1573,7 +1573,7 @@ async fn exact_causal_graph_and_control_replay_seams(
                 input: SetAbilityMute {
                     ability: owned_ability.clone(),
                     muted: true,
-                    expected_revision: None,
+                    expected: None,
                 },
             },
         )
@@ -1594,7 +1594,7 @@ async fn exact_causal_graph_and_control_replay_seams(
                 input: SetAbilityMute {
                     ability: owned_ability.clone(),
                     muted: false,
-                    expected_revision: None,
+                    expected: None,
                 },
             },
         )
@@ -1618,7 +1618,7 @@ async fn exact_causal_graph_and_control_replay_seams(
                     input: SetAbilityMute {
                         ability: owned_ability.clone(),
                         muted: true,
-                        expected_revision: None,
+                        expected: None,
                     },
                 },
             )

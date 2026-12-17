@@ -114,8 +114,11 @@ impl Observer {
         match self {
             Self::Sqlite(pool) => {
                 sqlx::raw_sql(
-                    "CREATE TABLE benchmark_move_touches (links INTEGER NOT NULL, candidates INTEGER NOT NULL);
-                     INSERT INTO benchmark_move_touches VALUES (0, 0);",
+                    "CREATE TABLE benchmark_move_touches (links INTEGER NOT NULL, candidates INTEGER NOT NULL, paths INTEGER NOT NULL);
+                     INSERT INTO benchmark_move_touches VALUES (0, 0, 0);
+                     CREATE TRIGGER measure_paths AFTER UPDATE ON projected_folders
+                     WHEN OLD.display_path_prefix IS NOT NEW.display_path_prefix
+                     BEGIN UPDATE benchmark_move_touches SET paths = paths + 1; END;",
                 ).execute(pool).await.unwrap();
                 for (operation, row) in [("INSERT", "NEW"), ("UPDATE", "OLD"), ("DELETE", "OLD")] {
                     let sql = format!(
@@ -133,12 +136,14 @@ impl Observer {
             }
             Self::Postgres(pool) => {
                 let sql = format!(
-                    "CREATE TABLE {PG_SCHEMA}.benchmark_move_touches (links BIGINT NOT NULL, candidates BIGINT NOT NULL);
-                     INSERT INTO {PG_SCHEMA}.benchmark_move_touches VALUES (0, 0);
+                    "CREATE TABLE {PG_SCHEMA}.benchmark_move_touches (links BIGINT NOT NULL, candidates BIGINT NOT NULL, paths BIGINT NOT NULL);
+                     INSERT INTO {PG_SCHEMA}.benchmark_move_touches VALUES (0, 0, 0);
                      CREATE FUNCTION {PG_SCHEMA}.measure_projection_move() RETURNS trigger
                      LANGUAGE plpgsql AS $benchmark$
                      BEGIN
-                       IF TG_TABLE_NAME = 'candidate_lookup_keys' THEN
+                       IF TG_TABLE_NAME = 'projected_folders' THEN
+                         UPDATE {PG_SCHEMA}.benchmark_move_touches SET paths = paths + 1;
+                       ELSIF TG_TABLE_NAME = 'candidate_lookup_keys' THEN
                          UPDATE {PG_SCHEMA}.benchmark_move_touches SET candidates = candidates + 1;
                        ELSIF TG_OP = 'INSERT' THEN
                          IF NEW.raw_target LIKE 'Task %' AND NEW.dir_norm_prefix = '' THEN
@@ -155,6 +160,9 @@ impl Observer {
                      EXECUTE FUNCTION {PG_SCHEMA}.measure_projection_move();
                      CREATE TRIGGER measure_candidate_move AFTER INSERT OR UPDATE OR DELETE
                      ON {PG_SCHEMA}.candidate_lookup_keys FOR EACH ROW
+                     EXECUTE FUNCTION {PG_SCHEMA}.measure_projection_move();
+                     CREATE TRIGGER measure_paths AFTER UPDATE ON {PG_SCHEMA}.projected_folders
+                     FOR EACH ROW WHEN (OLD.display_path_prefix IS DISTINCT FROM NEW.display_path_prefix)
                      EXECUTE FUNCTION {PG_SCHEMA}.measure_projection_move();",
                 );
                 sqlx::raw_sql(AssertSqlSafe(sql))
@@ -165,12 +173,12 @@ impl Observer {
         }
     }
 
-    pub async fn folder_move_touches(&self) -> (usize, usize) {
+    pub async fn folder_move_touches(&self) -> (usize, usize, usize) {
         let sql = format!(
-            "SELECT links, candidates FROM {}benchmark_move_touches",
+            "SELECT links, candidates, paths FROM {}benchmark_move_touches",
             self.qualifier()
         );
-        let (links, candidates): (i64, i64) = match self {
+        let (links, candidates, paths): (i64, i64, i64) = match self {
             Self::Sqlite(pool) => sqlx::query_as(AssertSqlSafe(sql.as_str()))
                 .fetch_one(pool)
                 .await
@@ -183,6 +191,7 @@ impl Observer {
         (
             usize::try_from(links).unwrap(),
             usize::try_from(candidates).unwrap(),
+            usize::try_from(paths).unwrap(),
         )
     }
 

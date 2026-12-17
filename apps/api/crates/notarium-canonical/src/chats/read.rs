@@ -3,13 +3,17 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use notarium_core::{
     DomainError,
     auth::{EngineAuthContext, Space, SpaceKind, SpaceLifecycle},
+    classes::DocClass,
     error::{PortError, ValidationReason},
     ids::{
         AgentRunId, ChatThreadId, ContentDigest, FolderId, HistoryIncarnation, NoteId, PrincipalId,
         SpaceId, ThreadEntrySeq,
     },
     model::{HistoryScope, NoteRef},
-    ports::{ChatBody, ChatBranch, ChatEntry, ChatEntryKind, ChatRead, ChatThread, SpaceContext},
+    ports::{
+        ChatBody, ChatBranch, ChatEntry, ChatEntryKind, ChatRead, ChatThread, MemorySlotBinding,
+        SpaceContext,
+    },
 };
 use sqlx::Row;
 
@@ -279,6 +283,34 @@ fn retain_readable_referenced_notes(
     }
 }
 
+type RawChatReference = (
+    String,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+
+struct ChatReference {
+    note_id: NoteId,
+    parent: FolderId,
+    class: DocClass,
+    memory_slot: Option<MemorySlotBinding>,
+}
+
+fn chat_reference(space: &SpaceId, row: RawChatReference) -> Result<ChatReference, PortError> {
+    let (note, parent, class, kind, owner, category) = row;
+    Ok(ChatReference {
+        note_id: NoteId::parse(&note)
+            .map_err(|_| internal_not_committed("corrupt_ref_nid", "invalid note_id"))?,
+        parent: FolderId::parse(&parent)
+            .map_err(|_| internal_not_committed("corrupt_ref_fid", "invalid folder_id"))?,
+        class: crate::codec::doc_class_from_db(&class)?,
+        memory_slot: crate::domain::common::decode_memory_slot(space, kind, owner, category)?,
+    })
+}
+
 pub(super) async fn filter_branch_referenced_notes_tx(
     tx: &mut BackendConn<'_>,
     space: &Space,
@@ -312,10 +344,11 @@ pub(super) async fn filter_branch_referenced_notes_tx(
         };
 
         for chunk in note_ids.chunks(200) {
-            let rows: Vec<(String, String, String)> = match tx {
+            let rows: Vec<RawChatReference> = match tx {
                 BackendConn::Sqlite(conn) => {
                     let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
-                        "SELECT nh.note_id, nh.parent_folder_id, nh.doc_class
+                        "SELECT nh.note_id, nh.parent_folder_id, nh.doc_class,
+                                nh.memory_slot_kind, nh.memory_slot_owner, nh.memory_slot_category
                          FROM note_heads nh
                          WHERE nh.space_id = ",
                     );
@@ -331,26 +364,18 @@ pub(super) async fn filter_branch_referenced_notes_tx(
                             WHERE pf.space_id = nh.space_id AND pf.note_id = nh.note_id
                          )",
                     );
-                    qb.build()
+                    qb.build_query_as()
                         .fetch_all(&mut **conn)
                         .await
                         .map_err(|err| {
                             internal_not_committed("sqlite_batch_chat_refs", err.to_string())
                         })?
-                        .into_iter()
-                        .map(|r| {
-                            (
-                                r.get("note_id"),
-                                r.get("parent_folder_id"),
-                                r.get("doc_class"),
-                            )
-                        })
-                        .collect()
                 }
                 BackendConn::Postgres(conn) => {
                     let ids: Vec<&str> = chunk.iter().map(|n| n.as_str()).collect();
-                    sqlx::query(
-                        "SELECT nh.note_id, nh.parent_folder_id, nh.doc_class
+                    sqlx::query_as(
+                        "SELECT nh.note_id, nh.parent_folder_id, nh.doc_class,
+                                nh.memory_slot_kind, nh.memory_slot_owner, nh.memory_slot_category
                          FROM note_heads nh
                          WHERE nh.space_id = $1
                            AND nh.lifecycle_state = 'active'
@@ -365,46 +390,34 @@ pub(super) async fn filter_branch_referenced_notes_tx(
                     .fetch_all(&mut **conn)
                     .await
                     .map_err(|err| crate::runtime::pg_read_error("pg_batch_chat_refs", err))?
-                    .into_iter()
-                    .map(|r| {
-                        (
-                            r.get("note_id"),
-                            r.get("parent_folder_id"),
-                            r.get("doc_class"),
-                        )
-                    })
-                    .collect()
                 }
             };
             let mut parsed = Vec::with_capacity(rows.len());
             let mut parent_ids = Vec::with_capacity(rows.len());
-            for (nid_raw, parent_raw, class_raw) in rows {
-                let note_id = NoteId::parse(&nid_raw)
-                    .map_err(|_| internal_not_committed("corrupt_ref_nid", "invalid note_id"))?;
-                let parent_id = FolderId::parse(&parent_raw)
-                    .map_err(|_| internal_not_committed("corrupt_ref_fid", "invalid folder_id"))?;
-                let doc_class = crate::codec::doc_class_from_db(&class_raw)?;
-                parent_ids.push(parent_id.clone());
-                parsed.push((note_id, parent_id, doc_class));
+            for row in rows {
+                let reference = chat_reference(&target_space.id, row)?;
+                parent_ids.push(reference.parent.clone());
+                parsed.push(reference);
             }
             folder_cache
                 .preload_batch_tx(tx, &target_space.id, &parent_ids)
                 .await?;
-            for (note_id, parent_id, doc_class) in parsed {
+            for reference in parsed {
                 if let Some((facts, _)) = crate::domain::common::optional_read(
                     folder_cache
                         .build_resource_facts_tx(
                             tx,
                             &target_space,
-                            &parent_id,
-                            doc_class,
-                            Some(note_id.clone()),
+                            &reference.parent,
+                            reference.class,
+                            reference.memory_slot.as_ref(),
+                            Some(reference.note_id.clone()),
                             true,
                         )
                         .await,
                 )? && auth.can_view_resource(&facts).is_ok()
                 {
-                    readable.insert((target_space.id.clone(), note_id));
+                    readable.insert((target_space.id.clone(), reference.note_id));
                 }
             }
         }
@@ -426,10 +439,6 @@ fn filter_branch_referenced_notes_rusqlite(
     }
 
     let mut readable: HashSet<(SpaceId, NoteId)> = HashSet::new();
-    let mut placement_cache: HashMap<
-        (SpaceId, FolderId, notarium_core::classes::DocClass, bool),
-        bool,
-    > = HashMap::new();
 
     for (target_space_id, note_ids) in by_space {
         let target_space: Option<Space> = if target_space_id == space.id {
@@ -452,9 +461,11 @@ fn filter_branch_referenced_notes_rusqlite(
             continue;
         };
 
+        let mut placement_cache = HashMap::new();
         for chunk in note_ids.chunks(200) {
             let mut sql = String::from(
-                "SELECT nh.note_id, nh.parent_folder_id, nh.doc_class
+                "SELECT nh.note_id, nh.parent_folder_id, nh.doc_class,
+                        nh.memory_slot_kind, nh.memory_slot_owner, nh.memory_slot_category
                  FROM note_heads nh
                  WHERE nh.space_id = ?1 AND nh.lifecycle_state = 'active' AND nh.note_id IN (",
             );
@@ -487,29 +498,36 @@ fn filter_branch_referenced_notes_rusqlite(
                         r.get::<_, String>(0)?,
                         r.get::<_, String>(1)?,
                         r.get::<_, String>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                        r.get::<_, Option<String>>(5)?,
                     ))
                 })
                 .map_err(|err| {
                     internal_not_committed("rusqlite_batch_chat_refs_query", err.to_string())
                 })?;
             for row in rows {
-                let (nid_raw, parent_raw, class_raw) = row.map_err(|err| {
-                    internal_not_committed("rusqlite_batch_chat_refs_row", err.to_string())
-                })?;
-                let note_id = NoteId::parse(&nid_raw)
-                    .map_err(|_| internal_not_committed("corrupt_ref_nid", "invalid note_id"))?;
-                let parent_id = FolderId::parse(&parent_raw)
-                    .map_err(|_| internal_not_committed("corrupt_ref_fid", "invalid folder_id"))?;
-                let doc_class = crate::codec::doc_class_from_db(&class_raw)?;
+                let reference = chat_reference(
+                    &target_space.id,
+                    row.map_err(|err| {
+                        internal_not_committed("rusqlite_batch_chat_refs_row", err.to_string())
+                    })?,
+                )?;
                 let in_keeper_abilities = auth.readonly_abilities().contains(&NoteRef {
                     space_id: target_space.id.clone(),
-                    note_id: note_id.clone(),
+                    note_id: reference.note_id.clone(),
                 });
+                // A project slot and personal memory can share both the root
+                // folder and the document class without sharing their grant.
+                let project_slot = reference
+                    .memory_slot
+                    .as_ref()
+                    .is_some_and(MemorySlotBinding::is_project);
                 let pkey = (
-                    target_space.id.clone(),
-                    parent_id.clone(),
-                    doc_class,
+                    reference.parent.clone(),
+                    reference.class,
                     in_keeper_abilities,
+                    project_slot,
                 );
                 let ok = if let Some(&cached) = placement_cache.get(&pkey) {
                     cached
@@ -518,9 +536,10 @@ fn filter_branch_referenced_notes_rusqlite(
                         crate::sqlite_fast::build_resource_facts_rusqlite(
                             conn,
                             &target_space,
-                            &parent_id,
-                            doc_class,
-                            Some(note_id.clone()),
+                            &reference.parent,
+                            reference.class,
+                            reference.memory_slot.as_ref(),
+                            Some(reference.note_id.clone()),
                             true,
                         ),
                     )? {
@@ -531,7 +550,7 @@ fn filter_branch_referenced_notes_rusqlite(
                     allowed
                 };
                 if ok {
-                    readable.insert((target_space.id.clone(), note_id));
+                    readable.insert((target_space.id.clone(), reference.note_id));
                 }
             }
         }

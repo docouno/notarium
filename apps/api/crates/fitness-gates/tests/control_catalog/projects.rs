@@ -1,0 +1,665 @@
+//! Shared SQLite and PostgreSQL assertions on real catalog reads.
+use super::*;
+use notarium_canonical::SpaceRecord;
+use notarium_core::{
+    classes::ClassEgressFence,
+    error::ValidationReason,
+    model::{FolderRef, Lifecycle, NoteRef},
+};
+
+fn id(tag: u8) -> FolderId {
+    FolderId::from_bytes([tag; 16])
+}
+
+fn folder(
+    space: &SpaceRecord,
+    tag: u8,
+    parent: &FolderId,
+    name: &str,
+    slug: Option<&str>,
+) -> CreateFolderSpec {
+    CreateFolderSpec {
+        scope: space.scope.clone(),
+        active_epoch: space.active_epoch,
+        folder_id: id(tag),
+        parent: Some(parent.clone()),
+        slug: name.into(),
+        display_name: name.into(),
+        is_project: slug.is_some(),
+        project_slug: slug.map(str::to_owned),
+        actor: space.owner.clone(),
+        timestamp: None,
+    }
+}
+
+fn pinned(ctx: &SpaceContext, project: &FolderId) -> SpaceContext {
+    let grant = SpaceGrant {
+        role: SpaceRole::Viewer,
+        read_classes: DocClass::all(),
+        write_classes: Default::default(),
+        project_root: Some(project.clone()),
+    };
+    let auth = ctx
+        .auth()
+        .for_pat(std::collections::BTreeMap::from([(
+            ctx.scope().space_id.clone(),
+            grant,
+        )]))
+        .unwrap();
+    SpaceContext::new(auth, ctx.scope().clone(), budget()).unwrap()
+}
+
+fn account(ctx: &SpaceContext) -> AccountContext {
+    AccountContext::new(ctx.auth().clone(), budget())
+}
+
+#[track_caller]
+fn stale<T: std::fmt::Debug>(result: Result<T, PortError>) {
+    assert_eq!(
+        result.unwrap_err(),
+        PortError::Domain(DomainError::validation(ValidationReason::CursorStale))
+    );
+}
+
+#[track_caller]
+fn hidden<T: std::fmt::Debug>(result: Result<T, PortError>) {
+    assert_eq!(
+        result.unwrap_err(),
+        PortError::Domain(DomainError::ResourceNotFound)
+    );
+}
+
+async fn mark_root(store: &CanonicalStore, space: &SpaceRecord, ctx: &SpaceContext) {
+    hidden(store.root_project(ctx.clone()).await);
+    let root = store
+        .resolve_folder_path(ctx.clone(), None, String::new())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(root.is_root && !root.is_project && root.project.is_none());
+    let mut request = mutation(
+        ctx,
+        110,
+        MarkProject {
+            folder: root.reference.folder_id.clone(),
+            project_slug: "home".into(),
+            display_name: None,
+        },
+    );
+    request.preconditions.revision = Some(root.revision);
+    let marked = store.mark_project(ctx.clone(), request).await.unwrap();
+    let info = store.root_project(ctx.clone()).await.unwrap();
+    assert!(info.is_root && !info.archived && info.parent_folder_id.is_none());
+    assert_eq!(info.revision, marked.value.revision);
+    assert_eq!(info.name, space.slug);
+    assert_eq!(info.handle(&space.slug), space.slug);
+    assert_eq!(info.path, "");
+    assert_eq!(
+        info.folder,
+        store
+            .project_by_slug(ctx.clone(), "HOME".into())
+            .await
+            .unwrap()
+            .folder
+    );
+
+    let limit = PageLimit::new(20).unwrap();
+    let index = store
+        .project_bootstrap_snapshot(ctx.clone(), info.folder.clone(), limit)
+        .await
+        .unwrap();
+    assert!(index.folder.is_project && index.folder.is_root);
+    assert_eq!(index.folder.name, "/");
+    assert_eq!(index.folder.depth, 0);
+    assert_eq!(index.folder.project_slug.as_deref(), Some("home"));
+    assert!(
+        index
+            .children
+            .unwrap()
+            .items
+            .iter()
+            .all(|f| f.path != ".abilities")
+    );
+    let all = store
+        .list_child_folders(ctx.clone(), None, None, None, limit)
+        .await
+        .unwrap();
+    assert!(
+        all.items
+            .iter()
+            .any(|f| f.path == ".abilities" && f.project.is_none())
+    );
+
+    let limited = pinned(ctx, &space.root_folder_id);
+    pages(
+        store,
+        &limited,
+        ProjectVisibility::ActiveOnly,
+        vec![space.root_folder_id.clone()],
+    )
+    .await;
+    let children = store
+        .list_child_folders(limited.clone(), None, None, None, limit)
+        .await
+        .unwrap();
+    assert!(
+        children
+            .items
+            .iter()
+            .all(|f| f.project.as_ref() == Some(&space.root_folder_id))
+    );
+    assert!(
+        store
+            .resolve_folder_path(limited.clone(), None, ".abilities".into())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    for source in [
+        CatalogDisclosure::Space(space.scope.clone()),
+        CatalogDisclosure::SpaceProjects(space.scope.clone()),
+    ] {
+        hidden(store.disclosure(account(&limited), source.clone()).await);
+        let wide = store.disclosure(account(ctx), source).await.unwrap();
+        assert!(ClassEgressFence::mcp_metadata(&wide, limited.auth()).is_err());
+    }
+    for (key, name) in [(111, ".PROJECT-ABILITIES"), (112, ".notarium")] {
+        let request = mutation(
+            ctx,
+            key,
+            EnsureFolderPath {
+                base: None,
+                path: name.into(),
+            },
+        );
+        assert!(
+            matches!(store.ensure_folder_path(ctx.clone(), request).await,
+            Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+            if diagnostic.reason == ValidationReason::InvalidPathComponent)
+        );
+    }
+    assert_eq!(
+        store.read_space(&space.space.id).await.unwrap().last_seq,
+        index.cut_seq
+    );
+}
+
+async fn private_paths(
+    store: &CanonicalStore,
+    space: &SpaceRecord,
+    ctx: &SpaceContext,
+    docs: &FolderRef,
+) {
+    let team = pinned(ctx, &id(1));
+    let limit = PageLimit::new(1).unwrap();
+    // Two ordinary children interleaved with three separate nested projects.
+    let first = store
+        .list_child_folders(team.clone(), Some(id(1)), None, None, limit)
+        .await
+        .unwrap();
+    assert_eq!(first.items.len(), 1);
+    assert_eq!(first.items[0].reference.folder_id, id(31));
+    assert_eq!(first.next, Some(id(31)));
+    let second = store
+        .list_child_folders(
+            team.clone(),
+            Some(id(1)),
+            first.next,
+            Some(first.cut_seq),
+            limit,
+        )
+        .await
+        .unwrap();
+    assert_eq!(second.items.len(), 1);
+    assert_eq!(second.items[0].reference.folder_id, id(33));
+    assert!(second.next.is_none());
+    hidden(store.project(team.clone(), docs.clone()).await);
+    assert!(
+        store
+            .resolve_folder_path(team.clone(), Some(id(1)), "Docs/api".into())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let editor = ctx
+        .clone()
+        .restrict_to_project(&FolderRef {
+            space_id: space.space.id.clone(),
+            folder_id: id(1),
+        })
+        .unwrap();
+    for (key, path) in [(120, "Docs"), (121, "Docs/api/new")] {
+        let request = mutation(
+            &editor,
+            key,
+            EnsureFolderPath {
+                base: Some(id(1)),
+                path: path.into(),
+            },
+        );
+        hidden(store.ensure_folder_path(editor.clone(), request).await);
+    }
+    let existing = store
+        .ensure_folder_path(
+            ctx.clone(),
+            mutation(
+                ctx,
+                122,
+                EnsureFolderPath {
+                    base: Some(id(1)),
+                    path: "Docs/api".into(),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    assert!(!existing.created);
+    assert_eq!(existing.folder.folder_id, id(35));
+    assert_eq!(
+        store.read_space(&space.space.id).await.unwrap().last_seq,
+        first.cut_seq
+    );
+
+    let pinned_docs = pinned(ctx, &docs.folder_id);
+    let cover_id = NoteId::from_bytes([110; 16]);
+    store
+        .create_note(
+            ctx.clone(),
+            mutation(
+                ctx,
+                113,
+                CreateNote {
+                    note: cover_id.clone(),
+                    parent: Some(docs.folder_id.clone()),
+                    slug: "index".into(),
+                    class: DocClass::UserDoc,
+                    carrier: "# Cover\n".into(),
+                    folder_page: true,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    stale(
+        store
+            .list_child_folders(team, Some(id(1)), Some(id(31)), Some(first.cut_seq), limit)
+            .await,
+    );
+    let snapshot = store
+        .project_bootstrap_snapshot(pinned_docs.clone(), docs.clone(), limit)
+        .await
+        .unwrap();
+    assert_eq!(snapshot.project.path, "Docs");
+    assert_eq!(snapshot.project.parent_folder_id, None);
+    assert_eq!(snapshot.folder.path, "Docs");
+    assert_eq!(snapshot.folder.parent, None);
+    assert_eq!(snapshot.folder.depth, 2);
+    assert_eq!(snapshot.folder.ancestor_folders, [id(30)]);
+    assert_eq!(
+        snapshot.folder.ancestor_revisions,
+        [snapshot.project.revision]
+    );
+    assert_eq!(snapshot.folder.cover_note.as_ref(), Some(&cover_id));
+    let cover = snapshot.cover.unwrap().provenance.unwrap();
+    assert_eq!(cover.path, "Docs/index.md");
+    assert_eq!(cover.project, Some(id(30)));
+    let children = snapshot.children.unwrap();
+    assert_eq!(snapshot.cut_seq, children.cut_seq);
+    let api = &children.items[0];
+    assert_eq!(api.path, "Docs/api");
+    assert_eq!(api.depth, 3);
+    assert_eq!(api.ancestor_folders, [id(35), id(30)]);
+    let catalog = store
+        .folder(account(&pinned_docs), api.reference.clone())
+        .await
+        .unwrap();
+    assert_eq!(catalog.ancestor_folders, api.ancestor_folders);
+    let source = CatalogDisclosure::Folder(docs.clone());
+    let wide = store
+        .disclosure(account(ctx), source.clone())
+        .await
+        .unwrap();
+    let clipped = store
+        .disclosure(account(&pinned_docs), source)
+        .await
+        .unwrap();
+    assert_eq!(wide.current().origin(), clipped.current().origin());
+    assert!(ClassEgressFence::mcp_metadata(&wide, pinned_docs.auth()).is_err());
+    let text = ClassEgressFence::mcp_metadata(&clipped, pinned_docs.auth()).unwrap();
+    let record: serde_json::Value = serde_json::from_str(text).unwrap();
+    assert_eq!(record["path"], "Docs");
+    assert!(record["parent"].is_null());
+    assert!(!text.contains(id(1).as_str()));
+    let note = store
+        .note(
+            account(&pinned_docs),
+            NoteRef {
+                space_id: space.space.id.clone(),
+                note_id: cover_id,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(note.facts.ancestor_folders, [id(30)]);
+
+    store
+        .create_note(
+            ctx.clone(),
+            mutation(
+                ctx,
+                114,
+                CreateNote {
+                    note: NoteId::from_bytes([111; 16]),
+                    parent: Some(id(2)),
+                    slug: "other".into(),
+                    class: DocClass::UserDoc,
+                    carrier: "# Other\n".into(),
+                    folder_page: false,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let through = store.read_space(&space.space.id).await.unwrap().last_seq;
+    store
+        .check_project_folder_cut(ctx.clone(), snapshot.cut_seq, through)
+        .await
+        .unwrap();
+    stale(
+        store
+            .check_project_folder_cut(ctx.clone(), through, snapshot.cut_seq)
+            .await,
+    );
+    let (_, _, changed) = store
+        .create_folder(folder(space, 36, &id(2), "Docs", Some("other-docs")))
+        .await
+        .unwrap();
+    stale(
+        store
+            .check_project_folder_cut(ctx.clone(), snapshot.cut_seq, changed)
+            .await,
+    );
+}
+
+async fn pages(
+    store: &CanonicalStore,
+    ctx: &SpaceContext,
+    visibility: ProjectVisibility,
+    mut expected: Vec<FolderId>,
+) {
+    expected.sort();
+    let mut next = None;
+    for id in expected {
+        let page = store
+            .projects(
+                ctx.clone(),
+                visibility,
+                ControlPageRequest::new(1, next).unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].folder.folder_id, id);
+        assert!(visibility.includes(page.items[0].archived));
+        next = page.continuation;
+    }
+    assert!(next.is_none());
+}
+
+pub(super) async fn exercise(store: &CanonicalStore, space: &SpaceRecord, ctx: &SpaceContext) {
+    mark_root(store, space, ctx).await;
+    let (docs, _, _) = store
+        .create_folder(folder(space, 30, &id(1), "Docs", Some("con")))
+        .await
+        .unwrap();
+    for (tag, name, key) in [
+        (31, "Loose", None),
+        (32, "Restricted", Some("hidden")),
+        (33, "More", None),
+        (34, "Last", Some("last")),
+    ] {
+        store
+            .create_folder(folder(space, tag, &id(1), name, key))
+            .await
+            .unwrap();
+    }
+    store
+        .create_folder(folder(space, 35, &id(30), "api", None))
+        .await
+        .unwrap();
+    private_paths(store, space, ctx, &docs).await;
+    let wide = store
+        .project_by_slug(ctx.clone(), "CON".into())
+        .await
+        .unwrap();
+    assert_eq!(wide.folder, docs);
+    assert_eq!(wide.path, "physical-folder-one/Docs");
+    assert_eq!(wide.parent_folder_id, Some(id(1)));
+    let mut request = mutation(
+        ctx,
+        115,
+        SetProjectArchived {
+            folder: id(30),
+            archived: true,
+        },
+    );
+    request.preconditions.revision = Some(wide.revision);
+    store
+        .set_project_archived(ctx.clone(), request)
+        .await
+        .unwrap();
+    let limited = pinned(ctx, &id(30));
+    assert!(
+        store
+            .project_by_slug(limited.clone(), "con".into())
+            .await
+            .unwrap()
+            .archived
+    );
+    let empty = store
+        .projects(
+            limited.clone(),
+            ProjectVisibility::ActiveOnly,
+            ControlPageRequest::new(1, None).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(empty.items.is_empty() && empty.continuation.is_none());
+    pages(
+        store,
+        &limited,
+        ProjectVisibility::IncludeArchived,
+        vec![id(30)],
+    )
+    .await;
+    pages(
+        store,
+        &pinned(ctx, &id(1)),
+        ProjectVisibility::ActiveOnly,
+        vec![id(1)],
+    )
+    .await;
+    aliases(store, space, ctx, docs).await;
+
+    // A visible key follows both hidden siblings and the eventless Space root.
+    store
+        .create_folder(folder(
+            space,
+            255,
+            &space.root_folder_id,
+            "End",
+            Some("end"),
+        ))
+        .await
+        .unwrap();
+    let mut active = vec![
+        id(1),
+        id(2),
+        id(32),
+        id(34),
+        id(36),
+        id(255),
+        space.root_folder_id.clone(),
+    ];
+    pages(store, ctx, ProjectVisibility::ActiveOnly, active.clone()).await;
+    active.sort();
+    let proof = store
+        .disclosure(
+            account(ctx),
+            CatalogDisclosure::SpaceProjects(space.scope.clone()),
+        )
+        .await
+        .unwrap();
+    let text = ClassEgressFence::mcp_metadata(&proof, ctx.auth()).unwrap();
+    let catalog: serde_json::Value = serde_json::from_str(text).unwrap();
+    let rows = catalog["projects"].as_array().unwrap();
+    assert_eq!(rows.len(), active.len());
+    for (row, id) in rows.iter().zip(&active) {
+        assert_eq!(row["folderId"], id.as_str());
+        assert_eq!(row["projectArchived"], false);
+        assert_eq!(row["isRoot"], id == &space.root_folder_id);
+        if id == &space.root_folder_id {
+            assert_eq!(row["name"], space.slug);
+        }
+    }
+    active.push(id(30));
+    pages(store, ctx, ProjectVisibility::IncludeArchived, active).await;
+    pages(store, ctx, ProjectVisibility::ArchivedOnly, vec![id(30)]).await;
+    let first = store
+        .projects(
+            ctx.clone(),
+            ProjectVisibility::IncludeArchived,
+            ControlPageRequest::new(1, None).unwrap(),
+        )
+        .await
+        .unwrap();
+    stale(
+        store
+            .projects(
+                ctx.clone(),
+                ProjectVisibility::ActiveOnly,
+                ControlPageRequest::new(1, first.continuation).unwrap(),
+            )
+            .await,
+    );
+}
+
+async fn aliases(store: &CanonicalStore, space: &SpaceRecord, ctx: &SpaceContext, docs: FolderRef) {
+    let limited = pinned(ctx, &docs.folder_id);
+    // Repeated retirements of one handle have one logical target.
+    for (key, next) in [(116, "manual"), (117, "con"), (118, "manual")] {
+        rename(store, ctx, key, 30, next).await;
+    }
+    let old = store
+        .project_by_slug(limited.clone(), "con".into())
+        .await
+        .unwrap();
+    assert_eq!(old.folder, docs);
+    assert_eq!(old.path, "Docs");
+    assert!(
+        store
+            .resolve_folder_path(ctx.clone(), Some(id(1)), "manual".into())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let (parent, rev, _) = store
+        .create_folder(folder(space, 37, &id(2), "Hidden", None))
+        .await
+        .unwrap();
+    let (holder, _, _) = store
+        .create_folder(folder(space, 3, &id(37), "Owner", Some("con")))
+        .await
+        .unwrap();
+    store
+        .create_folder(folder(space, 4, &id(37), "Sibling", Some("sibling")))
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .project_by_slug(ctx.clone(), "con".into())
+            .await
+            .unwrap()
+            .folder,
+        holder
+    );
+    hidden(store.project_by_slug(limited.clone(), "con".into()).await);
+    // A currently occupied slug cannot fall back to an alias through trash.
+    let (trashed, _) = store
+        .set_folder_lifecycle(
+            &space.scope,
+            space.active_epoch,
+            &parent.folder_id,
+            &rev,
+            Lifecycle::Trashed,
+            &space.owner,
+            None,
+        )
+        .await
+        .unwrap();
+    hidden(store.project_by_slug(ctx.clone(), "con".into()).await);
+    let trash = store
+        .trashed_folder_ancestry(account(&pinned(ctx, &id(3))), holder.clone())
+        .await
+        .unwrap();
+    assert_eq!(trash.ancestors, [id(3)]);
+    let (rev, _) = store
+        .set_folder_lifecycle(
+            &space.scope,
+            space.active_epoch,
+            &parent.folder_id,
+            &trashed,
+            Lifecycle::Active,
+            &space.owner,
+            None,
+        )
+        .await
+        .unwrap();
+    rename(store, ctx, 119, 3, "new-owner").await;
+    // Ambiguous before authorization, even though only one target is visible.
+    hidden(store.project_by_slug(limited.clone(), "con".into()).await);
+    store
+        .set_folder_lifecycle(
+            &space.scope,
+            space.active_epoch,
+            &parent.folder_id,
+            &rev,
+            Lifecycle::Trashed,
+            &space.owner,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .project_by_slug(limited.clone(), "con".into())
+            .await
+            .unwrap()
+            .folder,
+        docs
+    );
+    hidden(store.project_by_slug(ctx.clone(), "new-owner".into()).await);
+    let present = store
+        .existing_projects(account(ctx), vec![holder, docs.clone(), docs.clone()])
+        .await
+        .unwrap();
+    assert_eq!(present, vec![docs.clone(), docs]);
+}
+
+async fn rename(store: &CanonicalStore, ctx: &SpaceContext, key: u8, tag: u8, name: &str) {
+    store
+        .rename_project(
+            ctx.clone(),
+            mutation(
+                ctx,
+                key,
+                RenameProject {
+                    folder: id(tag),
+                    name: name.into(),
+                    display_name: None,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+}

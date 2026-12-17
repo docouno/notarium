@@ -74,11 +74,7 @@ async fn state_import(pg: bool) {
     let space_info = f.catalog.entries.lock().unwrap()[&space].2.space.clone();
     f.catalog.project_entries.lock().unwrap().insert(
         (space.clone(), project.folder_id.clone()),
-        ProjectInfo {
-            project_slug: "project".into(),
-            folder: project.clone(),
-            name: "Imported project".into(),
-        },
+        project_info(project.clone(), "Imported project", "project"),
     );
     f.catalog.note_entries.lock().unwrap().insert(
         (space.clone(), note.note_id.clone()),

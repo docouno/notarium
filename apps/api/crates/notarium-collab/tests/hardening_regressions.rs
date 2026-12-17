@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+#[path = "support/project_boundaries.rs"]
+mod project_boundaries;
 mod support;
 
 use std::{

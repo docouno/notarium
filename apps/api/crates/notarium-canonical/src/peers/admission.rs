@@ -12,6 +12,7 @@ use notarium_core::{
     model::{HistoryScope, Lifecycle},
     ports::{CallBudget, ServiceAuthority, ServicePurpose, SpaceContext},
 };
+use notarium_syntax::ability::ABILITIES_FOLDER_SLUG;
 use rusqlite::params;
 use sqlx::Row;
 
@@ -76,7 +77,7 @@ pub struct FencedCollabRecovery {
 /// SQLite uses `?1`/`?2` numbered placeholders because `$N` in SQLite is a
 /// named parameter indexed by order of first appearance.
 macro_rules! room_facts_cte {
-    ($p1:literal, $p2:literal) => {
+    ($p1:literal, $p2:literal, $p3:literal) => {
         concat!(
             "WITH RECURSIVE
   base AS (
@@ -84,9 +85,11 @@ macro_rules! room_facts_cte {
       s.history_incarnation,
       s.space_kind,
       s.lifecycle_state AS space_lifecycle,
+      s.root_folder_id,
       n.parent_folder_id,
       n.slug,
       n.doc_class,
+      COALESCE(n.memory_slot_kind = 'project', FALSE) AS project_memory,
       n.head_rev_id,
       n.content_blake3,
       n.lifecycle_state AS note_lifecycle,
@@ -105,14 +108,14 @@ macro_rules! room_facts_cte {
       ON c.space_id = s.space_id AND c.note_id = ", $p2, "
     WHERE s.space_id = ", $p1, "
   ),
-  anc(depth, folder_id, parent_folder_id, is_root, lifecycle_state, write_lock_json, is_project) AS (
-    SELECT 0, f.folder_id, f.parent_folder_id, f.is_root, f.lifecycle_state, f.write_lock_json, f.is_project
+  anc(depth, folder_id, parent_folder_id, is_root, lifecycle_state, write_lock_json, is_project, is_abilities) AS (
+    SELECT 0, f.folder_id, f.parent_folder_id, f.is_root, f.lifecycle_state, f.write_lock_json, f.is_project, f.slug_fold = ", $p3, "
     FROM base b
     JOIN folder_heads f
       ON f.space_id = ", $p1, " AND f.folder_id = b.parent_folder_id
     WHERE b.parent_folder_id IS NOT NULL
     UNION ALL
-    SELECT a.depth + 1, f.folder_id, f.parent_folder_id, f.is_root, f.lifecycle_state, f.write_lock_json, f.is_project
+    SELECT a.depth + 1, f.folder_id, f.parent_folder_id, f.is_root, f.lifecycle_state, f.write_lock_json, f.is_project, f.slug_fold = ", $p3, "
     FROM anc a
     JOIN folder_heads f
       ON f.space_id = ", $p1, " AND f.folder_id = a.parent_folder_id
@@ -137,7 +140,9 @@ SELECT
   a.is_root,
   a.lifecycle_state AS folder_lifecycle,
   a.write_lock_json,
-  a.is_project
+  a.is_project,
+  b.project_memory,
+  COALESCE(a.is_abilities AND a.parent_folder_id = b.root_folder_id, FALSE) AS space_abilities
 FROM base b
 LEFT JOIN anc a ON 1 = 1
 ORDER BY a.depth ASC"
@@ -145,8 +150,8 @@ ORDER BY a.depth ASC"
     };
 }
 
-const ROOM_FACTS_CTE_SQLITE: &str = room_facts_cte!("?1", "?2");
-const ROOM_FACTS_CTE_PG: &str = room_facts_cte!("$1", "$2");
+const ROOM_FACTS_CTE_SQLITE: &str = room_facts_cte!("?1", "?2", "?3");
+const ROOM_FACTS_CTE_PG: &str = room_facts_cte!("$1", "$2", "$3");
 
 pub(super) struct RawRoomFactsRow {
     incarnation: Vec<u8>,
@@ -168,6 +173,8 @@ pub(super) struct RawRoomFactsRow {
     folder_lifecycle: Option<String>,
     write_lock_json: Option<String>,
     is_project: Option<i32>,
+    project_memory: bool,
+    space_abilities: bool,
 }
 
 pub(super) struct ActiveRoomExpectation<'a> {
@@ -262,6 +269,8 @@ pub(super) fn decode_room_facts_rows(
     let mut visited = BTreeSet::new();
     let mut write_locked = false;
     let mut project = None;
+    let mut space_service =
+        doc_class.is_space_service(first.is_root == Some(1), first.project_memory);
     let mut reached_root = false;
     for row in &rows {
         let Some(folder_raw) = row.folder_id.as_deref() else {
@@ -291,6 +300,7 @@ pub(super) fn decode_room_facts_rows(
         if row.write_lock_json.is_some() {
             write_locked = true;
         }
+        space_service |= row.space_abilities;
         if row.is_project == Some(1) && project.is_none() {
             project = Some(folder_id.clone());
         }
@@ -331,7 +341,7 @@ pub(super) fn decode_room_facts_rows(
         resource: ResourceFacts {
             space,
             class: doc_class,
-            project,
+            project: if space_service { None } else { project },
             ancestor_folders: ancestors,
             folder_write_locked: write_locked,
             note: Some(note.clone()),
@@ -351,7 +361,11 @@ fn query_room_facts_rusqlite(
         .prepare_cached(ROOM_FACTS_CTE_SQLITE)
         .map_err(|err| internal_not_committed("sqlite_room_facts_prep", err.to_string()))?;
     let mut rows_iter = stmt
-        .query(params![space_id.as_str(), note.as_str()])
+        .query(params![
+            space_id.as_str(),
+            note.as_str(),
+            ABILITIES_FOLDER_SLUG
+        ])
         .map_err(|err| internal_not_committed("sqlite_room_facts_query", err.to_string()))?;
     let mut out = Vec::new();
     while let Some(r) = rows_iter
@@ -416,6 +430,12 @@ fn query_room_facts_rusqlite(
             is_project: r
                 .get(18)
                 .map_err(|e| internal_not_committed("sqlite_rf_18", e.to_string()))?,
+            project_memory: r
+                .get(19)
+                .map_err(|e| internal_not_committed("sqlite_rf_19", e.to_string()))?,
+            space_abilities: r
+                .get(20)
+                .map_err(|e| internal_not_committed("sqlite_rf_20", e.to_string()))?,
         });
     }
     Ok(out)
@@ -429,6 +449,7 @@ pub(super) async fn query_room_facts_pg(
     let rows = sqlx::query(ROOM_FACTS_CTE_PG)
         .bind(space_id.as_str())
         .bind(note.as_str())
+        .bind(ABILITIES_FOLDER_SLUG)
         .fetch_all(&mut *conn)
         .await
         .map_err(|err| pg_read_error("pg_room_facts", err))?;
@@ -490,6 +511,12 @@ pub(super) async fn query_room_facts_pg(
                 is_project: r
                     .try_get("is_project")
                     .map_err(|e| map_col("pg_rf_is_project", e))?,
+                project_memory: r
+                    .try_get("project_memory")
+                    .map_err(|e| map_col("pg_rf_project_memory", e))?,
+                space_abilities: r
+                    .try_get("space_abilities")
+                    .map_err(|e| map_col("pg_rf_space_abilities", e))?,
             })
         })
         .collect()
@@ -1145,6 +1172,7 @@ pub(super) async fn load_room_note_facts_after_purge_tx(
         space,
         &head.parent_folder_id,
         head.doc_class,
+        head.memory_slot.as_ref(),
         Some(head.note_id.clone()),
         require_active_folders,
     )

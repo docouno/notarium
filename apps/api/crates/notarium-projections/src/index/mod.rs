@@ -9,7 +9,9 @@ pub use builder::{FastIndexBuilder, GraphSections};
 pub use delta::L0Delta;
 #[cfg(feature = "test-support")]
 pub use model::L0_IDLE;
-pub use model::{IndexNote, L0_BYTE_LIMIT, L0_EVENT_LIMIT, NoteSortHeader, PostingKey};
+pub use model::{
+    IndexNote, L0_BYTE_LIMIT, L0_EVENT_LIMIT, NotePartition, NoteSortHeader, PostingKey,
+};
 #[cfg(feature = "test-support")]
 pub use predicates::FilterCandidates;
 
@@ -33,7 +35,7 @@ pub use crate::mmap::{
 #[cfg(not(any(test, feature = "test-support")))]
 use crate::mmap::{IndexIdentity, MappedFastIndex};
 
-use delta::{ChangedNote, ClusterOverlay, EdgeOverlay};
+use delta::{ClusterOverlay, EdgeOverlay};
 use model::{
     BsiKind, FIELD_SCALAR, TAG_NAMESPACE, bucket_key, bucket_marker, field_prefix, simple_scalar,
 };
@@ -80,25 +82,21 @@ impl IndexView {
         self.base.folder_count().max(self.l0.folder_count)
     }
 
-    fn l0_note(&self, index: u32) -> Option<&ChangedNote> {
-        for layer in self.l0.iter_layers_newest_first() {
-            if layer.replaced.contains(index) {
-                return layer.notes.get(&index).map(Arc::as_ref);
-            }
-        }
-        None
+    pub fn dense_id(&self, note: &NoteId) -> Option<u32> {
+        self.dense_id_with_delta(note, &self.l0)
     }
 
-    pub fn dense_id(&self, note: &NoteId) -> Option<u32> {
-        for layer in self.l0.iter_layers_newest_first() {
+    /// Resolve a cover after this command has allocated its new dense slots.
+    pub(crate) fn dense_id_with_delta(&self, note: &NoteId, delta: &L0Delta) -> Option<u32> {
+        for layer in delta.iter_layers_newest_first() {
             if let Some(&dense) = layer.note_lookup.get(note) {
                 // Verify this slot wasn't deleted or overwritten by a newer layer.
-                return (self.l0_note(dense).is_some_and(|n| &n.id == note)).then_some(dense);
+                return (delta.note(dense).is_some_and(|n| &n.id == note)).then_some(dense);
             }
         }
         self.base
             .lookup(note)
-            .filter(|index| !self.l0.all_replaced.contains(*index))
+            .filter(|index| !delta.all_replaced.contains(*index))
     }
 
     pub fn dense_id_str(&self, note: &str) -> Option<u32> {
@@ -107,7 +105,7 @@ impl IndexView {
                 if let Some((&dense, _)) =
                     layer.notes.iter().find(|(_, row)| row.id.as_str() == note)
                 {
-                    return (self.l0_note(dense).is_some_and(|n| n.id.as_str() == note))
+                    return (self.l0.note(dense).is_some_and(|n| n.id.as_str() == note))
                         .then_some(dense);
                 }
             }
@@ -121,7 +119,8 @@ impl IndexView {
         let index = note.index(self.generation())?;
         if self.l0.all_replaced.contains(index) {
             return self
-                .l0_note(index)
+                .l0
+                .note(index)
                 .map(|row| row.id.clone())
                 .ok_or(DomainError::ResourceNotFound);
         }
@@ -130,21 +129,21 @@ impl IndexView {
 
     pub fn note_id_str(&self, index: u32) -> Option<&str> {
         if self.l0.all_replaced.contains(index) {
-            return self.l0_note(index).map(|row| row.id.as_str());
+            return self.l0.note(index).map(|row| row.id.as_str());
         }
         self.base.note_id_str(index)
     }
 
     pub fn note_header(&self, index: u32) -> Option<NoteSortHeader> {
         if self.l0.all_replaced.contains(index) {
-            return self.l0_note(index).map(|row| row.header);
+            return self.l0.note(index).map(|row| row.header);
         }
         self.base.note_header(index)
     }
 
     pub(crate) fn updated_at_prefix(&self, index: u32) -> Option<(i64, u16)> {
         if self.l0.all_replaced.contains(index) {
-            return self.l0_note(index).map(|row| row.header.updated_prefix());
+            return self.l0.note(index).map(|row| row.header.updated_prefix());
         }
         self.base.updated_at_prefix(index)
     }
@@ -255,20 +254,26 @@ impl IndexView {
             main.andnot_inplace(&self.l0.deleted);
             return Ok(main);
         }
-        if let PostingKey::FolderSubtree(folder) = key {
+        if self.l0.requires_membership_fold(key) {
             let encoded = key.encode();
             let mut posting = self.base.bitmap(&encoded, false)?;
+            // A cover belongs to a folder binding. Replacing the note's text
+            // or fields never changes that binding.
+            let cover = matches!(key, PostingKey::CoverNotes);
             for layer in self.l0.iter_layers_oldest_first() {
-                if !layer.replaced.is_empty() {
+                if !cover && !layer.replaced.is_empty() {
                     posting.andnot_inplace(&layer.replaced);
                 }
                 if let Some(added) = layer.postings.get(&encoded) {
                     posting.or_inplace(added);
                 }
-                if let Some(overlay) = layer.subtree_overrides.get(folder) {
+                if let Some(overlay) = layer.memberships.get(&encoded) {
                     posting.or_inplace(&overlay.added);
                     posting.andnot_inplace(&overlay.removed);
                 }
+            }
+            if cover {
+                posting.andnot_inplace(&self.l0.deleted);
             }
             return Ok(posting);
         }
@@ -295,10 +300,9 @@ impl IndexView {
         if target.is_empty() {
             return Ok(());
         }
-        if matches!(
-            key,
-            PostingKey::ClusterMembers(_) | PostingKey::FolderSubtree(_)
-        ) || (matches!(key, PostingKey::Tag(_)) && self.tags_bucketed())
+        if self.l0.requires_membership_fold(key)
+            || matches!(key, PostingKey::ClusterMembers(_))
+            || (matches!(key, PostingKey::Tag(_)) && self.tags_bucketed())
         {
             let set = self.posting(key)?;
             target.and_inplace(&set);
@@ -340,10 +344,7 @@ impl IndexView {
                 "cannot subtract bucketed tag posting",
             ));
         }
-        if matches!(
-            key,
-            PostingKey::ClusterMembers(_) | PostingKey::FolderSubtree(_)
-        ) {
+        if self.l0.requires_membership_fold(key) || matches!(key, PostingKey::ClusterMembers(_)) {
             let set = self.posting(key)?;
             target.andnot_inplace(&set);
             return Ok(());
@@ -372,10 +373,9 @@ impl IndexView {
         key: &PostingKey,
         universe: &Bitmap,
     ) -> Result<Bitmap, IndexError> {
-        if matches!(
-            key,
-            PostingKey::ClusterMembers(_) | PostingKey::FolderSubtree(_)
-        ) || (matches!(key, PostingKey::Tag(_)) && self.tags_bucketed())
+        if self.l0.requires_membership_fold(key)
+            || matches!(key, PostingKey::ClusterMembers(_))
+            || (matches!(key, PostingKey::Tag(_)) && self.tags_bucketed())
         {
             return self.posting(key).map(|set| set.and(universe));
         }

@@ -207,6 +207,14 @@ fn authorize_ability_mute_target(
     Ok(auth.authorize_ability_mute(ability)?)
 }
 
+fn matches_mute_target(
+    reference: &AbilityRef,
+    ability: &AbilityIdentity,
+    scope: &AbilityScope,
+) -> bool {
+    &reference.identity == ability && &reference.scope == scope
+}
+
 impl ControlService {
     pub async fn list_ability_mutes(
         &self,
@@ -253,18 +261,16 @@ impl ControlService {
             })
             .collect();
         if !pinned_notes.is_empty() {
+            // The catalog checks the current nearest project, including the
+            // Space-scope exception at the root. Revalidation already rejects
+            // Keepers with a muted approved ability in this read snapshot.
             let current = AccountContext::new(auth.clone(), budget.context(ctx.budget.request));
-            let mut visible = BTreeSet::new();
-            for chunk in pinned_notes.chunks(200) {
-                visible.extend(
-                    budget
-                        .run(
-                            self.catalog_visible_notes_batch(&current, chunk.to_vec()),
-                            CommitEffect::NotCommitted,
-                        )
-                        .await?,
-                );
-            }
+            let visible = budget
+                .run(
+                    self.catalog_visible_notes_batch(&current, pinned_notes),
+                    CommitEffect::NotCommitted,
+                )
+                .await?;
             mutes.retain(|id| match id {
                 AbilityIdentity::Note { note }
                     if auth
@@ -278,6 +284,35 @@ impl ControlService {
             });
         }
         Ok(mutes)
+    }
+
+    // A receipt survives edits and deletion. An active note that has left the
+    // ability directory or changed its scope cannot stand in for the old target.
+    async fn check_mute_replay(
+        &self,
+        ctx: AccountContext,
+        ability: &AbilityIdentity,
+        scope: &AbilityScope,
+    ) -> Result<(), PortError> {
+        match self
+            .catalog
+            .ability_summary(ctx.clone(), ability.clone())
+            .await
+        {
+            Ok(summary) if matches_mute_target(&summary.reference, ability, scope) => Ok(()),
+            Ok(_) => Err(DomainError::ResourceNotFound.into()),
+            Err(PortError::Domain(DomainError::ResourceNotFound)) => {
+                let AbilityIdentity::Note { note } = ability else {
+                    return Ok(());
+                };
+                match self.catalog_note(&ctx, note).await {
+                    Ok(_) => Err(DomainError::ResourceNotFound.into()),
+                    Err(PortError::Domain(DomainError::ResourceNotFound)) => Ok(()),
+                    Err(err) => Err(err),
+                }
+            }
+            Err(err) => Err(err),
+        }
     }
 
     pub async fn set_ability_mute(
@@ -301,7 +336,7 @@ impl ControlService {
         command.require(ctx.auth().principal(), ctx.auth().principal())?;
         let budget = OperationBudget::new(ctx.budget.clone());
         let mut ability_pin: Option<Box<dyn ScheduleAbilityLease>> = None;
-        if let Some(expected) = &input.expected_revision {
+        if let Some(AbilityVersion { revision, scope }) = &input.expected {
             let (mut rtx, auth) = self
                 .open_revalidated_read(&budget, &ctx.budget.request, ctx.auth())
                 .await?;
@@ -318,27 +353,41 @@ impl ControlService {
             let finish = budget.run(rtx.finish(), CommitEffect::NotCommitted).await;
             let replayed = replayed?;
             finish?;
+            let catalog_ctx = AccountContext::new(auth, budget.context(ctx.budget.request.clone()));
             if let Some((revision, saved)) = replayed {
+                budget
+                    .run(
+                        self.check_mute_replay(catalog_ctx, &input.ability, scope),
+                        CommitEffect::NotCommitted,
+                    )
+                    .await?;
                 return Ok(ControlCommit {
                     revision,
                     value: saved.value,
                 });
             }
-            let catalog_ctx = AccountContext::new(auth, budget.context(ctx.budget.request.clone()));
             match &input.ability {
                 AbilityIdentity::Note { note } => {
-                    ability_pin = Some(
-                        self.catalog
-                            .pin_ability_revision(catalog_ctx, note.clone(), expected.clone())
-                            .await?,
-                    );
+                    let mut pin = self
+                        .catalog
+                        .pin_ability_revision(catalog_ctx, note.clone(), revision.clone())
+                        .await?;
+                    if !matches!(pin.abilities(), [summary] if matches_mute_target(&summary.reference, &input.ability, scope))
+                    {
+                        let _ = pin.close().await;
+                        return Err(DomainError::ResourceNotFound.into());
+                    }
+                    ability_pin = Some(pin);
                 }
                 AbilityIdentity::System { .. } => {
                     let summary = self
                         .catalog
                         .ability_summary(catalog_ctx, input.ability.clone())
                         .await?;
-                    if &summary.reference.revision != expected {
+                    if !matches_mute_target(&summary.reference, &input.ability, scope) {
+                        return Err(DomainError::ResourceNotFound.into());
+                    }
+                    if &summary.reference.revision != revision {
                         return Err(DomainError::RevisionConflict {
                             current: summary.reference.revision,
                             lineage: None,

@@ -1,0 +1,336 @@
+use super::*;
+
+#[test]
+fn folder_tree_accepts_root_and_nested_projects_but_rejects_cycles_and_excess_depth() {
+    let db = trusted(true).unwrap();
+    db.pragma_update(None, "foreign_keys", false).unwrap();
+    let insert_folder = |id: &str, parent: Option<&str>, is_root: i64, is_project: i64| {
+        let pslug = (is_project == 1).then_some(id);
+        db.execute(
+            "INSERT INTO folder_heads
+                (space_id,folder_id,parent_folder_id,is_root,slug,slug_fold,display_name,
+                 is_project,project_slug,project_slug_fold,lifecycle_state,rev_seq,head_rev_id,
+                 created_seq,updated_seq,updated_at_sec,updated_at_nsec)
+             VALUES('s',?1,?2,?3,?1,?1,?1,?4,?5,?5,'active',0,'rev',0,0,0,0)",
+            rusqlite::params![id, parent, is_root, is_project, pslug],
+        )
+        .unwrap();
+    };
+    db.execute(
+        "INSERT INTO spaces
+            (space_id,history_incarnation,slug,slug_fold,space_kind,root_folder_id,owner_id,
+             lifecycle_state,active_epoch,last_seq,erasure_batch_seq,settings_json,
+             created_at_sec,created_at_nsec)
+         VALUES('s',zeroblob(16),'s','s','personal','root','owner','active',1,0,0,'{}',0,0)",
+        [],
+    )
+    .unwrap();
+    insert_folder("root", None, 1, 0);
+    // Valid chain of depth MAX_FOLDER_DEPTH (256 hops from root).
+    let mut prev = "root".to_owned();
+    for depth in 1..=MAX_FOLDER_DEPTH {
+        let next = format!("f{depth:03}");
+        insert_folder(&next, Some(&prev), 0, i64::from(depth == 1));
+        prev = next;
+    }
+    check_both(
+        &db,
+        true,
+        "depth == MAX_FOLDER_DEPTH with root-child project",
+    );
+
+    // Depth MAX_FOLDER_DEPTH + 1 (257) must fail.
+    db.execute_batch("SAVEPOINT deep").unwrap();
+    insert_folder("too_deep", Some(&prev), 0, 0);
+    check_both(&db, false, "depth == MAX_FOLDER_DEPTH + 1");
+    db.execute_batch("ROLLBACK TO deep; RELEASE deep").unwrap();
+
+    // 2-node cycle A <-> B must fail.
+    db.execute_batch("SAVEPOINT cycle2").unwrap();
+    insert_folder("cyc_a", Some("cyc_b"), 0, 0);
+    insert_folder("cyc_b", Some("cyc_a"), 0, 0);
+    check_both(&db, false, "two-node cycle A <-> B");
+    db.execute_batch("ROLLBACK TO cycle2; RELEASE cycle2")
+        .unwrap();
+
+    db.execute_batch(
+        "SAVEPOINT detached;
+         UPDATE folder_heads SET parent_folder_id='missing' WHERE folder_id='f002';",
+    )
+    .unwrap();
+    check_both(&db, false, "detached project subtree");
+    db.execute_batch("ROLLBACK TO detached; RELEASE detached")
+        .unwrap();
+
+    db.execute_batch(
+        "UPDATE folder_heads SET is_project=1,project_slug=folder_id,project_slug_fold=folder_id
+         WHERE folder_id IN ('root','f002','f256');",
+    )
+    .unwrap();
+    check_both(&db, true, "root and nested projects at the depth limit");
+    db.execute_batch("UPDATE folder_heads SET project_archived=1 WHERE folder_id='f002'")
+        .unwrap();
+    check_both(&db, true, "independent archive state");
+    db.execute_batch("UPDATE folder_heads SET slug_fold='.abilities' WHERE folder_id='f003'")
+        .unwrap();
+    check_both(&db, false, "project in a service subtree");
+}
+
+fn rows(db: &Connection, table: &str) -> Vec<Vec<PostgresSpoolValue>> {
+    use PostgresSpoolValue::{Bytes, Int, Null, Text};
+    let mut statement = db
+        .prepare(&format!("SELECT * FROM {table} ORDER BY 1,2"))
+        .unwrap();
+    let columns = statement.column_count();
+    statement
+        .query_map([], |row| {
+            Ok((0..columns)
+                .map(|i| match row.get_ref(i).unwrap() {
+                    ValueRef::Null => Null,
+                    ValueRef::Integer(n) => Int(n),
+                    ValueRef::Text(s) => Text(std::str::from_utf8(s).unwrap().to_owned()),
+                    ValueRef::Blob(b) => Bytes(b.to_vec()),
+                    ValueRef::Real(_) => unreachable!(),
+                })
+                .collect())
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+// Feed the same rows to both structural validators. Isolate these checks
+// from CAS, history and command witnesses, tested on full paired archives.
+fn check_both(db: &Connection, valid: bool, case: &str) {
+    let cancel = Cancellation::default();
+    let local =
+        sqlite_note_heads(db, &cancel).and_then(|_| sqlite_folder_tree_and_covers(db, &cancel));
+    assert_eq!(local.is_ok(), valid, "SQLite {case}: {local:?}");
+    let spaces = rows(db, "spaces");
+    let folders = rows(db, "folder_heads");
+    let notes = rows(db, "note_heads");
+    let fences = rows(db, "revision_purge_fences");
+    for force_replay in [false, true] {
+        let spool = Relations::default().verify(&cancel, |partition| {
+            if partition.replay == ReplayMode::FolderTree {
+                for row in &folders {
+                    partition.folder_replay_row(row)?;
+                }
+                return Ok(());
+            }
+            if force_replay && partition.bits == 0 {
+                partition.full = true;
+                return Ok(());
+            }
+            partition.history.folders.known_complete = !force_replay;
+            for row in &spaces {
+                partition.check_cut("spaces", row)?;
+            }
+            for row in &folders {
+                partition.project_references("folder_heads", row)?;
+            }
+            for row in &notes {
+                partition.project_references("note_heads", row)?;
+                if SpoolRow(row).text(const { col("note_heads", "lifecycle_state") })? == "purged" {
+                    partition.record_blob_owners("note_heads", row, None)?;
+                }
+            }
+            for row in &fences {
+                partition.record_blob_owners("revision_purge_fences", row, None)?;
+            }
+            Ok(())
+        });
+        assert_eq!(
+            spool.is_ok(),
+            valid,
+            "PG spool (replay={force_replay}) {case}: {:?}",
+            spool.err()
+        );
+    }
+}
+
+fn service_folders() -> Connection {
+    let db = trusted(true).unwrap();
+    db.execute_batch(
+        "INSERT INTO spaces VALUES('s',zeroblob(16),'root','s','s','personal','owner','active',1,0,0,'{}',0,0);
+         INSERT INTO folder_heads(space_id,folder_id,parent_folder_id,is_root,slug,slug_fold,display_name,
+             is_project,project_slug,project_slug_fold,lifecycle_state,rev_seq,head_rev_id,
+             created_seq,updated_seq,updated_at_sec,updated_at_nsec)
+         VALUES ('s','root',NULL,1,'root','root','/',1,'home','home','active',0,'rev',0,0,0,0),
+                ('s','team','root',0,'team','team','Team',0,NULL,NULL,'active',0,'rev',0,0,0,0),
+                ('s','subproject01','team',0,'docs','docs','Docs',1,'con','con','active',0,'rev',0,0,0,0),
+                ('s','directory001','root',0,'.abilities','.abilities','a',0,NULL,NULL,'active',0,'rev',0,0,0,0),
+                ('s','directory002','root',0,'.project-abilities','.project-abilities','b',0,NULL,NULL,'active',0,'rev',0,0,0,0),
+                ('s','directory003','subproject01',0,'.abilities','.abilities','c',0,NULL,NULL,'active',0,'rev',0,0,0,0);"
+    ).unwrap();
+    db
+}
+
+#[test]
+fn projects_cannot_claim_instance_or_reserved_paths() {
+    let db = service_folders();
+    check_both(
+        &db,
+        true,
+        "separate Space, root project and nested project directories",
+    );
+    for change in [
+        "UPDATE spaces SET space_kind='instance'",
+        "UPDATE folder_heads SET is_project=0,project_slug=NULL,project_slug_fold=NULL WHERE is_root=1",
+        "UPDATE folder_heads SET is_project=1,project_slug='x',project_slug_fold='x' WHERE folder_id='directory001'",
+        "UPDATE folder_heads SET is_project=1,project_slug='x',project_slug_fold='x' WHERE folder_id='directory002'",
+        "UPDATE folder_heads SET is_project=1,project_slug='x',project_slug_fold='x' WHERE folder_id='directory003'",
+        "UPDATE folder_heads SET parent_folder_id='directory001' WHERE folder_id='team'",
+    ] {
+        db.execute_batch("SAVEPOINT change").unwrap();
+        assert_eq!(db.execute(change, []).unwrap(), 1);
+        check_both(&db, false, change);
+        db.execute_batch("ROLLBACK TO change; RELEASE change")
+            .unwrap();
+    }
+}
+
+#[test]
+fn separate_ability_limits_use_active_skills_in_each_structural_directory() {
+    let db = service_folders();
+    let cap = MAX_ABILITIES_PER_FOLDER;
+    db.execute(
+        "WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM seq WHERE i<?1)
+         INSERT INTO note_heads(space_id,note_id,parent_folder_id,slug,slug_fold,title,title_fold,doc_class,
+             head_rev_id,content_blake3,byte_size,lifecycle_state,created_seq,updated_seq,
+             created_at_sec,created_at_nsec,updated_at_sec,updated_at_nsec,last_actor_id)
+         SELECT 's',substr(folder_id,10)||printf('%09d',i),folder_id,'skill-'||i,'skill-'||i,'','','skill',
+                'revision0001',zeroblob(32),0,'active',1,1,0,0,0,0,'principal001'
+         FROM folder_heads, seq WHERE folder_id LIKE 'directory%'",
+         [cap as i64]
+    ).unwrap();
+    db.execute_batch(
+        "INSERT INTO note_heads(space_id,note_id,parent_folder_id,slug,slug_fold,title,title_fold,doc_class,
+             head_rev_id,content_blake3,byte_size,lifecycle_state,created_seq,updated_seq,
+             created_at_sec,created_at_nsec,updated_at_sec,updated_at_nsec,last_actor_id)
+         VALUES('s','extraSkill01','directory003','purged-extraSkill01','purged-extraSkill01','','','skill',
+                'revision0002',NULL,0,'purged',1,1,0,0,0,0,'principal001');
+         INSERT INTO revision_purge_fences VALUES('s',zeroblob(16),'extraSkill01',1,'purged',NULL,0,0);"
+    ).unwrap();
+    check_both(
+        &db,
+        true,
+        "512 active in each directory and one purged skill",
+    );
+    db.execute_batch(
+        "DELETE FROM revision_purge_fences;
+         UPDATE note_heads SET lifecycle_state='active',slug='extra',slug_fold='extra',content_blake3=zeroblob(32)
+         WHERE note_id='extraSkill01';"
+    ).unwrap();
+    for dir in ["directory001", "directory002", "directory003"] {
+        db.execute(
+            "UPDATE note_heads SET parent_folder_id=?1 WHERE note_id='extraSkill01'",
+            [dir],
+        )
+        .unwrap();
+        check_both(&db, false, dir);
+    }
+    db.execute_batch("UPDATE folder_heads SET is_project=0,project_slug=NULL,project_slug_fold=NULL WHERE folder_id='subproject01'").unwrap();
+    check_both(&db, true, "ordinary directory below an unmarked folder");
+}
+
+#[test]
+fn project_memory_requires_a_project_even_when_the_parent_exists() {
+    let db = service_folders();
+    db.execute_batch(
+        "INSERT INTO note_heads(space_id,note_id,parent_folder_id,slug,slug_fold,title,title_fold,doc_class,
+             head_rev_id,content_blake3,byte_size,lifecycle_state,created_seq,updated_seq,
+             created_at_sec,created_at_nsec,updated_at_sec,updated_at_nsec,last_actor_id,
+             memory_slot_kind,memory_slot_owner,memory_slot_category)
+         VALUES('s','memoryNote01','subproject01','memo','memo','','','agent-memory',
+                'revision0001',zeroblob(32),0,'active',1,1,0,0,0,0,'principal001',
+                'project','subproject01','memo');"
+    ).unwrap();
+    check_both(&db, true, "project owns the slot");
+    db.execute_batch(
+        "UPDATE folder_heads SET is_project=0,project_slug=NULL,project_slug_fold=NULL
+                      WHERE folder_id='subproject01'",
+    )
+    .unwrap();
+    check_both(&db, false, "ordinary folder cannot own the slot");
+}
+
+#[test]
+fn memory_revision_checks_identity_even_when_the_head_agrees() {
+    use notarium_core::{ids::SpaceId, model::FolderRef};
+
+    let space = SpaceId::from_bytes([1; 16]);
+    let owner = PrincipalId::from_bytes([2; 16]);
+    let root = FolderId::from_bytes([3; 16]);
+    let identity = SpaceIdentity::canonical("personal", owner.as_str()).unwrap();
+    let valid = |note: &NoteRevisionMetadata, identity| {
+        check_memory_revision(
+            note,
+            space.as_str(),
+            note.parent_folder_id == root,
+            identity,
+        )
+        .is_ok()
+    };
+    for target in [
+        MemoryTarget::User {
+            owner: owner.clone(),
+        },
+        MemoryTarget::Project {
+            folder: FolderRef {
+                space_id: space.clone(),
+                folder_id: root.clone(),
+            },
+        },
+    ] {
+        let binding = MemorySlotBinding {
+            target,
+            category: "decisions".into(),
+        };
+        let note = NoteRevisionMetadata {
+            folder_page: false,
+            note_id: notarium_canonical::fixed_note_id(&binding.target, &binding.category).unwrap(),
+            parent_folder_id: root.clone(),
+            is_root_child: true,
+            slug: "memo".into(),
+            slug_fold: "memo".into(),
+            title: String::new(),
+            doc_class: DocClass::AgentMemory,
+            memory_slot: Some(binding),
+            lifecycle: Lifecycle::Trashed,
+            visibility_mask: 0,
+            byte_size: 0,
+            content_digest: None,
+            schema_revision: None,
+            raw_fields: None,
+            evaluated_fields: BTreeMap::new(),
+            diagnostics: Vec::new(),
+            logical_updated_at: None,
+        };
+        assert!(valid(&note, identity));
+        assert!(!valid(&note, SpaceIdentity::Instance));
+        if !note.memory_slot.as_ref().unwrap().is_project() {
+            let other = SpaceIdentity::canonical("personal", "other").unwrap();
+            assert!(!valid(&note, other));
+            assert!(!valid(&note, SpaceIdentity::Shared));
+        } else {
+            let other = SpaceId::from_bytes([6; 16]);
+            assert!(
+                check_memory_revision(&note, other.as_str(), true, SpaceIdentity::Shared).is_err()
+            );
+        }
+        let mut edited = note.clone();
+        edited.parent_folder_id = FolderId::from_bytes([4; 16]);
+        edited.is_root_child = false;
+        assert!(!valid(&edited, identity));
+        let mut edited = note.clone();
+        edited.memory_slot.as_mut().unwrap().category = "other".into();
+        assert!(!valid(&edited, identity));
+        let mut edited = note.clone();
+        edited.doc_class = DocClass::UserDoc;
+        assert!(!valid(&edited, identity));
+        let mut edited = note;
+        edited.lifecycle = Lifecycle::Purged;
+        assert!(!valid(&edited, identity));
+    }
+}

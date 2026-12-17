@@ -532,7 +532,7 @@ fn can_view_graph_query(
             .active_folder_facts(project, true)
             .ok_or(DomainError::ResourceNotFound)?;
         ctx.auth()
-            .can_view_folder(&facts.space, project, &facts.ancestor_folders)?;
+            .can_view_folder(&facts.space, facts.project.as_ref())?;
     }
     if let GraphTier::Neighborhood { note, .. } = tier {
         let LiveNoteStatus::ActiveVisible(facts) = permit.classify(ctx, note, true)? else {
@@ -593,9 +593,9 @@ fn lens_scope(
         let facts = permit
             .active_folder_facts(project, true)
             .ok_or(DomainError::ResourceNotFound)?;
-        let folder_taint =
-            ctx.auth()
-                .check_folder_read(&facts.space, project, &facts.ancestor_folders)?;
+        let folder_taint = ctx
+            .auth()
+            .check_folder_read(&facts.space, facts.project.as_ref())?;
         let Some(dense) = index.dense_folder_id(project) else {
             folder_taint.discard();
             return Err(DomainError::ResourceNotFound.into());
@@ -606,6 +606,7 @@ fn lens_scope(
                 .posting(&PostingKey::FolderSubtree(dense))
                 .map_err(checkpoint_error)?,
         );
+        crate::query::exclude_space_service(index, &mut scope)?;
     }
     let mut exact_tags = None;
     if !tags.is_empty() {

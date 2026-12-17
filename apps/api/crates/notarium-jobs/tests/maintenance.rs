@@ -46,6 +46,8 @@ mod cloud_takeover;
 mod local_recovery;
 #[path = "maintenance/paired_load.rs"]
 mod paired_load;
+#[path = "maintenance/projects.rs"]
+mod projects;
 #[path = "maintenance/rank_history.rs"]
 mod rank_history;
 #[path = "maintenance/revision_integrity.rs"]

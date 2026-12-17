@@ -90,6 +90,7 @@ fn query(text: &str) -> SearchQuery {
         folder: None,
         causal: CausalBasis::Exact(ReceiptSet::default()),
         include_chats: false,
+        exclude_space_service: false,
         top_k: PageLimit::new(10).unwrap(),
         model: None,
     }
@@ -309,7 +310,7 @@ async fn run_scenario(store: Arc<CanonicalStore>, root: DataRoot, tag: u8) {
         .unwrap();
     let mut view = View::new(scope.clone(), folder.clone());
     view.folder(docs.clone(), folder.clone());
-    view.folder(archive.clone(), folder.clone());
+    view.project(archive.clone(), folder.clone());
     view.index(a.clone(), docs.clone());
     view.set_status(a.clone(), "todo");
     view.index(b.clone(), folder.clone());
@@ -1178,6 +1179,7 @@ async fn sqlite_hybrid_seed_causal_boundaries_and_scrub() {
     run_scenario(store.clone(), data.data_root(), 0x42).await;
     hybrid_support::remote::folder_eligibility(store.clone(), data.data_root()).await;
     hybrid_support::remote::lexical_fallback(store.clone(), data.data_root()).await;
+    hybrid_support::projects::project_boundaries(store.clone(), data.data_root()).await;
     chat_candidate_visibility(store.clone(), data.data_root()).await;
     reader_capacity(store.clone(), data.data_root()).await;
     writer_saturation_retires_redacted_chat_across_pages(store.clone(), data.data_root()).await;
@@ -1263,6 +1265,7 @@ async fn postgres_hybrid_seed_causal_boundaries_and_scrub() {
     run_scenario(store.clone(), data.data_root(), 0x43).await;
     hybrid_support::remote::folder_eligibility(store.clone(), data.data_root()).await;
     hybrid_support::remote::lexical_fallback(store.clone(), data.data_root()).await;
+    hybrid_support::projects::project_boundaries(store.clone(), data.data_root()).await;
     chat_candidate_visibility(store.clone(), data.data_root()).await;
     reader_capacity(store.clone(), data.data_root()).await;
     writer_saturation_retires_redacted_chat_across_pages(store.clone(), data.data_root()).await;
@@ -1493,19 +1496,22 @@ async fn reader_capacity(store: Arc<CanonicalStore>, root: DataRoot) {
     engine.start_space(first.clone()).unwrap();
     engine.start_space(chat_scope.clone()).unwrap();
     tokio::time::timeout(Duration::from_secs(3), async {
-        while note_layout.search_manifest().unwrap().is_some()
-            || note_index.exists()
-            || chat_layout.search_manifest().unwrap().is_some()
-            || chat_index.exists()
-            || files(&vectors)
-                .values()
-                .any(|bytes| contains(bytes, note.as_str()))
-        {
+        // Scrub invalidates the manifest and clears vectors before removing
+        // each lexical generation. Reading a manifest during removal can race
+        // with the directory lookup that validates its index.
+        while note_index.try_exists().unwrap() || chat_index.try_exists().unwrap() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
     .unwrap();
+    assert!(note_layout.search_manifest().unwrap().is_none());
+    assert!(chat_layout.search_manifest().unwrap().is_none());
+    assert!(
+        files(&vectors)
+            .values()
+            .all(|bytes| !contains(bytes, note.as_str()))
+    );
     assert!(
         held.try_join_next().is_none(),
         "all other readers must remain pinned"
@@ -1624,6 +1630,9 @@ async fn chat_candidate_visibility(store: Arc<CanonicalStore>, root: DataRoot) {
             project_root: None,
         },
     );
+    hybrid_support::mark_project(&store, &owner_ctx, &folder, "home").await;
+    let root_chat = ChatThreadId::from_bytes([0x6c; 16]);
+    let space_chat = ChatThreadId::from_bytes([0x6d; 16]);
     let shared = ChatThreadId::from_bytes([0x67; 16]);
     let other_project_chat = ChatThreadId::from_bytes([0x6a; 16]);
     let log = ChatThreadId::from_bytes([0x6b; 16]);
@@ -1687,6 +1696,20 @@ async fn chat_candidate_visibility(store: Arc<CanonicalStore>, root: DataRoot) {
             "otherprojectterm".to_owned(),
         ),
         (
+            root_chat.clone(),
+            &owner_ctx,
+            ChatThreadKind::SpaceGroup,
+            Some(folder.clone()),
+            "rootchatmarker".to_owned(),
+        ),
+        (
+            space_chat.clone(),
+            &owner_ctx,
+            ChatThreadKind::SpaceGroup,
+            None,
+            "rootchatmarker".to_owned(),
+        ),
+        (
             log.clone(),
             &keeper,
             ChatThreadKind::KeeperLog,
@@ -1743,7 +1766,8 @@ async fn chat_candidate_visibility(store: Arc<CanonicalStore>, root: DataRoot) {
     let mut view = View::new(space.scope.clone(), folder.clone());
     view.project(project.clone(), folder.clone());
     view.project(other_project.clone(), folder.clone());
-    view.folder(destination.clone(), folder);
+    view.mark_project(&folder);
+    view.folder(destination.clone(), folder.clone());
     view.index(moved_note.clone(), destination.clone());
     view.advance(last);
     let projection = Arc::new(Projection {
@@ -1757,6 +1781,51 @@ async fn chat_candidate_visibility(store: Arc<CanonicalStore>, root: DataRoot) {
     );
     engine.start_space(space.scope.clone()).unwrap();
     acknowledged(&store, &root, &space.scope, last).await;
+    let root_pin = owner_ctx
+        .clone()
+        .restrict_to_project(&notarium_core::model::FolderRef {
+            space_id: space.scope.space_id.clone(),
+            folder_id: folder.clone(),
+        })
+        .unwrap();
+    for (ctx, filter, text, expected) in [
+        (
+            owner_ctx.clone(),
+            None,
+            "rootchatmarker",
+            BTreeSet::from([space_chat, root_chat.clone()]),
+        ),
+        (
+            owner_ctx.clone(),
+            Some(folder.clone()),
+            "rootchatmarker",
+            BTreeSet::from([root_chat.clone()]),
+        ),
+        (
+            root_pin.clone(),
+            None,
+            "rootchatmarker",
+            BTreeSet::from([root_chat]),
+        ),
+        (
+            owner_ctx.clone(),
+            Some(folder.clone()),
+            "otherprojectterm",
+            BTreeSet::from([other_project_chat.clone()]),
+        ),
+        (root_pin, Some(folder), "otherprojectterm", BTreeSet::new()),
+    ] {
+        let mut request = query(text);
+        request.include_chats = true;
+        request.folder = filter;
+        let hits = engine.search(ctx, request).await.unwrap().chat_hits;
+        assert_eq!(
+            hits.into_iter()
+                .map(|hit| hit.thread)
+                .collect::<BTreeSet<_>>(),
+            expected
+        );
+    }
     let mut req = query("rankingterm");
     req.include_chats = true;
     req.top_k = PageLimit::new(1).unwrap();
@@ -3709,39 +3778,48 @@ async fn unconfined_caller_does_not_borrow_project_remote_embedder() {
         .await
         .unwrap()
         .scope;
-    store
-        .create_folder(CreateFolderSpec {
-            scope: scope.clone(),
-            active_epoch: epoch,
-            folder_id: proj.clone(),
-            parent: None,
-            slug: "p1".into(),
-            display_name: "P1".into(),
-            is_project: true,
-            project_slug: Some("p1".into()),
-            actor: owner.clone(),
-            timestamp: None,
-        })
-        .await
-        .unwrap();
+    let child = sample_folder_id(97);
+    for (folder, parent, slug) in [(&proj, &root, "p1"), (&child, &proj, "p2")] {
+        store
+            .create_folder(CreateFolderSpec {
+                scope: scope.clone(),
+                active_epoch: epoch,
+                folder_id: folder.clone(),
+                parent: Some(parent.clone()),
+                slug: slug.into(),
+                display_name: slug.into(),
+                is_project: true,
+                project_slug: Some(slug.into()),
+                actor: owner.clone(),
+                timestamp: None,
+            })
+            .await
+            .unwrap();
+    }
     let nid = sample_note_id(95);
+    let nested = sample_note_id(96);
     let (written, _) = store
         .commit_synthetic_note_batch_for_test(
             &scope,
             epoch,
             &owner,
-            vec![note(&nid, &proj, "Project Hit", "embedtargetmarker")],
+            vec![
+                note(&nid, &proj, "Project Hit", "embedtargetmarker"),
+                note(&nested, &child, "Nested Hit", "embedtargetmarker"),
+            ],
         )
         .await
         .unwrap();
     let mut view = View::new(scope.clone(), root.clone());
     view.project(proj.clone(), root);
+    view.project(child.clone(), proj.clone());
     view.index(nid.clone(), proj.clone());
+    view.index(nested.clone(), child);
     view.advance(written.last_seq);
     let projection = Arc::new(Projection {
         store: store.clone(),
         snapshot: RwLock::new(view),
-        live: RwLock::new(BTreeSet::from([nid])),
+        live: RwLock::new(BTreeSet::from([nid, nested])),
     });
     let proj_ref = FolderRef {
         space_id: scope.space_id.clone(),
@@ -3773,16 +3851,19 @@ async fn unconfined_caller_does_not_borrow_project_remote_embedder() {
     let mut req = query("embedtargetmarker");
     req.folder = Some(proj);
     req.causal = CausalBasis::Await(AwaitWatermarks::at(scope.clone(), written.last_seq));
+    let pinned = ctx.clone().restrict_to_project(&proj_ref).unwrap();
     let confined = SourceProjectRecipient {
         source_project: Some(proj_ref),
     };
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let probe = engine
-                .search_for(ctx.clone(), req.clone(), Some(&confined))
+                .search_for(pinned.clone(), req.clone(), Some(&confined))
                 .await
                 .unwrap();
             if probe.degraded.is_none() {
+                assert_eq!(probe.hits.len(), 1);
+                assert_eq!(probe.hits[0].card.title, "Project Hit");
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -3796,21 +3877,26 @@ async fn unconfined_caller_does_not_borrow_project_remote_embedder() {
         "project-confined caller must invoke remote query embedder"
     );
 
-    // Unconfined Space-wide caller (`source_project = Some(None)`) searching inside `p1`
-    // MUST NOT borrow `p1`'s project-only remote embedder consent.
+    // A folder filter still covers nested projects. Neither the filter nor a
+    // project-bound recipient turns a Space-wide grant into an exact pin.
     let unconfined = SourceProjectRecipient {
         source_project: None,
     };
-    let res = engine
-        .search_for(ctx, req, Some(&unconfined))
-        .await
-        .unwrap();
-    assert_eq!(res.hits.len(), 1);
-    assert!(
-        matches!(res.degraded, Some(SearchDegradation::ProviderUnavailable)),
-        "unconfined caller must degrade with ProviderUnavailable, got {:?}",
-        res.degraded
-    );
+    for (result, expected) in [
+        (engine.search(ctx.clone(), req.clone()).await, 2),
+        (
+            engine.search_for(ctx, req.clone(), Some(&confined)).await,
+            2,
+        ),
+        (engine.search_for(pinned, req, Some(&unconfined)).await, 1),
+    ] {
+        let result = result.unwrap();
+        assert_eq!(result.hits.len(), expected);
+        assert!(matches!(
+            result.degraded,
+            Some(SearchDegradation::ProviderUnavailable)
+        ));
+    }
     assert_eq!(
         provider.query_calls.load(Ordering::SeqCst),
         calls_before_unconfined,

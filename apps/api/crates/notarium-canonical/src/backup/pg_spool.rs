@@ -1618,6 +1618,7 @@ mod tests {
             "revisions",
             "note_heads",
             "folder_heads",
+            "project_aliases",
             "chat_entries",
             "change_log",
             "blob_catalog",

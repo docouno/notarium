@@ -1694,6 +1694,7 @@ async fn settle_and_update_collab_session(
                     &item_ctx.space,
                     &head.parent_folder_id,
                     head.doc_class,
+                    head.memory_slot.as_ref(),
                     Some(head.note_id.clone()),
                     require_active_folders,
                 )
@@ -1834,6 +1835,7 @@ async fn settle_and_update_collab_session(
                         slug_fold: head.slug_fold,
                         title: info.title,
                         doc_class: head.doc_class,
+                        memory_slot: head.memory_slot,
                         lifecycle: Lifecycle::Active,
                         visibility_mask: head.visibility_mask,
                         byte_size: info.byte_size,
@@ -2020,6 +2022,7 @@ impl RoomCarrierTransition {
                         &srec.space,
                         &head.parent_folder_id,
                         head.doc_class,
+                        head.memory_slot.as_ref(),
                         Some(head.note_id.clone()),
                         require_active_folders,
                     )

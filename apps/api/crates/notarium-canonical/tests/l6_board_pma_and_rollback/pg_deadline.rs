@@ -247,7 +247,7 @@ async fn postgres_read_admission_statements_and_snapshot_have_distinct_deadlines
         ("space_field_schemas", "pg_load_space_schema"),
         ("note_heads", "pg_seed_note_keys"),
         ("chat_threads", "pg_seed_thread_keys"),
-        ("folder_heads", "pg_load_folder"),
+        ("folder_heads", "pg_preload_folder_ancestry"),
     ] {
         sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
             "BEGIN; LOCK TABLE \"{schema}\".{table} IN ACCESS EXCLUSIVE MODE"

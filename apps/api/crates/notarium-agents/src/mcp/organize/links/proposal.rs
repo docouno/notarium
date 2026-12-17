@@ -14,7 +14,7 @@ type Source = (HistoryScope, NoteId);
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub(in crate::mcp) enum ProposalLink {
-    Ready(LinkPlan),
+    Ready(Box<LinkPlan>),
     Rejected { error: String },
 }
 
@@ -36,14 +36,6 @@ fn human(call: &ToolCallContext<'_>) -> Result<(), PortError> {
         return Err(DomainError::AccessDenied.into());
     }
     Ok(())
-}
-
-pub(in crate::mcp) fn authorize_link_source_owner(
-    scope: &SpaceContext,
-    facts: &notarium_core::auth::ResourceFacts,
-) -> Result<(), PortError> {
-    super::super::super::note_tools::authorize_proposal_note_class(facts.class)?;
-    super::super::super::note_tools::authorize_note_write(scope, facts)
 }
 
 fn validate_single_link_input(input: &LinkInput) -> Result<(), PortError> {
@@ -106,7 +98,7 @@ async fn authorize_confirmed_link(
         }
         Err(error) => return Err(error),
     };
-    if let Target::Stable { note, alias } = &plan.target {
+    if let Target::Stable { note, alias, .. } = &plan.target {
         let expected_rev = alias.as_ref().map(|alias| alias.revision.clone());
         let found = call
             .registry
@@ -177,7 +169,7 @@ pub(in crate::mcp) async fn plan_links(
     let plan_checkpoint = provider.egress_checkpoint();
     let mut observed_non_primary_spaces =
         std::collections::BTreeMap::<SpaceId, super::super::super::ForeignSpaceWitnessKind>::new();
-    let mut observed = BTreeMap::<Source, RevisionId>::new();
+    let mut observed = BTreeMap::<Source, (RevisionId, Option<FolderId>)>::new();
     let mut planned = Vec::with_capacity(links.len());
     for link in links {
         let item_checkpoint = provider.egress_checkpoint();
@@ -235,7 +227,7 @@ pub(in crate::mcp) async fn plan_links(
             let source = (plan.scope.clone(), plan.source.clone());
             match observed.entry(source) {
                 std::collections::btree_map::Entry::Occupied(earlier)
-                    if earlier.get() != &revision =>
+                    if earlier.get().0 != revision =>
                 {
                     return Err(DomainError::RevisionConflict {
                         current: revision,
@@ -243,8 +235,13 @@ pub(in crate::mcp) async fn plan_links(
                     }
                     .into());
                 }
+                std::collections::btree_map::Entry::Occupied(earlier)
+                    if earlier.get().1 != plan.source_project =>
+                {
+                    return Err(invalid(ValidationReason::ScopeMismatch));
+                }
                 std::collections::btree_map::Entry::Vacant(entry) => {
-                    entry.insert(revision);
+                    entry.insert((revision, plan.source_project.clone()));
                 }
                 std::collections::btree_map::Entry::Occupied(_) => (),
             }
@@ -265,7 +262,7 @@ pub(in crate::mcp) async fn plan_links(
                         super::super::super::ForeignSpaceWitnessKind::Skill,
                     );
                 }
-                planned.push(ProposalLink::Ready(plan));
+                planned.push(ProposalLink::Ready(Box::new(plan)));
             }
             Err(PortError::Domain(error))
                 if name == ToolName::LinkMany
@@ -544,8 +541,13 @@ pub(in crate::mcp) async fn describe_links(
             Err(error) => return Err(error),
         }
         let target = match &plan.target {
-            Target::Stable { note, alias } => json!({
+            Target::Stable {
+                note,
+                project,
+                alias,
+            } => json!({
                 "noteId": note,
+                "projectFolder": project,
                 "label": alias.as_ref().map(|alias| alias.title.as_str()),
             }),
             Target::Authored { name } => json!({"title": name}),
@@ -556,6 +558,7 @@ pub(in crate::mcp) async fn describe_links(
             "source": {
                 "spaceId": plan.scope.space_id,
                 "noteId": plan.source,
+                "projectFolder": plan.source_project,
                 "expectedRevision": plan.expected_revision,
             },
             "target": target,
@@ -599,7 +602,14 @@ pub(in crate::mcp) async fn apply_links(
             let identity = step_identity(ordinal, &plan.scope)?;
             let pinned = scope
                 .clone()
-                .with_confirmed_chat_step(witness.clone(), &identity)?;
+                .with_confirmed_chat_step(witness.clone(), &identity)?
+                .with_confirmed_note_projects(
+                    plan.source_project.clone(),
+                    match &plan.target {
+                        Target::Stable { project, .. } => Some(project.clone()),
+                        Target::Authored { .. } => None,
+                    },
+                )?;
             let pinned = call.fence_confirmed_effect(pinned).await?;
             let _ = authorize_confirmed_link(call, &pinned, plan).await?;
             let mut mutation = plan.mutation(identity);

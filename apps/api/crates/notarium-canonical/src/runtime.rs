@@ -25,6 +25,7 @@ use notarium_core::{
     ports::CallBudget,
     value::Timestamp,
 };
+use notarium_syntax::ability::{FolderName, is_reserved_folder, project_slug_key};
 use sqlx::{Connection, Row, SqlitePool};
 use tokio::sync::Mutex;
 
@@ -34,9 +35,9 @@ use crate::{
     codec::{
         FolderRevisionMetadata, RevisionMetadataEnvelope, RevisionMetadataPayload,
         cancelled_not_committed, deadline_not_committed, decode_timestamp_parts,
-        encode_timestamp_parts, i64_to_space_seq, internal_not_committed, lifecycle_from_db,
-        lifecycle_to_db, new_prefixed_hex_id, new_revision_id, normalize_slug_key,
-        now_utc_timestamp, unavailable_retryable,
+        encode_timestamp_parts, i64_to_space_seq, internal_not_committed, lifecycle_to_db,
+        new_prefixed_hex_id, new_revision_id, normalize_slug_key, now_utc_timestamp,
+        unavailable_retryable,
     },
     config::{BlobBackendConfig, CanonicalConfig, SqlBackendConfig},
     dialect::{
@@ -2371,12 +2372,12 @@ impl CanonicalStore {
         self.inner
             .check_writer_epoch(&spec.scope.space_id, spec.active_epoch)?;
         let slug_fold = normalize_slug_key(&spec.slug)?;
-        if spec.is_project && slug_fold == notarium_syntax::ability::ABILITIES_FOLDER_SLUG {
+        if spec.is_project && is_reserved_folder(&slug_fold) {
             return Err(DomainError::validation(ValidationReason::InvalidPathComponent).into());
         }
         let project_slug_fold = match (&spec.is_project, &spec.project_slug) {
             (false, None) => None,
-            (true, Some(ps)) => Some(normalize_slug_key(ps)?),
+            (true, Some(ps)) => Some(project_slug_key(ps)?),
             _ => return Err(DomainError::validation(ValidationReason::InvalidState).into()),
         };
         let ts = match spec.timestamp {
@@ -2416,8 +2417,16 @@ impl CanonicalStore {
                         )
                         .into());
                     }
-                    if spec.is_project && parent_id != item_ctx.root_folder_id {
-                        return Err(DomainError::validation(ValidationReason::InvalidState).into());
+                    if parent_id == item_ctx.root_folder_id
+                        && matches!(
+                            FolderName::classify(&slug_fold),
+                            FolderName::ProjectAbilities | FolderName::Notarium
+                        )
+                    {
+                        return Err(DomainError::validation(
+                            ValidationReason::InvalidPathComponent,
+                        )
+                        .into());
                     }
 
                     // Verify parent exists in THIS Space, is Active, and stays within MAX_FOLDER_DEPTH (256).
@@ -2429,8 +2438,21 @@ impl CanonicalStore {
                         true,
                     )
                     .await?;
-                    let parent_depth = parent_anc.ancestors.len().saturating_sub(1);
-                    if parent_depth + 1 > crate::domain::common::MAX_FOLDER_DEPTH {
+                    if spec.is_project {
+                        if parent_anc.write_locked {
+                            return Err(DomainError::SpaceReadOnly.into());
+                        }
+                        if item_ctx.space.kind == SpaceKind::Instance
+                            || crate::domain::folders::contains_reserved_folder(
+                                &parent_anc.folder_path,
+                            )
+                        {
+                            return Err(
+                                DomainError::validation(ValidationReason::InvalidState).into()
+                            );
+                        }
+                    }
+                    if parent_anc.ancestors.len() > crate::domain::common::MAX_FOLDER_DEPTH {
                         return Err(DomainError::validation(ValidationReason::InvalidState).into());
                     }
 
@@ -2460,7 +2482,7 @@ impl CanonicalStore {
                         return Err(DomainError::PathConflict {
                             target: PathTarget {
                                 space_id: spec.scope.space_id.clone(),
-                                parent: Some(parent_id),
+                                parent: None,
                                 component: spec.project_slug.clone().unwrap_or_default(),
                             },
                         }
@@ -2481,6 +2503,8 @@ impl CanonicalStore {
                             display_name: spec.display_name.clone(),
                             is_project: spec.is_project,
                             project_slug: spec.project_slug.clone(),
+                            project_archived: false,
+                            root_project_display_name: None,
                             description: None,
                             cover_note_id: None,
                             write_locked: false,
@@ -2787,7 +2811,7 @@ impl CanonicalStore {
                                 return Err(DomainError::PathConflict {
                                     target: PathTarget {
                                         space_id: scope_cl.space_id.clone(),
-                                        parent: Some(parent_id),
+                                        parent: None,
                                         component: folder_row.project_slug.unwrap_or_default(),
                                     },
                                 }
@@ -2852,19 +2876,8 @@ impl CanonicalStore {
 
                     let meta_bytes = RevisionMetadataEnvelope::v1(RevisionMetadataPayload::Folder(
                         FolderRevisionMetadata {
-                            confirmation: None,
-                            folder_id: folder_cl.clone(),
-                            parent_folder_id: Some(parent_id),
-                            is_root: false,
-                            slug: folder_row.slug,
-                            slug_fold: folder_row.slug_fold,
-                            display_name: folder_row.display_name,
-                            is_project: folder_row.is_project,
-                            project_slug: folder_row.project_slug,
-                            description: folder_row.description,
-                            cover_note_id: folder_row.cover_note_id,
-                            write_locked: folder_row.write_locked,
                             lifecycle: target_lifecycle,
+                            ..folder_row.into()
                         },
                     ))
                     .encode()?;
@@ -2877,7 +2890,7 @@ impl CanonicalStore {
                         folder_cl.as_str(),
                         next_seq,
                         next_seq,
-                        Some(&folder_row.head_rev_id),
+                        Some(&expected_cl),
                         None,
                         None,
                         &meta_bytes,
@@ -3028,12 +3041,38 @@ pub(crate) struct FolderHeadRow {
     pub is_project: bool,
     pub project_slug: Option<String>,
     pub project_slug_fold: Option<String>,
+    pub project_archived: bool,
+    pub root_project_display_name: Option<String>,
     pub description: Option<String>,
     pub cover_note_id: Option<NoteId>,
     pub write_locked: bool,
     pub lifecycle: Lifecycle,
     pub head_rev_id: RevisionId,
     pub updated_seq: Option<SpaceSeq>,
+}
+
+/// Every edit starts with the complete current metadata, including project
+/// state when changing unrelated fields such as the cover or write lock.
+impl From<FolderHeadRow> for FolderRevisionMetadata {
+    fn from(row: FolderHeadRow) -> Self {
+        Self {
+            confirmation: None,
+            folder_id: row.folder_id,
+            parent_folder_id: row.parent_folder_id,
+            is_root: row.is_root,
+            slug: row.slug,
+            slug_fold: row.slug_fold,
+            display_name: row.display_name,
+            is_project: row.is_project,
+            project_slug: row.project_slug,
+            project_archived: row.project_archived,
+            root_project_display_name: row.root_project_display_name,
+            description: row.description,
+            cover_note_id: row.cover_note_id,
+            write_locked: row.write_locked,
+            lifecycle: row.lifecycle,
+        }
+    }
 }
 
 async fn fetch_space_by_id_or_slug(
@@ -3085,6 +3124,8 @@ pub(crate) async fn create_space_tx(
             display_name: "/".to_owned(),
             is_project: false,
             project_slug: None,
+            project_archived: false,
+            root_project_display_name: None,
             description: None,
             cover_note_id: None,
             write_locked: false,
@@ -3697,140 +3738,27 @@ pub(crate) async fn active_project_slug_exists(
     Ok(exists.is_some())
 }
 
-#[allow(clippy::type_complexity)]
 pub(crate) async fn load_folder_head_row(
     tx: &mut BackendConn<'_>,
     space_id: &SpaceId,
     folder_id: &FolderId,
 ) -> Result<FolderHeadRow, PortError> {
-    let (
-        parent_raw,
-        is_root_raw,
-        slug,
-        slug_fold,
-        display_name,
-        is_proj_raw,
-        project_slug,
-        project_slug_fold,
-        description,
-        cover_raw,
-        write_lock_json,
-        lc_raw,
-        head_rev_raw,
-        updated_seq_raw,
-    ): (
-        Option<String>,
-        i32,
-        String,
-        String,
-        String,
-        i32,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        String,
-        String,
-        i64,
-    ) = match tx {
-        BackendConn::Sqlite(conn) => {
-            let row = sqlx::query(
-                "SELECT parent_folder_id, is_root, slug, slug_fold, display_name,
-                        is_project, project_slug, project_slug_fold, description,
-                        cover_note_id, write_lock_json, lifecycle_state, head_rev_id, updated_seq
-                 FROM folder_heads WHERE space_id = ? AND folder_id = ?",
-            )
-            .bind(space_id.as_str())
-            .bind(folder_id.as_str())
-            .fetch_optional(&mut **conn)
-            .await
-            .map_err(|err| internal_not_committed("sqlite_load_folder", err.to_string()))?
-            .ok_or(DomainError::ResourceNotFound)?;
-            (
-                row.get("parent_folder_id"),
-                row.get::<i64, _>("is_root") as i32,
-                row.get("slug"),
-                row.get("slug_fold"),
-                row.get("display_name"),
-                row.get::<i64, _>("is_project") as i32,
-                row.get("project_slug"),
-                row.get("project_slug_fold"),
-                row.get("description"),
-                row.get("cover_note_id"),
-                row.get("write_lock_json"),
-                row.get("lifecycle_state"),
-                row.get("head_rev_id"),
-                row.get("updated_seq"),
-            )
-        }
-        BackendConn::Postgres(conn) => {
-            let row = sqlx::query(
-                "SELECT parent_folder_id, is_root, slug, slug_fold, display_name,
-                        is_project, project_slug, project_slug_fold, description,
-                        cover_note_id, write_lock_json, lifecycle_state, head_rev_id, updated_seq
-                 FROM folder_heads WHERE space_id = $1 AND folder_id = $2",
-            )
-            .bind(space_id.as_str())
-            .bind(folder_id.as_str())
-            .fetch_optional(&mut **conn)
-            .await
-            .map_err(|err| pg_read_error("pg_load_folder", err))?
-            .ok_or(DomainError::ResourceNotFound)?;
-            (
-                row.get("parent_folder_id"),
-                row.get("is_root"),
-                row.get("slug"),
-                row.get("slug_fold"),
-                row.get("display_name"),
-                row.get("is_project"),
-                row.get("project_slug"),
-                row.get("project_slug_fold"),
-                row.get("description"),
-                row.get("cover_note_id"),
-                row.get("write_lock_json"),
-                row.get("lifecycle_state"),
-                row.get("head_rev_id"),
-                row.get("updated_seq"),
-            )
-        }
-    };
-
-    let parent_folder_id = match parent_raw {
-        Some(s) => Some(FolderId::parse(&s).map_err(|_| {
-            internal_not_committed("corrupt_parent_folder", "invalid parent_folder_id")
-        })?),
-        None => None,
-    };
-    let cover_note_id =
-        match cover_raw {
-            Some(s) => Some(NoteId::parse(&s).map_err(|_| {
-                internal_not_committed("corrupt_cover_note", "invalid cover_note_id")
-            })?),
-            None => None,
-        };
-    let head_rev_id = RevisionId::parse(&head_rev_raw)
-        .map_err(|_| internal_not_committed("corrupt_folder_rev", "invalid head_rev_id"))?;
-    let lifecycle = lifecycle_from_db(&lc_raw)?;
-    let updated_seq = crate::codec::i64_to_space_seq(updated_seq_raw)?;
-
-    Ok(FolderHeadRow {
-        folder_id: folder_id.clone(),
-        parent_folder_id,
-        is_root: is_root_raw != 0,
-        slug,
-        slug_fold,
-        display_name,
-        is_project: is_proj_raw != 0,
-        project_slug,
-        project_slug_fold,
-        description,
-        cover_note_id,
-        write_locked: write_lock_json.is_some(),
-        lifecycle,
-        head_rev_id,
-        updated_seq: Some(updated_seq),
-    })
+    let select = "SELECT folder_id, parent_folder_id, is_root, slug, slug_fold, display_name,
+                         is_project, project_slug, project_slug_fold, project_archived,
+                         root_project_display_name, description, cover_note_id, write_lock_json,
+                         lifecycle_state, head_rev_id, updated_seq
+                  FROM folder_heads WHERE space_id = $1 AND folder_id = $2";
+    crate::sql_exec::on_backend!(tx, |conn| sqlx::query_as::<
+        _,
+        crate::domain::common::RawFolderHead,
+    >(select)
+    .bind(space_id.as_str())
+    .bind(folder_id.as_str())
+    .fetch_optional(&mut **conn)
+    .await)
+    .map_err(|err| pg_read_error("load_folder_head", err))?
+    .ok_or(DomainError::ResourceNotFound)?
+    .decode()
 }
 
 #[allow(clippy::too_many_arguments)]

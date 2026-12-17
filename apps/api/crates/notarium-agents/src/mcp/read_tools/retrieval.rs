@@ -5,6 +5,7 @@ use super::{
 };
 use notarium_core::{
     DomainError,
+    auth::EngineAuthContext,
     classes::{ClassifiedMetadata, DocClass},
     error::{PortError, ValidationReason},
     ids::{EpisodeId, NoteId, RequestId},
@@ -58,7 +59,7 @@ impl SearchRecipient for Recipient<'_, '_> {
 
     fn admit<'a>(&'a self, card: &'a ClassifiedMetadata) -> PortFuture<'a, bool> {
         Box::pin(async move {
-            if !matches_target(card, self.classes, self.project) {
+            if !matches_target(card, self.classes, self.project, self.scope.auth()) {
                 return Ok(false);
             }
             match corpus::admit_search_card(self.call, self.scope, card).await {
@@ -94,10 +95,11 @@ fn matches_target(
     card: &ClassifiedMetadata,
     classes: &BTreeSet<DocClass>,
     project: Option<&FolderRef>,
+    auth: &EngineAuthContext,
 ) -> bool {
     classes.contains(&card.class())
         && classes.contains(&card.current_class())
-        && project.is_none_or(|project| card.in_project(project))
+        && project.is_none_or(|project| card.in_project_subtree(project, auth))
 }
 
 fn title_only_framing_tokens(note: &NoteId) -> u32 {
@@ -229,14 +231,6 @@ pub(super) async fn retrieve(
                                 corpus::record_folder_origin(call, &raw_scope, proj).await?;
                             }
                         }
-                        if effective_classes.is_empty() {
-                            run_query = false;
-                        } else if let Some(project) = &effective_project {
-                            match scope.clone().restrict_to_project(project) {
-                                Ok(narrowed) => scope = narrowed,
-                                Err(_) => run_query = false,
-                            }
-                        }
                         source_classes = narrowed.allowed_classes;
                         source_project = Some(narrowed.project_only);
                     }
@@ -244,7 +238,11 @@ pub(super) async fn retrieve(
                     run_query = false;
                 }
             }
-            if run_query {
+            // Profiles remain Space-wide even when stored inside a project.
+            if effective_project.is_some() {
+                effective_classes.remove(&DocClass::Profile);
+            }
+            if run_query && !effective_classes.is_empty() {
                 if foreign_space && effective_classes.contains(&DocClass::Skill) {
                     // Searching/recalling Skill documents in a consented foreign Space
                     // observes foreign Skill presence/absence even on zero hits.
@@ -262,6 +260,9 @@ pub(super) async fn retrieve(
                     model: None,
                     causal: target.causal(),
                     include_chats: false,
+                    // The root also shares storage with Space abilities and memory.
+                    // An implicit project pin already excludes them by authority.
+                    exclude_space_service: target.selected_root,
                     folder: effective_project
                         .as_ref()
                         .map(|project| project.folder_id.clone()),
@@ -331,7 +332,12 @@ pub(super) async fn retrieve(
                     {
                         return Err(invalid(ValidationReason::SourceMismatch));
                     }
-                    if !matches_target(metadata, &classes, target.project.as_ref()) {
+                    if !matches_target(
+                        metadata,
+                        &effective_classes,
+                        effective_project.as_ref(),
+                        scope.auth(),
+                    ) {
                         continue;
                     }
                     if recall {
@@ -565,6 +571,7 @@ pub(super) async fn retrieve(
                 for mut entry in recalled {
                     entry.parts.sort_by_key(|(idx, _)| *idx);
                     let metadata = entry.hit.card.document.provenance();
+                    corpus::record_note_path(call, &entry.scope, metadata)?;
                     let reference = metadata.reference();
                     combined.push_str(&format!("## {}\n", reference.note_id));
                     for (_, part) in &entry.parts {
@@ -647,6 +654,7 @@ pub(super) async fn retrieve(
                         };
                         parts.push(text);
                     }
+                    corpus::record_note_path(call, &scope, metadata)?;
                     let mut item = json!({
                         "noteId": reference.note_id,
                         "spaceId": reference.space_id,

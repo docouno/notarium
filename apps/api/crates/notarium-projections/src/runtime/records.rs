@@ -11,10 +11,12 @@ use notarium_core::{
     error::{Diagnostic, PortError, ValidationReason},
     ids::*,
     model::{HistoryScope, Lifecycle},
+    ports::MemorySlotBinding,
     query::{FieldObservation, FieldSchema, FieldValue},
     value::YamlValue,
 };
 use notarium_syntax::{
+    ability::ABILITIES_FOLDER_SLUG,
     extract::{ExtractedDocDelta, extract},
     markdown::card_preview,
     unicode::lookup_key,
@@ -25,7 +27,7 @@ use crate::{
         ProjectedFolder, ProjectedNote, ProjectedViewDescriptor, ProjectedViewRank,
         ProjectionSchema,
     },
-    index::{IndexNote, NoteSortHeader},
+    index::{IndexNote, NotePartition, NoteSortHeader},
     nota::{CompiledViews, DescriptorState, ViewInput, ViewKind, compile_projected_views},
 };
 
@@ -42,8 +44,31 @@ pub(super) struct FolderLocation {
     pub(super) trashed: bool,
     pub(super) write_locked: bool,
     pub(super) project: Option<FolderId>,
+    pub(super) partition: NotePartition,
     pub(super) display_path: String,
     pub(super) norm_path: String,
+}
+
+impl FolderLocation {
+    fn note_partition(&self, class: DocClass, slot: Option<&MemorySlotBinding>) -> NotePartition {
+        let project_memory = slot.is_some_and(MemorySlotBinding::is_project);
+        if class.is_space_service(self.ids.len() == 1, project_memory) {
+            NotePartition::SpaceService
+        } else {
+            self.partition
+        }
+    }
+
+    pub(super) fn note_project(
+        &self,
+        class: DocClass,
+        slot: Option<&MemorySlotBinding>,
+    ) -> Option<FolderId> {
+        match self.note_partition(class, slot) {
+            NotePartition::NearestProject(_) => self.project.clone(),
+            NotePartition::SpaceService | NotePartition::UnassignedOrdinary => None,
+        }
+    }
 }
 
 impl FolderCatalog {
@@ -56,6 +81,7 @@ impl FolderCatalog {
         let mut trashed = false;
         let mut write_locked = false;
         let mut project = None;
+        let mut partition = NotePartition::UnassignedOrdinary;
         while let Some(id) = parent {
             if ids.len() > MAX_FOLDER_DEPTH || ids.contains(id) {
                 return Err(DomainError::validation(ValidationReason::InvalidState).into());
@@ -69,8 +95,14 @@ impl FolderCatalog {
             ids.push(id.clone());
             trashed |= row.lifecycle != Lifecycle::Active;
             write_locked |= row.write_locked;
-            if project.is_none() && row.is_project {
+            // Only the direct .abilities child of the physical root belongs
+            // to the Space. Nested .abilities directories inherit their project.
+            if row.parent_folder_id.is_none() && norm.last() == Some(&ABILITIES_FOLDER_SLUG) {
+                partition = NotePartition::SpaceService;
+                project = None;
+            } else if project.is_none() && row.is_project {
                 project = Some(id.clone());
+                partition = NotePartition::NearestProject(row.dense_folder_id);
             }
             parent = row.parent_folder_id.as_ref();
         }
@@ -82,6 +114,7 @@ impl FolderCatalog {
             trashed,
             write_locked,
             project,
+            partition,
             display_path: display.join("/"),
             norm_path: norm.join("/"),
         })
@@ -131,17 +164,18 @@ impl FolderCatalog {
     }
 
     pub(super) fn refresh_paths(&mut self) -> Result<(), PortError> {
-        let locations = self
-            .rows
-            .keys()
-            .map(|id| self.location(id).map(|location| (id.clone(), location)))
-            .collect::<Result<Vec<_>, _>>()?;
-        for (id, location) in locations {
-            if let Some(row) = self.rows.get_mut(&id) {
-                row.display_path_prefix = location.display_path;
-                row.norm_path_prefix = (!location.trashed).then_some(location.norm_path);
-                row.project_folder_id = location.project;
-            }
+        // Keep only the keys across iterations. Holding every ancestor vector
+        // until the end multiplies the peak working set by the tree depth.
+        let ids = self.rows.keys().cloned().collect::<Vec<_>>();
+        for id in ids {
+            let location = self.location(&id)?;
+            let row = self
+                .rows
+                .get_mut(&id)
+                .expect("folder key from this catalog");
+            row.display_path_prefix = location.display_path;
+            row.norm_path_prefix = (!location.trashed).then_some(location.norm_path);
+            row.project_folder_id = location.project;
         }
         Ok(())
     }
@@ -243,6 +277,7 @@ pub(super) fn project_note(
         title: if plain { m.title } else { String::new() },
         preview,
         doc_class: m.doc_class,
+        memory_slot: m.memory_slot,
         lifecycle: m.lifecycle,
         byte_size: m.byte_size,
         content_digest: m.content_digest,
@@ -451,6 +486,7 @@ pub(super) fn index_note_with_parts(
             row.lifecycle,
         ),
         ancestors: &location.dense,
+        partition: location.note_partition(row.doc_class, row.memory_slot.as_ref()),
         trashed_ancestor: location.trashed,
         fields,
         tags,

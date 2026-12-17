@@ -1,0 +1,611 @@
+//! Ability identity follows the exact owner across moves, even when the
+//! containing Space and the selected project share a root folder.
+use super::{
+    project_tree::{ProjectTree, mutation},
+    *,
+};
+use notarium_core::{
+    classes::DocClass,
+    model::{FolderRef, Lifecycle, NoteRef},
+};
+
+#[tokio::test]
+async fn sqlite_project_abilities() {
+    check(false).await;
+}
+
+#[tokio::test]
+async fn postgres_project_abilities() {
+    check(true).await;
+}
+
+async fn check(pg: bool) {
+    let _guard = support::AUTH_TEST_LOCK.lock().await;
+    let fixture = Box::pin(RuntimeFixture::open_named(pg, "project_abilities")).await;
+    let ctx = fixture.personal_scope().await;
+    let slug = fixture
+        .canonical
+        .read_space(&ctx.scope().space_id)
+        .await
+        .unwrap()
+        .slug;
+    let space = json!({"kind":"space", "space":slug});
+    // An existing Space skill must retain its scope when the root is marked.
+    let shared = create(&fixture, 1, skill_args(&space, "Space")).await;
+    let tree = Box::pin(ProjectTree::create(&fixture.canonical, &ctx)).await;
+    // A conflicting Space precondition must roll back even the newly
+    // materialized root-project directory.
+    let mut wrong = daily_role(&ctx, &tree.root);
+    wrong.preconditions.ability_scope = Some(AbilityScope::Space(tree.root.space_id.clone()));
+    assert!(matches!(
+        fixture.canonical.create_note_at(ctx.clone(), wrong).await,
+        Err(PortError::Domain(DomainError::ResourceNotFound))
+    ));
+    assert!(
+        fixture
+            .canonical
+            .resolve_folder_path(
+                ctx.clone(),
+                Some(tree.root.folder_id.clone()),
+                ".project-abilities".into()
+            )
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let role = create(&fixture, 2, role_args(&space, "Space")).await;
+    let root = json!({"kind":"project", "project":slug});
+    let home = create(&fixture, 3, role_args(&root, "Root")).await;
+    let root_skill = create(&fixture, 4, skill_args(&root, "Root")).await;
+    assert_ne!(root_skill["noteId"], shared["noteId"]);
+    assert_ne!(home["noteId"], role["noteId"]);
+    assert_eq!(home["scope"]["projectId"], json!(tree.root.folder_id));
+
+    let team_handle = format!("{slug}/team");
+    let docs_handle = format!("{slug}/team-docs");
+    let team = json!({"kind":"project", "project":team_handle});
+    let docs = json!({"kind":"project", "project":docs_handle});
+    create(&fixture, 5, skill_args(&team, "Team")).await;
+    create(&fixture, 6, role_args(&team, "Team")).await;
+    let docs_skill = create(&fixture, 7, skill_args(&docs, "Docs")).await;
+    let docs_role = create(&fixture, 8, role_args(&docs, "Docs")).await;
+    tree.archive_team(&fixture.canonical, &ctx, true).await;
+
+    for (key, selector, label) in [
+        (10, json!({"space":slug}), "Space"),
+        (11, json!({"project":slug}), "Root"),
+        (12, json!({"project":format!("{slug}/home")}), "Root"),
+        (13, json!({"project":team_handle}), "Team"),
+        (14, json!({"project":docs_handle}), "Docs"),
+    ] {
+        let mut args = selector;
+        args["role"] = json!("local-author");
+        let active = call(&fixture, &fixture.human, key, "use_role", args)
+            .await
+            .unwrap()
+            .structured_content;
+        assert_eq!(active["instructions"], format!("{label} role"));
+        // The root role was created before the same-name project skill.
+        let expected = if label == "Root" { "Space" } else { label };
+        assert_eq!(
+            active["skills"][0]["instructions"],
+            format!("{expected} skill")
+        );
+    }
+    let root_use = call(
+        &fixture,
+        &fixture.human,
+        15,
+        "use_skill",
+        json!({
+            "skill":"local-guide", "project":slug
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(root_use.structured_content["instructions"], "Root skill");
+
+    Box::pin(check_catalog(&fixture, &ctx, &tree, &slug, &shared)).await;
+    Box::pin(check_keeper(
+        &fixture,
+        &ctx,
+        &tree.root,
+        &shared,
+        &root_skill,
+    ))
+    .await;
+    Box::pin(check_move(
+        &fixture,
+        &ctx,
+        &tree,
+        &docs,
+        &docs_skill,
+        &docs_role,
+    ))
+    .await;
+    fixture.close().await;
+}
+
+fn skill_args(scope: &Value, label: &str) -> Value {
+    json!({
+        "kind":"skill", "scope":scope, "name":"local-guide",
+        "instructions":format!("{label} skill")
+    })
+}
+
+fn role_args(scope: &Value, label: &str) -> Value {
+    json!({
+        "kind":"role", "scope":scope, "name":"local-author",
+        "instructions":format!("{label} role"), "skills":["local-guide"]
+    })
+}
+
+async fn create(fixture: &RuntimeFixture, key: u8, args: Value) -> Value {
+    call(fixture, &fixture.human, key, "create_ability", args)
+        .await
+        .unwrap()
+        .structured_content
+}
+
+fn identity(created: &Value) -> AbilityIdentity {
+    AbilityIdentity::parse_mute_key(created["ref"].as_str().unwrap()).unwrap()
+}
+
+async fn check_catalog(
+    fixture: &RuntimeFixture,
+    ctx: &SpaceContext,
+    tree: &ProjectTree,
+    slug: &str,
+    shared: &Value,
+) {
+    let catalog = &fixture.canonical;
+    let all: Vec<_> = tree
+        .projects()
+        .into_iter()
+        .map(|p| p.folder_id.clone())
+        .collect();
+    let listed = catalog
+        .list_project_abilities(ctx.clone(), all.clone())
+        .await
+        .unwrap();
+    assert_eq!(listed.len(), 6);
+    for project in [&tree.root, &tree.team, &tree.docs] {
+        let pinned = ctx.clone().restrict_to_project(project).unwrap();
+        let scoped = catalog
+            .list_project_abilities(pinned.clone(), all.clone())
+            .await
+            .unwrap();
+        assert_eq!(scoped.len(), 2);
+        let direct = catalog
+            .list_space_abilities(pinned.clone(), Some(project.folder_id.clone()))
+            .await
+            .unwrap();
+        assert_eq!(direct.len(), 2);
+        assert!(
+            scoped
+                .iter()
+                .chain(&direct)
+                .all(|item| item.reference.scope == AbilityScope::Project(project.clone()))
+        );
+        assert!(
+            catalog
+                .list_space_abilities(pinned, None)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+    // Page through authoring across all scopes, including the archived Team.
+    let mut args =
+        json!({"view":"authoring", "space":slug, "kind":"skill", "q":"local-guide", "limit":1});
+    let mut seen = BTreeSet::new();
+    for key in 20..24 {
+        let page = call(fixture, &fixture.human, key, "list_abilities", args.clone())
+            .await
+            .unwrap()
+            .structured_content;
+        let items = page["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert!(seen.insert(identity(&items[0])));
+        assert_eq!(page["nextCursor"].is_string(), key < 23);
+        args["cursor"] = page["nextCursor"].clone();
+    }
+    assert!(seen.contains(&identity(shared)));
+
+    let root_only = AccountContext::new(
+        ctx.auth().restrict_to_project(&tree.root).unwrap(),
+        budget(),
+    );
+    let active = call(
+        fixture,
+        &root_only,
+        24,
+        "use_role",
+        json!({"role":"local-author", "project":slug}),
+    )
+    .await
+    .unwrap()
+    .structured_content;
+    assert_eq!(active["instructions"], "Root role");
+    // The pinned root can run the role, but cannot load its Space attachment.
+    assert_eq!(active["skills"], json!([]));
+    call(
+        fixture,
+        &fixture.human,
+        25,
+        "edit_ability",
+        json!({"ref":shared["ref"], "muted":true}),
+    )
+    .await
+    .unwrap();
+    assert!(
+        fixture
+            .control
+            .list_ability_mutes(fixture.human.clone())
+            .await
+            .unwrap()
+            .contains(&identity(shared))
+    );
+    assert!(
+        fixture
+            .control
+            .list_ability_mutes(root_only.clone())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(matches!(
+        call(
+            fixture,
+            &root_only,
+            26,
+            "create_ability",
+            skill_args(&json!({"kind":"space", "space":slug}), "Blocked")
+        )
+        .await,
+        Err(PortError::Domain(DomainError::ResourceNotFound))
+    ));
+    call(
+        fixture,
+        &fixture.human,
+        27,
+        "edit_ability",
+        json!({"ref":shared["ref"], "muted":false}),
+    )
+    .await
+    .unwrap();
+}
+
+fn daily_role(ctx: &SpaceContext, root: &FolderRef) -> Mutation<CreateNoteAt> {
+    // A handwritten slug link must resolve again during the atomic schedule
+    // check. A stored note link would skip shadowing altogether.
+    let mut request = mutation(
+        ctx,
+        CreateNoteAt {
+            note: NoteId::from_bytes([61; 16]),
+            destination: NoteDestination::EnsureSuffix {
+                base: Some(root.folder_id.clone()),
+                suffix: ".project-abilities".into(),
+            },
+            slug: "daily-author".into(),
+            class: DocClass::Skill,
+            carrier:
+                "---\nkind: role\nname: daily-author\nskills:\n  - local-guide\n---\nDaily role\n"
+                    .into(),
+            folder_page: false,
+        },
+    );
+    request.preconditions.ability_scope = Some(AbilityScope::Project(root.clone()));
+    request
+}
+
+async fn check_keeper(
+    fixture: &RuntimeFixture,
+    ctx: &SpaceContext,
+    root: &FolderRef,
+    shared: &Value,
+    home: &Value,
+) {
+    let request = daily_role(ctx, root);
+    let note = NoteRef {
+        space_id: root.space_id.clone(),
+        note_id: request.input.note.clone(),
+    };
+    let store = &fixture.canonical;
+    store.create_note_at(ctx.clone(), request).await.unwrap();
+    let role = store
+        .ability_summary(
+            fixture.human.clone(),
+            AbilityIdentity::Note { note: note.clone() },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        role.skill_links,
+        vec![AbilitySkillLink::Slug("local-guide".into())]
+    );
+    for (skill, expected) in [(home, true), (shared, false)] {
+        let current = store
+            .ability_summary(fixture.human.clone(), identity(skill))
+            .await
+            .unwrap();
+        let keeper = ctx
+            .auth()
+            .for_keeper(
+                AgentRunId::from_bytes([62; 16]),
+                root.space_id.clone(),
+                Some(root.folder_id.clone()),
+                BTreeSet::from([note.clone(), current.reference.note_ref().unwrap().clone()]),
+            )
+            .unwrap();
+        let pin = store
+            .pin_schedule_abilities_checked(
+                AccountContext::new(keeper, budget()),
+                vec![role.reference.clone(), current.reference],
+                BTreeSet::new(),
+            )
+            .await
+            .unwrap();
+        let (ready, mut lease) = match pin {
+            ScheduleAbilityPin::Ready(lease) => (true, lease),
+            ScheduleAbilityPin::Mismatched(lease) => (false, lease),
+            ScheduleAbilityPin::ProjectUnavailable(_) => panic!("marked root must be available"),
+        };
+        lease.close().await.unwrap();
+        assert_eq!(ready, expected);
+    }
+}
+
+async fn check_move(
+    fixture: &RuntimeFixture,
+    ctx: &SpaceContext,
+    tree: &ProjectTree,
+    target: &Value,
+    skill: &Value,
+    role: &Value,
+) {
+    let store = &fixture.canonical;
+    let human = &fixture.human;
+    let mute = json!({"ref":role["ref"], "muted":true});
+    call(fixture, human, 30, "edit_ability", mute.clone())
+        .await
+        .unwrap();
+    let docs_handle = target["project"].as_str().unwrap();
+    // Muting Docs must never reveal the matching Team or root-project role.
+    let fallback = call(
+        fixture,
+        human,
+        31,
+        "use_role",
+        json!({
+            "role":"local-author", "project":docs_handle
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(fallback.structured_content["instructions"], "Space role");
+
+    let edit = json!({"ref":skill["ref"], "instructions":"Changed"});
+    let rename = json!({"ref":skill["ref"], "name":"renamed-guide"});
+    let edited = call(fixture, human, 32, "edit_ability", edit.clone())
+        .await
+        .unwrap();
+    let renamed = call(fixture, human, 33, "edit_ability", rename.clone())
+        .await
+        .unwrap();
+    tree.move_docs(store, ctx).await;
+    let docs_only = AccountContext::new(
+        ctx.auth().restrict_to_project(&tree.docs).unwrap(),
+        budget(),
+    );
+    let active = call(
+        fixture,
+        &docs_only,
+        36,
+        "use_skill",
+        json!({"skill":"renamed-guide", "project":docs_handle}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(active.structured_content["instructions"], "Changed");
+    assert!(matches!(
+        call(
+            fixture,
+            &docs_only,
+            37,
+            "use_role",
+            json!({"role":"local-author", "project":docs_handle}),
+        )
+        .await,
+        Err(PortError::Domain(DomainError::ResourceNotFound))
+    ));
+    for (key, args, expected) in [(32, &edit, edited), (33, &rename, renamed)] {
+        let replay = call(fixture, human, key, "edit_ability", args.clone())
+            .await
+            .unwrap();
+        assert_eq!(replay.structured_content, expected.structured_content);
+    }
+    let current = store
+        .ability_summary(human.clone(), identity(skill))
+        .await
+        .unwrap()
+        .reference;
+    assert_eq!(current.scope, AbilityScope::Project(tree.docs.clone()));
+
+    // Neither endpoint alone is sufficient. The Team directory exists and
+    // the other Docs directory would be created as part of this move.
+    for (destination, expected) in [
+        (&tree.team, &tree.team),
+        (&tree.team, &tree.docs),
+        (&tree.duplicate, &tree.docs),
+    ] {
+        let mut request = mutation(
+            ctx,
+            MoveNoteTo {
+                note: current.note_ref().unwrap().note_id.clone(),
+                destination: NoteDestination::EnsureSuffix {
+                    base: Some(destination.folder_id.clone()),
+                    suffix: ".abilities".into(),
+                },
+                slug: "moved-guide".into(),
+            },
+        );
+        request.preconditions.revision = Some(current.revision.clone());
+        request.preconditions.ability_scope = Some(AbilityScope::Project(expected.clone()));
+        assert!(matches!(
+            store.move_note_to(ctx.clone(), request).await,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ));
+    }
+    assert!(
+        store
+            .resolve_folder_path(
+                ctx.clone(),
+                Some(tree.duplicate.folder_id.clone()),
+                ".abilities".into(),
+            )
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // Exercise the canonical receipt directly. Dropping the scope changes
+    // the command fingerprint even when the caller reuses the same hash.
+    let mut extra = skill_args(target, "Temporary");
+    extra["name"] = json!("temporary-guide");
+    let temporary = create(fixture, 35, extra).await;
+    let mut trash = mutation(
+        ctx,
+        DeleteNote {
+            note: NoteId::parse(temporary["noteId"].as_str().unwrap()).unwrap(),
+            disposition: DeleteDisposition::Trash,
+        },
+    );
+    trash.preconditions.revision =
+        Some(RevisionId::parse(temporary["versionToken"].as_str().unwrap()).unwrap());
+    trash.preconditions.ability_scope = Some(current.scope.clone());
+    let committed = store.delete_note(ctx.clone(), trash.clone()).await.unwrap();
+    let replay = store.delete_note(ctx.clone(), trash.clone()).await.unwrap();
+    assert!(replay.replayed);
+    assert_eq!(replay.receipt, committed.receipt);
+    let mut unscoped = trash.clone();
+    unscoped.preconditions.ability_scope = None;
+    assert!(matches!(
+        store.delete_note(ctx.clone(), unscoped).await,
+        Err(PortError::Domain(DomainError::IdempotencyKeyReused))
+    ));
+
+    // Pause after the MCP plan. Moving only the directory changes ownership
+    // without advancing the note revision. The writer must refuse the delete.
+    let folder = store
+        .resolve_folder_path(
+            ctx.clone(),
+            Some(tree.docs.folder_id.clone()),
+            ".abilities".into(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let (entered, resume) = fixture.projections.pause_note_delete();
+    let change_owner = async {
+        tokio::time::timeout(std::time::Duration::from_secs(10), entered)
+            .await
+            .unwrap()
+            .unwrap();
+        store
+            .move_folder(
+                ctx.clone(),
+                mutation(
+                    ctx,
+                    MoveFolder {
+                        folder: folder.reference.folder_id,
+                        new_parent: Some(tree.duplicate.folder_id.clone()),
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+        resume.send(()).unwrap();
+    };
+    let delete = call(
+        fixture,
+        human,
+        34,
+        "delete_ability",
+        json!({"ref":skill["ref"]}),
+    );
+    let (result, ()) = tokio::join!(delete, change_owner);
+    assert!(matches!(
+        result,
+        Err(PortError::Domain(DomainError::ResourceNotFound))
+    ));
+    let moved = store
+        .ability_summary(human.clone(), identity(skill))
+        .await
+        .unwrap()
+        .reference;
+    assert_eq!(moved.scope, AbilityScope::Project(tree.duplicate.clone()));
+    assert_eq!(moved.revision, current.revision);
+    assert!(matches!(
+        store.delete_note(ctx.clone(), trash).await,
+        Err(PortError::Domain(DomainError::ResourceNotFound))
+    ));
+    for (key, tool, args) in [
+        (7, "create_ability", skill_args(target, "Docs")),
+        (30, "edit_ability", mute),
+        (32, "edit_ability", edit),
+        (33, "edit_ability", rename),
+    ] {
+        let replay = call(fixture, human, key, tool, args).await;
+        assert!(
+            matches!(
+                replay,
+                Err(PortError::Domain(DomainError::ResourceNotFound))
+            ),
+            "stale scope for {tool}/{key}: {:?}",
+            replay.err()
+        );
+    }
+
+    // Neither the project row nor its ability folder changes when an
+    // ancestor is trashed. All three catalog paths must notice the change.
+    let epoch = store
+        .read_space(&ctx.scope().space_id)
+        .await
+        .unwrap()
+        .active_epoch;
+    let ancestor = store
+        .project(ctx.clone(), tree.other.clone())
+        .await
+        .unwrap();
+    store
+        .set_folder_lifecycle(
+            ctx.scope(),
+            epoch,
+            &tree.other.folder_id,
+            &ancestor.revision,
+            Lifecycle::Trashed,
+            ctx.auth().principal(),
+            None,
+        )
+        .await
+        .unwrap();
+    let hidden = tree.duplicate.folder_id.clone();
+    assert!(matches!(
+        store
+            .list_space_abilities(ctx.clone(), Some(hidden.clone()))
+            .await,
+        Err(PortError::Domain(DomainError::ResourceNotFound))
+    ));
+    assert!(
+        store
+            .list_project_abilities(ctx.clone(), vec![hidden])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(matches!(
+        store.ability_summary(human.clone(), identity(skill)).await,
+        Err(PortError::Domain(DomainError::ResourceNotFound))
+    ));
+}

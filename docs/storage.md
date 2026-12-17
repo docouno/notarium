@@ -105,6 +105,41 @@ together. Replaying a creation command returns its folder within the original
 base subject to current visibility. Reads resolve exact active paths before
 historical aliases and retain the current project boundary.
 
+### Projects in the folder tree
+
+A new Personal or Shared Space starts with one ordinary root folder. Use
+`resolve_folder_path` to obtain the target folder and revision, then
+`mark_project` with that revision, its existing ID and a unique project slug.
+A direct human manager with Space-wide write access can mark any eligible
+folder, including the root. The operation retains the folder's path, cover
+and descendants. An Instance Space cannot have projects. Folder moves stay
+inside one Space and must keep every descendant within 256 edges of the root.
+The physical root always has path `""`, display name `/` and no parent.
+
+Use the short handle `space` for a marked root. Both the root and a nested
+project accept `space/project-slug`. Display names and path components can
+repeat across branches. The root project's own display name defaults to
+the current Space slug. Renaming that project changes only logical metadata.
+A non-root project follows a change of logical slug with a physical rename
+only when its previous slug matched the folder leaf. A display-only edit
+leaves the leaf unchanged. `project_aliases` records previous logical keys
+separately from physical `folder_aliases`. A current key wins even when hidden.
+An alias resolves only to one live, authorized project.
+
+The `set_project_archived` command requires the same management authority
+and an expected folder revision. It changes only that project's list visibility.
+The default `ActiveOnly` list omits archived projects. `ArchivedOnly` and
+`IncludeArchived` select the other list modes. Direct lookups, grants, note
+labels, project slugs and independent child projects survive archival.
+
+For `Team/Docs/guide.md` where both folders are projects, a Space-wide
+reader counts the note once under Team and once under Docs. A grant to Team
+alone excludes it. A reader pinned to Docs sees `Docs/guide.md`, with no
+ancestor IDs or revisions above Docs. Moving Docs preserves its ID and updates
+the visible paths and access checks without revising the contained notes.
+
+### Folder pages and change reads
+
 The filename stem `index` is reserved for explicit folder pages. Creating,
 moving, trashing, restoring, purging or rolling back a folder page updates
 both the covering note and the relevant folder revisions at the same command
@@ -180,7 +215,8 @@ schema version `1` baseline (`SQLITE_BASELINE_DDL` / `POSTGRES_BASELINE_DDL`)
 and verify live database catalogs (`sqlite_master` / `pg_catalog`) against a
 shared typed manifest checksum (`schema_meta`) on every startup. Unknown schema
 versions, mismatched manifest checksums or unfinished bootstrap states fail
-closed.
+closed. Incompatible development databases and backups cannot be opened
+or restored with this baseline. Use a fresh data root for a new installation.
 
 Key schema invariants enforced directly in the v1 baseline:
 
@@ -225,9 +261,8 @@ Key schema invariants enforced directly in the v1 baseline:
   `collab_sessions`, and `backup_holds` carries `owner_generation` fencing.
 - Singleton `SpaceKind::Instance` uniqueness is enforced in the schema;
   abilities live as ordinary `DocClass::Skill` Markdown notes under
-  `.abilities/<slug>.md` (indexed by partial index `idx_note_heads_active_skills`
-  for O(active skills) counts and catalog scans) rather than dedicated
-  ability-package tables.
+  their own catalog folders. The partial index `idx_note_heads_active_skills`
+  supports bounded active-skill counts and catalog scans.
 - When opening a local SQLite database during schema bootstrap, the runtime uses
   file-backed temporary storage and switches the serving writer back to
   in-memory temporary storage once bootstrap commits.
@@ -245,6 +280,12 @@ Space's history invalidates receipts issued for its earlier incarnation.
 Catalog reads use current grants and canonical folder ancestry. Keyset cursors
 bind the catalog revision and filters. Account and project memory categories
 identify stable AgentMemory notes in the personal root or project folder.
+The writer records the immutable target and category in the note head and
+revision. Account memory and root-project memory can share a parent. Their
+default file stems are `memory-<category>` and `project-memory-<category>`,
+respectively. Renaming a file preserves the binding. Moving a bound note
+to another folder is rejected. Hard purge clears the slot fields and leaves
+the stable ID fenced against recreation.
 Inspecting a memory category returns its current revision or observed absence.
 Appending an observation can create the category and set its optional summary
 in the same canonical command. An append that omits the summary preserves it.
@@ -253,12 +294,22 @@ a fresh carrier at its stable note ID. Manually trashed categories require
 an explicit restore.
 The writer checks explicit revision or absence predicates and replays its
 receipt only while the memory slot remains authorized.
-Abilities are stored as ordinary Markdown notes (`DocClass::Skill`) under
-`.abilities/<slug>.md` in a project folder, a Space root (Personal or Shared),
-or the singleton instance-wide Space (`SpaceKind::Instance`), using YAML
-frontmatter for kind (`role` or `skill`), description, and skill link lists.
+
+Abilities are ordinary Markdown notes (`DocClass::Skill`) with YAML frontmatter
+for kind (`role` or `skill`), description and linked skills. Each catalog admits
+up to 512 active skills and roles combined.
+
+| Scope | Catalog path |
+| --- | --- |
+| Space or Instance | `.abilities/<slug>.md` at the Space root |
+| Root project | `.project-abilities/<slug>.md` at the Space root |
+| Non-root project | `<project path>/.abilities/<slug>.md` |
+
+The root name `.project-abilities` is reserved even before the root is marked.
+Only ability authoring can create that catalog. Folder moves and renames
+cannot transfer contents across the two root catalog boundaries.
 Catalog helpers (`list_space_abilities`, `ability_summary`,
-`pin_schedule_abilities`) inspect live `.abilities/*.md` notes and pin exact
+`pin_schedule_abilities`) inspect live ability notes and pin exact
 note revisions for runtime activation and scheduled Keepers without mutating
 branch taint on metadata lookups.
 
@@ -560,9 +611,12 @@ recoverable.
   pause and `reset_gate_overruns` counts closures over budget.
 - **Hierarchy, boards and semantic rollback:** `MoveFolder` updates only the
   moved folder row (`0` descendant row writes) under cycle checks and per-Space
-  serialization. Authorization inspects the moved subtree for folder write
-  locks and descendant document classes before validating depth. Same-depth and
-  upward moves check the two ancestor paths; moving deeper also probes indexed
+  serialization. Authorization inspects the subtree for folder locks and
+  project boundaries. Writers with every document class and `AbilityWrite`
+  can skip the class scan. For such writers a project pin still requires a
+  lookup in `idx_note_heads_profile`, since profiles belong to the Space
+  wherever they are stored. Same-depth and upward moves check the two
+  ancestor paths. Moving deeper also probes indexed
   children until the first path that would exceed 256 levels. `move_board_card`
   is restricted to non-agent callers (humans and bearer tokens) and maintains
   `<= 16`-byte `sort_rank_lexo`
@@ -856,7 +910,7 @@ phase and retains up to eight detailed examples per operation type.
 | SQLite writer | 50 writers with either 0 or 200 readers, unique 4 KiB edits, 10 s warmup + 30 s measurement, 3 runs each. Every run must exceed 400 confirmed mutations/s on Medium or 500/s on High and default (8–10x above the 50 writes/s product target), with zero reader, writer or busy errors. Each mixed run also requires completed reads. The report samples the active batch writer's synchronous setting and journal size limit and records reader gate dwell. |
 | Rollback | Fresh run, history and revisions for every sample. The Space also has an unrelated folder. Seed 18 edited notes, 2 creations, 1 deletion with a slug collision and 1 subsequent manual edit through the public ports before starting the timer. Open and cleanly close a room on each of the 17 edited notes eligible for restoration. After timing, verify that every room retains its lease, advances exactly one lineage and points at its returned restore revision. Require a new rollback receipt above the pre-call Space sequence. At that receipt, verify that each revision references its original revision and content digest, then read and hash the original carrier through the note API. The `verified_closed_room_restores` counter includes successful checks for measured samples and excludes the warmup. Across 1,000 samples the default and Medium tiers require p95 below 25 ms for SQLite with local CAS (High requires <15 ms). Each profile records its exact `p95_limit_us`. The separate 200-sample PostgreSQL/S3 profile reports local UDS latency and has a null limit. |
 | Chat window | 10,000 reads of 50 entries on each 10,000-turn thread, p95 below 0.5 ms on High or 1 ms on Medium and default. After 50 shared turns, the branched thread appends 16 turns at a time to each of nine branches in rotation. All nine measured windows cross at least two parent gaps containing 128 or more off-branch turns. For a nonzero leaf without a pagination cursor, PostgreSQL returns a window without note references from one statement snapshot. When references need filtering, it rereads the window, note heads and folder paths in a single repeatable-read transaction within the remaining budget. Every timed read compares its full ordered sequence of 50 entries against append receipts. The smoke run uses the same topology with 512 turns and 200 reads per profile. Row triggers count writes across the canonical tables. |
-| Board and folder | 10,000 first-slot board moves with ranks at most 16 bytes. After each move, compare its receipt result to the first ranked overlay and check every rank length. Each move over 100,000 seeded descendants alternates between two parents. After timing, verify the receipt sequence, durable parent and revision chain, every historical alias at its original parent and sequence, and zero descendant row writes. Only verified moves enter the latency distribution. A no-op update to one descendant verifies the write counter. |
+| Board and folder | 10,000 first-slot board moves with ranks at most 16 bytes. After each move, compare its receipt result to the first ranked overlay and check every rank length. Each of three [folder topologies](storage-performance.md#folder-moves) alternates 1,000 moves over 100,000 descendants. After timing, verify the receipt, durable parent, revision chain, aliases, project assignments and zero writes to descendant heads and revisions. Only verified moves enter the distribution. A no-op update and a text edit verify the write counter. |
 | Paired backup | The control and canonical participants share an installation. Test 1 and 64 canonical Spaces separately on SQLite and PostgreSQL. For each profile, prepare both participants, acquire both holds, pause control then canonical, pin both snapshots, and resume both writers. Report prepare/holds, safe-point acquisition, confirmed pause after control acknowledges its safe point, and the inclusive interval from the first pause call through the last resume. Across 1,000 captures per profile, confirmed pause must reach p95 below 1 ms on SQLite, below 2 ms on High PostgreSQL, and below 3.5 ms on Medium and default PostgreSQL. |
 
 For reference machine results, candidate targets and the metrics that follow a

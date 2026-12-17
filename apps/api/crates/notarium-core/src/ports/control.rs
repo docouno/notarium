@@ -60,6 +60,43 @@ pub struct ProjectInfo {
     pub folder: FolderRef,
     pub name: String,
     pub project_slug: String,
+    pub is_root: bool,
+    pub archived: bool,
+    pub parent_folder_id: Option<FolderId>,
+    pub path: String,
+    pub revision: RevisionId,
+}
+
+impl ProjectInfo {
+    pub fn handle(&self, space_slug: &str) -> String {
+        format_project_handle(space_slug, &self.project_slug, self.is_root)
+    }
+}
+
+pub fn format_project_handle(space_slug: &str, project_slug: &str, is_root: bool) -> String {
+    if is_root {
+        space_slug.to_owned()
+    } else {
+        format!("{space_slug}/{project_slug}")
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectVisibility {
+    #[default]
+    ActiveOnly,
+    IncludeArchived,
+    ArchivedOnly,
+}
+impl ProjectVisibility {
+    pub fn includes(self, archived: bool) -> bool {
+        match self {
+            Self::ActiveOnly => !archived,
+            Self::IncludeArchived => true,
+            Self::ArchivedOnly => archived,
+        }
+    }
 }
 #[derive(Clone, Debug)]
 pub struct AccountMutation<T> {
@@ -97,7 +134,7 @@ pub struct SpaceLifecycleChange {
     pub expected: ControlRevision,
 }
 
-/// Maximum number of active `DocClass::Skill` notes admitted in one `.abilities/`
+/// Maximum number of active `DocClass::Skill` notes admitted in one ability
 /// folder (enforced atomically at write time and matched by catalog readers).
 pub const MAX_ABILITIES_PER_FOLDER: usize = 512;
 
@@ -249,11 +286,17 @@ pub enum AbilitySkillLink {
 pub const MAX_ATTACHED_SKILLS: usize = 32;
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct AbilityVersion {
+    pub scope: AbilityScope,
+    pub revision: RevisionId,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SetAbilityMute {
     pub ability: AbilityIdentity,
     pub muted: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expected_revision: Option<RevisionId>,
+    /// When supplied, both placement and content must match the observation.
+    pub expected: Option<AbilityVersion>,
 }
 
 #[derive(Clone, Debug)]
@@ -487,6 +530,7 @@ pub trait ControlPort: Send + Sync {
     fn list_projects(
         &self,
         ctx: AccountContext,
+        visibility: ProjectVisibility,
         page: ControlPageRequest,
     ) -> PortFuture<'_, ControlPage<ProjectInfo>>;
     fn create_space(

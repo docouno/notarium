@@ -1,11 +1,11 @@
 //! MCP tools for listing, inspecting, activating, and authoring abilities
-//! stored as `.abilities/*.md` (`DocClass::Skill`) notes plus shipped built-ins.
+//! stored as `DocClass::Skill` notes plus shipped built-ins.
 use std::collections::{BTreeMap, BTreeSet};
 
 use notarium_core::{
     DomainError,
     auth::{ChatAudience, PendingTaint, PrincipalKind},
-    classes::{AbilityKind, DocClass},
+    classes::{AbilityKind, ClassifiedMetadata, DocClass},
     document::estimate_conservative_tokens,
     error::{PortError, ValidationReason},
     ids::*,
@@ -14,7 +14,7 @@ use notarium_core::{
     receipt::{AccountCommandIdentity, CausalBasis},
 };
 use notarium_syntax::{
-    ability::{normalize_ability_name, parse_ability_frontmatter},
+    ability::{FolderName, normalize_ability_name, parse_ability_frontmatter},
     carrier::Carrier,
     frontmatter,
 };
@@ -718,39 +718,6 @@ async fn admit_and_witness_foreign_ability_target(
     Ok(scope)
 }
 
-/// Pre-admits and stages an explicit foreign project handle's Space for
-/// ability operations (`DocClass::Skill` Space-wide consent) BEFORE resolving
-/// the project slug, so `UserDoc`-only foreign Spaces cannot be probed via
-/// ability tools and valid foreign misses still carry taint + witnesses.
-async fn precheck_explicit_project_ability_space(
-    call: &ToolCallContext<'_>,
-    space_cache: &mut std::collections::HashMap<SpaceId, Option<SpaceContext>>,
-    explicit_project: Option<&str>,
-    err_witnesses: &mut AbilityErrorWitnesses,
-) -> Result<(), PortError> {
-    if matches!(call.target, EgressTarget::ExternalMcp) {
-        return Ok(());
-    }
-    let Some(handle) = explicit_project else {
-        return Ok(());
-    };
-    let (space_slug, _) = session::project_handle(handle)?;
-    let scope = session::space_by_slug(call, space_slug).await?;
-    let space_id = scope.scope().space_id.clone();
-    space_cache.insert(space_id.clone(), Some(scope));
-    if is_foreign_non_instance(call, &space_id) {
-        let _ = admit_and_witness_foreign_ability_target(
-            call,
-            space_cache,
-            &space_id,
-            None,
-            err_witnesses,
-        )
-        .await?;
-    }
-    Ok(())
-}
-
 struct AbilityTargetScope {
     explicit_space_id: Option<SpaceId>,
     project: Option<FolderRef>,
@@ -773,20 +740,43 @@ async fn resolve_ability_target_scope(
         std::collections::HashMap::new();
     let explicit_project_constraint = project_ref.is_some() || explicit_project.is_some();
 
+    // Before resolving a foreign slug, require Skill consent and witness
+    // the Space. Keep that admitted context for the actual project lookup.
+    let admitted_project = if !external
+        && project_ref.is_none()
+        && let Some(handle) = explicit_project
+    {
+        let (space_slug, slug) = session::project_handle(handle)?;
+        let scope = session::space_by_slug(call, space_slug).await?;
+        let space_id = scope.scope().space_id.clone();
+        space_cache.insert(space_id.clone(), Some(scope));
+        let scope = admit_and_witness_foreign_ability_target(
+            call,
+            &mut space_cache,
+            &space_id,
+            None,
+            err_witnesses,
+        )
+        .await?;
+        Some((scope, slug))
+    } else {
+        None
+    };
+    let fetched_episode = if project_ref.is_none()
+        && preloaded_episode.is_none()
+        && let Some(id) = episode
+    {
+        Some(
+            call.registry
+                .control
+                .get_episode(call.account(), id.clone())
+                .await?,
+        )
+    } else {
+        None
+    };
+    let loaded_episode = preloaded_episode.or(fetched_episode.as_ref());
     if !explicit_project_constraint && let Some(sp) = explicit_space {
-        let fetched_episode = if preloaded_episode.is_none()
-            && let Some(id) = episode
-        {
-            Some(
-                call.registry
-                    .control
-                    .get_episode(call.account(), id.clone())
-                    .await?,
-            )
-        } else {
-            None
-        };
-        let loaded_episode = preloaded_episode.or(fetched_episode.as_ref());
         let resolved = session::resolve_space_raw(call, sp).await?;
         let space_id = resolved.scope().space_id.clone();
         space_cache.insert(space_id.clone(), Some(resolved.clone()));
@@ -856,21 +846,14 @@ async fn resolve_ability_target_scope(
         });
     }
 
-    if project_ref.is_none() {
-        precheck_explicit_project_ability_space(
-            call,
-            &mut space_cache,
-            explicit_project,
-            err_witnesses,
-        )
-        .await?;
-    }
-    let project = match project_ref {
-        Some(proj) => Some(proj.clone()),
-        None if preloaded_episode.is_some() => {
-            session::selected_project_for_episode(call, explicit_project, preloaded_episode).await?
-        }
-        None => session::selected_project(call, explicit_project, episode).await?,
+    let project = match (project_ref, admitted_project) {
+        (Some(proj), _) => Some(proj.clone()),
+        (_, Some((scope, slug))) => Some(
+            session::resolve_project_in(call, &scope, slug)
+                .await?
+                .folder,
+        ),
+        _ => session::selected_project_for_episode(call, explicit_project, loaded_episode).await?,
     };
     let explicit_space_id = match explicit_space {
         Some(sp) => {
@@ -1032,6 +1015,7 @@ async fn collect_candidates_in_scope(
                     .catalog
                     .projects(
                         call.refresh_space(&ctx)?,
+                        ProjectVisibility::IncludeArchived,
                         ControlPageRequest::new(128, cursor.clone())?,
                     )
                     .await
@@ -1962,6 +1946,26 @@ fn ability_instructions(body: &str) -> &str {
     notarium_syntax::lines::strip_ending(body.trim_start_matches(['\r', '\n']))
 }
 
+/// Validate the note read after catalog lookup, even when a folder move
+/// left the note revision unchanged. Identity comes from current facts.
+/// Only the directory name depends on the physical path.
+pub(super) fn matches_ability_location(
+    scope: &AbilityScope,
+    metadata: &ClassifiedMetadata,
+    provenance: Option<&NoteProvenance>,
+) -> bool {
+    let Some(directory) = provenance.and_then(|p| p.path.rsplit('/').nth(1)) else {
+        return false;
+    };
+    let root_project_directory =
+        match FolderName::classify(&notarium_syntax::unicode::lookup_key(directory)) {
+            FolderName::Abilities => false,
+            FolderName::ProjectAbilities => true,
+            _ => return false,
+        };
+    metadata.in_ability_container(scope, root_project_directory)
+}
+
 async fn read_ability_body(
     call: &ToolCallContext<'_>,
     summary: &AbilitySummary,
@@ -2011,10 +2015,13 @@ async fn read_ability_body(
             let metadata = snapshot.document.metadata();
             if snapshot.document.reference() != note
                 || snapshot.document.revision() != &summary.reference.revision
-                || snapshot.document.class() != DocClass::Skill
                 || snapshot.document.lifecycle() != Lifecycle::Active
-                || metadata.current_class() != DocClass::Skill
                 || metadata.current_lifecycle() != Lifecycle::Active
+                || !matches_ability_location(
+                    &summary.reference.scope,
+                    &metadata,
+                    snapshot.provenance.as_ref(),
+                )
             {
                 return Err(DomainError::ResourceNotFound.into());
             }
@@ -3182,10 +3189,9 @@ async fn load_pinned_role_snapshot(
             let metadata = snapshot.document.metadata();
             if snapshot.document.reference() != note
                 || snapshot.document.revision() != &role.revision
-                || snapshot.document.class() != DocClass::Skill
                 || snapshot.document.lifecycle() != Lifecycle::Active
-                || metadata.current_class() != DocClass::Skill
                 || metadata.current_lifecycle() != Lifecycle::Active
+                || !matches_ability_location(&role.scope, &metadata, snapshot.provenance.as_ref())
             {
                 if foreign {
                     call.auth.taint().mark_external_read();

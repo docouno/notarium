@@ -1882,16 +1882,13 @@ async fn interactive_management_and_account_guards(pg: bool) {
     };
     fixture.catalog.project_entries.lock().unwrap().insert(
         (project_ok.space_id.clone(), project_ok.folder_id.clone()),
-        ProjectInfo {
-            project_slug: "project".into(),
-            folder: project_ok.clone(),
-            name: "Allowed project".into(),
-        },
+        project_info(project_ok.clone(), "Allowed project", "project"),
     );
     fixture.catalog.folder_entries.lock().unwrap().insert(
         (project_ok.space_id.clone(), project_ok.folder_id.clone()),
         CatalogFolder {
             reference: project_ok.clone(),
+            project: Some(project_ok.folder_id.clone()),
             space: shared.space.clone(),
             lifecycle: Lifecycle::Active,
             ancestor_folders: vec![],
@@ -1990,7 +1987,7 @@ async fn interactive_management_and_account_guards(pg: bool) {
                     input: SetAbilityMute {
                         ability: ability_ref.identity,
                         muted: true,
-                        expected_revision: None
+                        expected: None,
                     },
                 },
             )
@@ -2383,7 +2380,7 @@ async fn replaying_membership_change_receipt_does_not_refence_active_work(pg: bo
                             name: "research".into(),
                         },
                         muted: true,
-                        expected_revision: None
+                        expected: None,
                     },
                 },
             )
@@ -2409,7 +2406,7 @@ async fn replaying_membership_change_receipt_does_not_refence_active_work(pg: bo
                             },
                         },
                         muted: true,
-                        expected_revision: None
+                        expected: None,
                     },
                 },
             )

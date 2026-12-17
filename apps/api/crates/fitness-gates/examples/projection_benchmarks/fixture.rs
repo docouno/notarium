@@ -43,6 +43,8 @@ const IMPORT_PAGE: usize = 128;
 const IMPORT_WORKERS: usize = 4;
 const IMPORT_RETRIES: usize = 3;
 pub(crate) const REPLAY_TAG: &str = "replay-witness";
+pub(crate) const SEARCH_MARKER: &str = "subtreeprobetoken";
+pub(crate) const EDIT_MARKER: &str = "editprobetoken";
 pub(crate) const PG_DERIVED_PREFIX: &str = "test_projection_derived";
 
 #[derive(Deserialize)]
@@ -168,10 +170,10 @@ pub(crate) fn projection_context() -> MaintenanceContext {
 pub(crate) struct Corpus {
     pub space: SpaceRecord,
     pub(crate) moved_folder: FolderId,
-    pub(crate) moved_folder_revision: RevisionId,
     pub(crate) destination_folder: FolderId,
-    scoped_folder: FolderId,
-    nested_folder: FolderId,
+    pub(crate) scoped_folder: FolderId,
+    pub(crate) nested_folder: FolderId,
+    pub(crate) tiny_project: FolderId,
     outside_folder: FolderId,
     pub view: ViewRef,
     pub view_revision: RevisionId,
@@ -195,40 +197,54 @@ impl Corpus {
             })
             .await
             .expect("provision benchmark Space");
-        let folders = [
-            ("work", FolderId::from_bytes([0x31; 16])),
-            ("focused", FolderId::from_bytes([0x32; 16])),
-            ("nested", FolderId::from_bytes([0x33; 16])),
-            ("other", FolderId::from_bytes([0x34; 16])),
-            ("archive", FolderId::from_bytes([0x35; 16])),
-        ];
-        let mut moved_folder_revision = None;
-        for (index, (slug, id)) in folders.iter().enumerate() {
-            let parent = match index {
-                1 | 3 => Some(folders[0].1.clone()),
-                2 => Some(folders[1].1.clone()),
-                _ => None,
-            };
-            let (_, revision, _) = store
+        let id = |byte: u8| FolderId::from_bytes([byte; 16]);
+        // After work moves under archive and becomes a project, its sibling
+        // tiny mirrors its complete folder and project topology with one note.
+        for (key, parent, slug, project) in [
+            (0x31, None, "work", None),
+            (0x32, Some(0x31), "focused", Some("focused")),
+            (0x33, Some(0x32), "nested", Some("nested")),
+            (0x34, Some(0x31), "other", None),
+            (0x35, None, "archive", Some("archive")),
+            (0x36, Some(0x35), "tiny", Some("single")),
+            (0x37, Some(0x36), "focused", Some("single-focused")),
+            (0x38, Some(0x37), "nested", Some("single-nested")),
+            (0x39, Some(0x36), "other", None),
+        ] {
+            store
                 .create_folder(CreateFolderSpec {
                     scope: space.scope.clone(),
                     active_epoch: epoch,
-                    folder_id: id.clone(),
-                    parent,
-                    slug: (*slug).into(),
-                    display_name: (*slug).into(),
-                    is_project: index == 4,
-                    project_slug: (index == 4).then(|| (*slug).to_owned()),
+                    folder_id: id(key),
+                    parent: parent.map(id),
+                    slug: slug.into(),
+                    display_name: slug.into(),
+                    is_project: project.is_some(),
+                    project_slug: project.map(str::to_owned),
                     actor: space.owner.clone(),
                     timestamp: None,
                 })
                 .await
                 .expect("create benchmark folder");
-            if index == 0 {
-                moved_folder_revision = Some(revision);
-            }
         }
-        let scoped_folder = folders[1].1.clone();
+        store
+            .create_note(
+                owner_context(&space),
+                mutation(
+                    &space,
+                    CreateNote {
+                        folder_page: false,
+                        note: NoteId::from_bytes([0x53; 16]),
+                        parent: Some(id(0x39)),
+                        slug: "comparison".into(),
+                        class: DocClass::UserDoc,
+                        carrier: "---\ntitle: Comparison\n---\n\n#focus #general\n".into(),
+                    },
+                ),
+            )
+            .await
+            .expect("create the comparison note");
+        let scoped_folder = id(0x32);
         let view = ViewRef {
             note: NoteId::from_bytes([0x50; 16]),
             key: ViewKey::from_bytes([0x51; 16]),
@@ -288,12 +304,12 @@ impl Corpus {
 
         Self {
             space,
-            moved_folder: folders[0].1.clone(),
-            moved_folder_revision: moved_folder_revision.unwrap(),
+            moved_folder: id(0x31),
+            tiny_project: id(0x36),
             scoped_folder,
-            nested_folder: folders[2].1.clone(),
-            outside_folder: folders[3].1.clone(),
-            destination_folder: folders[4].1.clone(),
+            nested_folder: id(0x33),
+            outside_folder: id(0x34),
+            destination_folder: id(0x35),
             view,
             view_revision: created.value.revision,
             head: schema.receipt.seq(),
@@ -405,6 +421,23 @@ impl Corpus {
             .expect("edit the replay fixture through canonical storage")
     }
 
+    /// Alter the text, candidate title and one unqualified link of the marker
+    /// outside the board. Restore the original row before the replay workload.
+    pub async fn edit_marker(&self, store: &CanonicalStore, changed: bool) -> SpaceSeq {
+        let mut note = self.note(5, crate::report::CORPUS_NOTES);
+        if changed {
+            let title = format!("{} {EDIT_MARKER}", note.title);
+            note.carrier = note.carrier.replace(&note.title, &title);
+            note.title = title;
+            let old = format!("[[Task {:06}]]", 5 + 4 * 37);
+            assert!(note.carrier.contains(&old));
+            note.carrier = note.carrier.replace(&old, "[[Task 000004]]");
+        }
+        self.commit_batch(store, vec![note])
+            .await
+            .expect("edit the control note")
+    }
+
     async fn commit_batch(
         &self,
         store: &CanonicalStore,
@@ -447,6 +480,9 @@ impl Corpus {
         let mut carrier = format!(
             "---\ntitle: {title}\nstatus: {status}\npriority: {priority}\ndue: '{due}'\nowner: {owner}\nestimate: {estimate}\n---\n\n# {title}\n\n{tag}\n\n"
         );
+        if matches!(index, 0 | 1 | 5) {
+            writeln!(carrier, "{SEARCH_MARKER}").unwrap();
+        }
         // Ring edges and named links give every node a bounded nontrivial
         // neighborhood and let the folder-move workload exercise both paths.
         let anchor = index % corpus_notes;
@@ -559,7 +595,7 @@ fn owner_context(space: &SpaceRecord) -> SpaceContext {
             space.owner.clone(),
             GrantId::from_bytes([7; 16]),
             BTreeMap::from([(space.scope.space_id.clone(), grant)]),
-            false,
+            true,
         )
         .with_human_management(true),
     );

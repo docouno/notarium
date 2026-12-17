@@ -875,6 +875,7 @@ pub(crate) async fn move_board_card_impl(
                         &srec.space,
                         &head.parent_folder_id,
                         head.doc_class,
+                        head.memory_slot.as_ref(),
                         Some(head.note_id.clone()),
                         true,
                     )
@@ -1267,6 +1268,7 @@ impl CanonicalStore {
                         &item_ctx.space,
                         &head.parent_folder_id,
                         head.doc_class,
+                        head.memory_slot.as_ref(),
                         Some(head.note_id.clone()),
                         true,
                     )
@@ -1675,6 +1677,7 @@ impl CanonicalStore {
                                 slug_fold: head.slug_fold.clone(),
                                 title: info.title,
                                 doc_class: head.doc_class,
+                                memory_slot: head.memory_slot.clone(),
                                 lifecycle: Lifecycle::Active,
                                 visibility_mask: head.visibility_mask,
                                 byte_size: info.byte_size,
@@ -1928,6 +1931,7 @@ pub(crate) async fn verified_board_row_tx(
             space,
             &head.parent_folder_id,
             head.doc_class,
+            head.memory_slot.as_ref(),
             Some(head.note_id.clone()),
             true,
         )
@@ -1967,6 +1971,7 @@ pub(crate) async fn authorized_view_head(
         space,
         &head.parent_folder_id,
         head.doc_class,
+        head.memory_slot.as_ref(),
         Some(head.note_id.clone()),
         true,
     )

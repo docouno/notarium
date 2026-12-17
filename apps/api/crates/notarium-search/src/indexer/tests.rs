@@ -2450,7 +2450,7 @@ async fn failed_embedder_load_respects_retry_backoff_without_busy_spin() {
 }
 
 #[tokio::test]
-async fn folder_moves_preserve_the_current_full_sweep_cursor() {
+async fn folder_changes_preserve_the_remote_sweep_cursor_and_only_repeat_on_reassignment() {
     use crate::{
         SearchDependencies, SearchEngine,
         config::{SearchConfig, VectorMode},
@@ -2487,8 +2487,6 @@ async fn folder_moves_preserve_the_current_full_sweep_cursor() {
         Arc::new(LexicalIndex::create(&layout.create_index_generation(1).unwrap()).unwrap());
     let now = Instant::now();
     let seq1 = SpaceSeq::new(1).unwrap();
-    let seq2 = SpaceSeq::new(2).unwrap();
-    let seq3 = SpaceSeq::new(3).unwrap();
     let mut disk = Disk {
         layout,
         manifest: SearchManifest {
@@ -2522,10 +2520,7 @@ async fn folder_moves_preserve_the_current_full_sweep_cursor() {
         embedder: None,
         repairs: RepairTurns::default(),
         cached_vectors: HashMap::new(),
-        sweep: FullSweep::Scanning {
-            after: NoteId::from_bytes([0x50; 16]),
-            repeat: false,
-        },
+        sweep: FullSweep::Requested,
         last_activity: now,
         embedder_last_use: now,
         embedder_unavailable: false,
@@ -2537,72 +2532,47 @@ async fn folder_moves_preserve_the_current_full_sweep_cursor() {
     };
     let mut publisher = Publisher { handle: &handle };
 
-    let move_cursor = ChangeCursor {
-        scope: scope.clone(),
-        after: seq2,
-    };
-    let moved_folder = FolderId::from_bytes([0xfb; 16]);
-    update::apply(
-        &cx,
-        &mut disk,
-        &lexical,
-        &mut publisher,
-        move_cursor.clone(),
-        vec![Change {
-            provenance: None,
-            cursor: move_cursor,
-            command_range: CommandSeqRange::new(seq2, seq2).unwrap(),
-            entity: EntityId::Folder(moved_folder.clone()),
-            kind: ChangeKind::Move,
-            revision: RevisionId::from_bytes([1; 16]),
-            lifecycle: Lifecycle::Active,
-            class: None,
-            effect: MutationEffect::NoRelevantEffect,
-        }],
-        false,
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        disk.sweep,
-        FullSweep::Scanning {
-            after: NoteId::from_bytes([0x50; 16]),
-            repeat: true
-        }
-    );
-    assert!(disk.manifest.embeddings_pending);
-
-    disk.sweep.finish_page(Some(NoteId::from_bytes([0x60; 16])));
-    let restore_cursor = ChangeCursor { scope, after: seq3 };
-    update::apply(
-        &cx,
-        &mut disk,
-        &lexical,
-        &mut publisher,
-        restore_cursor.clone(),
-        vec![Change {
-            provenance: None,
-            cursor: restore_cursor,
-            command_range: CommandSeqRange::new(seq3, seq3).unwrap(),
-            entity: EntityId::Folder(moved_folder),
-            kind: ChangeKind::Restore,
-            revision: RevisionId::from_bytes([2; 16]),
-            lifecycle: Lifecycle::Active,
-            class: None,
-            effect: MutationEffect::NoRelevantEffect,
-        }],
-        false,
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        disk.sweep,
-        FullSweep::Scanning {
-            after: NoteId::from_bytes([0x60; 16]),
-            repeat: true
-        }
-    );
-    assert!(disk.manifest.embeddings_pending);
+    for (id, kind, project_boundary_changed, repeat) in [
+        (2, ChangeKind::Edit, false, false),
+        (3, ChangeKind::Rename, false, false),
+        (4, ChangeKind::Edit, true, true),
+        (5, ChangeKind::Move, false, true),
+        (6, ChangeKind::Restore, false, true),
+    ] {
+        let after = NoteId::from_bytes([id; 16]);
+        disk.sweep.finish_page(Some(after.clone()));
+        let seq = SpaceSeq::new(u64::from(id)).unwrap();
+        let cursor = ChangeCursor {
+            scope: scope.clone(),
+            after: seq,
+        };
+        update::apply(
+            &cx,
+            &mut disk,
+            &lexical,
+            &mut publisher,
+            cursor.clone(),
+            vec![Change {
+                provenance: None,
+                cursor,
+                command_range: CommandSeqRange::new(seq, seq).unwrap(),
+                entity: EntityId::Folder(FolderId::from_bytes([0xfb; 16])),
+                kind,
+                revision: RevisionId::from_bytes([id; 16]),
+                lifecycle: Lifecycle::Active,
+                class: None,
+                effect: MutationEffect::NoRelevantEffect,
+                project_boundary_changed,
+            }],
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(disk.sweep, FullSweep::Scanning { after, repeat });
+        assert!(disk.manifest.embeddings_pending);
+        disk.sweep.finish_page(None);
+        assert_eq!(disk.sweep, FullSweep::from_pending(repeat));
+    }
 
     publisher.replace(None);
     drop(disk);
@@ -2902,6 +2872,7 @@ async fn search_after_embedder_idle_reloads_embedder_without_model_unavailable()
             folder: None,
             causal: CausalBasis::Exact(ReceiptSet::default()),
             include_chats: false,
+            exclude_space_service: false,
             top_k: PageLimit::new(10).unwrap(),
             model: None,
         };

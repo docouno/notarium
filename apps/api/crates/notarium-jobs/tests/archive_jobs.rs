@@ -1647,14 +1647,23 @@ async fn check_import_admission(
         ValidationReason::TitleTooLong
     );
     assert_eq!(note_count(root, ctx.scope()), initial);
-    for path in ["budget/Index.md", "budget/.Abilities/unsafe.md"] {
+    for (path, body) in [
+        ("budget/Index.md", "# Reserved"),
+        ("budget/.Abilities/unsafe.md", "# Reserved"),
+        (".PROJECT-abilities/unsafe.md", "# Reserved"),
+        ("budget/profile.md", "---\nclass: profile\n---\n# Profile"),
+        (
+            "budget/memory.md",
+            "---\nclass: agent-memory\n---\n# Memory",
+        ),
+    ] {
         let job = import(
             jobs,
             store,
             ctx,
             &zip([
                 ("budget/first.md".into(), "# First".into()),
-                (path.into(), "# Reserved".into()),
+                (path.into(), body.into()),
             ]),
         )
         .await;

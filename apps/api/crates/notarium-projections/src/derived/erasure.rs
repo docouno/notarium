@@ -6,7 +6,7 @@ use sqlx::PgPool;
 
 use super::{
     Database, DerivedStore, GenerationFiles, internal, invalid_row, parse_generation,
-    schema::{lock_space_guard_with_origin, metadata_present, metadata_state},
+    schema::{MetadataState, lock_space_guard_with_origin, metadata_present, metadata_state},
     sql::value,
     write::erase_guarded,
 };
@@ -51,10 +51,12 @@ impl DerivedStore {
                             )
                             .await?;
                         }
+                        // A retained cut can pin an obsolete generation. Use
+                        // the same guarded erasure for every verified store.
+                        // If it cannot be scrubbed, fail before admitting reads.
                         if !metadata_present(&mut tx).await?
-                            || !metadata_state(&mut tx, "derived_schema_meta", generation)
-                                .await?
-                                .supports_erasure()
+                            || metadata_state(&mut tx, "derived_schema_meta", generation).await?
+                                == MetadataState::Empty
                         {
                             return Ok(((), false));
                         }

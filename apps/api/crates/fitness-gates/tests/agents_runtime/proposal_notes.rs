@@ -7,6 +7,7 @@ use notarium_canonical::CreateFolderSpec;
 use notarium_core::{
     auth::ChatAudience,
     classes::DocClass,
+    model::FolderRef,
     ports::provider::{ProviderToolCall, ProviderToolCallId},
 };
 use tokio::net::TcpListener;
@@ -545,6 +546,27 @@ pub(super) async fn pending_note_action(
     tool: &str,
     arguments: Value,
 ) -> (ConfirmProposedDiff, Value) {
+    pending_note_action_in(
+        fixture,
+        (personal, None),
+        provider,
+        model_id,
+        tag,
+        tool,
+        arguments,
+    )
+    .await
+}
+
+pub(super) async fn pending_note_action_in(
+    fixture: &RuntimeFixture,
+    (personal, project): (&SpaceContext, Option<&FolderRef>),
+    provider: &ProviderResourceId,
+    model_id: &ModelProfileId,
+    tag: u8,
+    tool: &str,
+    arguments: Value,
+) -> (ConfirmProposedDiff, Value) {
     let owner = &fixture.human;
     let scope = personal.scope();
     let actor = owner.auth().principal();
@@ -567,7 +589,7 @@ pub(super) async fn pending_note_action(
                     thread: thread.clone(),
                     kind: ChatThreadKind::Personal,
                     owner: actor.clone(),
-                    project_folder: None,
+                    project_folder: project.map(|project| project.folder_id.clone()),
                     title: "Note confirmation fixture".into(),
                 },
             },
@@ -639,7 +661,7 @@ pub(super) async fn pending_note_action(
                 target: EgressTarget::InAppProvider {
                     provider: provider.clone(),
                     model: model_id.clone(),
-                    primary_project: None,
+                    primary_project: project.cloned(),
                 },
                 request_key: key.clone(),
             },

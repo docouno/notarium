@@ -141,9 +141,14 @@ impl Room {
                 .commit_checkpoint(budget, close, snap_for_call, same, settlement)
                 .await;
             let applied = match applied {
-                Err(PortError::Domain(DomainError::AccessDenied | DomainError::SpaceReadOnly))
-                    if can_fallback_actor =>
-                {
+                // A move or a newly marked folder can hide this note from the
+                // last editor between refresh and commit. Recovery still checks
+                // the note, lease, lineage and pending durable prefix.
+                Err(PortError::Domain(
+                    DomainError::AccessDenied
+                    | DomainError::SpaceReadOnly
+                    | DomainError::ResourceNotFound,
+                )) if can_fallback_actor => {
                     let fallback = (!same).then(|| CollabCarrierSettlement {
                         actor: recovery(),
                         carrier: final_carrier.clone(),

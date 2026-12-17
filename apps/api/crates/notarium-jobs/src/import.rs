@@ -488,7 +488,7 @@ fn insert_note(
 ) -> Result<DocClass, PortError> {
     PortableFilename::note_slug(slug)?;
     let class = frontmatter::declared_class(&carrier)?;
-    if class == DocClass::Skill {
+    if !matches!(class, DocClass::UserDoc | DocClass::EncryptedNote) {
         return Err(invalid(ValidationReason::UnsupportedArchiveEntry));
     }
     let (filename_key, title_key, slug_key, aliases) = if class == DocClass::EncryptedNote {
@@ -1690,6 +1690,11 @@ mod tests {
                 ValidationReason::UnsupportedArchiveEntry,
             ),
             (
+                "root-project",
+                ".Project-Abilities/a.md",
+                ValidationReason::UnsupportedArchiveEntry,
+            ),
+            (
                 "note",
                 "chats/large.jsonl.MD",
                 ValidationReason::BudgetExceeded,
@@ -1728,7 +1733,10 @@ mod tests {
         );
         for (name, entry, carrier) in [
             ("skill", "policy.md", "---\nclass: skill\n---\n# Policy"),
-            ("ability", "project/.AbiLities/note.md", "# Policy"),
+            ("memory", "note.md", "---\nclass: agent-memory\n---\n# Note"),
+            ("profile", "note.md", "---\nclass: profile\n---\n# Note"),
+            ("ability", "team/project/.AbiLities/note.md", "# Policy"),
+            ("root-project", ".Project-Abilities/note.md", "# Policy"),
         ] {
             assert_eq!(
                 prepare(
@@ -1739,6 +1747,11 @@ mod tests {
                 invalid(ValidationReason::UnsupportedArchiveEntry),
             );
         }
+        prepare(
+            zip(&[("team/.project-abilities/note.md", "# Note")]),
+            &scratch.0.join("ordinary-nested-folder"),
+        )
+        .unwrap();
         for (name, bytes) in [
             ("truncated", {
                 let mut bytes = zip(&[("first.md", "# A")]);

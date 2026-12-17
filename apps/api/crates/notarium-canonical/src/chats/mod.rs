@@ -91,7 +91,7 @@ use crate::{
         },
         notes::{read_space_and_receipt_staged, try_replay_completed_receipt_staged},
     },
-    runtime::{insert_revision_row, load_folder_head_row, load_space_record},
+    runtime::{insert_revision_row, load_space_record},
     sql_exec::BackendConn,
     writer::{BatchEventDraft, ItemCommitArtifacts, ItemExecCtx, PreparedWriteIntent},
 };
@@ -1475,8 +1475,14 @@ async fn create_chat_impl(
                 }
 
                 if let Some(pf) = &input.project_folder {
-                    let frow = load_folder_head_row(tx, &scope.space_id, pf).await?;
-                    if frow.lifecycle != Lifecycle::Active || frow.is_root || !frow.is_project {
+                    let mut cache = FolderAncestryCache::default();
+                    cache
+                        .preload_batch_tx(tx, &scope.space_id, std::slice::from_ref(pf))
+                        .await?;
+                    let ancestry = cache
+                        .load_ancestry_tx(tx, &scope.space_id, pf, true)
+                        .await?;
+                    if ancestry.project.as_ref() != Some(pf) {
                         return Err(DomainError::ResourceNotFound.into());
                     }
                 }
@@ -2852,6 +2858,7 @@ async fn append_chat_tx(
                 &loaded.space,
                 &nhead.parent_folder_id,
                 nhead.doc_class,
+                nhead.memory_slot.as_ref(),
                 Some(nhead.note_id.clone()),
                 false,
             )

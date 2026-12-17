@@ -34,27 +34,72 @@ attestation alongside `human_management`. The authentication owner builds a PAT
 or OAuth context from live credential and membership evidence. A bearer can carry
 `Cap::AbilityWrite` when its write scope, durable opt-in and live write grant
 agree. Account management requires interactive human authority. Agent and Keeper
-contexts carry zero ability-authoring and human-management authority. Both old and new resource facts
-are checked on direct writes. A run pins its
-write Space; non-tainting metadata visibility checks (`can_view_resource`,
-`can_view_folder`) filter listings and references without tainting the branch,
-whereas Canonical, Projection, Events and Search reads enforce a unified
-Two-Phase Space Boundary Gate (`check_space_boundary` +
-`PendingTaint::finish_boundary`, backed by monotonic `u32` `BranchTaint` bits):
-Phase 0 validates Space membership, active lifecycle, history incarnation and
-pure filter syntax without tainting, and Phase 1 stages the Space boundary so
-`Ok` and post-boundary `DomainError` results commit taint while non-`Domain`
-operational `PortError` variants (`Cancelled`, `DeadlineExceeded`,
-`Unavailable`, `Internal`), `DomainError::RateLimited`, and resync validation
-errors (`HistoryIncarnationMismatch`, `NotReady`, `GenerationMismatch`) discard
-it (`PendingTaint::commits_on_error`). Content-bearing `check_read` /
-`check_folder_read` likewise return a linear `#[must_use]` `PendingTaint` that
-callers stage in `TaintScope` and commit on delivery or discard on rejection. Shared chat limits reads
-to its Space (and to matching project-scoped threads when a Keeper is pinned to a
-`project_root`) and excludes the sender's profile.
-A scheduled credential also binds its own Keeper log. Nested Keeper runs can
-retain or drop approved ability read exceptions within their parent's project
-authority.
+contexts carry zero ability-authoring and human-management authority.
+
+### Project selection and authority
+
+Each `SpaceGrant` is Space-wide (`project_root = None`) or names one exact
+project (`Some(folder_id)`). A root project has its own pin. Folder and note
+access use the nearest marked folder, including archived projects. Direct writes
+check both source and destination under current authority. A run also pins its
+write Space.
+
+For example, consider projects at the root, `Team` and `Team/Docs`. A Space-wide
+reader selecting `Team` can find a note in `Team/Docs` through the structural
+subtree filter. The note's project is `Docs`. A grant, provider consent or chat
+restricted to `Team` excludes this note. A chat with no project remains separate
+from a chat pinned to the root project. Shared chat limits reads to its Space
+and excludes the sender's profile.
+
+The root's `.abilities/` tree, profiles, user memory and unbound
+`AgentMemory` notes directly at the root belong to the Space. These retain
+`ResourceFacts.project = None` even after marking the root. The root project's
+own bound memory and `.project-abilities/` belong to that project.
+`check_space_wide_read` requires a whole-Space grant for Space metadata and
+the Space project inventory. A project pin can still read its own project.
+
+Paths in storage, indexes and origin digests are relative to the Space. The
+delivery boundary clips paths and leaf-first ancestor IDs and revisions at the
+recipient's project. A reader pinned to `Docs` sees `Docs/api/note.md` and
+no parent on `Docs`. A reader pinned to the root sees an empty root path.
+Folder depth always counts edges from the physical Space root.
+
+### Project ports
+
+Use `list_projects` across Spaces or `projects` within one Space. Keep the
+same `ProjectVisibility` when following a cursor. A `ProjectInfo` identifies
+the project by `FolderRef`, carries the current folder revision, and formats
+the public address with `handle(space_slug)`. Resolve an explicit root address
+with `root_project` and a logical slug with `project_by_slug`. Both accept
+archived projects. A folder's `is_project` describes the folder itself, while
+`FolderSnapshot.project` identifies the nearest project that contains it.
+See [project mutations](storage.md#projects-in-the-folder-tree) for revision,
+rename and archive rules.
+
+`project_bootstrap_snapshot` reads the project, folder, child page and cover
+metadata together. `children = None` signals a metadata budget limit. Use its
+`cut_seq` as the expected folder cut for `project_note_counts`. A later
+structural change returns `CursorStale` so clients can omit counts or refresh
+the snapshot. Counts cover each visible ordinary note once and omit all
+folder pages and Space services. Search can still find folder pages. Set
+`SearchQuery.exclude_space_service` for a project subtree to remove service
+documents before ranking.
+
+### Read authorization and taint
+
+`can_view_resource` and `can_view_folder` filter listings and references
+without changing branch taint. Canonical, projection, event and search reads
+first validate membership, active lifecycle, history incarnation and pure
+filter syntax. They then stage `check_space_boundary` and finalize the result
+with `PendingTaint::finish_boundary`. Success and post-boundary domain errors
+commit the monotonic `BranchTaint` bits. Cancellation, deadline, availability
+and internal errors discard the staged taint, as do `RateLimited` and resync
+errors (`HistoryIncarnationMismatch`, `NotReady`, `GenerationMismatch`).
+`PendingTaint::commits_on_error` defines the rule. Content-bearing `check_read`
+and `check_folder_read` return a linear `#[must_use]` `PendingTaint` that
+callers stage in `TaintScope` and commit on delivery or discard on rejection.
+A scheduled credential binds its own Keeper log. Nested Keeper runs can retain
+or drop approved ability read exceptions within their parent's authority.
 
 Explicit proposal confirmation uses two independently revalidated interactive
 contexts with fresh taint latches. The proposal reader has read authority and
@@ -64,11 +109,15 @@ restricting `write_classes` to `{DocClass::UserDoc, DocClass::AgentMemory}`
 (excluding `Profile`, `Skill`, and `EncryptedNote`). A typed
 confirmation witness binds each approved mutation step to its source chat entry.
 
+### Disclosure
+
 Canonical owners create classified documents. `ClassEgressFence` creates private
 projection/search/provider wrappers only after read, lifecycle and class checks.
-When a note moves between the captured revision and the current read, the
-document retains both sets of resource facts. A second reader must be able to
-read both locations. Metadata and derived content inherit this restriction.
+The current head uses live project placement, even on an explicit read by
+revision ID. Moving a folder or marking it as a project changes placement
+without editing descendant notes. Historical revisions and change events
+require access both at the recorded cut and now. Metadata and derived content
+inherit these restrictions.
 Encrypted documents have no secondary egress. Provider wrappers also bind the
 selected provider and consent audience. Completion messages distinguish document
 content from committed chat entries; chat has its own provenance and taint check.
@@ -87,10 +136,16 @@ read-only snapshot returns its connection immediately after verification so
 upstream network I/O never holds database locks or exhausts the pool, while
 Control authority, consent, membership, credential and run revocations cancel
 in-flight calls immediately through `SessionRevocationPort`
-(`CancellationRegistry` with per-selector monotonic `authority_version`). Chat
-origins include their canonical digest and optional project; current taint
-remains authoritative. Folder and Space metadata carry their own canonical
-revision or digest. Each derived chat entry records its branch's monotonic
+(`CancellationRegistry` with per-selector monotonic `authority_version`).
+Note origins bind the class and nearest project at disclosure. Chat origins
+include their canonical digest and optional project. Current taint remains
+authoritative. Folder and Space metadata carry their own canonical revision
+or digest. A folder digest can match across two different grants. Dispatch
+also checks that the original rendering contains no hidden ancestors under the
+current grant and consent. If a folder proof or note path reveals parents above
+the project, its derivatives retain a Space-wide metadata requirement. The same
+requirement applies when a historical note belongs to different projects at the
+recorded and current cuts. Each derived chat entry records its branch's monotonic
 `BranchEgressScope` (disclosed classes, project confinement and bounded
 note/folder egress witnesses) alongside `compacts_through` on compaction
 summaries and temporal redaction checks comparing `chat_entries.redacted_at_seq`
@@ -141,25 +196,26 @@ The current Space owner checks lifecycle and authority before delivery. A caller
 cannot use a retained handle to read through a revoked owner or a replaced
 history. Unconfirmed owner admission returns a typed `not_ready` reason.
 
-Ability roles and skills are ordinary `DocClass::Skill` markdown notes stored
-under `.abilities/` in a Space, project, or the singleton Instance Space, plus
-embedded system abilities. Note-backed abilities flow through the same canonical
-note read, lifecycle, authorization, project-confinement and provider-egress
-fences as other documents, while embedded system abilities pass through
-`ClassEgressFence::system_ability`. A project-confined in-app provider sees only
-its consented project (plus `Instance` and `System` abilities when `Skill` is
-consented) and never reads Space-root `.abilities/` outside Space-wide consent;
-a project-scoped Keeper running under a Space-wide provider retains read-only
-access to its exact approved Space role and all approved Space-level skills
-bound to exact revisions while staying confined to its project for all other
-notes. Every accessible Space in `EngineAuthContext` is represented by a
-single flat `SpaceGrant` (Space-wide or pinned to one project root on the
-primary Space; `for_in_app_provider` and multi-Space provider reconciliation
-admit secondary Shared Spaces only under Space-wide provider consent and drop
-project-pinned secondary Shared Space grants, while local single-Space
-`restrict_to_project` on a consented secondary Space remains permitted by
-dropping the primary Space, and the singleton `Instance` Space stays unpinned
-as read-only `DocClass::Skill` whenever the primary Space admits `Skill`).
+Roles and skills use `DocClass::Skill` Markdown notes. A non-root project
+uses `.abilities/` directly inside its folder, at any valid depth. The Space
+and root project use distinct directories as described above. The singleton
+Instance Space uses its own `.abilities/`. Resolution checks the selected
+project, the permitted Space, Instance and System in order. Parent projects
+do not contribute fallback roles or skills. Note-backed abilities follow the
+same read, lifecycle and provider checks as other documents. Embedded system
+abilities pass through `ClassEgressFence::system_ability`.
+
+A project-confined in-app provider sees its consented project plus permitted
+Instance and System abilities when `Skill` is consented. Under Space-wide
+consent a project-scoped Keeper can also read its explicitly approved Space
+role and skills at their pinned revisions. This exception grants no access to
+other Space-level data.
+
+`for_in_app_provider` and multi-Space provider reconciliation require
+Space-wide consent for secondary Shared Spaces and drop project-pinned
+secondary grants. Applying `restrict_to_project` locally to a consented
+secondary Space drops the primary Space. Access to the singleton Instance
+Space stays read-only and unpinned while the primary Space admits `Skill`.
 
 `ContentPart` binds an extracted chunk to the original shared canonical document,
 source digest, body ranges and source heading context. It verifies that the exact
@@ -212,10 +268,13 @@ the chosen cut. Several receipts for one note must not double-count its groups.
 Each overlaid note uses the exact carrier and rank state selected by its trusted
 receipt at the command boundary. Later rank-only edits stay outside that read
 unless their receipt is selected or already part of the base cut.
-Bulk rollback, structural folder moves and unknown or unrepresentable effects
+Bulk rollback, project marks, structural folder moves and unrepresentable effects
 use wait-only catch-up for the entire causal read. One receipt changing 100 notes
 cannot use a `LIMIT + 8` candidate window. The result is a caught-up snapshot or
 an explicit deadline/stale error, never a partial result labelled causal success.
+Consumers of folder events check both moves and `Change.project_boundary_changed`.
+The flag signals a possible reassignment on mark or rollback, including events
+without a payload. Descendant note revisions remain unchanged.
 
 Pagination binds an `EffectiveReadId` to the immutable base cut and exact overlay
 row/rank versions. `OpenRead` accepts the causal basis; `ContinueRead` uses that
@@ -298,7 +357,12 @@ following fields, in addition to its command-specific input.
 | --- | --- |
 | Edit, trash, restore, purge, mint-and-purge, move or rename an existing note, append memory, link, accept an external observation, move a board card, update the Space schema note | `revision`, `lease`, `lineage` on the target or source note |
 | Move or rename a folder, rename a project, fork or append to a chat, consume pending input, redact a chat entry | `revision` on the folder or thread |
+| Mark a folder as a project or change its archive state | Required `revision` on the existing folder |
 | Create a note (including atomic folder creation) or chat, roll back an agent run, create or cancel a content job | Empty envelope |
+
+Ability authoring also binds the observed `ability_scope` to the command.
+The writer checks that scope on both execution and replay. A versioned mute
+uses `AbilityVersion` to bind scope and revision together.
 
 Batch note and link items follow the corresponding single-operation rule.
 An unsupported field produces `InvalidState` after checking command identity
@@ -459,13 +523,13 @@ ports.
 | Consumer tools | Typed operations |
 | --- | --- |
 | `start_session` | Start/resume flat session, bootstrap context, visible abilities and optional `abilitiesNextCursor` |
-| `list_abilities` | Discover `.abilities/*.md` and system abilities (filtered by `ability_mutes`) with server-side opaque pagination cursors |
+| `list_abilities` | Discover visible note-backed and system abilities (filtered by `ability_mutes`) with server-side opaque pagination cursors |
 | `use_role`, `use_skill` | Resolve exact ability; only role selection updates the session |
 | `whoami`, `get_my_projects` | Principal read, accessible project listing |
 | `list_notes` | Folder and note listing with server-side opaque pagination cursors |
 | `search`, `recall` | Search/recall and structural snapshots |
 | `get_note`, `get_ability` | Note snapshot/view query, ability Markdown note/system read |
-| `create_ability`, `edit_ability`, `delete_ability` | Create, edit, mute or delete `.abilities/*.md` (`DocClass::Skill`) ability notes |
+| `create_ability`, `edit_ability`, `delete_ability` | Create, edit, mute or delete `DocClass::Skill` notes in the exact ability scope |
 | `create_note`, `create_notes`, `edit_note` | Atomic create (with intermediate folders), ordered batch outcomes, edit |
 | `remember_about_user`, `remember_about_project` | Resolve fixed memory target, append memory |
 | `link`, `link_many` | Typed link and bounded batch |

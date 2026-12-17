@@ -68,6 +68,9 @@ pub(super) fn page_bytes(
             + n.title_fold.capacity()
             + n.slug.capacity()
             + n.slug_fold.capacity()
+            + n.memory_slot
+                .as_ref()
+                .map_or(0, |slot| slot.category.capacity())
             + row.ranks.capacity() * size_of::<ProjectedViewRank>();
         for rank in &row.ranks {
             bytes += 320

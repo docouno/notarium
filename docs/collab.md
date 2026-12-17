@@ -26,6 +26,15 @@ owner. Initial admission reads the room and its history in one snapshot
 within the caller's budget. After handoff, the peer has its own handshake
 timeout. Autonomous agent and keeper edits enter through canonical commands.
 
+Room admission and durable updates use the note's current nearest project.
+Moving a folder or marking it as a project can change that assignment while
+the note revision stays the same. A peer who loses access receives a policy
+close (1008). The writer rechecks queued updates before admission. Recovery
+can settle the already acknowledged log prefix under its original lease and
+lineage when the former editor no longer has access. An editor admitted in
+the new project sees those edits on joining. Archiving a project alone
+does not change access.
+
 Send binary payloads with `CollabPeerSession::send` and read authorized events
 with `recv`, or call `CollabPeerSession::split` to obtain independent
 `(CollabPeerSender, CollabPeerReceiver)` halves for full-duplex adapters without

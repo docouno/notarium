@@ -90,8 +90,7 @@ pub struct ImportProgress {
 /// Use the same reserved paths when building a plan and when applying it.
 pub fn import_folder_key(slug: &str, root_child: bool) -> Result<String, PortError> {
     let key = normalize_slug_key(slug)?;
-    if key == notarium_syntax::ability::ABILITIES_FOLDER_SLUG || (root_child && key == ".notarium")
-    {
+    if notarium_syntax::ability::is_reserved_path_component(&key, root_child) {
         return Err(invalid(ValidationReason::UnsupportedArchiveEntry));
     }
     Ok(key)
@@ -339,6 +338,7 @@ impl ImportFolderCommit {
             &space.space,
             self.parent.folder(),
             DocClass::UserDoc,
+            None,
             None,
             true,
         )
@@ -730,7 +730,10 @@ impl CanonicalStore {
         let mut prepared = Vec::with_capacity(items.len());
         for item in items {
             let fold = match item.class {
-                Some(_) => normalize_slug_key(&item.slug).map_err(PortError::from),
+                Some(DocClass::UserDoc | DocClass::EncryptedNote) => {
+                    normalize_slug_key(&item.slug).map_err(PortError::from)
+                }
+                Some(_) => Err(invalid(ValidationReason::UnsupportedArchiveEntry)),
                 None => import_folder_key(&item.slug, item.parent.ancestors.is_empty()),
             };
             match fold {
@@ -780,6 +783,7 @@ impl CanonicalStore {
                                 &live.space,
                                 parent.folder(),
                                 effective_class,
+                                None,
                                 None,
                                 true,
                             )
@@ -969,6 +973,7 @@ impl CanonicalStore {
                 None,
                 ctx.auth().clone(),
                 note,
+                None,
                 slug_fold.clone(),
                 info,
                 ticket,

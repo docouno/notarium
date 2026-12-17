@@ -862,7 +862,7 @@ fn can_view_lifecycle_entry(ctx: &SpaceContext, permit: &LiveReadPermit) -> Resu
         let facts = permit
             .folder_facts_any_space_lifecycle(root, true)
             .ok_or(DomainError::ResourceNotFound)?;
-        if !facts.ancestor_folders.contains(root) {
+        if facts.project.as_ref() != Some(root) {
             return Err(DomainError::ResourceNotFound.into());
         }
     }
@@ -897,7 +897,7 @@ fn can_confirm_change_at_current_head(
         EntityId::Note(note) => can_view_note(ctx, permit, note),
         EntityId::Folder(folder) => Ok(permit.folder_facts(folder).is_some_and(|facts| {
             ctx.auth()
-                .can_view_folder(permit.space(), folder, &facts.ancestor_folders)
+                .can_view_folder(permit.space(), facts.project.as_ref())
                 .is_ok()
         })),
         EntityId::Thread(_) | EntityId::Job(_) => Ok(false),
