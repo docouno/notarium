@@ -810,7 +810,7 @@ async fn reserved_directories(store: &CanonicalStore, ctx: &SpaceContext) {
     let no_cap = owner_ctx(scope, owner.clone(), false, true);
     assert_eq!(
         store
-            .mark_project(no_cap, pending.clone())
+            .mark_project(no_cap.clone(), pending.clone())
             .await
             .unwrap_err(),
         PortError::Domain(DomainError::AbilityWriteForbidden)
@@ -834,6 +834,13 @@ async fn reserved_directories(store: &CanonicalStore, ctx: &SpaceContext) {
         )
         .await
         .unwrap();
+    assert_eq!(
+        store
+            .mark_project(no_cap, pending.clone())
+            .await
+            .unwrap_err(),
+        PortError::Domain(DomainError::AbilityWriteForbidden)
+    );
     assert_validation_err(
         &store.mark_project(ctx.clone(), pending).await,
         ValidationReason::InvalidState,
@@ -878,7 +885,7 @@ async fn hidden_profile(store: &CanonicalStore, ctx: &SpaceContext, root: &Folde
         .rename_folder(pinned(ctx, root), replay.clone())
         .await
         .unwrap();
-    store
+    let profile = store
         .create_note(
             ctx.clone(),
             next_mutation(
@@ -947,7 +954,43 @@ async fn hidden_profile(store: &CanonicalStore, ctx: &SpaceContext, root: &Folde
         get(store, ctx, &parent.folder_id).await.revision,
         committed.value.revision
     );
+    let deletion = |revision, disposition| {
+        next_mutation_rev(
+            scope,
+            owner,
+            revision,
+            DeleteNote {
+                note: sample_note_id(40),
+                disposition,
+            },
+        )
+    };
+    let trashed = store
+        .delete_note(
+            ctx.clone(),
+            deletion(profile.value.revision, DeleteDisposition::Trash),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .move_folder(pinned(ctx, root), moving.clone())
+            .await
+            .unwrap_err(),
+        PortError::Domain(DomainError::ResourceNotFound)
+    );
     store.move_folder(ctx.clone(), moving).await.unwrap();
+    store
+        .delete_note(
+            ctx.clone(),
+            deletion(trashed.value.revision, DeleteDisposition::Purge),
+        )
+        .await
+        .unwrap();
+    store
+        .rename_folder(pinned(ctx, root), rename("after-purge"))
+        .await
+        .unwrap();
 }
 
 async fn races(store: &CanonicalStore, ctx: &SpaceContext) {

@@ -47,7 +47,7 @@ use crate::{
         FolderHeadRow, active_folder_sibling_exists, active_project_slug_exists,
         insert_revision_row, is_note_purge_fenced_tx, load_folder_head_row, load_space_record,
     },
-    sql_exec::{BackendConn, on_backend, on_backend_sql},
+    sql_exec::{BackendConn, on_backend},
     writer::{
         BatchEventDraft, ItemCommitArtifacts, PreparedWriteIntent,
         replay::{ReplayPolicy, ReplayResource},
@@ -1403,101 +1403,87 @@ pub(crate) async fn authorize_folder_subtree_tx(
     // Other Space-only rows are at the root or in its protected .abilities
     // branch, where the folder authorization above already blocks the pin.
     let pinned = grant.project_root.is_some();
-    let all_classes = grant.write_classes == DocClass::all() && auth.has_cap(Cap::AbilityWrite);
-    if all_classes {
-        if pinned && subtree_has_profile_tx(tx, space_id, root_folder).await? {
-            return Err(DomainError::ResourceNotFound.into());
-        }
-    } else {
-        let classes = subtree_classes_tx(tx, space_id, root_folder).await?;
-        if pinned && classes.contains(&DocClass::Profile) {
-            return Err(DomainError::ResourceNotFound.into());
-        }
-        if classes
-            .iter()
-            .any(|class| !grant.write_classes.contains(class))
-        {
-            return Err(DomainError::SpaceReadOnly.into());
-        }
-        if classes.contains(&DocClass::Skill) {
-            auth.authorize_ability_mutation()?;
-        }
+    let all_classes_writable = grant.write_classes == DocClass::all();
+    if all_classes_writable && auth.has_cap(Cap::AbilityWrite) && !pinned {
+        return Ok(contains_project != 0);
+    }
+    let classes = subtree_classes_tx(tx, space_id, root_folder, all_classes_writable).await?;
+    if pinned && classes.contains(&DocClass::Profile) {
+        return Err(DomainError::ResourceNotFound.into());
+    }
+    if classes
+        .iter()
+        .any(|class| !grant.write_classes.contains(class))
+    {
+        return Err(DomainError::SpaceReadOnly.into());
+    }
+    if classes.contains(&DocClass::Skill) {
+        auth.authorize_ability_mutation()?;
     }
     Ok(contains_project != 0)
-}
-
-/// The partial index excludes all other classes. A pin with full class
-/// permissions never needs a visit to every descendant note.
-async fn subtree_has_profile_tx(
-    tx: &mut BackendConn<'_>,
-    space_id: &SpaceId,
-    root_folder: &FolderId,
-) -> Result<bool, PortError> {
-    #[cfg(feature = "test-support")]
-    let _timer = measurements::Guard::Classes.start();
-    let sql = "WITH RECURSIVE subtree(folder_id) AS (
-        SELECT folder_id FROM folder_heads WHERE space_id=$1 AND folder_id=$2
-        UNION ALL
-        SELECT child.folder_id FROM subtree AS parent CROSS JOIN folder_heads AS child
-        WHERE child.space_id=$1 AND child.parent_folder_id=parent.folder_id
-          AND child.lifecycle_state IN ('active', 'trashed')
-    )
-    SELECT EXISTS (
-        SELECT 1 FROM subtree s CROSS JOIN note_heads n
-        WHERE n.space_id=$1 AND n.parent_folder_id=s.folder_id
-          AND n.doc_class='profile' AND n.lifecycle_state <> 'purged'
-    )";
-    on_backend!(tx, |conn| sqlx::query_scalar(sql)
-        .bind(space_id.as_str())
-        .bind(root_folder.as_str())
-        .fetch_one(&mut **conn)
-        .await)
-    .map_err(|err| crate::runtime::pg_read_error("folder_subtree_profile", err))
 }
 
 async fn subtree_classes_tx(
     tx: &mut BackendConn<'_>,
     space_id: &SpaceId,
     root_folder: &FolderId,
+    all_classes_writable: bool,
 ) -> Result<Vec<DocClass>, PortError> {
     #[cfg(feature = "test-support")]
     let _timer = measurements::Guard::Classes.start();
-    // Bound the result to distinct classes. Probe the indexed children of
-    // each folder without reading unrelated notes across the Space.
-    let rows: Vec<String> = on_backend_sql!(
-        tx,
-        sqlite: "WITH RECURSIVE subtree(folder_id) AS (
-            SELECT ?2
-            UNION ALL
-            SELECT child.folder_id FROM subtree AS parent CROSS JOIN folder_heads AS child
-            WHERE child.space_id = ?1 AND child.parent_folder_id = parent.folder_id
-              AND child.lifecycle_state IN ('active','trashed')
-        )
-        SELECT DISTINCT n.doc_class
-        FROM subtree AS s CROSS JOIN note_heads AS n INDEXED BY idx_note_heads_parent_lifecycle
-        WHERE n.space_id = ?1 AND n.parent_folder_id = s.folder_id
-          AND n.lifecycle_state IN ('active','trashed')",
-        postgres: "WITH RECURSIVE subtree(folder_id) AS (
-            SELECT $2::text
-            UNION ALL
-            SELECT child.folder_id FROM subtree AS parent CROSS JOIN LATERAL (
-                SELECT folder_id FROM folder_heads
-                WHERE space_id = $1 AND parent_folder_id = parent.folder_id
+    // With all classes writable, only a Space profile or a Skill requiring
+    // AbilityWrite can block the operation. Probe their partial index even
+    // for trashed notes. Narrower grants need every distinct class present.
+    let sql = match tx {
+        _ if all_classes_writable => {
+            "WITH RECURSIVE subtree(folder_id) AS (
+                SELECT folder_id FROM folder_heads WHERE space_id=$1 AND folder_id=$2
+                UNION ALL
+                SELECT child.folder_id FROM subtree AS parent CROSS JOIN folder_heads AS child
+                WHERE child.space_id=$1 AND child.parent_folder_id=parent.folder_id
+                  AND child.lifecycle_state IN ('active','trashed')
+            )
+            SELECT DISTINCT n.doc_class
+            FROM subtree AS s CROSS JOIN note_heads AS n
+            WHERE n.space_id=$1 AND n.parent_folder_id=s.folder_id
+              AND n.lifecycle_state <> 'purged' AND n.doc_class IN ('profile','skill')"
+        }
+        BackendConn::Sqlite(_) => {
+            "WITH RECURSIVE subtree(folder_id) AS (
+                SELECT ?2
+                UNION ALL
+                SELECT child.folder_id FROM subtree AS parent CROSS JOIN folder_heads AS child
+                WHERE child.space_id = ?1 AND child.parent_folder_id = parent.folder_id
+                  AND child.lifecycle_state IN ('active','trashed')
+            )
+            SELECT DISTINCT n.doc_class
+            FROM subtree AS s CROSS JOIN note_heads AS n INDEXED BY idx_note_heads_parent_lifecycle
+            WHERE n.space_id = ?1 AND n.parent_folder_id = s.folder_id
+              AND n.lifecycle_state IN ('active','trashed')"
+        }
+        BackendConn::Postgres(_) => {
+            "WITH RECURSIVE subtree(folder_id) AS (
+                SELECT $2::text
+                UNION ALL
+                SELECT child.folder_id FROM subtree AS parent CROSS JOIN LATERAL (
+                    SELECT folder_id FROM folder_heads
+                    WHERE space_id = $1 AND parent_folder_id = parent.folder_id
+                      AND lifecycle_state IN ('active','trashed') OFFSET 0
+                ) AS child
+            )
+            SELECT DISTINCT n.doc_class
+            FROM subtree AS s CROSS JOIN LATERAL (
+                SELECT doc_class FROM note_heads
+                WHERE space_id = $1 AND parent_folder_id = s.folder_id
                   AND lifecycle_state IN ('active','trashed') OFFSET 0
-            ) AS child
-        )
-        SELECT DISTINCT n.doc_class
-        FROM subtree AS s CROSS JOIN LATERAL (
-            SELECT doc_class FROM note_heads
-            WHERE space_id = $1 AND parent_folder_id = s.folder_id
-              AND lifecycle_state IN ('active','trashed') OFFSET 0
-        ) AS n",
-        |conn, sql| sqlx::query_scalar(sql)
-            .bind(space_id.as_str())
-            .bind(root_folder.as_str())
-            .fetch_all(&mut **conn)
-            .await
-    )
+            ) AS n"
+        }
+    };
+    let rows: Vec<String> = on_backend!(tx, |conn| sqlx::query_scalar(sql)
+        .bind(space_id.as_str())
+        .bind(root_folder.as_str())
+        .fetch_all(&mut **conn)
+        .await)
     .map_err(|err| crate::runtime::pg_read_error("folder_subtree_classes", err))?;
     rows.iter()
         .map(|value| crate::codec::doc_class_from_db(value))

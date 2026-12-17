@@ -614,12 +614,14 @@ recoverable.
 - **Hierarchy, boards and semantic rollback:** `MoveFolder` updates only the
   moved folder row (`0` descendant row writes) under cycle checks and per-Space
   serialization. Authorization inspects the subtree for folder locks and
-  project boundaries. Writers with every document class and `AbilityWrite`
-  can skip the class scan. For such writers a project pin still requires a
-  lookup in `idx_note_heads_profile`, since profiles belong to the Space
-  wherever they are stored. Same-depth and upward moves check the two
-  ancestor paths. Moving deeper also probes indexed
-  children until the first path that would exceed 256 levels. `move_board_card`
+  project boundaries. Space-wide writers with every document class and
+  `AbilityWrite` skip the note check. With all classes writable, a project pin
+  or a missing `AbilityWrite` capability requires a probe of
+  `idx_note_heads_guard_classes`. It covers active and trashed profiles and
+  skills. Profiles always belong to the Space. Restricted class grants
+  check all distinct classes in the subtree. Same-depth and upward moves
+  check the two ancestor paths. Moving deeper also probes indexed children
+  until the first path that would exceed 256 levels. `move_board_card`
   is restricted to non-agent callers (humans and bearer tokens) and maintains
   `<= 16`-byte `sort_rank_lexo`
   keys via windowed Packed Memory Array (PMA) rebalancing that updates physical
