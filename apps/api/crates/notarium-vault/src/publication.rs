@@ -12,13 +12,13 @@ use crate::{
     paths::digest,
 };
 
-enum SlotRead {
+pub(crate) enum SlotRead {
     Absent,
     File(ObservedFile),
     Unreadable,
 }
 
-fn read_slot(vault: &VaultDir, slot: &Path) -> io::Result<SlotRead> {
+pub(crate) fn read_slot(vault: &VaultDir, slot: &Path) -> io::Result<SlotRead> {
     if vault.entry_kind(slot)?.is_none() {
         return Ok(SlotRead::Absent);
     }
@@ -194,33 +194,47 @@ pub(crate) fn recover_published(
     already_published(vault, &intent.target, staged, expected.as_ref(), &slot)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum StageStatus {
+    Unapplied,
+    Active(Option<PathBuf>),
+}
+
 /// A newer canonical head alone carries no evidence about the namespace.
 /// A note still in its exact stage has neither claimed nor replaced the target.
-pub(crate) fn is_unapplied(vault: &VaultDir, intent: &Intent) -> io::Result<bool> {
+pub(crate) fn stage_status(vault: &VaultDir, intent: &Intent) -> io::Result<StageStatus> {
     let Action::Publish(action) = &intent.action else {
         return Err(invalid());
     };
     let stage = slot(intent)?;
-    if vault.recovered_capture(&stage)?.is_some() {
-        return Ok(false);
+    if let Some(parked) = vault.recovered_capture(&stage)? {
+        return Ok(StageStatus::Active(Some(parked)));
     }
     // Publication requires a durable stage stamp before any rename. An
     // unstamped intent has never touched the target, even if a partial
     // stage file remains on disk.
     if action.staged.is_none() {
-        return Ok(true);
+        return Ok(StageStatus::Unapplied);
     }
     if let Some(expected) = &action.staged {
         match read_slot(vault, &stage)? {
-            SlotRead::File(actual) => return Ok(same_file_content(expected, &actual.stamp)),
-            SlotRead::Unreadable => return Ok(false),
+            SlotRead::File(actual) => {
+                return Ok(if same_file_content(expected, &actual.stamp) {
+                    StageStatus::Unapplied
+                } else {
+                    StageStatus::Active(Some(stage))
+                });
+            }
+            SlotRead::Unreadable => return Ok(StageStatus::Active(Some(stage))),
             SlotRead::Absent => {}
         }
     }
     match (&action.expected, read_slot(vault, &intent.target)?) {
-        (None, SlotRead::Absent) => Ok(true),
-        (Some(expected), SlotRead::File(actual)) => Ok(same_file_content(expected, &actual.stamp)),
-        _ => Ok(false),
+        (None, SlotRead::Absent) => Ok(StageStatus::Unapplied),
+        (Some(expected), SlotRead::File(actual)) if same_file_content(expected, &actual.stamp) => {
+            Ok(StageStatus::Unapplied)
+        }
+        _ => Ok(StageStatus::Active(None)),
     }
 }
 
@@ -296,6 +310,9 @@ fn capture_if_changed(
     slot: &Path,
     stage: &FileStamp,
 ) -> io::Result<Option<PathBuf>> {
+    if let Some(parked) = vault.recovered_capture(slot)? {
+        return Ok(Some(parked));
+    }
     match read_slot(vault, slot)? {
         SlotRead::File(file) if !same_file_content(&file.stamp, stage) => Ok(Some(slot.to_owned())),
         SlotRead::Unreadable => Ok(Some(slot.to_owned())),
@@ -470,7 +487,7 @@ mod tests {
                 _ => unreachable!(),
             }
 
-            // capture_if_changed, recover_installation, is_unapplied, and place must preserve
+            // capture_if_changed, recover_installation, stage_status, and place must preserve
             // op_slot instead of returning Err(path_error), including for mode000 slots.
             let captured = capture_if_changed(vault, &op_slot, &staged_stamp).unwrap();
             assert_eq!(captured, Some(op_slot.clone()), "case={case}");
@@ -481,7 +498,11 @@ mod tests {
                 matches!(recovered, Placement::Conflict(Some(ref p)) if p == &op_slot),
                 "case={case}"
             );
-            assert!(!is_unapplied(vault, &intent).unwrap(), "case={case}");
+            assert_eq!(
+                stage_status(vault, &intent).unwrap(),
+                StageStatus::Active(Some(op_slot.clone())),
+                "case={case}"
+            );
             let placed = place(vault, &mut journal, &mut intent, new_bytes).unwrap();
             assert!(
                 matches!(placed, Placement::Conflict(Some(ref p)) if p == &op_slot),

@@ -45,6 +45,13 @@ pub(crate) fn open_existing_private_state_dir(parent: &Dir, name: &OsStr) -> io:
 }
 pub use roots::{ValidatedRoots, platform_data_root};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StampMatch {
+    Matched,
+    Mismatched,
+    Unreadable,
+}
+
 #[derive(Debug, thiserror::Error)]
 #[error("Git is updating the vault")]
 pub(crate) struct GitBusy;
@@ -504,13 +511,13 @@ impl VaultDir {
         Ok(entries)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn list(&self, path: &Path) -> io::Result<Vec<VaultEntry>> {
         let dir = self.open_dir(path)?;
         self.list_dir(&dir)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn list_with_metadata(
         &self,
         path: &Path,
@@ -665,14 +672,34 @@ impl VaultDir {
         Ok(())
     }
 
-    pub(crate) fn matches_stamp(&self, path: &Path, stamp: Option<&FileStamp>) -> io::Result<bool> {
+    pub(crate) fn check_stamp(
+        &self,
+        path: &Path,
+        stamp: Option<&FileStamp>,
+    ) -> io::Result<StampMatch> {
         let Some(stamp) = stamp else {
-            return Ok(self.entry_kind(path)?.is_none());
+            return Ok(if self.entry_kind(path)?.is_none() {
+                StampMatch::Matched
+            } else {
+                StampMatch::Mismatched
+            });
         };
         let Some((parent, name)) = present(self.parent(path))? else {
-            return Ok(false);
+            return Ok(StampMatch::Mismatched);
         };
-        matches_stamp(&parent, name, stamp)
+        if present(parent.symlink_metadata(name))?.is_none() {
+            return Ok(StampMatch::Mismatched);
+        }
+        match read_matching_stamp(&parent, name, stamp) {
+            Ok(Some(_)) => Ok(StampMatch::Matched),
+            Ok(None) => Ok(StampMatch::Mismatched),
+            Err(error) if path_error(&error) => Ok(StampMatch::Unreadable),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(crate) fn matches_stamp(&self, path: &Path, stamp: Option<&FileStamp>) -> io::Result<bool> {
+        Ok(self.check_stamp(path, stamp)? == StampMatch::Matched)
     }
 
     pub(crate) fn matches_retiring_alias(

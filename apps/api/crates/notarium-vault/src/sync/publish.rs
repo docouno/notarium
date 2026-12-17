@@ -23,11 +23,11 @@ use crate::{
     publication::{self, Placement, Removal},
 };
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 enum Abandon {
     Done,
     ConflictRecorded,
-    Active,
+    Active(Option<PathBuf>),
 }
 
 impl Worker<'_> {
@@ -98,8 +98,12 @@ impl Worker<'_> {
             match self.abandon_preparation(&mut intent)? {
                 Abandon::Done => {}
                 Abandon::ConflictRecorded => return Ok(false),
-                Abandon::Active => {
-                    self.conflict(&intent.target, ConflictReason::UnresolvedPublication, None)?;
+                Abandon::Active(preserved) => {
+                    self.conflict(
+                        &intent.target,
+                        ConflictReason::UnresolvedPublication,
+                        preserved,
+                    )?;
                     return Ok(false);
                 }
             }
@@ -108,19 +112,57 @@ impl Worker<'_> {
     }
 
     pub(super) async fn materialize(&mut self, id: &NoteId) -> Result<(), VaultError> {
-        self.deferred.remove(id);
-        // Even a name that never reached disk can have blocked the
-        // creation of a sibling folder in canonical state.
-        if let Some(issue) = self.unpublished_names.remove(id)
-            && let Ok(path) = vault_path(Path::new(&issue.path))
-            && let Some(waiting) = self.waiting_for_path.get_mut(&path.key)
-        {
-            self.retry_paths.extend(waiting.arrivals.drain());
-            waiting.publication.remove(id);
-            if waiting.publication.is_empty() {
-                self.waiting_for_path.remove(&path.key);
+        let prior_unpublished = self.unpublished_names.remove(id);
+        let prior_key = prior_unpublished
+            .as_ref()
+            .and_then(|issue| vault_path(Path::new(&issue.path)).ok())
+            .map(|path| path.key);
+        let was_waiting_pub = prior_key.as_ref().is_some_and(|key| {
+            self.waiting_for_path
+                .get_mut(key)
+                .is_some_and(|waiting| waiting.publication.remove(id))
+        });
+        let result = self.materialize_inner(id).await;
+        match (&result, prior_unpublished, prior_key) {
+            (Ok(()), Some(_), Some(old_key)) => {
+                // Only wake arrivals that were blocked on the former name once
+                // this note actually leaves `old_key` (publishes, moves, or deletes).
+                let still_at_old_key = self
+                    .waiting_for_path
+                    .get(&old_key)
+                    .is_some_and(|waiting| waiting.publication.contains(id))
+                    || self
+                        .unpublished_names
+                        .get(id)
+                        .and_then(|current| vault_path(Path::new(&current.path)).ok())
+                        .is_some_and(|current| current.key == old_key);
+                if !still_at_old_key && let Some(waiting) = self.waiting_for_path.get_mut(&old_key)
+                {
+                    self.retry_paths.extend(waiting.arrivals.drain());
+                    if waiting.publication.is_empty() && waiting.arrivals.is_empty() {
+                        self.waiting_for_path.remove(&old_key);
+                    }
+                }
             }
+            (Err(_), prior_unpublished, prior_key) => {
+                if let Some(issue) = prior_unpublished {
+                    self.unpublished_names.entry(id.clone()).or_insert(issue);
+                }
+                if was_waiting_pub && let Some(old_key) = prior_key {
+                    self.waiting_for_path
+                        .entry(old_key)
+                        .or_default()
+                        .publication
+                        .insert(id.clone());
+                }
+            }
+            _ => {}
         }
+        result
+    }
+
+    async fn materialize_inner(&mut self, id: &NoteId) -> Result<(), VaultError> {
+        self.deferred.remove(id);
         if self.handoffs.conversion_sources.contains_key(id) {
             return Ok(());
         }
@@ -522,8 +564,12 @@ impl Worker<'_> {
             .cloned()
             .collect::<Vec<_>>();
         for mut intent in former {
-            if self.abandon_intent(&mut intent).await? == Abandon::Active {
-                self.conflict(&intent.target, ConflictReason::UnresolvedPublication, None)?;
+            if let Abandon::Active(preserved) = self.abandon_intent(&mut intent).await? {
+                self.conflict(
+                    &intent.target,
+                    ConflictReason::UnresolvedPublication,
+                    preserved,
+                )?;
             }
         }
         Ok(())
@@ -537,28 +583,21 @@ impl Worker<'_> {
 
     pub(super) fn blocks_publication(&self, target: &Path, note: &NoteId) -> bool {
         self.foreign_move_targets(target, note)
-            || self.journal.conflicts_for_key(target).any(|issue| {
-                matches!(
-                    issue.reason,
-                    ConflictReason::ClaimedPurgedIdentity
-                        | ConflictReason::ChangedWhilePublishing
-                        | ConflictReason::UnresolvedPublication
-                )
-            })
+            || self
+                .journal
+                .conflicts_for_key(target)
+                .any(|issue| super::disk::is_blocking_conflict(issue.reason))
             || self
                 .journal
                 .intents_for_key(target)
-                .any(|intent| match &intent.action {
-                    Action::Publish(action) => action.desired.note != *note,
-                    Action::Withdraw { .. } => true,
+                .chain(self.journal.retiring_intents_for_key(target))
+                .any(|intent| {
+                    intent.target != target
+                        || !matches!(
+                            &intent.action,
+                            Action::Publish(action) if action.desired.note == *note
+                        )
                 })
-            || self.journal.retiring_intents_for_key(target).any(|intent| {
-                intent.target != target
-                    || !matches!(
-                        &intent.action,
-                        Action::Publish(action) if action.desired.note == *note
-                    )
-            })
     }
 
     // A room may be opening locally while its SQL lease is still absent.
@@ -767,7 +806,7 @@ impl Worker<'_> {
                 Ok(true) => match self.abandon_preparation(intent)? {
                     Abandon::Done => previous = None,
                     Abandon::ConflictRecorded => return Ok(None),
-                    Abandon::Active => {}
+                    Abandon::Active(_) => {}
                 },
                 Ok(false) => {}
                 Err(error) if path_error(&error) => {
@@ -795,8 +834,8 @@ impl Worker<'_> {
             match self.abandon_preparation(intent)? {
                 Abandon::Done => previous = None,
                 Abandon::ConflictRecorded => return Ok(None),
-                Abandon::Active => {
-                    self.conflict(&target, ConflictReason::UnresolvedPublication, None)?;
+                Abandon::Active(preserved) => {
+                    self.conflict(&target, ConflictReason::UnresolvedPublication, preserved)?;
                     return Ok(None);
                 }
             }
@@ -891,7 +930,7 @@ impl Worker<'_> {
 
     async fn abandon_intent(&mut self, intent: &mut Intent) -> Result<Abandon, VaultError> {
         if !matches!(&intent.action, Action::Publish(_)) {
-            return Ok(Abandon::Active);
+            return Ok(Abandon::Active(None));
         }
         if !self.recover_stage_if_missing(intent)? {
             return Ok(Abandon::ConflictRecorded);
@@ -917,7 +956,7 @@ impl Worker<'_> {
         owner_override: Option<CaptureOwner>,
     ) -> Result<Abandon, VaultError> {
         if !matches!(&intent.action, Action::Publish(_)) {
-            return Ok(Abandon::Active);
+            return Ok(Abandon::Active(None));
         }
         if !self.recover_stage_if_missing(intent)? {
             return Ok(Abandon::ConflictRecorded);
@@ -934,9 +973,11 @@ impl Worker<'_> {
             unreachable!("checked above");
         };
         if !action.abandoned {
-            match publication::is_unapplied(self.vault, intent) {
-                Ok(true) => {}
-                Ok(false) => return Ok(Abandon::Active),
+            match publication::stage_status(self.vault, intent) {
+                Ok(publication::StageStatus::Unapplied) => {}
+                Ok(publication::StageStatus::Active(preserved)) => {
+                    return Ok(Abandon::Active(preserved));
+                }
                 Err(error) if path_error(&error) => {
                     self.conflict(&intent.target, ConflictReason::UnsafePath, None)?;
                     return Ok(Abandon::ConflictRecorded);
@@ -1841,10 +1882,14 @@ impl Worker<'_> {
                         .await?;
                 }
                 Ok(None) => {
-                    if self.abandon_preparation_as(&mut intent, Some(transfer_owner.clone()))?
-                        == Abandon::Active
+                    if let Abandon::Active(preserved) =
+                        self.abandon_preparation_as(&mut intent, Some(transfer_owner.clone()))?
                     {
-                        self.conflict(&intent.target, ConflictReason::UnresolvedPublication, None)?;
+                        self.conflict(
+                            &intent.target,
+                            ConflictReason::UnresolvedPublication,
+                            preserved,
+                        )?;
                     }
                 }
                 Ok(Some(Placement::Conflict(path))) => {
@@ -1965,8 +2010,12 @@ impl Worker<'_> {
                     match self.abandon_preparation_as(&mut intent, Some(transfer_owner.clone()))? {
                         Abandon::Done => {}
                         Abandon::ConflictRecorded => return Ok(ConversionPublication::Pending),
-                        Abandon::Active => {
-                            self.conflict(target, ConflictReason::ChangedWhilePublishing, None)?;
+                        Abandon::Active(preserved) => {
+                            self.conflict(
+                                target,
+                                ConflictReason::ChangedWhilePublishing,
+                                preserved,
+                            )?;
                             return Ok(ConversionPublication::Pending);
                         }
                     }
@@ -2091,8 +2140,8 @@ impl Worker<'_> {
             match self.abandon_preparation_as(&mut prior, Some(transfer_owner.clone()))? {
                 Abandon::Done => {}
                 Abandon::ConflictRecorded => return Ok(ConversionPublication::Pending),
-                Abandon::Active => {
-                    self.conflict(target, ConflictReason::UnresolvedPublication, None)?;
+                Abandon::Active(preserved) => {
+                    self.conflict(target, ConflictReason::UnresolvedPublication, preserved)?;
                     return Ok(ConversionPublication::Pending);
                 }
             }
@@ -2334,17 +2383,21 @@ impl Worker<'_> {
                     if action.purpose == PublishPurpose::Note && action.expected.is_some() {
                         let (note, revision) =
                             (action.desired.note.clone(), action.desired.revision.clone());
-                        if self.abandon_intent(&mut intent).await? != Abandon::Active {
+                        let Abandon::Active(preserved) = self.abandon_intent(&mut intent).await?
+                        else {
                             continue;
-                        }
+                        };
                         let still_live_target = self
                             .store
                             .vault_note_head(&self.config.context, &note)
                             .await?
                             .is_some_and(|head| head.revision == revision)
-                            && match self.vault.entry_kind(&intent.target) {
-                                Ok(Some(_)) => true,
-                                Ok(None) => false,
+                            && match publication::read_slot(self.vault, &intent.target) {
+                                Ok(publication::SlotRead::File(_)) => true,
+                                Ok(
+                                    publication::SlotRead::Absent
+                                    | publication::SlotRead::Unreadable,
+                                ) => false,
                                 Err(error) if path_error(&error) => {
                                     self.conflict(
                                         &intent.target,
@@ -2359,7 +2412,7 @@ impl Worker<'_> {
                             self.conflict(
                                 &intent.target,
                                 ConflictReason::UnresolvedPublication,
-                                None,
+                                preserved,
                             )?;
                         }
                         continue;
@@ -2387,11 +2440,12 @@ impl Worker<'_> {
                         {
                             self.plan_withdrawal(&intent.target, expected, &handoff.old_note)?;
                         }
-                        if self.abandon_intent(&mut intent).await? == Abandon::Active {
+                        if let Abandon::Active(preserved) = self.abandon_intent(&mut intent).await?
+                        {
                             self.conflict(
                                 &intent.target,
                                 ConflictReason::UnresolvedPublication,
-                                None,
+                                preserved,
                             )?;
                         }
                     } else if !self.recover_stage_if_missing(&mut intent)? {

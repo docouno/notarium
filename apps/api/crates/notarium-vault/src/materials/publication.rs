@@ -25,8 +25,9 @@ use serde::{Deserialize, Serialize};
 use super::{FIELDS_SCHEMA_PATH, no_access, schema_yaml};
 use crate::{
     filesystem::{
-        CaptureCleanup, EntryFingerprint, FileStamp, GitBusy, Publication, PublishMode, VaultDir,
-        Withdrawal, is_internal_name, open_private_state_dir, path_error, random_digest, sync_dir,
+        CaptureCleanup, EntryFingerprint, FileStamp, GitBusy, Publication, PublishMode, StampMatch,
+        VaultDir, Withdrawal, is_internal_name, open_private_state_dir, path_error, random_digest,
+        sync_dir,
     },
     journal::{read_records, write_record},
     paths::{digest, file_identity, watcher_key},
@@ -1067,7 +1068,19 @@ impl ReservedMaterials {
         let expected = record.current.as_ref().map(|item| &item.stamp);
         let desired = next.as_ref().map(|item| &item.stamp);
 
-        let before = vault.matches_stamp(&path, expected)? && vault.matches_stamp(slot, desired)?;
+        let target_before = vault.check_stamp(&path, expected)?;
+        let slot_before = vault.check_stamp(slot, desired)?;
+        if target_before == StampMatch::Matched && slot_before == StampMatch::Unreadable {
+            // The target still matches its pre-publication stamp, so the swap
+            // has not happened; keep Pending::Ready retryable while access to
+            // the staged file is denied.
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "staged material slot is unreadable",
+            )
+            .into());
+        }
+        let before = target_before == StampMatch::Matched && slot_before == StampMatch::Matched;
         if before && mode.is_none() {
             // Startup may settle an applied swap. An unpublished stage has
             // no current authorization; the caller will re-read the tip.
@@ -2501,8 +2514,6 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn withdrawing_unpublished_ability_clears_external_change_even_when_parent_is_inaccessible() {
-        use std::os::unix::fs::PermissionsExt;
-
         if rustix::process::geteuid().as_raw() == 0 {
             return;
         }
@@ -2533,9 +2544,9 @@ mod tests {
                     && issue.kind == ReservedConflictKind::ExternalChange)
         );
 
-        fs::set_permissions(&abilities_dir, fs::Permissions::from_mode(0o000)).unwrap();
+        let guard = ModeGuard::new(&abilities_dir, 0o000);
         let withdrawn = state.withdraw_ability(vault, &note);
-        fs::set_permissions(&abilities_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        drop(guard);
         withdrawn.unwrap();
         assert!(
             !state.conflicts().any(|issue| issue.path == path),
@@ -4295,10 +4306,10 @@ mod tests {
         assert!(state.record(&target).conflict.is_none());
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     struct ModeGuard(PathBuf);
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     impl ModeGuard {
         fn new(path: &Path, mode: u32) -> Self {
             use std::os::unix::fs::PermissionsExt;
@@ -4307,7 +4318,7 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     impl Drop for ModeGuard {
         fn drop(&mut self) {
             use std::os::unix::fs::PermissionsExt;
@@ -4554,5 +4565,113 @@ mod tests {
         assert!(state.slots.is_empty());
         assert!(state.record(&target).pending.is_none());
         assert!(state.record(&target).conflict.is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn recover_archives_displaced_slot_when_target_or_displaced_slot_is_chmod_0000() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if rustix::process::geteuid().as_raw() == 0 {
+            return;
+        }
+        // Case 1: target became chmod 0000 while slot holds a displaced user file.
+        {
+            let (_directory, roots, binding) = fixture();
+            let vault = roots.vault().unwrap();
+            let root = vault.path_for_watcher();
+            let mut state = ReservedMaterials::open(roots.private_dir(), &binding).unwrap();
+            let target = Target::Schema;
+            let path = target.path().to_owned();
+            state
+                .update(
+                    vault,
+                    target.clone(),
+                    Some((Version::Schema(digest(b"first")), b"first".to_vec())),
+                )
+                .unwrap();
+            let slot = VaultDir::operation_slot(&path, &random_digest().unwrap().to_hex()).unwrap();
+            let stamp = vault.stage(&path, &slot, b"second").unwrap();
+            let mut record = state.record(&target);
+            record.pending = Some(Pending::Ready {
+                slot: slot.clone(),
+                next: Some(Published {
+                    version: Version::Schema(digest(b"second")),
+                    stamp,
+                }),
+            });
+            state.save(record).unwrap();
+
+            fs::write(root.join(&slot), b"displaced-user-edit").unwrap();
+            let abs_target = root.join(&path);
+            fs::set_permissions(&abs_target, fs::Permissions::from_mode(0o000)).unwrap();
+            let recovered = state.recover(vault);
+            let _ = fs::set_permissions(&abs_target, fs::Permissions::from_mode(0o600));
+            recovered.unwrap();
+
+            assert!(state.record(&target).pending.is_none());
+            assert_eq!(
+                state.record(&target).conflict.as_ref().map(|c| c.kind),
+                Some(ReservedConflictKind::PublicationUncertain)
+            );
+            assert!(
+                state
+                    .slots
+                    .values()
+                    .any(|s| s.path == slot && s.kind == ReservedConflictKind::DisplacedChange),
+                "expected displaced slot to be archived: {:?}",
+                state.slots
+            );
+        }
+
+        // Case 2: target changed and displaced slot itself is chmod 0000.
+        {
+            let (_directory, roots, binding) = fixture();
+            let vault = roots.vault().unwrap();
+            let root = vault.path_for_watcher();
+            let mut state = ReservedMaterials::open(roots.private_dir(), &binding).unwrap();
+            let target = Target::Schema;
+            let path = target.path().to_owned();
+            state
+                .update(
+                    vault,
+                    target.clone(),
+                    Some((Version::Schema(digest(b"first")), b"first".to_vec())),
+                )
+                .unwrap();
+            let slot = VaultDir::operation_slot(&path, &random_digest().unwrap().to_hex()).unwrap();
+            let stamp = vault.stage(&path, &slot, b"second").unwrap();
+            let mut record = state.record(&target);
+            record.pending = Some(Pending::Ready {
+                slot: slot.clone(),
+                next: Some(Published {
+                    version: Version::Schema(digest(b"second")),
+                    stamp,
+                }),
+            });
+            state.save(record).unwrap();
+
+            fs::write(root.join(&path), b"edited-target").unwrap();
+            let abs_slot = root.join(&slot);
+            fs::write(&abs_slot, b"displaced-0000-edit").unwrap();
+            fs::set_permissions(&abs_slot, fs::Permissions::from_mode(0o000)).unwrap();
+            let recovered = state.recover(vault);
+            let _ = fs::set_permissions(&abs_slot, fs::Permissions::from_mode(0o600));
+            recovered.unwrap();
+
+            assert!(state.record(&target).pending.is_none());
+            assert_eq!(
+                state.record(&target).conflict.as_ref().map(|c| c.kind),
+                Some(ReservedConflictKind::PublicationUncertain)
+            );
+            assert!(
+                state
+                    .slots
+                    .values()
+                    .any(|s| s.path == slot && s.kind == ReservedConflictKind::DisplacedChange),
+                "expected unreadable displaced slot to be archived: {:?}",
+                state.slots
+            );
+        }
     }
 }

@@ -192,8 +192,12 @@ fn peer_open(fd: std::os::fd::BorrowedFd<'_>) -> io::Result<bool> {
     let mut fds = [PollFd::new(&fd, requested)];
     let zero = Timespec::default();
     retry_on_intr(|| poll(&mut fds, Some(&zero)))?;
-    if fds[0].revents().intersects(closed) {
+    let revents = fds[0].revents();
+    if revents.intersects(closed) {
         return Ok(false);
+    }
+    if !revents.contains(PollFlags::IN) {
+        return Ok(true);
     }
     if file_type == FileType::Socket {
         return socket_peer_open(fd);
@@ -203,22 +207,11 @@ fn peer_open(fd: std::os::fd::BorrowedFd<'_>) -> io::Result<bool> {
 
 #[cfg(unix)]
 fn socket_peer_open(fd: std::os::fd::BorrowedFd<'_>) -> io::Result<bool> {
-    use rustix::{
-        io::retry_on_intr,
-        net::{RecvFlags, recv},
-    };
-
     // Non-Linux Unix (such as macOS) does not expose POLLRDHUP on AF_UNIX
-    // socket pairs, so probe with a non-blocking peek to detect peer SHUT_WR.
-    match retry_on_intr(|| {
-        let mut peek = Zeroizing::new([0u8; 1]);
-        recv(fd, &mut *peek, RecvFlags::PEEK | RecvFlags::DONTWAIT)
-    }) {
-        Ok((0, _)) => Ok(false),
-        Ok((_, _)) => Ok(true),
-        Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(true),
-        Err(error) => Err(error.into()),
-    }
+    // socket pairs. Called only when poll() reported POLLIN without HUP/ERR:
+    // FIONREAD reads the unread byte count without acquiring XNU's SB_LOCK
+    // held by the blocking wait_for_eof() thread, so 0 bytes proves EOF/SHUT_WR.
+    Ok(rustix::io::ioctl_fionread(fd)? > 0)
 }
 
 #[cfg(unix)]
@@ -370,12 +363,11 @@ mod tests {
         let mut reader = FdReader(&child);
         assert!(read_token(&mut reader).is_ok());
         assert!(peer_open(child.as_fd()).unwrap());
-        assert!(socket_peer_open(child.as_fd()).unwrap());
 
         parent.write_all(b"x").unwrap();
         assert!(peer_open(child.as_fd()).unwrap());
         assert!(socket_peer_open(child.as_fd()).unwrap());
-        // The peek probe must leave the unexpected byte in the socket buffer for wait_for_eof.
+        // The FIONREAD probe must leave the unexpected byte in the socket buffer for wait_for_eof.
         assert!(matches!(
             wait_for_eof(&mut reader),
             Err(SidecarError::LifecyclePipe)
@@ -385,6 +377,23 @@ mod tests {
         assert!(!socket_peer_open(child.as_fd()).unwrap());
         assert!(!peer_open(child.as_fd()).unwrap());
         assert!(wait_for_eof(&mut reader).is_ok());
+
+        // Probing a socketpair while another thread is blocked in wait_for_eof()
+        // must still observe half-close without contending on socket receive locks.
+        let (child2, parent2) = UnixStream::pair().unwrap();
+        let probe_fd = child2.try_clone().unwrap();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let reader_thread = std::thread::spawn(move || {
+            entered_tx.send(()).unwrap();
+            let mut reader = FdReader(&child2);
+            wait_for_eof(&mut reader)
+        });
+        entered_rx.recv().unwrap();
+        assert!(peer_open(probe_fd.as_fd()).unwrap());
+        parent2.shutdown(Shutdown::Write).unwrap();
+        assert!(!socket_peer_open(probe_fd.as_fd()).unwrap());
+        assert!(!peer_open(probe_fd.as_fd()).unwrap());
+        reader_thread.join().unwrap().unwrap();
 
         let (pipe_read, pipe_write) = io::pipe().unwrap();
         assert!(peer_open(pipe_read.as_fd()).unwrap());

@@ -587,8 +587,8 @@ pub(super) fn clean_slot(
         }
         result => result?,
     };
-    let info = file.metadata()?;
-    if !info.is_file() || identity(&info) != expected.identity || info.nlink() != 1 {
+    let initial = file.metadata()?;
+    if !initial.is_file() || identity(&initial) != expected.identity {
         return Ok(SlotCleanup::Retained);
     }
 
@@ -596,11 +596,32 @@ pub(super) fn clean_slot(
         return Ok(SlotCleanup::Retained);
     }
 
+    // Re-read metadata under the held read lease so size and hardlink checks
+    // cannot rely on values captured before an active writer closed its fd.
+    let info = file.metadata()?;
+    if !info.is_file()
+        || identity(&info) != expected.identity
+        || info.nlink() != 1
+        || info.len() != expected.size
+    {
+        return Ok(SlotCleanup::Retained);
+    }
+
     let max =
         usize::try_from(expected.size).map_err(|_| invalid("file size exceeds platform limit"))?;
-    if info.len() != expected.size
-        || !same_file_content(&observe_open(&mut file, max)?.stamp, expected)
-    {
+    let observed = match observe_open(&mut file, max) {
+        Ok(observed) => observed,
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::InvalidInput | io::ErrorKind::AlreadyExists
+            ) =>
+        {
+            return Ok(SlotCleanup::Retained);
+        }
+        Err(error) => return Err(error),
+    };
+    if !same_file_content(&observed.stamp, expected) {
         return Ok(SlotCleanup::Retained);
     }
     if !still_names(parent, name, &file)? || !linux::read_lease_intact(&file)? {

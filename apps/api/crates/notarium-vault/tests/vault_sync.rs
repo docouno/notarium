@@ -48,14 +48,50 @@ mod room_cases;
 #[path = "vault_sync/spelling.rs"]
 mod spelling_cases;
 
+struct CleanTempDir(TempDir);
+
+impl Drop for CleanTempDir {
+    fn drop(&mut self) {
+        // Restore owner rwx on any directory chmodded by a test (including on
+        // unwind/timeout) so the inner TempDir::drop can remove the whole tree.
+        restore_writable_tree(self.0.path());
+    }
+}
+
 struct Fixture {
-    _temp: TempDir,
+    _temp: CleanTempDir,
     base: PathBuf,
     root: PathBuf,
     roots: Arc<ValidatedRoots>,
     scope: HistoryScope,
     store: CanonicalStore,
     runtime: CanonicalRuntime,
+}
+
+fn restore_writable_tree(root: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(meta) = fs::symlink_metadata(&dir) else {
+            continue;
+        };
+        if !meta.file_type().is_dir() {
+            continue;
+        }
+        if meta.permissions().mode() & 0o700 != 0o700 {
+            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+        }
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if fs::symlink_metadata(&path).is_ok_and(|info| info.file_type().is_dir()) {
+                stack.push(path);
+            }
+        }
+    }
 }
 
 impl Fixture {
@@ -94,7 +130,7 @@ impl Fixture {
             .await
             .unwrap();
         Self {
-            _temp: temp,
+            _temp: CleanTempDir(temp),
             base,
             root,
             roots,

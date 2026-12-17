@@ -2011,7 +2011,8 @@ mod tests {
         worker.clear_conflict(Path::new("Beta.md")).unwrap();
 
         // Foreign Publish and Withdraw intents under an NFD alias must block publication,
-        // while the note's own Publish intent must not block itself.
+        // a note's own Publish intent at a different alias spelling must block until retired,
+        // and the note's own Publish intent at the exact same spelling must not block itself.
         let publish_intent = worker
             .journal
             .plan_intent(
@@ -2033,7 +2034,8 @@ mod tests {
             )
             .unwrap();
         assert!(worker.blocks_publication(Path::new("Caf\u{00e9}.md"), &cafe_id));
-        assert!(!worker.blocks_publication(Path::new("Caf\u{00e9}.md"), &alpha_id));
+        assert!(worker.blocks_publication(Path::new("Caf\u{00e9}.md"), &alpha_id));
+        assert!(!worker.blocks_publication(Path::new("Cafe\u{0301}.md"), &alpha_id));
         worker.journal.finish_intent(&publish_intent).unwrap();
 
         let cafe_stamp = worker
@@ -2712,6 +2714,348 @@ mod tests {
             "Alpha.md must be imported once alpha.md's blocking conflict clears"
         );
         assert!(worker.journal.conflicts().is_empty());
+
+        drop(worker);
+        env.runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn case_alias_rename_with_partial_stage_blocks_without_orphaned_conflict() {
+        let env = TestEnv::open().await;
+        let note = env.create("Old", 150, "# Note A\n").await;
+        let mut worker = env.open_worker().await;
+        let mut dirty = Dirty::default();
+        assert!(worker.reconcile_all(&mut dirty).await.unwrap());
+        let old_stamp = worker
+            .read_disk(Path::new("Old.md"))
+            .unwrap()
+            .unwrap()
+            .stamp;
+
+        // Leave an unstamped Publish intent on Old.md with a partial stage file in its slot.
+        let intent = worker
+            .journal
+            .plan_intent(
+                PathBuf::from("Old.md"),
+                Action::Publish(Box::new(crate::journal::PublishAction {
+                    desired: crate::journal::DesiredFile {
+                        note: note.clone(),
+                        revision: RevisionId::from_bytes([151; 16]),
+                        carrier_digest: ContentDigest::from_bytes([151; 32]),
+                        disk_digest: ContentDigest::from_bytes([152; 32]),
+                        conversion_path: None,
+                    },
+                    purpose: PublishPurpose::Note,
+                    expected: Some(old_stamp),
+                    staged: None,
+                    retire: None,
+                    abandoned: false,
+                })),
+            )
+            .unwrap();
+        let slot = crate::publication::slot(&intent).unwrap();
+        let abs_slot = env.root.join(&slot);
+        fs::write(&abs_slot, b"partial-stage").unwrap();
+
+        // Rename note to case alias "old" and run materialize: abandon_intent records
+        // UnresolvedPublication on `slot` (not "Old.md"), so blocks_publication MUST still
+        // block "old.md" via intent.target != target rather than writing an orphaned
+        // UnresolvedPublication on "old.md".
+        env.store
+            .rename_note(
+                test_context(&env.scope),
+                Mutation {
+                    identity: test_identity(&env.scope, 153),
+                    preconditions: Preconditions::default(),
+                    input: RenameNote {
+                        plan: None,
+                        note: note.clone(),
+                        slug: "old".into(),
+                        title: None,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        worker.materialize(&note).await.unwrap();
+        assert!(
+            !worker.journal.conflicts().contains_key("old.md"),
+            "must not record orphaned UnresolvedPublication on new spelling: {:?}",
+            worker.journal.conflicts()
+        );
+        assert!(
+            worker
+                .waiting_for_path
+                .get("old.md")
+                .is_some_and(|w| w.publication.contains(&note))
+        );
+
+        // Removing the partial stage and retrying must retire Old.md's intent and publish old.md.
+        fs::remove_file(&abs_slot).unwrap();
+        worker.materialize(&note).await.unwrap();
+        assert!(worker.journal.conflicts().is_empty());
+        assert!(env.root.join("old.md").exists());
+        assert!(!env.root.join("Old.md").exists());
+
+        drop(worker);
+        env.runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unpublished_materialize_at_same_key_preserves_waiting_arrivals_without_livelock() {
+        let env = TestEnv::open().await;
+        let a_id = env.create("b", 154, "# Note A\n").await;
+        let b_id = env.create("temp", 155, "# Note B\n").await;
+        let mut worker = env.open_worker().await;
+        let mut dirty = Dirty::default();
+        assert!(worker.reconcile_all(&mut dirty).await.unwrap());
+
+        // Canonically rename A from "b" -> "a" (without publishing A yet so
+        // `worker.known["b.md"]` is still occupied by A), then rename B -> "b".
+        env.store
+            .rename_note(
+                test_context(&env.scope),
+                Mutation {
+                    identity: test_identity(&env.scope, 162),
+                    preconditions: Preconditions::default(),
+                    input: RenameNote {
+                        plan: None,
+                        note: a_id.clone(),
+                        slug: "a".into(),
+                        title: None,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        env.store
+            .rename_note(
+                test_context(&env.scope),
+                Mutation {
+                    identity: test_identity(&env.scope, 156),
+                    preconditions: Preconditions::default(),
+                    input: RenameNote {
+                        plan: None,
+                        note: b_id.clone(),
+                        slug: "b".into(),
+                        title: None,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        worker.materialize(&b_id).await.unwrap();
+        assert!(worker.unpublished_names.contains_key(&b_id));
+        assert!(
+            worker
+                .waiting_for_path
+                .get("b.md")
+                .is_some_and(|w| w.publication.contains(&b_id))
+        );
+
+        // Queue a waiting arrival under the same key "b.md". Retrying materialize(&b_id)
+        // while B remains unpublished on "b.md" must NOT drain arrivals into retry_paths.
+        worker
+            .waiting_for_path
+            .entry("b.md".into())
+            .or_default()
+            .arrivals
+            .insert(PathBuf::from("B.md"));
+        worker.retry_paths.clear();
+        worker.materialize(&b_id).await.unwrap();
+        assert!(
+            worker.retry_paths.is_empty(),
+            "same-key blocked materialize must not livelock retry_paths: {:?}",
+            worker.retry_paths
+        );
+        assert!(worker.waiting_for_path.get("b.md").is_some_and(|w| {
+            w.arrivals.contains(Path::new("B.md")) && w.publication.contains(&b_id)
+        }));
+
+        // Once B renames away to "d", materialize(&b_id) must wake the waiting arrival.
+        env.store
+            .rename_note(
+                test_context(&env.scope),
+                Mutation {
+                    identity: test_identity(&env.scope, 157),
+                    preconditions: Preconditions::default(),
+                    input: RenameNote {
+                        plan: None,
+                        note: b_id.clone(),
+                        slug: "d".into(),
+                        title: None,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        let _ = a_id;
+        worker.materialize(&b_id).await.unwrap();
+        assert!(worker.retry_paths.contains(Path::new("B.md")));
+        assert!(!worker.waiting_for_path.contains_key("b.md"));
+
+        drop(worker);
+        env.runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn admit_paths_defers_resume_on_alias_collision_and_expand_checks_exact_spelling() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let env = TestEnv::open().await;
+        let note = env.create("Note", 158, "# Rev 1\n").await;
+        let mut worker = env.open_worker().await;
+        let mut dirty = Dirty::default();
+        assert!(worker.reconcile_all(&mut dirty).await.unwrap());
+        let note_path = env.root.join("Note.md");
+        let before = fs::read_to_string(&note_path).unwrap();
+
+        // Advance canonical head to rev 2 while a colliding unreadable/symlink alias "note.md"
+        // sorts AFTER "Note.md" ('N' < 'n').
+        env.edit(&note, 159, "# Rev 2\n").await;
+        let alias = env.root.join("note.md");
+        if rustix::process::geteuid().as_raw() != 0 {
+            fs::write(&alias, b"# Alias\n").unwrap();
+            fs::set_permissions(&alias, fs::Permissions::from_mode(0o000)).unwrap();
+        } else {
+            std::os::unix::fs::symlink(env.root.join("missing.md"), &alias).unwrap();
+        }
+        worker
+            .conflict(Path::new("Note.md"), ConflictReason::NameCollision, None)
+            .unwrap();
+        worker
+            .conflict(Path::new("note.md"), ConflictReason::UnsafePath, None)
+            .unwrap();
+
+        let result = worker
+            .process_dirty(Dirty {
+                paths: HashSet::from([PathBuf::from("Note.md"), PathBuf::from("note.md")]),
+                ..Dirty::default()
+            })
+            .await;
+        if rustix::process::geteuid().as_raw() != 0 {
+            let _ = fs::set_permissions(&alias, fs::Permissions::from_mode(0o600));
+        }
+        result.unwrap();
+        assert_eq!(
+            fs::read_to_string(&note_path).unwrap(),
+            before,
+            "unchanged Note.md must not republish while colliding alias note.md is present"
+        );
+        assert_eq!(
+            worker
+                .journal
+                .conflicts()
+                .get("Note.md")
+                .map(|issue| issue.reason),
+            Some(ConflictReason::NameCollision)
+        );
+        assert_eq!(
+            worker
+                .journal
+                .conflicts()
+                .get("note.md")
+                .map(|issue| issue.reason),
+            Some(ConflictReason::UnsafePath)
+        );
+        fs::remove_file(&alias).unwrap();
+
+        // Replacing a folder "note.md/" with a regular file "note.md" while "Note.md" is bound
+        // in `known` under the same lookup key must still scan previous paths under "note.md/".
+        fs::create_dir(env.root.join("note.md")).unwrap();
+        fs::write(env.root.join("note.md/child.md"), "# Child\n").unwrap();
+        let mut dirty = Dirty::default();
+        assert!(worker.reconcile_all(&mut dirty).await.unwrap());
+        assert!(worker.known.contains_key("note.md/child.md"));
+
+        fs::remove_dir_all(env.root.join("note.md")).unwrap();
+        fs::write(env.root.join("note.md"), "# Now A File\n").unwrap();
+        let expanded = worker
+            .expand(HashSet::from([PathBuf::from("note.md")]))
+            .await
+            .unwrap();
+        assert!(
+            expanded.contains(Path::new("note.md/child.md")),
+            "expand must not treat a different case spelling as a known_file fast-path: {expanded:?}"
+        );
+
+        drop(worker);
+        env.runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn recover_publications_preserves_displaced_stage_path_when_target_is_unreadable() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let env = TestEnv::open().await;
+        let note = env.create("displaced", 160, "# Rev 1\n").await;
+        let mut worker = env.open_worker().await;
+        let mut dirty = Dirty::default();
+        assert!(worker.reconcile_all(&mut dirty).await.unwrap());
+        let old_stamp = worker
+            .read_disk(Path::new("displaced.md"))
+            .unwrap()
+            .unwrap()
+            .stamp;
+
+        env.edit(&note, 161, "# Rev 2\n").await;
+        let current = env
+            .store
+            .read_vault_note(&test_context(&env.scope), &note)
+            .await
+            .unwrap()
+            .unwrap();
+        let bytes2 = crate::carrier::materialize(&current.carrier, current.class, &note).unwrap();
+        let desired = crate::journal::DesiredFile {
+            note: note.clone(),
+            revision: current.note.revision.clone(),
+            carrier_digest: current.carrier_digest,
+            disk_digest: crate::paths::digest(bytes2.as_bytes()),
+            conversion_path: None,
+        };
+        let mut intent = crate::publication::plan(
+            &mut worker.journal,
+            PathBuf::from("displaced.md"),
+            Some(old_stamp),
+            desired,
+            PublishPurpose::Note,
+            None,
+        )
+        .unwrap();
+        let slot = crate::publication::slot(&intent).unwrap();
+        let staged = worker
+            .vault
+            .stage(Path::new("displaced.md"), &slot, bytes2.as_bytes())
+            .unwrap();
+        if let Action::Publish(action) = &mut intent.action {
+            action.staged = Some(staged);
+        }
+        worker.journal.save_intent(&intent).unwrap();
+
+        // Simulate post-EXCHANGE displaced user data in `slot` and an unreadable target.
+        let abs_target = env.root.join("displaced.md");
+        let abs_slot = env.root.join(&slot);
+        fs::write(&abs_slot, b"displaced-user-bytes").unwrap();
+        if rustix::process::geteuid().as_raw() != 0 {
+            fs::set_permissions(&abs_target, fs::Permissions::from_mode(0o000)).unwrap();
+        } else {
+            fs::remove_file(&abs_target).unwrap();
+            fs::create_dir(&abs_target).unwrap();
+        }
+
+        let res = worker.recover_publications(&[]).await;
+        if rustix::process::geteuid().as_raw() != 0 {
+            let _ = fs::set_permissions(&abs_target, fs::Permissions::from_mode(0o600));
+        }
+        res.unwrap();
+
+        let conflict = worker
+            .journal
+            .conflicts()
+            .get("displaced.md")
+            .expect("expected UnresolvedPublication conflict with preserved stage path");
+        assert_eq!(conflict.reason, ConflictReason::UnresolvedPublication);
+        assert_eq!(conflict.preserved_path.as_deref(), Some(slot.as_path()));
 
         drop(worker);
         env.runtime.shutdown().await.unwrap();

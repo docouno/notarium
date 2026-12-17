@@ -149,6 +149,13 @@ impl MoveClaims {
 }
 
 #[derive(Debug)]
+struct DeferredResume {
+    key: String,
+    relative: PathBuf,
+    note: NoteId,
+    clear_quarantine: bool,
+}
+
 struct Candidate {
     relative: PathBuf,
     path: VaultPath,
@@ -157,6 +164,7 @@ struct Candidate {
     displaced_owners: BTreeSet<NoteId>,
     binding: Option<VaultObservation>,
     source: Option<VaultObservation>,
+    clear_quarantine: bool,
 }
 
 enum SourceName {
@@ -460,8 +468,11 @@ impl Worker<'_> {
                             | None),
                         ) => {
                             let known_file = *kind == Some(EntryKind::File)
-                                && vault_path(&path)
-                                    .is_ok_and(|prefix| self.known.contains_key(&prefix.key));
+                                && vault_path(&path).is_ok_and(|prefix| {
+                                    self.known
+                                        .get(&prefix.key)
+                                        .is_some_and(|old| old.path.relative == prefix.relative)
+                                });
                             !known_file
                         }
                         Err(error) => path_error(error),
@@ -832,6 +843,7 @@ impl Worker<'_> {
         let mut file_paths = paths.into_iter().collect::<Vec<_>>();
         file_paths.sort_unstable();
         let mut missing = Vec::new();
+        let mut unchanged_bindings = Vec::new();
         let mut candidates = Vec::new();
         let mut spelling = HashMap::new();
         let mut unsafe_spellings = HashSet::new();
@@ -957,13 +969,14 @@ impl Worker<'_> {
                 && !may_be_purged
                 && !quarantined
             {
-                // A user can undo a divergent save in place while its copy
-                // is still blocked. The copy has its own diagnostic key.
-                if self.clear_disk_conflict(&relative)?
-                    || self.journal.has_pending_copy(&binding.note)
-                {
-                    self.materialize(&binding.note).await?;
-                }
+                // Wait until every spelling in this batch has been checked for
+                // collisions before clearing conflicts or republishing.
+                unchanged_bindings.push(DeferredResume {
+                    key: path.key,
+                    relative,
+                    note: binding.note.clone(),
+                    clear_quarantine: false,
+                });
                 continue;
             }
             let carrier = self.inspect_disk(&observed).ok();
@@ -1090,19 +1103,26 @@ impl Worker<'_> {
                 continue;
             }
             // A transient save can omit the ID at a reused path. Only the
-            // active owner can resume after all prior witnesses were checked.
-            if quarantined
-                && let Some(old) = binding.as_ref().or(source.as_ref())
-                && carrier.asserted_id.as_ref() == Some(&old.note)
-                && (binding.is_some() || same_file(&old.file, &observed.stamp))
+            // active owner can resume after all prior witnesses and colliding
+            // spellings in this batch have been checked.
+            let resume_quarantined_owner = quarantined
+                && binding.as_ref().or(source.as_ref()).is_some_and(|old| {
+                    carrier.asserted_id.as_ref() == Some(&old.note)
+                        && (binding.is_some() || same_file(&old.file, &observed.stamp))
+                });
+            if resume_quarantined_owner
+                && let Some(old) = binding.as_ref()
+                && same_file(&old.file, &observed.stamp)
             {
-                self.clear_conflict(&relative)?;
                 // Restoring the published bytes is not a competing edit
                 // if the canonical head advanced during quarantine.
-                if binding.is_some() && same_file(&old.file, &observed.stamp) {
-                    self.materialize(&old.note).await?;
-                    continue;
-                }
+                unchanged_bindings.push(DeferredResume {
+                    key: path.key,
+                    relative,
+                    note: old.note.clone(),
+                    clear_quarantine: true,
+                });
+                continue;
             }
             // move_source has proved that the old name is absent.
             if let Some(old) = binding.as_ref().or(source.as_ref())
@@ -1117,8 +1137,9 @@ impl Worker<'_> {
             // A replacement on an unbound quarantined path has already passed
             // witness filtering. Let guarded canonical admission verify it and
             // clear the conflict only when a new note actually commits.
-            let retry_quarantined_import = quarantined && binding.is_none() && source.is_none();
-            if self.blocks_ordinary_input(&relative, retry_quarantined_import) {
+            let allow_own_quarantine =
+                resume_quarantined_owner || (quarantined && binding.is_none() && source.is_none());
+            if self.blocks_ordinary_input(&relative, allow_own_quarantine) {
                 self.waiting_for_path
                     .entry(path.key)
                     .or_default()
@@ -1140,6 +1161,7 @@ impl Worker<'_> {
                 displaced_owners,
                 binding,
                 source,
+                clear_quarantine: resume_quarantined_owner,
             });
         }
 
@@ -1164,6 +1186,25 @@ impl Worker<'_> {
             }
         }
 
+        // Unchanged bindings and restored quarantined owners wait until all
+        // spellings in this batch have been checked for collisions.
+        for resume in unchanged_bindings {
+            self.check_stop()?;
+            if collisions.contains(&resume.key) {
+                continue;
+            }
+            if resume.clear_quarantine {
+                self.clear_conflict(&resume.relative)?;
+                self.materialize(&resume.note).await?;
+            } else if self.clear_disk_conflict(&resume.relative)?
+                || self.journal.has_pending_copy(&resume.note)
+            {
+                // A user can undo a divergent save in place while its copy
+                // is still blocked. The copy has its own diagnostic key.
+                self.materialize(&resume.note).await?;
+            }
+        }
+
         // Examine every arrival before authorizing deletions or losing the
         // source-side identity across a writer page boundary.
         let mut moved = HashSet::new();
@@ -1176,13 +1217,20 @@ impl Worker<'_> {
             }
             if let Some(source) = &candidate.source {
                 moved.insert(source.note.clone());
-                if !self.unresolved_moves[&source.note].is_unique_for(&candidate.relative) {
+                if !self
+                    .unresolved_moves
+                    .get(&source.note)
+                    .is_some_and(|claims| claims.is_unique_for(&candidate.relative))
+                {
                     self.conflict(&candidate.relative, ConflictReason::NameCollision, None)?;
                     continue;
                 }
                 // Move plus edit for one note is a dependent sequence.
                 self.write_batch(std::mem::take(&mut batch)).await?;
                 batch_bytes = 0;
+            }
+            if candidate.clear_quarantine {
+                self.clear_conflict(&candidate.relative)?;
             }
             if let Some(write) = self.prepare_candidate(candidate).await? {
                 let size = write.byte_size();

@@ -760,6 +760,39 @@ fn cleaning_an_in_place_chmod_0000_capture_retains_it_in_private_recovery() {
     assert_eq!(fs::read(&parked_path).unwrap(), b"in-place-secret");
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn cleaning_a_parked_capture_that_grew_or_was_hardlinked_retains_without_error() {
+    let fixture = Fixture::new();
+    let roots = fixture.open();
+    let vault = roots.vault().unwrap();
+    fixture.write(NOTE, b"original");
+    let expected = vault.read(path(), 32).unwrap().unwrap().stamp;
+    let abs_note = fixture.vault.join(NOTE);
+    let parked_path = fixture.data.root().join("vault-recovery").join(slot());
+
+    // Keep an open write fd across withdrawal + parking, then append bytes beyond
+    // expected.size and close the fd before cleanup runs.
+    let mut writer = fs::OpenOptions::new().append(true).open(&abs_note).unwrap();
+    let outcome = vault.withdraw(path(), &slot(), &expected).unwrap();
+    assert!(matches!(outcome, Withdrawal::Captured(_)));
+    use std::io::Write as _;
+    writer.write_all(b"-appended-after-capture").unwrap();
+    drop(writer);
+
+    let cleanup = vault
+        .clean_capture_durable(&slot(), &expected, false, || Ok(()))
+        .unwrap();
+    assert!(
+        matches!(cleanup, CaptureCleanup::Retained { parked: true, .. }),
+        "expected parked Retained capture when file grew past expected.size: {cleanup:?}"
+    );
+    assert_eq!(
+        fs::read(&parked_path).unwrap(),
+        b"original-appended-after-capture"
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn cleanup_retains_an_inode_with_an_open_editor_writer() {
