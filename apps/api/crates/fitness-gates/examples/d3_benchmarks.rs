@@ -575,7 +575,7 @@ struct FolderMoveMetrics {
     edit_probe_writes: Option<u64>,
     folder_checks: Option<PercentilesUs>,
     note_class_checks: Option<PercentilesUs>,
-    depth_checks: Option<PercentilesUs>,
+    separate_depth_queries: u64,
     restricted_class_probe_scans: u64,
     verified_alias_rows: usize,
     last_verified_move_seq: Option<SpaceSeq>,
@@ -2782,7 +2782,7 @@ async fn measure_folder_moves(
             .verify(store, &space.scope, &auth, project, number, receipt)
             .await?;
         samples
-            .record(elapsed_ns, nested, number)
+            .record(elapsed_ns, nested)
             .map_err(|detail| failed("verify_subtree_queries", detail))?;
         metrics.verified_alias_rows = number;
         metrics.last_verified_move_seq = Some(receipt);

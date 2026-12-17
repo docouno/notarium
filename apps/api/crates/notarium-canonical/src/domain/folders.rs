@@ -251,7 +251,7 @@ async fn apply_change(
         auth.authorize_direct_write(&facts, &next)?;
         None
     };
-    let has_project = authorize_folder_subtree_tx(tx, &space.id, folder, auth, true).await?;
+    let subtree = authorize_folder_subtree_tx(tx, &space.id, folder, auth, true).await?;
     if let Some(revision) = expected
         && revision != before.head_rev_id
     {
@@ -271,7 +271,7 @@ async fn apply_change(
     match change {
         FolderChange::Move(m) => {
             let dest = destination.expect("authorized destination");
-            check_move(tx, live, &after, &source, &dest, has_project).await?;
+            check_move(live, &after, &source, &dest, subtree)?;
             after.parent_folder_id =
                 Some(m.new_parent.unwrap_or_else(|| live.root_folder_id.clone()));
         }
@@ -283,7 +283,7 @@ async fn apply_change(
             if key != after.slug_fold
                 && ((after.parent_folder_id.as_ref() == Some(&live.root_folder_id)
                     && (is_reserved_folder(&after.slug_fold) || is_reserved_folder(&key)))
-                    || (has_project && is_reserved_folder(&key)))
+                    || (subtree.contains_project && is_reserved_folder(&key)))
             {
                 return Err(DomainError::validation(ValidationReason::InvalidState).into());
             }
@@ -386,21 +386,18 @@ fn root_directory(path: &str) -> FolderName {
     FolderName::classify(&lookup_key(path.split('/').next().unwrap_or_default()))
 }
 
-async fn check_move(
-    tx: &mut BackendConn<'_>,
+fn check_move(
     live: &SpaceRecord,
     row: &FolderHeadRow,
     source: &FolderAncestryFacts,
     destination: &FolderAncestryFacts,
-    has_project: bool,
+    subtree: SubtreeFacts,
 ) -> Result<(), PortError> {
-    let old_depth = source.ancestors.len() - 1;
-    let new_depth = destination.ancestors.len();
     // A folder move must not reassign the Space and root-project ability
     // directories or turn a branch of ordinary notes into Space services.
     if row.is_root
         || destination.ancestors.contains(&row.folder_id)
-        || (has_project && contains_reserved_folder(&destination.folder_path))
+        || (subtree.contains_project && contains_reserved_folder(&destination.folder_path))
         || (destination.is_root_child
             && is_reserved_folder(&row.slug_fold)
             && row.parent_folder_id.as_ref() != Some(&live.root_folder_id))
@@ -409,18 +406,9 @@ async fn check_move(
     {
         return Err(DomainError::validation(ValidationReason::InvalidState).into());
     }
-    // Descendants keep their relative depth. Only a deeper move can push
-    // a previously valid path beyond the absolute limit.
-    if new_depth > MAX_FOLDER_DEPTH
-        || (new_depth > old_depth
-            && subtree_reaches_depth_tx(
-                tx,
-                &live.space.id,
-                &row.folder_id,
-                MAX_FOLDER_DEPTH - new_depth + 1,
-            )
-            .await?)
-    {
+    // The destination path includes the root, so its length equals the
+    // new depth of the moved folder. Height includes trashed descendants.
+    if destination.ancestors.len() + subtree.height > MAX_FOLDER_DEPTH {
         return Err(DomainError::validation(ValidationReason::InvalidState).into());
     }
     Ok(())
@@ -1351,21 +1339,27 @@ pub(super) async fn is_note_live_readable_filtered_tx(
 #[cfg(feature = "test-support")]
 pub mod measurements;
 
+pub(crate) struct SubtreeFacts {
+    contains_project: bool,
+    /// Edges from the subtree root to its deepest non-purged descendant.
+    height: usize,
+}
+
 /// Authorize the complete branch, including trashed descendants that can be
 /// restored later. A project boundary matters even when it contains no notes.
-/// Return whether physical changes to this branch would affect a project.
+/// Measure height in the same pass so a move never walks the branch twice for depth.
 pub(crate) async fn authorize_folder_subtree_tx(
     tx: &mut BackendConn<'_>,
     space_id: &SpaceId,
     root_folder: &FolderId,
     auth: &EngineAuthContext,
     include_root_lock: bool,
-) -> Result<bool, PortError> {
+) -> Result<SubtreeFacts, PortError> {
     let grant = auth
         .spaces()
         .get(space_id)
         .ok_or(DomainError::ResourceNotFound)?;
-    let (locked, contains_project, nested_project): (i32, i32, i32) = {
+    let (locked, contains_project, nested_project, height): (i32, i32, i32, i32) = {
         #[cfg(feature = "test-support")]
         let _timer = measurements::Guard::Folders.start();
         // A wide, unrelated branch must not multiply the work at each depth.
@@ -1388,13 +1382,17 @@ pub(crate) async fn authorize_folder_subtree_tx(
     if locked != 0 {
         return Err(DomainError::SpaceReadOnly.into());
     }
+    let subtree = SubtreeFacts {
+        contains_project: contains_project != 0,
+        height: height as usize,
+    };
     // A Profile anywhere under a pinned project still belongs to the Space.
     // Other Space-only rows are at the root or in its protected .abilities
     // branch, where the folder authorization above already blocks the pin.
     let pinned = grant.project_root.is_some();
     let all_classes_writable = grant.write_classes == DocClass::all();
     if all_classes_writable && auth.has_cap(Cap::AbilityWrite) && !pinned {
-        return Ok(contains_project != 0);
+        return Ok(subtree);
     }
     let classes = subtree_classes_tx(
         tx,
@@ -1415,7 +1413,7 @@ pub(crate) async fn authorize_folder_subtree_tx(
     if classes.contains(&DocClass::Skill) {
         auth.authorize_ability_mutation()?;
     }
-    Ok(contains_project != 0)
+    Ok(subtree)
 }
 
 async fn subtree_classes_tx(

@@ -26,7 +26,7 @@ pub(super) struct FolderSamples {
     moves: Vec<u64>,
     folders: Vec<u64>,
     classes: Vec<u64>,
-    depth: Vec<u64>,
+    separate_depth_queries: u64,
 }
 
 fn take_checks() -> [(u64, u64); 3] {
@@ -34,19 +34,12 @@ fn take_checks() -> [(u64, u64); 3] {
 }
 
 impl FolderSamples {
-    pub(super) fn record(
-        &mut self,
-        elapsed_ns: u64,
-        nested: bool,
-        number: usize,
-    ) -> Result<(), String> {
-        let [(folders, folder_ns), (classes, class_ns), (depth, depth_ns)] = take_checks();
-        // The plain owner lacks AbilityWrite. Nested moves have full grants
-        // and alternate between moving one level deeper and back up.
-        if folders != 1
-            || classes != u64::from(!nested)
-            || depth != u64::from(nested && number % 2 == 1)
-        {
+    pub(super) fn record(&mut self, elapsed_ns: u64, nested: bool) -> Result<(), String> {
+        let [(folders, folder_ns), (classes, class_ns), (depth, _)] = take_checks();
+        self.separate_depth_queries += depth;
+        // Height comes from the same query as locks and project boundaries.
+        // Only the plain owner lacks AbilityWrite and needs a class check.
+        if folders != 1 || classes != u64::from(!nested) || depth != 0 {
             return Err(format!(
                 "unexpected subtree query counts: folders={folders}, classes={classes}, depth={depth}"
             ));
@@ -55,9 +48,6 @@ impl FolderSamples {
         self.folders.push(folder_ns);
         if classes > 0 {
             self.classes.push(class_ns);
-        }
-        if depth > 0 {
-            self.depth.push(depth_ns);
         }
         Ok(())
     }
@@ -68,7 +58,7 @@ impl FolderSamples {
         metrics.latency = distribution(self.moves);
         metrics.folder_checks = distribution(self.folders);
         metrics.note_class_checks = distribution(self.classes);
-        metrics.depth_checks = distribution(self.depth);
+        metrics.separate_depth_queries = self.separate_depth_queries;
     }
 }
 

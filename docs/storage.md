@@ -620,9 +620,10 @@ recoverable.
   branch, including trashed notes. A profile still belongs to the Space,
   and a skill requires `AbilityWrite`. If the writer cannot edit `UserDoc`,
   the store also checks for the first such note in the subtree. Both drivers
-  look up children by parent at each depth. Same-depth and upward moves
-  check the two ancestor paths. Moving deeper also probes indexed children
-  until the first path that would exceed 256 levels. `move_board_card`
+  look up children by parent at each depth. The lock check also computes
+  subtree height. A move adds that height to the new depth and rejects any
+  path beyond 256 levels, including paths in the trash. A restore separately
+  probes indexed children up to the first forbidden depth. `move_board_card`
   is restricted to non-agent callers (humans and bearer tokens) and maintains
   `<= 16`-byte `sort_rank_lexo`
   keys via windowed Packed Memory Array (PMA) rebalancing that updates physical

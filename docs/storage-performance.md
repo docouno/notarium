@@ -115,10 +115,11 @@ The smoke profile uses 100 folders, 900 notes and 50 moves.
 | `nested_project` | The same branch promoted with `mark_project` after seeding | Same destinations and authority as `branch_with_project`. |
 
 The report separates end-to-end move latency from the elapsed time of the
-subtree checks. `folder_checks` covers locks and project boundaries on every
-move. `depth_checks` runs only on moves to the deeper parent. The
-`note_class_checks` probe runs on every plain move and zero times on the two
-fully authorized profiles. A separate preflight grants `AbilityWrite` and
+subtree checks. `folder_checks` measures a single query for locks, project
+boundaries and height on every move. `separate_depth_queries` must stay zero
+even when the destination is deeper. The `note_class_checks` probe runs on
+every plain move and zero times on the two fully authorized profiles.
+A separate preflight grants `AbilityWrite` and
 limits writes to `UserDoc`. Both this preflight and the plain move must probe
 the partial index of active and trashed notes outside `UserDoc`. The index
 is empty on this fixture. A missing timing distribution means that guard
