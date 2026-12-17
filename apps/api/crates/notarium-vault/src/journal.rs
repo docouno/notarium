@@ -241,6 +241,7 @@ pub(crate) struct Journal {
     intents_by_path: BTreeMap<PathBuf, BTreeSet<ContentDigest>>,
     intent_slots: BTreeSet<PathBuf>,
     retiring_paths: HashMap<PathBuf, BTreeSet<ContentDigest>>,
+    retiring_keys: HashMap<PathBuf, BTreeSet<ContentDigest>>,
     intents_by_note: HashMap<NoteId, BTreeSet<ContentDigest>>,
     intents_by_identity: HashMap<ContentDigest, BTreeSet<ContentDigest>>,
     captures: HashMap<ContentDigest, ArchivedCapture>,
@@ -316,6 +317,7 @@ impl Journal {
             intents_by_path: BTreeMap::new(),
             intent_slots: BTreeSet::new(),
             retiring_paths: HashMap::new(),
+            retiring_keys: HashMap::new(),
             intents_by_note: HashMap::new(),
             intents_by_identity: HashMap::new(),
             captures: HashMap::new(),
@@ -517,6 +519,12 @@ impl Journal {
             && let Some((path, _)) = &action.retire
         {
             index(&mut self.retiring_paths, path.clone(), intent.id, insert);
+            index(
+                &mut self.retiring_keys,
+                watcher_key(path),
+                intent.id,
+                insert,
+            );
         }
         match &intent.action {
             Action::Publish(action) => {
@@ -606,7 +614,8 @@ impl Journal {
     }
 
     pub fn blocks_input(&self, path: &Path) -> bool {
-        self.intents_at(path).next().is_some() || self.retiring_paths.contains_key(path)
+        self.intents_for_key(path).next().is_some()
+            || self.retiring_keys.contains_key(&watcher_key(path))
     }
 
     pub fn intents_for_note(&self, note: &NoteId) -> impl Iterator<Item = &Intent> {
@@ -1667,8 +1676,36 @@ mod tests {
             .plan_intent(
                 PathBuf::from("Caf\u{00e9}/Menu.md"),
                 Action::Withdraw {
-                    expected: stamp,
+                    expected: stamp.clone(),
                     owner: CaptureOwner::Note(NoteId::from_bytes([22; 16])),
+                },
+            )
+            .unwrap();
+        let retiring_intent = journal
+            .plan_intent(
+                PathBuf::from("Notes/NewName.md"),
+                Action::Publish(Box::new(PublishAction {
+                    desired: DesiredFile {
+                        note: NoteId::from_bytes([23; 16]),
+                        revision: RevisionId::from_bytes([23; 16]),
+                        carrier_digest: ContentDigest::from_bytes([23; 32]),
+                        disk_digest: ContentDigest::from_bytes([24; 32]),
+                        conversion_path: None,
+                    },
+                    purpose: PublishPurpose::Note,
+                    expected: None,
+                    staged: None,
+                    retire: Some((PathBuf::from("Notes/OldName.md"), stamp.clone())),
+                    abandoned: false,
+                })),
+            )
+            .unwrap();
+        let alias_withdraw = journal
+            .plan_intent(
+                PathBuf::from("notes/oldname.md"),
+                Action::Withdraw {
+                    expected: stamp,
+                    owner: CaptureOwner::Note(NoteId::from_bytes([24; 16])),
                 },
             )
             .unwrap();
@@ -1693,6 +1730,16 @@ mod tests {
                 .next()
                 .is_none()
         );
+        assert!(journal.blocks_input(Path::new("notes/doc.md")));
+        assert!(journal.blocks_input(Path::new("Cafe\u{0301}/menu.md")));
+        assert!(journal.blocks_input(Path::new("NOTES/OLDNAME.MD")));
+        assert!(!journal.blocks_input(Path::new("notes/unrelated.md")));
+        // Independent withdrawal stays tied to the exact retiring path, not an alias.
+        assert!(journal.is_independent_withdrawal(&alias_withdraw));
+        journal.finish_intent(&alias_withdraw).unwrap();
+        assert!(journal.blocks_input(Path::new("notes/oldname.md")));
+        journal.finish_intent(&retiring_intent).unwrap();
+        assert!(!journal.blocks_input(Path::new("notes/oldname.md")));
         assert_eq!(
             journal
                 .intents_for_key(Path::new("notes/doc.md"))

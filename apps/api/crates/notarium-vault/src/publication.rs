@@ -5,11 +5,30 @@ use std::{
 
 use crate::{
     filesystem::{
-        CapturedFile, FileStamp, Publication, PublishMode, VaultDir, Withdrawal, same_file_content,
+        CapturedFile, FileStamp, ObservedFile, Publication, PublishMode, VaultDir, Withdrawal,
+        path_error, same_file_content,
     },
     journal::{Action, DesiredFile, Intent, Journal, PublishAction, PublishPurpose},
     paths::digest,
 };
+
+enum SlotRead {
+    Absent,
+    File(ObservedFile),
+    Unreadable,
+}
+
+fn read_slot(vault: &VaultDir, slot: &Path) -> io::Result<SlotRead> {
+    if vault.entry_kind(slot)?.is_none() {
+        return Ok(SlotRead::Absent);
+    }
+    match vault.read(slot, MAX_NOTE_BYTES) {
+        Ok(Some(file)) => Ok(SlotRead::File(file)),
+        Ok(None) => Ok(SlotRead::Absent),
+        Err(error) if path_error(&error) => Ok(SlotRead::Unreadable),
+        Err(error) => Err(error),
+    }
+}
 
 /// Constrain each file read independently of the event queue and SQL writer.
 pub(crate) const MAX_NOTE_BYTES: usize = notarium_core::document::MAX_BLOB_BYTES;
@@ -185,17 +204,16 @@ pub(crate) fn is_unapplied(vault: &VaultDir, intent: &Intent) -> io::Result<bool
     if action.staged.is_none() {
         return Ok(true);
     }
-    if let Some(expected) = &action.staged
-        && let Some(actual) = vault.read(&stage, MAX_NOTE_BYTES)?
-    {
-        return Ok(same_file_content(expected, &actual.stamp));
+    if let Some(expected) = &action.staged {
+        match read_slot(vault, &stage)? {
+            SlotRead::File(actual) => return Ok(same_file_content(expected, &actual.stamp)),
+            SlotRead::Unreadable => return Ok(false),
+            SlotRead::Absent => {}
+        }
     }
-    match (
-        &action.expected,
-        vault.read(&intent.target, MAX_NOTE_BYTES)?,
-    ) {
-        (None, None) => Ok(true),
-        (Some(expected), Some(actual)) => Ok(same_file_content(expected, &actual.stamp)),
+    match (&action.expected, read_slot(vault, &intent.target)?) {
+        (None, SlotRead::Absent) => Ok(true),
+        (Some(expected), SlotRead::File(actual)) => Ok(same_file_content(expected, &actual.stamp)),
         _ => Ok(false),
     }
 }
@@ -227,24 +245,30 @@ pub(crate) fn recover_installation(
     expected: Option<&FileStamp>,
     slot: &Path,
 ) -> io::Result<Placement> {
-    let mut captured = if let Some(file) = vault.read(slot, MAX_NOTE_BYTES)? {
-        if !expected.is_some_and(|old| same_file_content(old, &file.stamp)) {
-            return Ok(Placement::Conflict(Some(slot.to_owned())));
+    let mut captured = match read_slot(vault, slot)? {
+        SlotRead::File(file) => {
+            if !expected.is_some_and(|old| same_file_content(old, &file.stamp)) {
+                return Ok(Placement::Conflict(Some(slot.to_owned())));
+            }
+            Some(CapturedFile {
+                path: slot.to_owned(),
+                stamp: file.stamp,
+            })
         }
-        Some(CapturedFile {
-            path: slot.to_owned(),
-            stamp: file.stamp,
-        })
-    } else if let Some(recovered) = vault.recovered_capture(slot)? {
-        let Some(expected) = expected else {
-            return Ok(Placement::Conflict(Some(recovered)));
-        };
-        Some(CapturedFile {
-            path: slot.to_owned(),
-            stamp: expected.clone(),
-        })
-    } else {
-        None
+        SlotRead::Unreadable => return Ok(Placement::Conflict(Some(slot.to_owned()))),
+        SlotRead::Absent => {
+            if let Some(recovered) = vault.recovered_capture(slot)? {
+                let Some(expected) = expected else {
+                    return Ok(Placement::Conflict(Some(recovered)));
+                };
+                Some(CapturedFile {
+                    path: slot.to_owned(),
+                    stamp: expected.clone(),
+                })
+            } else {
+                None
+            }
+        }
     };
     // A Unix exchange always leaves the displaced inode at the stage name.
     // Finding only the new target proves publication, not disposal. Carry
@@ -266,8 +290,9 @@ fn capture_if_changed(
     slot: &Path,
     stage: &FileStamp,
 ) -> io::Result<Option<PathBuf>> {
-    match vault.read(slot, MAX_NOTE_BYTES)? {
-        Some(file) if !same_file_content(&file.stamp, stage) => Ok(Some(slot.to_owned())),
+    match read_slot(vault, slot)? {
+        SlotRead::File(file) if !same_file_content(&file.stamp, stage) => Ok(Some(slot.to_owned())),
+        SlotRead::Unreadable => Ok(Some(slot.to_owned())),
         _ => Ok(None),
     }
 }
@@ -288,16 +313,23 @@ pub(crate) fn remove(vault: &VaultDir, intent: &Intent) -> io::Result<Removal> {
             stamp: expected.clone(),
         }));
     }
-    if let Some(capture) = vault.read(&slot, MAX_NOTE_BYTES)? {
-        vault.sync_parent(&slot)?;
-        return Ok(if same_file_content(&capture.stamp, expected) {
-            Removal::Withdrawn(CapturedFile {
-                path: slot,
-                stamp: capture.stamp,
-            })
-        } else {
-            Removal::Conflict(Some(slot))
-        });
+    match read_slot(vault, &slot)? {
+        SlotRead::File(capture) => {
+            vault.sync_parent(&slot)?;
+            return Ok(if same_file_content(&capture.stamp, expected) {
+                Removal::Withdrawn(CapturedFile {
+                    path: slot,
+                    stamp: capture.stamp,
+                })
+            } else {
+                Removal::Conflict(Some(slot))
+            });
+        }
+        SlotRead::Unreadable => {
+            vault.sync_parent(&slot)?;
+            return Ok(Removal::Conflict(Some(slot)));
+        }
+        SlotRead::Absent => {}
     }
     if intent.disposing {
         return Ok(Removal::Withdrawn(CapturedFile {
@@ -328,4 +360,174 @@ fn invalid() -> io::Error {
         io::ErrorKind::InvalidData,
         "invalid vault publication record",
     )
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::{
+        fs,
+        os::unix::fs::{PermissionsExt, symlink},
+        path::{Path, PathBuf},
+    };
+
+    use notarium_canonical::vault::VaultBinding;
+    use notarium_core::{
+        epoch::DataRoot,
+        ids::{ContentDigest, HistoryIncarnation, NoteId, RevisionId, SpaceId, SpaceSeq},
+        model::HistoryScope,
+    };
+
+    use super::*;
+    use crate::{
+        filesystem::ValidatedRoots,
+        journal::{CaptureOwner, DesiredFile, Journal},
+        paths::{digest, file_identity},
+    };
+
+    fn setup() -> (tempfile::TempDir, PathBuf, ValidatedRoots, Journal) {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let vault_path = root.join("vault");
+        fs::create_dir(&vault_path).unwrap();
+        let data = DataRoot::new(root.join("private"));
+        let roots = ValidatedRoots::open(&data, Some(&vault_path)).unwrap();
+        let vault = roots.vault().unwrap();
+        let binding = VaultBinding {
+            scope: HistoryScope {
+                space_id: SpaceId::from_bytes([71; 16]),
+                incarnation: HistoryIncarnation::from_bytes([72; 16]),
+            },
+            generation: ContentDigest::from_bytes([73; 32]),
+            root_identity: file_identity(&vault.root_identity()),
+            cursor: SpaceSeq::ZERO,
+        };
+        let journal = Journal::open(roots.private_dir(), &binding).unwrap();
+        (temp, vault_path, roots, journal)
+    }
+
+    #[test]
+    fn slot_captures_with_directory_symlink_oversized_or_unreadable_file_preserve_slot_path() {
+        let (_temp, vault_root, roots, mut journal) = setup();
+        let vault = roots.vault().unwrap();
+        let is_root = rustix::process::geteuid().as_raw() == 0;
+        let note = NoteId::from_bytes([74; 16]);
+        let rev = RevisionId::from_bytes([75; 16]);
+
+        let cases = ["dir", "symlink", "oversized", "mode000"];
+        for case in cases {
+            if case == "mode000" && is_root {
+                continue;
+            }
+            let target = PathBuf::from(format!("{case}.md"));
+            let abs_target = vault_root.join(&target);
+            fs::write(&abs_target, b"old-content").unwrap();
+            let old_stamp = vault.read(&target, MAX_NOTE_BYTES).unwrap().unwrap().stamp;
+            let new_bytes = b"new-content";
+            let desired = DesiredFile {
+                note: note.clone(),
+                revision: rev.clone(),
+                carrier_digest: digest(new_bytes),
+                disk_digest: digest(new_bytes),
+                conversion_path: None,
+            };
+            let mut intent = plan(
+                &mut journal,
+                target.clone(),
+                Some(old_stamp.clone()),
+                desired,
+                PublishPurpose::Note,
+                None,
+            )
+            .unwrap();
+            let op_slot = slot(&intent).unwrap();
+            let abs_slot = vault_root.join(&op_slot);
+            let staged_stamp = vault.stage(&target, &op_slot, new_bytes).unwrap();
+            if let Action::Publish(action) = &mut intent.action {
+                action.staged = Some(staged_stamp.clone());
+            }
+            journal.save_intent(&intent).unwrap();
+
+            // Simulate post-exchange state: new_bytes installed at target, special/unreadable
+            // user object displaced into op_slot.
+            fs::remove_file(&abs_slot).unwrap();
+            match case {
+                "dir" => fs::create_dir(&abs_slot).unwrap(),
+                "symlink" => symlink(vault_root.join("outside.txt"), &abs_slot).unwrap(),
+                "oversized" => {
+                    let f = fs::File::create(&abs_slot).unwrap();
+                    f.set_len((MAX_NOTE_BYTES + 1) as u64).unwrap();
+                }
+                "mode000" => {
+                    fs::write(&abs_slot, b"secret-user-edit").unwrap();
+                    fs::set_permissions(&abs_slot, fs::Permissions::from_mode(0o000)).unwrap();
+                }
+                _ => unreachable!(),
+            }
+
+            // capture_if_changed, recover_installation, and is_unapplied must preserve op_slot
+            // instead of returning Err(path_error).
+            let captured = capture_if_changed(vault, &op_slot, &staged_stamp).unwrap();
+            assert_eq!(captured, Some(op_slot.clone()), "case={case}");
+            let recovered =
+                recover_installation(vault, staged_stamp.clone(), Some(&old_stamp), &op_slot)
+                    .unwrap();
+            assert!(
+                matches!(recovered, Placement::Conflict(Some(ref p)) if p == &op_slot),
+                "case={case}"
+            );
+            assert!(!is_unapplied(vault, &intent).unwrap(), "case={case}");
+
+            // Removal recovery must also preserve the unreadable captured slot.
+            let withdraw = journal
+                .plan_intent(
+                    target.clone(),
+                    Action::Withdraw {
+                        expected: old_stamp.clone(),
+                        owner: CaptureOwner::Note(note.clone()),
+                    },
+                )
+                .unwrap();
+            let w_slot = slot(&withdraw).unwrap();
+            let abs_w_slot = vault_root.join(&w_slot);
+            match case {
+                "dir" => fs::create_dir(&abs_w_slot).unwrap(),
+                "symlink" => symlink(vault_root.join("outside.txt"), &abs_w_slot).unwrap(),
+                "oversized" => {
+                    let f = fs::File::create(&abs_w_slot).unwrap();
+                    f.set_len((MAX_NOTE_BYTES + 1) as u64).unwrap();
+                }
+                "mode000" => {
+                    fs::write(&abs_w_slot, b"secret-user-edit").unwrap();
+                    fs::set_permissions(&abs_w_slot, fs::Permissions::from_mode(0o000)).unwrap();
+                }
+                _ => unreachable!(),
+            }
+            let removal = remove(vault, &withdraw).unwrap();
+            assert!(
+                matches!(removal, Removal::Conflict(Some(ref p)) if p == &w_slot),
+                "case={case}"
+            );
+
+            // Restore permissions before cleanup.
+            if case == "mode000" {
+                fs::set_permissions(&abs_slot, fs::Permissions::from_mode(0o600)).unwrap();
+                fs::set_permissions(&abs_w_slot, fs::Permissions::from_mode(0o600)).unwrap();
+            }
+            journal.finish_intent(&intent).unwrap();
+            journal.finish_intent(&withdraw).unwrap();
+        }
+
+        // An inaccessible parent directory must still propagate PermissionDenied, not mask it.
+        if !is_root {
+            let sub = vault_root.join("locked");
+            fs::create_dir(&sub).unwrap();
+            fs::set_permissions(&sub, fs::Permissions::from_mode(0o000)).unwrap();
+            let err = read_slot(vault, Path::new("locked/.notarium-stage-deadbeef"));
+            fs::set_permissions(&sub, fs::Permissions::from_mode(0o700)).unwrap();
+            assert_eq!(
+                err.err().map(|e| e.kind()),
+                Some(io::ErrorKind::PermissionDenied)
+            );
+        }
+    }
 }

@@ -31,7 +31,9 @@ use tokio::{
 };
 
 use crate::{
-    filesystem::{GitBusy, ValidatedRoots, VaultDir, random_digest, validate_relative_path},
+    filesystem::{
+        EntryFingerprint, GitBusy, ValidatedRoots, VaultDir, random_digest, validate_relative_path,
+    },
     journal::{
         Action, ConflictReason, DiskConflict, Intent, Journal, MAX_ENTRY_BYTES, PublishPurpose,
         read_record, write_record,
@@ -552,9 +554,20 @@ impl<'a> Worker<'a> {
         self.deferred.extend(notes);
     }
 
+    pub(super) fn release_move_waiters(&mut self, targets: impl IntoIterator<Item = PathBuf>) {
+        for target in targets {
+            if let Ok(portable) = vault_path(&target) {
+                let notes = self.release_waiters(&portable.key);
+                self.deferred.extend(notes);
+            }
+        }
+    }
+
     pub(super) fn clear_move_claims(&mut self, note: &NoteId) -> Result<(), VaultError> {
         self.journal.clear_move(note)?;
-        self.unresolved_moves.remove(note);
+        if let Some(claims) = self.unresolved_moves.remove(note) {
+            self.release_move_waiters(claims.into_targets());
+        }
         Ok(())
     }
 
@@ -572,12 +585,18 @@ impl<'a> Worker<'a> {
                     )
                 })
                 .collect();
+            let mut pruned_targets = Vec::new();
             self.unresolved_moves.retain(|note, claims| {
-                self.journal.intents_for_note(note).next().is_some()
+                let keep = self.journal.intents_for_note(note).next().is_some()
                     || live_by_note.get(note).is_some_and(|&(source, identity)| {
                         claims.previous == Path::new(source) && claims.identity == identity
-                    })
+                    });
+                if !keep {
+                    pruned_targets.extend(claims.targets().cloned());
+                }
+                keep
             });
+            self.release_move_waiters(pruned_targets);
         }
         Ok(())
     }
@@ -750,6 +769,7 @@ impl<'a> Worker<'a> {
     async fn sync_step(&mut self, dirty: &mut Dirty, reconcile: bool) -> Result<bool, VaultError> {
         self.resolved_folders.clear();
         if self.git_busy() {
+            self.deferred_feed_since = None;
             if !self.reported(SyncPhase::WaitingForGit) {
                 self.report(SyncPhase::WaitingForGit);
             }
@@ -970,7 +990,7 @@ impl<'a> Worker<'a> {
         let handoffs = refreshed;
         self.handoffs.index = disk::index_handoffs(&handoffs);
         let pass1_disk = self.enumerate_disk(Path::new(""), true)?;
-        let mut paths = pass1_disk.clone();
+        let mut paths: HashSet<PathBuf> = pass1_disk.keys().cloned().collect();
         self.include_prior_conflicts(&mut paths, Path::new(""));
         self.add_previous_paths(&mut paths, None).await?;
         dirty.merge(self.watcher.take());
@@ -1072,7 +1092,7 @@ impl<'a> Worker<'a> {
 
     async fn finish_reconcile_pass2(
         &mut self,
-        pass1_disk: &HashSet<PathBuf>,
+        pass1_disk: &HashMap<PathBuf, EntryFingerprint>,
         handoffs: &[VaultHandoff],
         dirty: &mut Dirty,
     ) -> Result<bool, VaultError> {
@@ -1086,8 +1106,8 @@ impl<'a> Worker<'a> {
         }
         if !self.retry_paths.is_empty() || handoffs.iter().any(|handoff| handoff.new_note.is_none())
         {
-            for path in self.enumerate_disk(Path::new(""), false)? {
-                if !pass1_disk.contains(&path) {
+            for (path, fingerprint) in self.enumerate_disk(Path::new(""), false)? {
+                if pass1_disk.get(&path) != Some(&fingerprint) {
                     tail.paths.insert(path);
                 }
             }
@@ -1666,6 +1686,7 @@ mod tests {
         assert!(worker.reconcile_all(&mut dirty).await.unwrap());
         let a_id = worker.known["dir2/a.md"].note.clone();
         let purged_id = worker.known["dir2/purged.md"].note.clone();
+        let mut pass1_disk = worker.enumerate_disk(Path::new(""), false).unwrap();
         drop(worker);
 
         // Perform the cross-directory move with no watcher running so Pass 2 cannot rely on
@@ -1676,10 +1697,7 @@ mod tests {
             .add_previous_paths(&mut HashSet::new(), None)
             .await
             .unwrap();
-        let mut pass1_disk: HashSet<PathBuf> = (0..10)
-            .map(|index| PathBuf::from(format!("unchanged-{index:02}.md")))
-            .collect();
-        pass1_disk.insert(PathBuf::from("dir2/purged.md"));
+        pass1_disk.remove(Path::new("dir2/a.md"));
         worker.retry_paths.insert(PathBuf::from("dir2/a.md"));
 
         let hashed_before = worker.work.hashed_files;
@@ -1711,6 +1729,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(moved_obs.path.relative, "dir1/a.md");
+        let mut pass1_disk = worker.enumerate_disk(Path::new(""), false).unwrap();
         drop(worker);
 
         // Purge dir2/purged.md and move + edit it to dir1/purged.md offline before Pass 2 with
@@ -1742,7 +1761,6 @@ mod tests {
         assert!(handoffs[0].new_note.is_none());
         worker.handoffs.index = disk::index_handoffs(&handoffs);
         pass1_disk.remove(Path::new("dir2/purged.md"));
-        pass1_disk.insert(PathBuf::from("dir1/a.md"));
         worker.retry_paths.clear();
         worker.inventory_incomplete = false;
 
@@ -1827,6 +1845,20 @@ mod tests {
                 .contains("# Alpha v2 canonical\n")
         );
 
+        // WaitingForGit must clear a stale deferred_feed_since so post-git watcher events
+        // receive a fresh grace window.
+        fs::create_dir(env.root.join(".git")).unwrap();
+        let git_lock = env.root.join(".git/index.lock");
+        fs::write(&git_lock, b"").unwrap();
+        worker.deferred_feed_since = Some(
+            Instant::now()
+                .checked_sub(MAX_FEED_DEFER + Duration::from_millis(10))
+                .expect("monotonic clock supports subtracting MAX_FEED_DEFER"),
+        );
+        assert!(!worker.sync_step(&mut empty, false).await.unwrap());
+        assert!(worker.deferred_feed_since.is_none());
+        fs::remove_file(&git_lock).unwrap();
+
         drop(worker);
         env.runtime.shutdown().await.unwrap();
     }
@@ -1904,7 +1936,7 @@ mod tests {
         let mut tail_dirty = Dirty::default();
         assert!(
             worker
-                .finish_reconcile_pass2(&HashSet::new(), &[], &mut tail_dirty)
+                .finish_reconcile_pass2(&HashMap::new(), &[], &mut tail_dirty)
                 .await
                 .unwrap()
         );
@@ -2016,7 +2048,7 @@ mod tests {
                 PathBuf::from("Cafe\u{0301}.md"),
                 Action::Withdraw {
                     expected: cafe_stamp,
-                    owner: crate::journal::CaptureOwner::Note(alpha_id),
+                    owner: crate::journal::CaptureOwner::Note(alpha_id.clone()),
                 },
             )
             .unwrap();
@@ -2030,6 +2062,371 @@ mod tests {
             fs::read_to_string(&beta_path)
                 .unwrap()
                 .contains("# Beta v2\n")
+        );
+
+        // Input-admission and direct place() barriers must also fold case and Unicode aliases.
+        fs::write(env.root.join("AliasBlock.md"), "# Conflicting alias\n").unwrap();
+        worker
+            .conflict(
+                Path::new("AliasBlock.md"),
+                ConflictReason::ChangedWhilePublishing,
+                None,
+            )
+            .unwrap();
+        assert!(worker.blocks_ordinary_input(Path::new("aliasblock.md"), false));
+        assert!(worker.blocks_ordinary_input(Path::new("aliasblock.md"), true));
+        // include_prior_conflicts on a file event must pull in its case alias conflict.
+        let mut prior = HashSet::new();
+        worker.include_prior_conflicts(&mut prior, Path::new("aliasblock.md"));
+        assert!(prior.contains(Path::new("AliasBlock.md")));
+        // Attempting to admit aliasblock.md via process_dirty must NOT import a new note.
+        fs::write(env.root.join("aliasblock.md"), "# Blocked alias\n").unwrap();
+        let before_cursor = worker
+            .store
+            .vault_head(&test_context(&env.scope))
+            .await
+            .unwrap();
+        worker
+            .process_dirty(Dirty {
+                paths: HashSet::from([PathBuf::from("aliasblock.md")]),
+                ..Dirty::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            worker
+                .store
+                .vault_head(&test_context(&env.scope))
+                .await
+                .unwrap(),
+            before_cursor
+        );
+        // Even with its own ClaimedPurgedIdentity, aliasblock.md must still stay blocked by
+        // AliasBlock.md's ChangedWhilePublishing conflict.
+        worker
+            .conflict(
+                Path::new("aliasblock.md"),
+                ConflictReason::ClaimedPurgedIdentity,
+                None,
+            )
+            .unwrap();
+        assert!(worker.blocks_ordinary_input(Path::new("aliasblock.md"), true));
+        worker.clear_conflict(Path::new("aliasblock.md")).unwrap();
+        worker.clear_conflict(Path::new("AliasBlock.md")).unwrap();
+        fs::remove_file(env.root.join("aliasblock.md")).unwrap();
+        fs::remove_file(env.root.join("AliasBlock.md")).unwrap();
+
+        // Direct Worker::place() on a case alias of an active intent must reject with
+        // UnresolvedPublication instead of racing with it.
+        let beta_stamp = worker
+            .read_disk(Path::new("beta.md"))
+            .unwrap()
+            .unwrap()
+            .stamp;
+        let alias_intent = worker
+            .journal
+            .plan_intent(
+                PathBuf::from("DirectPlace.md"),
+                Action::Withdraw {
+                    expected: beta_stamp,
+                    owner: crate::journal::CaptureOwner::Note(beta_id.clone()),
+                },
+            )
+            .unwrap();
+        let body = b"# Direct place\n";
+        let placed = worker
+            .place(
+                PathBuf::from("directplace.md"),
+                None,
+                crate::journal::DesiredFile {
+                    note: alpha_id.clone(),
+                    revision: RevisionId::from_bytes([116; 16]),
+                    carrier_digest: crate::paths::digest(body),
+                    disk_digest: crate::paths::digest(body),
+                    conversion_path: None,
+                },
+                PublishPurpose::ConflictCopy,
+                None,
+                body,
+            )
+            .unwrap();
+        assert!(placed.is_none());
+        assert!(
+            worker
+                .journal
+                .conflicts()
+                .get("directplace.md")
+                .is_some_and(|issue| issue.reason == ConflictReason::UnresolvedPublication)
+        );
+        worker.journal.finish_intent(&alias_intent).unwrap();
+        worker.clear_conflict(Path::new("directplace.md")).unwrap();
+
+        drop(worker);
+        env.runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reconcile_pass2_discovers_unnotified_overwrite_of_existing_pass1_path() {
+        let env = TestEnv::open().await;
+        fs::create_dir(env.root.join("dir2")).unwrap();
+        fs::write(env.root.join("dir2/a.md"), "# Live note A\n").unwrap();
+        fs::write(env.root.join("dir2/purged.md"), "# Purged note P\n").unwrap();
+        for index in 0..10 {
+            fs::write(
+                env.root.join(format!("unchanged-{index:02}.md")),
+                format!("# Unchanged {index}\n"),
+            )
+            .unwrap();
+        }
+        let mut worker = env.open_worker().await;
+        let mut dirty = Dirty::default();
+        assert!(worker.reconcile_all(&mut dirty).await.unwrap());
+        let a_id = worker.known["dir2/a.md"].note.clone();
+        let purged_id = worker.known["dir2/purged.md"].note.clone();
+        let pass1_disk = worker.enumerate_disk(Path::new(""), false).unwrap();
+        assert!(pass1_disk.contains_key(Path::new("unchanged-00.md")));
+        drop(worker);
+
+        // Scenario A: rename dir2/a.md directly onto existing pass1_disk path unchanged-00.md
+        // while no OS watcher event has arrived yet.
+        fs::rename(env.root.join("dir2/a.md"), env.root.join("unchanged-00.md")).unwrap();
+        let mut worker = env.open_worker().await;
+        worker
+            .add_previous_paths(&mut HashSet::new(), None)
+            .await
+            .unwrap();
+        worker.retry_paths.insert(PathBuf::from("dir2/a.md"));
+
+        let hashed_before = worker.work.hashed_files;
+        let mut tail_dirty = Dirty::default();
+        assert!(
+            worker
+                .finish_reconcile_pass2(&pass1_disk, &[], &mut tail_dirty)
+                .await
+                .unwrap()
+        );
+        let hashed_delta = worker.work.hashed_files - hashed_before;
+        assert!(
+            hashed_delta > 0 && hashed_delta < 10,
+            "pass 2 must inspect only changed fingerprints without rehashing unchanged notes: delta={hashed_delta}"
+        );
+        let ctx = test_context(&env.scope);
+        assert!(
+            env.store
+                .read_vault_note(&ctx, &a_id)
+                .await
+                .unwrap()
+                .is_some(),
+            "overwriting an existing pass1 path must not trash the moved live note"
+        );
+        assert!(
+            worker
+                .journal
+                .conflicts()
+                .get("unchanged-00.md")
+                .is_some_and(|issue| issue.reason == ConflictReason::NameCollision)
+        );
+        drop(worker);
+
+        // Scenario B: purge dir2/purged.md and rename it onto existing pass1_disk path
+        // unchanged-01.md offline with empty retry_paths.
+        env.store
+            .delete_note(
+                ctx.clone(),
+                Mutation {
+                    identity: test_identity(&env.scope, 117),
+                    preconditions: Preconditions::default(),
+                    input: DeleteNote {
+                        note: purged_id,
+                        disposition: DeleteDisposition::Purge,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        let mut worker = env.open_worker().await;
+        let pass1_disk = worker.enumerate_disk(Path::new(""), false).unwrap();
+        assert!(pass1_disk.contains_key(Path::new("unchanged-01.md")));
+        drop(worker);
+
+        let overwritten_purged = env.root.join("unchanged-01.md");
+        fs::rename(env.root.join("dir2/purged.md"), &overwritten_purged).unwrap();
+        let body = fs::read_to_string(&overwritten_purged).unwrap();
+        fs::write(&overwritten_purged, format!("{body}\nEdited after move\n")).unwrap();
+        let mut worker = env.open_worker().await;
+        let handoffs = HandoffTracker::load(&worker.store, &ctx, &worker.binding)
+            .await
+            .unwrap();
+        assert_eq!(handoffs.len(), 1);
+        assert!(handoffs[0].new_note.is_none());
+        worker.handoffs.index = disk::index_handoffs(&handoffs);
+        worker.retry_paths.clear();
+        worker.inventory_incomplete = false;
+
+        let hashed_before = worker.work.hashed_files;
+        assert!(
+            worker
+                .finish_reconcile_pass2(&pass1_disk, &handoffs, &mut tail_dirty)
+                .await
+                .unwrap()
+        );
+        let hashed_delta = worker.work.hashed_files - hashed_before;
+        assert!(
+            hashed_delta > 0 && hashed_delta < 10,
+            "purge pass 2 must not rehash unchanged notes: delta={hashed_delta}"
+        );
+        assert!(
+            worker.inventory_incomplete,
+            "moved purged file overwriting an existing pass1 path must block purge completion"
+        );
+        assert!(
+            worker
+                .journal
+                .conflicts()
+                .get("unchanged-01.md")
+                .is_some_and(|issue| issue.reason == ConflictReason::ClaimedPurgedIdentity)
+        );
+        drop(worker);
+        env.runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn waiting_for_path_releases_when_foreign_move_claims_clear() {
+        let env = TestEnv::open().await;
+        let a_id = env.create("a", 120, "# Note A\n").await;
+        let mut worker = env.open_worker().await;
+        let mut dirty = Dirty::default();
+        assert!(worker.reconcile_all(&mut dirty).await.unwrap());
+        let a_obs = worker.known["a.md"].clone();
+
+        // Park note B behind A's unresolved move claim on b.md (with no conflict on b.md).
+        worker.claim_move(&a_obs, Path::new("b.md"), true, false);
+        let b_id = env.create("b", 121, "# Note B\n").await;
+        worker.materialize(&b_id).await.unwrap();
+        assert!(!env.root.join("b.md").exists());
+        assert!(
+            worker
+                .waiting_for_path
+                .get("b.md")
+                .is_some_and(|waiting| waiting.publication.contains(&b_id))
+        );
+
+        // Clearing A's move claim via include_move_claims must release B into deferred.
+        let mut paths = HashSet::from([PathBuf::from("b.md")]);
+        worker.include_move_claims(&mut paths);
+        assert!(!worker.unresolved_moves.contains_key(&a_id));
+        assert!(!worker.waiting_for_path.contains_key("b.md"));
+        assert!(worker.deferred.contains(&b_id));
+        assert!(worker.resume_deferred().await.unwrap());
+        assert!(
+            fs::read_to_string(env.root.join("b.md"))
+                .unwrap()
+                .contains("# Note B\n")
+        );
+
+        // Clearing A's move claim via clear_move_claims must likewise release waiting note C.
+        worker.claim_move(&a_obs, Path::new("c.md"), true, false);
+        let c_id = env.create("c", 122, "# Note C\n").await;
+        worker.materialize(&c_id).await.unwrap();
+        assert!(!env.root.join("c.md").exists());
+        assert!(
+            worker
+                .waiting_for_path
+                .get("c.md")
+                .is_some_and(|waiting| waiting.publication.contains(&c_id))
+        );
+        worker.clear_move_claims(&a_id).unwrap();
+        assert!(!worker.waiting_for_path.contains_key("c.md"));
+        assert!(worker.deferred.contains(&c_id));
+        assert!(worker.resume_deferred().await.unwrap());
+        assert!(
+            fs::read_to_string(env.root.join("c.md"))
+                .unwrap()
+                .contains("# Note C\n")
+        );
+
+        drop(worker);
+        env.runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn corrupted_purged_encrypted_note_claims_purged_identity_and_blocks_purge() {
+        let env = TestEnv::open().await;
+        let armor = include_str!("../../notarium-syntax/tests/fixtures/age-v1.asc");
+        let encrypted = format!("---\nclass: encrypted-note\n---\n\n```age\n{armor}```\n");
+        let secret_id = NoteId::from_bytes([125; 16]);
+        let ctx = test_context(&env.scope);
+        env.store
+            .create_note(
+                ctx.clone(),
+                Mutation {
+                    identity: test_identity(&env.scope, 125),
+                    preconditions: Preconditions::default(),
+                    input: CreateNote {
+                        folder_page: false,
+                        note: secret_id.clone(),
+                        parent: None,
+                        slug: "secret".into(),
+                        class: DocClass::EncryptedNote,
+                        carrier: encrypted,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+
+        let mut worker = env.open_worker().await;
+        let mut dirty = Dirty::default();
+        assert!(worker.reconcile_all(&mut dirty).await.unwrap());
+        assert!(env.root.join("secret.md").exists());
+        drop(worker);
+
+        // Purge the encrypted note, delete the original file, and leave a copied file at a
+        // new path/inode whose header still claims `notarium-id: secret_id` but whose body
+        // fails encrypted carrier validation.
+        env.store
+            .delete_note(
+                ctx.clone(),
+                Mutation {
+                    identity: test_identity(&env.scope, 126),
+                    preconditions: Preconditions::default(),
+                    input: DeleteNote {
+                        note: secret_id.clone(),
+                        disposition: DeleteDisposition::Purge,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        fs::remove_file(env.root.join("secret.md")).unwrap();
+        fs::write(
+            env.root.join("copied-corrupt.md"),
+            format!(
+                "---\nclass: encrypted-note\nnotarium-id: {secret_id}\n---\n\nplaintext outside age block\n"
+            ),
+        )
+        .unwrap();
+
+        let mut worker = env.open_worker().await;
+        let mut dirty = Dirty::default();
+        assert!(worker.reconcile_all(&mut dirty).await.unwrap());
+        assert!(worker.inventory_incomplete);
+        assert!(
+            worker
+                .journal
+                .conflicts()
+                .get("copied-corrupt.md")
+                .is_some_and(|issue| issue.reason == ConflictReason::ClaimedPurgedIdentity),
+            "expected ClaimedPurgedIdentity, got {:?}",
+            worker.journal.conflicts().get("copied-corrupt.md")
+        );
+        assert!(
+            env.store
+                .vault_handoff_for(&ctx, &worker.binding, &secret_id)
+                .await
+                .unwrap()
+                .is_some(),
+            "ordinary purge handoff must not complete while a corrupted file claims its notarium-id"
         );
 
         drop(worker);

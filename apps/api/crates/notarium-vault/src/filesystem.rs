@@ -97,10 +97,71 @@ pub(crate) enum EntryKind {
     Special,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct EntryFingerprint {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    mode: u32,
+    #[cfg(unix)]
+    uid: u32,
+    #[cfg(unix)]
+    gid: u32,
+    #[cfg(unix)]
+    nlink: u64,
+    #[cfg(unix)]
+    mtime: i64,
+    #[cfg(unix)]
+    mtime_nsec: i64,
+    #[cfg(unix)]
+    ctime: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+    #[cfg(windows)]
+    last_write_time: u64,
+    #[cfg(windows)]
+    file_attributes: u32,
+    len: u64,
+}
+
+impl EntryFingerprint {
+    pub(crate) fn from_metadata(metadata: &Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            use cap_std::fs::MetadataExt as _;
+            Self {
+                dev: metadata.dev(),
+                ino: metadata.ino(),
+                mode: metadata.mode(),
+                uid: metadata.uid(),
+                gid: metadata.gid(),
+                nlink: metadata.nlink(),
+                mtime: metadata.mtime(),
+                mtime_nsec: metadata.mtime_nsec(),
+                ctime: metadata.ctime(),
+                ctime_nsec: metadata.ctime_nsec(),
+                len: metadata.len(),
+            }
+        }
+        #[cfg(windows)]
+        {
+            use cap_std::fs::MetadataExt as _;
+            Self {
+                last_write_time: metadata.last_write_time(),
+                file_attributes: metadata.file_attributes(),
+                len: metadata.len(),
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct VaultEntry {
     pub(crate) name: OsString,
     pub(crate) kind: EntryKind,
+    pub(crate) fingerprint: EntryFingerprint,
 }
 
 macro_rules! publication_types {
@@ -433,7 +494,12 @@ impl VaultDir {
                 continue;
             };
             let kind = entry_kind(&info);
-            entries.push(VaultEntry { name, kind });
+            let fingerprint = EntryFingerprint::from_metadata(&info);
+            entries.push(VaultEntry {
+                name,
+                kind,
+                fingerprint,
+            });
         }
         Ok(entries)
     }
@@ -461,7 +527,12 @@ impl VaultDir {
                 continue;
             };
             let kind = entry_kind(&info);
-            entries.push(VaultEntry { name, kind });
+            let fingerprint = EntryFingerprint::from_metadata(&info);
+            entries.push(VaultEntry {
+                name,
+                kind,
+                fingerprint,
+            });
         }
         Ok(entries)
     }
@@ -671,11 +742,11 @@ impl VaultDir {
             }
         }
         sync_dir(&parent)?;
-        let Some(published) = read_matching_stamp(&parent, target_name, staged)? else {
+        let Some(published) = read_post_mutation_stamp(&parent, target_name, staged)? else {
             return Ok(Publication::Conflict);
         };
         let displaced = if let Some(expected) = expected {
-            let Some(stamp) = read_matching_stamp(&parent, stage_name, expected)? else {
+            let Some(stamp) = read_post_mutation_stamp(&parent, stage_name, expected)? else {
                 return Ok(Publication::Conflict);
             };
             Some(CapturedFile {
@@ -714,7 +785,7 @@ impl VaultDir {
         self.check_git()?;
         platform::rename_no_replace(&parent, target_name, slot_name)?;
         sync_dir(&parent)?;
-        let Some(stamp) = read_matching_stamp(&parent, slot_name, expected)? else {
+        let Some(stamp) = read_post_mutation_stamp(&parent, slot_name, expected)? else {
             return Ok(Withdrawal::CapturedConflict);
         };
         Ok(Withdrawal::Captured(CapturedFile {
@@ -1038,6 +1109,26 @@ fn read_matching_stamp(
     name: &OsStr,
     stamp: &FileStamp,
 ) -> io::Result<Option<FileStamp>> {
+    read_stamp_matching(parent, name, stamp, false)
+}
+
+fn read_post_mutation_stamp(
+    parent: &Dir,
+    name: &OsStr,
+    stamp: &FileStamp,
+) -> io::Result<Option<FileStamp>> {
+    // After a rename/exchange + sync_dir succeeded, an unreadable captured
+    // entry (e.g. a raced chmod 0000 file) cannot match the expected stamp
+    // and must be reported as a conflict rather than an error that hides it.
+    read_stamp_matching(parent, name, stamp, true)
+}
+
+fn read_stamp_matching(
+    parent: &Dir,
+    name: &OsStr,
+    stamp: &FileStamp,
+    post_mutation: bool,
+) -> io::Result<Option<FileStamp>> {
     let max =
         usize::try_from(stamp.size).map_err(|_| invalid("file size exceeds platform limit"))?;
     match observe(parent, name, max) {
@@ -1047,7 +1138,7 @@ fn read_matching_stamp(
             if matches!(
                 error.kind(),
                 io::ErrorKind::InvalidInput | io::ErrorKind::AlreadyExists
-            ) =>
+            ) || (post_mutation && error.kind() == io::ErrorKind::PermissionDenied) =>
         {
             Ok(None)
         }

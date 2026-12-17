@@ -24,7 +24,7 @@ use notarium_core::{
 use super::{PAGE, VaultError, Worker};
 use crate::{
     carrier::{self, NoteCarrier},
-    filesystem::{EntryKind, FileStamp, ObservedFile, path_error},
+    filesystem::{EntryFingerprint, EntryKind, FileStamp, ObservedFile, path_error},
     journal::{Action, ConflictReason, PendingMove, PublishPurpose},
     paths::{
         PathUse, digest, file_identity, file_stamp, is_note, note_path, path_use, same_file,
@@ -115,6 +115,14 @@ impl MoveClaims {
         self.target_keys.contains(&watcher_key(path))
     }
 
+    pub(super) fn targets(&self) -> impl Iterator<Item = &PathBuf> {
+        self.targets.iter()
+    }
+
+    pub(super) fn into_targets(self) -> HashSet<PathBuf> {
+        self.targets
+    }
+
     fn is_unique_for(&self, path: &Path) -> bool {
         self.targets.len() == 1
             || (self.readable_targets.len() == 1
@@ -175,7 +183,7 @@ impl Worker<'_> {
     // A folder event need not include its children. The journal is the
     // only source of former paths for blocked, unbound files.
     pub(super) fn include_prior_conflicts(&self, paths: &mut HashSet<PathBuf>, directory: &Path) {
-        for issue in self.journal.conflicts_under(directory) {
+        for issue in self.journal.conflicts_in_subtree(directory) {
             if issue.preserved_path.is_none()
                 && matches!(
                     issue.reason,
@@ -193,7 +201,7 @@ impl Worker<'_> {
     }
 
     pub(super) fn inventory(&mut self, prefix: &Path) -> Result<HashSet<PathBuf>, VaultError> {
-        let mut paths = self.enumerate_disk(prefix, true)?;
+        let mut paths: HashSet<PathBuf> = self.enumerate_disk(prefix, true)?.into_keys().collect();
         if prefix.as_os_str().is_empty() {
             self.include_prior_conflicts(&mut paths, prefix);
         }
@@ -204,8 +212,8 @@ impl Worker<'_> {
         &mut self,
         prefix: &Path,
         clear_resolved_unsafe: bool,
-    ) -> Result<HashSet<PathBuf>, VaultError> {
-        let mut paths = HashSet::new();
+    ) -> Result<HashMap<PathBuf, EntryFingerprint>, VaultError> {
+        let mut paths = HashMap::new();
         let mut unseen = HashSet::new();
         if clear_resolved_unsafe && prefix.as_os_str().is_empty() {
             for issue in self.journal.conflicts().values() {
@@ -287,7 +295,7 @@ impl Worker<'_> {
                             children.push(entry.name);
                         }
                         (PathUse::Notes, _) if self.importable_note(&path) => {
-                            paths.insert(path);
+                            paths.insert(path, entry.fingerprint);
                         }
                         (PathUse::Notes, EntryKind::File)
                             if clear_resolved_unsafe
@@ -514,6 +522,7 @@ impl Worker<'_> {
             .collect();
         paths.extend(copies);
         let mut path_keys: HashSet<PathBuf> = paths.iter().map(|p| watcher_key(p)).collect();
+        let mut released_targets = Vec::new();
         loop {
             let mut progressed = false;
             self.unresolved_moves.retain(|note, claims| {
@@ -533,6 +542,7 @@ impl Worker<'_> {
                     paths.insert(claims.previous.clone());
                     for target in claims.targets.drain() {
                         path_keys.insert(watcher_key(&target));
+                        released_targets.push(target.clone());
                         paths.insert(target);
                     }
                 }
@@ -542,6 +552,7 @@ impl Worker<'_> {
                 break;
             }
         }
+        self.release_move_waiters(released_targets);
     }
 
     pub(super) fn claim_move(
@@ -862,8 +873,12 @@ impl Worker<'_> {
             let duplicate = spelling.insert(path.key.clone(), relative.clone());
             if let Some(previous) = &duplicate {
                 self.inventory_incomplete = true;
-                self.conflict(previous, ConflictReason::NameCollision, None)?;
-                self.conflict(&relative, ConflictReason::NameCollision, None)?;
+                if !self.has_blocking_conflict(previous) {
+                    self.conflict(previous, ConflictReason::NameCollision, None)?;
+                }
+                if !self.has_blocking_conflict(&relative) {
+                    self.conflict(&relative, ConflictReason::NameCollision, None)?;
+                }
                 collisions.insert(path.key.clone());
             }
             let (binding, renamed_alias) = match binding {
@@ -974,20 +989,27 @@ impl Worker<'_> {
             if duplicate.is_some() {
                 continue;
             }
-            let Some(carrier) = carrier else {
-                if may_be_purged {
-                    self.inventory_incomplete = true;
-                }
-                self.conflict(&relative, ConflictReason::InvalidCarrier, None)?;
-                continue;
-            };
-            if let Some(note) = &carrier.asserted_id {
+            let mut note_handoff_claim = false;
+            if let Some(note) = observed_carrier.and_then(|c| c.asserted_id.as_ref()) {
                 if let Some(found) = self.handoffs.index.0.get(&Witness::Note(note.clone())) {
                     claims.include(found);
+                    note_handoff_claim = true;
                 }
-            } else {
+            } else if carrier.is_some() {
                 claims.include(&by_digest);
             }
+            let Some(carrier) = carrier else {
+                if claims.purge || by_digest.purge {
+                    self.inventory_incomplete = true;
+                }
+                let reason = if note_handoff_claim {
+                    ConflictReason::ClaimedPurgedIdentity
+                } else {
+                    ConflictReason::InvalidCarrier
+                };
+                self.conflict(&relative, reason, None)?;
+                continue;
+            };
             let Some(displaced_owners) = self
                 .filter_handoffs(&relative, &observed.stamp, &carrier, claims)
                 .await?
@@ -1030,11 +1052,8 @@ impl Worker<'_> {
             // A replacement on an unbound quarantined path has already passed
             // witness filtering. Let guarded canonical admission verify it and
             // clear the conflict only when a new note actually commits.
-            let retry_quarantined_import = quarantined
-                && binding.is_none()
-                && source.is_none()
-                && !self.journal.blocks_input(&relative);
-            if !retry_quarantined_import && self.blocks_ordinary_input(&relative) {
+            let retry_quarantined_import = quarantined && binding.is_none() && source.is_none();
+            if self.blocks_ordinary_input(&relative, retry_quarantined_import) {
                 continue;
             }
             if let Some(old) = renamed_alias
@@ -1152,20 +1171,31 @@ impl Worker<'_> {
         Ok(resolved)
     }
 
-    fn blocks_ordinary_input(&self, relative: &Path) -> bool {
-        self.journal.blocks_input(relative)
-            || self
-                .journal
-                .conflicts()
-                .get(relative.to_string_lossy().as_ref())
-                .is_some_and(|issue| {
-                    matches!(
-                        issue.reason,
-                        ConflictReason::ClaimedPurgedIdentity
-                            | ConflictReason::ChangedWhilePublishing
-                            | ConflictReason::UnresolvedPublication
-                    )
-                })
+    fn has_blocking_conflict(&self, relative: &Path) -> bool {
+        self.journal
+            .conflicts()
+            .get(relative.to_string_lossy().as_ref())
+            .is_some_and(|issue| is_blocking_conflict(issue.reason))
+    }
+
+    pub(super) fn blocks_ordinary_input(
+        &self,
+        relative: &Path,
+        allow_own_quarantine: bool,
+    ) -> bool {
+        if self.journal.blocks_input(relative) {
+            return true;
+        }
+        let exact = relative.to_string_lossy();
+        self.journal.conflicts_for_key(relative).any(|issue| {
+            if allow_own_quarantine
+                && issue.reason == ConflictReason::ClaimedPurgedIdentity
+                && issue.path == exact.as_ref()
+            {
+                return false;
+            }
+            is_blocking_conflict(issue.reason)
+        })
     }
 
     fn importable_note(&self, path: &Path) -> bool {
@@ -1924,7 +1954,7 @@ impl Worker<'_> {
         }
         if !matches!(self.note_entry(path), Ok(None))
             || !self.release_changed_source(&old.note, path, None)?
-            || self.blocks_ordinary_input(path)
+            || self.blocks_ordinary_input(path, false)
         {
             return Ok(());
         }
@@ -2200,6 +2230,15 @@ fn classify_file(
         Err(error) if path_error(&error) => Ok(FileClassification::Unsafe(error)),
         Err(error) => Err(error),
     }
+}
+
+fn is_blocking_conflict(reason: ConflictReason) -> bool {
+    matches!(
+        reason,
+        ConflictReason::ClaimedPurgedIdentity
+            | ConflictReason::ChangedWhilePublishing
+            | ConflictReason::UnresolvedPublication
+    )
 }
 
 fn conflict_copy(issue: &crate::journal::DiskConflict) -> Option<&Path> {

@@ -656,6 +656,72 @@ fn withdrawing_a_modified_file_reports_conflict_without_moving_it() {
 
 #[cfg(unix)]
 #[test]
+fn withdrawing_a_raced_unreadable_file_reports_captured_conflict() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if rustix::process::geteuid().as_raw() == 0 {
+        return;
+    }
+    let fixture = Fixture::new();
+    let roots = fixture.open();
+    let vault = roots.vault().unwrap();
+    fixture.write(NOTE, b"original");
+    let expected = vault.read(path(), 32).unwrap().unwrap().stamp;
+    let abs_note = fixture.vault.join(NOTE);
+    let abs_slot = fixture.vault.join(slot());
+    let outcome = vault.withdraw_after_check(path(), &slot(), &expected, || {
+        fixture.edit_by_replacing(NOTE, b"secret-external");
+        fs::set_permissions(&abs_note, fs::Permissions::from_mode(0o000)).unwrap();
+    });
+    let _ = fs::set_permissions(&abs_slot, fs::Permissions::from_mode(0o600));
+    let _ = fs::set_permissions(&abs_note, fs::Permissions::from_mode(0o600));
+    assert!(matches!(outcome.unwrap(), Withdrawal::CapturedConflict));
+    assert!(vault.read(path(), 32).unwrap().is_none());
+    assert_eq!(
+        vault.read(&slot(), 32).unwrap().unwrap().bytes,
+        b"secret-external"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn publishing_over_a_raced_unreadable_file_reports_conflict_and_preserves_slot() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if rustix::process::geteuid().as_raw() == 0 {
+        return;
+    }
+    let fixture = Fixture::new();
+    let roots = fixture.open();
+    let vault = roots.vault().unwrap();
+    fixture.write(NOTE, b"original");
+    let expected = vault.read(path(), 32).unwrap().unwrap().stamp;
+    let staged = vault.stage(path(), &slot(), b"canonical").unwrap();
+    let abs_note = fixture.vault.join(NOTE);
+    let abs_slot = fixture.vault.join(slot());
+    let outcome = vault.publish_after_check(
+        path(),
+        &slot(),
+        Some(&expected),
+        &staged,
+        PublishMode::Regular,
+        || {
+            fixture.edit_by_replacing(NOTE, b"secret-external");
+            fs::set_permissions(&abs_note, fs::Permissions::from_mode(0o000)).unwrap();
+        },
+    );
+    let _ = fs::set_permissions(&abs_slot, fs::Permissions::from_mode(0o600));
+    let _ = fs::set_permissions(&abs_note, fs::Permissions::from_mode(0o600));
+    assert!(matches!(outcome.unwrap(), Publication::Conflict));
+    assert_eq!(vault.read(path(), 32).unwrap().unwrap().bytes, b"canonical");
+    assert_eq!(
+        vault.read(&slot(), 32).unwrap().unwrap().bytes,
+        b"secret-external"
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn cleanup_retains_an_inode_with_an_open_editor_writer() {
     let fixture = Fixture::new();
     let roots = fixture.open();

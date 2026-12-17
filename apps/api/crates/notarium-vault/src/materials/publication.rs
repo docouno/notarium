@@ -25,8 +25,8 @@ use serde::{Deserialize, Serialize};
 use super::{FIELDS_SCHEMA_PATH, no_access, schema_yaml};
 use crate::{
     filesystem::{
-        CaptureCleanup, FileStamp, GitBusy, Publication, PublishMode, VaultDir, Withdrawal,
-        is_internal_name, open_private_state_dir, path_error, random_digest, sync_dir,
+        CaptureCleanup, EntryFingerprint, FileStamp, GitBusy, Publication, PublishMode, VaultDir,
+        Withdrawal, is_internal_name, open_private_state_dir, path_error, random_digest, sync_dir,
     },
     journal::{read_records, write_record},
     paths::{digest, file_identity, watcher_key},
@@ -216,66 +216,6 @@ impl SlotRecord {
             path: self.path.clone(),
             kind: self.kind,
             preserved_path,
-        }
-    }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct EntryFingerprint {
-    #[cfg(unix)]
-    dev: u64,
-    #[cfg(unix)]
-    ino: u64,
-    #[cfg(unix)]
-    mode: u32,
-    #[cfg(unix)]
-    uid: u32,
-    #[cfg(unix)]
-    gid: u32,
-    #[cfg(unix)]
-    nlink: u64,
-    #[cfg(unix)]
-    mtime: i64,
-    #[cfg(unix)]
-    mtime_nsec: i64,
-    #[cfg(unix)]
-    ctime: i64,
-    #[cfg(unix)]
-    ctime_nsec: i64,
-    #[cfg(windows)]
-    last_write_time: u64,
-    #[cfg(windows)]
-    file_attributes: u32,
-    len: u64,
-}
-
-impl EntryFingerprint {
-    fn from_metadata(metadata: &cap_std::fs::Metadata) -> Self {
-        #[cfg(unix)]
-        {
-            use cap_std::fs::MetadataExt as _;
-            Self {
-                dev: metadata.dev(),
-                ino: metadata.ino(),
-                mode: metadata.mode(),
-                uid: metadata.uid(),
-                gid: metadata.gid(),
-                nlink: metadata.nlink(),
-                mtime: metadata.mtime(),
-                mtime_nsec: metadata.mtime_nsec(),
-                ctime: metadata.ctime(),
-                ctime_nsec: metadata.ctime_nsec(),
-                len: metadata.len(),
-            }
-        }
-        #[cfg(windows)]
-        {
-            use cap_std::fs::MetadataExt as _;
-            Self {
-                last_write_time: metadata.last_write_time(),
-                file_attributes: metadata.file_attributes(),
-                len: metadata.len(),
-            }
         }
     }
 }
@@ -574,8 +514,9 @@ impl ReservedMaterials {
                 if self
                     .records
                     .get(target)
-                    .is_some_and(|record| record.current.is_some())
+                    .is_some_and(|record| record.current.is_some() && record.pending.is_none())
                 {
+                    self.path_error_targets.remove(target);
                     self.observe_record(vault, target)?;
                 }
             }
@@ -1018,6 +959,7 @@ impl ReservedMaterials {
                 {
                     // Our live staged file was never swapped. Retire it cleanly
                     // instead of treating a later target change as a displaced capture.
+                    self.path_error_targets.remove(&record.target);
                     record.pending = Some(Pending::Cleanup {
                         slot,
                         displaced: existing.stamp.clone(),
@@ -1145,7 +1087,7 @@ impl ReservedMaterials {
             // `check_git()` runs before any namespace mutation. Never archive a
             // phantom capture or untouched stage when Git modifies the target,
             // and never dispose a stage while Git holds the index lock.
-            if desired.is_none() && !slot_present {
+            if !slot_present {
                 record.pending = None;
             } else if let Some(desired) = desired
                 && vault.matches_stamp(slot, Some(desired))?
@@ -4163,7 +4105,12 @@ mod tests {
         assert!(state.record(&schema).pending.is_none());
         assert!(state.record(&schema).external_change());
         assert!(!state.ready_path_errors.contains_key(&schema));
+        assert!(!state.path_error_targets.contains(&schema));
         assert_eq!(fs::read(&schema_abs).unwrap(), b"manual");
+        // Reverting the manual edit must now clear ExternalChange without restart.
+        fs::write(&schema_abs, b"first").unwrap();
+        state.observe_reserved(vault, &schema_path).unwrap();
+        assert!(state.record(&schema).conflict.is_none());
 
         // update_ability_after_withdrawal() cleanly retires an untouched blocked live
         // stage on the stale path when the skill is renamed after target edits.
@@ -4358,5 +4305,116 @@ mod tests {
         state.observe_reserved(vault, &old_path).unwrap();
         assert!(state.record(&old_target).conflict.is_none());
         assert!(state.record(&new_target).external_change());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stale_ability_flagged_path_error_clears_when_new_path_is_blocked() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if rustix::process::geteuid().as_raw() == 0 {
+            return;
+        }
+        let (_directory, roots, binding) = fixture();
+        let vault = roots.vault().unwrap();
+        let root = vault.path_for_watcher();
+        let mut state = ReservedMaterials::open(roots.private_dir(), &binding).unwrap();
+        let note = NoteId::from_bytes([69; 16]);
+        let old_path = PathBuf::from("alpha/.abilities/audit.md");
+        let new_path = PathBuf::from("beta/.abilities/audit.md");
+        let old_target = Target::Ability(note.clone(), old_path.clone());
+        let new_target = Target::Ability(note.clone(), new_path.clone());
+        let rev1 = RevisionId::from_bytes([69; 16]);
+        let rev2 = RevisionId::from_bytes([70; 16]);
+
+        state
+            .update_ability(vault, &note, Some((old_path.clone(), rev1, b"v1".to_vec())))
+            .unwrap();
+        let old_dir = root.join("alpha/.abilities");
+        // Flag a path error on old_target BEFORE the rename so it enters path_error_targets.
+        fs::set_permissions(&old_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let res = state.update_ability(
+            vault,
+            &note,
+            Some((old_path.clone(), rev2.clone(), b"v2".to_vec())),
+        );
+        if res.is_err() {
+            let _ = fs::set_permissions(&old_dir, fs::Permissions::from_mode(0o700));
+        }
+        res.unwrap();
+        assert!(state.record(&old_target).external_change());
+        assert!(state.path_error_targets.contains(&old_target));
+
+        // Block beta, restore alpha/.abilities to 0700, and rename to beta/.abilities/audit.md.
+        fs::write(root.join("beta"), b"blocked").unwrap();
+        fs::set_permissions(&old_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        state
+            .update_ability(vault, &note, Some((new_path, rev2, b"v2".to_vec())))
+            .unwrap();
+
+        assert!(!state.path_error_targets.contains(&old_target));
+        assert!(state.record(&old_target).conflict.is_none());
+        assert!(state.record(&new_target).external_change());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn git_busy_replacement_with_vanished_stage_does_not_archive_phantom_capture() {
+        let (_directory, roots, binding) = fixture();
+        let vault = roots.vault().unwrap();
+        let root = vault.path_for_watcher();
+        fs::create_dir(root.join(".git")).unwrap();
+        let git_lock = root.join(".git/index.lock");
+        let mut state = ReservedMaterials::open(roots.private_dir(), &binding).unwrap();
+        let target = Target::Ability(
+            NoteId::from_bytes([71; 16]),
+            ".abilities/git-vanished-stage.md".into(),
+        );
+        let path = target.path().to_owned();
+        let abs_target = root.join(&path);
+        state
+            .update(
+                vault,
+                target.clone(),
+                Some((
+                    Version::Ability(RevisionId::from_bytes([71; 16])),
+                    b"first".to_vec(),
+                )),
+            )
+            .unwrap();
+        let slot = VaultDir::operation_slot(&path, &random_digest().unwrap().to_hex()).unwrap();
+        let abs_slot = root.join(&slot);
+        let stamp = vault.stage(&path, &slot, b"second").unwrap();
+        let next = Published {
+            version: Version::Ability(RevisionId::from_bytes([72; 16])),
+            stamp,
+        };
+        let mut record = state.record(&target);
+        record.pending = Some(Pending::Ready {
+            slot: slot.clone(),
+            next: Some(next.clone()),
+        });
+        state.save(record.clone()).unwrap();
+
+        let err = state
+            .publish_ready_with(
+                vault,
+                &mut record,
+                &slot,
+                Some(next),
+                Some(PublishMode::Regular),
+                |v, p, s, exp, des, m| {
+                    fs::write(&git_lock, b"")?;
+                    let err = publish(v, p, s, exp, des, m).unwrap_err();
+                    fs::remove_file(&abs_slot)?;
+                    fs::write(&abs_target, b"git-checkout")?;
+                    Err(err)
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(err, MaterialError::Io(ref io_err) if is_git_busy(io_err)));
+        assert!(state.slots.is_empty());
+        assert!(state.record(&target).pending.is_none());
+        assert!(state.record(&target).conflict.is_none());
     }
 }

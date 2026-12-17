@@ -3785,6 +3785,19 @@ async fn vault_folder_traversal_roundtrip(config: CanonicalConfig) -> (SpaceId, 
         })
         .await
         .unwrap();
+    let instance_admin_ctx = SpaceContext::new(
+        EngineAuthContext::for_human(
+            verified_human(instance_rec.scope.space_id.clone())
+                .with_instance_space(Some(instance_rec.scope.space_id.clone())),
+        ),
+        instance_rec.scope.clone(),
+        CallBudget {
+            request: RequestId::from_bytes(random_bytes_16()),
+            cancellation: Default::default(),
+            remaining: Duration::from_secs(10),
+        },
+    )
+    .unwrap();
     let instance_ctx = SpaceContext::new(
         EngineAuthContext::for_human(verified_human(instance_rec.scope.space_id.clone())),
         instance_rec.scope,
@@ -3795,6 +3808,24 @@ async fn vault_folder_traversal_roundtrip(config: CanonicalConfig) -> (SpaceId, 
         },
     )
     .unwrap();
+    let instance_binding = store
+        .bind_vault(
+            instance_admin_ctx.clone(),
+            ContentDigest::from_bytes([32; 32]),
+            ContentDigest::from_bytes([33; 32]),
+            None,
+        )
+        .await
+        .unwrap();
+    let instance_child = store
+        .resolve_vault_folder(
+            instance_admin_ctx.clone(),
+            &instance_binding,
+            None,
+            "instance-child",
+        )
+        .await
+        .unwrap();
     let instance_skill = sample_note_id(166);
     store
         .create_note(
@@ -3821,6 +3852,13 @@ async fn vault_folder_traversal_roundtrip(config: CanonicalConfig) -> (SpaceId, 
             .unwrap(),
         vec![(instance_skill, DocClass::Skill)]
     );
+    assert_eq!(
+        store
+            .vault_folder_children(&instance_ctx, &instance_root, None, 64)
+            .await
+            .unwrap(),
+        vec![instance_child]
+    );
     let instance_non_skill = instance_ctx
         .clone()
         .restrict_read_classes(&BTreeSet::from([
@@ -3828,20 +3866,33 @@ async fn vault_folder_traversal_roundtrip(config: CanonicalConfig) -> (SpaceId, 
             DocClass::EncryptedNote,
         ]))
         .unwrap();
-    assert!(
+    assert!(matches!(
         store
             .vault_folder_notes(&instance_non_skill, &instance_root, None, 64)
-            .await
-            .unwrap()
-            .is_empty()
-    );
-    assert!(
+            .await,
+        Err(PortError::Domain(DomainError::ResourceNotFound))
+    ));
+    assert!(matches!(
         store
-            .vault_folder_children(&instance_ctx, &instance_root, None, 64)
-            .await
-            .unwrap()
-            .is_empty()
-    );
+            .vault_folder_children(&instance_non_skill, &instance_root, None, 64)
+            .await,
+        Err(PortError::Domain(DomainError::ResourceNotFound))
+    ));
+    assert!(matches!(
+        store.vault_binding(&instance_non_skill).await,
+        Err(PortError::Domain(DomainError::ResourceNotFound))
+    ));
+    assert!(matches!(
+        store
+            .bind_vault(
+                instance_non_skill.clone(),
+                ContentDigest::from_bytes([34; 32]),
+                ContentDigest::from_bytes([35; 32]),
+                None,
+            )
+            .await,
+        Err(PortError::Domain(DomainError::ResourceNotFound))
+    ));
 
     let space_id = ctx.scope().space_id.clone();
     runtime.shutdown().await.unwrap();

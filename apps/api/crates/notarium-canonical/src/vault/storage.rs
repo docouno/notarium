@@ -138,6 +138,11 @@ pub(crate) fn check_actor(
         return Err(DomainError::ResourceNotFound.into());
     }
     auth.authorize_space_write(&space.space)?;
+    auth.can_view_folder(
+        &space.space,
+        &space.root_folder_id,
+        std::slice::from_ref(&space.root_folder_id),
+    )?;
     Ok(())
 }
 

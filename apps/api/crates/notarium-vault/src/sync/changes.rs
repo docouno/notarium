@@ -86,8 +86,8 @@ impl Worker<'_> {
                 self.sync_changed_ability(ability).await?;
             }
             if !folders.is_empty() {
-                let mut seen_notes: HashSet<NoteId> = notes.into_iter().collect();
-                let mut seen_abilities: HashSet<NoteId> = abilities.into_iter().collect();
+                let direct_notes: HashSet<NoteId> = notes.into_iter().collect();
+                let direct_abilities: HashSet<NoteId> = abilities.into_iter().collect();
                 let mut visited_folders: HashSet<FolderId> = HashSet::with_capacity(folders.len());
                 let mut queue: VecDeque<FolderId> = VecDeque::with_capacity(folders.len());
                 for folder in folders {
@@ -115,10 +115,12 @@ impl Worker<'_> {
                         after_note = page_notes.last().map(|(note, _)| note.clone());
                         for (note, class) in page_notes {
                             if class == DocClass::Skill {
-                                if seen_abilities.insert(note.clone()) {
+                                if self.config.owned_abilities.binary_search(&note).is_ok()
+                                    && !direct_abilities.contains(&note)
+                                {
                                     self.sync_changed_ability(&note).await?;
                                 }
-                            } else if seen_notes.insert(note.clone()) {
+                            } else if !direct_notes.contains(&note) {
                                 self.sync_changed_note(&note).await?;
                             }
                         }

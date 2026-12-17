@@ -268,11 +268,6 @@ impl CanonicalStore {
             Box::pin(async move {
                 let space = load_space_record(tx, &ctx.scope().space_id).await?;
                 check_actor(ctx.auth(), ctx.scope(), &space)?;
-                ctx.auth().can_view_folder(
-                    &space.space,
-                    &space.root_folder_id,
-                    std::slice::from_ref(&space.root_folder_id),
-                )?;
                 Ok(space.last_seq)
             })
         })
@@ -547,15 +542,11 @@ impl CanonicalStore {
             let ctx = ctx.clone();
             Box::pin(async move {
                 let space = load_space_record(tx, &ctx.scope().space_id).await?;
-                check_actor(ctx.auth(), ctx.scope(), &space)?;
                 // The accepted descriptor belongs to the Space. Trashing
                 // its carrier leaves the descriptor in force until replaced
-                // or purged, as in space_schema_snapshot.
-                ctx.auth().can_view_folder(
-                    &space.space,
-                    &space.root_folder_id,
-                    std::slice::from_ref(&space.root_folder_id),
-                )?;
+                // or purged, as in space_schema_snapshot. check_actor enforces
+                // Space-level metadata visibility as well.
+                check_actor(ctx.auth(), ctx.scope(), &space)?;
                 Ok(load_current_space_schema_tx(tx, &space.scope.space_id)
                     .await?
                     .map(|schema| VaultSchema {

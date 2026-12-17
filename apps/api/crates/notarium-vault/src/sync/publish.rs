@@ -712,7 +712,7 @@ impl Worker<'_> {
         Ok(false)
     }
 
-    fn place(
+    pub(super) fn place(
         &mut self,
         target: PathBuf,
         expected: Option<FileStamp>,
@@ -735,6 +735,14 @@ impl Worker<'_> {
                 return Ok(None);
             }
             return Err(error.into());
+        }
+        if self
+            .journal
+            .intents_for_key(&target)
+            .any(|intent| intent.target != target)
+        {
+            self.conflict(&target, ConflictReason::UnresolvedPublication, None)?;
+            return Ok(None);
         }
         let existing: Vec<Intent> = self.journal.intents_at(&target).cloned().collect();
         if existing.len() > 1
