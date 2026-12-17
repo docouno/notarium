@@ -12,7 +12,7 @@ use cap_fs_ext::{
 use cap_std::fs::{Dir, DirBuilder, DirBuilderExt, File, Metadata, OpenOptions, OpenOptionsExt};
 use rustix::fs::{RenameFlags, renameat_with};
 
-use super::{FileIdentity, FileStamp, conflict, invalid};
+use super::{FileIdentity, FileStamp, conflict, invalid, recovery::SlotCleanup};
 #[cfg(target_os = "linux")]
 use super::{observe_open, same_file_content};
 
@@ -501,7 +501,13 @@ pub fn probe_conversion(parent: &Dir, from: &OsStr, to: &OsStr) -> io::Result<()
         .follow(FollowSymlinks::No);
     set_stage_options(&mut options);
     let first = parent.open_with(from, &options)?;
-    ensure_private_file_mode(&first, false)?;
+    if let Err(error) = ensure_private_file_mode(&first, false) {
+        if still_names(parent, from, &first)? {
+            let _ = parent.remove_file(from);
+            let _ = sync_dir(parent);
+        }
+        return Err(error);
+    }
     let second = match parent.open_with(to, &options) {
         Ok(file) => {
             if let Err(error) = ensure_private_file_mode(&file, false) {
@@ -546,11 +552,11 @@ pub(super) fn clean_slot(
     _name: &OsStr,
     _expected: &FileStamp,
     _before_unlink: impl FnOnce() -> io::Result<()>,
-) -> io::Result<bool> {
+) -> io::Result<SlotCleanup> {
     // An ordinary process cannot acquire a Darwin file lease. An editor can
     // still hold the captured inode writable after the namespace exchange.
     // Keep that inode and the durable conflict until explicit resolution.
-    Ok(false)
+    Ok(SlotCleanup::Retained)
 }
 
 #[cfg(target_os = "linux")]
@@ -559,28 +565,28 @@ pub(super) fn clean_slot(
     name: &OsStr,
     expected: &FileStamp,
     before_unlink: impl FnOnce() -> io::Result<()>,
-) -> io::Result<bool> {
+) -> io::Result<SlotCleanup> {
     // The caller has already relocated the inode into the verified private
     // recovery directory. The lease excludes users of the captured inode.
     let Some(before) = super::present(parent.symlink_metadata(name))? else {
-        return Ok(false);
+        return Ok(SlotCleanup::Retained);
     };
     if !before.is_file() || before.nlink() != 1 || identity(&before) != expected.identity {
-        return Ok(false);
+        return Ok(SlotCleanup::Retained);
     }
     let mut options = OpenOptions::new();
     options.read(true).nonblock(true).follow(FollowSymlinks::No);
     let mut file = match parent.open_with(name, &options) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(SlotCleanup::Retained),
         result => result?,
     };
     let info = file.metadata()?;
     if !info.is_file() || identity(&info) != expected.identity || info.nlink() != 1 {
-        return Ok(false);
+        return Ok(SlotCleanup::Retained);
     }
 
     if !linux::try_read_lease(&file)? {
-        return Ok(false);
+        return Ok(SlotCleanup::Retained);
     }
 
     let max =
@@ -588,21 +594,21 @@ pub(super) fn clean_slot(
     if info.len() != expected.size
         || !same_file_content(&observe_open(&mut file, max)?.stamp, expected)
     {
-        return Ok(false);
+        return Ok(SlotCleanup::Retained);
     }
     if !still_names(parent, name, &file)? || !linux::read_lease_intact(&file)? {
-        return Ok(false);
+        return Ok(SlotCleanup::Retained);
     }
     before_unlink()?;
     if !linux::read_lease_intact(&file)? || !still_names(parent, name, &file)? {
-        return Ok(false);
+        return Ok(SlotCleanup::Retained);
     }
     match parent.remove_file(name) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(SlotCleanup::Retained),
         result => result?,
     }
     sync_dir(parent)?;
-    Ok(true)
+    Ok(SlotCleanup::Removed)
 }
 
 #[cfg(target_os = "linux")]
@@ -731,19 +737,28 @@ mod linux {
             // SAFETY: The live descriptor and initialized repr(C) buffer
             // are valid for this ioctl. The payload capacity is in size.
             if unsafe { libc::ioctl(file.as_raw_fd(), GET, &mut policy) } < 0 {
-                let error = io::Error::last_os_error();
-                if matches!(
-                    error.raw_os_error(),
-                    Some(libc::ENOTTY | libc::EOPNOTSUPP | libc::EOVERFLOW)
-                ) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::Unsupported,
-                        "filesystem encryption policy cannot be inspected",
-                    ));
-                }
-                return Err(error);
+                return Err(Self::map_read_error(io::Error::last_os_error()));
             }
             Ok(Some(policy))
+        }
+
+        fn map_read_error(error: io::Error) -> io::Error {
+            if matches!(
+                error.raw_os_error(),
+                Some(
+                    libc::ENOTTY
+                        | libc::EOPNOTSUPP
+                        | libc::EOVERFLOW
+                        | libc::EINVAL
+                        | libc::ENODATA
+                )
+            ) {
+                return io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "filesystem encryption policy cannot be inspected",
+                );
+            }
+            error
         }
 
         fn accepts(&self, file: Option<&Self>) -> io::Result<()> {
@@ -774,6 +789,18 @@ mod linux {
                 io::ErrorKind::Unsupported
             );
         }
+        for errno in [
+            libc::ENOTTY,
+            libc::EOPNOTSUPP,
+            libc::EOVERFLOW,
+            libc::EINVAL,
+            libc::ENODATA,
+        ] {
+            let mapped = EncryptionPolicy::map_read_error(io::Error::from_raw_os_error(errno));
+            assert_eq!(mapped.kind(), io::ErrorKind::Unsupported, "errno={errno}");
+        }
+        let fatal = EncryptionPolicy::map_read_error(io::Error::from_raw_os_error(libc::EIO));
+        assert_eq!(fatal.raw_os_error(), Some(libc::EIO));
     }
 
     pub(in crate::filesystem) fn check_conversion(
@@ -862,14 +889,14 @@ mod linux {
         if bytes.len() < 4 || !(bytes.len() - 4).is_multiple_of(8) {
             return Err(reject());
         }
-        let version = u32::from_ne_bytes(bytes[0..4].try_into().unwrap());
+        let version = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
         if version != ACL_EA_VERSION {
             return Err(reject());
         }
         let mut saw_owner = false;
         for entry in bytes[4..].as_chunks::<8>().0 {
-            let tag = u16::from_ne_bytes(entry[0..2].try_into().unwrap());
-            let perm = u16::from_ne_bytes(entry[2..4].try_into().unwrap());
+            let tag = u16::from_le_bytes(entry[0..2].try_into().unwrap());
+            let perm = u16::from_le_bytes(entry[2..4].try_into().unwrap());
             match tag {
                 ACL_USER_OBJ => {
                     saw_owner = true;
@@ -894,11 +921,11 @@ mod linux {
     #[test]
     fn posix_acl_parser_accepts_owner_only_and_rejects_other_or_restricted_entries() {
         let encode = |entries: &[(u16, u16, u32)]| -> Vec<u8> {
-            let mut out = 2u32.to_ne_bytes().to_vec();
+            let mut out = 2u32.to_le_bytes().to_vec();
             for &(tag, perm, id) in entries {
-                out.extend_from_slice(&tag.to_ne_bytes());
-                out.extend_from_slice(&perm.to_ne_bytes());
-                out.extend_from_slice(&id.to_ne_bytes());
+                out.extend_from_slice(&tag.to_le_bytes());
+                out.extend_from_slice(&perm.to_le_bytes());
+                out.extend_from_slice(&id.to_le_bytes());
             }
             out
         };

@@ -248,6 +248,8 @@ impl Worker<'_> {
         &mut self,
         committed: &Committed<MintAndPurgeResult>,
     ) -> ConversionPublication {
+        self.known
+            .retain(|_, obs| obs.note != committed.value.old_note);
         if self.git_busy() {
             return ConversionPublication::Pending;
         }

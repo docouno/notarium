@@ -54,10 +54,12 @@ pub(crate) struct GitBusy;
 pub(crate) fn path_error(error: &io::Error) -> bool {
     #[cfg(windows)]
     if error.raw_os_error().is_some_and(|code| {
-        use windows_sys::Win32::Foundation::{ERROR_FILENAME_EXCED_RANGE, ERROR_SHARING_VIOLATION};
+        use windows_sys::Win32::Foundation::{
+            ERROR_DELETE_PENDING, ERROR_FILENAME_EXCED_RANGE, ERROR_SHARING_VIOLATION,
+        };
         matches!(
             code as u32,
-            ERROR_SHARING_VIOLATION | ERROR_FILENAME_EXCED_RANGE
+            ERROR_DELETE_PENDING | ERROR_SHARING_VIOLATION | ERROR_FILENAME_EXCED_RANGE
         )
     }) {
         return true;
@@ -377,10 +379,6 @@ impl VaultDir {
         Ok(Some(source))
     }
 
-    pub(crate) fn open_dir_handle(&self, path: &Path) -> io::Result<Dir> {
-        self.open_dir(path)
-    }
-
     pub(crate) fn open_subdirectory(
         &self,
         parent: &Dir,
@@ -508,7 +506,9 @@ impl VaultDir {
             .nonblock(true)
             .follow(FollowSymlinks::No);
         platform::set_metadata_options(&mut options);
-        let file = dir.open_with(leaf, &options)?;
+        let Some(file) = present(dir.open_with(leaf, &options))? else {
+            return Ok(None);
+        };
         if kind != entry_kind(&file.metadata()?) {
             return Err(conflict("vault entry kind changed during exact lookup"));
         }
@@ -528,7 +528,16 @@ impl VaultDir {
             if entry_kind(&metadata) != EntryKind::Directory {
                 return Err(invalid("exact path traversal requires a regular directory"));
             }
-            let next = dir.open_dir_nofollow(name)?;
+            let next = match dir.open_dir_nofollow(name) {
+                Ok(next) => next,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    if present(dir.symlink_metadata(name))?.is_some() {
+                        return Err(invalid("vault path contains an ambiguous directory entry"));
+                    }
+                    return Ok(None);
+                }
+                Err(error) => return Err(error),
+            };
             if entry_kind(&next.dir_metadata()?) != EntryKind::Directory {
                 return Err(invalid("exact path traversal requires a regular directory"));
             }

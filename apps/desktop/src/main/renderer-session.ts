@@ -49,7 +49,7 @@ export function contentSecurityPolicy(
   endpoint: string | undefined,
 ): string {
   const destinations = ["'self'"];
-  if (development) {
+  if (development && development.hostname !== '[::1]') {
     destinations.push(webSocketOrigin(development.origin));
   }
   if (endpoint) {
@@ -95,7 +95,7 @@ export async function registerRendererProtocol(
       }
       const result = await session.fetch(pathToFileURL(actual).href, { method: request.method });
       const headers = new Headers(result.headers);
-      if (actual.endsWith('.html')) {
+      if (actual.toLowerCase().endsWith('.html')) {
         headers.set('Content-Security-Policy', policy);
       }
       return new Response(result.body, { headers, status: result.status });

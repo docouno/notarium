@@ -555,6 +555,30 @@ impl<'a> Worker<'a> {
         Ok(())
     }
 
+    fn prune_detached_paths(&mut self) -> Result<(), VaultError> {
+        self.journal
+            .prune_detached_paths(self.known.values(), self.handoffs.conversion_sources.keys())?;
+        if !self.unresolved_moves.is_empty() {
+            let live_by_note: HashMap<&NoteId, (&str, ContentDigest)> = self
+                .known
+                .values()
+                .map(|entry| {
+                    (
+                        &entry.note,
+                        (entry.path.relative.as_str(), entry.file.identity),
+                    )
+                })
+                .collect();
+            self.unresolved_moves.retain(|note, claims| {
+                self.journal.intents_for_note(note).next().is_some()
+                    || live_by_note.get(note).is_some_and(|&(source, identity)| {
+                        claims.previous == Path::new(source) && claims.identity == identity
+                    })
+            });
+        }
+        Ok(())
+    }
+
     fn clear_conflict(&mut self, path: &Path) -> Result<(), VaultError> {
         let name = path.to_string_lossy();
         let resolved = self.journal.clear_conflict(name.as_ref())?;
@@ -677,7 +701,6 @@ impl<'a> Worker<'a> {
         }
         // A directory move may be the only event for a blocked child.
         // Its diagnostic can change while the purge or inventory is held.
-        let touched = |path: &Path| path.ancestors().any(|p| dirty.paths.contains(p));
         if dirty.paths.iter().any(|path| {
             let mut subtree = self.journal.conflicts_in_subtree(path);
             if self.inventory_incomplete {
@@ -702,9 +725,17 @@ impl<'a> Worker<'a> {
                                 .any(|intent| self.needs_publication_recovery(intent)))
                 })
             }
-        }) || self.journal.captures().values().any(|capture| {
-            ((capture.unlocated || !capture.parked) && touched(&capture.slot))
-                || (self.inventory_incomplete && touched(&capture.target))
+        }) || (!self.journal.captures().is_empty() && {
+            let dirty_keys: HashSet<PathBuf> = dirty.paths.iter().map(|p| watcher_key(p)).collect();
+            let touched = |path: &Path| {
+                watcher_key(path)
+                    .ancestors()
+                    .any(|p| dirty_keys.contains(p))
+            };
+            self.journal.captures().values().any(|capture| {
+                ((capture.unlocated || !capture.parked) && touched(&capture.slot))
+                    || (self.inventory_incomplete && touched(&capture.target))
+            })
         }) {
             return true;
         }
@@ -715,7 +746,6 @@ impl<'a> Worker<'a> {
 
     async fn sync_step(&mut self, dirty: &mut Dirty, reconcile: bool) -> Result<bool, VaultError> {
         self.resolved_folders.clear();
-        self.confirmed_edits.clear();
         if self.git_busy() {
             if !self.reported(SyncPhase::WaitingForGit) {
                 self.report(SyncPhase::WaitingForGit);
@@ -838,11 +868,23 @@ impl<'a> Worker<'a> {
             if complete && self.inventory_incomplete {
                 return Ok(true);
             }
-            let settled = idle || self.read_changes().await?;
-            let resumed = self.resume_deferred().await?;
+            let pending_events = self.watcher.has_pending_events();
+            let settled = if pending_events {
+                true
+            } else {
+                let settled = idle || self.read_changes().await?;
+                self.confirmed_edits.clear();
+                settled
+            };
+            let resumed = if pending_events || self.watcher.has_pending_events() {
+                false
+            } else {
+                self.resume_deferred().await?
+            };
             // Polling a held pin alone does not change the snapshot. Avoid
             // walking every reserved material and copying all conflicts.
-            if idle
+            if !active
+                && (idle || pending_events)
                 && !refresh
                 && !resumed
                 && matches!(coverage, Coverage::Unchanged)
@@ -868,6 +910,8 @@ impl<'a> Worker<'a> {
             .has_prior_vault_bindings(&self.config.context, &self.binding)
             .await?;
         self.known.clear();
+        self.retry_paths.clear();
+        self.confirmed_edits.clear();
         self.waiting_for_path.clear();
         let loss = self.watcher.loss();
         // The worker may already have drained pairs while waiting for Git.
@@ -933,15 +977,14 @@ impl<'a> Worker<'a> {
             *dirty = tail;
             return Ok(false);
         }
+        tail.paths.extend(self.retry_paths.drain());
         self.include_move_claims(&mut tail.paths);
-        self.add_previous_paths(&mut tail.paths, None).await?;
         let tail_paths = self.expand(tail.paths).await?;
         self.reconcile_disk(tail_paths, tail.renames, true).await?;
         if !self.seed().await? {
             return Ok(false);
         }
-        self.journal
-            .prune_detached_paths(self.known.values(), self.handoffs.conversion_sources.keys())?;
+        self.prune_detached_paths()?;
         self.resume_deferred().await?;
         let mut unsettled = self.watcher.take();
         if self.watcher.loss() != loss || self.git_busy() || self.needs_inventory(&mut unsettled) {
@@ -1015,5 +1058,505 @@ fn retry_reconciliation(error: &PortError) -> bool {
             failure.retry() != RetryAdvice::Never
         }
         _ => false,
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    use notarium_canonical::{
+        CanonicalConfig, CanonicalRuntime, CreateSpaceSpec, SqlBackendConfig,
+    };
+    use notarium_core::{
+        auth::{EngineAuthContext, SpaceGrant, SpaceKind, SpaceRole, VerifiedHuman},
+        classes::DocClass,
+        epoch::DataRoot,
+        ids::{
+            CommandKey, GrantId, HistoryIncarnation, InstallationId, LeaseEpoch, PrincipalId,
+            RequestId, SpaceId,
+        },
+        ports::{
+            CallBudget, CreateNote, DeleteDisposition, DeleteNote, ExternalObservation,
+            ExternalObservationResult, NoteWritePort, ObservedContent, Preconditions, RenameNote,
+        },
+        receipt::CommandIdentity,
+    };
+
+    struct TestEnv {
+        _temp: tempfile::TempDir,
+        root: PathBuf,
+        roots: ValidatedRoots,
+        scope: HistoryScope,
+        store: CanonicalStore,
+        runtime: CanonicalRuntime,
+    }
+
+    fn test_principal() -> PrincipalId {
+        PrincipalId::from_bytes([41; 16])
+    }
+
+    fn test_context(scope: &HistoryScope) -> SpaceContext {
+        SpaceContext::new(
+            EngineAuthContext::for_human(VerifiedHuman::attest(
+                test_principal(),
+                GrantId::from_bytes([42; 16]),
+                BTreeMap::from([(
+                    scope.space_id.clone(),
+                    SpaceGrant {
+                        role: SpaceRole::Owner,
+                        read_classes: DocClass::all(),
+                        write_classes: DocClass::all(),
+                        project_root: None,
+                    },
+                )]),
+                false,
+            )),
+            scope.clone(),
+            CallBudget {
+                request: RequestId::from_bytes([43; 16]),
+                cancellation: Default::default(),
+                remaining: Duration::from_secs(15),
+            },
+        )
+        .unwrap()
+    }
+
+    fn test_identity(scope: &HistoryScope, tag: u8) -> CommandIdentity {
+        CommandIdentity {
+            scope: scope.clone(),
+            actor: test_principal(),
+            key: CommandKey::from_bytes([tag; 16]),
+            hash: ContentDigest::from_bytes([tag; 32]),
+        }
+    }
+
+    impl TestEnv {
+        async fn open() -> Self {
+            let temp = tempfile::tempdir().unwrap();
+            let base = fs::canonicalize(temp.path()).unwrap();
+            let root = base.join("markdown");
+            fs::create_dir(&root).unwrap();
+            let data = DataRoot::new(base.join("private"));
+            let roots = ValidatedRoots::open(&data, Some(&root)).unwrap();
+            let mut config =
+                CanonicalConfig::local_default(InstallationId::from_bytes([40; 16]), data);
+            if let SqlBackendConfig::Sqlite {
+                read_pool_size,
+                read_deadline,
+                ..
+            } = &mut config.sql
+            {
+                *read_pool_size = 2;
+                *read_deadline = Duration::from_secs(2);
+            }
+            let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
+            let record = store
+                .create_space(CreateSpaceSpec {
+                    space_id: SpaceId::from_bytes([44; 16]),
+                    incarnation: HistoryIncarnation::from_bytes([45; 16]),
+                    root_folder_id: FolderId::from_bytes([46; 16]),
+                    kind: SpaceKind::Personal,
+                    slug: "unit".into(),
+                    owner: test_principal(),
+                    active_epoch: LeaseEpoch::new(1).unwrap(),
+                    initial_last_seq: SpaceSeq::ZERO,
+                    created_at: None,
+                })
+                .await
+                .unwrap();
+            Self {
+                _temp: temp,
+                root,
+                roots,
+                scope: record.scope,
+                store,
+                runtime,
+            }
+        }
+
+        async fn open_worker(&self) -> Worker<'_> {
+            let (status_tx, _status_rx) = watch::channel(VaultStatus {
+                phase: SyncPhase::Starting,
+                cursor: SpaceSeq::ZERO,
+                conflicts: Vec::new(),
+                work: VaultWork::default(),
+                failure: None,
+            });
+            Worker::open(
+                &self.roots,
+                self.store.clone(),
+                VaultConfig {
+                    context: test_context(&self.scope),
+                    owned_abilities: Vec::new(),
+                    live_collaboration: None,
+                    replace_binding: false,
+                },
+                Cancellation::default(),
+                status_tx,
+            )
+            .await
+            .unwrap()
+        }
+
+        async fn create(&self, slug: &str, tag: u8, carrier: &str) -> NoteId {
+            let note = NoteId::from_bytes([tag; 16]);
+            self.store
+                .create_note(
+                    test_context(&self.scope),
+                    Mutation {
+                        identity: test_identity(&self.scope, tag),
+                        preconditions: Preconditions::default(),
+                        input: CreateNote {
+                            folder_page: false,
+                            note: note.clone(),
+                            parent: None,
+                            slug: slug.into(),
+                            class: DocClass::UserDoc,
+                            carrier: carrier.into(),
+                        },
+                    },
+                )
+                .await
+                .unwrap();
+            note
+        }
+
+        async fn edit(&self, note: &NoteId, tag: u8, carrier: &str) {
+            let ctx = test_context(&self.scope);
+            let current = self
+                .store
+                .read_vault_note(&ctx, note)
+                .await
+                .unwrap()
+                .unwrap();
+            let result = self
+                .store
+                .accept_external_observation(
+                    ctx,
+                    Mutation {
+                        identity: test_identity(&self.scope, tag),
+                        preconditions: Preconditions::default(),
+                        input: ExternalObservation {
+                            note: note.clone(),
+                            base_revision: current.note.revision,
+                            observed_digest: notarium_syntax::content_digest(carrier),
+                            disk_identity: ContentDigest::from_bytes([tag; 32]),
+                            content: ObservedContent::Carrier(carrier.into()),
+                        },
+                    },
+                )
+                .await
+                .unwrap();
+            assert!(matches!(result, ExternalObservationResult::Committed(_)));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn in_place_name_collision_with_own_intent_recovers_without_deadlock() {
+        let env = TestEnv::open().await;
+        let note = env.create("alpha", 50, "# Rev 1\n").await;
+        let mut worker = env.open_worker().await;
+        let mut dirty = Dirty::default();
+        assert!(worker.reconcile_all(&mut dirty).await.unwrap());
+        let alpha = env.root.join("alpha.md");
+        let stamp1 = worker
+            .read_disk(Path::new("alpha.md"))
+            .unwrap()
+            .unwrap()
+            .stamp;
+
+        // Advance canonical head to rev 2 and leave an own in-place PublishPurpose::Note
+        // intent + NameCollision conflict (as produced by a transient publish conflict).
+        env.edit(&note, 51, "# Rev 2\n").await;
+        let current = env
+            .store
+            .read_vault_note(&test_context(&env.scope), &note)
+            .await
+            .unwrap()
+            .unwrap();
+        let bytes2 = crate::carrier::materialize(&current.carrier, current.class, &note).unwrap();
+        let desired = crate::journal::DesiredFile {
+            note: note.clone(),
+            revision: current.note.revision.clone(),
+            carrier_digest: current.carrier_digest,
+            disk_digest: crate::paths::digest(bytes2.as_bytes()),
+            conversion_path: None,
+        };
+        let mut intent = crate::publication::plan(
+            &mut worker.journal,
+            PathBuf::from("alpha.md"),
+            Some(stamp1),
+            desired,
+            PublishPurpose::Note,
+            None,
+        )
+        .unwrap();
+        let slot = crate::publication::slot(&intent).unwrap();
+        let staged = worker
+            .vault
+            .stage(Path::new("alpha.md"), &slot, bytes2.as_bytes())
+            .unwrap();
+        if let Action::Publish(action) = &mut intent.action {
+            action.staged = Some(staged);
+        }
+        worker.journal.save_intent(&intent).unwrap();
+        worker
+            .conflict(Path::new("alpha.md"), ConflictReason::NameCollision, None)
+            .unwrap();
+
+        // Retrying materialize must complete publication and clear NameCollision.
+        worker.materialize(&note).await.unwrap();
+        assert!(worker.journal.conflicts().is_empty());
+        assert!(worker.journal.intents().next().is_none());
+        assert_eq!(fs::read_to_string(&alpha).unwrap(), bytes2);
+
+        // Conversely, NameCollision WITHOUT an own in-place intent must still block materialize.
+        env.edit(&note, 52, "# Rev 3\n").await;
+        worker
+            .conflict(Path::new("alpha.md"), ConflictReason::NameCollision, None)
+            .unwrap();
+        worker.materialize(&note).await.unwrap();
+        assert_eq!(fs::read_to_string(&alpha).unwrap(), bytes2);
+        assert!(
+            worker
+                .journal
+                .conflicts()
+                .get("alpha.md")
+                .is_some_and(|issue| issue.reason == ConflictReason::NameCollision)
+        );
+        drop(worker);
+        env.runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pending_watcher_events_defer_canonical_overwrite_until_window_drains() {
+        use notify::{
+            Event, EventKind,
+            event::{ModifyKind, RenameMode},
+        };
+
+        let env = TestEnv::open().await;
+        let alpha_id = env.create("alpha", 60, "# Alpha\n").await;
+        let beta_id = env.create("beta", 61, "# Beta v1\n").await;
+        let mut worker = env.open_worker().await;
+        let mut dirty = Dirty::default();
+        assert!(worker.reconcile_all(&mut dirty).await.unwrap());
+        let _ = worker.watcher.take();
+
+        let alpha = env.root.join("alpha.md");
+        let beta = env.root.join("beta.md");
+        let cursor_before = worker.binding.cursor;
+
+        // Canonical edit to beta races with an in-flight disk rename alpha.md -> beta.md
+        // still sitting inside the watcher's quiet coalescing window.
+        env.edit(&beta_id, 62, "# Beta v2 canonical\n").await;
+        fs::write(&alpha, "# Alpha edited headerless\n").unwrap();
+        fs::rename(&alpha, &beta).unwrap();
+        worker.watcher.push_for_test(
+            Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::Both)))
+                .add_path(env.root.join("alpha.md"))
+                .add_path(env.root.join("beta.md")),
+        );
+        assert!(worker.watcher.has_pending_events());
+
+        // Ticker-driven sync_step must defer read_changes while events are pending.
+        let mut empty = Dirty::default();
+        assert!(!worker.sync_step(&mut empty, false).await.unwrap());
+        assert_eq!(worker.binding.cursor, cursor_before);
+        assert_eq!(
+            fs::read_to_string(&beta).unwrap(),
+            "# Alpha edited headerless\n"
+        );
+
+        // Direct materialize during an already-running feed must also defer when the
+        // inode changed and watcher events are pending.
+        worker.materialize(&beta_id).await.unwrap();
+        assert!(worker.deferred.contains(&beta_id));
+        assert_eq!(
+            fs::read_to_string(&beta).unwrap(),
+            "# Alpha edited headerless\n"
+        );
+
+        // Once the quiet window drains, disk admission classifies the rename as a collision
+        // instead of overwriting alpha's moved content with beta's canonical edit.
+        let mut drained = worker.watcher.take();
+        worker.sync_step(&mut drained, false).await.unwrap();
+        assert_eq!(
+            fs::read_to_string(&beta).unwrap(),
+            "# Alpha edited headerless\n"
+        );
+        assert!(
+            worker
+                .journal
+                .conflicts()
+                .get("beta.md")
+                .is_some_and(|issue| issue.reason == ConflictReason::NameCollision)
+        );
+        assert!(
+            env.store
+                .read_vault_note(&test_context(&env.scope), &alpha_id)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        drop(worker);
+        env.runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn finish_committed_mint_evicts_old_note_from_known_when_git_is_busy() {
+        const ARMOR: &str = include_str!("../../notarium-syntax/tests/fixtures/age-v1.asc");
+
+        let env = TestEnv::open().await;
+        let old_note = env.create("secret", 70, "# Plaintext\n").await;
+        let mut worker = env.open_worker().await;
+        let mut dirty = Dirty::default();
+        assert!(worker.reconcile_all(&mut dirty).await.unwrap());
+        assert!(worker.known.values().any(|obs| obs.note == old_note));
+
+        let ctx = test_context(&env.scope);
+        let current = env
+            .store
+            .read_vault_note(&ctx, &old_note)
+            .await
+            .unwrap()
+            .unwrap();
+        let new_note = NoteId::from_bytes([71; 16]);
+        let request = Mutation {
+            identity: test_identity(&env.scope, 71),
+            preconditions: Preconditions {
+                revision: Some(current.note.revision.clone()),
+                ..Default::default()
+            },
+            input: MintAndPurge {
+                old_note: old_note.clone(),
+                expected_revision: current.note.revision,
+                new_note: new_note.clone(),
+                new_slug: None,
+                encrypted_carrier: format!(
+                    "---\nclass: encrypted-note\n---\n# Private\n```age\n{ARMOR}```\n"
+                ),
+            },
+        };
+        env.store
+            .mint_and_purge(ctx, request.clone())
+            .await
+            .unwrap();
+
+        fs::create_dir(env.root.join(".git")).unwrap();
+        fs::write(env.root.join(".git/index.lock"), "").unwrap();
+        let conversion = worker.convert(request).await.unwrap();
+        assert_eq!(conversion.publication, ConversionPublication::Pending);
+        assert!(
+            !worker.known.values().any(|obs| obs.note == old_note),
+            "old_note must be evicted from known even when git_busy returns Pending"
+        );
+
+        // Full add_previous_paths snapshot replacement must also drop any ghost entries.
+        let ghost = VaultObservation {
+            note: old_note.clone(),
+            revision: RevisionId::from_bytes([72; 16]),
+            path: vault_path(Path::new("ghost.md")).unwrap(),
+            file: worker
+                .known
+                .values()
+                .next()
+                .map(|o| o.file.clone())
+                .unwrap_or_else(|| notarium_canonical::vault::VaultFileStamp {
+                    identity: ContentDigest::from_bytes([1; 32]),
+                    size: 1,
+                    mtime_seconds: 0,
+                    mtime_nanos: 0,
+                    digest: ContentDigest::from_bytes([2; 32]),
+                }),
+            carrier_digest: ContentDigest::from_bytes([3; 32]),
+        };
+        worker.known.insert("ghost.md".into(), ghost);
+        let mut paths = HashSet::new();
+        worker.add_previous_paths(&mut paths, None).await.unwrap();
+        assert!(!worker.known.contains_key("ghost.md"));
+
+        drop(worker);
+        env.runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn canonical_trash_and_rename_clear_move_claims_unblocking_target_edits() {
+        let env = TestEnv::open().await;
+        let a_trash = env.create("a-trash", 80, "# A trash\n").await;
+        let a_rename = env.create("a-rename", 81, "# A rename\n").await;
+        let b = env.create("b", 82, "# B v1\n").await;
+        let mut worker = env.open_worker().await;
+        let mut dirty = Dirty::default();
+        assert!(worker.reconcile_all(&mut dirty).await.unwrap());
+
+        let obs_trash = worker.known["a-trash.md"].clone();
+        let obs_rename = worker.known["a-rename.md"].clone();
+        worker.claim_move(&obs_trash, Path::new("b.md"), true, false);
+        worker.claim_move(&obs_rename, Path::new("b.md"), true, false);
+
+        // Canonically trash a_trash and canonically rename a_rename -> gamma.
+        let ctx = test_context(&env.scope);
+        env.store
+            .delete_note(
+                ctx.clone(),
+                Mutation {
+                    identity: test_identity(&env.scope, 83),
+                    preconditions: Preconditions::default(),
+                    input: DeleteNote {
+                        note: a_trash.clone(),
+                        disposition: DeleteDisposition::Trash,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        worker.materialize(&a_trash).await.unwrap();
+        assert!(!worker.unresolved_moves.contains_key(&a_trash));
+
+        env.store
+            .rename_note(
+                ctx,
+                Mutation {
+                    identity: test_identity(&env.scope, 84),
+                    preconditions: Preconditions::default(),
+                    input: RenameNote {
+                        plan: None,
+                        note: a_rename.clone(),
+                        slug: "gamma".into(),
+                        title: None,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        worker.materialize(&a_rename).await.unwrap();
+        assert!(!worker.unresolved_moves.contains_key(&a_rename));
+        assert!(env.root.join("gamma.md").exists());
+
+        // Subsequent canonical edit to B on b.md must publish cleanly (not blocked).
+        env.edit(&b, 85, "# B v2\n").await;
+        worker.materialize(&b).await.unwrap();
+        assert!(
+            fs::read_to_string(env.root.join("b.md"))
+                .unwrap()
+                .contains("# B v2\n")
+        );
+
+        // prune_detached_paths must drop both detached and relocated claims while
+        // keeping claims that still match the live observation's path and identity.
+        let obs_b = worker.known["b.md"].clone();
+        worker.claim_move(&obs_trash, Path::new("b.md"), true, false);
+        worker.claim_move(&obs_rename, Path::new("b.md"), true, false);
+        worker.claim_move(&obs_b, Path::new("other.md"), true, false);
+        worker.prune_detached_paths().unwrap();
+        assert!(!worker.unresolved_moves.contains_key(&a_trash));
+        assert!(!worker.unresolved_moves.contains_key(&a_rename));
+        assert!(worker.unresolved_moves.contains_key(&b));
+
+        drop(worker);
+        env.runtime.shutdown().await.unwrap();
     }
 }

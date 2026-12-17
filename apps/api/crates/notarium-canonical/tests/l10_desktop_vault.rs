@@ -563,7 +563,7 @@ async fn guarded_purge_roundtrip(config: CanonicalConfig) {
     );
     assert_eq!(
         store
-            .vault_note_ids_below_folders(&ctx, std::slice::from_ref(&directory_id))
+            .vault_note_ids_below_folders(&ctx, std::slice::from_ref(&directory_id), None, 64)
             .await
             .unwrap(),
         vec![(original.clone(), DocClass::UserDoc)]
@@ -3004,6 +3004,809 @@ async fn vault_publication_ids_paginates_bounded_union_and_ignores_tombstones() 
     let mut expected_observed = vec![active_obs_1, active_obs_2, trashed_obs_1, trashed_obs_2];
     expected_observed.sort();
     assert_eq!(collect_all(hidden).await, expected_observed);
+
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn rejected_batch_does_not_trigger_visibility_commit_or_refresh() {
+    let root = TempDataRoot::new("vault-rejected-batch-visibility");
+    let mut config = CanonicalConfig::local_default(sample_installation_id(31), root.data_root());
+    config.writer.max_batch_items = 2;
+    let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
+    let ctx = seed_space(&store).await;
+    let binding = store
+        .bind_vault(
+            ctx.clone(),
+            ContentDigest::from_bytes([1; 32]),
+            ContentDigest::from_bytes([2; 32]),
+            None,
+        )
+        .await
+        .unwrap();
+    let first = store
+        .import_vault_note(
+            ctx.clone(),
+            &binding,
+            mutation(&ctx, candidate(140, None, "fenced-vis", "body")),
+        )
+        .await
+        .unwrap();
+    let first_obs = store
+        .vault_observation_for(&ctx, &binding, &first.value.note)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let live = store
+        .admit_projection_space(&maintenance_ctx(ServicePurpose::Projection), ctx.scope())
+        .await
+        .unwrap();
+    assert_eq!(live.try_read().unwrap().head(), first.receipt.seq());
+
+    let (mut observed_commit, resume) = store.pause_next_visibility_commit_for_test();
+
+    // Hold a safe point so the fenced trash and peer create coalesce into one batch.
+    let safe_point = store.acquire_writer_safe_point().await.unwrap();
+    let cursor = tokio::spawn({
+        let (store, ctx, binding) = (store.clone(), ctx.clone(), binding.clone());
+        let target_seq = first.receipt.seq();
+        async move {
+            store
+                .advance_vault_cursor(ctx, &binding, binding.cursor, target_seq)
+                .await
+        }
+    });
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        store.wait_for_writer_safe_point_block_for_test(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    let faults = store.writer_faults().unwrap();
+    let checks = Arc::new(AtomicUsize::new(0));
+    let checks_cl = Arc::clone(&checks);
+
+    let (enqueued0, queued0) = tokio::sync::oneshot::channel();
+    *faults.single_enqueued_once.lock().unwrap() = Some(enqueued0);
+    let slot0 = tokio::spawn({
+        let (store, ctx, binding, obs) = (
+            store.clone(),
+            ctx.clone(),
+            binding.clone(),
+            first_obs.clone(),
+        );
+        let note = first.value.note.clone();
+        async move {
+            store
+                .trash_vault_note_with_fence(
+                    ctx.clone(),
+                    &binding,
+                    obs,
+                    mutation(
+                        &ctx,
+                        DeleteNote {
+                            note,
+                            disposition: DeleteDisposition::Trash,
+                        },
+                    ),
+                    move || checks_cl.fetch_add(1, Ordering::SeqCst) < 2,
+                )
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), queued0)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let (enqueued1, queued1) = tokio::sync::oneshot::channel();
+    *faults.single_enqueued_once.lock().unwrap() = Some(enqueued1);
+    let slot1 = tokio::spawn({
+        let (store, ctx) = (store.clone(), ctx.clone());
+        async move {
+            store
+                .create_note(
+                    ctx.clone(),
+                    mutation(&ctx, candidate(141, None, "peer-vis", "peer body").create),
+                )
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), queued1)
+        .await
+        .unwrap()
+        .unwrap();
+
+    drop(safe_point);
+    tokio::time::timeout(Duration::from_secs(5), cursor)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let res0 = tokio::time::timeout(Duration::from_secs(5), slot0)
+        .await
+        .unwrap()
+        .unwrap();
+    let res1 = tokio::time::timeout(Duration::from_secs(5), slot1)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_validation_err(&res0, ValidationReason::CursorStale);
+    assert!(matches!(
+        res1,
+        Err(PortError::Unavailable(ref failure))
+            if failure.effect() == CommitEffect::NotCommitted
+    ));
+    assert!(
+        matches!(
+            observed_commit.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ),
+        "rolled-back coalesced batch must not enter visibility commit pause"
+    );
+    {
+        let view = live.try_read().unwrap();
+        assert_eq!(view.head(), first.receipt.seq());
+        assert!(matches!(
+            view.classify(&ctx, &first.value.note, true).unwrap(),
+            notarium_canonical::LiveNoteStatus::ActiveVisible(_)
+        ));
+    }
+
+    // A single-item rolled-back failure must also bypass visibility commit pause.
+    let missing = tokio::time::timeout(
+        Duration::from_secs(5),
+        store.delete_note(
+            ctx.clone(),
+            mutation(
+                &ctx,
+                DeleteNote {
+                    note: sample_note_id(142),
+                    disposition: DeleteDisposition::Trash,
+                },
+            ),
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        missing,
+        Err(PortError::Domain(DomainError::ResourceNotFound))
+    ));
+    assert!(matches!(
+        observed_commit.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    ));
+
+    // A real commit still arms and fires the visibility pause and advances the fence.
+    let committing = tokio::spawn({
+        let (store, ctx) = (store.clone(), ctx.clone());
+        async move {
+            store
+                .create_note(
+                    ctx.clone(),
+                    mutation(
+                        &ctx,
+                        candidate(143, None, "real-commit", "committed").create,
+                    ),
+                )
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), observed_commit)
+        .await
+        .unwrap()
+        .unwrap();
+    resume.send(()).unwrap();
+    let committed = committing.await.unwrap().unwrap();
+    assert_eq!(live.try_read().unwrap().head(), committed.receipt.seq());
+
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn vault_read_budget_exhaustion_and_cancellation_do_not_return_internal() {
+    let root = TempDataRoot::new("vault-read-budget-errors");
+    let config = CanonicalConfig::local_default(sample_installation_id(31), root.data_root());
+    let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
+    let ctx = seed_space(&store).await;
+    let folder = sample_folder_id(1);
+
+    let mut cancelled_ctx = ctx.clone();
+    cancelled_ctx.budget.cancellation = Cancellation::default();
+    cancelled_ctx.budget.cancellation.cancel();
+    let cancelled_head = store.vault_head(&cancelled_ctx).await;
+    assert!(
+        matches!(
+            cancelled_head,
+            Err(PortError::Cancelled(ref failure))
+                if failure.effect() == CommitEffect::NotCommitted
+        ),
+        "expected Cancelled(NotCommitted), got {cancelled_head:?}"
+    );
+    let cancelled_binding = store.vault_binding(&cancelled_ctx).await;
+    assert!(
+        matches!(
+            cancelled_binding,
+            Err(PortError::Cancelled(ref failure))
+                if failure.effect() == CommitEffect::NotCommitted
+        ),
+        "expected Cancelled(NotCommitted), got {cancelled_binding:?}"
+    );
+
+    let mut expired_ctx = ctx.clone();
+    expired_ctx.budget.cancellation = Cancellation::default();
+    expired_ctx.budget.remaining = Duration::ZERO;
+    let expired_head = store.vault_head(&expired_ctx).await;
+    assert!(
+        matches!(
+            expired_head,
+            Err(PortError::DeadlineExceeded(ref failure))
+                if failure.effect() == CommitEffect::NotCommitted
+        ),
+        "expected DeadlineExceeded(NotCommitted), got {expired_head:?}"
+    );
+    let expired_subtree = store
+        .vault_note_ids_below_folders(&expired_ctx, std::slice::from_ref(&folder), None, 64)
+        .await;
+    assert!(
+        matches!(
+            expired_subtree,
+            Err(PortError::DeadlineExceeded(ref failure))
+                if failure.effect() == CommitEffect::NotCommitted
+        ),
+        "expected DeadlineExceeded(NotCommitted), got {expired_subtree:?}"
+    );
+
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn vault_note_ids_below_folders_paginates_filters_classes_and_caps_inputs() {
+    let root = TempDataRoot::new("vault-subtree-pagination");
+    let config = CanonicalConfig::local_default(sample_installation_id(31), root.data_root());
+    let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
+    let ctx = seed_space(&store).await;
+    let binding = store
+        .bind_vault(
+            ctx.clone(),
+            ContentDigest::from_bytes([1; 32]),
+            ContentDigest::from_bytes([2; 32]),
+            None,
+        )
+        .await
+        .unwrap();
+
+    let parent_folder = store
+        .resolve_vault_folder(ctx.clone(), &binding, None, "tree-parent")
+        .await
+        .unwrap();
+    let child_folder = store
+        .resolve_vault_folder(
+            ctx.clone(),
+            &binding,
+            Some(parent_folder.clone()),
+            "tree-child",
+        )
+        .await
+        .unwrap();
+    let trashed_folder = store
+        .resolve_vault_folder(
+            ctx.clone(),
+            &binding,
+            Some(parent_folder.clone()),
+            "tree-trashed",
+        )
+        .await
+        .unwrap();
+
+    let armor = include_str!("../../notarium-syntax/tests/fixtures/age-v1.asc");
+    let encrypted =
+        format!("---\nclass: encrypted-note\n---\n\n\x60\x60\x60age\n{armor}\x60\x60\x60\n");
+    let u1 = sample_note_id(150);
+    let u2 = sample_note_id(151);
+    let u3 = sample_note_id(152);
+    let e1 = sample_note_id(153);
+    let s1 = sample_note_id(154);
+    let s2 = sample_note_id(155);
+    let trashed_note = sample_note_id(156);
+    let in_trashed_folder = sample_note_id(157);
+
+    for (note, parent, slug, class, carrier) in [
+        (
+            u1.clone(),
+            parent_folder.clone(),
+            "u1",
+            DocClass::UserDoc,
+            "user one".to_owned(),
+        ),
+        (
+            u2.clone(),
+            child_folder.clone(),
+            "u2",
+            DocClass::UserDoc,
+            "user two".to_owned(),
+        ),
+        (
+            u3.clone(),
+            parent_folder.clone(),
+            "u3",
+            DocClass::UserDoc,
+            "user three".to_owned(),
+        ),
+        (
+            e1.clone(),
+            child_folder.clone(),
+            "e1",
+            DocClass::EncryptedNote,
+            encrypted,
+        ),
+        (
+            s1.clone(),
+            parent_folder.clone(),
+            "s1",
+            DocClass::Skill,
+            "---\nclass: skill\ntitle: Skill One\n---\n# Skill One\n".to_owned(),
+        ),
+        (
+            s2.clone(),
+            child_folder.clone(),
+            "s2",
+            DocClass::Skill,
+            "---\nclass: skill\ntitle: Skill Two\n---\n# Skill Two\n".to_owned(),
+        ),
+        (
+            trashed_note.clone(),
+            parent_folder.clone(),
+            "trashed-note",
+            DocClass::UserDoc,
+            "trashed".to_owned(),
+        ),
+        (
+            in_trashed_folder.clone(),
+            trashed_folder.clone(),
+            "under-trashed",
+            DocClass::UserDoc,
+            "under trashed folder".to_owned(),
+        ),
+    ] {
+        store
+            .create_note(
+                ctx.clone(),
+                mutation(
+                    &ctx,
+                    CreateNote {
+                        folder_page: false,
+                        note,
+                        parent: Some(parent),
+                        slug: slug.into(),
+                        class,
+                        carrier,
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+    }
+    store
+        .delete_note(
+            ctx.clone(),
+            mutation(
+                &ctx,
+                DeleteNote {
+                    note: trashed_note,
+                    disposition: DeleteDisposition::Trash,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let trashed_folder_meta = store
+        .vault_folder_at(&ctx, &binding, Some(&parent_folder), "tree-trashed")
+        .await
+        .unwrap()
+        .unwrap();
+    store
+        .set_folder_lifecycle(
+            ctx.scope(),
+            LeaseEpoch::new(1).unwrap(),
+            &trashed_folder_meta.id,
+            &trashed_folder_meta.revision,
+            notarium_core::model::Lifecycle::Trashed,
+            ctx.auth().principal(),
+            None,
+        )
+        .await
+        .unwrap();
+
+    // Limit and root-slice bounds validation.
+    for bad_limit in [0u16, 257] {
+        assert_validation_err(
+            &store
+                .vault_note_ids_below_folders(
+                    &ctx,
+                    std::slice::from_ref(&parent_folder),
+                    None,
+                    bad_limit,
+                )
+                .await,
+            ValidationReason::InvalidLimit,
+        );
+    }
+    let oversized_roots = vec![parent_folder.clone(); 257];
+    assert_validation_err(
+        &store
+            .vault_note_ids_below_folders(&ctx, &oversized_roots, None, 64)
+            .await,
+        ValidationReason::InvalidLimit,
+    );
+    assert!(
+        store
+            .vault_note_ids_below_folders(&ctx, &[], None, 64)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // Multi-page keyset pagination with overlapping duplicate folder roots.
+    let overlapping = [
+        parent_folder.clone(),
+        child_folder.clone(),
+        parent_folder.clone(),
+    ];
+    let mut collected = Vec::new();
+    let mut after: Option<NoteId> = None;
+    let mut page_count = 0usize;
+    loop {
+        let page = store
+            .vault_note_ids_below_folders(&ctx, &overlapping, after.as_ref(), 2)
+            .await
+            .unwrap();
+        assert!(page.len() <= 2);
+        if page.is_empty() {
+            break;
+        }
+        page_count += 1;
+        after = page.last().map(|(id, _)| id.clone());
+        collected.extend(page);
+    }
+    assert_eq!(page_count, 3);
+    assert!(collected.windows(2).all(|w| w[0].0 < w[1].0));
+    let mut expected_all = vec![
+        (u1, DocClass::UserDoc),
+        (u2, DocClass::UserDoc),
+        (u3, DocClass::UserDoc),
+        (e1, DocClass::EncryptedNote),
+        (s1.clone(), DocClass::Skill),
+        (s2.clone(), DocClass::Skill),
+    ];
+    expected_all.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(collected, expected_all);
+
+    // SQL-side class filtering must not stop early when earlier pages contain filtered classes.
+    let skills_only = ctx
+        .clone()
+        .restrict_read_classes(&BTreeSet::from([DocClass::Skill]))
+        .unwrap();
+    let mut expected_skills = vec![(s1, DocClass::Skill), (s2, DocClass::Skill)];
+    expected_skills.sort_by(|a, b| a.0.cmp(&b.0));
+    let first_skill_page = store
+        .vault_note_ids_below_folders(&skills_only, std::slice::from_ref(&parent_folder), None, 2)
+        .await
+        .unwrap();
+    assert_eq!(first_skill_page, expected_skills);
+    let next_skill_page = store
+        .vault_note_ids_below_folders(
+            &skills_only,
+            std::slice::from_ref(&parent_folder),
+            first_skill_page.last().map(|(id, _)| id),
+            2,
+        )
+        .await
+        .unwrap();
+    assert!(next_skill_page.is_empty());
+
+    let no_vault_classes = ctx
+        .clone()
+        .restrict_read_classes(&BTreeSet::from([DocClass::AgentMemory]))
+        .unwrap();
+    assert!(
+        store
+            .vault_note_ids_below_folders(
+                &no_vault_classes,
+                std::slice::from_ref(&parent_folder),
+                None,
+                64,
+            )
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // A trashed root still exposes its direct active notes for withdrawal.
+    assert_eq!(
+        store
+            .vault_note_ids_below_folders(&ctx, std::slice::from_ref(&trashed_folder), None, 64)
+            .await
+            .unwrap(),
+        vec![(in_trashed_folder, DocClass::UserDoc)]
+    );
+
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn vault_quarantine_rejects_prior_generation_and_handoff_identities() {
+    let root = TempDataRoot::new("vault-quarantine-identities");
+    let config = CanonicalConfig::local_default(sample_installation_id(31), root.data_root());
+    let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
+    let ctx = seed_space(&store).await;
+    let root_id = ContentDigest::from_bytes([1; 32]);
+
+    // Generation 1 leaves one purged handoff witness and one live observation witness.
+    let g1 = store
+        .bind_vault(
+            ctx.clone(),
+            root_id,
+            ContentDigest::from_bytes([11; 32]),
+            None,
+        )
+        .await
+        .unwrap();
+    let prior_purged = store
+        .import_vault_note(
+            ctx.clone(),
+            &g1,
+            mutation(&ctx, candidate(160, None, "prior-purged", "prior purged")),
+        )
+        .await
+        .unwrap();
+    let obs_prior_purged = store
+        .vault_observation_for(&ctx, &g1, &prior_purged.value.note)
+        .await
+        .unwrap()
+        .unwrap();
+    let prior_live = store
+        .import_vault_note(
+            ctx.clone(),
+            &g1,
+            mutation(&ctx, candidate(161, None, "prior-live", "prior live")),
+        )
+        .await
+        .unwrap();
+    let obs_prior_live = store
+        .vault_observation_for(&ctx, &g1, &prior_live.value.note)
+        .await
+        .unwrap()
+        .unwrap();
+    store
+        .delete_note(
+            ctx.clone(),
+            mutation(
+                &ctx,
+                DeleteNote {
+                    note: prior_purged.value.note,
+                    disposition: DeleteDisposition::Purge,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+
+    // Generation 2 in the same Space must reject prior-generation quarantined identities.
+    let g2 = store
+        .bind_vault(
+            ctx.clone(),
+            root_id,
+            ContentDigest::from_bytes([12; 32]),
+            Some(g1.generation),
+        )
+        .await
+        .unwrap();
+    let target = store
+        .create_note(
+            ctx.clone(),
+            mutation(
+                &ctx,
+                candidate(162, None, "target-g2", "target body").create,
+            ),
+        )
+        .await
+        .unwrap();
+    let base_target_obs = VaultObservation {
+        note: target.value.note.clone(),
+        revision: target.value.revision,
+        path: path("target-g2.md"),
+        file: stamp("target body", 162),
+        carrier_digest: notarium_syntax::content_digest("target body"),
+    };
+
+    // 1. put_vault_observation rejects a prior-generation vault_handoffs disk_identity.
+    let mut poisoned_prior_handoff = base_target_obs.clone();
+    poisoned_prior_handoff.file.identity = obs_prior_purged.file.identity;
+    assert_validation_err(
+        &store
+            .put_vault_observation(ctx.clone(), &g2, None, poisoned_prior_handoff)
+            .await,
+        ValidationReason::CursorStale,
+    );
+
+    // 2. put_vault_observation rejects a prior-generation vault_observations disk_identity.
+    let mut poisoned_prior_obs = base_target_obs.clone();
+    poisoned_prior_obs.file.identity = obs_prior_live.file.identity;
+    assert_validation_err(
+        &store
+            .put_vault_observation(ctx.clone(), &g2, None, poisoned_prior_obs)
+            .await,
+        ValidationReason::CursorStale,
+    );
+
+    // 3. put_vault_observation succeeds with an unquarantined identity.
+    store
+        .put_vault_observation(ctx.clone(), &g2, None, base_target_obs.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .vault_observation_for(&ctx, &g2, &target.value.note)
+            .await
+            .unwrap(),
+        Some(base_target_obs),
+    );
+
+    // 4. complete_vault_handoff rejects reused source identity and quarantined identities.
+    let active_purged = store
+        .import_vault_note(
+            ctx.clone(),
+            &g2,
+            mutation(&ctx, candidate(163, None, "active-purged", "active purged")),
+        )
+        .await
+        .unwrap();
+    let obs_active_purged = store
+        .vault_observation_for(&ctx, &g2, &active_purged.value.note)
+        .await
+        .unwrap()
+        .unwrap();
+    store
+        .delete_note(
+            ctx.clone(),
+            mutation(
+                &ctx,
+                DeleteNote {
+                    note: active_purged.value.note,
+                    disposition: DeleteDisposition::Purge,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+
+    let to_convert = store
+        .import_vault_note(
+            ctx.clone(),
+            &g2,
+            mutation(&ctx, candidate(164, None, "to-convert", "plain body")),
+        )
+        .await
+        .unwrap();
+    let obs_convert = store
+        .vault_observation_for(&ctx, &g2, &to_convert.value.note)
+        .await
+        .unwrap()
+        .unwrap();
+    let successor_note = sample_note_id(165);
+    let armor = include_str!("../../notarium-syntax/tests/fixtures/age-v1.asc");
+    let encrypted =
+        format!("---\nclass: encrypted-note\n---\n\n\x60\x60\x60age\n{armor}\x60\x60\x60\n");
+    let converted = store
+        .mint_and_purge(
+            ctx.clone(),
+            mutation(
+                &ctx,
+                MintAndPurge {
+                    old_note: to_convert.value.note.clone(),
+                    expected_revision: to_convert.value.revision,
+                    new_note: successor_note.clone(),
+                    new_slug: Some("converted-successor".into()),
+                    encrypted_carrier: encrypted.clone(),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let handoff = store
+        .vault_handoff_for(&ctx, &g2, &to_convert.value.note)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let base_successor = VaultObservation {
+        note: successor_note.clone(),
+        revision: converted.value.new_note.revision,
+        path: obs_convert.path.clone(),
+        file: stamp(&encrypted, 165),
+        carrier_digest: notarium_syntax::content_digest(&encrypted),
+    };
+
+    // 4a. Reject successor reusing the retired source file's disk_identity.
+    let mut same_identity = base_successor.clone();
+    same_identity.file.identity = obs_convert.file.identity;
+    assert_validation_err(
+        &store
+            .complete_vault_handoff(ctx.clone(), &g2, handoff.clone(), same_identity)
+            .await,
+        ValidationReason::InvalidState,
+    );
+
+    // 4b. Reject successor colliding with another active-generation handoff's disk_identity.
+    let mut active_handoff_collision = base_successor.clone();
+    active_handoff_collision.file.identity = obs_active_purged.file.identity;
+    assert_validation_err(
+        &store
+            .complete_vault_handoff(ctx.clone(), &g2, handoff.clone(), active_handoff_collision)
+            .await,
+        ValidationReason::CursorStale,
+    );
+
+    // 4c. Reject successor colliding with a prior-generation handoff's disk_identity.
+    let mut prior_handoff_collision = base_successor.clone();
+    prior_handoff_collision.file.identity = obs_prior_purged.file.identity;
+    assert_validation_err(
+        &store
+            .complete_vault_handoff(ctx.clone(), &g2, handoff.clone(), prior_handoff_collision)
+            .await,
+        ValidationReason::CursorStale,
+    );
+
+    // 4d. Reject successor colliding with a prior-generation observation's disk_identity.
+    let mut prior_obs_collision = base_successor.clone();
+    prior_obs_collision.file.identity = obs_prior_live.file.identity;
+    assert_validation_err(
+        &store
+            .complete_vault_handoff(ctx.clone(), &g2, handoff.clone(), prior_obs_collision)
+            .await,
+        ValidationReason::CursorStale,
+    );
+
+    // Handoff must remain pending and successor observation must not be installed yet.
+    assert_eq!(
+        store
+            .vault_handoff_for(&ctx, &g2, &to_convert.value.note)
+            .await
+            .unwrap(),
+        Some(handoff.clone()),
+    );
+    assert!(
+        store
+            .vault_observation_for(&ctx, &g2, &successor_note)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // 4e. Succeeds once given a fresh unquarantined disk_identity.
+    store
+        .complete_vault_handoff(ctx.clone(), &g2, handoff, base_successor.clone())
+        .await
+        .unwrap();
+    assert!(
+        store
+            .vault_handoff_for(&ctx, &g2, &to_convert.value.note)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        store
+            .vault_observation_for(&ctx, &g2, &successor_note)
+            .await
+            .unwrap(),
+        Some(base_successor),
+    );
 
     runtime.shutdown().await.unwrap();
 }

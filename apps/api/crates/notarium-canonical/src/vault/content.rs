@@ -19,9 +19,10 @@ use super::{
     VaultBinding, VaultFileStamp, VaultImport, VaultNote, VaultNoteHead, VaultObservation,
     VaultPath, VaultSchema,
     storage::{
-        active_binding_tx, check_actor, check_file, check_path, delete_observation_tx,
-        guarded_candidate_tx, observation_changed, observation_for_key_tx, observation_for_note_tx,
-        path_conflict, path_digest, require_binding_tx, upsert_indexed_observation_tx,
+        MAX_PAGE, active_binding_tx, check_actor, check_file, check_page, check_path,
+        delete_observation_tx, guarded_candidate_tx, observation_changed, observation_for_key_tx,
+        observation_for_note_tx, path_conflict, path_digest, require_binding_tx,
+        upsert_indexed_observation_tx,
     },
 };
 use crate::{
@@ -57,7 +58,15 @@ const SQLITE_SUBTREE_NOTES: &str = "WITH RECURSIVE subtree(folder_id) AS (
 SELECT n.note_id, n.doc_class
 FROM subtree s CROSS JOIN note_heads n INDEXED BY idx_note_heads_parent_lifecycle
 WHERE n.space_id = $1 AND n.parent_folder_id = s.folder_id
-  AND n.lifecycle_state = 'active' AND n.doc_class IN ('user-doc', 'encrypted-note', 'skill')";
+  AND n.lifecycle_state = 'active'
+  AND n.note_id > $3
+  AND (
+      (n.doc_class = 'user-doc' AND $4 = 1)
+      OR (n.doc_class = 'encrypted-note' AND $5 = 1)
+      OR (n.doc_class = 'skill' AND $6 = 1)
+  )
+ORDER BY n.note_id
+LIMIT $7";
 
 const PG_SUBTREE_NOTES: &str = "WITH RECURSIVE subtree(folder_id) AS (
     SELECT folder_id FROM folder_heads
@@ -74,9 +83,18 @@ SELECT n.note_id, n.doc_class
 FROM subtree s CROSS JOIN LATERAL (
     SELECT note_id, doc_class FROM note_heads
     WHERE space_id = $1 AND parent_folder_id = s.folder_id
-      AND lifecycle_state = 'active' AND doc_class IN ('user-doc', 'encrypted-note', 'skill')
-    OFFSET 0
-) n";
+      AND lifecycle_state = 'active'
+      AND note_id COLLATE \"C\" > $3
+      AND (
+          (doc_class = 'user-doc' AND $4 = 1)
+          OR (doc_class = 'encrypted-note' AND $5 = 1)
+          OR (doc_class = 'skill' AND $6 = 1)
+      )
+    ORDER BY note_id COLLATE \"C\"
+    LIMIT $7
+) n
+ORDER BY n.note_id COLLATE \"C\"
+LIMIT $7";
 
 fn is_vault_note(class: DocClass) -> bool {
     matches!(class, DocClass::UserDoc | DocClass::EncryptedNote)
@@ -425,16 +443,25 @@ impl CanonicalStore {
         ))
     }
 
-    /// Discover affected identities in one snapshot. A trashed ancestor
-    /// makes a file eligible for withdrawal. Publication independently
-    /// rechecks active ancestry, current authority and revision.
+    /// Discover a bounded keyset page of affected identities in one snapshot.
+    /// A trashed ancestor makes a file eligible for withdrawal. Publication
+    /// independently rechecks active ancestry, current authority and revision.
     pub async fn vault_note_ids_below_folders(
         &self,
         ctx: &SpaceContext,
         folders: &[FolderId],
+        after: Option<&NoteId>,
+        limit: u16,
     ) -> Result<Vec<(NoteId, DocClass)>, PortError> {
-        let roots = serde_json::to_string(folders)
+        let limit = check_page(limit)?;
+        if folders.len() > usize::from(MAX_PAGE) {
+            return Err(DomainError::validation(ValidationReason::InvalidLimit).into());
+        }
+        let unique: BTreeSet<&str> = folders.iter().map(FolderId::as_str).collect();
+        let has_roots = !unique.is_empty();
+        let roots = serde_json::to_string(&unique)
             .map_err(|error| internal_not_committed("vault_folder_ids", error.to_string()))?;
+        let after = after.map_or("", NoteId::as_str).to_owned();
         self.with_read_tx_budget(Some(&ctx.budget), |tx| {
             let ctx = ctx.clone();
             Box::pin(async move {
@@ -442,24 +469,44 @@ impl CanonicalStore {
                 // check_actor limits this read to an interactive, Space-wide
                 // human. Only class grants and the Instance rule remain.
                 check_actor(ctx.auth(), ctx.scope(), &space)?;
+                if !has_roots {
+                    return Ok(Vec::new());
+                }
                 let sid = &space.scope.space_id;
                 let classes = ctx.auth().readable_classes_for_project(sid, None);
+                let user_ok =
+                    space.space.kind != SpaceKind::Instance && classes.contains(&DocClass::UserDoc);
+                let encrypted_ok = space.space.kind != SpaceKind::Instance
+                    && classes.contains(&DocClass::EncryptedNote);
+                let skill_ok = classes.contains(&DocClass::Skill);
+                if !user_ok && !encrypted_ok && !skill_ok {
+                    return Ok(Vec::new());
+                }
                 let sql = match tx {
                     BackendConn::Sqlite(_) => SQLITE_SUBTREE_NOTES,
                     BackendConn::Postgres(_) => PG_SUBTREE_NOTES,
                 };
-                let rows: Vec<(String, String)> =
-                    query!(tx, query_as, sql, fetch_all, sid.as_str(), &roots)?;
-                let mut visible = Vec::new();
-                for (note, class) in rows {
-                    let class = crate::codec::doc_class_from_db(&class)?;
-                    if classes.contains(&class)
-                        && (space.space.kind != SpaceKind::Instance || class == DocClass::Skill)
-                    {
-                        visible.push((NoteId::parse(&note)?, class));
-                    }
-                }
-                Ok(visible)
+                let rows: Vec<(String, String)> = query!(
+                    tx,
+                    query_as,
+                    sql,
+                    fetch_all,
+                    sid.as_str(),
+                    &roots,
+                    &after,
+                    i32::from(user_ok),
+                    i32::from(encrypted_ok),
+                    i32::from(skill_ok),
+                    limit
+                )?;
+                rows.into_iter()
+                    .map(|(note, class)| {
+                        Ok((
+                            NoteId::parse(&note)?,
+                            crate::codec::doc_class_from_db(&class)?,
+                        ))
+                    })
+                    .collect()
             })
         })
         .await

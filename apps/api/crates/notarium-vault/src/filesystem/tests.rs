@@ -839,7 +839,7 @@ fn cleanup_parks_an_in_place_modified_capture_and_preserves_it() {
 fn cleanup_refuses_to_park_substituted_entries_into_private_recovery() {
     use std::os::unix::fs::symlink;
 
-    for kind in ["file", "dir", "symlink"] {
+    for kind in ["file", "dir", "symlink", "hardlink"] {
         let fixture = Fixture::new();
         let roots = fixture.open();
         let vault = roots.vault().unwrap();
@@ -854,6 +854,9 @@ fn cleanup_refuses_to_park_substituted_entries_into_private_recovery() {
                     "dir" => fs::create_dir(&slot_path).unwrap(),
                     "symlink" => {
                         symlink(fixture.vault.join("external-original"), &slot_path).unwrap()
+                    }
+                    "hardlink" => {
+                        fs::hard_link(fixture.vault.join("external-original"), &slot_path).unwrap()
                     }
                     _ => unreachable!(),
                 }
@@ -1301,4 +1304,108 @@ fn sticky_conversion_requires_directory_or_target_ownership() {
             .kind(),
         io::ErrorKind::PermissionDenied
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn private_and_storage_dirs_enforce_posix_acl_via_kernel_xattrs() {
+    use rustix::fs::{XattrFlags, removexattr, setxattr};
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::new();
+    let _roots = fixture.open();
+    let target = fixture.data.root().join("acl-check");
+    fs::create_dir(&target).unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o700)).unwrap();
+    let dir = Dir::open_ambient_dir(&target, cap_std::ambient_authority()).unwrap();
+
+    let encode = |entries: &[(u16, u16, u32)]| -> Vec<u8> {
+        let mut acl = 2u32.to_le_bytes().to_vec();
+        for &(tag, perm, id) in entries {
+            acl.extend_from_slice(&tag.to_le_bytes());
+            acl.extend_from_slice(&perm.to_le_bytes());
+            acl.extend_from_slice(&id.to_le_bytes());
+        }
+        acl
+    };
+
+    let minimal = encode(&[
+        (0x01, 7, u32::MAX),
+        (0x04, 0, u32::MAX),
+        (0x20, 0, u32::MAX),
+    ]);
+    match setxattr(
+        &target,
+        "system.posix_acl_access",
+        &minimal,
+        XattrFlags::empty(),
+    ) {
+        Err(rustix::io::Errno::OPNOTSUPP) => return,
+        result => result.unwrap(),
+    }
+    platform::verify_private_dir(&dir).unwrap();
+    platform::verify_storage_dir(&dir).unwrap();
+
+    // A named user entry with zero mask leaves st_mode at 0700 while still
+    // recording an extended ACL entry that must be rejected.
+    let other_uid = rustix::process::geteuid().as_raw() ^ 1;
+    let extended_access = encode(&[
+        (0x01, 7, u32::MAX),
+        (0x02, 4, other_uid),
+        (0x04, 0, u32::MAX),
+        (0x10, 0, u32::MAX),
+        (0x20, 0, u32::MAX),
+    ]);
+    setxattr(
+        &target,
+        "system.posix_acl_access",
+        &extended_access,
+        XattrFlags::empty(),
+    )
+    .unwrap();
+    assert_eq!(
+        fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        platform::verify_private_dir(&dir).unwrap_err().kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    assert_eq!(
+        platform::verify_storage_dir(&dir).unwrap_err().kind(),
+        io::ErrorKind::PermissionDenied
+    );
+
+    // Restore minimal access ACL and attach a non-owner default ACL (mode stays 0700).
+    setxattr(
+        &target,
+        "system.posix_acl_access",
+        &minimal,
+        XattrFlags::empty(),
+    )
+    .unwrap();
+    let non_owner_default = encode(&[
+        (0x01, 7, u32::MAX),
+        (0x04, 5, u32::MAX),
+        (0x20, 0, u32::MAX),
+    ]);
+    setxattr(
+        &target,
+        "system.posix_acl_default",
+        &non_owner_default,
+        XattrFlags::empty(),
+    )
+    .unwrap();
+    assert_eq!(
+        platform::verify_private_dir(&dir).unwrap_err().kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    assert_eq!(
+        platform::verify_storage_dir(&dir).unwrap_err().kind(),
+        io::ErrorKind::PermissionDenied
+    );
+
+    removexattr(&target, "system.posix_acl_default").unwrap();
+    platform::verify_private_dir(&dir).unwrap();
+    platform::verify_storage_dir(&dir).unwrap();
 }

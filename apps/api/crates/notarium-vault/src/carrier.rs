@@ -80,13 +80,25 @@ pub(crate) fn matches_base(
     class: DocClass,
     expected: notarium_core::ids::ContentDigest,
 ) -> bool {
-    let matches = |result: DomainResult<String>| {
-        result.is_ok_and(|normalized| crate::paths::digest(normalized.as_bytes()) == expected)
+    let Ok(stripped) = frontmatter::strip_vault_identity(source, class) else {
+        return false;
     };
-    matches(frontmatter::strip_vault_identity(source, class))
-        || matches(frontmatter::strip_vault_identity_keeping_header(
-            source, class,
-        ))
+    if crate::paths::digest(stripped.as_bytes()) == expected {
+        return true;
+    }
+    // `strip_vault_identity` only differs from `strip_vault_identity_keeping_header`
+    // for UserDoc when removing the identity left an empty frontmatter header that
+    // was dropped or had its whitespace cleared between the delimiters.
+    if class != DocClass::UserDoc || stripped.len() >= source.len() {
+        return false;
+    }
+    let header_collapsed = match notarium_syntax::carrier::Carrier::scan(&stripped) {
+        Ok(parsed) => parsed.yaml.is_none_or(|yaml| yaml.is_empty()),
+        Err(_) => true,
+    };
+    header_collapsed
+        && frontmatter::strip_vault_identity_keeping_header(source, class)
+            .is_ok_and(|kept| crate::paths::digest(kept.as_bytes()) == expected)
 }
 
 pub fn conflict_filename(slug: &str, revision: &RevisionId) -> DomainResult<PortableFilename> {
@@ -319,6 +331,40 @@ mod tests {
             &reformatted,
             DocClass::UserDoc,
             crate::paths::digest(base_empty_header.as_bytes()),
+        ));
+        let bom_crlf = format!("\u{feff}---\r\n{ID_FIELD}: {note}\r\n---\r\n# Body\r\n");
+        assert!(matches_base(
+            &bom_crlf,
+            DocClass::UserDoc,
+            crate::paths::digest("\u{feff}# Body\r\n".as_bytes()),
+        ));
+        assert!(matches_base(
+            &bom_crlf,
+            DocClass::UserDoc,
+            crate::paths::digest("\u{feff}---\r\n---\r\n# Body\r\n".as_bytes()),
+        ));
+        let body_frontmatter =
+            format!("---\n\n{ID_FIELD}: {note}\n\n---\n---\ntitle: Manual\n---\n# Body\n");
+        assert!(matches_base(
+            &body_frontmatter,
+            DocClass::UserDoc,
+            crate::paths::digest("---\n---\n---\ntitle: Manual\n---\n# Body\n".as_bytes()),
+        ));
+        assert!(matches_base(
+            &body_frontmatter,
+            DocClass::UserDoc,
+            crate::paths::digest("---\n\n\n---\n---\ntitle: Manual\n---\n# Body\n".as_bytes()),
+        ));
+        let with_field = format!("---\nstatus: draft\n{ID_FIELD}: {note}\n---\n# Body\n");
+        assert!(matches_base(
+            &with_field,
+            DocClass::UserDoc,
+            crate::paths::digest("---\nstatus: draft\n---\n# Body\n".as_bytes()),
+        ));
+        assert!(!matches_base(
+            &with_field,
+            DocClass::UserDoc,
+            crate::paths::digest("# Different\n".as_bytes()),
         ));
     }
 }

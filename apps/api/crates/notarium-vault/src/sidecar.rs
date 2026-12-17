@@ -15,11 +15,7 @@ use hyper_util::{
 };
 use notarium_core::{error::PortError, ports::Cancellation};
 use serde::Serialize;
-use tokio::{
-    net::TcpListener,
-    sync::{Semaphore, watch},
-    task::JoinSet,
-};
+use tokio::{net::TcpListener, sync::Semaphore, task::JoinSet};
 
 use crate::filesystem::ValidatedRoots;
 use process::ProcessInput;
@@ -192,7 +188,6 @@ where
 }
 
 async fn serve_sidecar(listener: Arc<TcpListener>, router: Router, stopped: Cancellation) {
-    let router: Router = router.with_state(());
     let mut http1 = http1::Builder::new();
     http1
         .timer(TokioTimer::new())
@@ -201,7 +196,6 @@ async fn serve_sidecar(listener: Arc<TcpListener>, router: Router, stopped: Canc
 
     let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     let mut connections = JoinSet::new();
-    let (signal_tx, signal_rx) = watch::channel(());
 
     loop {
         let accepted = tokio::select! {
@@ -233,7 +227,7 @@ async fn serve_sidecar(listener: Arc<TcpListener>, router: Router, stopped: Canc
 
         let http1 = http1.clone();
         let service = TowerToHyperService::new(router.clone());
-        let signal_tx = signal_tx.clone();
+        let conn_stop = stopped.clone();
         connections.spawn(async move {
             let _permit = permit;
             let io = TokioIo::new(stream);
@@ -247,7 +241,7 @@ async fn serve_sidecar(listener: Arc<TcpListener>, router: Router, stopped: Canc
                         }
                         break;
                     }
-                    () = signal_tx.closed(), if !graceful_sent => {
+                    () = conn_stop.cancelled(), if !graceful_sent => {
                         conn.as_mut().graceful_shutdown();
                         graceful_sent = true;
                     }
@@ -256,7 +250,6 @@ async fn serve_sidecar(listener: Arc<TcpListener>, router: Router, stopped: Canc
         });
     }
 
-    drop(signal_rx);
     let drain = async { while connections.join_next().await.is_some() {} };
     if tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, drain)
         .await
@@ -308,4 +301,73 @@ fn publish_ready(port: u16) -> Result<(), SidecarError> {
     output.write_all(b"\n")?;
     output.flush()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use axum::routing::get;
+    use tokio::{
+        io::{AsyncReadExt as _, AsyncWriteExt as _},
+        net::TcpStream,
+        sync::oneshot,
+    };
+
+    use super::*;
+
+    #[tokio::test]
+    async fn serve_sidecar_drains_inflight_keepalive_connection_on_cancellation() {
+        let listener = Arc::new(TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap());
+        let addr = listener.local_addr().unwrap();
+        let stopped = Cancellation::default();
+        let (started_tx, started_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let started_tx = Arc::new(Mutex::new(Some(started_tx)));
+        let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+
+        let router = Router::new().route(
+            "/slow",
+            get(move || {
+                let started_tx = Arc::clone(&started_tx);
+                let release_rx = Arc::clone(&release_rx);
+                async move {
+                    if let Some(tx) = started_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    let rx = release_rx.lock().unwrap().take();
+                    if let Some(rx) = rx {
+                        let _ = rx.await;
+                    }
+                    "done"
+                }
+            }),
+        );
+
+        let server = tokio::spawn(serve_sidecar(listener, router, stopped.clone()));
+
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client
+            .write_all(b"GET /slow HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n")
+            .await
+            .unwrap();
+        started_rx.await.unwrap();
+
+        stopped.cancel();
+        let _ = release_tx.send(());
+
+        let mut response = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut response))
+            .await
+            .expect("keep-alive connection should close after graceful shutdown")
+            .unwrap();
+        let text = String::from_utf8(response).unwrap();
+        assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "{text}");
+        assert!(text.ends_with("\r\n\r\ndone"), "{text}");
+
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("serve_sidecar should exit after draining connections")
+            .unwrap();
+    }
 }

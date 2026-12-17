@@ -351,7 +351,15 @@ impl Journal {
             journal.index_capture(&capture, true);
             journal.captures.insert(capture.operation, capture);
         }
-        for (_, issue) in read_records::<DiskConflict>(&journal.dir, "conflict", MAX_ENTRY_BYTES)? {
+        for (name, issue) in
+            read_records::<DiskConflict>(&journal.dir, "conflict", MAX_ENTRY_BYTES)?
+        {
+            if name != entry_name(issue.key(), "conflict") {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "vault conflict name mismatch",
+                ));
+            }
             let path = issue.key().to_owned();
             journal
                 .conflicts_by_key
@@ -377,13 +385,14 @@ impl Journal {
         for (name, (path, desired)) in
             read_records::<(PathBuf, DesiredFile)>(&journal.dir, "copy", MAX_ENTRY_BYTES)?
         {
-            if name != entry_name(path.to_string_lossy().as_ref(), "copy") {
+            let key = watcher_key(&path);
+            if name != entry_name(key.to_string_lossy().as_ref(), "copy") {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "vault conflict copy name mismatch",
                 ));
             }
-            journal.copies.insert(watcher_key(&path), (path, desired));
+            journal.copies.insert(key, (path, desired));
         }
         Ok(journal)
     }
@@ -694,16 +703,11 @@ impl Journal {
     }
 
     pub fn record_conflict_copy(&mut self, path: &Path, desired: &DesiredFile) -> io::Result<()> {
+        let key = watcher_key(path);
         self.write(
-            &entry_name(path.to_string_lossy().as_ref(), "copy"),
+            &entry_name(key.to_string_lossy().as_ref(), "copy"),
             &(path, desired),
         )?;
-        let key = watcher_key(path);
-        if let Some((prior, _)) = self.copies.get(&key)
-            && prior != path
-        {
-            self.remove(&entry_name(prior.to_string_lossy().as_ref(), "copy"))?;
-        }
         self.copies.insert(key, (path.to_owned(), desired.clone()));
         Ok(())
     }
@@ -720,8 +724,8 @@ impl Journal {
 
     pub fn clear_conflict_copy(&mut self, path: &Path) -> io::Result<()> {
         let key = watcher_key(path);
-        if let Some((prior, _)) = self.copies.get(&key) {
-            self.remove(&entry_name(prior.to_string_lossy().as_ref(), "copy"))?;
+        if self.copies.contains_key(&key) {
+            self.remove(&entry_name(key.to_string_lossy().as_ref(), "copy"))?;
             self.copies.remove(&key);
         }
         Ok(())
@@ -824,7 +828,12 @@ impl Journal {
     ) -> impl Iterator<Item = &PendingMove> {
         let notes: BTreeSet<_> = paths
             .iter()
-            .flat_map(|path| self.moves_by_path.get(path).into_iter().flatten())
+            .flat_map(|path| {
+                self.moves_by_path
+                    .get(&watcher_key(path))
+                    .into_iter()
+                    .flatten()
+            })
             .collect();
         notes
             .into_iter()
@@ -842,7 +851,7 @@ impl Journal {
         for path in [&record.source, &record.target] {
             index(
                 &mut self.moves_by_path,
-                path.clone(),
+                watcher_key(path),
                 record.note.clone(),
                 insert,
             );
@@ -1504,5 +1513,115 @@ mod tests {
                 entry.path()
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn journal_open_rejects_conflict_name_mismatch() {
+        let temp = tempfile::tempdir().unwrap();
+        let private = Dir::open_ambient_dir(temp.path(), cap_std::ambient_authority()).unwrap();
+        let binding = binding();
+        let journal = Journal::open(&private, &binding).unwrap();
+        let issue = DiskConflict {
+            path: "real.md".into(),
+            reason: ConflictReason::NameCollision,
+            preserved_path: None,
+        };
+        write_record(
+            &journal.dir,
+            &entry_name("wrong.md", "conflict"),
+            &issue,
+            MAX_ENTRY_BYTES,
+        )
+        .unwrap();
+        drop(journal);
+        let err = match Journal::open(&private, &binding) {
+            Ok(_) => panic!("mismatched conflict filename must fail to open"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn conflict_copy_spelling_update_replaces_single_journal_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let private = Dir::open_ambient_dir(temp.path(), cap_std::ambient_authority()).unwrap();
+        let binding = binding();
+        let mut journal = Journal::open(&private, &binding).unwrap();
+        let journal_dir = temp
+            .path()
+            .join(format!("vault-notes-{}", binding.scope.space_id))
+            .join(binding.generation.to_hex());
+        let desired = |tag: u8| DesiredFile {
+            note: NoteId::from_bytes([1; 16]),
+            revision: RevisionId::from_bytes([tag; 16]),
+            carrier_digest: ContentDigest::from_bytes([tag; 32]),
+            disk_digest: ContentDigest::from_bytes([tag + 1; 32]),
+            conversion_path: None,
+        };
+        let first = desired(2);
+        let second = desired(3);
+        let copy_files = || -> Vec<String> {
+            std::fs::read_dir(&journal_dir)
+                .unwrap()
+                .filter_map(Result::ok)
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .filter(|name| name.ends_with(".copy"))
+                .collect()
+        };
+
+        journal
+            .record_conflict_copy(Path::new("Notes/Doc.conflict-01.md"), &first)
+            .unwrap();
+        let before = copy_files();
+        assert_eq!(before.len(), 1);
+
+        journal
+            .record_conflict_copy(Path::new("notes/doc.conflict-01.md"), &second)
+            .unwrap();
+        let after = copy_files();
+        assert_eq!(after, before);
+        drop(journal);
+
+        let mut reopened = Journal::open(&private, &binding).unwrap();
+        assert!(reopened.has_conflict_copy(Path::new("NOTES/DOC.conflict-01.md"), &second));
+        let stored: Vec<_> = reopened.copy_paths().map(Path::to_owned).collect();
+        assert_eq!(stored, vec![PathBuf::from("notes/doc.conflict-01.md")]);
+
+        reopened
+            .clear_conflict_copy(Path::new("Notes/Doc.conflict-01.md"))
+            .unwrap();
+        assert!(copy_files().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn moves_at_normalizes_case_and_unicode_keys() {
+        let temp = tempfile::tempdir().unwrap();
+        let private = Dir::open_ambient_dir(temp.path(), cap_std::ambient_authority()).unwrap();
+        let binding = binding();
+        let mut journal = Journal::open(&private, &binding).unwrap();
+        let record = PendingMove {
+            note: NoteId::from_bytes([12; 16]),
+            source: PathBuf::from("Notes/Caf\u{00e9}.md"),
+            target: PathBuf::from("Archive/Menu.md"),
+            identity: ContentDigest::from_bytes([13; 32]),
+        };
+        journal.save_move(&record).unwrap();
+
+        let by_source: HashSet<PathBuf> = [PathBuf::from("notes/cafe\u{0301}.md")]
+            .into_iter()
+            .collect();
+        assert_eq!(
+            journal.moves_at(&by_source).collect::<Vec<_>>(),
+            vec![&record]
+        );
+
+        let by_target: HashSet<PathBuf> = [PathBuf::from("archive/menu.md")].into_iter().collect();
+        assert_eq!(
+            journal.moves_at(&by_target).collect::<Vec<_>>(),
+            vec![&record]
+        );
     }
 }

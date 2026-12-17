@@ -89,6 +89,13 @@ async function createWindow(): Promise<void> {
       webSecurity: true,
     },
   });
+  let windowClosed = false;
+  window.once('close', () => {
+    windowClosed = true;
+  });
+  window.once('closed', () => {
+    windowClosed = true;
+  });
   const contents = window.webContents;
   const trustedMainFrame = createMainFrameGuard(contents, rendererURL);
   installRendererAccess(appSession, {
@@ -128,7 +135,14 @@ async function createWindow(): Promise<void> {
   });
   contents.on('will-redirect', (event) => event.preventDefault());
   contents.on('will-attach-webview', (event) => event.preventDefault());
-  await window.loadURL(rendererURL);
+  try {
+    await window.loadURL(rendererURL);
+  } catch (error) {
+    if (quitting || windowClosed || window.isDestroyed()) {
+      return;
+    }
+    throw error;
+  }
 }
 
 app.on('before-quit', (event) => {

@@ -45,6 +45,10 @@ it('permits only the selected sidecar port and the development HMR destination',
   expect(development).toContain(
     `connect-src 'self' ws://localhost:5173 ${endpoint} ws://127.0.0.1:43981`,
   );
+  const ipv6Development = contentSecurityPolicy(new URL('http://[::1]:5173/'), undefined);
+  expect(ipv6Development).toContain("connect-src 'self'");
+  expect(ipv6Development).not.toContain('ws://[::1]:5173');
+  expect(ipv6Development).not.toContain('[::1]');
   expect(contentSecurityPolicy(undefined, undefined)).toContain("connect-src 'self'");
 });
 
@@ -153,7 +157,9 @@ function createMockSession() {
       const data = await readFile(fileURLToPath(url), 'utf-8');
       return new Response(init?.method === 'HEAD' ? null : data, {
         status: 200,
-        headers: { 'Content-Type': url.endsWith('.html') ? 'text/html' : 'text/javascript' },
+        headers: {
+          'Content-Type': url.toLowerCase().endsWith('.html') ? 'text/html' : 'text/javascript',
+        },
       });
     },
   };
@@ -487,12 +493,148 @@ it('injects the sidecar bearer only for trusted main-frame endpoints and permiss
   expect(mock.checkPermission(contents, 'loopback-network', rendererURL, true)).toBe(false);
 });
 
+it('enforces development origin, bearer isolation and CSP replacement', () => {
+  const endpoint = 'http://127.0.0.1:43981';
+  const development = new URL('http://localhost:5173/');
+  const rendererURL = development.href;
+  const rendererOrigin = development.origin;
+  const authorization = 'Bearer dev-sidecar-token';
+  const policy = contentSecurityPolicy(development, endpoint);
+  const mainFrame = { url: rendererURL, parent: null, frames: [] as WebFrameMain[] };
+  const primary = mainFrame as unknown as WebFrameMain;
+  const contentsEmitter = Object.assign(new EventEmitter(), {
+    id: 11,
+    mainFrame: primary,
+    isDestroyed: () => false,
+  });
+  const contents = contentsEmitter as unknown as WebContents;
+
+  const sidecar: SidecarChild = {
+    ready: Promise.resolve(endpoint),
+    connection: () => ({ endpoint, authorization }),
+    stop: () => Promise.resolve({ code: 0, signal: null }),
+  };
+
+  const mock = createMockSession();
+  const trustedMainFrame = createMainFrameGuard(contents, rendererURL);
+  installRendererAccess(mock.session, {
+    contents,
+    trustedMainFrame,
+    rendererURL,
+    development,
+    endpoint,
+    sidecar,
+    policy,
+  });
+
+  const devScriptUrl = 'http://localhost:5173/src/main.tsx';
+  const devHmrUrl = 'ws://localhost:5173/?token=hmr';
+  const greetingUrl = `${endpoint}/api/greeting?name=Ada`;
+
+  // Development HTTP and HMR WebSocket origins pass while third-party origins are blocked.
+  expect(mock.beforeRequest({ url: devScriptUrl, initiatorOrigin: rendererOrigin })).toEqual({});
+  expect(mock.beforeRequest({ url: devHmrUrl, initiatorOrigin: rendererOrigin })).toEqual({});
+  expect(
+    mock.beforeRequest({ url: 'https://evil.example/script.js', initiatorOrigin: rendererOrigin }),
+  ).toEqual({ cancel: true });
+  expect(
+    mock.beforeRequest({
+      url: 'http://127.0.0.1:5173/src/main.tsx',
+      initiatorOrigin: rendererOrigin,
+    }),
+  ).toEqual({ cancel: true });
+  expect(mock.beforeRequest({ url: greetingUrl, initiatorOrigin: rendererOrigin })).toEqual({
+    cancel: false,
+  });
+
+  // Development and HMR requests never receive the sidecar bearer; sidecar requests still do.
+  const devHttpHeaders = mock.beforeSendHeaders({
+    url: devScriptUrl,
+    method: 'GET',
+    resourceType: 'script',
+    initiatorOrigin: rendererOrigin,
+    webContentsId: 11,
+    frame: primary,
+    requestHeaders: { Origin: rendererOrigin },
+  });
+  expect(devHttpHeaders).toEqual({});
+
+  const devHmrHeaders = mock.beforeSendHeaders({
+    url: devHmrUrl,
+    method: 'GET',
+    resourceType: 'webSocket',
+    initiatorOrigin: rendererOrigin,
+    webContentsId: 11,
+    frame: primary,
+    requestHeaders: { Origin: rendererOrigin },
+  });
+  expect(devHmrHeaders).toEqual({});
+
+  const sidecarHeaders = mock.beforeSendHeaders({
+    url: greetingUrl,
+    method: 'GET',
+    resourceType: 'xhr',
+    initiatorOrigin: rendererOrigin,
+    webContentsId: 11,
+    frame: primary,
+    requestHeaders: { Origin: rendererOrigin },
+  });
+  expect(sidecarHeaders.cancel).toBeUndefined();
+  expect(sidecarHeaders.requestHeaders?.Authorization).toBe(authorization);
+
+  // Trusted mainFrame responses strip case-variant CSP headers and enforce the strict policy.
+  const mainFrameHeaders = mock.headersReceived({
+    url: rendererURL,
+    resourceType: 'mainFrame',
+    statusCode: 200,
+    responseHeaders: {
+      'content-security-policy': ['default-src *'],
+      'Content-Security-Policy': ["script-src 'unsafe-eval'"],
+      'CONTENT-SECURITY-POLICY': ['object-src *'],
+      'X-Dev-Server': ['vite'],
+    },
+  });
+  expect(mainFrameHeaders).toEqual({
+    responseHeaders: {
+      'X-Dev-Server': ['vite'],
+      'Content-Security-Policy': [policy],
+    },
+  });
+
+  // Non-mainFrame and untrusted URL responses are left untouched.
+  expect(
+    mock.headersReceived({
+      url: devScriptUrl,
+      resourceType: 'script',
+      statusCode: 200,
+      responseHeaders: { 'content-security-policy': ['default-src *'] },
+    }),
+  ).toEqual({});
+  expect(
+    mock.headersReceived({
+      url: 'https://evil.example/',
+      resourceType: 'mainFrame',
+      statusCode: 200,
+      responseHeaders: { 'content-security-policy': ['default-src *'] },
+    }),
+  ).toEqual({});
+  expect(
+    mock.headersReceived({
+      url: 'http://127.0.0.1:5173/',
+      resourceType: 'mainFrame',
+      statusCode: 200,
+      responseHeaders: { 'content-security-policy': ['default-src *'] },
+    }),
+  ).toEqual({});
+});
+
 it('serves in-root HTML with CSP via app:// and blocks traversal or POST', async () => {
   const base = await mkdtemp(join(tmpdir(), 'notarium-renderer-protocol-'));
   try {
     const rendererRoot = join(base, 'renderer');
     await mkdir(join(rendererRoot, 'subdir'), { recursive: true });
     await writeFile(join(rendererRoot, 'index.html'), '<!doctype html><title>ok</title>');
+    await writeFile(join(rendererRoot, 'UPPER.HTML'), '<!doctype html><title>upper</title>');
     await writeFile(join(rendererRoot, 'app.js'), 'console.log("ok");');
     await writeFile(join(base, 'secret.txt'), 'outside-root');
     await symlink(join(base, 'secret.txt'), join(rendererRoot, 'escape.html'));
@@ -510,6 +652,10 @@ it('serves in-root HTML with CSP via app:// and blocks traversal or POST', async
     const headResponse = await handle(new Request('app://local/index.html', { method: 'HEAD' }));
     expect(headResponse.status).toBe(200);
     expect(headResponse.headers.get('Content-Security-Policy')).toBe(policy);
+
+    const upperResponse = await handle(new Request('app://local/UPPER.HTML'));
+    expect(upperResponse.status).toBe(200);
+    expect(upperResponse.headers.get('Content-Security-Policy')).toBe(policy);
 
     const scriptResponse = await handle(new Request('app://local/app.js'));
     expect(scriptResponse.status).toBe(200);
@@ -547,7 +693,8 @@ it('declares a baseline meta CSP in renderer index.html without frame-ancestors'
   expect(metaPolicy).toContain("frame-src 'none'");
   expect(metaPolicy).toContain("form-action 'none'");
   expect(metaPolicy).toContain(
-    "connect-src 'self' http://127.0.0.1:* ws://127.0.0.1:* ws://localhost:* ws://[::1]:*",
+    "connect-src 'self' http://127.0.0.1:* ws://127.0.0.1:* ws://localhost:*",
   );
+  expect(html).not.toContain('[::1]');
   expect(metaPolicy).not.toContain('frame-ancestors');
 });

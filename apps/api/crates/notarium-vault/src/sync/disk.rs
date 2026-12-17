@@ -1,10 +1,12 @@
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
+    ffi::OsString,
     io,
     path::{Path, PathBuf},
     sync::Arc,
 };
 
+use cap_std::fs::Dir;
 use notarium_canonical::vault::{VaultHandoff, VaultImport, VaultObservation, VaultPath};
 use notarium_core::{
     DomainError,
@@ -26,7 +28,7 @@ use crate::{
     journal::{Action, ConflictReason, PendingMove, PublishPurpose},
     paths::{
         PathUse, digest, file_identity, file_stamp, is_note, note_path, path_use, same_file,
-        vault_path, watcher_use,
+        vault_path, watcher_key, watcher_use,
     },
     publication::MAX_NOTE_BYTES,
     watch::Dirty,
@@ -101,6 +103,7 @@ pub(super) fn index_handoffs(handoffs: &[VaultHandoff]) -> HandoffIndex {
 
 pub(super) struct MoveClaims {
     pub(super) previous: PathBuf,
+    pub(super) identity: ContentDigest,
     targets: HashSet<PathBuf>,
     readable_targets: HashSet<PathBuf>,
     confirmed_physical: HashSet<PathBuf>,
@@ -204,13 +207,14 @@ impl Worker<'_> {
                 }
             }
         }
-        let mut dirs = Vec::new();
+        let mut frames: Vec<(PathBuf, Dir, std::vec::IntoIter<OsString>)> = Vec::new();
+        let mut next_dir = None;
         if prefix.components().count() > notarium_core::model::MAX_FOLDER_DEPTH {
             self.inventory_incomplete = true;
             self.conflict(prefix, ConflictReason::UnsafePath, None)?;
         } else {
-            match self.vault.open_dir_handle(prefix) {
-                Ok(dir) => dirs.push((prefix.to_owned(), dir)),
+            match self.vault.open_dir(prefix) {
+                Ok(dir) => next_dir = Some((prefix.to_owned(), dir)),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) if path_error(&error) && !prefix.as_os_str().is_empty() => {
                     self.inventory_incomplete = true;
@@ -219,77 +223,96 @@ impl Worker<'_> {
                 Err(error) => return Err(error.into()),
             }
         }
-        while let Some((directory, dir)) = dirs.pop() {
-            self.check_stop()?;
-            self.work.enumerated_directories += 1;
-            let entries = match self.vault.list_dir(&dir) {
-                Ok(entries) => {
-                    if self
-                        .journal
-                        .conflicts()
-                        .get(directory.to_string_lossy().as_ref())
-                        .is_some_and(|issue| issue.reason == ConflictReason::UnsafePath)
-                        && !self.journal.blocks_input(&directory)
-                        && (self.handoffs.conversion_sources.is_empty() || {
-                            let key = crate::paths::watcher_key(&directory);
-                            !self
-                                .handoffs
-                                .conversion_sources
-                                .values()
-                                .any(|target| target == &key)
-                        })
-                    {
-                        self.clear_conflict(&directory)?;
-                    }
-                    entries
-                }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                Err(error) if path_error(&error) && !directory.as_os_str().is_empty() => {
-                    self.inventory_incomplete = true;
-                    self.conflict(&directory, ConflictReason::UnsafePath, None)?;
-                    continue;
-                }
-                Err(error) => return Err(error.into()),
-            };
-            for entry in entries {
-                let path = directory.join(&entry.name);
-                if !unseen.is_empty() {
-                    unseen.remove(path.to_string_lossy().as_ref());
-                }
-                // Reserved files are handled by the seed or by expand,
-                // where a resolved conflict can also resume publication.
-                match (path_use(&path), entry.kind) {
-                    (PathUse::Notes, EntryKind::Directory) => {
-                        if path.components().count() > notarium_core::model::MAX_FOLDER_DEPTH {
-                            self.inventory_incomplete = true;
-                            self.conflict(&path, ConflictReason::UnsafePath, None)?;
-                            continue;
-                        }
-                        match self.vault.open_subdirectory(&dir, &path, &entry.name) {
-                            Ok(child) => dirs.push((path, child)),
-                            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                            Err(error) if path_error(&error) => {
-                                self.inventory_incomplete = true;
-                                self.conflict(&path, ConflictReason::UnsafePath, None)?;
-                            }
-                            Err(error) => return Err(error.into()),
-                        }
-                    }
-                    (PathUse::Notes, _) if self.importable_note(&path) => {
-                        paths.insert(path);
-                    }
-                    (PathUse::Notes, EntryKind::File)
+        loop {
+            if let Some((directory, dir)) = next_dir.take() {
+                self.check_stop()?;
+                self.work.enumerated_directories += 1;
+                let entries = match self.vault.list_dir(&dir) {
+                    Ok(entries) => {
                         if self
                             .journal
                             .conflicts()
-                            .get(path.to_string_lossy().as_ref())
+                            .get(directory.to_string_lossy().as_ref())
                             .is_some_and(|issue| issue.reason == ConflictReason::UnsafePath)
-                            && !self.journal.blocks_input(&path) =>
-                    {
-                        self.clear_conflict(&path)?;
+                            && !self.journal.blocks_input(&directory)
+                            && (self.handoffs.conversion_sources.is_empty() || {
+                                let key = watcher_key(&directory);
+                                !self
+                                    .handoffs
+                                    .conversion_sources
+                                    .values()
+                                    .any(|target| target == &key)
+                            })
+                        {
+                            self.clear_conflict(&directory)?;
+                        }
+                        entries
                     }
-                    _ => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                    Err(error) if path_error(&error) && !directory.as_os_str().is_empty() => {
+                        self.inventory_incomplete = true;
+                        self.conflict(&directory, ConflictReason::UnsafePath, None)?;
+                        continue;
+                    }
+                    Err(error) => return Err(error.into()),
+                };
+                let mut children = Vec::new();
+                for entry in entries {
+                    let path = directory.join(&entry.name);
+                    if !unseen.is_empty() {
+                        unseen.remove(path.to_string_lossy().as_ref());
+                    }
+                    // Reserved files are handled by the seed or by expand,
+                    // where a resolved conflict can also resume publication.
+                    match (path_use(&path), entry.kind) {
+                        (PathUse::Notes, EntryKind::Directory) => {
+                            if path.components().count() > notarium_core::model::MAX_FOLDER_DEPTH {
+                                self.inventory_incomplete = true;
+                                self.conflict(&path, ConflictReason::UnsafePath, None)?;
+                                continue;
+                            }
+                            children.push(entry.name);
+                        }
+                        (PathUse::Notes, _) if self.importable_note(&path) => {
+                            paths.insert(path);
+                        }
+                        (PathUse::Notes, EntryKind::File)
+                            if self
+                                .journal
+                                .conflicts()
+                                .get(path.to_string_lossy().as_ref())
+                                .is_some_and(|issue| {
+                                    issue.reason == ConflictReason::UnsafePath
+                                })
+                                && !self.journal.blocks_input(&path) =>
+                        {
+                            self.clear_conflict(&path)?;
+                        }
+                        _ => {}
+                    }
                 }
+                if !children.is_empty() {
+                    frames.push((directory, dir, children.into_iter()));
+                }
+                continue;
+            }
+            let Some((directory, dir, children)) = frames.last_mut() else {
+                break;
+            };
+            let Some(child_name) = children.next() else {
+                frames.pop();
+                continue;
+            };
+            self.check_stop()?;
+            let child_path = directory.join(&child_name);
+            match self.vault.open_subdirectory(dir, &child_path, &child_name) {
+                Ok(child) => next_dir = Some((child_path, child)),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) if path_error(&error) => {
+                    self.inventory_incomplete = true;
+                    self.conflict(&child_path, ConflictReason::UnsafePath, None)?;
+                }
+                Err(error) => return Err(error.into()),
             }
         }
         if !self.inventory_incomplete && !unseen.is_empty() {
@@ -298,7 +321,7 @@ impl Worker<'_> {
             }
             if !self.handoffs.conversion_sources.is_empty() {
                 unseen.retain(|name| {
-                    let key = crate::paths::watcher_key(Path::new(name));
+                    let key = watcher_key(Path::new(name));
                     !self
                         .handoffs
                         .conversion_sources
@@ -318,6 +341,7 @@ impl Worker<'_> {
         into: &mut HashSet<PathBuf>,
         prefix: Option<&str>,
     ) -> Result<(), VaultError> {
+        let mut snapshot = prefix.is_none().then(HashMap::new);
         let mut after = None;
         loop {
             self.check_stop()?;
@@ -332,12 +356,20 @@ impl Worker<'_> {
                 )
                 .await?;
             if page.is_empty() {
+                if let Some(snapshot) = snapshot {
+                    self.known = snapshot;
+                }
                 return Ok(());
             }
             after = page.last().map(|item| item.path.key.clone());
             for observation in page {
                 into.insert(PathBuf::from(&observation.path.relative));
-                self.known.insert(observation.path.key.clone(), observation);
+                let key = observation.path.key.clone();
+                if let Some(snapshot) = &mut snapshot {
+                    snapshot.insert(key, observation);
+                } else {
+                    self.known.insert(key, observation);
+                }
             }
         }
     }
@@ -378,14 +410,18 @@ impl Worker<'_> {
                     // A Markdown name is still allowed to be a directory.
                     let entry = self.note_entry(&path);
                     let scan_prior = match &entry {
-                        Ok(kind @ (Some(EntryKind::Directory | EntryKind::File) | None)) => {
+                        Ok(
+                            kind @ (Some(
+                                EntryKind::Directory | EntryKind::File | EntryKind::Special,
+                            )
+                            | None),
+                        ) => {
                             let known_file = *kind == Some(EntryKind::File)
                                 && vault_path(&path)
                                     .is_ok_and(|prefix| self.known.contains_key(&prefix.key));
                             !known_file
                         }
                         Err(error) => path_error(error),
-                        _ => false,
                     };
                     if scan_prior && !covered_by(&path, &prior) {
                         self.include_prior_conflicts(&mut candidates, &path);
@@ -463,19 +499,28 @@ impl Worker<'_> {
             })
             .collect();
         paths.extend(copies);
+        let mut path_keys: HashSet<PathBuf> = paths.iter().map(|p| watcher_key(p)).collect();
         loop {
             let mut progressed = false;
             self.unresolved_moves.retain(|note, claims| {
                 let touched = std::iter::once(&claims.previous)
                     .chain(&claims.targets)
-                    .any(|path| path.ancestors().any(|parent| paths.contains(parent)));
+                    .any(|path| {
+                        watcher_key(path)
+                            .ancestors()
+                            .any(|parent| path_keys.contains(parent))
+                    });
                 if touched {
                     progressed = true;
                     // Returning the original inode looks like an echo, but a
                     // newer canonical revision may be waiting on this move.
                     self.deferred.insert(note.clone());
+                    path_keys.insert(watcher_key(&claims.previous));
                     paths.insert(claims.previous.clone());
-                    paths.extend(claims.targets.drain());
+                    for target in claims.targets.drain() {
+                        path_keys.insert(watcher_key(&target));
+                        paths.insert(target);
+                    }
                 }
                 !touched
             });
@@ -485,7 +530,7 @@ impl Worker<'_> {
         }
     }
 
-    fn claim_move(
+    pub(super) fn claim_move(
         &mut self,
         old: &VaultObservation,
         relative: &Path,
@@ -497,6 +542,7 @@ impl Worker<'_> {
             .entry(old.note.clone())
             .or_insert_with(|| MoveClaims {
                 previous: PathBuf::from(&old.path.relative),
+                identity: old.file.identity,
                 targets: HashSet::new(),
                 readable_targets: HashSet::new(),
                 confirmed_physical: HashSet::new(),
@@ -898,7 +944,7 @@ impl Worker<'_> {
                 if origins.contains(source) {
                     self.remember_pair(source, &relative, true, true)?;
                 } else {
-                    self.claim_move(source, &relative, true, false);
+                    self.claim_move(source, &relative, true, source.file.identity == identity);
                 }
             }
             if binding.is_some() && source.is_some() {
@@ -1468,7 +1514,6 @@ impl Worker<'_> {
                     }
                     Err(error) => return Err(error),
                 }
-                self.clear_move_claims(&old.note)?;
                 self.clear_disk_conflict(Path::new(&old.path.relative))?;
                 attached
             }
@@ -1725,6 +1770,7 @@ impl Worker<'_> {
         let revision = match result {
             Ok(ExternalObservationResult::Committed(result)) => {
                 let note = result.value.note;
+                self.clear_move_claims(&note)?;
                 self.clear_disk_conflict(&edit.relative)?;
                 if edit.matches_projection
                     && !result.replayed
@@ -1897,6 +1943,7 @@ impl Worker<'_> {
             .await
         {
             Ok(_) => {
+                self.clear_move_claims(&old.note)?;
                 self.release_binding(&old.path.key);
                 self.clear_conflict(path)
             }

@@ -18,11 +18,14 @@ macro_rules! query {
     ($tx:expr, $kind:ident, $sql:expr, $method:ident $(, $arg:expr)* $(,)?) => {{
         match $tx {
             crate::sql_exec::BackendConn::Sqlite(conn) =>
-                sqlx::$kind($sql)$(.bind($arg))*.$method(&mut **conn).await,
+                sqlx::$kind($sql)$(.bind($arg))*.$method(&mut **conn)
+                    .await
+                    .map_err(|err| crate::codec::sql_not_committed("vault_query", err)),
             crate::sql_exec::BackendConn::Postgres(conn) =>
-                sqlx::$kind($sql)$(.bind($arg))*.$method(&mut **conn).await,
+                sqlx::$kind($sql)$(.bind($arg))*.$method(&mut **conn)
+                    .await
+                    .map_err(|err| crate::runtime::pg_read_error("vault_query", err)),
         }
-        .map_err(|err| crate::codec::internal_not_committed("vault_query", err.to_string()))
     }};
 }
 
@@ -30,11 +33,16 @@ macro_rules! execute {
     ($tx:expr, $sql:expr $(, $arg:expr)* $(,)?) => {{
         match $tx {
             crate::sql_exec::BackendConn::Sqlite(conn) =>
-                sqlx::query($sql)$(.bind($arg))*.execute(&mut **conn).await.map(|r| r.rows_affected()),
+                sqlx::query($sql)$(.bind($arg))*.execute(&mut **conn)
+                    .await
+                    .map(|r| r.rows_affected())
+                    .map_err(|err| crate::codec::sql_not_committed("vault_update", err)),
             crate::sql_exec::BackendConn::Postgres(conn) =>
-                sqlx::query($sql)$(.bind($arg))*.execute(&mut **conn).await.map(|r| r.rows_affected()),
+                sqlx::query($sql)$(.bind($arg))*.execute(&mut **conn)
+                    .await
+                    .map(|r| r.rows_affected())
+                    .map_err(|err| crate::runtime::pg_read_error("vault_update", err)),
         }
-        .map_err(|err| crate::codec::internal_not_committed("vault_update", err.to_string()))
     }};
 }
 
@@ -125,4 +133,100 @@ pub struct VaultSchema {
     pub revision: RevisionId,
     pub fingerprint: ContentDigest,
     pub fields: BTreeMap<String, FieldSchema>,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use notarium_core::error::{CommitEffect, PortError};
+    use sqlx::{Connection as _, SqliteConnection, sqlite::SqliteConnectOptions};
+
+    use crate::sql_exec::BackendConn;
+
+    #[tokio::test]
+    async fn vault_sql_macros_classify_sqlite_busy_as_unavailable_not_internal() {
+        let id = crate::codec::csprng_16().unwrap();
+        let dir = std::env::temp_dir().join(format!("notarium-vault-sql-err-{}", hex::encode(id)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("busy.sqlite");
+
+        let options = SqliteConnectOptions::new()
+            .filename(&db_path)
+            .create_if_missing(true)
+            .busy_timeout(Duration::ZERO);
+        let mut conn = SqliteConnection::connect_with(&options).await.unwrap();
+        let mode: String = sqlx::query_scalar("PRAGMA journal_mode = DELETE")
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(mode, "delete");
+        sqlx::query("CREATE TABLE probe (id INTEGER PRIMARY KEY)")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+
+        let blocker = rusqlite::Connection::open(&db_path).unwrap();
+        blocker
+            .execute_batch("BEGIN EXCLUSIVE; INSERT INTO probe (id) VALUES (1);")
+            .unwrap();
+
+        let mut backend = BackendConn::Sqlite(&mut conn);
+        let read_err: Result<Option<i64>, PortError> = query!(
+            &mut backend,
+            query_scalar,
+            "SELECT id FROM probe LIMIT 1",
+            fetch_optional
+        );
+        assert!(
+            matches!(
+                read_err,
+                Err(PortError::Unavailable(ref failure))
+                    if failure.effect() == CommitEffect::NotCommitted
+            ),
+            "expected Unavailable(NotCommitted) on SQLITE_BUSY query, got {read_err:?}"
+        );
+        let write_err: Result<u64, PortError> =
+            execute!(&mut backend, "INSERT INTO probe (id) VALUES (2)");
+        assert!(
+            matches!(
+                write_err,
+                Err(PortError::Unavailable(ref failure))
+                    if failure.effect() == CommitEffect::NotCommitted
+            ),
+            "expected Unavailable(NotCommitted) on SQLITE_BUSY execute, got {write_err:?}"
+        );
+
+        drop(blocker);
+
+        let schema_read_err: Result<Option<i64>, PortError> = query!(
+            &mut backend,
+            query_scalar,
+            "SELECT id FROM missing_vault_probe_table LIMIT 1",
+            fetch_optional
+        );
+        assert!(
+            matches!(
+                schema_read_err,
+                Err(PortError::Internal(ref failure))
+                    if failure.effect() == CommitEffect::NotCommitted
+            ),
+            "expected Internal(NotCommitted) on non-transient query error, got {schema_read_err:?}"
+        );
+        let schema_write_err: Result<u64, PortError> = execute!(
+            &mut backend,
+            "INSERT INTO missing_vault_probe_table (id) VALUES (1)"
+        );
+        assert!(
+            matches!(
+                schema_write_err,
+                Err(PortError::Internal(ref failure))
+                    if failure.effect() == CommitEffect::NotCommitted
+            ),
+            "expected Internal(NotCommitted) on non-transient execute error, got {schema_write_err:?}"
+        );
+
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

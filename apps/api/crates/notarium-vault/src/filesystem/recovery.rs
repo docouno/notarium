@@ -14,6 +14,14 @@ use super::{
 
 const RECOVERY_DIR: &str = "vault-recovery";
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum SlotCleanup {
+    Removed,
+    #[cfg(windows)]
+    DeletePendingVerified,
+    Retained,
+}
+
 #[derive(Debug)]
 pub(crate) enum CaptureCleanup {
     Removed,
@@ -215,7 +223,7 @@ impl VaultDir {
             }),
             Parked::Private { dir, path } => {
                 let name = path.file_name().expect("recovery captures have a name");
-                let removed = match present(dir.symlink_metadata(name)) {
+                let outcome = match present(dir.symlink_metadata(name)) {
                     Ok(None) => {
                         sync_dir(&dir)?;
                         return Ok(CaptureCleanup::Absent);
@@ -225,23 +233,41 @@ impl VaultDir {
                         super::tests::before_clean_slot(&path);
                         platform::clean_slot(&dir, name, expected, before_unlink)?
                     }
-                    Ok(Some(_)) => false,
+                    Ok(Some(_)) => SlotCleanup::Retained,
                     #[cfg(windows)]
                     Err(error) if platform::is_delete_pending_name_error(&error) => {
-                        return Ok(CaptureCleanup::Retained { path, parked: true });
+                        return Ok(CaptureCleanup::Retained {
+                            path,
+                            parked: already_parked,
+                        });
                     }
                     Err(error) => return Err(error),
                 };
-                if removed {
-                    return Ok(CaptureCleanup::Removed);
+                match outcome {
+                    SlotCleanup::Removed => return Ok(CaptureCleanup::Removed),
+                    #[cfg(windows)]
+                    SlotCleanup::DeletePendingVerified => {
+                        return Ok(CaptureCleanup::Retained { path, parked: true });
+                    }
+                    SlotCleanup::Retained => {}
                 }
                 match present(dir.symlink_metadata(name)) {
                     Ok(Some(_)) => {
                         // Confirm that private recovery actually holds the expected
                         // inode. A raced substitute or non-file must stay preserved
                         // without letting a purge handoff conclude prematurely.
-                        let matched =
-                            platform::matches_capture_identity(&dir, name, &expected.identity)?;
+                        let matched = match platform::matches_capture_identity(
+                            &dir,
+                            name,
+                            &expected.identity,
+                        ) {
+                            Ok(matched) => matched,
+                            #[cfg(windows)]
+                            Err(error) if platform::is_delete_pending_name_error(&error) => {
+                                already_parked
+                            }
+                            Err(error) => return Err(error),
+                        };
                         Ok(CaptureCleanup::Retained {
                             path,
                             parked: matched,
@@ -254,7 +280,10 @@ impl VaultDir {
                     }
                     #[cfg(windows)]
                     Err(error) if platform::is_delete_pending_name_error(&error) => {
-                        Ok(CaptureCleanup::Retained { path, parked: true })
+                        Ok(CaptureCleanup::Retained {
+                            path,
+                            parked: already_parked,
+                        })
                     }
                     Err(error) => Err(error),
                 }

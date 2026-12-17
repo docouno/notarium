@@ -198,16 +198,9 @@ impl Window {
         if paths.len() != event.paths.len() {
             return false;
         }
-        if self.dirty.renames.len() == MAX_PATHS
-            || self.completed.len() == MAX_PATHS
-            || self.completed_from.len() == MAX_PATHS
-            || self.completed_to.len() == MAX_PATHS
-        {
-            return true;
-        }
         match (event.kind, paths) {
             (EventKind::Modify(ModifyKind::Name(RenameMode::Both)), [from, to]) => {
-                self.record_pair(event.tracker(), from.clone(), to.clone());
+                self.record_pair(event.tracker(), from.clone(), to.clone())
             }
             (
                 EventKind::Modify(ModifyKind::Name(mode @ (RenameMode::From | RenameMode::To))),
@@ -223,6 +216,9 @@ impl Window {
                         self.completed_to.contains(path)
                     };
                     if !observed {
+                        if self.untracked.len() == MAX_PATHS && !self.untracked.contains(path) {
+                            return true;
+                        }
                         self.untracked.insert(path.clone());
                     }
                     return false;
@@ -235,33 +231,47 @@ impl Window {
                 }
                 let (from, to) = {
                     let pair = self.split.entry(tracker).or_default();
-                    match mode {
-                        RenameMode::From => pair.from = Some(path.clone()),
-                        RenameMode::To => pair.to = Some(path.clone()),
-                        _ => return false,
+                    if mode == RenameMode::From {
+                        pair.from = Some(path.clone());
+                    } else {
+                        pair.to = Some(path.clone());
                     }
                     (pair.from.clone(), pair.to.clone())
                 };
                 if let (Some(from), Some(to)) = (from, to) {
-                    self.record_pair(Some(tracker), from, to);
+                    return self.record_pair(Some(tracker), from, to);
                 }
+                false
             }
-            _ => {}
+            _ => false,
         }
-        false
     }
 
-    fn record_pair(&mut self, tracker: Option<usize>, from: PathBuf, to: PathBuf) {
+    fn record_pair(&mut self, tracker: Option<usize>, from: PathBuf, to: PathBuf) -> bool {
         if let Some(tracker) = tracker {
             self.split.remove(&tracker);
-            if !self.completed.insert(tracker) {
-                return;
+            if self.completed.contains(&tracker) {
+                return false;
             }
+            if self.completed.len() == MAX_PATHS {
+                return true;
+            }
+        }
+        let from_note = path_use(&from) == PathUse::Notes;
+        let to_note = path_use(&to) == PathUse::Notes;
+        if (from_note
+            && !self.completed_from.contains(&from)
+            && self.completed_from.len() == MAX_PATHS)
+            || (to_note && !self.completed_to.contains(&to) && self.completed_to.len() == MAX_PATHS)
+            || (from_note && to_note && self.dirty.renames.len() == MAX_PATHS)
+        {
+            return true;
+        }
+        if let Some(tracker) = tracker {
+            self.completed.insert(tracker);
         }
         self.untracked.remove(&from);
         self.untracked.remove(&to);
-        let from_note = path_use(&from) == PathUse::Notes;
-        let to_note = path_use(&to) == PathUse::Notes;
         if from_note {
             self.completed_from.insert(from.clone());
         }
@@ -271,6 +281,7 @@ impl Window {
         if from_note && to_note {
             self.dirty.renames.push((from, to));
         }
+        false
     }
 
     fn deadline(&self) -> Option<Instant> {
@@ -461,76 +472,104 @@ impl VaultWatch {
     // watches so a raced symlink cannot pull inotify outside the vault.
     #[cfg(target_os = "linux")]
     pub fn cover_subtree(&mut self, vault: &VaultDir, path: &Path) {
-        use cap_std::fs::MetadataExt as _;
-        use std::os::unix::fs::MetadataExt as _;
+        use cap_std::fs::{Dir, MetadataExt as _};
+        use std::{ffi::OsString, io, os::unix::fs::MetadataExt as _};
 
         let WatchBackend::Native { _watcher: watcher } = &mut self.backend else {
             return;
         };
-        let root_dir = match vault.open_dir_handle(path) {
+        let skippable = |error: &io::Error| {
+            matches!(
+                error.kind(),
+                io::ErrorKind::NotFound
+                    | io::ErrorKind::InvalidInput
+                    | io::ErrorKind::InvalidFilename
+            )
+        };
+        let root_dir = match vault.open_dir(path) {
             Ok(dir) => dir,
+            Err(error) if skippable(&error) => return,
             Err(error) => {
                 self.inbox.push(Err(notify::Error::io(error)));
                 return;
             }
         };
-        let mut stack = vec![(path.to_owned(), root_dir)];
+        let mut frames: Vec<(PathBuf, Dir, std::vec::IntoIter<OsString>)> = Vec::new();
+        let mut next_dir = Some((path.to_owned(), root_dir));
         let max_depth = notarium_core::model::MAX_FOLDER_DEPTH + 2;
-        while let Some((current, dir)) = stack.pop() {
-            let expected = match dir.dir_metadata() {
-                Ok(info) => (info.dev(), info.ino()),
-                Err(error) => {
-                    self.inbox.push(Err(notify::Error::io(error)));
-                    return;
-                }
-            };
-            let ambient = self.inbox.root.join(&current);
-            let same_dir = || {
-                std::fs::symlink_metadata(&ambient).is_ok_and(|info| {
-                    info.file_type().is_dir() && (info.dev(), info.ino()) == expected
-                })
-            };
-            if !same_dir() {
-                self.inbox.push(Err(notify::Error::generic(
-                    "vault directory changed before watch registration",
-                )));
-                return;
-            }
-            if let Err(error) = watcher.watch(&ambient, RecursiveMode::NonRecursive) {
-                self.inbox.push(Err(error));
-                return;
-            }
-            if !same_dir() {
-                let _ = watcher.unwatch(&ambient);
-                self.inbox.push(Err(notify::Error::generic(
-                    "vault directory changed during watch registration",
-                )));
-                return;
-            }
-            if current.components().count() >= max_depth {
-                continue;
-            }
-            let entries = match vault.list_dir(&dir) {
-                Ok(entries) => entries,
-                Err(error) => {
-                    self.inbox.push(Err(notify::Error::io(error)));
-                    return;
-                }
-            };
-            for entry in entries {
-                if entry.kind != EntryKind::Directory {
-                    continue;
-                }
-                let child_path = current.join(&entry.name);
-                if watcher_use(&child_path) == PathUse::Ignore {
-                    continue;
-                }
-                match vault.open_subdirectory(&dir, &child_path, &entry.name) {
-                    Ok(child_dir) => stack.push((child_path, child_dir)),
+        loop {
+            if let Some((current, dir)) = next_dir.take() {
+                let expected = match dir.dir_metadata() {
+                    Ok(info) => (info.dev(), info.ino()),
                     Err(error) => {
                         self.inbox.push(Err(notify::Error::io(error)));
                         return;
                     }
+                };
+                let ambient = self.inbox.root.join(&current);
+                let same_dir = || {
+                    std::fs::symlink_metadata(&ambient).is_ok_and(|info| {
+                        info.file_type().is_dir() && (info.dev(), info.ino()) == expected
+                    })
+                };
+                if !same_dir() {
+                    self.inbox.push(Err(notify::Error::generic(
+                        "vault directory changed before watch registration",
+                    )));
+                    return;
+                }
+                if let Err(error) = watcher.watch(&ambient, RecursiveMode::NonRecursive) {
+                    self.inbox.push(Err(error));
+                    return;
+                }
+                if !same_dir() {
+                    let _ = watcher.unwatch(&ambient);
+                    self.inbox.push(Err(notify::Error::generic(
+                        "vault directory changed during watch registration",
+                    )));
+                    return;
+                }
+                if current.components().count() >= max_depth {
+                    continue;
+                }
+                let entries = match vault.list_dir(&dir) {
+                    Ok(entries) => entries,
+                    Err(error) if skippable(&error) => continue,
+                    Err(error) => {
+                        self.inbox.push(Err(notify::Error::io(error)));
+                        return;
+                    }
+                };
+                let mut children = Vec::new();
+                for entry in entries {
+                    if entry.kind != EntryKind::Directory {
+                        continue;
+                    }
+                    let child_path = current.join(&entry.name);
+                    if watcher_use(&child_path) == PathUse::Ignore {
+                        continue;
+                    }
+                    children.push(entry.name);
+                }
+                if !children.is_empty() {
+                    frames.push((current, dir, children.into_iter()));
+                }
+                continue;
+            }
+            let Some((current, dir, children)) = frames.last_mut() else {
+                break;
+            };
+            let Some(child_name) = children.next() else {
+                frames.pop();
+                continue;
+            };
+            let child_path = current.join(&child_name);
+            match vault.open_subdirectory(dir, &child_path, &child_name) {
+                Ok(child_dir) => next_dir = Some((child_path, child_dir)),
+                Err(error) if skippable(&error) => continue,
+                Err(error) => {
+                    self.inbox.push(Err(notify::Error::io(error)));
+                    return;
                 }
             }
         }
@@ -553,6 +592,19 @@ impl VaultWatch {
 
     pub fn loss(&self) -> u64 {
         self.inbox.state.lock().expect("vault watcher inbox").loss
+    }
+
+    pub fn has_pending_events(&self) -> bool {
+        let state = self.inbox.state.lock().expect("vault watcher inbox");
+        state.window.first.is_some()
+            || !state.window.dirty.is_empty()
+            || !state.window.split.is_empty()
+            || !state.window.untracked.is_empty()
+    }
+
+    #[cfg(all(test, unix))]
+    pub fn push_for_test(&self, event: Event) {
+        self.inbox.push(Ok(event));
     }
 
     pub fn quiet_since(&self, loss: u64) -> bool {
@@ -825,5 +877,122 @@ mod tests {
         assert!(state.window.dirty.rescan);
         assert!(state.window.dirty.paths.is_empty());
         assert!(state.window.dirty.renames.is_empty());
+    }
+
+    #[test]
+    fn rename_capacity_limit_ignores_non_renames_and_duplicate_trackers() {
+        use notify::event::DataChange;
+
+        let inbox = inbox();
+        for i in 0..MAX_PATHS {
+            let from = format!("/vault/a-{}.md", i % 16);
+            let to = format!("/vault/b-{}.md", i % 16);
+            inbox.push(Ok(Event::new(EventKind::Modify(ModifyKind::Name(
+                RenameMode::Both,
+            )))
+            .set_tracker(i)
+            .add_path(from.into())
+            .add_path(to.into())));
+        }
+        {
+            let state = inbox.state.lock().unwrap();
+            assert_eq!(state.loss, 0);
+            assert!(!state.window.dirty.rescan);
+            assert_eq!(state.window.dirty.renames.len(), MAX_PATHS);
+            assert_eq!(state.window.completed.len(), MAX_PATHS);
+        }
+
+        // At exactly MAX_PATHS renames, non-rename events and duplicate
+        // trackers or already-observed untracked halves must not trigger loss.
+        inbox.push(Ok(Event::new(EventKind::Modify(ModifyKind::Data(
+            DataChange::Content,
+        )))
+        .add_path("/vault/a-0.md".into())));
+        inbox.push(Ok(Event::new(EventKind::Modify(ModifyKind::Name(
+            RenameMode::Both,
+        )))
+        .set_tracker(0)
+        .add_path("/vault/a-0.md".into())
+        .add_path("/vault/b-0.md".into())));
+        inbox.push(Ok(Event::new(EventKind::Modify(ModifyKind::Name(
+            RenameMode::From,
+        )))
+        .set_tracker(0)
+        .add_path("/vault/a-0.md".into())));
+        inbox.push(Ok(Event::new(EventKind::Modify(ModifyKind::Name(
+            RenameMode::From,
+        )))
+        .add_path("/vault/a-0.md".into())));
+        inbox.push(Ok(Event::new(EventKind::Modify(ModifyKind::Name(
+            RenameMode::To,
+        )))
+        .add_path("/vault/b-0.md".into())));
+        {
+            let state = inbox.state.lock().unwrap();
+            assert_eq!(state.loss, 0);
+            assert!(!state.window.dirty.rescan);
+        }
+
+        // The next distinct rename must overflow and increment loss.
+        inbox.push(Ok(Event::new(EventKind::Modify(ModifyKind::Name(
+            RenameMode::Both,
+        )))
+        .set_tracker(MAX_PATHS)
+        .add_path("/vault/a-0.md".into())
+        .add_path("/vault/b-0.md".into())));
+        let state = inbox.state.lock().unwrap();
+        assert_eq!(state.loss, 1);
+        assert!(state.window.dirty.rescan);
+    }
+
+    #[test]
+    fn has_pending_events_tracks_window_lifecycle() {
+        let root = tempfile::tempdir().unwrap();
+        let watch = VaultWatch::open(root.path()).unwrap();
+        let _ = watch.take();
+        assert!(!watch.has_pending_events());
+        watch.inbox.push(Ok(
+            Event::new(EventKind::Any).add_path(root.path().join("doc.md"))
+        ));
+        assert!(watch.has_pending_events());
+        let drained = watch.take();
+        assert!(drained.paths.contains(Path::new("doc.md")));
+        assert!(!watch.has_pending_events());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn cover_subtree_skips_nonportable_and_missing_dirs_without_losing_coverage() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(temp.path()).unwrap();
+        let vault_root = base.join("vault");
+        std::fs::create_dir(&vault_root).unwrap();
+        let data = notarium_core::epoch::DataRoot::new(base.join("private"));
+        let roots = crate::filesystem::ValidatedRoots::open(&data, Some(&vault_root)).unwrap();
+        let vault = roots.vault().unwrap();
+
+        let mut watch = VaultWatch::open(vault.path_for_watcher()).unwrap();
+        let WatchBackend::Native { _watcher: watcher } = &mut watch.backend else {
+            panic!("expected native watcher");
+        };
+        // Stop watching root so new subdirectories are only covered by cover_subtree.
+        watcher.unwatch(vault.path_for_watcher()).unwrap();
+
+        std::fs::create_dir_all(vault_root.join("parent/2026:01")).unwrap();
+        std::fs::create_dir_all(vault_root.join("parent/valid")).unwrap();
+
+        watch.cover_subtree(vault, Path::new("parent"));
+        watch.cover_subtree(vault, Path::new("vanished"));
+        watch.cover_subtree(vault, Path::new("parent/2026:01"));
+        assert!(!watch.backend_lost());
+        assert_eq!(watch.loss(), 0);
+
+        let target = Path::new("parent/valid/after.md");
+        std::fs::write(vault_root.join(target), "# Covered\n").unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !watch.next().await.paths.contains(target) {}
+        })
+        .await
+        .unwrap();
     }
 }

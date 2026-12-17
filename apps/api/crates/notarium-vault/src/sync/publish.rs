@@ -44,6 +44,7 @@ impl Worker<'_> {
                 actual.clone(),
             )
             .await?;
+        self.clear_move_claims(&actual.note)?;
         if let Some(expected) = expected
             && expected.path.key != actual.path.key
         {
@@ -136,6 +137,7 @@ impl Worker<'_> {
         }
         let Some(current) = self.store.read_vault_note(&self.config.context, id).await? else {
             self.journal.clear_conversion_name(id)?;
+            self.clear_move_claims(id)?;
             self.release_former_targets(id, None, None).await?;
             if let Some(previous) = previous {
                 self.retire_observation(previous).await?;
@@ -272,12 +274,30 @@ impl Worker<'_> {
                 if !self.release_changed_source(id, &old_path, Some(&observed.stamp))? {
                     return Ok(());
                 }
+                if old.file.identity != file_identity(&observed.stamp.identity)
+                    && self.watcher.has_pending_events()
+                {
+                    self.deferred.insert(id.clone());
+                    return Ok(());
+                }
+                let own_in_place_intent = self.journal.intents_at(&old_path).any(|intent| {
+                    intent.target == old_path
+                        && matches!(
+                            &intent.action,
+                            Action::Publish(action)
+                                if action.purpose == PublishPurpose::Note
+                                    && !action.abandoned
+                                    && action.desired.note == *id
+                                    && action.expected.as_ref() == Some(&observed.stamp)
+                        )
+                });
                 if self.foreign_move_targets(&old_path, id)
-                    || self
-                        .journal
-                        .conflicts()
-                        .get(old_path.to_string_lossy().as_ref())
-                        .is_some_and(|issue| issue.reason == ConflictReason::NameCollision)
+                    || (!own_in_place_intent
+                        && self
+                            .journal
+                            .conflicts()
+                            .get(old_path.to_string_lossy().as_ref())
+                            .is_some_and(|issue| issue.reason == ConflictReason::NameCollision))
                 {
                     return Ok(());
                 }
@@ -1218,6 +1238,7 @@ impl Worker<'_> {
         self.store
             .remove_vault_observation(self.config.context.clone(), &self.binding, old.clone())
             .await?;
+        self.clear_move_claims(&old.note)?;
         self.release_binding(&old.path.key);
         Ok(())
     }
@@ -1504,9 +1525,6 @@ impl Worker<'_> {
             )
             .await?
         {
-            if target != relative {
-                self.clear_move_claims(&old.note)?;
-            }
             // The input is now safe at its last witnessed name. A newer
             // canonical placement still needs normal pin and owner checks.
             if note_path(&current.folders, &current.slug).is_ok_and(|path| path != target) {
@@ -2113,6 +2131,7 @@ impl Worker<'_> {
         // keep tracking cleanup under the current successor while preserving
         // the origin note for purge handoffs.
         self.journal.clear_conversion_name(&handoff.old_note)?;
+        self.clear_move_claims(&handoff.old_note)?;
         self.promote_conversion_cleanup(&handoff.old_note, &successor)?;
         match self
             .store

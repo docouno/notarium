@@ -1506,7 +1506,7 @@ async fn execute_sql_erasure_for_old_note_tx(
         }
     }
 
-    // 2. Clear overlays, rank revisions, note aliases, observations, collab sessions/logs, and note revisions!
+    // 2. Clear overlays, rank revisions, note aliases, collab sessions/logs, and note revisions!
     //    Use separate indexed DELETEs on PK (`view_rank_overlays`), `idx_view_rank_overlays_target`,
     //    `idx_revisions_projection_rank_key` (`\x1f..\x20` range), and `idx_revisions_projection_rank_target`.
     let rank_view_lo = format!("{old_id_str}\x1f");

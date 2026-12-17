@@ -46,7 +46,10 @@ use windows_sys::Win32::{
 };
 use windows_sys::core::BOOL;
 
-use super::{FileIdentity, FileStamp, conflict, invalid, observe_open, present, same_file_content};
+use super::{
+    FileIdentity, FileStamp, conflict, invalid, observe_open, present, recovery::SlotCleanup,
+    same_file_content,
+};
 
 pub fn system_data_path() -> io::Result<PathBuf> {
     let mut next = null_mut();
@@ -167,33 +170,39 @@ fn verify_owner_acl(handle: HANDLE, policy: AclPolicy) -> io::Result<()> {
         // an aligned ACE_HEADER. Its allocation lives in the ACL buffer.
         unsafe {
             succeeded(GetAce(dacl, index, &mut raw_ace))?;
-            let header = &*raw_ace.cast::<ACE_HEADER>();
+            let header = raw_ace.cast::<ACE_HEADER>().read();
             const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
             if header.AceType != ACCESS_ALLOWED_ACE_TYPE
                 || usize::from(header.AceSize) < size_of::<ACCESS_ALLOWED_ACE>()
             {
                 return Err(unsafe_acl());
             }
-            let ace = &*raw_ace.cast::<ACCESS_ALLOWED_ACE>();
-            let sid_start = ptr::addr_of!(ace.SidStart).cast::<u8>();
+            let mask = raw_ace
+                .cast::<u8>()
+                .add(offset_of!(ACCESS_ALLOWED_ACE, Mask))
+                .cast::<u32>()
+                .read();
+            let sid_start = raw_ace
+                .cast::<u8>()
+                .add(offset_of!(ACCESS_ALLOWED_ACE, SidStart));
             let sid_bytes = usize::from(header.AceSize) - offset_of!(ACCESS_ALLOWED_ACE, SidStart);
             const SID_HEADER_BYTES: usize = 8;
             if sid_bytes < SID_HEADER_BYTES
                 || sid_bytes < SID_HEADER_BYTES + usize::from(*sid_start.add(1)) * 4
-                || EqualSid(sid_start.cast_mut().cast(), user.sid()) == 0
+                || EqualSid(sid_start.cast(), user.sid()) == 0
             {
                 return Err(unsafe_acl());
             }
             let flags = u32::from(header.AceFlags);
             if flags & INHERIT_ONLY_ACE == 0 {
-                object_rights |= ace.Mask;
+                object_rights |= mask;
             }
             if flags & NO_PROPAGATE_INHERIT_ACE == 0 {
                 if flags & OBJECT_INHERIT_ACE != 0 {
-                    child_file_rights |= ace.Mask;
+                    child_file_rights |= mask;
                 }
                 if flags & CONTAINER_INHERIT_ACE != 0 {
-                    child_dir_rights |= ace.Mask;
+                    child_dir_rights |= mask;
                 }
             }
         }
@@ -281,13 +290,24 @@ pub fn same_read_metadata(before: &Metadata, after: &Metadata) -> io::Result<boo
 
 pub fn still_names(parent: &Dir, name: &OsStr, file: &File) -> io::Result<bool> {
     let mut options = OpenOptions::new();
-    options.access_mode(0).read(true).follow(FollowSymlinks::No);
-    let Some(current) = present(parent.open_with(name, &options))? else {
-        return Ok(false);
+    options
+        .access_mode(0)
+        .read(true)
+        .follow(FollowSymlinks::No)
+        .maybe_dir(true);
+    let current = match parent.open_with(name, &options) {
+        Ok(current) => current,
+        Err(error)
+            if error.kind() == io::ErrorKind::NotFound || is_delete_pending_name_error(&error) =>
+        {
+            return Ok(false);
+        }
+        Err(error) => return Err(error),
     };
     let actual = current.metadata()?;
     let opened = file.metadata()?;
     Ok(!is_link(&actual)
+        && actual.is_file()
         && link_count(&current, &actual)? == 1
         && handle_identity(current.as_raw_handle())? == handle_identity(file.as_raw_handle())?
         && same_read_metadata(&opened, &actual)?)
@@ -421,7 +441,11 @@ pub fn matches_capture_identity(
     expected: &FileIdentity,
 ) -> io::Result<bool> {
     let mut options = OpenOptions::new();
-    options.access_mode(0).read(true).follow(FollowSymlinks::No);
+    options
+        .access_mode(0)
+        .read(true)
+        .follow(FollowSymlinks::No)
+        .maybe_dir(true);
     let Some(file) = present(dir.open_with(name, &options))? else {
         return Ok(false);
     };
@@ -549,7 +573,6 @@ pub fn check_conversion_target(_parent: &Dir, _name: &OsStr) -> io::Result<()> {
 
 pub(super) fn is_delete_pending_name_error(error: &io::Error) -> bool {
     error.raw_os_error() == Some(ERROR_DELETE_PENDING as i32)
-        || error.kind() == io::ErrorKind::PermissionDenied
 }
 
 pub(super) fn clean_slot(
@@ -557,7 +580,7 @@ pub(super) fn clean_slot(
     name: &OsStr,
     expected: &FileStamp,
     before_unlink: impl FnOnce() -> io::Result<()>,
-) -> io::Result<bool> {
+) -> io::Result<SlotCleanup> {
     let mut options = OpenOptions::new();
     options
         .read(true)
@@ -568,12 +591,12 @@ pub(super) fn clean_slot(
         .follow(FollowSymlinks::No);
     let mut file = match parent.open_with(name, &options) {
         Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(SlotCleanup::Retained),
         Err(error) if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) => {
-            return Ok(false);
+            return Ok(SlotCleanup::Retained);
         }
         Err(error) if error.raw_os_error() == Some(ERROR_DELETE_PENDING as i32) => {
-            return Ok(false);
+            return Ok(SlotCleanup::Retained);
         }
         Err(error) => return Err(error),
     };
@@ -584,13 +607,13 @@ pub(super) fn clean_slot(
         || link_count(&file, &metadata)? != 1
         || metadata.len() != expected.size
     {
-        return Ok(false);
+        return Ok(SlotCleanup::Retained);
     }
     verify_private_file(&file)?;
     let max =
         usize::try_from(expected.size).map_err(|_| invalid("file size exceeds platform limit"))?;
     if !same_file_content(&observe_open(&mut file, max)?.stamp, expected) {
-        return Ok(false);
+        return Ok(SlotCleanup::Retained);
     }
 
     before_unlink()?;
@@ -610,10 +633,12 @@ pub(super) fn clean_slot(
         Ok(None) => {
             // The final close can remove the name while this cleanup is running.
             sync_dir(parent)?;
-            Ok(true)
+            Ok(SlotCleanup::Removed)
         }
-        Ok(Some(_)) => Ok(false),
-        Err(error) if is_delete_pending_name_error(&error) => Ok(false),
+        Ok(Some(_)) => Ok(SlotCleanup::Retained),
+        Err(error) if is_delete_pending_name_error(&error) => {
+            Ok(SlotCleanup::DeletePendingVerified)
+        }
         Err(error) => Err(error),
     }
 }

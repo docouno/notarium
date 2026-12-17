@@ -3025,6 +3025,9 @@ async fn flush_single_batch(
                         BatchExecOutcome::Committed {
                             conn_clean: true,
                             ..
+                        } | BatchExecOutcome::RejectedSlots {
+                            conn_clean: true,
+                            ..
                         } | BatchExecOutcome::CleanAbort(_)
                     ) {
                         lease.complete();
@@ -3057,6 +3060,13 @@ async fn flush_single_batch(
             }
             visibility.published(&store, visibility_windows).await;
         }
+        BatchExecOutcome::RejectedSlots { conn_clean, .. } => {
+            if *conn_clean {
+                visibility.aborted();
+            } else {
+                visibility.invalidate();
+            }
+        }
         BatchExecOutcome::AbortedBeforeCommit(_) | BatchExecOutcome::CleanAbort(_) => {
             visibility.aborted();
         }
@@ -3067,6 +3077,11 @@ async fn flush_single_batch(
 
     match exec_result {
         BatchExecOutcome::Committed {
+            slots,
+            space_effective_cuts,
+            ..
+        }
+        | BatchExecOutcome::RejectedSlots {
             slots,
             space_effective_cuts,
             ..
@@ -3238,6 +3253,11 @@ pub(crate) enum BatchExecOutcome {
         space_effective_cuts: BTreeMap<SpaceId, SpaceSeq>,
         conn_clean: bool,
         visibility_windows: Vec<crate::projection_fence::VisibilityWindow>,
+    },
+    RejectedSlots {
+        slots: Vec<ItemOutcomeSlot>,
+        space_effective_cuts: BTreeMap<SpaceId, SpaceSeq>,
+        conn_clean: bool,
     },
     UnknownCommit {
         slots: Vec<ItemOutcomeSlot>,
@@ -3493,11 +3513,10 @@ async fn execute_batch_on_conn(
                             space_effective_cuts.insert(sid.clone(), *effective_cut);
                         }
                     }
-                    return BatchExecOutcome::Committed {
+                    return BatchExecOutcome::RejectedSlots {
                         slots: vec![ItemOutcomeSlot::Failed(item_err)],
                         space_effective_cuts,
                         conn_clean,
-                        visibility_windows: visibility_windows(store, &space_states),
                     };
                 }
                 // Rollback ONLY this item's savepoint; virtual `effective_cut` stays unchanged!
@@ -3793,11 +3812,10 @@ fn rejected_batch_outcome(
             space_effective_cuts.insert(sid.clone(), *persisted_initial_seq);
         }
     }
-    BatchExecOutcome::Committed {
+    BatchExecOutcome::RejectedSlots {
         slots,
         space_effective_cuts,
         conn_clean,
-        visibility_windows: Vec::new(),
     }
 }
 
@@ -5673,5 +5691,53 @@ mod tests {
         drop(store);
         runtime.shutdown().await.unwrap();
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn rejected_batch_outcome_returns_rejected_slots_preserving_conn_clean() {
+        for expected_clean in [true, false] {
+            let slots = vec![
+                ItemOutcomeSlot::Succeeded {
+                    response_bytes: vec![1],
+                    has_idempotency: true,
+                    replayed: false,
+                    delivery_taint: None,
+                },
+                ItemOutcomeSlot::Succeeded {
+                    response_bytes: vec![2],
+                    has_idempotency: true,
+                    replayed: false,
+                    delivery_taint: None,
+                },
+            ];
+            let rejected = HashMap::from([(
+                0usize,
+                DomainError::validation(ValidationReason::CursorStale).into(),
+            )]);
+            let outcome = rejected_batch_outcome(slots, rejected, &BTreeMap::new(), expected_clean);
+            let BatchExecOutcome::RejectedSlots {
+                slots,
+                space_effective_cuts,
+                conn_clean,
+            } = outcome
+            else {
+                panic!("expected RejectedSlots outcome for rolled-back batch");
+            };
+            assert_eq!(conn_clean, expected_clean);
+            assert!(space_effective_cuts.is_empty());
+            assert_eq!(slots.len(), 2);
+            assert!(matches!(
+                &slots[0],
+                ItemOutcomeSlot::Failed(ItemFailure::Guard(PortError::Domain(
+                    DomainError::ValidationFailed { diagnostic }
+                ))) if diagnostic.reason == ValidationReason::CursorStale
+            ));
+            assert!(matches!(
+                &slots[1],
+                ItemOutcomeSlot::Failed(ItemFailure::Command(PortError::Unavailable(failure)))
+                    if failure.effect() == notarium_core::error::CommitEffect::NotCommitted
+                        && matches!(failure.retry(), notarium_core::error::RetryAdvice::After(_))
+            ));
+        }
     }
 }

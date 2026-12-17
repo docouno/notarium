@@ -201,33 +201,27 @@ where
                     (Some(verifier), Some(ticket)) => verifier.consume(ticket).await,
                     _ => None,
                 };
-                let Some(authority) = authority else {
-                    return Ok(rules.with_origin(StatusCode::UNAUTHORIZED.into_response()));
-                };
-                request.extensions_mut().extend(authority);
-                // Only the negotiated protocol reaches the handler, tracing and response.
-                request.headers_mut().insert(
-                    SEC_WEBSOCKET_PROTOCOL,
-                    HeaderValue::from_static(COLLAB_PROTOCOL),
-                );
-                let mut response = inner.call(request).await?;
-                if response.status() == StatusCode::SWITCHING_PROTOCOLS {
-                    response.headers_mut().insert(
+                if let Some(authority) = authority {
+                    request.extensions_mut().extend(authority);
+                    // Only the negotiated protocol reaches the handler, tracing and response.
+                    request.headers_mut().insert(
                         SEC_WEBSOCKET_PROTOCOL,
                         HeaderValue::from_static(COLLAB_PROTOCOL),
                     );
-                }
-                response
-            } else {
-                if !rules.token.matches_bearer(request.headers()) {
-                    let mut response = StatusCode::UNAUTHORIZED.into_response();
-                    if is_ws_ticket {
-                        response
-                            .headers_mut()
-                            .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                    let mut response = inner.call(request).await?;
+                    if response.status() == StatusCode::SWITCHING_PROTOCOLS {
+                        response.headers_mut().insert(
+                            SEC_WEBSOCKET_PROTOCOL,
+                            HeaderValue::from_static(COLLAB_PROTOCOL),
+                        );
                     }
-                    return Ok(rules.with_origin(response));
+                    response
+                } else {
+                    StatusCode::UNAUTHORIZED.into_response()
                 }
+            } else if !rules.token.matches_bearer(request.headers()) {
+                StatusCode::UNAUTHORIZED.into_response()
+            } else {
                 // The local bearer is separate from the application's authority.
                 request.headers_mut().remove(AUTHORIZATION);
                 inner.call(request).await?
@@ -860,5 +854,38 @@ mod tests {
         let greeting_response = without_header.oneshot(greeting).await.unwrap();
         assert_eq!(greeting_response.status(), StatusCode::OK);
         assert!(!greeting_response.headers().contains_key(CACHE_CONTROL));
+    }
+
+    #[tokio::test]
+    async fn ws_ticket_upgrade_rejection_enforces_no_store_cache_control() {
+        let protected = Router::new()
+            .route(WS_TICKET_PATH, any(|| async { StatusCode::OK }))
+            .layer(SidecarPerimeter::new(
+                42157,
+                SidecarOrigin::App,
+                LaunchToken::parse(TOKEN).unwrap(),
+                vec![],
+                None,
+            ));
+
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri(WS_TICKET_PATH)
+            .header(HOST, AUTHORITY)
+            .header(ORIGIN, SidecarOrigin::App.as_str())
+            .header(AUTHORIZATION, format!("Bearer {TOKEN}"))
+            .header(CONNECTION, "Upgrade")
+            .body(Body::empty())
+            .unwrap();
+        let response = protected.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            response.headers().get(CACHE_CONTROL),
+            Some(&HeaderValue::from_static("no-store")),
+        );
+        assert_eq!(
+            response.headers().get(ACCESS_CONTROL_ALLOW_ORIGIN),
+            Some(&HeaderValue::from_static(SidecarOrigin::App.as_str())),
+        );
     }
 }

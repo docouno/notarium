@@ -22,7 +22,7 @@ use crate::{
     writer::StandaloneCommitCheck,
 };
 
-const MAX_PAGE: u16 = 256;
+pub(super) const MAX_PAGE: u16 = 256;
 const MAX_RELATIVE_PATH_BYTES: usize = 32760;
 
 macro_rules! observation_fields {
@@ -568,7 +568,10 @@ impl CanonicalStore {
                      WHERE space_id = $1 AND binding_generation = $2 AND successor_note_id = $5
                      UNION ALL
                      SELECT CAST(1 AS BIGINT) FROM vault_handoffs
-                     WHERE space_id = $1 AND binding_generation = $2 AND disk_identity = $6
+                     WHERE space_id = $1 AND disk_identity = $6
+                     UNION ALL
+                     SELECT CAST(1 AS BIGINT) FROM vault_observations
+                     WHERE space_id = $1 AND binding_generation <> $2 AND disk_identity = $6
                      LIMIT 1",
                     fetch_optional,
                     binding.scope.space_id.as_str(),
@@ -809,6 +812,7 @@ impl CanonicalStore {
         check_file(&successor.file)?;
         if expected.new_note.as_ref().map(|n| &n.note) != Some(&successor.note)
             || expected.observation.path != successor.path
+            || expected.observation.file.identity == successor.file.identity
         {
             return Err(DomainError::validation(ValidationReason::InvalidState).into());
         }
@@ -887,8 +891,30 @@ impl CanonicalStore {
                         return Err(observation_changed());
                     }
                     if let Some(stamp) = &successor {
+                        if stamp.file.identity == expected.observation.file.identity {
+                            return Err(
+                                DomainError::validation(ValidationReason::InvalidState).into()
+                            );
+                        }
                         super::content::require_vault_publication_tx(tx, &space, &ctx, stamp)
                             .await?;
+                        let quarantined: Option<i64> = query!(
+                            tx,
+                            query_scalar,
+                            "SELECT CAST(1 AS BIGINT) FROM vault_handoffs
+                             WHERE space_id = $1 AND disk_identity = $3
+                             UNION ALL
+                             SELECT CAST(1 AS BIGINT) FROM vault_observations
+                             WHERE space_id = $1 AND binding_generation <> $2 AND disk_identity = $3
+                             LIMIT 1",
+                            fetch_optional,
+                            binding.scope.space_id.as_str(),
+                            binding.generation.as_bytes().as_slice(),
+                            stamp.file.identity.as_bytes().as_slice()
+                        )?;
+                        if quarantined.is_some() {
+                            return Err(observation_changed());
+                        }
                         upsert_observation_tx(tx, &binding, stamp).await?;
                     }
                     execute!(

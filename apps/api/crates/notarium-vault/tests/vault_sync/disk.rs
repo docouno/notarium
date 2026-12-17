@@ -2755,3 +2755,295 @@ async fn one_dirty_window_coalesces_recursive_directory_work() {
     worker.shutdown().await.unwrap();
     fixture.runtime.shutdown().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inventory_handles_wide_vault_with_bounded_descriptors() {
+    const DIRS: usize = 300;
+    let fixture = Fixture::open().await;
+    for index in 0..DIRS {
+        let dir = fixture.root.join(format!("dir-{index:03}"));
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("note.md"), format!("# Note {index}\n")).unwrap();
+    }
+    let worker = fixture.start().await;
+    let mut status = worker.status();
+    let settled = ready(&mut status, |state| state.cursor.get() >= DIRS as u64).await;
+    assert!(settled.conflicts.is_empty(), "{settled:?}");
+    assert!(
+        settled.work.enumerated_directories > DIRS as u64,
+        "{settled:?}"
+    );
+    for index in 0..DIRS {
+        let path = fixture.root.join(format!("dir-{index:03}/note.md"));
+        assert!(disk_id(&path).is_some(), "missing id for {path:?}");
+    }
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reconcile_all_reads_unchanged_notes_once_and_still_trashes_offline_deletions() {
+    const NOTES: u64 = 24;
+    let fixture = Fixture::open().await;
+    let mut ids = Vec::new();
+    for index in 0..NOTES {
+        ids.push(
+            fixture
+                .create(&format!("note-{index:02}"), (150 + index) as u8)
+                .await,
+        );
+    }
+    let worker = fixture.start().await;
+    let mut status = worker.status();
+    ready(&mut status, |_| {
+        (0..NOTES).all(|index| disk_id(&fixture.root.join(format!("note-{index:02}.md"))).is_some())
+    })
+    .await;
+    worker.shutdown().await.unwrap();
+
+    // Restart with all notes unchanged: Pass 1 reads each once, Pass 2 must NOT
+    // re-read unchanged notes, and seed verifies each once (2 * NOTES total, not 3 * NOTES).
+    let worker = fixture.start().await;
+    let mut status = worker.status();
+    let restarted = ready(&mut status, |_| true).await;
+    assert!(restarted.conflicts.is_empty(), "{restarted:?}");
+    assert_eq!(restarted.work.hashed_files, 2 * NOTES, "{restarted:?}");
+    worker.shutdown().await.unwrap();
+
+    // Delete one note offline and restart: Pass 2 must still classify and trash it
+    // without re-reading the remaining unchanged notes.
+    fs::remove_file(fixture.root.join("note-00.md")).unwrap();
+    let worker = fixture.start().await;
+    let mut status = worker.status();
+    let after_delete = ready(&mut status, |state| state.cursor > restarted.cursor).await;
+    assert!(after_delete.conflicts.is_empty(), "{after_delete:?}");
+    assert!(
+        fixture
+            .store
+            .read_vault_note(&context(&fixture.scope), &ids[0])
+            .await
+            .unwrap()
+            .is_none(),
+        "offline-deleted note must be trashed"
+    );
+    assert_eq!(
+        after_delete.work.hashed_files,
+        2 * (NOTES - 1),
+        "{after_delete:?}"
+    );
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn canonical_trash_clears_unresolved_move_claims_for_target_note() {
+    let fixture = Fixture::open().await;
+    let alpha_id = fixture.create("alpha", 220).await;
+    let alpha = fixture.root.join("alpha.md");
+    let beta = fixture.root.join("beta.md");
+    let worker = fixture.start().await;
+    let mut status = worker.status();
+    ready(&mut status, |_| disk_id(&alpha) == Some(alpha_id.clone())).await;
+
+    let ctx = context(&fixture.scope);
+    let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
+    let journal_dir = fixture
+        .roots
+        .data_root()
+        .root()
+        .join(format!("vault-notes-{}", binding.scope.space_id))
+        .join(binding.generation.to_hex());
+    let move_count = || -> usize {
+        fs::read_dir(&journal_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.path().extension().and_then(|ext| ext.to_str()) == Some("move"))
+            .count()
+    };
+
+    // Hold Git lock so canonical edit to alpha and disk rename alpha.md -> beta.md
+    // meet in one cut, recording CanonicalDiverged + durable .move + unresolved_moves[alpha].
+    let git_dir = fixture.root.join(".git");
+    fs::create_dir(&git_dir).unwrap();
+    let lock = git_dir.join("index.lock");
+    fs::write(&lock, "").unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        status.wait_for(|state| state.phase == SyncPhase::WaitingForGit),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    replace_canonical_body(&fixture, &alpha_id, "# Canonical alpha v2\n").await;
+    fs::rename(&alpha, &beta).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !worker.has_queued_event(Path::new("beta.md"), false) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    fs::remove_file(&lock).unwrap();
+
+    let diverged = ready(&mut status, |state| {
+        conflict_at(state, "beta.md", ConflictReason::CanonicalDiverged)
+    })
+    .await;
+    assert!(move_count() > 0, "expected persisted move claim for alpha");
+
+    // Canonically trash alpha: both the durable .move and in-memory unresolved_moves
+    // targeting beta.md must be cleared immediately.
+    fixture
+        .store
+        .delete_note(
+            ctx,
+            Mutation {
+                identity: identity(&fixture.scope, 221),
+                preconditions: Preconditions::default(),
+                input: DeleteNote {
+                    note: alpha_id.clone(),
+                    disposition: DeleteDisposition::Trash,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let trashed = ready(&mut status, |state| state.cursor > diverged.cursor).await;
+    assert_eq!(move_count(), 0, "move claims must clear on canonical trash");
+
+    // Creating B at slug `beta` must NOT be silently blocked by stale foreign_move_targets:
+    // materialize(B) proceeds to place_note and surfaces NameCollision on the leftover file.
+    let beta_id = fixture.create("beta", 222).await;
+    ready(&mut status, |state| {
+        state.cursor > trashed.cursor
+            && conflict_at(state, "beta.md", ConflictReason::NameCollision)
+    })
+    .await;
+    fs::remove_file(&beta).unwrap();
+    ready(&mut status, |state| {
+        state.conflicts.is_empty() && disk_id(&beta) == Some(beta_id.clone())
+    })
+    .await;
+    assert_binding(&fixture, &beta_id, "beta.md").await;
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replacing_a_tracked_folder_with_a_symlink_records_unsafe_path_without_trashing() {
+    use std::os::unix::fs::symlink;
+
+    let fixture = Fixture::open().await;
+    let dir = fixture.root.join("dir");
+    fs::create_dir(&dir).unwrap();
+    let note_file = dir.join("a.md");
+    fs::write(&note_file, "# Tracked original\n").unwrap();
+
+    let worker = fixture.start().await;
+    let mut status = worker.status();
+    ready(&mut status, |_| disk_id(&note_file).is_some()).await;
+    let note_id = disk_id(&note_file).unwrap();
+    wait_for_quiet(&mut status).await;
+    let before = status.borrow().clone();
+
+    let outside = fixture.base.join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("a.md"), "# Outside target\n").unwrap();
+    let backup = fixture.base.join("backup-dir");
+
+    fs::rename(&dir, &backup).unwrap();
+    symlink(&outside, &dir).unwrap();
+
+    let blocked = ready(&mut status, |state| {
+        conflict_at(state, "dir/a.md", ConflictReason::UnsafePath)
+    })
+    .await;
+    assert_eq!(blocked.cursor, before.cursor);
+    let stored = fixture
+        .store
+        .read_vault_note(&context(&fixture.scope), &note_id)
+        .await
+        .unwrap()
+        .expect("tracked note behind symlinked folder must not be trashed");
+    assert_eq!(stored.carrier, "# Tracked original\n");
+
+    fs::remove_file(&dir).unwrap();
+    fs::rename(&backup, &dir).unwrap();
+    ready(&mut status, |state| state.conflicts.is_empty()).await;
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn offline_physical_move_breaks_tie_against_unreadable_prior_target() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::open().await;
+    let git = fixture.root.join(".git");
+    let blocked = fixture.root.join("blocked");
+    fs::create_dir(&git).unwrap();
+    fs::create_dir(&blocked).unwrap();
+    let original = fixture.root.join("a.md");
+    fs::write(&original, "# Physical move\n").unwrap();
+
+    let worker = fixture.start().await;
+    let mut status = worker.status();
+    ready(&mut status, |_| disk_id(&original).is_some()).await;
+    let note_id = disk_id(&original).unwrap();
+
+    let lock = git.join("index.lock");
+    fs::write(&lock, "").unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(8),
+        status.wait_for(|state| state.phase == SyncPhase::WaitingForGit),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let other = blocked.join("other.md");
+    fs::rename(&original, &other).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !worker.has_queued_event(Path::new("blocked/other.md"), false) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    fs::set_permissions(&blocked, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read_dir(&blocked).is_ok() {
+        fs::set_permissions(&blocked, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::remove_file(&lock).unwrap();
+        worker.shutdown().await.unwrap();
+        fixture.runtime.shutdown().await.unwrap();
+        return;
+    }
+    fs::remove_file(&lock).unwrap();
+    let held = ready(&mut status, |state| {
+        conflict_at(state, "blocked/other.md", ConflictReason::UnsafePath)
+    })
+    .await;
+    worker.shutdown().await.unwrap();
+
+    // Move the exact physical inode offline to moved.md while blocked/ remains unreadable.
+    fs::set_permissions(&blocked, fs::Permissions::from_mode(0o700)).unwrap();
+    let moved = fixture.root.join("moved.md");
+    fs::rename(&other, &moved).unwrap();
+    fs::set_permissions(&blocked, fs::Permissions::from_mode(0o000)).unwrap();
+
+    let worker = fixture.start().await;
+    let mut status = worker.status();
+    let settled = ready(&mut status, |state| state.cursor > held.cursor).await;
+    fs::set_permissions(&blocked, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(!conflict_at(
+        &settled,
+        "moved.md",
+        ConflictReason::NameCollision
+    ));
+    assert_eq!(disk_id(&moved), Some(note_id.clone()));
+    assert_binding(&fixture, &note_id, "moved.md").await;
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}

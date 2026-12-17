@@ -1327,7 +1327,7 @@ async fn folder_lifecycle(blocked: bool, restart: bool) {
     }
     let affected = fixture
         .store
-        .vault_note_ids_below_folders(&ctx, &[project.clone(), child, project.clone()])
+        .vault_note_ids_below_folders(&ctx, &[project.clone(), child, project.clone()], None, 64)
         .await
         .unwrap();
     assert_eq!(affected.len(), 2);
@@ -1534,4 +1534,112 @@ async fn renaming_a_skill_to_an_internal_stage_slug_withdraws_the_old_file() {
         worker.shutdown().await.unwrap();
         fixture.runtime.shutdown().await.unwrap();
     }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn polling_read_only_reserved_directory_does_not_churn_journal_and_recovers_on_chmod() {
+    use notarium_vault::ConflictReason;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let fixture = Fixture::open().await;
+    let Some(blocked) = block_native_watch(&fixture) else {
+        fixture.runtime.shutdown().await.unwrap();
+        return;
+    };
+    let ability = create_skill(&fixture, None).await;
+    let (through, fields) = create_due_schema(&fixture).await;
+    let schema = fixture.root.join(FIELDS_SCHEMA_PATH);
+    let skill = fixture.root.join(".abilities/audit.md");
+    let fields_dir = schema.parent().unwrap();
+    let abilities_dir = skill.parent().unwrap();
+    fs::create_dir_all(fields_dir).unwrap();
+    fs::create_dir_all(abilities_dir).unwrap();
+    if !block_withdrawal(fields_dir) {
+        fs::set_permissions(&blocked, fs::Permissions::from_mode(0o700)).unwrap();
+        fixture.runtime.shutdown().await.unwrap();
+        return;
+    }
+    fs::set_permissions(abilities_dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+    let worker = start_with_skill(&fixture, &ability).await;
+    let mut status = worker.status();
+    let conflicted = ready(&mut status, |state| {
+        state.cursor >= through
+            && state.conflicts.iter().any(|issue| {
+                issue.path == FIELDS_SCHEMA_PATH && issue.reason == ConflictReason::ReservedMaterial
+            })
+            && state.conflicts.iter().any(|issue| {
+                issue.path == ".abilities/audit.md"
+                    && issue.reason == ConflictReason::ReservedMaterial
+            })
+    })
+    .await;
+    assert!(!schema.exists(), "{conflicted:?}");
+    assert!(!skill.exists(), "{conflicted:?}");
+
+    let binding = fixture
+        .store
+        .vault_binding(&context(&fixture.scope))
+        .await
+        .unwrap()
+        .unwrap();
+    let journal_dir = fixture
+        .roots
+        .data_root()
+        .root()
+        .join(format!("vault-materials-{}", binding.scope.space_id))
+        .join(binding.generation.to_hex());
+    let snapshot_journal = || {
+        let mut entries = BTreeMap::new();
+        for entry in fs::read_dir(&journal_dir).unwrap() {
+            let entry = entry.unwrap();
+            entries.insert(entry.file_name(), entry.metadata().unwrap().ino());
+        }
+        entries
+    };
+    let before = snapshot_journal();
+    assert_eq!(before.len(), 2, "{before:?}");
+    assert!(
+        before
+            .keys()
+            .all(|name| !name.to_string_lossy().ends_with(".material-slot")),
+        "{before:?}"
+    );
+
+    // Import two independent marker files across polling passes to prove
+    // repeated poll ticks perform zero journal writes and stage no siblings.
+    for name in ["poll-marker-1.md", "poll-marker-2.md"] {
+        let marker = fixture.root.join(name);
+        fs::write(&marker, "# Marker\n").unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(8),
+            ready(&mut status, |_| disk_id(&marker).is_some()),
+        )
+        .await
+        .expect("polling pass must import marker");
+        assert_eq!(snapshot_journal(), before);
+        assert!(fs::read_dir(fields_dir).unwrap().next().is_none());
+        assert!(fs::read_dir(abilities_dir).unwrap().next().is_none());
+    }
+
+    fs::set_permissions(fields_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(abilities_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let recovered = tokio::time::timeout(
+        Duration::from_secs(8),
+        ready(&mut status, |state| {
+            schema.is_file()
+                && skill.is_file()
+                && state.conflicts.iter().all(|issue| {
+                    issue.path != FIELDS_SCHEMA_PATH && issue.path != ".abilities/audit.md"
+                })
+        }),
+    )
+    .await;
+    worker.shutdown().await.unwrap();
+    fs::set_permissions(&blocked, fs::Permissions::from_mode(0o700)).unwrap();
+    recovered.expect("reserved materials must publish after chmod 0700");
+    assert_eq!(fs::read_to_string(&schema).unwrap(), schema_yaml(&fields));
+    assert_eq!(fs::read_to_string(&skill).unwrap(), SKILL);
+    fixture.runtime.shutdown().await.unwrap();
 }
