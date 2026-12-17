@@ -41,7 +41,7 @@ macro_rules! execute {
                 sqlx::query($sql)$(.bind($arg))*.execute(&mut **conn)
                     .await
                     .map(|r| r.rows_affected())
-                    .map_err(|err| crate::runtime::pg_read_error("vault_update", err)),
+                    .map_err(|err| crate::codec::sql_not_committed("vault_update", err)),
         }
     }};
 }
@@ -51,6 +51,11 @@ mod folders;
 mod storage;
 
 pub(crate) use content::VaultWrite;
+#[cfg(feature = "test-support")]
+pub use content::{
+    PG_VAULT_FOLDER_CHILDREN_SQL, PG_VAULT_FOLDER_NOTES_SQL, SQLITE_VAULT_FOLDER_CHILDREN_SQL,
+    SQLITE_VAULT_FOLDER_NOTES_SQL,
+};
 pub use notarium_core::ports::VaultFileStamp;
 pub(crate) use storage::{
     active_binding_tx, check_actor, handoff_purged_note_tx, observation_changed,
@@ -228,5 +233,75 @@ mod tests {
 
         drop(conn);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn vault_sql_macros_classify_postgres_cancel_and_schema_errors() {
+        let mut pg = crate::support::StorageTestFixtures::load_required()
+            .open_raw_pg()
+            .await;
+        sqlx::query("SET statement_timeout = '10ms'")
+            .execute(&mut pg)
+            .await
+            .unwrap();
+
+        let mut backend = BackendConn::Postgres(&mut pg);
+        let read_err: Result<Option<i64>, PortError> = query!(
+            &mut backend,
+            query_scalar,
+            "SELECT 1::bigint FROM pg_sleep(2)",
+            fetch_optional
+        );
+        assert!(
+            matches!(
+                read_err,
+                Err(PortError::DeadlineExceeded(ref failure))
+                    if failure.effect() == CommitEffect::NotCommitted
+            ),
+            "expected DeadlineExceeded(NotCommitted) on PostgreSQL statement_timeout query, got {read_err:?}"
+        );
+        let write_err: Result<u64, PortError> = execute!(&mut backend, "SELECT pg_sleep(2)");
+        assert!(
+            matches!(
+                write_err,
+                Err(PortError::Unavailable(ref failure))
+                    if failure.effect() == CommitEffect::NotCommitted
+            ),
+            "expected Unavailable(NotCommitted) on PostgreSQL statement_timeout execute, got {write_err:?}"
+        );
+
+        sqlx::query("RESET statement_timeout")
+            .execute(&mut pg)
+            .await
+            .unwrap();
+        let mut backend = BackendConn::Postgres(&mut pg);
+        let schema_read_err: Result<Option<i64>, PortError> = query!(
+            &mut backend,
+            query_scalar,
+            "SELECT id FROM missing_vault_probe_table LIMIT 1",
+            fetch_optional
+        );
+        assert!(
+            matches!(
+                schema_read_err,
+                Err(PortError::Internal(ref failure))
+                    if failure.effect() == CommitEffect::NotCommitted
+            ),
+            "expected Internal(NotCommitted) on non-transient PostgreSQL query error, got {schema_read_err:?}"
+        );
+        let schema_write_err: Result<u64, PortError> = execute!(
+            &mut backend,
+            "INSERT INTO missing_vault_probe_table (id) VALUES (1)"
+        );
+        assert!(
+            matches!(
+                schema_write_err,
+                Err(PortError::Internal(ref failure))
+                    if failure.effect() == CommitEffect::NotCommitted
+            ),
+            "expected Internal(NotCommitted) on non-transient PostgreSQL execute error, got {schema_write_err:?}"
+        );
+
+        let _ = pg.close().await;
     }
 }

@@ -313,7 +313,7 @@ pub(crate) fn remove(vault: &VaultDir, intent: &Intent) -> io::Result<Removal> {
             path: slot,
             stamp: expected.clone(),
         })),
-        Withdrawal::Conflict => Ok(Removal::Conflict(
+        Withdrawal::Conflict | Withdrawal::CapturedConflict => Ok(Removal::Conflict(
             vault.entry_kind(&slot)?.is_some().then_some(slot),
         )),
     }

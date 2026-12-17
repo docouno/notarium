@@ -105,13 +105,14 @@ pub(super) struct MoveClaims {
     pub(super) previous: PathBuf,
     pub(super) identity: ContentDigest,
     targets: HashSet<PathBuf>,
+    target_keys: HashSet<PathBuf>,
     readable_targets: HashSet<PathBuf>,
     confirmed_physical: HashSet<PathBuf>,
 }
 
 impl MoveClaims {
     pub(super) fn contains_target(&self, path: &Path) -> bool {
-        self.targets.contains(path)
+        self.target_keys.contains(&watcher_key(path))
     }
 
     fn is_unique_for(&self, path: &Path) -> bool {
@@ -173,7 +174,7 @@ enum Outcome {
 impl Worker<'_> {
     // A folder event need not include its children. The journal is the
     // only source of former paths for blocked, unbound files.
-    fn include_prior_conflicts(&self, paths: &mut HashSet<PathBuf>, directory: &Path) {
+    pub(super) fn include_prior_conflicts(&self, paths: &mut HashSet<PathBuf>, directory: &Path) {
         for issue in self.journal.conflicts_under(directory) {
             if issue.preserved_path.is_none()
                 && matches!(
@@ -192,10 +193,21 @@ impl Worker<'_> {
     }
 
     pub(super) fn inventory(&mut self, prefix: &Path) -> Result<HashSet<PathBuf>, VaultError> {
-        let mut paths = HashSet::new();
-        let mut unseen = HashSet::new();
+        let mut paths = self.enumerate_disk(prefix, true)?;
         if prefix.as_os_str().is_empty() {
             self.include_prior_conflicts(&mut paths, prefix);
+        }
+        Ok(paths)
+    }
+
+    pub(super) fn enumerate_disk(
+        &mut self,
+        prefix: &Path,
+        clear_resolved_unsafe: bool,
+    ) -> Result<HashSet<PathBuf>, VaultError> {
+        let mut paths = HashSet::new();
+        let mut unseen = HashSet::new();
+        if clear_resolved_unsafe && prefix.as_os_str().is_empty() {
             for issue in self.journal.conflicts().values() {
                 if issue.reason == ConflictReason::UnsafePath
                     && issue.preserved_path.is_none()
@@ -229,11 +241,12 @@ impl Worker<'_> {
                 self.work.enumerated_directories += 1;
                 let entries = match self.vault.list_dir(&dir) {
                     Ok(entries) => {
-                        if self
-                            .journal
-                            .conflicts()
-                            .get(directory.to_string_lossy().as_ref())
-                            .is_some_and(|issue| issue.reason == ConflictReason::UnsafePath)
+                        if clear_resolved_unsafe
+                            && self
+                                .journal
+                                .conflicts()
+                                .get(directory.to_string_lossy().as_ref())
+                                .is_some_and(|issue| issue.reason == ConflictReason::UnsafePath)
                             && !self.journal.blocks_input(&directory)
                             && (self.handoffs.conversion_sources.is_empty() || {
                                 let key = watcher_key(&directory);
@@ -277,13 +290,14 @@ impl Worker<'_> {
                             paths.insert(path);
                         }
                         (PathUse::Notes, EntryKind::File)
-                            if self
-                                .journal
-                                .conflicts()
-                                .get(path.to_string_lossy().as_ref())
-                                .is_some_and(|issue| {
-                                    issue.reason == ConflictReason::UnsafePath
-                                })
+                            if clear_resolved_unsafe
+                                && self
+                                    .journal
+                                    .conflicts()
+                                    .get(path.to_string_lossy().as_ref())
+                                    .is_some_and(|issue| {
+                                        issue.reason == ConflictReason::UnsafePath
+                                    })
                                 && !self.journal.blocks_input(&path) =>
                         {
                             self.clear_conflict(&path)?;
@@ -315,7 +329,7 @@ impl Worker<'_> {
                 Err(error) => return Err(error.into()),
             }
         }
-        if !self.inventory_incomplete && !unseen.is_empty() {
+        if clear_resolved_unsafe && !self.inventory_incomplete && !unseen.is_empty() {
             for intent in self.journal.intents() {
                 unseen.remove(intent.target.to_string_lossy().as_ref());
             }
@@ -544,10 +558,12 @@ impl Worker<'_> {
                 previous: PathBuf::from(&old.path.relative),
                 identity: old.file.identity,
                 targets: HashSet::new(),
+                target_keys: HashSet::new(),
                 readable_targets: HashSet::new(),
                 confirmed_physical: HashSet::new(),
             });
         claims.targets.insert(relative.to_owned());
+        claims.target_keys.insert(watcher_key(relative));
         if readable {
             claims.readable_targets.insert(relative.to_owned());
         }

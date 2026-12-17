@@ -292,12 +292,10 @@ impl Worker<'_> {
                         )
                 });
                 if self.foreign_move_targets(&old_path, id)
-                    || (!own_in_place_intent
-                        && self
-                            .journal
-                            .conflicts()
-                            .get(old_path.to_string_lossy().as_ref())
-                            .is_some_and(|issue| issue.reason == ConflictReason::NameCollision))
+                    || self.journal.conflicts_for_key(&old_path).any(|issue| {
+                        issue.reason == ConflictReason::NameCollision
+                            && !(own_in_place_intent && Path::new(&issue.path) == old_path)
+                    })
                 {
                     return Ok(());
                 }
@@ -423,8 +421,8 @@ impl Worker<'_> {
                 || self.deferred_disk.contains_key(id)
                 || self.handoffs.conversion_sources.contains_key(id)
                 || self.handoffs.purge_paths.contains(key)
-                || self.journal.intents_at(path).next().is_some()
-                || self.journal.conflicts().contains_key(&old.path.relative)
+                || self.journal.intents_for_key(path).next().is_some()
+                || self.journal.conflicts_for_key(path).next().is_some()
             {
                 return Ok(());
             }
@@ -537,23 +535,19 @@ impl Worker<'_> {
             .any(|(other, claims)| other != note && claims.contains_target(path))
     }
 
-    fn blocks_publication(&self, target: &Path, note: &NoteId) -> bool {
+    pub(super) fn blocks_publication(&self, target: &Path, note: &NoteId) -> bool {
         self.foreign_move_targets(target, note)
+            || self.journal.conflicts_for_key(target).any(|issue| {
+                matches!(
+                    issue.reason,
+                    ConflictReason::ClaimedPurgedIdentity
+                        | ConflictReason::ChangedWhilePublishing
+                        | ConflictReason::UnresolvedPublication
+                )
+            })
             || self
                 .journal
-                .conflicts()
-                .get(target.to_string_lossy().as_ref())
-                .is_some_and(|issue| {
-                    matches!(
-                        issue.reason,
-                        ConflictReason::ClaimedPurgedIdentity
-                            | ConflictReason::ChangedWhilePublishing
-                            | ConflictReason::UnresolvedPublication
-                    )
-                })
-            || self
-                .journal
-                .intents_at(target)
+                .intents_for_key(target)
                 .any(|intent| match &intent.action {
                     Action::Publish(action) => action.desired.note != *note,
                     Action::Withdraw { .. } => true,

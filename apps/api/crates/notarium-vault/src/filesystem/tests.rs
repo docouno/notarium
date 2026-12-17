@@ -633,10 +633,25 @@ fn withdrawing_after_a_concurrent_save_preserves_the_third_object() {
             fixture.edit_by_replacing(NOTE, b"external");
         })
         .unwrap();
-    assert!(matches!(outcome, Withdrawal::Conflict));
+    assert!(matches!(outcome, Withdrawal::CapturedConflict));
     assert!(vault.read(path(), 32).unwrap().is_none());
     assert_eq!(vault.read(&slot(), 32).unwrap().unwrap().bytes, b"external");
     assert_retained(vault, &slot(), &expected, b"external");
+}
+
+#[cfg(unix)]
+#[test]
+fn withdrawing_a_modified_file_reports_conflict_without_moving_it() {
+    let fixture = Fixture::new();
+    let roots = fixture.open();
+    let vault = roots.vault().unwrap();
+    fixture.write(NOTE, b"original");
+    let expected = vault.read(path(), 32).unwrap().unwrap().stamp;
+    fixture.edit_by_replacing(NOTE, b"external");
+    let outcome = vault.withdraw(path(), &slot(), &expected).unwrap();
+    assert!(matches!(outcome, Withdrawal::Conflict));
+    assert_eq!(vault.read(path(), 32).unwrap().unwrap().bytes, b"external");
+    assert!(vault.read(&slot(), 32).unwrap().is_none());
 }
 
 #[cfg(unix)]

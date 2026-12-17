@@ -1325,11 +1325,27 @@ async fn folder_lifecycle(blocked: bool, restart: bool) {
             );
         }
     }
-    let affected = fixture
+    let children = fixture
         .store
-        .vault_note_ids_below_folders(&ctx, &[project.clone(), child, project.clone()], None, 64)
+        .vault_folder_children(&ctx, &project, None, 64)
         .await
         .unwrap();
+    assert_eq!(children.len(), 2, "{children:?}");
+    assert!(children.contains(&child), "{children:?}");
+    let mut affected = fixture
+        .store
+        .vault_folder_notes(&ctx, &project, None, 64)
+        .await
+        .unwrap();
+    for folder in &children {
+        affected.extend(
+            fixture
+                .store
+                .vault_folder_notes(&ctx, folder, None, 64)
+                .await
+                .unwrap(),
+        );
+    }
     assert_eq!(affected.len(), 2);
     assert!(affected.contains(&(note.clone(), DocClass::UserDoc)));
     assert!(affected.contains(&(ability.clone(), DocClass::Skill)));

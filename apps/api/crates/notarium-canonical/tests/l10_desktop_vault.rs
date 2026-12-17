@@ -27,7 +27,7 @@ use notarium_core::{
     classes::DocClass,
     error::{CommitEffect, PortError, ValidationReason},
     ids::{
-        ChatThreadId, CommandKey, ContentDigest, GrantId, LeaseEpoch, NoteId, RequestId,
+        ChatThreadId, CommandKey, ContentDigest, FolderId, GrantId, LeaseEpoch, NoteId, RequestId,
         RevisionId, SpaceId, SpaceSeq, ThreadEntrySeq,
     },
     ports::{
@@ -561,9 +561,16 @@ async fn guarded_purge_roundtrip(config: CanonicalConfig) {
             .unwrap(),
         vec![moved_stamp.clone()]
     );
+    assert!(
+        store
+            .vault_folder_children(&ctx, &directory_id, None, 64)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(
         store
-            .vault_note_ids_below_folders(&ctx, std::slice::from_ref(&directory_id), None, 64)
+            .vault_folder_notes(&ctx, &directory_id, None, 64)
             .await
             .unwrap(),
         vec![(original.clone(), DocClass::UserDoc)]
@@ -3249,25 +3256,188 @@ async fn vault_read_budget_exhaustion_and_cancellation_do_not_return_internal() 
         ),
         "expected DeadlineExceeded(NotCommitted), got {expired_head:?}"
     );
-    let expired_subtree = store
-        .vault_note_ids_below_folders(&expired_ctx, std::slice::from_ref(&folder), None, 64)
+    let expired_children = store
+        .vault_folder_children(&expired_ctx, &folder, None, 64)
         .await;
     assert!(
         matches!(
-            expired_subtree,
+            expired_children,
             Err(PortError::DeadlineExceeded(ref failure))
                 if failure.effect() == CommitEffect::NotCommitted
         ),
-        "expected DeadlineExceeded(NotCommitted), got {expired_subtree:?}"
+        "expected DeadlineExceeded(NotCommitted), got {expired_children:?}"
+    );
+    let expired_notes = store
+        .vault_folder_notes(&expired_ctx, &folder, None, 64)
+        .await;
+    assert!(
+        matches!(
+            expired_notes,
+            Err(PortError::DeadlineExceeded(ref failure))
+                if failure.effect() == CommitEffect::NotCommitted
+        ),
+        "expected DeadlineExceeded(NotCommitted), got {expired_notes:?}"
     );
 
     runtime.shutdown().await.unwrap();
 }
 
 #[tokio::test]
-async fn vault_note_ids_below_folders_paginates_filters_classes_and_caps_inputs() {
-    let root = TempDataRoot::new("vault-subtree-pagination");
+async fn vault_folder_children_and_notes_paginate_filter_and_use_indexes() {
+    let root = TempDataRoot::new("vault-folder-traversal-sqlite");
     let config = CanonicalConfig::local_default(sample_installation_id(31), root.data_root());
+    let (space_id, parent_folder) = vault_folder_traversal_roundtrip(config).await;
+
+    let mut db = root.open_raw_sqlite().await;
+    for analyzed in [false, true] {
+        if analyzed {
+            sqlx::query("ANALYZE").execute(&mut db).await.unwrap();
+        }
+        let children_explain = format!(
+            "EXPLAIN QUERY PLAN {}",
+            notarium_canonical::vault::SQLITE_VAULT_FOLDER_CHILDREN_SQL
+        );
+        let children_plan: Vec<(i64, i64, i64, String)> =
+            sqlx::query_as(sqlx::AssertSqlSafe(children_explain))
+                .bind(space_id.as_str())
+                .bind(parent_folder.as_str())
+                .bind("")
+                .bind(64i64)
+                .fetch_all(&mut db)
+                .await
+                .unwrap();
+        let children_plan_text = children_plan
+            .into_iter()
+            .map(|(_, _, _, detail)| detail)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            children_plan_text.contains("idx_folder_heads_parent_lifecycle"),
+            "SQLite vault_folder_children (analyzed={analyzed}) must use idx_folder_heads_parent_lifecycle:\n{children_plan_text}"
+        );
+        assert!(
+            !children_plan_text
+                .to_ascii_uppercase()
+                .contains("TEMP B-TREE"),
+            "SQLite vault_folder_children (analyzed={analyzed}) must not use TEMP B-TREE:\n{children_plan_text}"
+        );
+
+        let notes_explain = format!(
+            "EXPLAIN QUERY PLAN {}",
+            notarium_canonical::vault::SQLITE_VAULT_FOLDER_NOTES_SQL
+        );
+        let notes_plan: Vec<(i64, i64, i64, String)> =
+            sqlx::query_as(sqlx::AssertSqlSafe(notes_explain))
+                .bind(space_id.as_str())
+                .bind(parent_folder.as_str())
+                .bind("")
+                .bind(1i32)
+                .bind(1i32)
+                .bind(1i32)
+                .bind(64i64)
+                .fetch_all(&mut db)
+                .await
+                .unwrap();
+        let notes_plan_text = notes_plan
+            .into_iter()
+            .map(|(_, _, _, detail)| detail)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            notes_plan_text.contains("idx_note_heads_parent_lifecycle"),
+            "SQLite vault_folder_notes (analyzed={analyzed}) must use idx_note_heads_parent_lifecycle:\n{notes_plan_text}"
+        );
+        assert!(
+            !notes_plan_text.to_ascii_uppercase().contains("TEMP B-TREE"),
+            "SQLite vault_folder_notes (analyzed={analyzed}) must not use TEMP B-TREE:\n{notes_plan_text}"
+        );
+    }
+    drop(db);
+}
+
+#[tokio::test]
+async fn postgres_vault_folder_children_and_notes_paginate_and_filter() {
+    use sqlx::Connection as _;
+
+    let fixtures = StorageTestFixtures::load_required();
+    let schema = fixtures.fresh_pg_schema();
+    let config = fixtures
+        .open_pg_s3_config(sample_installation_id(31), &schema)
+        .await;
+    let (space_id, parent_folder) = vault_folder_traversal_roundtrip(config).await;
+
+    let mut conn = fixtures.open_raw_pg().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SET search_path TO \"{schema}\""
+    )))
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    sqlx::query("ANALYZE folder_heads")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    sqlx::query("ANALYZE note_heads")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    sqlx::query("SET enable_seqscan = off")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+
+    let children_explain = format!(
+        "EXPLAIN (COSTS OFF) {}",
+        notarium_canonical::vault::PG_VAULT_FOLDER_CHILDREN_SQL
+    );
+    let children_plan: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(children_explain))
+        .bind(space_id.as_str())
+        .bind(parent_folder.as_str())
+        .bind("")
+        .bind(2i64)
+        .fetch_all(&mut conn)
+        .await
+        .unwrap();
+    let children_plan_text = children_plan.join("\n");
+    assert!(
+        children_plan_text.contains("idx_folder_heads_parent_lifecycle"),
+        "PostgreSQL vault_folder_children must use idx_folder_heads_parent_lifecycle:\n{children_plan_text}"
+    );
+    assert!(
+        !children_plan_text.contains("Sort"),
+        "PostgreSQL vault_folder_children must not require Sort:\n{children_plan_text}"
+    );
+
+    let notes_explain = format!(
+        "EXPLAIN (COSTS OFF) {}",
+        notarium_canonical::vault::PG_VAULT_FOLDER_NOTES_SQL
+    );
+    let notes_plan: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(notes_explain))
+        .bind(space_id.as_str())
+        .bind(parent_folder.as_str())
+        .bind("")
+        .bind(1i32)
+        .bind(1i32)
+        .bind(1i32)
+        .bind(2i64)
+        .fetch_all(&mut conn)
+        .await
+        .unwrap();
+    let notes_plan_text = notes_plan.join("\n");
+    assert!(
+        notes_plan_text.contains("idx_note_heads_parent_lifecycle"),
+        "PostgreSQL vault_folder_notes must use idx_note_heads_parent_lifecycle:\n{notes_plan_text}"
+    );
+    assert!(
+        !notes_plan_text.contains("Sort"),
+        "PostgreSQL vault_folder_notes must not require Sort:\n{notes_plan_text}"
+    );
+
+    conn.close().await.unwrap();
+    fixtures.drop_pg_schema(&schema).await;
+}
+
+async fn vault_folder_traversal_roundtrip(config: CanonicalConfig) -> (SpaceId, FolderId) {
     let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
     let ctx = seed_space(&store).await;
     let binding = store
@@ -3284,12 +3454,30 @@ async fn vault_note_ids_below_folders_paginates_filters_classes_and_caps_inputs(
         .resolve_vault_folder(ctx.clone(), &binding, None, "tree-parent")
         .await
         .unwrap();
-    let child_folder = store
+    let child_a = store
         .resolve_vault_folder(
             ctx.clone(),
             &binding,
             Some(parent_folder.clone()),
-            "tree-child",
+            "tree-child-a",
+        )
+        .await
+        .unwrap();
+    let child_b = store
+        .resolve_vault_folder(
+            ctx.clone(),
+            &binding,
+            Some(parent_folder.clone()),
+            "tree-child-b",
+        )
+        .await
+        .unwrap();
+    let child_c = store
+        .resolve_vault_folder(
+            ctx.clone(),
+            &binding,
+            Some(parent_folder.clone()),
+            "tree-child-c",
         )
         .await
         .unwrap();
@@ -3299,6 +3487,15 @@ async fn vault_note_ids_below_folders_paginates_filters_classes_and_caps_inputs(
             &binding,
             Some(parent_folder.clone()),
             "tree-trashed",
+        )
+        .await
+        .unwrap();
+    let active_under_trashed = store
+        .resolve_vault_folder(
+            ctx.clone(),
+            &binding,
+            Some(trashed_folder.clone()),
+            "active-below-trashed",
         )
         .await
         .unwrap();
@@ -3314,6 +3511,8 @@ async fn vault_note_ids_below_folders_paginates_filters_classes_and_caps_inputs(
     let s2 = sample_note_id(155);
     let trashed_note = sample_note_id(156);
     let in_trashed_folder = sample_note_id(157);
+    let in_child_a = sample_note_id(158);
+    let in_active_under_trashed = sample_note_id(159);
 
     for (note, parent, slug, class, carrier) in [
         (
@@ -3325,7 +3524,7 @@ async fn vault_note_ids_below_folders_paginates_filters_classes_and_caps_inputs(
         ),
         (
             u2.clone(),
-            child_folder.clone(),
+            parent_folder.clone(),
             "u2",
             DocClass::UserDoc,
             "user two".to_owned(),
@@ -3339,7 +3538,7 @@ async fn vault_note_ids_below_folders_paginates_filters_classes_and_caps_inputs(
         ),
         (
             e1.clone(),
-            child_folder.clone(),
+            parent_folder.clone(),
             "e1",
             DocClass::EncryptedNote,
             encrypted,
@@ -3353,7 +3552,7 @@ async fn vault_note_ids_below_folders_paginates_filters_classes_and_caps_inputs(
         ),
         (
             s2.clone(),
-            child_folder.clone(),
+            parent_folder.clone(),
             "s2",
             DocClass::Skill,
             "---\nclass: skill\ntitle: Skill Two\n---\n# Skill Two\n".to_owned(),
@@ -3371,6 +3570,20 @@ async fn vault_note_ids_below_folders_paginates_filters_classes_and_caps_inputs(
             "under-trashed",
             DocClass::UserDoc,
             "under trashed folder".to_owned(),
+        ),
+        (
+            in_child_a.clone(),
+            child_a.clone(),
+            "in-child-a",
+            DocClass::UserDoc,
+            "in child a".to_owned(),
+        ),
+        (
+            in_active_under_trashed.clone(),
+            active_under_trashed.clone(),
+            "in-active-under-trashed",
+            DocClass::UserDoc,
+            "in active child under trashed folder".to_owned(),
         ),
     ] {
         store
@@ -3422,60 +3635,65 @@ async fn vault_note_ids_below_folders_paginates_filters_classes_and_caps_inputs(
         .await
         .unwrap();
 
-    // Limit and root-slice bounds validation.
+    // Limit bounds validation on both folder-traversal queries.
     for bad_limit in [0u16, 257] {
         assert_validation_err(
             &store
-                .vault_note_ids_below_folders(
-                    &ctx,
-                    std::slice::from_ref(&parent_folder),
-                    None,
-                    bad_limit,
-                )
+                .vault_folder_children(&ctx, &parent_folder, None, bad_limit)
+                .await,
+            ValidationReason::InvalidLimit,
+        );
+        assert_validation_err(
+            &store
+                .vault_folder_notes(&ctx, &parent_folder, None, bad_limit)
                 .await,
             ValidationReason::InvalidLimit,
         );
     }
-    let oversized_roots = vec![parent_folder.clone(); 257];
-    assert_validation_err(
-        &store
-            .vault_note_ids_below_folders(&ctx, &oversized_roots, None, 64)
-            .await,
-        ValidationReason::InvalidLimit,
-    );
-    assert!(
-        store
-            .vault_note_ids_below_folders(&ctx, &[], None, 64)
-            .await
-            .unwrap()
-            .is_empty()
-    );
 
-    // Multi-page keyset pagination with overlapping duplicate folder roots.
-    let overlapping = [
-        parent_folder.clone(),
-        child_folder.clone(),
-        parent_folder.clone(),
-    ];
-    let mut collected = Vec::new();
-    let mut after: Option<NoteId> = None;
-    let mut page_count = 0usize;
+    // Multi-page keyset pagination of direct active child folders excludes trashed children.
+    let mut collected_children = Vec::new();
+    let mut after_folder: Option<FolderId> = None;
+    let mut folder_pages = 0usize;
     loop {
         let page = store
-            .vault_note_ids_below_folders(&ctx, &overlapping, after.as_ref(), 2)
+            .vault_folder_children(&ctx, &parent_folder, after_folder.as_ref(), 2)
             .await
             .unwrap();
         assert!(page.len() <= 2);
         if page.is_empty() {
             break;
         }
-        page_count += 1;
-        after = page.last().map(|(id, _)| id.clone());
-        collected.extend(page);
+        folder_pages += 1;
+        after_folder = page.last().cloned();
+        collected_children.extend(page);
     }
-    assert_eq!(page_count, 3);
-    assert!(collected.windows(2).all(|w| w[0].0 < w[1].0));
-    let mut expected_all = vec![
+    assert_eq!(folder_pages, 2);
+    assert!(collected_children.windows(2).all(|w| w[0] < w[1]));
+    let mut expected_children = vec![child_a.clone(), child_b, child_c];
+    expected_children.sort();
+    assert_eq!(collected_children, expected_children);
+
+    // Multi-page keyset pagination of direct active notes excludes trashed and descendant notes.
+    let mut collected_notes = Vec::new();
+    let mut after_note: Option<NoteId> = None;
+    let mut note_pages = 0usize;
+    loop {
+        let page = store
+            .vault_folder_notes(&ctx, &parent_folder, after_note.as_ref(), 2)
+            .await
+            .unwrap();
+        assert!(page.len() <= 2);
+        if page.is_empty() {
+            break;
+        }
+        note_pages += 1;
+        after_note = page.last().map(|(id, _)| id.clone());
+        collected_notes.extend(page);
+    }
+    assert_eq!(note_pages, 3);
+    assert!(collected_notes.windows(2).all(|w| w[0].0 < w[1].0));
+    let mut expected_direct = vec![
         (u1, DocClass::UserDoc),
         (u2, DocClass::UserDoc),
         (u3, DocClass::UserDoc),
@@ -3483,8 +3701,15 @@ async fn vault_note_ids_below_folders_paginates_filters_classes_and_caps_inputs(
         (s1.clone(), DocClass::Skill),
         (s2.clone(), DocClass::Skill),
     ];
-    expected_all.sort_by(|a, b| a.0.cmp(&b.0));
-    assert_eq!(collected, expected_all);
+    expected_direct.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(collected_notes, expected_direct);
+    assert_eq!(
+        store
+            .vault_folder_notes(&ctx, &child_a, None, 64)
+            .await
+            .unwrap(),
+        vec![(in_child_a, DocClass::UserDoc)]
+    );
 
     // SQL-side class filtering must not stop early when earlier pages contain filtered classes.
     let skills_only = ctx
@@ -3494,14 +3719,14 @@ async fn vault_note_ids_below_folders_paginates_filters_classes_and_caps_inputs(
     let mut expected_skills = vec![(s1, DocClass::Skill), (s2, DocClass::Skill)];
     expected_skills.sort_by(|a, b| a.0.cmp(&b.0));
     let first_skill_page = store
-        .vault_note_ids_below_folders(&skills_only, std::slice::from_ref(&parent_folder), None, 2)
+        .vault_folder_notes(&skills_only, &parent_folder, None, 2)
         .await
         .unwrap();
     assert_eq!(first_skill_page, expected_skills);
     let next_skill_page = store
-        .vault_note_ids_below_folders(
+        .vault_folder_notes(
             &skills_only,
-            std::slice::from_ref(&parent_folder),
+            &parent_folder,
             first_skill_page.last().map(|(id, _)| id),
             2,
         )
@@ -3515,27 +3740,112 @@ async fn vault_note_ids_below_folders_paginates_filters_classes_and_caps_inputs(
         .unwrap();
     assert!(
         store
-            .vault_note_ids_below_folders(
-                &no_vault_classes,
-                std::slice::from_ref(&parent_folder),
-                None,
-                64,
-            )
+            .vault_folder_notes(&no_vault_classes, &parent_folder, None, 64)
             .await
             .unwrap()
             .is_empty()
     );
 
-    // A trashed root still exposes its direct active notes for withdrawal.
+    // A trashed root still exposes its direct active children and active notes for withdrawal.
     assert_eq!(
         store
-            .vault_note_ids_below_folders(&ctx, std::slice::from_ref(&trashed_folder), None, 64)
+            .vault_folder_children(&ctx, &trashed_folder, None, 64)
+            .await
+            .unwrap(),
+        vec![active_under_trashed.clone()]
+    );
+    assert_eq!(
+        store
+            .vault_folder_notes(&ctx, &trashed_folder, None, 64)
             .await
             .unwrap(),
         vec![(in_trashed_folder, DocClass::UserDoc)]
     );
+    assert_eq!(
+        store
+            .vault_folder_notes(&ctx, &active_under_trashed, None, 64)
+            .await
+            .unwrap(),
+        vec![(in_active_under_trashed, DocClass::UserDoc)]
+    );
 
+    // SpaceKind::Instance exposes only DocClass::Skill even when the actor grant carries all classes.
+    let instance_root = sample_folder_id(32);
+    let instance_rec = store
+        .create_space(CreateSpaceSpec {
+            space_id: sample_space_id(32),
+            incarnation: sample_incarnation(32),
+            root_folder_id: instance_root.clone(),
+            slug: "vault-instance-test".into(),
+            kind: SpaceKind::Instance,
+            owner: sample_principal_id(31),
+            active_epoch: LeaseEpoch::new(1).unwrap(),
+            initial_last_seq: SpaceSeq::ZERO,
+            created_at: None,
+        })
+        .await
+        .unwrap();
+    let instance_ctx = SpaceContext::new(
+        EngineAuthContext::for_human(verified_human(instance_rec.scope.space_id.clone())),
+        instance_rec.scope,
+        CallBudget {
+            request: RequestId::from_bytes(random_bytes_16()),
+            cancellation: Default::default(),
+            remaining: Duration::from_secs(10),
+        },
+    )
+    .unwrap();
+    let instance_skill = sample_note_id(166);
+    store
+        .create_note(
+            instance_ctx.clone(),
+            mutation(
+                &instance_ctx,
+                CreateNote {
+                    folder_page: false,
+                    note: instance_skill.clone(),
+                    parent: None,
+                    slug: "instance-skill".into(),
+                    class: DocClass::Skill,
+                    carrier: "---\nclass: skill\ntitle: Instance Skill\n---\n# Instance Skill\n"
+                        .to_owned(),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .vault_folder_notes(&instance_ctx, &instance_root, None, 64)
+            .await
+            .unwrap(),
+        vec![(instance_skill, DocClass::Skill)]
+    );
+    let instance_non_skill = instance_ctx
+        .clone()
+        .restrict_read_classes(&BTreeSet::from([
+            DocClass::UserDoc,
+            DocClass::EncryptedNote,
+        ]))
+        .unwrap();
+    assert!(
+        store
+            .vault_folder_notes(&instance_non_skill, &instance_root, None, 64)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        store
+            .vault_folder_children(&instance_ctx, &instance_root, None, 64)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let space_id = ctx.scope().space_id.clone();
     runtime.shutdown().await.unwrap();
+    (space_id, parent_folder)
 }
 
 #[tokio::test]

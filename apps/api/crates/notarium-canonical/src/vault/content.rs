@@ -19,10 +19,9 @@ use super::{
     VaultBinding, VaultFileStamp, VaultImport, VaultNote, VaultNoteHead, VaultObservation,
     VaultPath, VaultSchema,
     storage::{
-        MAX_PAGE, active_binding_tx, check_actor, check_file, check_page, check_path,
-        delete_observation_tx, guarded_candidate_tx, observation_changed, observation_for_key_tx,
-        observation_for_note_tx, path_conflict, path_digest, require_binding_tx,
-        upsert_indexed_observation_tx,
+        active_binding_tx, check_actor, check_file, check_page, check_path, delete_observation_tx,
+        guarded_candidate_tx, observation_changed, observation_for_key_tx, observation_for_note_tx,
+        path_conflict, path_digest, require_binding_tx, upsert_indexed_observation_tx,
     },
 };
 use crate::{
@@ -43,57 +42,49 @@ use crate::{
     writer::{CommandIdentitySpec, PreparedWriteIntent},
 };
 
-// A changed root may itself be in Trash. Descend through active children
-// only. UNION visits each folder once even for overlapping notifications.
-// Drive the two parent lookups from the recursive rows on each dialect.
-const SQLITE_SUBTREE_NOTES: &str = "WITH RECURSIVE subtree(folder_id) AS (
-    SELECT folder_id FROM folder_heads
-    WHERE space_id = $1 AND folder_id IN (SELECT value FROM json_each($2))
-    UNION
-    SELECT child.folder_id
-    FROM subtree s CROSS JOIN folder_heads child INDEXED BY idx_folder_heads_parent_lifecycle
-    WHERE child.space_id = $1 AND child.parent_folder_id = s.folder_id
-      AND child.lifecycle_state = 'active'
-)
-SELECT n.note_id, n.doc_class
-FROM subtree s CROSS JOIN note_heads n INDEXED BY idx_note_heads_parent_lifecycle
-WHERE n.space_id = $1 AND n.parent_folder_id = s.folder_id
-  AND n.lifecycle_state = 'active'
-  AND n.note_id > $3
+// Direct active children and direct active notes stream strictly in index order
+// with no recursive CTEs or temporary B-trees. A trashed parent still exposes
+// its direct active descendants so callers can traverse downward for withdrawal.
+pub const SQLITE_VAULT_FOLDER_CHILDREN_SQL: &str = "SELECT folder_id
+FROM folder_heads INDEXED BY idx_folder_heads_parent_lifecycle
+WHERE space_id = $1 AND parent_folder_id = $2
+  AND lifecycle_state = 'active'
+  AND folder_id > $3
+ORDER BY folder_id
+LIMIT $4";
+
+pub const PG_VAULT_FOLDER_CHILDREN_SQL: &str = "SELECT folder_id
+FROM folder_heads
+WHERE space_id = $1 AND parent_folder_id = $2
+  AND lifecycle_state = 'active'
+  AND folder_id COLLATE \"C\" > $3
+ORDER BY folder_id COLLATE \"C\"
+LIMIT $4";
+
+pub const SQLITE_VAULT_FOLDER_NOTES_SQL: &str = "SELECT note_id, doc_class
+FROM note_heads INDEXED BY idx_note_heads_parent_lifecycle
+WHERE space_id = $1 AND parent_folder_id = $2
+  AND lifecycle_state = 'active'
+  AND note_id > $3
   AND (
-      (n.doc_class = 'user-doc' AND $4 = 1)
-      OR (n.doc_class = 'encrypted-note' AND $5 = 1)
-      OR (n.doc_class = 'skill' AND $6 = 1)
+      (doc_class = 'user-doc' AND $4 = 1)
+      OR (doc_class = 'encrypted-note' AND $5 = 1)
+      OR (doc_class = 'skill' AND $6 = 1)
   )
-ORDER BY n.note_id
+ORDER BY note_id
 LIMIT $7";
 
-const PG_SUBTREE_NOTES: &str = "WITH RECURSIVE subtree(folder_id) AS (
-    SELECT folder_id FROM folder_heads
-    WHERE space_id = $1 AND folder_id IN (SELECT jsonb_array_elements_text(CAST($2 AS jsonb)))
-    UNION
-    SELECT child.folder_id
-    FROM subtree s CROSS JOIN LATERAL (
-        SELECT folder_id FROM folder_heads
-        WHERE space_id = $1 AND parent_folder_id = s.folder_id
-          AND lifecycle_state = 'active' OFFSET 0
-    ) child
-)
-SELECT n.note_id, n.doc_class
-FROM subtree s CROSS JOIN LATERAL (
-    SELECT note_id, doc_class FROM note_heads
-    WHERE space_id = $1 AND parent_folder_id = s.folder_id
-      AND lifecycle_state = 'active'
-      AND note_id COLLATE \"C\" > $3
-      AND (
-          (doc_class = 'user-doc' AND $4 = 1)
-          OR (doc_class = 'encrypted-note' AND $5 = 1)
-          OR (doc_class = 'skill' AND $6 = 1)
-      )
-    ORDER BY note_id COLLATE \"C\"
-    LIMIT $7
-) n
-ORDER BY n.note_id COLLATE \"C\"
+pub const PG_VAULT_FOLDER_NOTES_SQL: &str = "SELECT note_id, doc_class
+FROM note_heads
+WHERE space_id = $1 AND parent_folder_id = $2
+  AND lifecycle_state = 'active'
+  AND note_id COLLATE \"C\" > $3
+  AND (
+      (doc_class = 'user-doc' AND $4 = 1)
+      OR (doc_class = 'encrypted-note' AND $5 = 1)
+      OR (doc_class = 'skill' AND $6 = 1)
+  )
+ORDER BY note_id COLLATE \"C\"
 LIMIT $7";
 
 fn is_vault_note(class: DocClass) -> bool {
@@ -443,24 +434,63 @@ impl CanonicalStore {
         ))
     }
 
-    /// Discover a bounded keyset page of affected identities in one snapshot.
-    /// A trashed ancestor makes a file eligible for withdrawal. Publication
-    /// independently rechecks active ancestry, current authority and revision.
-    pub async fn vault_note_ids_below_folders(
+    /// Discover a bounded keyset page of direct active child folders under
+    /// `parent`. A trashed `parent` still exposes its direct active children
+    /// so callers can traverse downward to withdraw publications.
+    pub async fn vault_folder_children(
         &self,
         ctx: &SpaceContext,
-        folders: &[FolderId],
+        parent: &FolderId,
+        after: Option<&FolderId>,
+        limit: u16,
+    ) -> Result<Vec<FolderId>, PortError> {
+        let limit = check_page(limit)?;
+        let parent = parent.clone();
+        let after = after.map_or("", FolderId::as_str).to_owned();
+        self.with_read_tx_budget(Some(&ctx.budget), |tx| {
+            let ctx = ctx.clone();
+            Box::pin(async move {
+                let space = load_space_record(tx, &ctx.scope().space_id).await?;
+                // check_actor limits this read to an interactive, Space-wide
+                // human.
+                check_actor(ctx.auth(), ctx.scope(), &space)?;
+                let sid = &space.scope.space_id;
+                let sql = match tx {
+                    BackendConn::Sqlite(_) => SQLITE_VAULT_FOLDER_CHILDREN_SQL,
+                    BackendConn::Postgres(_) => PG_VAULT_FOLDER_CHILDREN_SQL,
+                };
+                let rows: Vec<String> = query!(
+                    tx,
+                    query_scalar,
+                    sql,
+                    fetch_all,
+                    sid.as_str(),
+                    parent.as_str(),
+                    &after,
+                    limit
+                )?;
+                rows.into_iter()
+                    .map(|folder| FolderId::parse(&folder).map_err(Into::into))
+                    .collect()
+            })
+        })
+        .await
+    }
+
+    /// Discover a bounded keyset page of direct active notes in `folder`
+    /// filtered to the caller's readable vault document classes. A trashed
+    /// `folder` still exposes its direct active notes for withdrawal, and
+    /// publication independently rechecks active ancestry, current authority
+    /// and revision.
+    pub async fn vault_folder_notes(
+        &self,
+        ctx: &SpaceContext,
+        folder: &FolderId,
         after: Option<&NoteId>,
         limit: u16,
     ) -> Result<Vec<(NoteId, DocClass)>, PortError> {
         let limit = check_page(limit)?;
-        if folders.len() > usize::from(MAX_PAGE) {
-            return Err(DomainError::validation(ValidationReason::InvalidLimit).into());
-        }
-        let unique: BTreeSet<&str> = folders.iter().map(FolderId::as_str).collect();
-        let has_roots = !unique.is_empty();
-        let roots = serde_json::to_string(&unique)
-            .map_err(|error| internal_not_committed("vault_folder_ids", error.to_string()))?;
+        let folder = folder.clone();
         let after = after.map_or("", NoteId::as_str).to_owned();
         self.with_read_tx_budget(Some(&ctx.budget), |tx| {
             let ctx = ctx.clone();
@@ -469,9 +499,6 @@ impl CanonicalStore {
                 // check_actor limits this read to an interactive, Space-wide
                 // human. Only class grants and the Instance rule remain.
                 check_actor(ctx.auth(), ctx.scope(), &space)?;
-                if !has_roots {
-                    return Ok(Vec::new());
-                }
                 let sid = &space.scope.space_id;
                 let classes = ctx.auth().readable_classes_for_project(sid, None);
                 let user_ok =
@@ -483,8 +510,8 @@ impl CanonicalStore {
                     return Ok(Vec::new());
                 }
                 let sql = match tx {
-                    BackendConn::Sqlite(_) => SQLITE_SUBTREE_NOTES,
-                    BackendConn::Postgres(_) => PG_SUBTREE_NOTES,
+                    BackendConn::Sqlite(_) => SQLITE_VAULT_FOLDER_NOTES_SQL,
+                    BackendConn::Postgres(_) => PG_VAULT_FOLDER_NOTES_SQL,
                 };
                 let rows: Vec<(String, String)> = query!(
                     tx,
@@ -492,7 +519,7 @@ impl CanonicalStore {
                     sql,
                     fetch_all,
                     sid.as_str(),
-                    &roots,
+                    folder.as_str(),
                     &after,
                     i32::from(user_ok),
                     i32::from(encrypted_ok),

@@ -155,7 +155,10 @@ macro_rules! publication_types {
         $visibility enum Withdrawal {
             Captured(CapturedFile),
             Missing,
+            /// The target changed before `rename_no_replace` ran.
             Conflict,
+            /// `rename_no_replace` moved an entry into the slot, but post-move verification failed.
+            CapturedConflict,
         }
     };
 }
@@ -318,6 +321,17 @@ impl VaultDir {
     #[cfg(test)]
     pub(crate) fn create_dir_all(&self, path: &Path) -> io::Result<()> {
         self.open_or_create_dir(path, true, None).map(drop)
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn withdraw_with_hook(
+        &self,
+        target: &Path,
+        slot: &Path,
+        expected: &FileStamp,
+        before_namespace_change: impl FnOnce(),
+    ) -> io::Result<Withdrawal> {
+        self.withdraw_after_check(target, slot, expected, before_namespace_change)
     }
 
     pub(crate) fn prepare_parent(&self, target: &Path, mode: PublishMode<'_>) -> io::Result<Dir> {
@@ -701,7 +715,7 @@ impl VaultDir {
         platform::rename_no_replace(&parent, target_name, slot_name)?;
         sync_dir(&parent)?;
         let Some(stamp) = read_matching_stamp(&parent, slot_name, expected)? else {
-            return Ok(Withdrawal::Conflict);
+            return Ok(Withdrawal::CapturedConflict);
         };
         Ok(Withdrawal::Captured(CapturedFile {
             path: slot.to_owned(),

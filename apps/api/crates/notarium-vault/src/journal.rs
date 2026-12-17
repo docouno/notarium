@@ -560,6 +560,14 @@ impl Journal {
             .filter(move |intent| intent.target == path)
     }
 
+    pub fn intents_for_key(&self, path: &Path) -> impl Iterator<Item = &Intent> {
+        self.intents_by_path
+            .get(&watcher_key(path))
+            .into_iter()
+            .flatten()
+            .map(|id| &self.intents[id])
+    }
+
     pub fn intents_under(&self, paths: &std::collections::HashSet<PathBuf>) -> (Vec<&Intent>, u64) {
         let minimal = minimal_watcher_prefixes(paths);
         let mut visited = 0u64;
@@ -676,6 +684,14 @@ impl Journal {
 
     pub fn conflicts(&self) -> &BTreeMap<String, DiskConflict> {
         &self.conflicts
+    }
+
+    pub fn conflicts_for_key(&self, path: &Path) -> impl Iterator<Item = &DiskConflict> {
+        self.conflicts_by_key
+            .get(&watcher_key(path))
+            .into_iter()
+            .flatten()
+            .filter_map(|raw| self.conflicts.get(raw))
     }
 
     pub fn conflicts_in_subtree(&self, path: &Path) -> impl Iterator<Item = &DiskConflict> {
@@ -1622,6 +1638,101 @@ mod tests {
         assert_eq!(
             journal.moves_at(&by_target).collect::<Vec<_>>(),
             vec![&record]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn intents_and_conflicts_for_key_normalize_case_and_unicode() {
+        let temp = tempfile::tempdir().unwrap();
+        let private = Dir::open_ambient_dir(temp.path(), cap_std::ambient_authority()).unwrap();
+        let binding = binding();
+        let mut journal = Journal::open(&private, &binding).unwrap();
+        let stamp = FileStamp {
+            identity: FileIdentity { volume: 1, file: 2 },
+            size: 10,
+            mtime_ns: 1,
+            digest: ContentDigest::from_bytes([5; 32]),
+        };
+        let doc_intent = journal
+            .plan_intent(
+                PathBuf::from("Notes/Doc.md"),
+                Action::Withdraw {
+                    expected: stamp.clone(),
+                    owner: CaptureOwner::Note(NoteId::from_bytes([21; 16])),
+                },
+            )
+            .unwrap();
+        let cafe_intent = journal
+            .plan_intent(
+                PathBuf::from("Caf\u{00e9}/Menu.md"),
+                Action::Withdraw {
+                    expected: stamp,
+                    owner: CaptureOwner::Note(NoteId::from_bytes([22; 16])),
+                },
+            )
+            .unwrap();
+        journal
+            .set_conflict(DiskConflict {
+                path: "Notes/Doc.md".into(),
+                reason: ConflictReason::UnresolvedPublication,
+                preserved_path: None,
+            })
+            .unwrap();
+        journal
+            .set_conflict(DiskConflict {
+                path: "Caf\u{00e9}/Menu.md".into(),
+                reason: ConflictReason::ClaimedPurgedIdentity,
+                preserved_path: None,
+            })
+            .unwrap();
+
+        assert!(
+            journal
+                .intents_at(Path::new("notes/doc.md"))
+                .next()
+                .is_none()
+        );
+        assert_eq!(
+            journal
+                .intents_for_key(Path::new("notes/doc.md"))
+                .map(|intent| intent.id)
+                .collect::<Vec<_>>(),
+            vec![doc_intent.id]
+        );
+        assert_eq!(
+            journal
+                .intents_for_key(Path::new("Cafe\u{0301}/menu.md"))
+                .map(|intent| intent.id)
+                .collect::<Vec<_>>(),
+            vec![cafe_intent.id]
+        );
+        assert!(
+            journal
+                .intents_for_key(Path::new("notes/other.md"))
+                .next()
+                .is_none()
+        );
+
+        assert_eq!(
+            journal
+                .conflicts_for_key(Path::new("NOTES/DOC.MD"))
+                .map(|issue| issue.path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Notes/Doc.md"]
+        );
+        assert_eq!(
+            journal
+                .conflicts_for_key(Path::new("cafe\u{0301}/MENU.md"))
+                .map(|issue| issue.path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Caf\u{00e9}/Menu.md"]
+        );
+        assert!(
+            journal
+                .conflicts_for_key(Path::new("notes/other.md"))
+                .next()
+                .is_none()
         );
     }
 }

@@ -1,10 +1,10 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet, VecDeque};
 
 use notarium_core::{
     DomainError,
     classes::DocClass,
     error::{PortError, ValidationReason},
-    ids::{NoteId, SpaceSeq},
+    ids::{FolderId, NoteId, SpaceSeq},
     ports::{ChangeKind, ChangeRead, ChangeReadResult, EntityId, PageLimit},
     receipt::ChangeCursor,
 };
@@ -86,32 +86,66 @@ impl Worker<'_> {
                 self.sync_changed_ability(ability).await?;
             }
             if !folders.is_empty() {
-                let folders: Vec<_> = folders.into_iter().collect();
-                for chunk in folders.chunks(usize::from(PAGE)) {
-                    let mut after_note = None;
+                let mut seen_notes: HashSet<NoteId> = notes.into_iter().collect();
+                let mut seen_abilities: HashSet<NoteId> = abilities.into_iter().collect();
+                let mut visited_folders: HashSet<FolderId> = HashSet::with_capacity(folders.len());
+                let mut queue: VecDeque<FolderId> = VecDeque::with_capacity(folders.len());
+                for folder in folders {
+                    if visited_folders.insert(folder.clone()) {
+                        queue.push_back(folder);
+                    }
+                }
+                while let Some(folder) = queue.pop_front() {
+                    let mut after_note: Option<NoteId> = None;
                     loop {
                         self.check_stop()?;
-                        let subtree = self
+                        let page_notes = self
                             .store
-                            .vault_note_ids_below_folders(
+                            .vault_folder_notes(
                                 &self.config.context,
-                                chunk,
+                                &folder,
                                 after_note.as_ref(),
                                 PAGE,
                             )
                             .await?;
-                        if subtree.is_empty() {
+                        if page_notes.is_empty() {
                             break;
                         }
-                        let done = subtree.len() < usize::from(PAGE);
-                        after_note = subtree.last().map(|(note, _)| note.clone());
-                        for (note, class) in subtree {
+                        let done = page_notes.len() < usize::from(PAGE);
+                        after_note = page_notes.last().map(|(note, _)| note.clone());
+                        for (note, class) in page_notes {
                             if class == DocClass::Skill {
-                                if !abilities.contains(&note) {
+                                if seen_abilities.insert(note.clone()) {
                                     self.sync_changed_ability(&note).await?;
                                 }
-                            } else if !notes.contains(&note) {
+                            } else if seen_notes.insert(note.clone()) {
                                 self.sync_changed_note(&note).await?;
+                            }
+                        }
+                        if done {
+                            break;
+                        }
+                    }
+                    let mut after_folder: Option<FolderId> = None;
+                    loop {
+                        self.check_stop()?;
+                        let children = self
+                            .store
+                            .vault_folder_children(
+                                &self.config.context,
+                                &folder,
+                                after_folder.as_ref(),
+                                PAGE,
+                            )
+                            .await?;
+                        if children.is_empty() {
+                            break;
+                        }
+                        let done = children.len() < usize::from(PAGE);
+                        after_folder = children.last().cloned();
+                        for child in children {
+                            if visited_folders.insert(child.clone()) {
+                                queue.push_back(child);
                             }
                         }
                         if done {

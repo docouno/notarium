@@ -3022,13 +3022,12 @@ async fn flush_single_batch(
                     .await;
                     if matches!(
                         out,
-                        BatchExecOutcome::Committed {
-                            conn_clean: true,
-                            ..
-                        } | BatchExecOutcome::RejectedSlots {
-                            conn_clean: true,
-                            ..
-                        } | BatchExecOutcome::CleanAbort(_)
+                        BatchExecOutcome::Committed { .. }
+                            | BatchExecOutcome::RejectedSlots {
+                                conn_clean: true,
+                                ..
+                            }
+                            | BatchExecOutcome::CleanAbort(_)
                     ) {
                         lease.complete();
                         clean_pg_connection = Some(pooled);
@@ -3251,7 +3250,6 @@ pub(crate) enum BatchExecOutcome {
     Committed {
         slots: Vec<ItemOutcomeSlot>,
         space_effective_cuts: BTreeMap<SpaceId, SpaceSeq>,
-        conn_clean: bool,
         visibility_windows: Vec<crate::projection_fence::VisibilityWindow>,
     },
     RejectedSlots {
@@ -3765,7 +3763,6 @@ async fn execute_batch_on_conn(
             BatchExecOutcome::Committed {
                 slots,
                 space_effective_cuts,
-                conn_clean: true,
                 visibility_windows: visibility_windows(store, &space_states),
             }
         }
