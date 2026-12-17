@@ -45,7 +45,7 @@ async fn exercise(pg: bool) {
     .await;
     Box::pin(project_paths(&fixture, &ctx, &tree, &local, &slug)).await;
     Box::pin(memory_targets(&fixture, &ctx, &tree, &local, &slug)).await;
-    Box::pin(stale_assignments(&fixture, &ctx, &tree, &local)).await;
+    Box::pin(stale_assignments(&fixture, &ctx, &tree, &local, &slug)).await;
     Box::pin(folder_receipts(&fixture, &ctx, &tree, &slug)).await;
     fixture.close().await;
 }
@@ -291,6 +291,7 @@ async fn stale_assignments(
     ctx: &SpaceContext,
     tree: &ProjectTree,
     local: &LoopbackProvider,
+    slug: &str,
 ) {
     let store = &fixture.canonical;
     let owner = &fixture.human;
@@ -344,6 +345,7 @@ async fn stale_assignments(
         ),
     ];
     let mut pending = Vec::new();
+    let mut source_move = None;
     for (i, (name, args)) in cases.into_iter().enumerate() {
         let target_changed = name == "link" && args["to"] == json!(loose);
         let (confirm, _) = pending_note_action(
@@ -378,6 +380,10 @@ async fn stale_assignments(
             _ => &change,
         };
         assert_eq!(target["projectFolder"], json!(tree.team.folder_id));
+        if name == "move_note" && change["noteId"] == json!(loose) {
+            source_move = Some(confirm);
+            continue;
+        }
         let expected = if target_changed {
             "resource_not_found"
         } else {
@@ -386,17 +392,68 @@ async fn stale_assignments(
         pending.push((confirm, expected, name));
     }
 
-    // Only the ancestor gets a revision. The note, the stable link target,
-    // and the destination anchor keep their IDs and revisions.
+    // Lose the first acknowledgement of a two-step proposal. The first
+    // draft is in Team itself, the next is below the future boundary.
+    let (batch, _) = pending_note_action_in(
+        fixture,
+        (ctx, Some(&tree.team)),
+        &local.resource.id,
+        &local.model,
+        72,
+        "create_notes",
+        json!({"project":format!("{slug}/team"), "notes":[
+            {"title":"Committed in Team", "body":"First."},
+            {"title":"Pending in Loose", "body":"Second.", "path":"Loose/Shelf/Batch"},
+        ]}),
+    )
+    .await;
+    let preview = fixture
+        .registry
+        .preview_proposed_diff(owner.clone(), batch.clone())
+        .await
+        .unwrap();
+    let drafts = &preview.change.as_ref().unwrap()["notes"];
+    let first = NoteId::parse(drafts[0]["noteId"].as_str().unwrap()).unwrap();
+    let second = NoteId::parse(drafts[1]["noteId"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        drafts[1]["destination"]["projectFolder"],
+        json!(tree.team.folder_id)
+    );
+    fixture.projections.lose_note_create_acks(1);
+    let lost = fixture
+        .registry
+        .apply_proposed_diff(owner.clone(), batch.clone())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(lost, PortError::Unavailable(e) if e.effect() == notarium_core::error::CommitEffect::Unknown
+        && e.retry() == notarium_core::error::RetryAdvice::RetrySameCommand)
+    );
+    let committed = metadata(&first).await.unwrap().metadata;
+
+    // Change the boundary after the move has passed interactive checks
+    // and reached the writer port. Only the ancestor gets a new revision.
     let mark = MarkProject {
         folder: tree.loose.folder_id.clone(),
         project_slug: "loose".into(),
         display_name: None,
     };
-    store
-        .mark_project(ctx.clone(), change(store, ctx, &tree.loose, mark).await)
-        .await
-        .unwrap();
+    let (entered, resume) = fixture.projections.pause_note_move();
+    let moving = fixture
+        .registry
+        .apply_proposed_diff(owner.clone(), source_move.unwrap());
+    let (result, ()) = tokio::join!(moving, async {
+        tokio::time::timeout(budget().remaining, entered)
+            .await
+            .unwrap()
+            .unwrap();
+        store
+            .mark_project(ctx.clone(), change(store, ctx, &tree.loose, mark).await)
+            .await
+            .unwrap();
+        resume.send(()).unwrap();
+    });
+    assert_eq!(result.unwrap_err().code(), "revision_conflict");
     let live = metadata(loose).await.unwrap().metadata;
     assert_eq!(live.revision(), before.revision());
     assert_eq!(live.current_project().as_ref(), Some(&tree.loose));
@@ -416,7 +473,32 @@ async fn stale_assignments(
         metadata(other).await.unwrap().metadata.revision(),
         other_before.revision()
     );
-    for path in ["Other/New", "Team/Loose/Shelf/New"] {
+    // Resume exactly the same proposal. The committed step replays,
+    // and the uncommitted step may no longer create folders in Loose.
+    let resumed = fixture
+        .registry
+        .apply_proposed_diff(owner.clone(), batch)
+        .await
+        .unwrap();
+    let steps = resumed.result["results"].as_array().unwrap();
+    assert_eq!(steps.len(), 2);
+    assert_eq!(steps[0]["ok"], true);
+    assert_eq!(steps[0]["noteId"], json!(first));
+    assert_eq!(
+        metadata(&first).await.unwrap().metadata.revision(),
+        committed.revision()
+    );
+    assert_eq!(steps[1]["ok"], false);
+    assert_eq!(steps[1]["error"], "resource_not_found");
+    assert!(matches!(
+        metadata(&second).await,
+        Err(PortError::Domain(DomainError::ResourceNotFound))
+    ));
+    for path in [
+        "Other/New",
+        "Team/Loose/Shelf/New",
+        "Team/Loose/Shelf/Batch",
+    ] {
         assert!(
             store
                 .resolve_folder_path(ctx.clone(), None, path.into())
