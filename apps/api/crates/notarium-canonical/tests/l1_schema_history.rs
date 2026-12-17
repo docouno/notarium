@@ -2885,11 +2885,13 @@ async fn postgres_collab_unclosed_partial_index_used_by_production_queries() {
 }
 
 #[tokio::test]
-async fn non_note_envelope_rejects_an_oversized_project_rename_atomically() {
+async fn oversized_project_rename_preserves_revision_and_command_key() {
     use notarium_canonical::codec::MAX_MSGPACK_DECODE_BYTES;
     use notarium_core::{
         ids::{CommandKey, ContentDigest},
-        ports::{Mutation, NoteWritePort, Preconditions, RenameProject},
+        ports::{
+            MAX_PROJECT_DISPLAY_NAME_BYTES, Mutation, NoteWritePort, Preconditions, RenameProject,
+        },
         receipt::CommandIdentity,
     };
 
@@ -2930,13 +2932,17 @@ async fn non_note_envelope_rejects_an_oversized_project_rename_atomically() {
             display_name: Some(display_name),
         },
     };
-    let oversized = rename("x".repeat(MAX_MSGPACK_DECODE_BYTES));
-    let rejected = store.rename_project(ctx.clone(), oversized).await;
-    assert_validation_err(&rejected, ValidationReason::InvalidRange);
-    assert_eq!(
-        store.read_space(&scope.space_id).await.unwrap().last_seq,
-        seq
-    );
+    // Exceeding the name budget must fail even before the envelope limit is reached.
+    for size in [MAX_PROJECT_DISPLAY_NAME_BYTES + 1, MAX_MSGPACK_DECODE_BYTES] {
+        let rejected = store
+            .rename_project(ctx.clone(), rename("x".repeat(size)))
+            .await;
+        assert_validation_err(&rejected, ValidationReason::InvalidRange);
+        assert_eq!(
+            store.read_space(&scope.space_id).await.unwrap().last_seq,
+            seq
+        );
+    }
 
     // Neither the old revision nor the command key was consumed.
     let saved = store

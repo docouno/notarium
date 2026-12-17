@@ -81,25 +81,24 @@ pub fn project_slug_key(raw: &str) -> DomainResult<String> {
 
 /// A public name is independent of the project's logical and physical slugs.
 pub fn validate_project_display_name(raw: &str) -> DomainResult<()> {
-    if raw.len() > MAX_PROJECT_DISPLAY_NAME_BYTES
-        || raw.trim().is_empty()
-        || raw.chars().any(char::is_control)
-    {
+    validate_display_name(raw, MAX_PROJECT_DISPLAY_NAME_BYTES)
+}
+
+/// Root names must also fit the archive's short inline column budget.
+pub fn validate_root_project_display_name(raw: &str) -> DomainResult<()> {
+    validate_display_name(raw, 256)
+}
+
+fn validate_display_name(raw: &str, max_bytes: usize) -> DomainResult<()> {
+    if raw.len() > max_bytes {
+        return Err(DomainError::validation(ValidationReason::InvalidRange));
+    }
+    if raw.trim().is_empty() || raw.chars().any(char::is_control) {
         return Err(DomainError::validation(
             ValidationReason::InvalidPathComponent,
         ));
     }
     Ok(())
-}
-
-/// Root names must also fit the archive's short inline column budget.
-pub fn validate_root_project_display_name(raw: &str) -> DomainResult<()> {
-    if raw.len() > 256 {
-        return Err(DomainError::validation(
-            ValidationReason::InvalidPathComponent,
-        ));
-    }
-    validate_project_display_name(raw)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

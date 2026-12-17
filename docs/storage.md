@@ -120,8 +120,9 @@ Use the short handle `space` for a marked root. Both the root and a nested
 project accept `space/project-slug`. Display names and path components can
 repeat across branches. The root project's own display name defaults to
 the current Space slug. Explicit root project names can use up to 256 UTF-8
-bytes. Non-root project names can use up to 4096 UTF-8 bytes. Renaming the
-root project changes only logical metadata.
+bytes. Non-root project names can use up to 4096 UTF-8 bytes. A rename over
+the applicable limit returns `InvalidRange` without consuming the revision
+or command key. Renaming the root project changes only logical metadata.
 A non-root project follows a change of logical slug with a physical rename
 only when its previous slug matched the folder leaf. A display-only edit
 leaves the leaf unchanged. `project_aliases` records previous logical keys

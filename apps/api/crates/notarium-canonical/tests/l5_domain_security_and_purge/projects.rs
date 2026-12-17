@@ -177,13 +177,14 @@ async fn root_commands(store: &CanonicalStore, ctx: &SpaceContext, root: &Folder
         &store.mark_project(ctx.clone(), missing).await,
         ValidationReason::InvalidState,
     );
-    for name in ["  ".into(), "x".repeat(257), "line\nbreak".into()] {
+    for (name, reason) in [
+        ("  ".into(), ValidationReason::InvalidPathComponent),
+        ("x".repeat(257), ValidationReason::InvalidRange),
+        ("line\nbreak".into(), ValidationReason::InvalidPathComponent),
+    ] {
         let mut bad = pending.clone();
         bad.input.display_name = Some(name);
-        assert_validation_err(
-            &store.mark_project(ctx.clone(), bad).await,
-            ValidationReason::InvalidPathComponent,
-        );
+        assert_validation_err(&store.mark_project(ctx.clone(), bad).await, reason);
     }
     let auth = ctx.auth();
     let scoped = |auth| SpaceContext::new(auth, scope.clone(), make_budget()).unwrap();

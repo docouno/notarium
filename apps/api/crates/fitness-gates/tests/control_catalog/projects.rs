@@ -789,7 +789,11 @@ pub(super) async fn display_names(
             name
         );
         let seq = store.read_space(&space.space.id).await.unwrap().last_seq;
-        for invalid in [format!("{name}x"), "x".repeat(max_bytes + 1), " \t ".into()] {
+        for (invalid, reason) in [
+            (format!("{name}x"), ValidationReason::InvalidRange),
+            ("x".repeat(max_bytes + 1), ValidationReason::InvalidRange),
+            (" \t ".into(), ValidationReason::InvalidPathComponent),
+        ] {
             let mut request = mutation(
                 ctx,
                 key + 1,
@@ -805,9 +809,7 @@ pub(super) async fn display_names(
                     .rename_project(ctx.clone(), request)
                     .await
                     .unwrap_err(),
-                PortError::Domain(DomainError::validation(
-                    ValidationReason::InvalidPathComponent
-                ))
+                PortError::Domain(DomainError::validation(reason))
             );
             let unchanged = store.project(ctx.clone(), reference.clone()).await.unwrap();
             assert_eq!(unchanged.name, name);
@@ -824,9 +826,7 @@ pub(super) async fn display_names(
         let seq = store.read_space(&space.space.id).await.unwrap().last_seq;
         assert_eq!(
             store.create_folder(spec).await.unwrap_err(),
-            PortError::Domain(DomainError::validation(
-                ValidationReason::InvalidPathComponent
-            ))
+            PortError::Domain(DomainError::validation(ValidationReason::InvalidRange))
         );
         assert_eq!(
             store.read_space(&space.space.id).await.unwrap().last_seq,
